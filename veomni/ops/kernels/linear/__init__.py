@@ -24,8 +24,9 @@ has to know whether it is looking at an ``nn.Linear`` or a wrapped one, and neve
 branches on the row itself.
 
 The ``qat`` row sits next to the eager reference: it fake-quantizes both GEMM
-operands with the DeepSeek-V4 TileLang quantizers and keeps the multiply in the
-model dtype, which is what an emulated low-precision deployment GEMM computes.
+operands and keeps the multiply in the model dtype, which is what an emulated
+low-precision deployment GEMM computes. NVIDIA uses TileLang; AMD gfx942/gfx950
+uses the equivalent Triton quantizers.
 ``torchao`` serves TorchAO's dynamic FP8 and block-scaled MXFP8 GEMMs plus FP4 fake
 quantization. It is ``standard`` only, so a model that also binds ``grouped`` (DeepSeek-V4) uses it
 only on ``standard`` sites.
@@ -39,7 +40,7 @@ The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
 FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NvidiaGpuPlatform
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
 from .grouped import eager as grouped_eager
@@ -50,7 +51,7 @@ from .standard import qat as standard_qat
 from .standard import torchao as standard_torchao
 
 
-_NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_QAT_GPU = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS, ROCM_GPU))
 #: DeepGEMM ships Hopper and Blackwell kernels only. SM90 and SM100 are named
 #: explicitly so an SM89 host -- which has an E4M3 type but no DeepGEMM kernel --
 #: is refused at resolve time instead of failing inside the first launch.
@@ -71,10 +72,10 @@ register_op(
     "linear",
     "standard",
     "qat",
-    description="TileLang blockwise FP8 fake-quantized dense linear projection",
+    description="Blockwise FP8 fake-quantized dense linear projection",
     wrapper=standard_qat.wrapper,
-    requirement=_NVIDIA_SM90_PLUS,
-    requires=("tilelang",),
+    requirement=_QAT_GPU,
+    requires=("triton",),
 )
 
 register_op(
@@ -98,10 +99,10 @@ register_op(
     "linear",
     "grouped",
     "qat",
-    description="TileLang blockwise FP8 fake-quantized grouped linear projection",
+    description="Blockwise FP8 fake-quantized grouped linear projection",
     wrapper=grouped_qat.module_wrapper,
-    requirement=_NVIDIA_SM90_PLUS,
-    requires=("tilelang",),
+    requirement=_QAT_GPU,
+    requires=("triton",),
 )
 
 register_op(
