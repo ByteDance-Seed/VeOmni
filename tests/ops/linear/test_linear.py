@@ -83,9 +83,13 @@ def test_linear_qat_rows_use_backend_aware_quantizer_requirement():
 
 
 def test_linear_qat_rows_reject_unsupported_rocm_architecture(monkeypatch):
+    from veomni.ops.qat import _hardware
+
     monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
     monkeypatch.setattr("veomni.ops.platform.gpu.torch.version.hip", "6.0", raising=False)
     monkeypatch.setattr("veomni.ops.platform.gpu.get_rocm_gcn_arch", lambda: "gfx90a")
+    monkeypatch.setattr(_hardware, "quantizer_backend", lambda device=None: "triton")
+    monkeypatch.setattr(_hardware, "is_package_available", lambda package: package == "triton")
     entry = next(row for row in OP_REGISTRY.list_entries("linear", "standard") if row.impl == "qat")
 
     assert not entry.requirement.matches()

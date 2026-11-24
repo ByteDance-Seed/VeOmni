@@ -105,7 +105,7 @@ def test_qat_recipe_rejects_conflicting_expert_dtype():
 def test_qat_recipe_rejects_export_block_geometry_drift():
     config = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
 
-    with pytest.raises(ValueError, match="128x128"):
+    with pytest.raises(ValueError, match="weight tiles"):
         config.validate_build_prerequisites()
 
 
@@ -117,7 +117,7 @@ def test_qat_recipe_rejects_explicit_empty_metadata():
         _qat_config(expert_dtype="").validate_build_prerequisites()
 
 
-def test_qat_recipe_validates_site_override():
+def test_qat_recipe_rejects_site_override_with_different_default_geometry():
     config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
     config.ops_config.linear_implementation = OpsSelection(
         name="eager",
@@ -125,8 +125,34 @@ def test_qat_recipe_validates_site_override():
     )
     config.ops_config.gated_mlp_implementation = "eager"
 
-    with pytest.raises(ValueError, match="128x128"):
+    with pytest.raises(ValueError, match="weight tiles"):
         config.validate_build_prerequisites()
+
+
+def test_qat_recipe_accepts_matching_site_override_geometry():
+    config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[
+            SiteOverride(site=r"layers\.0\.q_a_proj", name="qat", kwargs={"block_size": 32}),
+        ],
+    )
+    config.ops_config.gated_mlp_implementation = "eager"
+
+    config.validate_build_prerequisites()
+
+
+def test_qat_recipe_accepts_matching_per_family_geometry():
+    config = _qat_config(
+        expert_dtype="fp8",
+        quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]},
+    )
+    qat32 = OpsSelection(name="qat", kwargs={"block_size": 32})
+    config.ops_config.linear_implementation = qat32
+    config.ops_config.gated_mlp_implementation = qat32
+    config.ops_config.moe_implementation = qat32
+
+    config.validate_build_prerequisites()
 
 
 def test_qat_recipe_rejects_fp4_experts_on_rocm(monkeypatch):

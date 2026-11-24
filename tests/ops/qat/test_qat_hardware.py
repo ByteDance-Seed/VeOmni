@@ -168,7 +168,6 @@ def test_bound_handles_are_authoritative_for_unused_families(monkeypatch, dtype,
 @pytest.mark.parametrize(("backend", "package"), (("tilelang", "tilelang"), ("triton", "triton")))
 def test_fp8_requirement_checks_the_selected_backend_package(monkeypatch, backend, package):
     monkeypatch.setattr(GpuKernelRequirement, "matches", lambda self: True)
-    monkeypatch.setattr(GpuKernelRequirement, "check", lambda self: None)
     monkeypatch.setattr(_hardware, "quantizer_backend", lambda device=None: backend)
     monkeypatch.setattr(_hardware, "fp8_quantizer_backend", lambda device=None: backend)
     monkeypatch.setattr(_hardware, "is_package_available", lambda name: name != package)
@@ -180,3 +179,7 @@ def test_fp8_requirement_checks_the_selected_backend_package(monkeypatch, backen
     monkeypatch.setattr(_hardware, "is_package_available", lambda name: name == package)
     assert _hardware.FP8_QUANTIZER_REQUIREMENT.matches()
     _hardware.FP8_QUANTIZER_REQUIREMENT.check()
+
+    monkeypatch.setattr(GpuKernelRequirement, "matches", lambda self: False)
+    with pytest.raises(RuntimeError, match="GpuKernelRequirement"):
+        _hardware.FP8_QUANTIZER_REQUIREMENT.check()

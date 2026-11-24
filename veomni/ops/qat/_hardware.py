@@ -207,7 +207,9 @@ class Fp8QuantizerRequirement(GpuKernelRequirement):
 
     def check(self) -> None:
         """Raise when the GPU or its selected quantizer package is unavailable."""
-        super().check()
+        if not GpuKernelRequirement.matches(self):
+            supported = ", ".join(platform.describe() for platform in self.platforms)
+            raise RuntimeError(f"GpuKernelRequirement is not satisfied (requires one of: {supported})")
         backend = fp8_quantizer_backend()
         package = "tilelang" if backend == "tilelang" else "triton"
         if not is_package_available(package):

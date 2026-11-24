@@ -177,16 +177,44 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
     def _validate_qat_prerequisites(self) -> None:
         ops = self.ops_config
 
-        def includes_qat(selection) -> bool:
-            return "qat" in (selection.all_impls() if hasattr(selection, "all_impls") else (selection,))
+        def qat_block_sizes(selection) -> set[int]:
+            if not hasattr(selection, "overrides"):
+                return {128} if selection == "qat" else set()
+            states = {(selection.name, selection.kwargs.get("block_size", 128))}
+            for rule in selection.overrides:
+                rule_kwargs = rule.kwargs or {}
+                next_states = set(states)
+                for name, block_size in states:
+                    if rule.name is not None and rule.name != name:
+                        next_states.add((rule.name, rule_kwargs.get("block_size", 128)))
+                    else:
+                        next_states.add(
+                            (
+                                rule.name if rule.name is not None else name,
+                                rule_kwargs.get("block_size", block_size),
+                            )
+                        )
+                states = next_states
+            return {block_size for name, block_size in states if name == "qat"}
 
-        weight_qat = any(
-            includes_qat(selection)
-            for selection in (ops.linear_implementation, ops.gated_mlp_implementation, ops.moe_implementation)
+        qat_blocks = set().union(
+            *(
+                qat_block_sizes(selection)
+                for selection in (ops.linear_implementation, ops.gated_mlp_implementation, ops.moe_implementation)
+            )
         )
-        if not weight_qat:
+        if not qat_blocks:
             return
+        if any(
+            isinstance(block_size, bool)
+            or not isinstance(block_size, int)
+            or block_size <= 0
+            or block_size & (block_size - 1)
+            for block_size in qat_blocks
+        ):
+            raise ValueError(f"DeepSeek-V4 QAT block_size values must be positive powers of two, got {qat_blocks}.")
 
+        moe_qat = bool(qat_block_sizes(ops.moe_implementation))
         quant_config = getattr(self, "quantization_config", None) or {}
         if not isinstance(quant_config, dict):
             quant_config = quant_config.to_dict() if hasattr(quant_config, "to_dict") else vars(quant_config)
@@ -198,13 +226,15 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
                 "DeepSeek-V4 quantization_config.weight_block_size must contain two dimensions, "
                 f"got {raw_weight_block_size!r}."
             )
-        if tuple(raw_weight_block_size) != (128, 128):
+        weight_block_size = tuple(raw_weight_block_size)
+        expected_tiles = {(block_size, block_size) for block_size in qat_blocks}
+        if expected_tiles != {weight_block_size}:
             raise ValueError(
-                "DeepSeek-V4 QAT rows train with 128x128 weight tiles, "
-                f"but quantization_config.weight_block_size is {tuple(raw_weight_block_size)}."
+                f"DeepSeek-V4 QAT rows train with weight tiles {sorted(expected_tiles)}, "
+                f"but quantization_config.weight_block_size is {weight_block_size}."
             )
 
-        if not includes_qat(ops.moe_implementation):
+        if not moe_qat:
             return
         top_level_expert_dtype = getattr(self, "expert_dtype", None)
         metadata_expert_dtype = quant_config.get("expert_dtype")
