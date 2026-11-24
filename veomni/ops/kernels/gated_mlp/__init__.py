@@ -24,7 +24,8 @@ can read the projection weights or has to run the projection modules. See
 ``._module`` for that decision and why it belongs to the row.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, ROCM_GFX942_GFX950, GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...platform import GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
 from .geglu import liger_kernel as geglu_liger
@@ -37,7 +38,7 @@ from .standard import torchao as standard_torchao
 
 _GPU = GpuKernelRequirement()
 _MLU = MluKernelRequirement()
-_QAT_GPU = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS, ROCM_GFX942_GFX950))
+_QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 #: DeepGEMM ships Hopper and Blackwell kernels only; see the ``linear`` family.
 _NVIDIA_SM90_OR_SM100 = GpuKernelRequirement(
     platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=90), NvidiaGpuPlatform(min_cc=100, max_cc=100)),
@@ -80,7 +81,6 @@ register_op(
     description="Blockwise FP8 fake-quantized gated MLP with optional activation clamping",
     wrapper=standard_qat.wrapper,
     requirement=_QAT_GPU,
-    requires=("triton",),
 )
 
 register_op(
