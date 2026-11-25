@@ -97,7 +97,8 @@ class OptimizerConfig:
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
                 "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
                 "in host buffers and streams them to the device in batches, lowering peak device "
-                "memory (type='adamw' only)."
+                "memory (type='adamw' or 'muon'; for 'muon' only the Muon leaves are moved, its "
+                "AdamW leaf is small and stays resident)."
             )
         },
     )
@@ -308,19 +309,19 @@ class OptimizerConfig:
         if self.state_offload not in ("none", "cpu"):
             raise ValueError(f"model.optimizer.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
         if self.state_offload == "cpu":
-            if self.type == "adamw":
-                # YAML resolves an exponent literal without a decimal point
-                # (``8e-1``) to a string, so coerce before the range check (same
-                # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
-                self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
-                if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
-                    raise ValueError(
-                        "model.optimizer.state_offload_device_memory_fraction must be in (0, 1], "
-                        f"got {self.state_offload_device_memory_fraction}"
-                    )
-            else:
+            if self.type not in ("adamw", "muon"):
                 raise ValueError(
-                    f"model.optimizer.state_offload='cpu' is only supported for type='adamw'; got type={self.type!r}."
+                    "model.optimizer.state_offload='cpu' is only supported for type='adamw' "
+                    f"or type='muon'; got type={self.type!r}."
+                )
+            # YAML resolves an exponent literal without a decimal point
+            # (``8e-1``) to a string, so coerce before the range check (same
+            # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
+            self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
+            if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
+                raise ValueError(
+                    "model.optimizer.state_offload_device_memory_fraction must be in (0, 1], "
+                    f"got {self.state_offload_device_memory_fraction}"
                 )
 
 

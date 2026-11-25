@@ -478,5 +478,16 @@
       "-x",
       "tests/optim/test_swap_adamw_device.py"
     ]
+  },
+  {
+    "name": "swap-muon-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_swap_muon.py"
+    ]
   }
 ]

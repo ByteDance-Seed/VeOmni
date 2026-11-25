@@ -31,20 +31,22 @@ Scope (v1)
   parameter group inside a ``MultiOptimizer``. Validated on Ascend NPU + FSDP2.
 * Checkpoint save/load reads and writes the host buffers directly (see
   ``state_dict`` / ``load_state_dict``). Resuming across a changed FSDP/EP
-  mesh (resharding) works through DCP's byte-level planning — an EP=4 → EP=2
+  mesh (resharding) works through DCP's byte-level planning -- an EP=4 -> EP=2
   resume at world 8 replayed steps 11-20 with matching printed loss and
-  grad_norm in manual validation — but is not covered by automated tests.
+  grad_norm in manual validation -- but is not covered by automated tests.
 * The update kernel is ``torch._fused_adamw_`` on CUDA and Ascend NPU, issued
   once per ``(device, dtype)`` bucket inside a param group, within each
   swapped-in batch (torch's own fused path groups the same way). Other backends
   (CPU unit tests, MLU, ...) take the plain elementwise AdamW path, which is
   numerically equivalent.
+
+The swap machinery itself (host buffers, streams, batch budget, deferred free)
+is shared with ``SwapMuon`` and lives in ``host_state.HostStateMixin``.
 """
 
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from typing import Any, Sequence
 
 import torch
@@ -52,41 +54,11 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim.optimizer import Optimizer
 
-from ..utils import logging
-from ..utils.device import (
-    FUSED_ADAMW_DEVICE_TYPES,
-    STREAM_DEVICE_TYPES,
-    create_stream,
-    get_current_stream,
-    get_device_id,
-    get_device_type,
-    get_torch_device,
-    switch_to_specified_stream,
-)
-from ..utils.dtensor_utils import rewrap_dtensor_local
+from ..utils.device import FUSED_ADAMW_DEVICE_TYPES
+from .host_state import HostStateMixin, _to_local
 
 
-logger = logging.get_logger(__name__)
-
-
-def _to_local(tensor: Tensor) -> Tensor:
-    """Return the local shard of a DTensor, or the tensor itself otherwise."""
-    if isinstance(tensor, DTensor):
-        return tensor.to_local()
-    return tensor
-
-
-def _storage_nbytes(tensor: Tensor) -> int:
-    return tensor.untyped_storage().nbytes()
-
-
-# Effectively unlimited budget: used when free device memory cannot be
-# determined, or on CPU where there is no accelerator memory to budget, so all
-# states are swapped in a single batch.
-_INFINITE_BUDGET = 1 << 62
-
-
-class SwapAdamW(Optimizer):
+class SwapAdamW(HostStateMixin, Optimizer):
     """AdamW with host-resident moment states streamed to device in batches.
 
     The optimizer state layout matches ``torch.optim.AdamW``: each parameter owns
@@ -158,44 +130,21 @@ class SwapAdamW(Optimizer):
             decoupled_weight_decay=True,
         )
 
-        self.device_memory_fraction = device_memory_fraction
-        # Resolve the backend before the pinning gate: pinning is only
-        # meaningful when an accelerator backend exists.
-        self._device_type = get_device_type()
-        # Pinned host buffers need an accelerator backend (``async_offload`` gates
-        # pinning the same way); a host with no accelerator cannot serve it.
-        self.pin_memory = bool(pin_memory) and self._device_type != "cpu"
         self.chunk_bytes = int(chunk_bytes)
-
-        # Two copy streams so H2D and D2H overlap instead of serializing on one stream.
-        # Only the backends whose stream/event API has been exercised take this path.
-        self._use_streams = self._device_type in STREAM_DEVICE_TYPES
-        if self._use_streams:
-            self._in_stream: Any | None = create_stream()
-            self._out_stream: Any | None = create_stream()
-        else:
-            self._in_stream = None
-            self._out_stream = None
-
         self._state_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq") + (("max_exp_avg_sq",) if amsgrad else ())
         # ``hasattr`` is always True on modern torch (the op schema is registered
         # on every build), so gate on the backend explicitly: torch ships CUDA and
         # CPU kernels and Ascend NPU registers its own; other backends (e.g. MLU)
         # take the elementwise fallback.
+        self._setup_host_state(device_memory_fraction=device_memory_fraction, pin_memory=pin_memory)
         self._use_fused = self._device_type in FUSED_ADAMW_DEVICE_TYPES and hasattr(torch, "_fused_adamw_")
-        self._host_states: dict[Tensor, dict[str, Tensor]] = {}
-        self._device_states: dict[Tensor, dict[str, Tensor]] = {}
-        self._swap_in_events: dict[Tensor, Any] = {}
-        # Storages with an in-flight D2H on ``_out_stream``; freed only after the stream drains.
-        self._pending_free: list[Tensor] = []
 
         # ``Optimizer.__init__`` routes every group through ``add_param_group``, which
         # builds the state, so the attributes above must exist before it runs.
         super().__init__(params, defaults)
         self._init_states()
 
-    def add_param_group(self, param_group: dict) -> None:  # type: ignore[override]
-        # ``_state_keys`` (and therefore ``_param_bytes``) is fixed at
+    def add_param_group(self, param_group: dict) -> None:  # type: ignore[override]        # ``_state_keys`` (and therefore ``_param_bytes``) is fixed at
         # construction; a group with a different ``amsgrad`` would need a third
         # moment buffer and would make the swap budget under-count.
         if isinstance(param_group, dict):
@@ -211,104 +160,13 @@ class SwapAdamW(Optimizer):
         super().add_param_group(param_group)
         self._init_states()
 
-    # ------------------------------------------------------------------ build
-
-    def _alloc_host_buffer(self, local_shard: Tensor) -> Tensor:
-        """Zero-initialized host buffer for one state shard.
-
-        Page-locked host memory is a finite machine resource: on exhaustion the
-        optimizer degrades to pageable buffers once — the same fallback
-        ``async_offload`` uses — instead of failing the whole run at build time.
-        Backends that cannot pin at all report that differently (``RuntimeError``
-        for a failed allocation, ``NotImplementedError``/``TypeError`` for an
-        unsupported call), so all three fall back here.
-        """
-        shape = tuple(local_shard.shape)
-        try:
-            return torch.zeros(shape, dtype=local_shard.dtype, device="cpu", pin_memory=self.pin_memory)
-        except (RuntimeError, NotImplementedError, TypeError):
-            if not self.pin_memory:
-                raise
-            logger.warning_rank0(
-                "Pinned host allocation for SwapAdamW states failed (page-locked memory "
-                "exhausted?); continuing with pageable host buffers."
-            )
-            self.pin_memory = False
-            return torch.zeros(shape, dtype=local_shard.dtype, device="cpu", pin_memory=False)
-
-    def _init_states(self) -> None:
-        """Migrate every trainable parameter's moment state to host buffers."""
-        # Precompute per-step invariants first: ``_ensure_param_state`` reads the
-        # param-to-group map, and the per-param state sizes never change during
-        # training (they are derived from the parameter, not from its state).
-        self._group_by_param: dict[Tensor, dict[str, Any]] = {}
-        self._param_bytes: dict[Tensor, int] = {}
-        for group in self.param_groups:
-            for p in group["params"]:
-                self._group_by_param[p] = group
-                local_shard = _to_local(p)
-                self._param_bytes[p] = sum(local_shard.numel() * local_shard.element_size() for _ in self._state_keys)
-
-        # Frozen parameters get their state on the first step that sees a
-        # gradient, as stock AdamW does (see ``_ensure_param_state``).
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.requires_grad:
-                    self._ensure_param_state(p, bool(group["amsgrad"]))
-
-    def _ensure_param_state(self, p: Tensor, amsgrad: bool) -> None:
-        """Allocate ``p``'s host/device moment state if it has none yet.
-
-        Stock AdamW creates state when a parameter first receives a gradient, so a
-        parameter that is frozen at construction (and later unfrozen) must get its
-        buffers on that first step, not at construction. Allocation happens once
-        per parameter; when it fires from ``step()`` it briefly materializes one
-        local shard on the device (``empty_like``) and frees that storage again
-        immediately.
-        """
-        if p in self._host_states:
-            return
-
-        host_state: dict[str, Tensor] = {}
-        device_state: dict[str, Tensor] = {}
-        for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-            if key == "max_exp_avg_sq" and not amsgrad:
-                continue
-            # Only shape/dtype/placements are taken from this DTensor; the
-            # zero-filled storage is freed immediately below, so skip the fill.
-            dtensor = torch.empty_like(p)
-            self.state[p][key] = dtensor
-            local_shard = _to_local(dtensor)
-            host_state[key] = self._alloc_host_buffer(local_shard)
-            device_state[key] = local_shard
-            local_shard.untyped_storage().resize_(0)
-
+    def _on_state_created(self, p: Tensor) -> None:
+        # ``step`` is not host-backed: it is a scalar the optimizer owns, exported
+        # as a CPU tensor by ``state_dict`` to match stock AdamW's layout.
         if "step" not in self.state[p]:
             self.state[p]["step"] = 0
-        self._host_states[p] = host_state
-        self._device_states[p] = device_state
 
     # -------------------------------------------------------------- checkpoint
-
-    def _bind_host_states(self) -> None:
-        """Rebind every state holder to its live host buffer for DCP to read.
-
-        The DTensor shells keep their mesh/placements; their local becomes the
-        host buffer, so DCP never materializes state on the accelerator.
-        """
-        for p, host_state in self._host_states.items():
-            for key, host_tensor in host_state.items():
-                holder = self.state[p][key]
-                if isinstance(holder, DTensor):
-                    self.state[p][key] = rewrap_dtensor_local(
-                        host_tensor,
-                        mesh=holder.device_mesh,
-                        placements=holder.placements,
-                        shape=torch.Size(holder.shape),
-                        stride=holder.stride(),
-                    )
-                else:
-                    self.state[p][key] = host_tensor
 
     def state_dict(self):
         """Optimizer state with all values read from host memory (see ``_bind_host_states``).
@@ -406,7 +264,7 @@ class SwapAdamW(Optimizer):
             # The checkpoint carries state for a parameter this optimizer was built
             # with frozen. Stock ``load_state_dict`` restores it regardless of
             # ``requires_grad``, so allocate the host buffers first.
-            self._ensure_param_state(p, bool(self._group_by_param[p]["amsgrad"]))
+            self._ensure_param_state(p)
             host_state = self._host_states[p]
         for key, loaded in value.items():
             if isinstance(loaded, DTensor):
@@ -428,135 +286,7 @@ class SwapAdamW(Optimizer):
                     )
                 host_state[key].copy_(loaded.to(host_state[key].device))
 
-    def swap_all_to_device(self) -> None:
-        """Swap in every parameter's states to the device (used by the tests; DCP save reads host directly)."""
-        self._release_pending_storages()
-        for p, host_state in self._host_states.items():
-            for key, host_tensor in host_state.items():
-                local_shard = self._device_states[p][key]
-                if _storage_nbytes(local_shard) == 0:
-                    local_shard.untyped_storage().resize_(host_tensor.numel() * host_tensor.element_size())
-                local_shard.copy_(host_tensor)
-
-    def swap_all_to_host(self) -> None:
-        """Copy every parameter's states to host and free device storage."""
-        self._release_pending_storages()
-        for p, host_state in self._host_states.items():
-            for key, host_tensor in host_state.items():
-                local_shard = self._device_states[p][key]
-                if _storage_nbytes(local_shard) == 0:
-                    continue
-                host_tensor.copy_(local_shard)
-                local_shard.untyped_storage().resize_(0)
-
     # ------------------------------------------------------------- step pieces
-
-    def _device_free_bytes(self) -> int:
-        """Bytes this process can still allocate on the device.
-
-        Driver-level free (``mem_get_info``) plus the allocator's cached-but-unused
-        blocks (``reserved - allocated``).
-        """
-        device = get_torch_device()
-        try:
-            free, _total = device.mem_get_info()
-            cached = int(device.memory_reserved()) - int(device.memory_allocated())
-            return int(free) + max(cached, 0)
-        except (AttributeError, RuntimeError, NotImplementedError):
-            try:
-                total = int(device.get_device_properties(get_device_id()).total_memory)
-                return total - int(device.memory_allocated())
-            except (AttributeError, RuntimeError, NotImplementedError):
-                pass
-        logger.warning_once("SwapAdamW could not determine free device memory; swapping states in one batch.")
-        return _INFINITE_BUDGET  # pragma: no cover
-
-    def _batch_budget_bytes(self) -> int:
-        """Bytes of moment state swapped in per batch.
-
-        Only the moment states are budgeted: gradients and the elementwise path's
-        per-parameter temporaries (the negated grad for ``maximize``, ``denom``)
-        still need headroom, so keep ``device_memory_fraction`` below 1.0.
-        """
-        if self._device_type == "cpu":
-            return _INFINITE_BUDGET
-        return max(int(self._device_free_bytes() * self.device_memory_fraction), 0)
-
-    def _release_pending_storages(self) -> None:
-        """Release device storages whose host copies have finished."""
-        if not self._pending_free:
-            return
-        if self._use_streams:
-            self._out_stream.synchronize()
-        for local_shard in self._pending_free:
-            if _storage_nbytes(local_shard) != 0:
-                local_shard.untyped_storage().resize_(0)
-        self._pending_free.clear()
-
-    def _swap_in_param(self, p: Tensor) -> None:
-        """Copy ``p``'s states from host to device (caller owns the stream context)."""
-        host_state = self._host_states[p]
-        for key, host_tensor in host_state.items():
-            local_shard = self._device_states[p][key]
-            if _storage_nbytes(local_shard) == 0:
-                local_shard.untyped_storage().resize_(host_tensor.numel() * host_tensor.element_size())
-            local_shard.copy_(host_tensor, non_blocking=self._use_streams)
-        if self._use_streams:
-            self._swap_in_events[p] = get_current_stream().record_event()
-
-    def _swap_out_param(self, p: Tensor) -> None:
-        """Queue a device->host copy and defer the storage free (caller owns the stream)."""
-        for key, host_tensor in self._host_states[p].items():
-            local_shard = self._device_states[p][key]
-            if _storage_nbytes(local_shard) == 0:
-                continue
-            host_tensor.copy_(local_shard, non_blocking=self._use_streams)
-            self._pending_free.append(local_shard)
-
-    def _swap_out_param_on_out_stream(self, p: Tensor) -> None:
-        """Swap ``p`` back to host on the out stream, after the compute stream is done."""
-        if not self._use_streams:
-            self._swap_out_param(p)
-            return
-        compute_stream = get_current_stream()
-        with switch_to_specified_stream(self._out_stream):
-            get_current_stream().wait_stream(compute_stream)
-            self._swap_out_param(p)
-
-    def _wait_swapped_in(self, p: Tensor) -> None:
-        event = self._swap_in_events.pop(p, None)
-        if event is not None:
-            get_current_stream().wait_event(event)
-
-    def _swap_in_batch(self, params: Sequence[Tensor], index: int) -> int:
-        """Swap ``params[index:]`` in to the device up to the memory budget.
-
-        Returns the exclusive end index of the swapped-in range. The caller
-        updates exactly those parameters and swaps them back out before asking
-        for the next batch, so peak device state stays bounded by the budget.
-        """
-        self._release_pending_storages()
-        stream_context = switch_to_specified_stream(self._in_stream) if self._use_streams else nullcontext()
-        bytes_moved = 0
-        budget = self._batch_budget_bytes()
-        with stream_context:
-            while index < len(params):
-                param_bytes = self._param_bytes[params[index]]
-                if bytes_moved != 0 and bytes_moved + param_bytes > budget:
-                    break
-                # bytes_moved == 0 marks the batch's first parameter: it must
-                # fit within the budget or the batch cannot start at all. Empty
-                # shards (uneven EP/FSDP sharding) move zero bytes and leave
-                # this check armed for the next real parameter.
-                if bytes_moved == 0 and param_bytes > budget:
-                    raise RuntimeError(
-                        "SwapAdamW could not fit any optimizer state on device. "
-                        "Increase model.optimizer.state_offload_device_memory_fraction or reduce the parameter size."
-                    )
-                self._swap_in_param(params[index])
-                bytes_moved += param_bytes
-                index += 1
-        return index
 
     def _bump_step(self, p: Tensor) -> int:
         step = int(self.state[p]["step"]) + 1
@@ -671,7 +401,7 @@ class SwapAdamW(Optimizer):
                 raise RuntimeError("SwapAdamW does not support sparse gradients")
             # A parameter frozen at construction (or added that way) has no state
             # yet; create it here, as stock AdamW does on the first gradient.
-            self._ensure_param_state(param, bool(self._group_by_param[param]["amsgrad"]))
+            self._ensure_param_state(param)
             active.append(param)
 
         index = 0

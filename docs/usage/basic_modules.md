@@ -385,10 +385,21 @@ model = build_parallelize_model(
 | `anyprecision_adamw` | Mixed-precision AdamW (Llama-recipes' AnyPrecisionAdamW). |
 | `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases, norms, and 2D matrices that route, mix or gate rather than transform features (MoE router gates, mHC stream mixing, the DSA indexer's `weights_proj`, compressor `gate_proj`) — see `_DEFAULT_ADAMW_NAME_PATTERNS` in `veomni/optim/muon.py`. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
 
-`model.optimizer.state_offload: cpu` (with `type: adamw`) keeps the AdamW moment
-states in host buffers — pinned by default, pageable when `state_offload_pin_memory`
-is `false` or a pinned allocation fails — and streams them to the device in
-batches, lowering peak device memory.
+`model.optimizer.state_offload: cpu` (with `type: adamw` or `type: muon`) keeps the
+optimizer states in host buffers — pinned by default, pageable when
+`state_offload_pin_memory` is `false` or a pinned allocation fails — and streams
+them to the device in batches, lowering peak device memory.
+
+For `type: muon`, only the Muon leaves of the resulting `MultiOptimizer` offload
+their state: they stream their `momentum_buffer` (1x the parameter bytes). The
+AdamW leaf keeps stock `AdamW` and stays resident — it only owns the embedding,
+lm_head, norms and a few gate matrices, a small fraction of the parameters, so
+host-state plumbing there would cost a round-trip for little memory gain. The
+split, the parameter groups, the all-to-all bucketing and
+the update math are unchanged, so the numerics match a resident Muon run. The
+batch budget subtracts Newton–Schulz and all-to-all temporaries, which makes a
+`state_offload_device_memory_fraction` of about `0.5` the practical choice (the
+AdamW default of `0.8` assumes no such temporaries).
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 

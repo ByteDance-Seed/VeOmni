@@ -447,8 +447,9 @@ def _build_state_offload_optimizer(
 
     ``model.optimizer.state_offload='cpu'`` is a placement choice, not an algorithm: the
     algorithm dispatch lives here, so a new offloadable algorithm is one branch
-    rather than one helper per algorithm. Muon will add its own ``elif`` (its
-    AdamW leaf is what carries host state today).
+    rather than one helper per algorithm. Muon never reaches this helper: it is a
+    multi-optimizer, so ``_build_muon_with_adamw`` builds ``SwapMuon`` for its Muon
+    leaves itself (its AdamW leaf stays resident).
     """
     if optimizer_type == "adamw":
         from .swap_adamw import SwapAdamW
@@ -466,7 +467,8 @@ def _build_state_offload_optimizer(
         )
     else:
         raise ValueError(
-            f"model.optimizer.state_offload='cpu' is only supported for type='adamw'; got type={optimizer_type!r}."
+            "model.optimizer.state_offload='cpu' is only supported for type='adamw' or "
+            f"type='muon'; got type={optimizer_type!r}."
         )
 
 
@@ -519,6 +521,7 @@ def build_optimizer(
             no_decay_modules=no_decay_modules,
             no_decay_params=no_decay_params,
             muon_kwargs=muon_kwargs,
+            optimizer_config=optimizer_config,
         )
 
     if param_groups is not None:
@@ -648,11 +651,19 @@ def _build_muon_with_adamw(
     no_decay_modules: Optional[List[str]],
     no_decay_params: Optional[List[str]],
     muon_kwargs: Optional[Dict[str, Any]],
+    optimizer_config: Optional["OptimizerConfig"] = None,
 ) -> "MultiOptimizer":
     """Build a Muon (2D/3D hidden weights) + AdamW (everything else) MultiOptimizer.
 
     ExtraParallel params are split into separate sub-optimizers so DCP state
     dict keys and grad-clipping metadata stay keyed by mesh.
+
+    ``optimizer_config.state_offload='cpu'`` swaps the Muon leaves for ``SwapMuon``.
+    The AdamW leaf keeps stock ``AdamW`` and stays resident: it only owns the
+    embedding, lm_head, norms and a few 2D gate/mix matrices, a small fraction of
+    the parameters, so host-state plumbing there costs a round-trip for little
+    device-memory gain. The split, the param groups and the
+    multi-optimizer layout are identical either way.
     """
     muon_kwargs = dict(muon_kwargs or {})
     # Summary-only keys; not DistributedMuon ctor args.
@@ -775,9 +786,13 @@ def _build_muon_with_adamw(
                 f"muon_non_extra_parallel={len(muon_non_para)}, adamw_non_extra_parallel={len(adamw_non_para)}"
             )
 
+    state_offload = optimizer_config is not None and optimizer_config.state_offload == "cpu"
+    offload_fraction = 0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
+    offload_pin_memory = True if optimizer_config is None else optimizer_config.state_offload_pin_memory
+
     def _make_muon(params: List[torch.nn.Parameter]) -> DistributedMuon:
-        return DistributedMuon(
-            _muon_param_groups(params, head_blocks_by_param),
+        groups = _muon_param_groups(params, head_blocks_by_param)
+        muon_ctor_kwargs = dict(
             lr=muon_kwargs.get("lr", 2e-2),
             weight_decay=muon_kwargs.get("weight_decay", 0.0),
             momentum=muon_kwargs.get("momentum", 0.95),
@@ -790,9 +805,23 @@ def _build_muon_with_adamw(
             gram_ns_reset_iterations=muon_kwargs.get("gram_ns_reset_iterations", (2,)),
             expert_ns_max_experts=muon_kwargs.get("expert_ns_max_experts", -1),
         )
+        if state_offload:
+            from .swap_muon import SwapMuon
+
+            return SwapMuon(
+                groups,
+                device_memory_fraction=offload_fraction,
+                pin_memory=offload_pin_memory,
+                **muon_ctor_kwargs,
+            )
+        return DistributedMuon(groups, **muon_ctor_kwargs)
 
     def _make_adamw(params: List[torch.nn.Parameter]) -> AdamW:
         groups = _make_param_groups_for_subset(model, params, weight_decay, no_decay_modules, no_decay_params)
+        # ``state_offload='cpu'`` moves only the Muon leaves. The AdamW leaf owns the
+        # embedding / lm_head / norms and a few gate matrices -- small next to the
+        # Muon weights -- so its moment states stay resident instead of paying a
+        # host round-trip for a small memory win.
         foreach = not fused
         return AdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=fused, foreach=foreach)
 
@@ -945,9 +974,10 @@ def build_extra_parallel_fsdp2_optimizer(
             model, non_extra_parallel_params, weight_decay, no_decay_modules, no_decay_params
         )
 
-    # Each SwapAdamW leaf owns its own swap stream: the MultiOptimizer steps its
-    # leaves serially and every leaf drains its stream at the end of its own
-    # ``step``, so there is no cross-leaf copy to serialize.
+    # A host-state leaf (``SwapMuon`` under ``state_offload='cpu'``) owns its own
+    # swap stream: the MultiOptimizer steps its leaves serially and every leaf
+    # drains its stream at the end of its own ``step``, so there is no cross-leaf
+    # copy to serialize.
 
     def _build(groups: Sequence[Dict[str, Any]]) -> Optimizer:
         if optimizer_config is not None and optimizer_config.state_offload == "cpu":

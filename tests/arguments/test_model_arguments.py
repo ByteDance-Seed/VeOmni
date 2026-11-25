@@ -54,14 +54,14 @@ def test_state_offload_device_memory_fraction_is_coerced_and_ranged():
         OptimizerConfig(state_offload="cpu", state_offload_device_memory_fraction=1.5)
 
 
-def test_state_offload_rejects_non_adamw_types_and_unknown_values():
+def test_state_offload_accepts_adamw_and_muon_and_rejects_other_types():
     # The literal is not enforced for YAML values, so the constructor validates
     # it; otherwise a typo would silently fall back to the stock AdamW path.
     with pytest.raises(ValueError, match="must be 'none' or 'cpu'"):
         OptimizerConfig(state_offload="gpu")
-    with pytest.raises(ValueError, match="only supported for type='adamw'"):
-        OptimizerConfig(type="muon", state_offload="cpu")
-    with pytest.raises(ValueError, match="only supported for type='adamw'"):
+    # Muon builds a MultiOptimizer whose leaves each offload their own state.
+    assert OptimizerConfig(type="muon", state_offload="cpu").state_offload == "cpu"
+    with pytest.raises(ValueError, match="only supported for type='adamw' or type='muon'"):
         OptimizerConfig(type="anyprecision_adamw", state_offload="cpu")
 
 
