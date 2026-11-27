@@ -30,6 +30,12 @@ class TestTextTrainer(TextTrainer):
             from hyper_parallel import HSDPModule
 
             assert isinstance(self.base.model.model, HSDPModule)
+        if args.model.accelerator.fsdp_config.fsdp_mode == "turbo_fsdp2":
+            from fsdp_turbo.integration.veomni.adapter import _ADAPTER
+            from torch.distributed.fsdp import FSDPModule
+
+            assert isinstance(self.base.model.model, FSDPModule)
+            assert _ADAPTER.is_patched
         if args.model.optimizer.type == "hyper_muon":
             from hyper_parallel.core.optimizer.muon import Muon
 

@@ -25,7 +25,7 @@ model:
     ulysses_size: 1
     ep_size: 1
     fsdp_config:
-      fsdp_mode: fsdp2           # fsdp2 | ddp | hyper_fsdp2
+      fsdp_mode: fsdp2           # fsdp2 | ddp | hyper_fsdp2 | turbo_fsdp2
       mixed_precision:
         enable: true
 data:
@@ -57,6 +57,8 @@ train:
 - **`model` (`ModelArguments`, `VLMMModelArguments`, `DiTModelArguments`)**: `model_path`, `config_path`, `tokenizer_path`, `chat_template`, `ops_implementation` ([Op Selection](ops.md)), `lora_config`, `optimizer` (`OptimizerConfig`: `adamw`, `adafactor` via `DistributedAdafactor`, `anyprecision_adamw`, `muon`, `hyper_muon`; `state_offload: cpu` streams `adamw` and `muon` optimizer state from host buffers in free-memory-budgeted batches controlled by `state_offload_device_memory_fraction` and `state_offload_pin_memory`), and `accelerator` (`AcceleratorConfig`: `fsdp_config`, `offload_config`, `gradient_checkpointing`, `torch_compile`, `ulysses_size`, `ep_size`, `extra_parallel_names`).
 - **`data` (`DataArguments`, plus subclasses `VLMMDataArguments` in `veomni/trainer/vlm_trainer.py` and `DiTDataArguments` in `veomni/trainer/dit_trainer.py`)**: `train_path`, `eval_path`, `data_type`, `source_name`, `max_seq_len`, `dyn_bsz_buffer_size`, `dataloader` (`num_workers`, `prefetch_factor`), and dataset transforms; `VLMMDataArguments` and `DiTDataArguments` additionally define `mm_configs` (rejected on base text `DataArguments`). SeedOmni jobs use standalone `OmniDataArguments` (`veomni/arguments/omni_arguments_types.py`: `train_path`, `data_type: seedomni | seedomni_cached`, `source_name`, `max_seq_len`, `dataloader`, `mm_configs`; no `eval_path`).
 - **`train` (`TrainingArguments`)**: `global_batch_size`, `micro_batch_size`, `num_train_epochs`, `max_steps`, `dyn_bsz`, `dyn_bsz_count_mode`, `enable_full_determinism`, `seed`, `checkpoint` (`CheckpointConfig`), `profile` (`ProfileConfig`), `wandb` (`WandbConfig`), and `eval` settings.
+
+Text and VLM trainers accept `turbo_fsdp2` with `init_device: meta`. Configure prefetch depth and MoE scheduling under `model.accelerator.fsdp_config.fsdp_turbo`. See [FSDPTurbo](../key_features/fsdp_turbo.md) for the supported settings and defaults.
 
 ### Reproducibility
 
