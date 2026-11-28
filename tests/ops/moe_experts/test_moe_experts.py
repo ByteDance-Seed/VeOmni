@@ -855,6 +855,90 @@ def test_triton_weighted_gather_matches_unfused_forward_and_backward(
         assert_close_with_error("moe_weighted_gather_backward.dw", actual_dw, expected_dw, atol=2e-2, rtol=2e-2)
 
 
+def _eager_weighted_gather_oracle(
+    fc2_output: Tensor,
+    weights: Tensor,
+    scatter_index: Tensor,
+    grad_output: Tensor,
+    *,
+    need_weights_grad: bool = True,
+) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Compute weighted-gather output and gradients via pure PyTorch indexing."""
+    gathered = fc2_output[scatter_index]
+    expected_out = (gathered * weights.unsqueeze(-1)).float().sum(dim=1).to(fc2_output.dtype)
+    expected_dx = torch.empty_like(fc2_output)
+    expected_dx[scatter_index.reshape(-1)] = (grad_output.unsqueeze(1) * weights.unsqueeze(-1)).reshape(
+        -1, fc2_output.shape[1]
+    )
+    expected_dw = (
+        (gathered * grad_output.unsqueeze(1)).float().sum(dim=-1).to(fc2_output.dtype) if need_weights_grad else None
+    )
+    return expected_out, expected_dx, expected_dw
+
+
+def test_triton_weighted_gather_matches_independent_torch_oracle():
+    """Verify weighted gather against an independent Torch oracle and flat routing weights."""
+    require_nvidia_cuda("triton")
+    from veomni.ops.kernels.moe_experts.shared.dispatch import (
+        moe_weighted_gather,
+        moe_weighted_gather_backward,
+    )
+
+    torch.manual_seed(314)
+    tokens, hidden, topk = 4, 19, 3
+    dtype = torch.bfloat16
+    # Non-identity permutation without calling compute_expert_scatter_index.
+    scatter_index = torch.tensor(
+        [[7, 2, 11], [0, 9, 4], [10, 5, 1], [3, 8, 6]],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    fc2_output = 0.25 * torch.randn(tokens * topk, hidden, device="cuda", dtype=dtype)
+    weights = torch.linspace(0.1, 1.2, tokens * topk, device="cuda", dtype=dtype).reshape(tokens, topk)
+    grad_output = (
+        0.25
+        * torch.randn(tokens, hidden, device="cuda", dtype=dtype)
+        * (torch.arange(1, tokens + 1, device="cuda", dtype=dtype).unsqueeze(-1))
+    )
+
+    out = moe_weighted_gather(fc2_output, weights, scatter_index)
+    for need_weights_grad in (True, False):
+        expected_out, expected_dx, expected_dw = _eager_weighted_gather_oracle(
+            fc2_output, weights, scatter_index, grad_output, need_weights_grad=need_weights_grad
+        )
+        dx, dw = moe_weighted_gather_backward(
+            grad_output, fc2_output, weights, scatter_index, need_weights_grad=need_weights_grad
+        )
+        torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+        torch.testing.assert_close(dx, expected_dx, rtol=0, atol=0)
+        if not need_weights_grad:
+            assert dw is None
+        else:
+            torch.testing.assert_close(dw, expected_dw, rtol=1e-2, atol=1e-2)
+
+    # Also verify registered fused_triton wrappers accept flat (tokens * topk,) weights.
+    fused = resolve_op("moe_experts", "standard", "fused_triton").wrapper
+    experts, intermediate = 6, 32
+    x = 0.25 * torch.randn(tokens, hidden, device="cuda", dtype=dtype)
+    gate, routes = _route(tokens, experts, topk, "cuda", dtype)
+    w1_1 = 0.2 * torch.randn(experts, intermediate, hidden, device="cuda", dtype=dtype)
+    w1_2 = 0.2 * torch.randn(experts, intermediate, hidden, device="cuda", dtype=dtype)
+    w1_merged = torch.cat([w1_1, w1_2], dim=1).contiguous()
+    w2 = 0.1 * torch.randn(experts, hidden, intermediate, device="cuda", dtype=dtype)
+    empty = _empty("cuda", dtype)
+
+    for layout in ("split", "merged"):
+        g_2d = gate.detach().clone().requires_grad_(True)
+        g_1d = gate.reshape(-1).detach().clone().requires_grad_(True)
+        w_args_2d = (empty, empty, w2, w1_merged) if layout == "merged" else (w1_1, w1_2, w2, empty)
+        out_2d = fused(x, g_2d, routes, *w_args_2d, num_experts=experts)
+        out_1d = fused(x, g_1d, routes, *w_args_2d, num_experts=experts)
+        torch.testing.assert_close(out_1d, out_2d, rtol=0, atol=0)
+        (grad_2d,) = torch.autograd.grad(out_2d.float().sum(), (g_2d,))
+        (grad_1d,) = torch.autograd.grad(out_1d.float().sum(), (g_1d,))
+        torch.testing.assert_close(grad_1d.reshape(g_2d.shape), grad_2d, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("need_weights_grad", [True, False])
 def test_triton_weighted_gather_empty_tokens_and_non_nvidia_fallback(monkeypatch, need_weights_grad: bool):
     """Verify empty-token early exits and the non-NVIDIA unfused fallback path."""
@@ -895,6 +979,49 @@ def test_triton_weighted_gather_empty_tokens_and_non_nvidia_fallback(monkeypatch
         assert fb_dw is None
     else:
         torch.testing.assert_close(fb_dw, ref_dw, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("need_weights_grad", [True, False])
+def test_triton_weighted_gather_non_nvidia_device_fallback(need_weights_grad: bool):
+    """Run weighted-gather fallback unpatched on real ROCm/MLU hardware vs an eager oracle."""
+    from veomni.utils.device import get_device_type, is_moe_kernel_supported, is_nvidia_cuda_device
+
+    device_type = get_device_type()
+    if not is_moe_kernel_supported(device_type) or is_nvidia_cuda_device(device_type):
+        pytest.skip("requires a non-NVIDIA Triton MoE backend (ROCm or MLU)")
+    pytest.importorskip("triton")
+
+    from veomni.ops.kernels.moe_experts.shared.dispatch import (
+        moe_weighted_gather,
+        moe_weighted_gather_backward,
+    )
+
+    torch.manual_seed(177)
+    device = torch.device(device_type)
+    tokens, hidden, topk = 4, 19, 3
+    dtype = torch.bfloat16
+    scatter_index = torch.tensor(
+        [[7, 2, 11], [0, 9, 4], [10, 5, 1], [3, 8, 6]],
+        device=device,
+        dtype=torch.int64,
+    )
+    fc2 = 0.25 * torch.randn(tokens * topk, hidden, device=device, dtype=dtype)
+    weights = torch.linspace(0.1, 1.2, tokens * topk, device=device, dtype=dtype).reshape(tokens, topk)
+    grad_out = 0.25 * torch.randn(tokens, hidden, device=device, dtype=dtype)
+
+    expected_out, expected_dx, expected_dw = _eager_weighted_gather_oracle(
+        fc2, weights, scatter_index, grad_out, need_weights_grad=need_weights_grad
+    )
+    actual_out = moe_weighted_gather(fc2, weights, scatter_index)
+    actual_dx, actual_dw = moe_weighted_gather_backward(
+        grad_out, fc2, weights, scatter_index, need_weights_grad=need_weights_grad
+    )
+    torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+    torch.testing.assert_close(actual_dx, expected_dx, rtol=0, atol=0)
+    if not need_weights_grad:
+        assert actual_dw is None
+    else:
+        torch.testing.assert_close(actual_dw, expected_dw, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

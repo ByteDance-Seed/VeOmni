@@ -680,6 +680,7 @@ def group_gemm_fused_moe_forward(
                 activation,
             )
     else:
+        routing_weights = routing_weights.reshape(selected_experts.shape)
         if fc1_1_2_weight is not None:
             if fc1_1_weight is not None or fc1_2_weight is not None:
                 raise ValueError("Provide either split fc1 weights or merged fc1_1_2_weight, not both.")
