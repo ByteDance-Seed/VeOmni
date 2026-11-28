@@ -12,13 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton dispatch primitives: expert histogram, gather, and scatter."""
+"""Triton dispatch primitives: expert histogram, gather, weighted gather, and scatter."""
 
 import torch
 import triton
 import triton.language as tl
 
-from .....utils.device import get_torch_device, is_moe_kernel_supported
+from .....utils.device import get_torch_device, is_moe_kernel_supported, is_nvidia_cuda_device
+
+
+_DTYPE_TO_TL = {
+    torch.bfloat16: tl.bfloat16,
+    torch.float16: tl.float16,
+    torch.float32: tl.float32,
+}
 
 
 @triton.jit
@@ -357,3 +364,278 @@ def moe_scatter(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
         )
 
     return out
+
+
+@triton.heuristics(
+    values={
+        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
+        "STRIDE_XN_IS_1": lambda args: args["STRIDE_XN"] == 1,
+    }
+)
+@triton.jit
+def _moe_weighted_gather_kernel(
+    X,
+    W,
+    Y,
+    index,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    STRIDE_XM,
+    STRIDE_XN,
+    STRIDE_WM,
+    STRIDE_WN,
+    STRIDE_OM,
+    STRIDE_IM,
+    STRIDE_IN,
+    PRODUCT_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    N_ALIGNED: tl.constexpr,
+    STRIDE_XN_IS_1: tl.constexpr,
+):
+    """Gather top-k scattered rows, multiply by routing weights, and sum in FP32."""
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    block_idx = tl.program_id(axis=1).to(tl.int64)
+    n = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_offset_x = n if STRIDE_XN_IS_1 else n * STRIDE_XN
+
+    y = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for i in tl.static_range(TOPK):
+        x_index = tl.load(index + pid_m * STRIDE_IM + i * STRIDE_IN).to(tl.int64)
+        w = tl.load(W + pid_m * STRIDE_WM + i * STRIDE_WN).to(tl.float32)
+        x = load_with_pred_1d(
+            X + x_index * STRIDE_XM + n_offset_x,
+            N_ALIGNED,
+            mask=n < N,
+            other=0,
+        ).to(tl.float32)
+        y += (x * w).to(PRODUCT_DTYPE).to(tl.float32)
+
+    out_ptrs = Y + pid_m * STRIDE_OM + n
+    store_with_pred_1d(out_ptrs, y.to(OUT_DTYPE), N_ALIGNED, mask=n < N)
+
+
+def moe_weighted_gather(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    index: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Gather top-k scattered rows, apply routing weights, and reduce per token.
+
+    Preserves the staged product rounding of ``x * scattered_weights`` followed
+    by FP32 accumulation across top-k slots without materializing a
+    ``[tokens * topk, hidden]`` intermediate tensor on NVIDIA CUDA. Non-NVIDIA
+    backends (ROCm, MLU) retain the unfused ``moe_gather`` fallback.
+    """
+    assert (
+        is_moe_kernel_supported(x.device)
+        and is_moe_kernel_supported(weights.device)
+        and is_moe_kernel_supported(index.device)
+    )
+    assert x.ndim == 2 and weights.ndim == 2 and index.ndim == 2
+    assert weights.shape == index.shape
+    M, topk = index.shape
+    assert x.shape[0] == M * topk
+    N = x.shape[1]
+    assert x.device == weights.device == index.device
+    assert x.dtype in _DTYPE_TO_TL and weights.dtype in _DTYPE_TO_TL
+
+    product_dtype = torch.promote_types(x.dtype, weights.dtype)
+    out_dtype = out_dtype or product_dtype
+    assert out_dtype in _DTYPE_TO_TL
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=out_dtype, device=x.device)
+
+    if not is_nvidia_cuda_device(x.device):
+        reshaped_weights = weights.reshape(-1, 1)
+        scattered_weights = torch.empty_like(reshaped_weights)
+        scattered_weights[index.flatten()] = reshaped_weights
+        return moe_gather(x * scattered_weights, index, out_dtype=out_dtype)
+
+    out = torch.empty((M, N), dtype=out_dtype, device=x.device)
+    grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
+    with get_torch_device().device(x.device):
+        _moe_weighted_gather_kernel[grid](
+            x,
+            weights,
+            out,
+            index,
+            N=N,
+            TOPK=topk,
+            STRIDE_XM=x.stride(0),
+            STRIDE_XN=x.stride(1),
+            STRIDE_WM=weights.stride(0),
+            STRIDE_WN=weights.stride(1),
+            STRIDE_OM=out.stride(0),
+            STRIDE_IM=index.stride(0),
+            STRIDE_IN=index.stride(1),
+            PRODUCT_DTYPE=_DTYPE_TO_TL[product_dtype],
+            OUT_DTYPE=_DTYPE_TO_TL[out_dtype],
+            BLOCK_N=1024,
+            enable_fp_fusion=False,
+        )
+
+    return out
+
+
+@triton.heuristics(
+    values={
+        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
+        "DY_STRIDE_N_IS_1": lambda args: args["STRIDE_DYN"] == 1,
+        "X_STRIDE_N_IS_1": lambda args: args["STRIDE_XN"] == 1,
+    }
+)
+@triton.jit
+def _moe_weighted_gather_backward_kernel(
+    DY,
+    X,
+    W,
+    index,
+    DX,
+    DW,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    STRIDE_DYM,
+    STRIDE_DYN,
+    STRIDE_XM,
+    STRIDE_XN,
+    STRIDE_WM,
+    STRIDE_WN,
+    STRIDE_IM,
+    STRIDE_IN,
+    STRIDE_DXM,
+    STRIDE_DWM,
+    STRIDE_DWN,
+    GRAD_X_DTYPE: tl.constexpr,
+    PROD_W_DTYPE: tl.constexpr,
+    NEED_W: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    N_ALIGNED: tl.constexpr,
+    DY_STRIDE_N_IS_1: tl.constexpr,
+    X_STRIDE_N_IS_1: tl.constexpr,
+):
+    """Compute scattered ``grad_fc2_output`` and ``grad_gate_weights`` in one pass."""
+    pid = tl.program_id(axis=0).to(tl.int64)
+    pid_m = pid // TOPK
+    pid_k = pid % TOPK
+
+    row = tl.load(index + pid_m * STRIDE_IM + pid_k * STRIDE_IN).to(tl.int64)
+    w = tl.load(W + pid_m * STRIDE_WM + pid_k * STRIDE_WN).to(tl.float32)
+
+    dy_row_ptr = DY + pid_m * STRIDE_DYM
+    x_row_ptr = X + row * STRIDE_XM
+    dx_row_ptr = DX + row * STRIDE_DXM
+
+    dw_acc = tl.zeros((), dtype=tl.float32)
+    for col_start in tl.range(0, N, BLOCK_N):
+        cols = col_start + tl.arange(0, BLOCK_N)
+        mask = cols < N
+        dy_col_off = cols if DY_STRIDE_N_IS_1 else cols.to(tl.int64) * STRIDE_DYN
+        g = load_with_pred_1d(dy_row_ptr + dy_col_off, N_ALIGNED, mask=mask, other=0).to(tl.float32)
+        store_with_pred_1d(dx_row_ptr + cols, (g * w).to(GRAD_X_DTYPE), N_ALIGNED, mask=mask)
+
+        if NEED_W:
+            x_col_off = cols if X_STRIDE_N_IS_1 else cols.to(tl.int64) * STRIDE_XN
+            x = load_with_pred_1d(x_row_ptr + x_col_off, N_ALIGNED, mask=mask, other=0).to(tl.float32)
+            prod = (x * g).to(PROD_W_DTYPE).to(tl.float32)
+            if not N_ALIGNED:
+                prod = tl.where(mask, prod, 0.0)
+            dw_acc += tl.sum(prod, axis=0)
+
+    if NEED_W:
+        tl.store(DW + pid_m * STRIDE_DWM + pid_k * STRIDE_DWN, dw_acc.to(PROD_W_DTYPE))
+
+
+def moe_weighted_gather_backward(
+    grad_output: torch.Tensor,
+    fc2_output: torch.Tensor,
+    weights: torch.Tensor,
+    index: torch.Tensor,
+    *,
+    need_weights_grad: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused backward for :func:`moe_weighted_gather`.
+
+    Produces ``grad_fc2_output`` and optionally ``grad_gate_weights`` directly
+    from ``grad_output`` without materializing an intermediate unweighted
+    ``[tokens * topk, hidden]`` scattered gradient buffer on NVIDIA CUDA.
+    Non-NVIDIA backends (ROCm, MLU) retain the unfused ``moe_scatter`` fallback.
+    """
+    assert (
+        is_moe_kernel_supported(grad_output.device)
+        and is_moe_kernel_supported(fc2_output.device)
+        and is_moe_kernel_supported(weights.device)
+        and is_moe_kernel_supported(index.device)
+    )
+    assert grad_output.ndim == 2 and fc2_output.ndim == 2
+    assert weights.ndim == 2 and index.ndim == 2
+    assert weights.shape == index.shape
+    M, topk = index.shape
+    N = grad_output.shape[1]
+    assert grad_output.shape[0] == M and fc2_output.shape == (M * topk, N)
+    assert grad_output.device == fc2_output.device == weights.device == index.device
+    assert grad_output.dtype in _DTYPE_TO_TL and fc2_output.dtype in _DTYPE_TO_TL and weights.dtype in _DTYPE_TO_TL
+
+    grad_fc2_dtype = torch.promote_types(grad_output.dtype, weights.dtype)
+    prod_w_dtype = torch.promote_types(fc2_output.dtype, grad_output.dtype)
+    if M == 0:
+        grad_fc2 = torch.empty((0, N), dtype=grad_fc2_dtype, device=grad_output.device)
+        grad_weights = (
+            torch.empty((0, topk), dtype=prod_w_dtype, device=grad_output.device) if need_weights_grad else None
+        )
+        return grad_fc2, grad_weights
+    if N == 0:
+        grad_fc2 = torch.empty((M * topk, 0), dtype=grad_fc2_dtype, device=grad_output.device)
+        grad_weights = (
+            torch.zeros((M, topk), dtype=prod_w_dtype, device=grad_output.device) if need_weights_grad else None
+        )
+        return grad_fc2, grad_weights
+
+    if not is_nvidia_cuda_device(grad_output.device):
+        reshaped_weights = weights.reshape(-1, 1)
+        scattered_weights = torch.empty_like(reshaped_weights)
+        scattered_weights[index.flatten()] = reshaped_weights
+        grad_unweighted = moe_scatter(grad_output, index)
+        grad_fc2 = grad_unweighted * scattered_weights
+        grad_weights = (
+            torch.sum(fc2_output * grad_unweighted, dim=-1)[index.flatten()].reshape(weights.shape)
+            if need_weights_grad
+            else None
+        )
+        return grad_fc2, grad_weights
+
+    grad_fc2 = torch.empty((M * topk, N), dtype=grad_fc2_dtype, device=grad_output.device)
+    grad_weights = torch.empty((M, topk), dtype=prod_w_dtype, device=grad_output.device) if need_weights_grad else None
+    block_n = min(1024, max(128, triton.next_power_of_2(N)))
+    num_warps = 4 if block_n <= 512 else 8
+    with get_torch_device().device(grad_output.device):
+        _moe_weighted_gather_backward_kernel[(M * topk,)](
+            grad_output,
+            fc2_output,
+            weights,
+            index,
+            grad_fc2,
+            grad_weights if grad_weights is not None else weights,
+            N=N,
+            TOPK=topk,
+            STRIDE_DYM=grad_output.stride(0),
+            STRIDE_DYN=grad_output.stride(1),
+            STRIDE_XM=fc2_output.stride(0),
+            STRIDE_XN=fc2_output.stride(1),
+            STRIDE_WM=weights.stride(0),
+            STRIDE_WN=weights.stride(1),
+            STRIDE_IM=index.stride(0),
+            STRIDE_IN=index.stride(1),
+            STRIDE_DXM=grad_fc2.stride(0),
+            STRIDE_DWM=grad_weights.stride(0) if grad_weights is not None else 0,
+            STRIDE_DWN=grad_weights.stride(1) if grad_weights is not None else 0,
+            GRAD_X_DTYPE=_DTYPE_TO_TL[grad_fc2_dtype],
+            PROD_W_DTYPE=_DTYPE_TO_TL[prod_w_dtype],
+            NEED_W=need_weights_grad,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
+            enable_fp_fusion=False,
+        )
+
+    return grad_fc2, grad_weights

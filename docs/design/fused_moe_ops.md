@@ -32,6 +32,29 @@ not modify the FC1 inputs.
 Routing weights remain applied after FC2. ROCm and MLU retain their ATen
 activation inside `merged_swiglu_forward`.
 
+## Fused weighted gather (non-EP)
+
+Both `TritonFusedMoeExpertFunction` and `MergedFc1TritonFusedMoeExpertFunction`
+fuse routing-weight scaling and top-k reduction in forward via
+`shared/dispatch.py::moe_weighted_gather`, and fuse upstream gradient scattering,
+routing-weight scaling, and router-weight gradient reduction in backward via
+`shared/dispatch.py::moe_weighted_gather_backward`.
+
+- **Forward** multiplies each scattered `fc2_output` row by its routing weight
+  and rounds the product in the promoted dtype before FP32 reduction across
+  top-k slots, eliminating the intermediate `scattered_gate_weight` and
+  `[tokens * topk, hidden]` weighted output buffer.
+- **Backward** launches one CTA per `(token, topk_slot)` flattened onto `grid.x`
+  and loops over hidden chunks, avoiding register spilling at large hidden
+  sizes and eliminating the `[tokens * topk, hidden]` unweighted scattered
+  gradient buffer and intermediate router-gradient scatter. Each `(token,
+  topk_slot)` maps to a unique row in `fc2_output`, so `grad_fc2_output` is
+  written without atomics. Router-weight gradient reduction is skipped when
+  `need_weights_grad=False` (when `ctx.needs_input_grad[1]` is `False`).
+- **Backend scope**: The fused Triton kernels run on NVIDIA CUDA; ROCm and MLU
+  retain the unfused `moe_scatter`/`moe_gather` fallback inside the shared
+  helpers.
+
 ## Merged backward activation
 
 The same two merged-FC1 autograd functions call
@@ -69,7 +92,7 @@ the largest expert group in the scattered tensor. The total scattered row count
 is a conservative safe bound:
 
 ```python
-grad_fc2_output = moe_scatter(grad_output, scatter_index)
+grad_fc2_output, _ = moe_weighted_gather_backward(...)  # or moe_scatter(grad_output, scatter_index) in unfused paths
 num_scattered_tokens = grad_fc2_output.shape[0]
 ```
 
