@@ -7,7 +7,7 @@ import torch.multiprocessing as mp
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 
@@ -50,6 +50,8 @@ class _Root(nn.Module):
 
 
 def _fsdp_gdn_worker(rank, rendezvous):
+    # Spawned workers do not inherit the pytest parent's CPU checkpoint default.
+    DefaultDeviceType.set_device_type("cpu")
     dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
