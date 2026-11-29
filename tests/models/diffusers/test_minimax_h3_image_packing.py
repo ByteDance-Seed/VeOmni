@@ -29,6 +29,7 @@ from veomni.trainer.dit_trainer import DiTDataCollator
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+_ULYSSES_LAUNCH = LaunchSpec(nproc=2, device="cpu")
 
 
 def _model(attn_implementation="eager"):
@@ -77,13 +78,6 @@ def _samples(edit_text_rows=5):
 
 def _batch(samples):
     return DiTDataCollator()(samples)
-
-
-def _assert_sp_gradient(actual, expected, group, name):
-    averaged = actual.clone()
-    dist.all_reduce(averaged, group=group)
-    averaged.div_(dist.get_world_size(group))
-    torch.testing.assert_close(averaged, expected, rtol=2e-4, atol=2e-6, msg=name)
 
 
 def _check_replicated_text_encoder(dp_state, sp_state):
@@ -160,10 +154,10 @@ def _build_sharded_model(reference, weights_path):
     return model
 
 
-def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, rendezvous):
+def _check_image_ulysses(rank, weights_path, rendezvous):
     from torch.distributed.tensor import DTensor
 
-    world_size = cp_size * ulysses_size
+    world_size = _ULYSSES_LAUNCH.nproc
     torch.set_num_threads(1)
     DefaultDeviceType.set_device_type("cpu")
     dist.init_process_group(
@@ -171,20 +165,13 @@ def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, re
     )
     try:
         dp_state = _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, device_type="cpu", name="dp")
-        sp_state = _init_parallel_state(
-            dp_size=1, cp_size=cp_size, ulysses_size=ulysses_size, device_type="cpu", name="sp"
-        )
-        if cp_size == 1:
-            _check_replicated_text_encoder(dp_state, sp_state)
+        sp_state = _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type="cpu", name="sp")
+        _check_replicated_text_encoder(dp_state, sp_state)
         torch.manual_seed(19)
         serial_model = _model()
         with use_parallel_state(sp_state):
             serial_samples = _samples(edit_text_rows=6)
-            if weights_path is None:
-                sp_model = copy.deepcopy(serial_model)
-                sp_model.gradient_checkpointing_enable({"use_reentrant": False})
-            else:
-                sp_model = _build_sharded_model(serial_model, weights_path)
+            sp_model = _build_sharded_model(serial_model, weights_path)
         sp_samples = copy.deepcopy(serial_samples)
         short_sample = serial_samples[0]
         inference_inputs = dict(
@@ -211,8 +198,7 @@ def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, re
                 expected_image = serial_model(**inference_inputs)
             expected_outputs = [serial_model(**sample) for sample in serial_samples]
             expected_loss = torch.stack([output.loss["mse_image"] for output in expected_outputs]).mean()
-            expected_short_loss = expected_outputs[0].loss["mse_image"]
-            (expected_loss + expected_short_loss).backward()
+            expected_loss.backward()
 
         shard_rows, head_calls = [], []
         for index, head in enumerate(sp_model.dit.final_layer.pdd_out):
@@ -233,22 +219,20 @@ def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, re
             actual_loss = actual_output.loss["mse_image"]
             torch.testing.assert_close(actual_loss, expected_loss, rtol=2e-5, atol=2e-6)
             actual_loss.backward()
-            actual_short = sp_model(**sp_samples[0])
-            assert shard_rows[-1] == short_shard_rows
-            actual_short_loss = actual_short.loss["mse_image"]
-            torch.testing.assert_close(actual_short_loss, expected_short_loss, rtol=2e-5, atol=2e-6)
-            actual_short_loss.backward()
+            assert shard_rows == [short_shard_rows, packed_shard_rows, packed_shard_rows]
 
         for actual_sample, expected_sample in zip(sp_samples, serial_samples):
             for key in ("x", "prompt_embeds", "unique_timesteps"):
-                _assert_sp_gradient(actual_sample[key].grad, expected_sample[key].grad, sp_state.sp_group, key)
+                gradient = actual_sample[key].grad
+                dist.all_reduce(gradient, group=sp_state.sp_group)
+                torch.testing.assert_close(
+                    gradient / world_size, expected_sample[key].grad, rtol=2e-4, atol=2e-6, msg=key
+                )
         for (name, parameter), (_, expected_parameter) in zip(
             sp_model.named_parameters(), serial_model.named_parameters()
         ):
             if not parameter.requires_grad:
                 assert parameter.grad is None and expected_parameter.grad is None, name
-            elif weights_path is None:
-                _assert_sp_gradient(parameter.grad, expected_parameter.grad, sp_state.sp_group, name)
             else:
                 assert isinstance(parameter.grad, DTensor), name
                 torch.testing.assert_close(
@@ -259,33 +243,15 @@ def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, re
         clear_parallel_state()
 
 
-@pytest.mark.launch_plan(
-    provider=lambda context: LaunchSpec(nproc=context.params["cp_size"] * context.params["ulysses_size"], device="cpu")
-)
+@pytest.mark.launch_plan(provider=_ULYSSES_LAUNCH)
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the CPU Gloo backend")
-@pytest.mark.parametrize(
-    "cp_size,ulysses_size,fsdp",
-    [
-        pytest.param(1, 2, False, id="ulysses-2"),
-        pytest.param(2, 1, False, id="ring-2"),
-        pytest.param(2, 2, False, id="ring-2-ulysses-2"),
-        pytest.param(4, 1, False, id="ring-4"),
-        pytest.param(2, 2, True, id="ring-2-ulysses-2-fsdp"),
-    ],
-)
-def test_image_sequence_parallel_matches_serial_outputs_and_gradients(
-    cp_size, ulysses_size, fsdp, tmp_path, monkeypatch
-):
-    world_size = cp_size * ulysses_size
+def test_image_ulysses_matches_serial_outputs_and_gradients(tmp_path, monkeypatch):
     monkeypatch.setenv("MODELING_BACKEND", "veomni")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
-    validate_launch(world_size)
-    weights_path = tmp_path if fsdp else None
-    spawn_with_rendezvous(
-        _check_image_sequence_parallel, args=(cp_size, ulysses_size, weights_path), nprocs=world_size
-    )
+    validate_launch(_ULYSSES_LAUNCH.nproc)
+    spawn_with_rendezvous(_check_image_ulysses, args=(tmp_path,), nprocs=_ULYSSES_LAUNCH.nproc)
 
 
 @pytest.mark.parametrize("checkpointing", [False, True])

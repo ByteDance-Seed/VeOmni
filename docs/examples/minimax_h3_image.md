@@ -199,30 +199,21 @@ The model concatenates samples without padding between them and supplies separat
 
 Offline caches may mix target sizes, aspect ratios, text lengths, and reference counts. Existing homogeneous caches need no conversion. To mix T2I and editing shards, give the shards the same columns, and serialize an empty list in `reference_latents` for each T2I row instead of using a missing column or an Arrow null. The online path still crops targets to `condition_model_cfg.height` and `width`; the frozen encoder and VAE process each sample independently. Only the DiT is packed.
 
-Keep `cast_forward_inputs: false` and `dyn_bsz: false`. FlashAttention 2/3 backends use variable-length attention. Eager/SDPA also keeps attention within each sample. Packed training supports sequence parallelism with block offload disabled.
+Keep `cast_forward_inputs: false` and `dyn_bsz: false`. FlashAttention 2/3 backends use variable-length attention. Eager/SDPA also keeps attention within each sample. Keep block offload disabled for packed training.
 
 ## Sequence parallelism
 
-Set `model.accelerator.ulysses_size` for Ulysses, `model.accelerator.cp_size` for bidirectional Ring Attention, or both for Unified Sequence Parallelism (USP). `ulysses_size` must divide the DiT head count (56 for the released model). The data-parallel size is `world_size / (cp_size * ulysses_size)`. The training recipe still requires `global_batch_size` to be divisible by `micro_batch_size * dp_size`.
+Set `model.accelerator.ulysses_size` to enable Ulysses for single-sample or packed training and keep `model.accelerator.cp_size: 1`. The Ulysses size must divide the DiT attention-head count (56 for the released model). The data-parallel size is `world_size / ulysses_size`.
 
-Four ranks can process a packed microbatch of two samples with `cp_size: 2` and `ulysses_size: 2`. Use an existing offline cache with at least two rows. For the released checkpoint, choose a rank count with enough memory for model and optimizer states, as described in the offline training recipe.
-
-```shell
-NPROC_PER_NODE=4 uv run bash train.sh tasks/train_dit.py configs/dit/minimax_h3_image_t2i_offline.yaml \
-  --model.accelerator.cp_size 2 --model.accelerator.ulysses_size 2 \
-  --train.micro_batch_size 2 --train.global_batch_size 2 --train.max_steps 1
-```
-
-Ulysses exchanges sequence rows for attention heads inside each CP shard. With `cp_size > 1`, the DiT uses a tiled PyTorch reference Ring implementation with `attn_implementation: eager` or `sdpa`. It circulates K/V across CP ranks, respects sample boundaries, and excludes tail padding. Output rows are gathered after each shard applies its sample's PDD head. The condition encoder and text refiner run on replicated inputs. Set `cp_size: 1` to use Ulysses alone with the supported eager, SDPA, or FlashAttention backends.
-
-Run the distributed inference example with matching checkpoint and image inputs on every rank. Rank zero saves the generated images.
+On eight ranks, Ulysses size 2 leaves four data-parallel replicas. The following uses the prepared checkpoint and offline cache with a two-sample microbatch per replica.
 
 ```shell
-uv run torchrun --standalone --nproc-per-node=4 --module tasks.infer.infer_minimax_h3_image \
-  --cp-size 2 --ulysses-size 2
+NPROC_PER_NODE=8 uv run bash train.sh tasks/train_dit.py configs/dit/minimax_h3_image_t2i_offline.yaml \
+  --model.accelerator.ulysses_size 2 \
+  --train.micro_batch_size 2 --train.global_batch_size 8 --train.max_steps 1
 ```
 
-The inference example replicates model weights across ranks and shards only the DiT sequence. CPU/Gloo tests cover single-image and packed numerical parity. GPU/Ascend performance and released-33B peak memory remain to be measured.
+For inference, call the image forward with identical model weights and inputs on every rank of an already-initialized Ulysses mesh. The DiT shards sequence rows and gathers the output after applying the selected PDD head.
 
 ## Notes
 

@@ -260,7 +260,7 @@ class MiniMaxH3ImageConditionModel(PreTrainedModel):
         encoder_scope = nullcontext()
         if is_parallel_state_initialized():
             state = get_parallel_state()
-            if state.sp_enabled:
+            if state.ulysses_enabled:
                 world_size = state.world_size
                 encoder_scope = use_parallel_state(
                     ParallelState(dp_size=world_size, dp_shard_size=world_size, device_type=state.device_type)

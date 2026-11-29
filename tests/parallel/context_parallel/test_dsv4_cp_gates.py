@@ -57,11 +57,7 @@ def _enable_npu_cp(monkeypatch):
     # The platform check lives next to the collectives, so only that module's
     # ``IS_NPU_AVAILABLE`` matters. ``auto`` still owns the parallel-state gate.
     monkeypatch.setattr(auto_module, "is_parallel_state_initialized", lambda: True)
-    monkeypatch.setattr(
-        auto_module,
-        "get_parallel_state",
-        lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=False, global_rank=0),
-    )
+    monkeypatch.setattr(auto_module, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, global_rank=0))
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
 
 
@@ -102,7 +98,7 @@ def test_gate_rejects_context_parallel_on_npu(monkeypatch):
     monkeypatch.setattr(
         auto_module,
         "get_parallel_state",
-        lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=False),
+        lambda: SimpleNamespace(cp_enabled=True),
     )
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
 
@@ -173,20 +169,16 @@ def test_gate_admits_a_native_config_adapted_by_the_builder(monkeypatch):
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "qwen4_exp"])
-def test_gate_allows_context_parallel_models_on_gpu_with_cp_only(monkeypatch, model_type):
+def test_gate_allows_context_parallel_models_on_gpu(monkeypatch, model_type):
     monkeypatch.setattr(auto_module, "is_parallel_state_initialized", lambda: True)
-    state = SimpleNamespace(cp_enabled=True, ulysses_enabled=False)
     monkeypatch.setattr(
         auto_module,
         "get_parallel_state",
-        lambda: state,
+        lambda: SimpleNamespace(cp_enabled=True),
     )
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", False)
 
     check_context_parallel_supported(SimpleNamespace(model_type=model_type))
-    state.ulysses_enabled = True
-    with pytest.raises(NotImplementedError, match="requires MiniMax-H3-Image"):
-        check_context_parallel_supported(SimpleNamespace(model_type=model_type))
 
 
 def test_gate_allows_seed_omni_module_config_under_cp(monkeypatch):
@@ -198,7 +190,7 @@ def test_gate_allows_seed_omni_module_config_under_cp(monkeypatch):
     monkeypatch.setattr(
         auto_module,
         "get_parallel_state",
-        lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=False),
+        lambda: SimpleNamespace(cp_enabled=True),
     )
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", False)
 
