@@ -949,10 +949,44 @@ def test_context_parallel_is_refused_on_npu(monkeypatch: pytest.MonkeyPatch):
     from veomni.distributed.context_parallel import support as cp_support
 
     monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
-    monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True))
+    monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=False))
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
     with pytest.raises(NotImplementedError, match="GPU-only"):
         check_context_parallel_supported(_tiny_qwen3_config())
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+@pytest.mark.parametrize("ulysses_enabled", [False, True])
+@pytest.mark.parametrize("is_npu", [False, True])
+def test_context_parallel_admits_h3_image(monkeypatch, ulysses_enabled, is_npu):
+    from types import SimpleNamespace
+
+    import veomni.models.auto as auto
+    from veomni.distributed.context_parallel import support as cp_support
+
+    monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
+    monkeypatch.setattr(
+        auto,
+        "get_parallel_state",
+        lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=ulysses_enabled),
+    )
+    monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", is_npu)
+    check_context_parallel_supported(_tiny_minimax_h3_config(audio_enabled=False, num_pdd_heads=6))
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+@pytest.mark.parametrize("audio_enabled,num_pdd_heads", [(True, 0), (True, 6), (False, 0)])
+def test_hybrid_sequence_parallel_refuses_other_h3_configurations(monkeypatch, audio_enabled, num_pdd_heads):
+    from types import SimpleNamespace
+
+    import veomni.models.auto as auto
+
+    monkeypatch.setattr(auto, "is_parallel_state_initialized", lambda: True)
+    monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=True, ulysses_enabled=True))
+    with pytest.raises(NotImplementedError, match="requires MiniMax-H3-Image"):
+        check_context_parallel_supported(
+            _tiny_minimax_h3_config(audio_enabled=audio_enabled, num_pdd_heads=num_pdd_heads)
+        )
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)

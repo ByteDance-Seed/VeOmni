@@ -330,16 +330,6 @@ def test_minimax_h3_image_training_updates_backbone_through_frozen_head(cond_row
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_minimax_h3_image_forward_rejects_sequence_parallel(monkeypatch):
-    from veomni.models.diffusers.minimax_h3.minimax_h3_core import minimax_h3_dit
-
-    model = _build_model()
-    monkeypatch.setattr(minimax_h3_dit, "get_ulysses_sequence_parallel_group", lambda: object())
-    with pytest.raises(NotImplementedError, match="sequence parallelism"):
-        model(**_image_inputs(), pdd_step_index=0)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("input_name", ["unique_timesteps", "position_ids"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_minimax_h3_image_forward_rejects_rounded_inputs(input_name, dtype):

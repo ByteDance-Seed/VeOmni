@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import torch
 from transformers.modeling_outputs import ModelOutput
 
+from veomni.distributed.sequence_parallel.comm import get_context_parallel_group
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 from ...minimax_h3_image.layout import pack_image_samples
@@ -164,6 +165,8 @@ class MiniMaxH3DiTModel(PreTrainedModel):
         implementation = self._packed_attn_implementation
         if implementation in (None, "eager", "sdpa", "veomni_sdpa"):
             return
+        if not self.config.audio_enabled and get_context_parallel_group(check_initialized=False) is not None:
+            raise ValueError("H3-Image Ring Attention requires attn_implementation='eager' or 'sdpa'.")
         impl = _veomni_attn_impl(implementation)
         if impl is None or implementation not in _PACKED_FLASH_BACKENDS:
             raise ValueError(f"Unsupported H3 packing backend: {implementation}")

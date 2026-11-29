@@ -11,11 +11,18 @@ import torch.distributed as dist
 import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from veomni.distributed.sequence_parallel.comm import get_ulysses_sequence_parallel_group
+from veomni.distributed.context_parallel.ring_attention import ring_attention
+from veomni.distributed.sequence_parallel.comm import (
+    get_context_parallel_group,
+    get_ulysses_sequence_parallel_group,
+    get_unified_sequence_parallel_group,
+)
 from veomni.distributed.sequence_parallel.ulysses import (
     _all_to_all_single,
     _AsyncA2A,
     _Gather,
+    gather_heads_scatter_seq,
+    gather_seq_scatter_heads,
 )
 from veomni.ops import VeomniOp
 
@@ -299,7 +306,18 @@ class MiniMaxH3Attention(nn.Module):
             compatibility_mode=packed_attention,
         )
 
-    def forward(self, x, *, rope_cos, rope_sin, cu_seqlens, max_seqlen=None, valid_seqlen=None, use_ulysses=False):
+    def forward(
+        self,
+        x,
+        *,
+        rope_cos,
+        rope_sin,
+        cu_seqlens,
+        max_seqlen=None,
+        valid_seqlen=None,
+        use_ulysses=False,
+        cp_group=None,
+    ):
         if valid_seqlen is None:
             if isinstance(cu_seqlens, _PackedBounds):
                 valid_seqlen = cu_seqlens.host[-1]
@@ -307,11 +325,20 @@ class MiniMaxH3Attention(nn.Module):
                 valid_seqlen = cu_seqlens[-1]
             else:
                 valid_seqlen = x.shape[0]
+
+        def attend(query, key, value):
+            if cp_group is not None:
+                bounds = cu_seqlens.host if isinstance(cu_seqlens, _PackedBounds) else cu_seqlens
+                return ring_attention(query, key, value, bounds=bounds, scale=self.softmax_scale, group=cp_group)
+            return self._attention(
+                query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, valid_seqlen=valid_seqlen
+            )
+
         sp_group = get_ulysses_sequence_parallel_group() if use_ulysses else None
         total = x.shape[0]
         qkv = self.qkv_proj(x)
         qkv = qkv.view(total, self.num_heads, 3, self.head_dim)
-        if sp_group is not None:
+        if sp_group is not None and cp_group is None:
             # Ulysses, pipelined per head-block: split heads into blocks of
             # sp_world heads, launch each block's all-to-all asynchronously and
             # compute the previous block while the next one is in flight (block
@@ -334,14 +361,7 @@ class MiniMaxH3Attention(nn.Module):
                 k = self.k_norm(full[:, :, 1])
                 if rope_cos is not None:
                     q, k = self.veomni_rope(q, k, rope_cos, rope_sin)
-                o = self._attention(
-                    q,
-                    k,
-                    full[:, :, 2],
-                    cu_seqlens=cu_seqlens,
-                    max_seqlen=max_seqlen,
-                    valid_seqlen=valid_seqlen,
-                )
+                o = attend(q, k, full[:, :, 2])
                 if o_wait is not None:  # block i-1's inverse exchange finished during this sdpa
                     out_blocks.append(_AsyncA2A.apply(o_wait, o_prev, 0, 1, sp_group))
                 o_wait = _all_to_all_single(o, 0, 1, sp_group, async_op=True)
@@ -350,6 +370,8 @@ class MiniMaxH3Attention(nn.Module):
             out_blocks.append(_AsyncA2A.apply(o_wait, o_prev, 0, 1, sp_group))
             out = torch.cat(out_blocks, dim=1)  # [unit, sp_world, d] per block -> [unit, num_heads, d]
         else:
+            if sp_group is not None:
+                qkv = gather_seq_scatter_heads(qkv, seq_dim=0, head_dim=1, group=sp_group)
             q = qkv[:, :, 0, :]
             k = qkv[:, :, 1, :]
             v = qkv[:, :, 2, :]
@@ -357,7 +379,9 @@ class MiniMaxH3Attention(nn.Module):
             k = self.k_norm(k)
             if rope_cos is not None:
                 q, k = self.veomni_rope(q, k, rope_cos, rope_sin)
-            out = self._attention(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, valid_seqlen=valid_seqlen)
+            out = attend(q, k, v)
+            if sp_group is not None:
+                out = gather_heads_scatter_seq(out, seq_dim=0, head_dim=1, group=sp_group)
         out = out.reshape(total, self.num_heads * self.head_dim)
         return self.out_proj(out)
 
@@ -512,6 +536,7 @@ class MiniMaxH3DiTBlock(GradientCheckpointingLayer):
         max_seqlen,
         valid_seqlen,
         use_ulysses=False,
+        cp_group=None,
     ):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
         residual = x
@@ -525,6 +550,7 @@ class MiniMaxH3DiTBlock(GradientCheckpointingLayer):
             max_seqlen=max_seqlen,
             valid_seqlen=valid_seqlen,
             use_ulysses=use_ulysses,
+            cp_group=cp_group,
         )
         x = _modulate_gate(residual, gate_msa, h, combined_indices)
         residual = x
@@ -771,18 +797,21 @@ class MiniMaxH3DiT(nn.Module):
         text_pos = text_pos_info["position_ids"].view(-1).to(torch.long)
         infer_out_pos = img_pos_for_infer_output_info["position_ids"].view(-1).to(torch.long)
 
-        # Ulysses sequence parallel: pad the packed sequence so it splits evenly
-        # across the SP ranks, then each rank processes its own contiguous half.
-        # Attention exchanges the local seq for this rank's share of heads
-        # inside the module; the residual / MLP / AdaLN path and the output
-        # projections stay local.
-        sp_group = get_ulysses_sequence_parallel_group()
-        if not self.audio_enabled and sp_group is not None:
-            raise NotImplementedError("MiniMax-H3-Image does not support sequence parallelism yet.")
+        ulysses_group = get_ulysses_sequence_parallel_group()
+        cp_group = get_context_parallel_group(check_initialized=False)
+        if cp_group is not None and (self.audio_enabled or self.num_pdd_heads == 0):
+            raise NotImplementedError("MiniMax-H3 context parallelism requires the image DiT with PDD heads.")
+        sp_group = get_unified_sequence_parallel_group() if cp_group is not None else ulysses_group
         sp_world = dist.get_world_size(sp_group) if sp_group is not None else 1
         sp_rank = dist.get_rank(sp_group) if sp_group is not None else 0
-        if packed_batch and (sp_world != 1 or self._block_offload_enabled):
-            raise ValueError("H3 multi-sample packing does not support sequence parallelism or block offload.")
+        if ulysses_group is not None:
+            ulysses_size = dist.get_world_size(ulysses_group)
+            if self.num_attention_heads % ulysses_size:
+                raise ValueError("MiniMax-H3 requires the number of attention heads to be divisible by ulysses_size.")
+        if packed_batch and (self._block_offload_enabled or (self.audio_enabled and sp_world > 1)):
+            raise ValueError(
+                "H3 multi-sample packing does not support audio/video sequence parallelism or block offload."
+            )
         if packed_batch and (packed_seq_params is None or refiner_packed_seq_params is None):
             raise ValueError("H3 multi-sample packing requires packed_seq_params and refiner_packed_seq_params.")
 
@@ -826,6 +855,9 @@ class MiniMaxH3DiT(nn.Module):
             # are dropped by the output index_select before the loss.
             img_position_ids = torch.cat((img_position_ids, img_position_ids[:, -1:, :].expand(-1, pad, -1)), dim=1)
 
+        if cp_group is not None:
+            context_rows = padded_seq_len // dist.get_world_size(cp_group)
+            img_position_ids = img_position_ids.narrow(1, dist.get_rank(cp_group) * context_rows, context_rows)
         rope_freqs = self.rope(img_position_ids).to(device)
 
         decoder_input, t_emb = self._embed(
@@ -857,9 +889,19 @@ class MiniMaxH3DiT(nn.Module):
         rope_sin = torch.sin(rope_freqs).to(decoder_input.dtype)
 
         if sp_world > 1:
-            decoder_input = decoder_input.narrow(0, unit * sp_rank, unit)
-            combined_indices = combined_indices.narrow(0, unit * sp_rank, unit)
-            inverse_indices = inverse_indices.narrow(0, unit * sp_rank, unit)
+            shard_start = unit * sp_rank
+            decoder_input = decoder_input.narrow(0, shard_start, unit)
+            combined_indices = combined_indices.narrow(0, shard_start, unit)
+            inverse_indices = inverse_indices.narrow(0, shard_start, unit)
+            if isinstance(pdd_step_index, list):
+                local_steps = []
+                shard_stop = shard_start + unit
+                segment_ends = (*cu_host[1:-1], padded_seq_len)
+                for (head, _), start, stop in zip(pdd_step_index, cu_host, segment_ends):
+                    local_length = min(stop, shard_stop) - max(start, shard_start)
+                    if local_length > 0:
+                        local_steps.append((head, local_length))
+                pdd_step_index = local_steps
 
         hidden = decoder_input
         # Host bounds were read once above and are shared by every block. Bounds stay
@@ -878,7 +920,8 @@ class MiniMaxH3DiT(nn.Module):
             "cu_seqlens": cu_seqlens,
             "max_seqlen": max_seqlen,
             "valid_seqlen": seq_len,
-            "use_ulysses": sp_world > 1,
+            "use_ulysses": ulysses_group is not None,
+            "cp_group": cp_group,
         }
         for i, block in enumerate(self.blocks):
             if self._block_offload_enabled:

@@ -74,6 +74,13 @@ def test_state_offload_rejects_fsdp_cpu_offload():
         )
 
 
+def test_context_and_ulysses_sizes_both_reduce_data_parallel_size(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    config = AcceleratorConfig(cp_size=2, ulysses_size=2)
+
+    assert config.dp_size == config.dp_shard_size == 2
+
+
 def test_optimizer_selection_is_validated_before_model_loading():
     with pytest.raises(ValueError, match="Unknown model.optimizer.type"):
         OptimizerConfig(type="admaw")

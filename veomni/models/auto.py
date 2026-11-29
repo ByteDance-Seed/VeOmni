@@ -92,8 +92,23 @@ def check_context_parallel_supported(config: PretrainedConfig) -> None:
     if not is_parallel_state_initialized():
         return
 
-    if not get_parallel_state().cp_enabled:
+    parallel_state = get_parallel_state()
+    if not parallel_state.cp_enabled:
         return
+
+    model_type = getattr(config, "model_type", None)
+    if (
+        model_type == "MiniMaxH3DiTModel"
+        and not getattr(config, "audio_enabled", True)
+        and getattr(config, "num_pdd_heads", 0) > 0
+    ):
+        return
+
+    if parallel_state.ulysses_enabled:
+        raise NotImplementedError(
+            f"Combining context parallelism with Ulysses requires MiniMax-H3-Image, got {model_type!r}. "
+            "Set cp_size=1 or ulysses_size=1."
+        )
 
     check_cp_platform_support(config)
 
@@ -105,14 +120,13 @@ def check_context_parallel_supported(config: PretrainedConfig) -> None:
         if getattr(config, "_supports_context_parallel", False) or inner_model_type in CONTEXT_PARALLEL_MODEL_TYPES:
             return
 
-    model_type = getattr(config, "model_type", None)
     if model_type in CONTEXT_PARALLEL_MODEL_TYPES:
         return
 
     supported = ", ".join(sorted(CONTEXT_PARALLEL_MODEL_TYPES))
     raise NotImplementedError(
         f"Context parallelism is not implemented for model type {model_type!r}; "
-        f"only {supported} supports it. Set cp_size=1 to disable it, or use "
+        f"supported models are {supported} and MiniMax-H3-Image. Set cp_size=1 to disable it, or use "
         "ulysses_size for sequence parallelism on this model."
     )
 
@@ -281,7 +295,7 @@ def build_foundation_model(
     if attn_implementation is not None:
         init_kwargs["attn_implementation"] = attn_implementation
 
-    if effective_attn not in _VEOMNI_SP_ATTN:
+    if effective_attn not in _VEOMNI_SP_ATTN and config.model_type != "MiniMaxH3DiTModel":
         logger.warning_rank0(
             f"building foundation model with attn_implementation: {effective_attn}.. "
             "you are missing sequence parallelism support. Please use a veomni_* attention implementation for SP."

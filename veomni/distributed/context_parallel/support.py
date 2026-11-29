@@ -37,8 +37,8 @@ _NPU_CP_DSA_IMPLEMENTATIONS = {
 def check_cp_platform_support(config: object) -> None:
     """Refuse context-parallel setups this release cannot run.
 
-    Ascend implements context parallelism for DeepSeek-V4 only, and there only
-    ``eager`` and ``cann`` DSA selections. GPU runs are not filtered here.
+    On Ascend this gate checks the DeepSeek-V4 path and allows ``eager`` and
+    ``cann`` DSA selections. MiniMax-H3-Image has a separate model gate.
     """
     if not IS_NPU_AVAILABLE:
         return
@@ -46,7 +46,7 @@ def check_cp_platform_support(config: object) -> None:
     model_type = getattr(config, "model_type", None)
     if model_type != "deepseek_v4":
         raise NotImplementedError(
-            "Context parallelism is GPU-only in this release except for deepseek_v4; set cp_size=1 on Ascend/NPU runs."
+            f"Context parallelism for model type {model_type!r} is GPU-only. Set cp_size=1 on Ascend/NPU."
         )
 
     # Fail closed: a missing tree cannot be judged, so it is not admitted.

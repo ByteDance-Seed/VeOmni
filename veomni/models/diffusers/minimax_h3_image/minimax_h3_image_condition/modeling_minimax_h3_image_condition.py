@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -12,7 +13,12 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers import AutoProcessor
 
-from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from veomni.distributed.parallel_state import (
+    ParallelState,
+    get_parallel_state,
+    is_parallel_state_initialized,
+    use_parallel_state,
+)
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.utils import logging
 from veomni.utils.device import is_nvidia_cuda_device
@@ -251,7 +257,16 @@ class MiniMaxH3ImageConditionModel(PreTrainedModel):
             kwargs["pixel_values"] = vision["pixel_values"].to(device, dtype, non_blocking=non_blocking)
             kwargs["image_grid_thw"] = vision["image_grid_thw"].to(device, torch.long, non_blocking=non_blocking)
 
-        prompt_embeds = self._text_encoder(**kwargs)
+        encoder_scope = nullcontext()
+        if is_parallel_state_initialized():
+            state = get_parallel_state()
+            if state.sp_enabled:
+                world_size = state.world_size
+                encoder_scope = use_parallel_state(
+                    ParallelState(dp_size=world_size, dp_shard_size=world_size, device_type=state.device_type)
+                )
+        with encoder_scope:
+            prompt_embeds = self._text_encoder(**kwargs)
         return prompt_embeds.unsqueeze(0), torch.tensor(token_tags, dtype=torch.long)
 
     @torch.no_grad()

@@ -1,14 +1,20 @@
 """CPU equivalence checks for packed H3-Image training."""
 
 import copy
+from datetime import timedelta
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import DefaultDeviceType
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from scripts.ci.accelerator.pytest_plugin import validate_launch
 from tests.models.compare import eager_ops_config
 from tests.models.tiny_configs import tiny_minimax_h3_config
+from tests.tools.launch_utils import spawn_with_rendezvous
+from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.modeling_minimax_h3_transformer import (
     MiniMaxH3DiTModel,
 )
@@ -41,10 +47,12 @@ def _model(attn_implementation="eager"):
     return model
 
 
-def _samples():
+def _samples(edit_text_rows=5):
     config = MiniMaxH3ImageConditionModelConfig(skip_encoder_load=True, seed=42)
     config._set_ops_implementation(eager_ops_config())
     condition = MiniMaxH3ImageConditionModel(config)
+    edit_text_tags = torch.ones(edit_text_rows, dtype=torch.long)
+    edit_text_tags[1] = 0
     rows = [
         {
             "clean_latents": torch.randn(1, 2, 2, 4),
@@ -53,8 +61,8 @@ def _samples():
         },
         {
             "clean_latents": torch.randn(1, 2, 4, 6),
-            "prompt_embeds": torch.randn(1, 5, 16),
-            "text_token_tags": torch.tensor([1, 0, 1, 1, 1]),
+            "prompt_embeds": torch.randn(1, edit_text_rows, 16),
+            "text_token_tags": edit_text_tags,
             "reference_latents": [torch.randn(1, 2, 2, 4), torch.randn(1, 2, 4, 2)],
         },
     ]
@@ -69,6 +77,215 @@ def _samples():
 
 def _batch(samples):
     return DiTDataCollator()(samples)
+
+
+def _assert_sp_gradient(actual, expected, group, name):
+    averaged = actual.clone()
+    dist.all_reduce(averaged, group=group)
+    averaged.div_(dist.get_world_size(group))
+    torch.testing.assert_close(averaged, expected, rtol=2e-4, atol=2e-6, msg=name)
+
+
+def _check_replicated_text_encoder(dp_state, sp_state):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    from tests.models.tiny_configs import tiny_qwen3_vl_config
+    from veomni.distributed.parallel_state import get_parallel_state
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core import minimax_h3_text_encoder
+
+    qwen_config = tiny_qwen3_vl_config()
+
+    class Tokenizer:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1, 5, 6]}
+
+        def convert_tokens_to_ids(self, token):
+            return {"<|vision_start|>": 3, "<|image_pad|>": qwen_config.image_token_id, "<|vision_end|>": 4}[token]
+
+    class ImageProcessor:
+        merge_size = 2
+
+        def __call__(self, images, return_tensors):
+            return {"pixel_values": torch.ones(16, 384), "image_grid_thw": torch.tensor([[1, 4, 4]])}
+
+    config = MiniMaxH3ImageConditionModelConfig(skip_encoder_load=True)
+    ops = eager_ops_config()
+    ops.attn_implementation = "sdpa"
+    config._set_ops_implementation(ops)
+    condition = MiniMaxH3ImageConditionModel(config)
+    condition._tokenizer = Tokenizer()
+    condition._processor = SimpleNamespace(image_processor=ImageProcessor())
+    with patch.object(minimax_h3_text_encoder, "Qwen3VLConfig", return_value=qwen_config):
+        condition._text_encoder = minimax_h3_text_encoder.MiniMaxH3TextEncoder(config=config).eval()
+    for references in (None, [Image.new("RGB", (32, 32))]):
+        with use_parallel_state(dp_state):
+            expected = condition.encode_text("prompt", reference_images=references)
+        with use_parallel_state(sp_state):
+            actual = condition.encode_text("prompt", reference_images=references)
+            assert get_parallel_state() is sp_state
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _build_sharded_model(reference, weights_path):
+    from safetensors.torch import save_file
+    from torch.distributed.fsdp import FSDPModule
+
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.arguments import MixedPrecisionConfig
+    from veomni.distributed.torch_parallelize import build_parallelize_model
+    from veomni.models.auto import build_foundation_model
+
+    if dist.get_rank() == 0:
+        save_file(reference.dit.state_dict(), str(weights_path / "model.safetensors"))
+    dist.barrier()
+    model = build_foundation_model(
+        copy.deepcopy(reference.config),
+        init_device="meta",
+        torch_dtype="float32",
+        ops_implementation=make_eager_ops_config(),
+    )
+    model.freeze_model()
+    model = build_parallelize_model(
+        model,
+        weights_path=str(weights_path),
+        init_device="meta",
+        mixed_precision=MixedPrecisionConfig(
+            enable=True, param_dtype="float32", reduce_dtype="float32", cast_forward_inputs=False
+        ),
+    )
+    assert isinstance(model.dit.final_layer.pdd_out, FSDPModule)
+    return model
+
+
+def _check_image_sequence_parallel(rank, cp_size, ulysses_size, weights_path, rendezvous):
+    from torch.distributed.tensor import DTensor
+
+    world_size = cp_size * ulysses_size
+    torch.set_num_threads(1)
+    DefaultDeviceType.set_device_type("cpu")
+    dist.init_process_group(
+        "gloo", store=rendezvous.connect(), rank=rank, world_size=world_size, timeout=timedelta(seconds=60)
+    )
+    try:
+        dp_state = _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, device_type="cpu", name="dp")
+        sp_state = _init_parallel_state(
+            dp_size=1, cp_size=cp_size, ulysses_size=ulysses_size, device_type="cpu", name="sp"
+        )
+        if cp_size == 1:
+            _check_replicated_text_encoder(dp_state, sp_state)
+        torch.manual_seed(19)
+        serial_model = _model()
+        with use_parallel_state(sp_state):
+            serial_samples = _samples(edit_text_rows=6)
+            if weights_path is None:
+                sp_model = copy.deepcopy(serial_model)
+                sp_model.gradient_checkpointing_enable({"use_reentrant": False})
+            else:
+                sp_model = _build_sharded_model(serial_model, weights_path)
+        sp_samples = copy.deepcopy(serial_samples)
+        short_sample = serial_samples[0]
+        inference_inputs = dict(
+            x=short_sample["x"],
+            prompt_embeds=short_sample["prompt_embeds"],
+            unique_timesteps=short_sample["unique_timesteps"],
+            timestep_indices=short_sample["inverse_indices"],
+            token_tags=short_sample["token_tags"],
+            position_ids=short_sample["img_position_ids"].squeeze(0),
+            image_indices=short_sample["img_pos_info"]["position_ids"],
+            text_indices=short_sample["text_pos_info"]["position_ids"],
+            pdd_step_index=short_sample["pdd_step_index"],
+        )
+        short_length, edit_length = [sample["img_position_ids"].shape[1] for sample in serial_samples]
+        short_shard_rows = (short_length + world_size - 1) // world_size
+        packed_length = short_length + edit_length
+        packed_shard_rows = (packed_length + world_size - 1) // world_size
+        assert short_length == 5
+        assert packed_length % world_size != 0
+        assert short_length < packed_shard_rows < packed_length
+
+        with use_parallel_state(dp_state):
+            with torch.no_grad():
+                expected_image = serial_model(**inference_inputs)
+            expected_outputs = [serial_model(**sample) for sample in serial_samples]
+            expected_loss = torch.stack([output.loss["mse_image"] for output in expected_outputs]).mean()
+            expected_short_loss = expected_outputs[0].loss["mse_image"]
+            (expected_loss + expected_short_loss).backward()
+
+        shard_rows, head_calls = [], []
+        for index, head in enumerate(sp_model.dit.final_layer.pdd_out):
+            head.register_forward_pre_hook(lambda module, args, index=index: head_calls.append(index))
+        with (
+            use_parallel_state(sp_state),
+            sp_model.dit.blocks[0].register_forward_pre_hook(lambda module, args: shard_rows.append(args[0].shape[0])),
+        ):
+            with torch.no_grad():
+                actual_image = sp_model(**inference_inputs)
+            actual_output = sp_model(**_batch(sp_samples))
+            assert shard_rows == [short_shard_rows, packed_shard_rows]
+            assert head_calls == ([0, 0, 5] if rank == 0 else [0, 5])
+            torch.testing.assert_close(actual_image, expected_image, rtol=2e-5, atol=2e-6)
+            torch.testing.assert_close(
+                actual_output.predictions, [output.predictions[0] for output in expected_outputs], rtol=2e-5, atol=2e-6
+            )
+            actual_loss = actual_output.loss["mse_image"]
+            torch.testing.assert_close(actual_loss, expected_loss, rtol=2e-5, atol=2e-6)
+            actual_loss.backward()
+            actual_short = sp_model(**sp_samples[0])
+            assert shard_rows[-1] == short_shard_rows
+            actual_short_loss = actual_short.loss["mse_image"]
+            torch.testing.assert_close(actual_short_loss, expected_short_loss, rtol=2e-5, atol=2e-6)
+            actual_short_loss.backward()
+
+        for actual_sample, expected_sample in zip(sp_samples, serial_samples):
+            for key in ("x", "prompt_embeds", "unique_timesteps"):
+                _assert_sp_gradient(actual_sample[key].grad, expected_sample[key].grad, sp_state.sp_group, key)
+        for (name, parameter), (_, expected_parameter) in zip(
+            sp_model.named_parameters(), serial_model.named_parameters()
+        ):
+            if not parameter.requires_grad:
+                assert parameter.grad is None and expected_parameter.grad is None, name
+            elif weights_path is None:
+                _assert_sp_gradient(parameter.grad, expected_parameter.grad, sp_state.sp_group, name)
+            else:
+                assert isinstance(parameter.grad, DTensor), name
+                torch.testing.assert_close(
+                    parameter.grad.full_tensor(), expected_parameter.grad, rtol=2e-4, atol=2e-6, msg=name
+                )
+    finally:
+        dist.destroy_process_group()
+        clear_parallel_state()
+
+
+@pytest.mark.launch_plan(
+    provider=lambda context: LaunchSpec(nproc=context.params["cp_size"] * context.params["ulysses_size"], device="cpu")
+)
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the CPU Gloo backend")
+@pytest.mark.parametrize(
+    "cp_size,ulysses_size,fsdp",
+    [
+        pytest.param(1, 2, False, id="ulysses-2"),
+        pytest.param(2, 1, False, id="ring-2"),
+        pytest.param(2, 2, False, id="ring-2-ulysses-2"),
+        pytest.param(4, 1, False, id="ring-4"),
+        pytest.param(2, 2, True, id="ring-2-ulysses-2-fsdp"),
+    ],
+)
+def test_image_sequence_parallel_matches_serial_outputs_and_gradients(
+    cp_size, ulysses_size, fsdp, tmp_path, monkeypatch
+):
+    world_size = cp_size * ulysses_size
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    validate_launch(world_size)
+    weights_path = tmp_path if fsdp else None
+    spawn_with_rendezvous(
+        _check_image_sequence_parallel, args=(cp_size, ulysses_size, weights_path), nprocs=world_size
+    )
 
 
 @pytest.mark.parametrize("checkpointing", [False, True])

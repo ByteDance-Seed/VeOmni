@@ -285,7 +285,10 @@ and editing. Its image layout packs independent DiT/refiner attention segments,
 offsets timestep indices, and retains each sample's selected PDD head. The loss
 is the mean of weighted target-only sample losses; reference rows are excluded.
 Online encoders remain sample-local, while offline caches may mix target
-geometries. Image Ulysses SP and dynamic token-budget scheduling remain unsupported.
+geometries. In image SP/USP, the DiT shards rows over the unified mesh and
+intersects each sample's PDD segment with the local shard. Ulysses exchanges
+heads within a CP shard, and bidirectional Ring Attention rotates K/V across CP
+shards while preserving sample boundaries. Training uses fixed microbatches.
 See `docs/examples/minimax_h3_image.md`.
 
 ## Parallelization Flow

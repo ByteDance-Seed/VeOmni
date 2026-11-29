@@ -851,6 +851,11 @@ def _validate_omni_accelerator(accelerator: AcceleratorConfig) -> None:
     CUDA Graph replay needs one mark per micro-batch across the whole graph, and
     Ulysses slices activations the graph edges reorder.
     """
+    if accelerator.cp_size > 1 and accelerator.ulysses_size > 1:
+        raise NotImplementedError(
+            "SeedOmni modules support either context parallelism or Ulysses. "
+            "Set accelerator.cp_size=1 or accelerator.ulysses_size=1."
+        )
     if not accelerator.torch_compile.enable:
         return
     # Reuse the runtime predicate rather than restating the spellings: a second

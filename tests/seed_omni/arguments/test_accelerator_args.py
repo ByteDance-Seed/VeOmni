@@ -303,7 +303,7 @@ def test_validate_omni_accelerator_leaves_a_disabled_compile_alone():
     acc = SimpleNamespace(
         torch_compile=TorchCompileConfig(enable=False),
         ulysses_size=2,
-        cp_size=2,
+        cp_size=1,
         enable_async=True,
     )
 
@@ -515,8 +515,8 @@ def test_deep_update_merges_sp_and_cp_from_base_and_override(monkeypatch):
 def test_deep_update_unreset_axis_rejected_by_cp_ulysses_guard(monkeypatch):
     """When top-level ``model.accelerator`` sets ``ulysses_size=2`` and a module
     overrides only ``cp_size=2`` without resetting ``ulysses_size=1``, ``_deep_update``
-    merges both into ``(cp_size=2, ulysses_size=2)``, which ``AcceleratorConfig``
-    rejects because combined CP+Ulysses on a single module is not supported yet."""
+    merges both into ``(cp_size=2, ulysses_size=2)``, which the SeedOmni launcher
+    rejects."""
     monkeypatch.setenv("WORLD_SIZE", "8")
     args = _fake_args(
         accelerator=AcceleratorConfig(ulysses_size=2),
@@ -525,7 +525,7 @@ def test_deep_update_unreset_axis_rejected_by_cp_ulysses_guard(monkeypatch):
             MODULE_B: {"accelerator": {"fsdp_config": {"fsdp_mode": "fsdp2"}, "cp_size": 2}},
         },
     )
-    with pytest.raises(NotImplementedError, match="Context parallelism cannot be combined with Ulysses yet"):
+    with pytest.raises(NotImplementedError, match="SeedOmni modules support either context parallelism or Ulysses"):
         build_omni_model_runtime_args(args)
 
 
