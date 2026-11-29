@@ -661,15 +661,21 @@ class MixedPrecisionConfig:
         _check_dtype(self.output_dtype)
 
 
+DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES = 64 * 1024**2
+
+
 def validate_low_precision_reduce_scatter_comm(
     enabled: bool,
     mixed_precision: MixedPrecisionConfig,
     *,
     fsdp_mode: str = "fsdp2",
+    hccl_min_input_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
 ) -> bool:
     """Validate the opt-in flag and precision settings; return whether a custom path is needed."""
     if not isinstance(enabled, bool):
         raise ValueError("low_precision_reduce_scatter_comm must be a boolean (true or false).")
+    if type(hccl_min_input_bytes) is not int or hccl_min_input_bytes < 0:
+        raise ValueError("low_precision_reduce_scatter_min_bytes must be a non-negative integer.")
     if not enabled:
         return False
     if (
@@ -802,6 +808,10 @@ class FSDPConfig:
             )
         },
     )
+    low_precision_reduce_scatter_min_bytes: int = field(
+        default=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+        metadata={"help": "Minimum per-rank FP32 input size in bytes for BF16 ReduceScatter transport on Ascend."},
+    )
     max_load_broadcast_size: float = field(
         default=20.0,
         metadata={
@@ -839,7 +849,10 @@ class FSDPConfig:
             raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
-            self.low_precision_reduce_scatter_comm, self.mixed_precision, fsdp_mode=self.fsdp_mode
+            self.low_precision_reduce_scatter_comm,
+            self.mixed_precision,
+            fsdp_mode=self.fsdp_mode,
+            hccl_min_input_bytes=self.low_precision_reduce_scatter_min_bytes,
         )
 
 

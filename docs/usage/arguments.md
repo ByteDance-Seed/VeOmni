@@ -736,6 +736,7 @@ configured and never round-trip through a saved config.
 | expert_fsdp_shard_dim | `Optional[int]` | `None` | Override EP expert FSDP2 placement: `0` shards whole experts, `1` splits matrix rows. `None` preserves the existing placement/Muon policy; explicit values override it. Dim 0 requires evenly divisible local expert stacks. Applies to BF16 and FP8; see [FP8 MoE](../design/deepgemm_moe.md#whole-expert-fsdp-sharding-and-ep-combine). |
 | expert_weight_fp8_all_gather | `bool` | `False` | Gather DeepGEMM routed expert weights as E4M3 payloads and 128x128 block scales. Ignored when no experts use `deepgemm`. Selected experts require native FSDP2, BF16 mixed precision, block-aligned shards and no CPU offload. See [FP8 MoE](../design/deepgemm_moe.md#optional-fp8-parameter-all-gather). |
 | low_precision_reduce_scatter_comm | `bool` | `False` | Use `mixed_precision.param_dtype` for node-local FSDP2 ReduceScatter communication while keeping FP32 accumulation. CUDA/NCCL supports BF16 or FP16. Ascend/HCCL supports BF16 only. See the precision and topology tables below. |
+| low_precision_reduce_scatter_min_bytes | `int` | `67108864` | Minimum per-rank FP32 bucket size in bytes for Ascend/HCCL BF16 transport. Applies when `low_precision_reduce_scatter_comm` is enabled. |
 | max_load_broadcast_size | `float` | `20.0` | Maximum size (in GB) of parameters broadcasted from rank 0 during loading weights (FSDP2). Parameters exceeding this threshold will be chunked according to the parallel plan before broadcasting. |
 | mixed_precision | `MixedPrecisionConfig` | — | Mixed precision configuration. |
 | hyper_parallel | `HyperParallelFSDPConfig` | — | Hyper FSDP communication and prefetch settings; see below. |
@@ -755,6 +756,11 @@ model:
       low_precision_reduce_scatter_comm: true
 ```
 
+On Ascend, buckets smaller than the 64 MiB default use the native FP32 HCCL collective. Set
+`low_precision_reduce_scatter_min_bytes` to tune this threshold for your hardware and workload, or to `0`
+to use BF16 transport for every eligible bucket. The threshold uses the full padded FP32 input on each rank,
+before casting and before sharding.
+
 #### Which training layouts use it?
 
 CUDA/NCCL supports BF16 or FP16 transport. Ascend/HCCL supports BF16 transport with a one-dimensional
@@ -763,7 +769,7 @@ FSDP mesh. A node means a physical machine. VeOmni checks the actual placement o
 
 | Training layout | RS behavior | Warning or error? |
 | --- | --- | --- |
-| Single-node FSDP with multiple devices | Communicate in `param_dtype`; sum in FP32 | No fallback warning |
+| Single-node FSDP with multiple devices | Communicate in `param_dtype` and sum in FP32 for eligible buckets | No fallback warning |
 | Multi-node FSDP whose RS group spans machines | Keep native PyTorch RS | Warning; training continues |
 | CUDA HSDP with RS inside each node and AllReduce between nodes | Communicate RS in `param_dtype`; replica AllReduce stays FP32 | No fallback warning |
 | CUDA HSDP whose RS group spans machines | Keep native communication for all replica-linked shard groups | Warning; training continues |
@@ -782,6 +788,10 @@ When the option is enabled with BF16/FP16 parameters, FP32 reduction and eligibl
 VeOmni converts the FP32 ReduceScatter input to `mixed_precision.param_dtype`, performs an all-to-all over
 the shard group, and accumulates directly into the FP32 output. HSDP replica AllReduce stays native FP32;
 parameter AllGather is unchanged.
+
+On Ascend, the BF16 path adds each received peer shard directly into the FP32 output, avoiding a
+temporary FP32 copy of the full receive buffer. The BF16 send and receive buffers still contribute to
+peak memory. Buckets below the threshold use a native FP32 sum with the same gradient scaling.
 
 ![Native FP32 ReduceScatter compared with node-local BF16 or FP16 all-to-all transport followed by local FP32 sum and scaling. Both paths retain FP32 ReduceScatter input and output. HSDP replica AllReduce remains native FP32, using SUM on the custom path because full-mesh scaling is applied in the ReduceScatter hook. Parameter AllGather is unchanged.](../assets/reduce_scatter_transport.png)
 

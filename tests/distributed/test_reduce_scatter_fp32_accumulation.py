@@ -61,6 +61,37 @@ def test_low_precision_transport_accumulates_and_outputs_fp32(monkeypatch, dtype
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("min_bytes", [16, 17])
+def test_hccl_selects_transport_at_the_fp32_input_size_threshold(monkeypatch, min_bytes):
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    input_tensor = torch.tensor([256.0, 1.002, 1.0, 1.0])
+    output_tensor = torch.empty(2)
+    group = object()
+
+    def reduce_scatter(output, source, *, op, group, async_op):
+        torch.sum(source.view(2, -1), dim=0, out=output)
+
+    with (
+        mock.patch.object(dist, "reduce_scatter_tensor", side_effect=reduce_scatter) as native,
+        mock.patch.object(
+            dist, "all_to_all_single", side_effect=lambda out, src, **kwargs: out.copy_(src)
+        ) as exchange,
+    ):
+        comm = FP32ReduceScatterWithLowPrecisionTransport(torch.bfloat16, 0.25, hccl_min_input_bytes=min_bytes)
+        comm(output_tensor, input_tensor, group, dist.ReduceOp.SUM)
+
+    if min_bytes == input_tensor.nbytes:
+        native.assert_not_called()
+        exchange.assert_called_once()
+        assert exchange.call_args.args[1].dtype == torch.bfloat16
+        input_tensor = input_tensor.bfloat16().float()
+    else:
+        exchange.assert_not_called()
+        native.assert_called_once_with(output_tensor, input_tensor, op=dist.ReduceOp.SUM, group=group, async_op=False)
+    torch.testing.assert_close(output_tensor, input_tensor.view(2, -1).sum(0) * 0.25, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_fp16_transport_obeys_fp16_finite_range(monkeypatch):
     monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(
@@ -385,6 +416,7 @@ def test_low_precision_rs_flag_configuration_reaches_builder(monkeypatch, enable
         FSDPConfig,
         {
             "low_precision_reduce_scatter_comm": enabled,
+            "low_precision_reduce_scatter_min_bytes": 33554432,
             "mixed_precision": {"param_dtype": param_dtype, "reduce_dtype": "float32"},
         },
     )
@@ -406,12 +438,14 @@ def test_low_precision_rs_flag_configuration_reaches_builder(monkeypatch, enable
             model,
             mixed_precision=config.mixed_precision,
             low_precision_reduce_scatter_comm=config.low_precision_reduce_scatter_comm,
+            low_precision_reduce_scatter_min_bytes=config.low_precision_reduce_scatter_min_bytes,
             enable_gradient_checkpointing=False,
         )
         is model
     )
     assert len(calls) == 1
     assert calls[0]["low_precision_reduce_scatter_comm"] is enabled
+    assert calls[0]["low_precision_reduce_scatter_min_bytes"] == 33554432
     assert calls[0]["mixed_precision"].param_dtype == param_dtype
 
 
@@ -629,7 +663,8 @@ def test_parallelize_registers_transport_only_for_eligible_mesh(
             topology_calls.append(mesh)
             return node_local
 
-    def record_registration(model, *, transport_dtype, reduction_scales):
+    def record_registration(model, *, transport_dtype, reduction_scales, hccl_min_input_bytes):
+        assert hccl_min_input_bytes is None
         registration_calls.append((model, transport_dtype, dict(reduction_scales)))
         return len(reduction_scales)
 
@@ -732,7 +767,8 @@ def test_parallelize_checks_dense_and_expert_meshes_independently(
     registration_calls = []
     wrapping_calls = {}
 
-    def record_registration(model, *, transport_dtype, reduction_scales):
+    def record_registration(model, *, transport_dtype, reduction_scales, hccl_min_input_bytes):
+        assert hccl_min_input_bytes is None
         registration_calls.append(dict(reduction_scales))
         return len(reduction_scales)
 
@@ -1041,26 +1077,34 @@ def _run_fsdp2_hccl_optimizer_step():
     _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, device_type="npu")
     precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
-    def build(enabled):
+    def build(enabled, **kwargs):
         return torch_parallelize.build_parallelize_model(
             Linear(32, 16, bias=False, device="meta"),
             mixed_precision=precision,
             enable_gradient_checkpointing=False,
             low_precision_reduce_scatter_comm=enabled,
             init_device="meta",
+            **kwargs,
         )
 
     baseline = build(False)
-    candidate = build(True)
+    candidate = build(True, low_precision_reduce_scatter_min_bytes=0)
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    inputs = torch.full((8, 32), (rank + 1) / 8, dtype=torch.bfloat16, device=f"npu:{local_rank}")
-    baseline(inputs).sum().backward()
+    device = f"npu:{local_rank}"
+    inputs = torch.full((8, 32), 32.0 if rank == 0 else 0.125, dtype=torch.bfloat16, device=device)
+    loss_weights = torch.ones(16, dtype=torch.float32, device=device)
+    loss_weights[8:] = 2.0
+    (baseline(inputs).float() * loss_weights).sum().backward()
     with mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
-        candidate(inputs).sum().backward()
+        (candidate(inputs).float() * loss_weights).sum().backward()
     exchange.assert_called_once()
     assert exchange.call_args.args[1].dtype == torch.bfloat16
 
-    torch.testing.assert_close(candidate.weight.grad.to_local(), baseline.weight.grad.to_local(), rtol=0, atol=0)
+    actual_grad = candidate.weight.grad.to_local()
+    # Each peer contributes an exact BF16 value, but their FP32 average needs the extra mantissa bit.
+    expected_grad = torch.full_like(actual_grad, 128.5 * (rank + 1))
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+    torch.testing.assert_close(actual_grad, baseline.weight.grad.to_local(), rtol=0, atol=0)
     expected = baseline.weight.to_local().detach().clone()
     for model in (baseline, candidate):
         torch.optim.SGD(model.parameters(), lr=0.125).step()
@@ -1083,16 +1127,19 @@ def _run_fsdp2_hccl_expert_optimizer_step():
     )
     precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
-    def build(enabled):
+    def build(enabled, **kwargs):
         return torch_parallelize.build_parallelize_model(
             ToyMoeAndEmbedModel(),
             mixed_precision=precision,
             enable_gradient_checkpointing=False,
             low_precision_reduce_scatter_comm=enabled,
             init_device="meta",
+            **kwargs,
         )
 
-    baseline, candidate = build(False), build(True)
+    baseline = build(False)
+    fallback = build(True)
+    candidate = build(True, low_precision_reduce_scatter_min_bytes=0)
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     inputs = torch.full((16,), (rank + 1) / 8, dtype=torch.bfloat16, device=f"npu:{local_rank}")
     factor = (rank + 1) / world_size
@@ -1102,12 +1149,25 @@ def _run_fsdp2_hccl_expert_optimizer_step():
     group_sizes = {dist.get_world_size(call.kwargs["group"]) for call in exchange.call_args_list}
     assert group_sizes == {world_size, world_size // 2}
     assert all(call.args[1].dtype == torch.bfloat16 for call in exchange.call_args_list)
-    for actual, expected in zip(candidate.parameters(), baseline.parameters(), strict=True):
-        torch.testing.assert_close(actual.grad.to_local(), expected.grad.to_local(), rtol=0, atol=0)
-    for model in (baseline, candidate):
+    with (
+        mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange,
+        mock.patch.object(dist, "reduce_scatter_tensor", wraps=dist.reduce_scatter_tensor) as native,
+    ):
+        (fallback(inputs).float() * factor).backward()
+    exchange.assert_not_called()
+    assert {dist.get_world_size(call.kwargs["group"]) for call in native.call_args_list} == {
+        world_size,
+        world_size // 2,
+    }
+    assert all(call.args[1].dtype == torch.float32 for call in native.call_args_list)
+    for model in (candidate, fallback):
+        for actual, expected in zip(model.parameters(), baseline.parameters(), strict=True):
+            torch.testing.assert_close(actual.grad.to_local(), expected.grad.to_local(), rtol=0, atol=0)
+    for model in (baseline, candidate, fallback):
         torch.optim.SGD(model.parameters(), lr=0.125).step()
-    for actual, expected in zip(candidate.parameters(), baseline.parameters(), strict=True):
-        torch.testing.assert_close(actual.to_local(), expected.to_local(), rtol=0, atol=0)
+    for model in (candidate, fallback):
+        for actual, expected in zip(model.parameters(), baseline.parameters(), strict=True):
+            torch.testing.assert_close(actual.to_local(), expected.to_local(), rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=from_parameter("world_size"))
