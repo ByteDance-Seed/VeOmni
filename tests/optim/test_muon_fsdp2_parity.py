@@ -428,12 +428,34 @@ def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict, *, nesterov
 
 
 def _one_param_budget_for(optimizer):
-    """Swap budget that admits exactly one parameter per batch (test seam)."""
+    """Swap budget equal to the next parameter's state, so a batch holds one non-empty parameter.
+
+    Returning the *next* parameter's size (not the largest one) is what makes the
+    budget admit exactly one parameter: the second candidate always satisfies
+    ``bytes_moved + param_bytes > budget``. A largest-parameter budget would let
+    several small parameters share a batch.
+    """
 
     def budget(params=None):
-        return max(optimizer._param_bytes.values())
+        for p in params or ():
+            size = optimizer._param_bytes[p]
+            if size:
+                return size
+        return 0
 
     return budget
+
+
+def _one_param_batch_assertion(swap_batches, param_bytes):
+    """Wrap a swap-batch generator, asserting one non-empty parameter per batch."""
+
+    def batches(params):
+        for batch in swap_batches(params):
+            non_empty = sum(1 for p in batch if param_bytes[p])
+            assert non_empty == 1, f"swap budget must admit one non-empty parameter per batch, got {non_empty}"
+            yield batch
+
+    return batches
 
 
 def _run_qwen3_moe(
@@ -510,12 +532,18 @@ def _run_qwen3_moe(
             from veomni.optim.swap_muon import SwapMuon
 
             opt = SwapMuon(muon_params, **muon_kwargs)
-            # One parameter per swap batch, so an all-to-all bucket (two entries on
-            # this mesh) necessarily spans batches. A CPU-only run would otherwise
-            # report an infinite budget and never exercise the bucketed release,
-            # including the ``nesterov=False`` case where ``update`` aliases the
-            # momentum buffer that is about to be swapped out.
+            # The budget admits one parameter per swap batch, so the entries of an
+            # all-to-all bucket (one per fsdp rank) land in separate batches and the
+            # bucket outlives the batch that started it. A CPU-only run would
+            # otherwise report an infinite budget and never exercise the bucketed
+            # release, including the ``nesterov=False`` case where ``update`` aliases
+            # the momentum buffer that is about to be swapped out.
             opt._batch_budget_bytes = _one_param_budget_for(opt)
+            # Pin the batch composition this scenario depends on. Without the
+            # assertion a future change to ``_swap_in_batch`` could silently let
+            # several small parameters share a batch, and the bucket would flush
+            # inside one batch again.
+            opt._swap_batches = _one_param_batch_assertion(opt._swap_batches, opt._param_bytes)
         else:
             opt = DistributedMuon(muon_params, **muon_kwargs)
         name_to_param = dict(zip(muon_names, muon_params))
