@@ -351,6 +351,7 @@ _MM_METADATA_WIRED_CASES: set[str] = {
     "qwen2_5_vl-fa2",
     "qwen2_5_omni-fa2",
     "minimax_m3_vl-fa2-fused",
+    "glm5_next-eager",
 }
 
 
