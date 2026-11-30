@@ -185,6 +185,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
             ns_implementation = str(group.get("ns_implementation", "gram_quack"))
             gram_ns_reset_iterations = tuple(group.get("gram_ns_reset_iterations", (2,)))
             head_blocks = int(group.get("head_blocks", 1))
+            expert_ns_max_experts = self._expert_ns_max_experts
             # Scope settings travel inside ns_kwargs so the all-to-all owner path
             # reads them from one dict.
             ns_kwargs = {
@@ -194,6 +195,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
                 "ns_implementation": ns_implementation,
                 "gram_ns_reset_iterations": gram_ns_reset_iterations,
                 "head_blocks": head_blocks,
+                "expert_ns_max_experts": expert_ns_max_experts,
             }
 
             # Keep at most one owner-assignment chunk live per mesh/dtype. This
@@ -243,6 +245,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
                             )
                     else:
                         ortho = self._compute_ortho(update, kind, **ns_kwargs)
+                        del update
                         self._apply_ortho(
                             p,
                             ortho,
@@ -252,6 +255,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
                             adjust_lr_fn=adjust_lr_fn,
                             head_blocks=head_blocks,
                         )
+                        del ortho
                         # Only this path's state is free here: a bucketed param keeps
                         # its ``update`` alive until the bucket flushes.
                         self._release_momentum(p)
