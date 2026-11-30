@@ -70,7 +70,7 @@ class SwapAdamW(HostStateMixin, Optimizer):
     Args:
         params: Parameters or parameter groups, as for ``torch.optim.Optimizer``.
         device_memory_fraction: Fraction of the *currently free* device memory used
-            to size each streamed-in batch, recomputed every step. Must fit at
+            to size each streamed-in batch, recomputed every batch. Must fit at
             least the largest single parameter's states.
         pin_memory: Pin the host-side state buffers. Improves transfer bandwidth
             at the cost of page-locked host memory; a failed pinned allocation
@@ -90,7 +90,7 @@ class SwapAdamW(HostStateMixin, Optimizer):
         weight_decay: float = 1e-2,
         amsgrad: bool = False,
         *,
-        device_memory_fraction: float = 0.8,
+        device_memory_fraction: float = 0.7,
         pin_memory: bool = True,
         chunk_bytes: int = 128 << 20,
     ) -> None:

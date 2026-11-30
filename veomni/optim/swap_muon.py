@@ -42,22 +42,21 @@ of truth for the math; an upstream change to it must be mirrored here, and
 ``tests/optim/test_swap_muon.py`` compares the two step by step.
 
 State offload removes ``1x`` the parameter bytes (Muon keeps a single momentum
-buffer, unlike AdamW's two moments). Newton-Schulz temporaries and the
-all-to-all buckets are ``DistributedMuon``'s own peak, so
-``device_memory_fraction`` should stay well below 1: the batch budget reserves
-room for them in ``_ns_reserve_bytes``.
+buffer, unlike AdamW's two moments). Newton-Schulz and the all-to-all still need
+device memory on top of the streamed state; that is the headroom the unused part
+of ``device_memory_fraction`` is there for.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Iterable
 
 import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from ..utils import logging
-from .host_state import _INFINITE_BUDGET, HostStateMixin, _to_local
+from .host_state import HostStateMixin, _to_local
 from .muon import (
     _KIND_FSDP_GATHER_2D,
     DistributedMuon,
@@ -77,10 +76,10 @@ class SwapMuon(HostStateMixin, DistributedMuon):
         params: Parameters or parameter groups, as for ``DistributedMuon``.
         device_memory_fraction: Fraction of the *currently free* device memory
             used to size one streamed batch of momentum state, recomputed before
-            every batch. The Newton-Schulz / all-to-all reserve is deducted from
-            that budget, so one parameter's shard has to fit inside the remainder.
-            The builder passes ``OptimizerConfig.state_offload_device_memory_fraction``
-            here (default ``0.8``); the constructor default matches it.
+            every batch; the rest is headroom for the step itself (Newton-Schulz,
+            the all-to-all). The builder passes
+            ``OptimizerConfig.state_offload_device_memory_fraction`` here
+            (default ``0.7``); the constructor default matches it.
         pin_memory: Pin the host-side momentum buffers. A failed pinned
             allocation falls back to pageable memory with a rank-0 warning.
 
@@ -91,7 +90,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
         self,
         params: Iterable[torch.nn.Parameter],
         *,
-        device_memory_fraction: float = 0.8,
+        device_memory_fraction: float = 0.7,
         pin_memory: bool = True,
         **muon_kwargs: Any,
     ) -> None:
@@ -112,7 +111,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
 
     # ------------------------------------------------------------- step
 
-    def _swap_batches(self, params: List[Tensor]) -> Iterable[List[Tensor]]:
+    def _swap_batches(self, params: list[Tensor]) -> Iterable[list[Tensor]]:
         """Yield memory-budgeted batches of ``params`` in their original order."""
         index = 0
         while index < len(params):
@@ -134,13 +133,13 @@ class SwapMuon(HostStateMixin, DistributedMuon):
 
     def _flush_and_release(
         self,
-        entries: List[Tuple[Tensor, Tensor]],
+        entries: list[tuple[Tensor, Tensor]],
         mesh: Any,
-        ns_kwargs: Dict[str, Any],
+        ns_kwargs: dict[str, Any],
         *,
         lr: float,
         weight_decay: float,
-        adjust_lr_fn: Optional[str],
+        adjust_lr_fn: str | None,
     ) -> None:
         """Flush one all-to-all bucket, then release its parameters' state.
 
@@ -202,7 +201,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
             # bounds temporary updates and orthogonalized shards by world size
             # instead of retaining the entire optimizer group. The dict outlives a
             # swap batch on purpose: batch boundaries must not cut a bucket.
-            a2a_buckets: Dict[Tuple[Any, torch.dtype], List[Tuple[Tensor, Tensor]]] = {}
+            a2a_buckets: dict[tuple[Any, torch.dtype], list[tuple[Tensor, Tensor]]] = {}
 
             active = [p for p in group["params"] if p.grad is not None]
             # A parameter frozen at construction has no host state yet (``_init_states``
@@ -275,43 +274,6 @@ class SwapMuon(HostStateMixin, DistributedMuon):
             self._release_after_batch()
 
         return loss
-
-    # --------------------------------------------------------- budget
-
-    def _ns_reserve_bytes(self, params: Sequence[Tensor]) -> int:
-        """Device bytes Newton-Schulz and the all-to-all bucket need, per parameter.
-
-        The budget only accounts for momentum state; the interpreter needs room
-        *on top* of it for the update tensor, the orthogonalization temporaries,
-        a gathered full matrix on the fallback paths, and up to ``world - 1``
-        bucketed updates. Sizing that from the largest shard in the remaining
-        parameters keeps the estimate cheap and conservative.
-
-        The factor is kind-agnostic and assumes one unchunked Newton-Schulz call,
-        so a locally-sharded expert stack (``muon_expert_zero_comm``) and
-        ``expert_ns_max_experts`` chunking are over-estimated on purpose:
-        under-reserving here would turn a clear "budget too small" error into a
-        device OOM inside Newton-Schulz.
-        """
-        max_shard = max((self._param_bytes.get(p, 0) for p in params), default=0)
-        if max_shard == 0:
-            return 0
-        world = 1
-        for p in params:
-            mesh = p.device_mesh if isinstance(p, DTensor) else None
-            if mesh is not None:
-                world = max(world, max(mesh.size(d) for d in range(mesh.ndim)))
-        # 4x for update + cast + Gram matrix + baddbmm workspace, then one full
-        # gathered matrix (world x shard), then the bucketed updates
-        # ((world - 1) x shard).
-        return (4 + 2 * world) * max_shard
-
-    def _batch_budget_bytes(self, params: Optional[Sequence[Tensor]] = None) -> int:
-        if self._device_type == "cpu":
-            return _INFINITE_BUDGET
-        if params is None:
-            return max(int(self._device_free_bytes() * self.device_memory_fraction), 0)
-        return max(int(self._device_free_bytes() * self.device_memory_fraction) - self._ns_reserve_bytes(params), 0)
 
     # ----------------------------------------------------- checkpoint
 

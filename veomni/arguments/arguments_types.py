@@ -95,7 +95,7 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
-                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
+                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the optimizer states "
                 "in host buffers and streams them to the device in batches, lowering peak device "
                 "memory (type='adamw' or 'muon'; for 'muon' only the Muon leaves are moved, its "
                 "AdamW leaf is small and stays resident)."
@@ -160,12 +160,14 @@ class OptimizerConfig:
     )
     # ---- state_offload-specific (only consulted when state_offload == "cpu") ----
     state_offload_device_memory_fraction: float = field(
-        default=0.8,
+        default=0.7,
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
                 "used to size one streamed batch of optimizer states. It is recomputed every batch; "
-                "a parameter whose states exceed it cannot be swapped in and step() raises."
+                "a parameter whose states exceed it cannot be swapped in and step() raises. The remaining "
+                "headroom is shared with the step's own temporaries (for Muon, Newton-Schulz and the "
+                "all-to-all); lower this value if an offloaded step still runs out of memory."
             )
         },
     )

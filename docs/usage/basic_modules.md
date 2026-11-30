@@ -397,11 +397,12 @@ lm_head, norms and a few gate matrices, a small fraction of the parameters, so
 host-state plumbing there would cost a round-trip for little memory gain. The
 split, the parameter groups, the all-to-all bucketing and
 the update math are unchanged, so the numerics match a resident Muon run. The
-batch budget already deducts Muon's Newton–Schulz and all-to-all temporaries, so
-the default `state_offload_device_memory_fraction` of `0.8` still leaves about
-20% device headroom; lower it only if a profile shows that reserve is
-under-estimated — a smaller fraction shrinks each streamed batch, i.e. more,
-smaller host↔device copies.
+budget sizes the streamed momentum only; the remaining headroom is shared with
+the step's own temporaries (Newton–Schulz and the all-to-all for Muon), whose
+footprint depends on the model and the device. The default
+`state_offload_device_memory_fraction` is `0.7`; lower it if an offloaded step
+still runs out of memory — a smaller fraction streams less state per batch, i.e.
+more, smaller host↔device copies.
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 

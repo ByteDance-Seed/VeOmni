@@ -461,7 +461,7 @@ def _build_state_offload_optimizer(
             eps=eps,
             weight_decay=weight_decay,
             device_memory_fraction=(
-                0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
+                0.7 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
             ),
             pin_memory=True if optimizer_config is None else optimizer_config.state_offload_pin_memory,
         )
@@ -788,7 +788,7 @@ def _build_muon_with_adamw(
             )
 
     state_offload = optimizer_config is not None and optimizer_config.state_offload == "cpu"
-    offload_fraction = 0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
+    offload_fraction = 0.7 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
     offload_pin_memory = True if optimizer_config is None else optimizer_config.state_offload_pin_memory
 
     def _make_muon(params: List[torch.nn.Parameter]) -> DistributedMuon:

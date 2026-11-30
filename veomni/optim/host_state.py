@@ -259,9 +259,10 @@ class HostStateMixin:
     def _batch_budget_bytes(self, params: Sequence[Tensor] | None = None) -> int:
         """Bytes of optimizer state swapped in per batch.
 
-        Subclasses may look at the remaining ``params`` to subtract the peak
-        interpreter memory their update needs (for example Muon's Newton-Schulz
-        temporaries); only the state itself is budgeted by default.
+        The fraction is applied to the live free device memory; the rest is
+        headroom for the step's own temporaries. ``_swap_in_batch`` passes the
+        not-yet-processed ``params`` so a test (or a future subclass) can force
+        a batch size from them; the default ignores the argument.
         """
         if self._device_type == "cpu":
             return _INFINITE_BUDGET

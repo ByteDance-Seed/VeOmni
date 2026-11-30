@@ -175,6 +175,17 @@ class TestParity:
 
         _assert_momentum_matches(stock, swap, stock_p, swap_p)
 
+    def test_batch_budget_is_the_free_memory_fraction(self, cpu_mesh, monkeypatch):
+        # There is no extra reserve: the budget is exactly free memory times the
+        # fraction, and the constructor default matches OptimizerConfig's 0.7.
+        swap_p = nn.Parameter(_dtensor(torch.randn(5, 3), cpu_mesh))
+        swap = SwapMuon([swap_p], **_MUON_KWARGS)
+        assert swap.device_memory_fraction == 0.7
+
+        monkeypatch.setattr(swap, "_device_type", "cuda")
+        monkeypatch.setattr(swap, "_device_free_bytes", lambda: 1_000_000)
+        assert swap._batch_budget_bytes(swap.param_groups[0]["params"]) == 700_000
+
 
 class TestCheckpoint:
     def test_stock_state_loads_into_swap_and_continues_identically(self):

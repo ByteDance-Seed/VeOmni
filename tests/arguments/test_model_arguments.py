@@ -42,6 +42,9 @@ class TestWhereTheLoaderReadsTheConfigFrom:
 
 
 def test_state_offload_device_memory_fraction_is_coerced_and_ranged():
+    # The default leaves the rest of the free memory as headroom for the step's
+    # own temporaries (Newton-Schulz and the all-to-all for Muon).
+    assert OptimizerConfig(state_offload="cpu").state_offload_device_memory_fraction == 0.7
     # YAML resolves an exponent literal without a decimal point to a string; it
     # must be coerced before the range check instead of raising TypeError.
     assert (
