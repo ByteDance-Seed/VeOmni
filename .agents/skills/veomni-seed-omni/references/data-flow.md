@@ -100,3 +100,32 @@ across module combinations:
 - Inference skips absent optional inputs.
 - If a module generates a raw item mid-FSM during inference, the consuming
   module preprocesses that generated item on the fly in `generate`.
+
+## Traps that reached review
+
+- **Token counts from a processor attribute that may be absent.** A permissive
+  `getattr(processor, "patch_size", 1)` fallback counted one token per pixel —
+  147456 instead of 576 at 384/16 — and `dyn_bsz` then discarded ordinary
+  samples under the limit. Take the count from the module config
+  (`vision_config.patch_size`) and raise if neither source has run yet.
+- **Token counts from a class constant.** A codec processor's
+  `num_image_tokens = 576` is a fixed default; the real grid may be 2×2 = 4.
+  Derive from `vq_config.num_patches`.
+- **A dummy that carries no length.** A 100-frame dummy audio item without
+  `_OMNI_TOKEN_LEN` counts as zero rows while its encoder hook still processes
+  them, understating the `dyn_bsz` budget. Stamp the dummy exactly as a real
+  item.
+- **Writing to a row the merge has already dropped.** `maybe_merge_outputs` does
+  `parts.pop()`, so `tail.meta[...] = ...` after it writes to an object no longer
+  in the carrier. Read `conversation_list[-1]` **after** the merge.
+- **Sealing a row the next node still needs.** If `_flush_text_generated`
+  renames the tail to `text`, a downstream node asserting `tail.type == "output"`
+  fails. Flush without sealing on that path.
+- **Metadata shapes that disagree between producers and consumers.** The audio
+  codec emits `meta[AUDIO_METADATA_KEY].sampling_rate`; corpus tooling reading
+  `meta["sampling_rate"]` rejected every valid reply, and treated 24 kHz clips as
+  16 kHz. Read the typed metadata the producer emits.
+
+**Source of truth for a length:** the value the GPU hook will use. If the CPU
+preprocessor computes it one way and the forward computes it another, `dyn_bsz`
+is budgeting against a different sequence than the one that runs.

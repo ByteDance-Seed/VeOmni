@@ -53,8 +53,17 @@ Use this reference to decide which files to trust before editing SeedOmni.
 
 ## Skill Resources
 
+- `references/new-model-playbook.md`
+  - The end-to-end phase sequence for a new family. Start here for a port.
+- `references/review-defect-taxonomy.md`
+  - What got recent ports sent back in review, and the check that prevents each
+    class. Read before opening a PR.
 - `references/*.md`
   - Task-specific contracts and workflows.
+- `.agents/skills/veomni-seed-omni/scripts/preflight.py`
+  - Mechanical pre-PR gate: launcher parsing, config-path existence,
+    graph↔modules coherence, doc anchors, vacuous-test shapes, converter
+    `assign=True`, and the two CI scanners.
 - `templates/*.yaml`
   - Config skeletons. They are starting points only; compare with live configs
     before committing.

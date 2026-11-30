@@ -76,6 +76,45 @@ model:
     infer_type: infer_gen
 ```
 
+### Two rules that cost review rounds
+
+**An endpoint runs at most once per state body.** `GenerationGraph.iter_nodes`
+de-duplicates by canonical `module.method` name, so writing `janus_llama` twice
+in one body leaves the second occurrence silently unexecuted — on Janus that made
+`text_ar` sample from a raw embedding with CFG off, and the second `janus_llama`
+intended to consume the final VQ token simply never ran. If a scenario needs a
+second pass over the same endpoint, give it its own state. Two P1 findings
+confirmed the interleaved graph was not salvageable this way, and it was deleted
+rather than patched again — a scenario no available checkpoint can drive is not
+worth scaffolding.
+
+**Body order is execution order, not just topology.** A body listing the
+backbone before the node that prepares its inputs runs the backbone on stale
+hidden states. On Janus this made `text_ar` run `[llama.generate,
+text_encoder.generate]`; the fix reversed it to match `infer_und`.
+
+Check both when you add a state, and assert them in a test over
+`iter_nodes` — for example "every AR state samples before running the backbone
+again".
+
+## Recipes must load the modules their graphs name
+
+`infer_type` and the `modules` file are independent knobs, and nothing forces
+them to agree: a speech command pointing at `thinker_only/modules.yaml` (which
+omits Talker and Codec) fails validation because `audio_output` needs both. Give
+each scenario its own `modules.yaml` pair and switch **both** `infer_type` and
+`model.model_config.modules` together, in the doc as well as the recipe.
+
+A second trap lives in module `model_config` blocks: **omitting a field
+preserves the value stored in the checkpoint.** A text-only recipe built from a
+checkpoint exported by the talker recipe inherits
+`add_speech_system_prompt: true` and `collect_thinker_states: true`, silently
+injecting a speech persona and retaining unused traces. State such flags
+explicitly in every recipe that must not inherit them.
+
+Run `.agents/skills/veomni-seed-omni/scripts/preflight.py` to check the
+graph↔modules half of this mechanically.
+
 ## Generation Graphs In A Checkpoint
 
 `OmniConfig` stores **every** scenario, not just the active one, so an exported

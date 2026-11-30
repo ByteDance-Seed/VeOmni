@@ -33,6 +33,13 @@ modules/<family>/<submodule>/
 ## 2. Runtime Rules
 
 - Graph endpoints and hooks return `dict[str, Any]`.
+- **Accept the batch keys you do not own.** `WeightedMultiSourceDataset` appends
+  `ds_idx` and `source_name` to every sample and `SeedOmniCollator` forwards the
+  whole batch to each node, so `forward_pre` / `encode_pre` / `decode_pre` that
+  take an exact signature die with an unexpected-keyword error before their
+  first forward. Take `**kwargs` and drop what you do not need, as
+  `Qwen3VLVision.forward_pre` does. Cover it with a test that passes a collated
+  multisource batch, not a bare `conversation_list`.
 - Use `@pre_forward("<method>")` and `@post_forward("<method>")` when a module
   has multiple graph call-sites.
 - Return loss under the exact key `"_loss"` (`OmniModel.forward()` pops
@@ -42,11 +49,17 @@ modules/<family>/<submodule>/
 - Mutate `ConversationItem` fields in place and return
   `{"conversation_list": conversation}`.
 - Keep tokenizers and processors inside the owning module's subfolder via
-  `get_assets()` / `attach_module_assets`.
+  `get_assets()` / `attach_module_assets`. A feature extractor stored only as
+  `_feature_extractor` is invisible to the asset binder and the HF exporter,
+  which look for `_processor` — the exported module then cannot reload it. Bind
+  the same object under both names when a module owns an audio or audio-like
+  extractor.
 - In training, every active node runs on every micro-batch: use per-sample
   CPU-preprocessor dummies (with `_OMNI_TOKEN_LEN` set in `item.meta` so
   `dyn_bsz` counts physical and effective tokens accurately) or `dummy_inputs()`
-  + a `0.0` anchor when a modality is absent.
+  + a `0.0` anchor when a modality is absent. A zero-row anchor must be
+  `sum() * 0`, never `mean()`: `mean()` of an empty slice is NaN and `NaN * 0`
+  still propagates into the real rows it was meant to touch with zero gradient.
 - For shared stateless carrier helpers called by both `modeling.py` and
   `accelerated/accelerated.py`, define plain module-level functions in
   `modeling.py`.
@@ -107,7 +120,9 @@ Workflow:
 2. Implement `configuration.py`, `modeling.py`, `accelerated/accelerated.py`,
    and optional `processing.py`, then register in `modules/__init__.py`.
 3. Wire `modules_train.yaml`, `graph_train.yaml`, and `infer/` YAML configs.
-4. Validate with `pytest tests/seed_omni/ -q` and `make quality`.
+4. Validate with `references/validation.md` and
+   `.agents/skills/veomni-seed-omni/scripts/preflight.py`, then `pytest
+   tests/seed_omni -q` and `make quality`.
 
 ## Ops configuration base
 

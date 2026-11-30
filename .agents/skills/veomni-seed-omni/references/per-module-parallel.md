@@ -166,3 +166,70 @@ DeepStack visual embeds and 3-row M-RoPE `position_ids` after normalizing
 - Under `torchrun`, pin eager full-replica modules to each rank's local device.
 - Keep separate module config files for eager and distributed inference when
   both modes are supported.
+- A generation path that only slices in `pre_forward` must **refuse**
+  `sp_size > 1` rather than run: `generate` feeds the full prompt on every rank,
+  so attention exchanges lengths for one shard against a replicated sequence.
+  Raise with the supported mode named, as `JanusLlama.generate` and
+  `Qwen3VLLlm.generate` do.
+
+## Traps that reached review
+
+Every item below was a real finding on a shipped port. `review-defect-taxonomy.md`
+section A carries the longer version.
+
+- **Double-sharding a batch-sharded tower.** A tower whose `pre_forward` already
+  slices the image batch across the SP group must pass `skip_ulysses=True` into
+  its own attention call, or Ulysses gathers patches from different images into
+  one sequence — silently, with wrong gradients. The flag is a no-op at
+  `sp_size == 1`.
+
+  **The flag only works if it reaches attention.** `skip_ulysses` travels as a
+  keyword, so every wrapper between your module and the attention call has to
+  forward `**kwargs`. An HF-derived submodule that names its parameters
+  explicitly and does not forward unknown ones will accept the call and drop the
+  flag — the same "correct shapes, wrong numbers" failure. Verify the chain ends
+  at attention (grep the attention entry point for `skip_ulysses`), and pin it
+  with a test that captures the kwargs the attention call received, not only with
+  a numerical comparison.
+- **Concatenating producer-local windows.** Each producer slices *its own*
+  subsequence, so two windows do not reconstruct this rank's packed window. A
+  mixed-modality batch must `gather_sp_sharded_groups` per producer (in the
+  exact order each producer concatenated, including audio and dummy images)
+  before the ordinary packer slices the reassembled row. Single-modality batches
+  keep the direct path — that is the only case the fast path was ever valid for.
+- **Building the mask from the local width.** Under shard handoff
+  `inputs_embeds.size(1)` is already this rank's window; shaping a mask from it
+  and then narrowing by the full-row schedule halves it twice. Build over the
+  full packed length and slice once.
+- **Computing that length from a different predicate than the packer.** If the
+  packer skips assistant-speech targets and the length does not, a 7-token row
+  becomes 24007 and DeepStack indexing runs off the end. Reuse the packer's own
+  predicate rather than writing a second copy of it.
+- **Keying the output shape off the input shape.** "Did my inputs arrive
+  sliced?" and "must my output be a window?" are different questions: a mixed
+  batch regathers inputs while the run-wide switch still demands a window on the
+  way out. Read `ps.sp_size > 1 and ps.skip_sp_gather_between_modules`.
+- **Averaging a batch-wide loss term per rank.** A product of two batch-level
+  means does not average across ranks. Gather the logits over the SP group,
+  strip the pad tail, then form the product.
+- **Relative import depth.** `audio/accelerated/` is one level deeper than
+  `vision/modeling.py`; `...base` becomes `....base`. The import sits inside the
+  branch, so a text-only test never resolves it.
+- **Empty-slice arithmetic.** `torch.zeros(0, h).mean()` is NaN and `NaN * 0`
+  propagates. Dummy anchors use `sum() * 0`.
+
+The lesson the reviewers drew, twice: *nothing ran the branch*. A single-modality
+or text-only test reaches neither media producer's shard path. The parity test
+must drive a batch with media in it.
+
+There is a live example of this trap in the tree, and it is worth reading before
+you trust a "covered" comment:
+`tests/seed_omni/modules/janus/test_janus_accel_align.py` excludes
+`janus_siglip` / `janus_vqvae` with the comment *"neither slices"* — but
+`janus/siglip/accelerated/accelerated.py` **does** slice
+(`slice_input_tensor(pixel_values, dim=0, ...)` when `sp_size > 1`). The
+batch-shard branch therefore has no executing test, and the comment asserting
+otherwise is what makes it invisible. When you add a module of this shape, your
+parity test is new coverage, not a copy — and the cheapest guard is to assert the
+branch was *entered* (instrument `slice_input_tensor`, or check `_sp_own_len` is
+set and cleared) so "same loss" cannot pass because the same path ran twice.
