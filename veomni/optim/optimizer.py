@@ -467,8 +467,9 @@ def _build_state_offload_optimizer(
         )
     else:
         raise ValueError(
-            "model.optimizer.state_offload='cpu' is only supported for type='adamw' or "
-            f"type='muon'; got type={optimizer_type!r}."
+            "state_offload='cpu' is only supported for optimizer_type='adamw' in this builder; "
+            f"got optimizer_type={optimizer_type!r}. Muon offload is built by "
+            "build_optimizer(optimizer_type='muon'), which creates SwapMuon leaves."
         )
 
 
@@ -974,10 +975,9 @@ def build_extra_parallel_fsdp2_optimizer(
             model, non_extra_parallel_params, weight_decay, no_decay_modules, no_decay_params
         )
 
-    # A host-state leaf (``SwapMuon`` under ``state_offload='cpu'``) owns its own
-    # swap stream: the MultiOptimizer steps its leaves serially and every leaf
-    # drains its stream at the end of its own ``step``, so there is no cross-leaf
-    # copy to serialize.
+    # Each SwapAdamW leaf owns its own swap stream: the MultiOptimizer steps its
+    # leaves serially and every leaf drains its stream at the end of its own
+    # ``step``, so there is no cross-leaf copy to serialize.
 
     def _build(groups: Sequence[Dict[str, Any]]) -> Optimizer:
         if optimizer_config is not None and optimizer_config.state_offload == "cpu":

@@ -144,7 +144,8 @@ class SwapAdamW(HostStateMixin, Optimizer):
         super().__init__(params, defaults)
         self._init_states()
 
-    def add_param_group(self, param_group: dict) -> None:  # type: ignore[override]        # ``_state_keys`` (and therefore ``_param_bytes``) is fixed at
+    def add_param_group(self, param_group: dict) -> None:  # type: ignore[override]
+        # ``_state_keys`` (and therefore ``_param_bytes``) is fixed at
         # construction; a group with a different ``amsgrad`` would need a third
         # moment buffer and would make the swap budget under-count.
         if isinstance(param_group, dict):

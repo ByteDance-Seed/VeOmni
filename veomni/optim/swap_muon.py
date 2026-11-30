@@ -77,8 +77,10 @@ class SwapMuon(HostStateMixin, DistributedMuon):
         params: Parameters or parameter groups, as for ``DistributedMuon``.
         device_memory_fraction: Fraction of the *currently free* device memory
             used to size one streamed batch of momentum state, recomputed before
-            every batch. Must fit at least one parameter's shard plus the
-            Newton-Schulz reserve.
+            every batch. The Newton-Schulz / all-to-all reserve is deducted from
+            that budget, so one parameter's shard has to fit inside the remainder.
+            The builder passes ``OptimizerConfig.state_offload_device_memory_fraction``
+            here (default ``0.8``); the constructor default matches it.
         pin_memory: Pin the host-side momentum buffers. A failed pinned
             allocation falls back to pageable memory with a rank-0 warning.
 
@@ -89,7 +91,7 @@ class SwapMuon(HostStateMixin, DistributedMuon):
         self,
         params: Iterable[torch.nn.Parameter],
         *,
-        device_memory_fraction: float = 0.5,
+        device_memory_fraction: float = 0.8,
         pin_memory: bool = True,
         **muon_kwargs: Any,
     ) -> None:
@@ -119,9 +121,6 @@ class SwapMuon(HostStateMixin, DistributedMuon):
             index = end
 
     def _acquire_momentum(self, p: Tensor) -> Tensor:
-        # A parameter frozen at construction has no host state until its first
-        # gradient, exactly like a stock optimizer's lazy creation.
-        self._ensure_param_state(p)
         self._wait_swapped_in(p)
         # ``state[p]["momentum_buffer"]`` may have been rebound to its host buffer
         # by a previous ``state_dict()``; compute always reads the pristine shell.
@@ -204,6 +203,12 @@ class SwapMuon(HostStateMixin, DistributedMuon):
             a2a_buckets: Dict[Tuple[Any, torch.dtype], List[Tuple[Tensor, Tensor]]] = {}
 
             active = [p for p in group["params"] if p.grad is not None]
+            # A parameter frozen at construction has no host state yet (``_init_states``
+            # only allocates for ``requires_grad``), and ``_swap_in_batch`` indexes
+            # ``_host_states`` directly, so create it on the first step that sees a
+            # gradient -- as stock optimizers do.
+            for p in active:
+                self._ensure_param_state(p)
             for batch in self._swap_batches(active):
                 for p in batch:
                     if torch.is_complex(p):

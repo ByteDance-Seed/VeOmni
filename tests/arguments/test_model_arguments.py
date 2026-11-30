@@ -59,7 +59,8 @@ def test_state_offload_accepts_adamw_and_muon_and_rejects_other_types():
     # it; otherwise a typo would silently fall back to the stock AdamW path.
     with pytest.raises(ValueError, match="must be 'none' or 'cpu'"):
         OptimizerConfig(state_offload="gpu")
-    # Muon builds a MultiOptimizer whose leaves each offload their own state.
+    # Muon builds a MultiOptimizer; its Muon leaves offload their own state (the
+    # small AdamW leaf stays resident).
     assert OptimizerConfig(type="muon", state_offload="cpu").state_offload == "cpu"
     with pytest.raises(ValueError, match="only supported for type='adamw' or type='muon'"):
         OptimizerConfig(type="anyprecision_adamw", state_offload="cpu")

@@ -158,6 +158,23 @@ class TestParity:
         _step_pair(stock, swap, stock_p, swap_p, shape, cpu_mesh)
         _assert_momentum_matches(stock, swap, stock_p, swap_p)
 
+    def test_state_is_created_when_a_frozen_parameter_becomes_trainable(self):
+        # Stock optimizers create state on the first gradient, so a parameter that
+        # is frozen at construction must allocate its host buffers on that first
+        # step instead of dying on the ``_host_states`` lookup in ``_swap_in_batch``.
+        shape = (5, 3)
+        stock_p, swap_p = _pair(shape)
+        swap_p.requires_grad_(False)
+
+        stock = DistributedMuon([stock_p], **_MUON_KWARGS)
+        swap = SwapMuon([swap_p], **_MUON_KWARGS)
+        assert swap_p not in swap._host_states
+
+        swap_p.requires_grad_(True)
+        _step_pair(stock, swap, stock_p, swap_p, shape, None, steps=2)
+
+        _assert_momentum_matches(stock, swap, stock_p, swap_p)
+
 
 class TestCheckpoint:
     def test_stock_state_loads_into_swap_and_continues_identically(self):
