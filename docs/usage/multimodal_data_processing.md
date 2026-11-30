@@ -41,6 +41,21 @@ data:
     # image_min_pixels: 3136  # optional lower bound
 ```
 
+### Image Input Formats
+
+The `images` column of a sample accepts the formats produced by Hugging Face `datasets` table loaders:
+
+- path strings — `"/data/imgs/a.jpg"` (also `http(s)://` URLs);
+- raw encoded `bytes` — embedded PNG/JPEG bytes;
+- decoded `PIL.Image.Image` objects — e.g. parquet-backed datasets with an `Image` feature;
+- `datasets`-style dicts — `{"path": ..., "bytes": ...}` (embedded images) or `{"image": <PIL.Image.Image>}`.
+
+For dicts, `path` is loaded first — falling back to the embedded `bytes` when
+the path is an unavailable basename (how `datasets` stores embedded images) —
+then `bytes` when no usable path was given, and `image` for dicts holding only
+a decoded `PIL.Image.Image`. Every input is converted to RGB (`convert("RGB")`),
+so RGBA/grayscale images train identically to RGB ones.
+
 ## Video Frame Sampling
 
 Video processing has two stages: **temporal sampling** (selecting which frames to keep) and **spatial resize** (adjusting resolution per frame).
