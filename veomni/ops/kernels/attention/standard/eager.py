@@ -256,8 +256,8 @@ def eager_attention_forward(
     if any(dim == 0 for tensor in (query, key, value) for dim in tensor.shape):
         raise ValueError("Eager attention does not support query/key/value tensors with zero dimensions.")
 
-    # skip_ulysses callers, including MiniMax segment attention, run inside a
-    # process group that has no VeOmni ParallelState. Do not construct one.
+    # Only an active Ulysses exchange needs ParallelState. skip_ulysses leaves
+    # the caller's Q/K/V layout alone and does not construct a state.
     ulysses_enabled = should_apply_ulysses(skip_ulysses=skip_ulysses)
     if ulysses_enabled:
         parallel_state = get_parallel_state()

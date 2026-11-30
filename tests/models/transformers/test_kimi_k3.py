@@ -864,7 +864,11 @@ def test_chunk_kda_handles_are_instance_local():
 
 
 def test_kimi_mla_veomni_eager_keeps_full_sequence_mask_under_sp(monkeypatch):
-    """A full-sequence 4D mask still restricts keys when SP routes through veomni_eager."""
+    """A full-sequence 4D mask still restricts keys when SP is enabled.
+
+    KimiMLAAttention no longer clears the mask for veomni adapters. The kernel
+    consumes it after its own gather.
+    """
     from types import SimpleNamespace
 
     import veomni.models.transformers.kimi_k3.modeling_kimi_k3 as kimi_modeling
@@ -1006,8 +1010,8 @@ def _sp2_worker(rank, rendezvous, result_dir, seed):
         assert torch.equal(recorded["cu_seq_lens_k"], expected_cu)
         assert torch.equal(recorded["cu_seqlens"], expected_cu)
         # position_ids were gathered to the full row at entry and stay
-        # full-length (the decoder slices the causal mask to the shard,
-        # layers re-gather to full length internally).
+        # full-length. The causal mask is built at that length, and the
+        # veomni adapter gathers Q/K/V itself.
         assert torch.equal(recorded["position_ids"], torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2]]))
         # Each rank holds half of the merged row after the re-slice.
         assert recorded["inputs_embeds"].shape[1] == 6
