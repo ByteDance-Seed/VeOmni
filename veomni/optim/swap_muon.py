@@ -286,6 +286,12 @@ class SwapMuon(HostStateMixin, DistributedMuon):
         a gathered full matrix on the fallback paths, and up to ``world - 1``
         bucketed updates. Sizing that from the largest shard in the remaining
         parameters keeps the estimate cheap and conservative.
+
+        The factor is kind-agnostic and assumes one unchunked Newton-Schulz call,
+        so a locally-sharded expert stack (``muon_expert_zero_comm``) and
+        ``expert_ns_max_experts`` chunking are over-estimated on purpose:
+        under-reserving here would turn a clear "budget too small" error into a
+        device OOM inside Newton-Schulz.
         """
         max_shard = max((self._param_bytes.get(p, 0) for p in params), default=0)
         if max_shard == 0:

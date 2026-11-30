@@ -731,7 +731,7 @@ def test_could_not_fit_guard_raises_for_oversized_param(cpu_mesh, monkeypatch):
     opt = SwapAdamW([param], lr=1e-2, pin_memory=False)
     monkeypatch.setattr(opt, "_batch_budget_bytes", lambda *_args: 8)
     param.grad = _partition(torch.randn(4, 3), cpu_mesh)
-    with pytest.raises(RuntimeError, match="could not fit any optimizer state"):
+    with pytest.raises(RuntimeError, match="could not fit one parameter's state"):
         opt.step()
 
     # Empty shards (uneven EP/FSDP sharding) move zero bytes: they must not
@@ -742,7 +742,7 @@ def test_could_not_fit_guard_raises_for_oversized_param(cpu_mesh, monkeypatch):
     monkeypatch.setattr(opt, "_batch_budget_bytes", lambda *_args: 0)
     empty.grad = _partition(torch.empty(0, 3), cpu_mesh)
     real.grad = _partition(torch.randn(4, 3), cpu_mesh)
-    with pytest.raises(RuntimeError, match="could not fit any optimizer state"):
+    with pytest.raises(RuntimeError, match="could not fit one parameter's state"):
         opt.step()
 
 

@@ -335,9 +335,11 @@ class HostStateMixin:
                 # this check armed for the next real parameter.
                 if bytes_moved == 0 and param_bytes > budget:
                     raise RuntimeError(
-                        "State offload could not fit any optimizer state on device. "
-                        "Increase model.optimizer.state_offload_device_memory_fraction or "
-                        "reduce the parameter size."
+                        "State offload could not fit one parameter's state on device: "
+                        f"{param_bytes / 2**30:.2f} GiB needed, {budget / 2**30:.2f} GiB budgeted. "
+                        "Raise model.optimizer.state_offload_device_memory_fraction (currently "
+                        f"{self.device_memory_fraction}) or reduce the per-rank state size (more FSDP "
+                        "sharding, fewer experts per rank)."
                     )
                 self._swap_in_param(params[index])
                 bytes_moved += param_bytes

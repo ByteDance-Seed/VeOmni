@@ -164,7 +164,7 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
-                "used to size one streamed batch of optimizer states. It is recomputed every step; "
+                "used to size one streamed batch of optimizer states. It is recomputed every batch; "
                 "a parameter whose states exceed it cannot be swapped in and step() raises."
             )
         },
