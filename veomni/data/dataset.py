@@ -1634,7 +1634,7 @@ class DynamicBatchingSizeDataset(IterableDataset):
 
 
 # HuggingFace `load_dataset` loader names. `jsonl` is loaded as `json`.
-_DATA_FILE_EXTENSIONS = ("parquet", "jsonl", "json", "csv", "arrow")
+# Single source of truth: the supported-extension set derives from the loader map.
 _HF_LOADER_BY_EXT = {
     "parquet": "parquet",
     "jsonl": "json",
@@ -1642,22 +1642,64 @@ _HF_LOADER_BY_EXT = {
     "csv": "csv",
     "arrow": "arrow",
 }
+_DATA_FILE_EXTENSIONS = tuple(_HF_LOADER_BY_EXT)
+
+# HuggingFace `datasets` metadata files that sit next to the data shards. They carry a
+# supported extension (json), so scans would otherwise collect them as data and trip
+# the mixed-types check.
+# `metadata.jsonl` is here unconditionally: `load_dataset` requires all files' columns
+# to agree, and a manifest's {"file_name", "text"} columns never match its shards',
+# so "keep it when the loaders agree" just moves the failure to load time
+# (DatasetGenerationCastError). Listing it explicitly in train_path still loads it.
+# `dataset_dict.json` is NOT here: skipping it would collect every split's arrow shards
+# into one load, so it stays data and the mixed-types check keeps rejecting such roots.
+_AUXILIARY_DATA_FILES = frozenset({"dataset_infos.json", "dataset_info.json", "state.json", "metadata.jsonl"})
 
 
 def _local_data_extension(path: str) -> str:
     return os.path.splitext(path)[-1][1:].lower()
 
 
+def _warn_ignored_data_files(root: str, ignored: list[str]) -> None:
+    """Warn about skipped files with unsupported extensions."""
+    if not ignored:
+        return
+    shown = ", ".join(ignored[:10])
+    if len(ignored) > 10:
+        shown += ", ..."
+    # get_data_files runs on every rank before main_process_first(); warn once.
+    logger.warning_rank0(
+        f"Ignored {len(ignored)} unsupported file(s) under {root} "
+        f"(supported: {', '.join(_DATA_FILE_EXTENSIONS)}): {shown}"
+    )
+
+
+def _warn_auxiliary_data_files(root: str, auxiliary: list[str]) -> None:
+    """Warn about skipped HuggingFace dataset metadata files."""
+    if not auxiliary:
+        return
+    shown = ", ".join(sorted(auxiliary)[:10])
+    if len(auxiliary) > 10:
+        shown += ", ..."
+    logger.warning_rank0(f"Ignored {len(auxiliary)} HuggingFace metadata file(s) under {root}: {shown}")
+
+
 def _collect_local_data_files(root: str) -> list[str]:
-    collected = []
+    collected, ignored, auxiliary = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
         for filename in sorted(filenames):
             if filename.startswith("."):
                 continue
+            if filename in _AUXILIARY_DATA_FILES:
+                auxiliary.append(filename)
+                continue
             if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
+                ignored.append(filename)
                 continue
             collected.append(os.path.join(dirpath, filename))
+    _warn_ignored_data_files(root, ignored)
+    _warn_auxiliary_data_files(root, auxiliary)
     return collected
 
 
@@ -1669,16 +1711,27 @@ def get_data_files(train_path):
             if not isdir(data_path):
                 raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
+            ignored, auxiliary = [], []
             for filename in sorted(listdir(data_path)):
+                if filename in _AUXILIARY_DATA_FILES:
+                    auxiliary.append(filename)
+                    continue
                 if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
+                    ignored.append(filename)
                     continue
                 from ..utils.helper import get_cache_dir
 
                 data_files.append(hf_hub_download(data_path, os.path.split(filename)[-1], cache_dir=get_cache_dir()))
+            _warn_ignored_data_files(data_path, ignored)
+            _warn_auxiliary_data_files(data_path, auxiliary)
 
         elif os.path.isdir(data_path):
             data_files.extend(_collect_local_data_files(data_path))
         elif os.path.isfile(data_path):
+            if _local_data_extension(data_path) not in _DATA_FILE_EXTENSIONS:
+                # An explicitly listed path is a user assertion (usually a typo): fail
+                # loudly, naming the extension, instead of degrading to a warning.
+                raise ValueError(f"{_local_data_extension(data_path)} files are not supported.")
             data_files.append(data_path)
         else:
             raise FileNotFoundError(f"Dataset {data_path} not exists.")
@@ -1689,9 +1742,6 @@ def get_data_files(train_path):
         )
 
     loader_names = {_HF_LOADER_BY_EXT.get(_local_data_extension(path)) for path in data_files}
-    if None in loader_names:
-        bad = [path for path in data_files if _local_data_extension(path) not in _DATA_FILE_EXTENSIONS]
-        raise ValueError(f"{_local_data_extension(bad[0])} files are not supported.")
     if len(loader_names) != 1:
         raise ValueError(f"Mixed data file types under {train_path}: {sorted(loader_names)}")
 
