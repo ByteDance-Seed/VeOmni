@@ -146,6 +146,51 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
     --data.datasets_type iterable \
 ```
 
+#### Schema alignment requirement
+
+`interleave` builds each source with its own schema and then combines them through
+`datasets.interleave_datasets`, which requires the per-source schemas to be aligned:
+every column shared between sources must have a compatible type (a text-only source
+without `images` is fine — the column is null-padded in that source). Mixing sources whose
+media columns differ in *type* — e.g. `images` as path strings in one source and as
+embedded image entries (`[{"bytes": ..., "path": ...}]`) in another — fails with
+`ValueError: The features can't be aligned ...` before training starts, with the
+source names and the recovery options appended to the error.
+
+Two ways to resolve it:
+
+1. Normalize the sources to the same schema during preprocessing. For media columns,
+   path strings and raw binary (`Value("binary")`) columns are the two shapes every
+   VeOmni image loader accepts; embedded `{"bytes": ..., "path": ...}` entries (what
+   `Sequence(Image())` prints as) decode to `PIL.Image` objects, which the multimodal
+   `load_image` also accepts.
+2. Set `data.multisource_datasets_type: veomni_weighted_multisource` **and**
+   `data.datasets_type: iterable`. The weighted multisource dataset is an iterable
+   stream without `__len__`, so the default `datasets_type: mapping` makes step
+   computation fail; VeOmni's own weighted sampler then interleaves the sources
+   without schema alignment.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
+    --data.train_path configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml \
+    --data.multisource_datasets_type veomni_weighted_multisource \
+    --data.datasets_type iterable
+```
+
+The example config sets neither sampler key, so it runs the defaults described below;
+set `level` / `stopping_strategy` in the multisource YAML to control the mixture.
+
+The sampler switch is not a drop-in equivalent of `interleave`:
+
+- it supports a single `const` schedule only — a `changing` schedule in the
+  multisource YAML raises;
+- `dataset_repeat: true` is ignored (warned); set `stopping_strategy:
+  never_exhausted` in the multisource YAML instead;
+- its `level` and `stopping_strategy` default to `sample` / `first_exhausted`,
+  which stops the mixture as soon as the first source runs dry. Set them
+  explicitly — the Qwen3-VL / SeedOmni multisource configs use `level: token`
+  with `stopping_strategy: all_exhausted`.
+
 ### Train Steps Computation
 
 `args.compute_train_steps` is used to compute the number of training steps. without this, the train steps will be computed incorrectly.

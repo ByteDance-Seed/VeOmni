@@ -712,6 +712,73 @@ def test_get_data_files_empty_directory_errors(tmp_path):
         get_data_files(str(tmp_path))
 
 
+def _schema_mismatched_sources():
+    """The column shapes from the reported VLM failure: path strings vs embedded images."""
+    import io
+
+    from datasets import Dataset as HFDataset
+    from datasets import Features, Sequence, Value
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    path_images = HFDataset.from_dict(
+        {"images": [["a.jpg"]]},
+        features=Features({"images": Sequence(Value("string"))}),
+    )
+    embedded_images = HFDataset.from_dict(
+        {"images": [[{"bytes": png, "path": None}]]},
+        features=Features({"images": Sequence({"bytes": Value("binary"), "path": Value("null")})}),
+    )
+    return path_images, embedded_images
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("datasets_type", ["mapping", "iterable"])
+def test_interleave_multisource_schema_mismatch_is_actionable(datasets_type):
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = _schema_mismatched_sources()
+    if datasets_type == "iterable":
+        sources = tuple(source.to_iterable_dataset() for source in sources)
+
+    # The bare schema-mismatch ValueError must carry the source names and a hint.
+    with pytest.raises(ValueError, match="veomni_weighted_multisource") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, ["source_a", "source_b"])
+    assert "source_a" in str(excinfo.value) and "source_b" in str(excinfo.value)
+    # The weighted multisource dataset is iterable-only; the hint must say so.
+    assert "datasets_type: iterable" in str(excinfo.value)
+    assert "can't be aligned" in str(excinfo.value.__cause__)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_numeric_source_names_format():
+    # YAML `names: [1, 2]` must not turn the hint into a TypeError.
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = tuple(source.to_iterable_dataset() for source in _schema_mismatched_sources())
+    with pytest.raises(ValueError, match="Failed to interleave") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, [1, 2])
+    assert "1, 2" in str(excinfo.value)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_non_alignment_errors_pass_through():
+    from datasets import Dataset as HFDataset
+
+    from veomni.data.dataset import _interleave_multisource
+
+    # Plain (mapping) datasets validate probabilities at construction time.
+    left = HFDataset.from_dict({"images": ["a.jpg"]})
+    right = HFDataset.from_dict({"images": ["b.jpg"]})
+
+    # Only schema-alignment errors are enriched; other ValueErrors surface as-is.
+    with pytest.raises(ValueError, match="do not sum to 1") as excinfo:
+        _interleave_multisource([left, right], [0.9, 0.9], 42, ["source_a", "source_b"])
+    assert "source_a" not in str(excinfo.value)
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_iterable_drop_last_equalizes_ranks():
     source = list(range(15))

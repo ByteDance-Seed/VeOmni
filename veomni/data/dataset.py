@@ -1777,6 +1777,31 @@ def build_iterable_dataset(
     return IterativeDataset(dataset, transform=transform)
 
 
+def _interleave_multisource(
+    datasets: List["Dataset"],
+    weights: List[float],
+    seed: int,
+    source_names: List[str],
+):
+    """Interleave per-source datasets, enriching schema-mismatch errors with the source names and a hint."""
+    try:
+        return interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
+    except ValueError as e:
+        # "can't be aligned" is the private datasets 2.20-2.21 message from
+        # features._check_if_features_can_be_aligned (the version pyproject pins);
+        # a future bump would silently degrade this to the bare upstream error.
+        if "can't be aligned" not in str(e):
+            raise
+        raise ValueError(
+            f"Failed to interleave multisource datasets ({', '.join(map(str, source_names))}): {e}\n"
+            "Hint: `datasets.interleave_datasets` requires aligned schemas across sources. "
+            "Normalize every source to the same schema (e.g. make `images`/`videos`/`audios` columns "
+            "the same type -- path strings, embedded image entries, or binary columns, not a mix), or set "
+            "`data.multisource_datasets_type: veomni_weighted_multisource` with "
+            "`data.datasets_type: iterable`, which interleaves sources without schema alignment."
+        ) from e
+
+
 @DATASET_REGISTRY.register("interleave")
 def build_interleave_dataset(
     train_path: str,
@@ -1831,7 +1856,7 @@ def build_interleave_dataset(
             ds = add_ds_idx_to_iterable(ds, idx, source_names[idx])
             datasets.append(ds)
 
-        interleave_dataset = interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
+        interleave_dataset = _interleave_multisource(datasets, weights, seed, source_names)
         interleave_dataset = _shard_iterable(
             interleave_dataset, bool(kwargs.get("dataset_repeat", False)), seed, split_by_node=True
         )
@@ -1850,7 +1875,7 @@ def build_interleave_dataset(
             ds = ds.add_column("source_name", [source_names[idx]] * len(ds))
             datasets.append(ds)
         interleave_dataset = InterleavedMappingDataset(
-            interleave_datasets(datasets=datasets, probabilities=weights, seed=seed),
+            _interleave_multisource(datasets, weights, seed, source_names),
             transform=transform,
             seed=seed,
         )
