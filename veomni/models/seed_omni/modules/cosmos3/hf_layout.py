@@ -293,6 +293,19 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
         "offline_embedding": "train/graph_offline_embedding.yaml",
         "offline_training": "train/graph_offline_training.yaml",
     },
+    generation_graphs={"t2v": "infer/graph_t2v.yaml"},
+    infer_type="t2v",
+    generation_kwargs={
+        "num_frames": 17,
+        "height": 256,
+        "width": 448,
+        "num_inference_steps": 35,
+        "guidance_scale": 6.0,
+        "fps": 24,
+        "seed": 0,
+        "negative_prompt": "",
+        "resolution": "256",
+    },
     load_hf_config=_config,
 )
 

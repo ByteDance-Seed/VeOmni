@@ -1,0 +1,69 @@
+# Cosmos3-Nano text-to-video inference.
+#
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
+#     --infer.prompt '<json caption, the same string training reads as caption_json>'
+#
+# The default clip is 17 frames at 256x448 (both multiples of 32, and 17 is 4k+1).
+# 720 is not a multiple of 32, so it is not a legal size here. A 720-class clip is
+# 704x1280 with resolution 720, which selects shift 10 from the training table:
+#
+#   --infer.generation_kwargs.height 704 \
+#   --infer.generation_kwargs.width 1280 \
+#   --infer.generation_kwargs.num_frames 189 \
+#   --infer.generation_kwargs.resolution 720
+#
+# `train_graph` is unused by infer_omni; the argument builder still requires one
+# when the checkpoint is the upstream release rather than a split omni config.
+
+model:
+  model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
+  model_config:
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
+    infer_graph:
+      t2v: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml
+    infer_type: t2v
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+      mixed_precision:
+        enable: false
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+
+data:
+  train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
+  datasets_type: mapping
+  data_type: seedomni
+  source_name: cosmos3_sft_jsonl
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  max_steps: 1
+  seed: 0
+
+infer:
+  output_dir: outputs/cosmos3_nano_t2v
+  generation_kwargs:
+    num_frames: 17
+    height: 256
+    width: 448
+    num_inference_steps: 35
+    guidance_scale: 6.0
+    fps: 24
+    seed: 0
+    negative_prompt: ""
+    resolution: "256"

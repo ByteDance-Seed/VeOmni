@@ -5,9 +5,17 @@ from one CPU generator, builds ``x_t``, patchifies it and adds the timestep
 embedding; ``decode_velocity`` projects the generation tower's output back to
 latent patches and returns the flow-matching loss. The parameter names
 (``proj_in`` / ``proj_out`` / ``time_embedder``) are the released checkpoint's.
+
+T2V inference lives here too. ``prepare_denoise_query`` turns the current noisy
+latent into generation-tower rows (conditional and negative, packed as two
+samples) and ``advance_denoise`` turns the MoT output back into a velocity,
+applies CFG, and steps the checkpoint's UniPC scheduler. The velocity is the
+training target ``noise - clean``: UniPC's ``flow_prediction`` recovers the clean
+latent as ``x_t - sigma * velocity``.
 """
 
 import math
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import torch
@@ -16,6 +24,8 @@ import torch.nn as nn
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.lora.layers import is_lora_linear
 
+from ....graphs.generation_graph import FSM_SIGNAL_KEY
+from ....utils.conversation import ConversationItem
 from ...module_modeling_base import PretrainedOmniModule
 from ..core import (
     TimestepEmbedder,
@@ -31,7 +41,258 @@ from ..core import (
 from .configuration import Cosmos3FlowConnectorConfig
 
 
-class Cosmos3FlowConnector(PretrainedOmniModule):
+SIGNAL_VIDEO_COMPLETE = "video_complete"
+
+# The release ``scheduler/scheduler_config.json``. ``flow_shift`` is replaced per
+# request from the training resolution table (the file's own 1.0 is not the
+# 720p recipe).
+_UNIPC_CONFIG = {
+    "beta_end": 0.02,
+    "beta_schedule": "linear",
+    "beta_start": 0.0001,
+    "disable_corrector": [],
+    "dynamic_thresholding_ratio": 0.995,
+    "final_sigmas_type": "zero",
+    "flow_shift": 1.0,
+    "lower_order_final": True,
+    "num_train_timesteps": 1000,
+    "predict_x0": True,
+    "prediction_type": "flow_prediction",
+    "rescale_betas_zero_snr": False,
+    "sample_max_value": 1.0,
+    "sigma_max": 200.0,
+    "sigma_min": 0.147,
+    "solver_order": 2,
+    "solver_type": "bh2",
+    "steps_offset": 0,
+    "thresholding": False,
+    "time_shift_type": "exponential",
+    "timestep_spacing": "linspace",
+    "use_beta_sigmas": False,
+    "use_dynamic_shifting": False,
+    "use_exponential_sigmas": False,
+    "use_flow_sigmas": True,
+    "use_karras_sigmas": True,
+}
+
+
+def video_latent_shape(
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    latent_channels: int,
+    spatial_scale: int = 16,
+    temporal_scale: int = 4,
+    latent_patch_size: int = 2,
+) -> tuple[int, int, int, int]:
+    """Pixel video -> ``(C, T_lat, H_lat, W_lat)`` on the Wan grid the patchifier can cut."""
+    if spatial_scale <= 0 or temporal_scale <= 0 or latent_patch_size <= 0 or latent_channels <= 0:
+        raise ValueError(
+            "spatial_scale, temporal_scale, latent_patch_size and latent_channels must be positive, "
+            f"got {(spatial_scale, temporal_scale, latent_patch_size, latent_channels)}."
+        )
+    unit = spatial_scale * latent_patch_size
+    if height % unit or width % unit or height <= 0 or width <= 0:
+        raise ValueError(
+            f"height and width must be positive multiples of {unit} "
+            f"(VAE stride {spatial_scale} x patch {latent_patch_size}), got {height}x{width}."
+        )
+    if num_frames < 1 or (num_frames - 1) % temporal_scale:
+        raise ValueError(
+            f"num_frames must be {temporal_scale}k+1 so the Wan VAE emits an integer frame count, got {num_frames}."
+        )
+    return (
+        latent_channels,
+        (num_frames - 1) // temporal_scale + 1,
+        height // spatial_scale,
+        width // spatial_scale,
+    )
+
+
+def resolution_bucket(height: int, width: int) -> str:
+    """The training shift table's bucket for a short side. 720 is not a legal pixel size."""
+    short = min(int(height), int(width))
+    if short >= 720:
+        return "720"
+    if short >= 480:
+        return "480"
+    return "256"
+
+
+def combine_cfg(positive: torch.Tensor, negative: torch.Tensor, scale: float) -> torch.Tensor:
+    """``v = v_neg + scale * (v_pos - v_neg)`` in fp32."""
+    positive = positive.float()
+    negative = negative.float()
+    return negative + float(scale) * (positive - negative)
+
+
+@dataclass
+class _DenoiseState:
+    latents: torch.Tensor
+    prompt: torch.Tensor
+    negative: torch.Tensor
+    grid: tuple[int, int, int]
+    fps: float
+    guidance_scale: float
+    step_index: int
+    scheduler: Any
+
+
+def _prompt_embedding(conversation_list: list[Any] | None) -> torch.Tensor:
+    if not conversation_list:
+        raise ValueError("cosmos3_flow_connector denoising requires a conversation_list.")
+    sample = conversation_list if isinstance(conversation_list[0], ConversationItem) else conversation_list[0]
+    prompts = [item for item in sample if item.type == "text" and not item.is_dummy]
+    if len(prompts) != 1 or not torch.is_tensor(prompts[0].value) or not prompts[0].value.is_floating_point():
+        raise ValueError("cosmos3_flow_connector denoising needs the prompt embedding from encode_prompt.")
+    embedding = prompts[0].value
+    if embedding.dim() != 2:
+        raise ValueError(f"prompt embedding must be (tokens, hidden), got {tuple(embedding.shape)}.")
+    return embedding
+
+
+class InferenceMixin:
+    """T2V denoise FSM: ``prepare_denoise_query`` / ``advance_denoise``.
+
+    Listed before :class:`PretrainedOmniModule` so ``reset_global_inference_state``
+    here wins over the base no-op.
+    """
+
+    def reset_global_inference_state(self) -> None:
+        self._denoise_state = None
+
+    def prepare_denoise_query(
+        self,
+        conversation_list: list[Any] | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
+        negative_hidden: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Current ``x_t`` -> packed conditional / negative generation rows for one MoT forward."""
+        del kwargs
+        if self._denoise_state is None:
+            self._denoise_state = self._begin_denoise(conversation_list, negative_hidden, generation_kwargs or {})
+        state = self._denoise_state
+        timestep = state.scheduler.timesteps[state.step_index]
+        rows = patchify_latent(state.latents, self.patch_size)
+        hidden = self.proj_in(rows.to(dtype=self.proj_in.weight.dtype))
+        hidden = add_time_conditioning(hidden, timestep, self.time_embedder, self.config.timestep_scale)
+        hidden_gen = torch.cat([hidden, hidden], dim=0)
+        prompt = state.prompt.to(device=hidden.device, dtype=hidden.dtype)
+        negative = state.negative.to(device=hidden.device, dtype=hidden.dtype)
+        return {
+            "conversation_list": conversation_list,
+            "hidden_und": torch.cat([prompt, negative], dim=0),
+            "hidden_gen": hidden_gen,
+            "und_lengths": [int(prompt.shape[0]), int(negative.shape[0])],
+            "latent_grids": [state.grid, state.grid],
+            "fps": [state.fps, state.fps],
+        }
+
+    def advance_denoise(
+        self,
+        hidden_gen: torch.Tensor | None = None,
+        conversation_list: list[Any] | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """MoT rows -> CFG velocity -> one UniPC step. The last step emits the latent."""
+        del generation_kwargs, kwargs
+        state = self._denoise_state
+        if state is None or hidden_gen is None:
+            raise ValueError("cosmos3_flow_connector.advance_denoise needs prepare_denoise_query earlier in the step.")
+        rows = self.proj_out(hidden_gen)
+        branch = int(rows.shape[0]) // 2
+        if branch * 2 != int(rows.shape[0]):
+            raise ValueError(f"CFG denoise expected an even row count, got {tuple(rows.shape)}.")
+        shape = tuple(state.latents.shape)
+        positive = unpatchify_latent(rows[:branch], shape, self.patch_size)
+        negative = unpatchify_latent(rows[branch:], shape, self.patch_size)
+        velocity = combine_cfg(positive, negative, state.guidance_scale).to(dtype=state.latents.dtype)
+        timestep = state.scheduler.timesteps[state.step_index]
+        state.latents = state.scheduler.step(velocity, timestep, state.latents).prev_sample
+        state.step_index += 1
+        outputs: dict[str, Any] = {"conversation_list": conversation_list, "video_fps": state.fps}
+        if state.step_index >= int(state.scheduler.timesteps.shape[0]):
+            outputs["generated_latent"] = state.latents
+            outputs[FSM_SIGNAL_KEY] = SIGNAL_VIDEO_COMPLETE
+            self._denoise_state = None
+        return outputs
+
+    def _begin_denoise(
+        self,
+        conversation_list: list[Any] | None,
+        negative_hidden: torch.Tensor | None,
+        generation_kwargs: dict[str, Any],
+    ) -> _DenoiseState:
+        if negative_hidden is None or not torch.is_tensor(negative_hidden):
+            raise ValueError("cosmos3_flow_connector denoising needs negative_hidden from encode_prompt.")
+        prompt = _prompt_embedding(conversation_list)
+        height = int(generation_kwargs.get("height", 256))
+        width = int(generation_kwargs.get("width", 448))
+        num_frames = int(generation_kwargs.get("num_frames", 17))
+        steps = int(generation_kwargs.get("num_inference_steps", 35))
+        if steps < 1:
+            raise ValueError(f"num_inference_steps must be positive, got {steps}.")
+        fps = generation_kwargs.get("fps", 24)
+        if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps != int(fps) or fps <= 0:
+            raise ValueError(f"fps must be a positive whole number, got {fps!r}.")
+        guidance = float(generation_kwargs.get("guidance_scale", 6.0))
+        spatial_scale = int(generation_kwargs.get("spatial_scale", 16))
+        temporal_scale = int(generation_kwargs.get("temporal_scale", 4))
+        channels = self._latent_channels()
+        shape = video_latent_shape(
+            num_frames=num_frames,
+            height=height,
+            width=width,
+            latent_channels=channels,
+            spatial_scale=spatial_scale,
+            temporal_scale=temporal_scale,
+            latent_patch_size=self.config.latent_patch_size,
+        )
+        bucket = str(generation_kwargs.get("resolution") or resolution_bucket(height, width))
+        shift = generation_kwargs.get("flow_shift")
+        shift = float(shift) if shift is not None else self.config.shift_for_resolution(bucket)
+        device = self.proj_in.weight.device
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(int(generation_kwargs.get("seed", 0)))
+        latents = torch.randn(shape, generator=generator, dtype=torch.float32).to(device)
+        scheduler = _unipc_scheduler(shift, int(self.config.num_train_timesteps))
+        scheduler.set_timesteps(steps, device=device)
+        dtype = self.proj_in.weight.dtype
+        grid = build_latent_grid(shape, (1, *self.patch_size))
+        return _DenoiseState(
+            latents=latents,
+            prompt=prompt.to(device=device, dtype=dtype),
+            negative=negative_hidden.to(device=device, dtype=dtype),
+            grid=grid,
+            fps=float(fps),
+            guidance_scale=guidance,
+            step_index=0,
+            scheduler=scheduler,
+        )
+
+    def _latent_channels(self) -> int:
+        patch = int(self.config.latent_patch_size)
+        channels, remainder = divmod(int(self.config.patch_latent_dim), patch * patch)
+        if remainder or channels <= 0:
+            raise ValueError(
+                f"patch_latent_dim {self.config.patch_latent_dim} is not {patch}x{patch} latent channels."
+            )
+        return channels
+
+
+def _unipc_scheduler(flow_shift: float, num_train_timesteps: int):
+    from diffusers import UniPCMultistepScheduler
+
+    config = dict(_UNIPC_CONFIG)
+    config["flow_shift"] = float(flow_shift)
+    config["num_train_timesteps"] = int(num_train_timesteps)
+    return UniPCMultistepScheduler.from_config(config)
+
+
+class Cosmos3FlowConnector(InferenceMixin, PretrainedOmniModule):
     config_class = Cosmos3FlowConnectorConfig
     main_input_name = "latents"
 
@@ -47,6 +308,7 @@ class Cosmos3FlowConnector(PretrainedOmniModule):
         self.train_time_sampler = TrainTimeSampler(config.train_time_video_distribution)
         # Built on first use, inside this module's ParallelState, so it can be seeded per dp rank.
         self._generator: Optional[torch.Generator] = None
+        self._denoise_state: Optional[_DenoiseState] = None
         self.post_init()
 
     @torch.no_grad()
@@ -209,4 +471,10 @@ class Cosmos3FlowConnector(PretrainedOmniModule):
         self._sampling_generator().set_state(state["generator"])
 
 
-__all__ = ["Cosmos3FlowConnector"]
+__all__ = [
+    "SIGNAL_VIDEO_COMPLETE",
+    "Cosmos3FlowConnector",
+    "combine_cfg",
+    "resolution_bucket",
+    "video_latent_shape",
+]

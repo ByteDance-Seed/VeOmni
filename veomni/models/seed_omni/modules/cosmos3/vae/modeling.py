@@ -4,6 +4,8 @@ from typing import Any, Dict
 
 import torch
 
+from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
+
 from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import Cosmos3VaeConfig
@@ -49,6 +51,46 @@ class Cosmos3Vae(OfflineEncodingMixin, PretrainedOmniModule):
         """The cached latent is already final; reads nothing, so it runs on meta."""
         del kwargs
         return {}
+
+    def decode_generated(
+        self,
+        generated_latent: torch.Tensor | None = None,
+        video_fps: float | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """FSM node: denormalize the finished latent and decode it to a uint8 clip."""
+        del generation_kwargs, kwargs
+        if generated_latent is None:
+            raise ValueError("cosmos3_vae.decode_generated needs the latent from advance_denoise.")
+        if video_fps is None:
+            raise ValueError("cosmos3_vae.decode_generated needs video_fps from the denoise state.")
+        frames = self._pixels_from_latent(generated_latent)
+        return {
+            "generated": {
+                "type": "video",
+                "value": frames,
+                "meta": {
+                    VIDEO_METADATA_KEY: VideoMetadata(total_num_frames=int(frames.shape[0]), fps=int(video_fps)),
+                },
+            }
+        }
+
+    def _pixels_from_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        """Normalized ``(C, T, H, W)`` -> ``(T, 3, H_px, W_px)`` uint8 in the decoder's range."""
+        parameter = next(self.vae.parameters())
+        decoded = self.vae.decode(self.denormalize_latent(latent).to(device=parameter.device, dtype=parameter.dtype))
+        sample = decoded.sample if hasattr(decoded, "sample") else decoded[0]
+        pixels = sample[0].detach().float().clamp(-1, 1)
+        pixels = ((pixels + 1) * 127.5).round().clamp(0, 255).to(torch.uint8)
+        return pixels.permute(1, 0, 2, 3).contiguous()
+
+    def denormalize_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        """Inverse of :meth:`_encode_clip`'s ``(latent - mean) / std``, with a batch axis for the decoder."""
+        batched = latent.detach().float().unsqueeze(0)
+        mean = self._channel_stats("latents_mean", like=batched)
+        std = self._channel_stats("latents_std", like=batched)
+        return batched * std + mean
 
     def _encode_clip(self, video: torch.Tensor) -> torch.Tensor:
         latent = self.vae.encode(video.unsqueeze(0)).latent_dist.mode()

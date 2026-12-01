@@ -120,6 +120,12 @@ class Cosmos3Mot(PretrainedOmniModule):
         normalized output; the reasoner's is never decoded.
         """
         del kwargs
+        if not self.training:
+            # Inference may have embedded the prompt on another module's device.
+            device = self.norm_moe_gen.weight.device
+            dtype = self.norm_moe_gen.weight.dtype
+            hidden_und = hidden_und.to(device=device, dtype=dtype)
+            hidden_gen = hidden_gen.to(device=device, dtype=dtype)
         device = hidden_gen.device
         fps = list(fps) if fps is not None else [None] * len(und_lengths)
         und_rope = self.rotary_emb(build_segmented_text_position_ids(und_lengths, device=device))

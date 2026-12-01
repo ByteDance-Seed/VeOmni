@@ -30,9 +30,8 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/modules_train.yaml` | Per-module settings shared by the two training recipes, including the freeze switch. |
 | `train/modules_offline_embedding.yaml` | The VAE alone, for stage 1. |
 | `train/graph_*.yaml` | One training DAG per recipe. |
-
-There is no generation graph: the model is training-only for now, see
-[What is not supported](#5-what-is-not-supported).
+| `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
+| `infer/t2v.yaml` | Single-process eager launcher for that FSM. |
 
 ---
 
@@ -186,10 +185,31 @@ cursor is saved exactly. Keep it: with `datasets_type: iterable` on more than
 one dp rank the stream is wrapped in `ShardedIterableDataset`, which saves no
 cursor, so a resumed run starts the data over.
 
-## 5. What is not supported
+## 5. Text-to-video inference
 
-- **Generation.** There is no flow sampler, so the recipes and the converted
-  checkpoint declare no generation graph, and `OmniModel.generate` says so.
+```bash
+python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
+  --infer.prompt '<json caption>'
+```
+
+The prompt string is the same JSON text training reads from `caption_json`.
+`encode_prompt` embeds it once, and embeds `negative_prompt` the same way for
+CFG. Each denoise step reruns both towers: the generation queries and the
+reasoner keys share a softmax, and this MoT has no KV cache. The flow connector
+packs the two prompts as two samples, predicts the training velocity
+`noise - clean`, combines them with `guidance_scale`, and steps the release
+UniPC scheduler. `flow_shift` comes from the training resolution table unless
+`resolution` or `flow_shift` is set. The default clip is 17 frames at 256x448
+(shift 3). Pixel sides must be multiples of 32 and the frame count must be
+`4k+1`; 720 is not a legal height. A 720-class run is 704x1280 with
+`resolution: "720"` (shift 10). The VAE denormalizes the latent and decodes it
+to a uint8 clip at `fps` (24).
+
+## 6. What is not supported
+
+- **Image-to-video, video-to-video, audio, and action.** Training can mask a
+  clean latent prefix; the inference graph does not.
+- **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.
 - **Several clips, or windows, per sample.** One prompt and one clip per sample.

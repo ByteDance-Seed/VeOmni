@@ -16,6 +16,7 @@ from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.core import (
+    MotRope,
     add_time_conditioning,
     build_latent_grid,
     build_packed_layout,
@@ -616,6 +617,26 @@ def test_sft_jsonl_preprocess():
     }
     constructed, media = cosmos3_sft_jsonl_preprocess(blank, blank, data_dir="/data")
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["https://host/a.mp4"]}
+
+
+def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast():
+    """``.to(bfloat16)`` must not quantize the RoPE table. Generation ids sit near 16000."""
+    reference = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
+    cast = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(dtype=torch.bfloat16)
+    assert cast.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(cast.inv_freq, reference.inv_freq)
+
+    position_ids = torch.tensor([[16000.0], [0.0], [1.0]])
+    reference_cos, reference_sin = reference(position_ids)
+    cast_cos, cast_sin = cast(position_ids)
+    torch.testing.assert_close(cast_cos, reference_cos)
+    torch.testing.assert_close(cast_sin, reference_sin)
+
+    with torch.device("meta"):
+        meta = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
+    materialized = meta.to_empty(device="cpu").to(dtype=torch.bfloat16)
+    assert materialized.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(materialized.inv_freq, reference.inv_freq)
 
 
 @pytest.mark.parametrize("name", ["modules_train.yaml", "modules_offline_embedding.yaml"])

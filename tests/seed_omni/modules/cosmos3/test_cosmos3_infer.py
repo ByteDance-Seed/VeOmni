@@ -1,0 +1,163 @@
+"""Cosmos3-Nano text-to-video inference: the FSM, CFG, and the VAE denormalize."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import yaml
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
+from veomni.models.seed_omni.configuration_omni import OmniConfig
+from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
+    Cosmos3FlowConnector,
+    combine_cfg,
+    video_latent_shape,
+)
+from veomni.models.seed_omni.modules.cosmos3.mot.configuration import Cosmos3MotConfig
+from veomni.models.seed_omni.modules.cosmos3.mot.modeling import Cosmos3Mot
+from veomni.models.seed_omni.modules.cosmos3.text_encoder.chat_template import Cosmos3ChatTemplate
+from veomni.models.seed_omni.modules.cosmos3.text_encoder.configuration import Cosmos3TextEncoderConfig
+from veomni.models.seed_omni.modules.cosmos3.text_encoder.modeling import Cosmos3TextEncoder
+from veomni.models.seed_omni.modules.cosmos3.vae.configuration import Cosmos3VaeConfig
+from veomni.models.seed_omni.modules.cosmos3.vae.modeling import Cosmos3Vae
+from veomni.models.seed_omni.utils.conversation import ConversationItem
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+_GRAPH = "configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml"
+_TINY_MOT = {
+    "hidden_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "intermediate_size": 96,
+    "mrope_section": (4, 2, 2),
+    "unified_3d_mrope_temporal_modality_margin": 15,
+    "latent_patch_size": 1,
+}
+
+
+class _Tokenizer:
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        add_vision_id=False,
+        return_dict=False,
+    ):
+        del tokenize, add_generation_prompt, add_vision_id, return_dict
+        text = messages[0]["content"]
+        return [3] if text == "" else [3, 4]
+
+
+def test_video_shape_rejects_a_side_the_patch_cannot_cut():
+    with pytest.raises(ValueError, match="multiples of 32"):
+        video_latent_shape(num_frames=189, height=720, width=1280, latent_channels=48)
+
+
+def test_video_shape_counts_wan_latent_frames():
+    assert video_latent_shape(num_frames=17, height=256, width=448, latent_channels=48) == (48, 5, 16, 28)
+
+
+def test_cfg_mix_is_the_negative_plus_scaled_delta():
+    positive = torch.tensor([1.0, 3.0])
+    negative = torch.tensor([0.0, 1.0])
+    torch.testing.assert_close(combine_cfg(positive, negative, 2.0), torch.tensor([2.0, 5.0]))
+
+
+def test_denormalize_inverts_the_encode_affine():
+    vae = Cosmos3Vae.__new__(Cosmos3Vae)
+    vae.config = Cosmos3VaeConfig(vae_config={"latents_mean": [0.5, -0.25], "latents_std": [2.0, 4.0]})
+    raw = torch.tensor([1.5, -0.25]).reshape(2, 1, 1, 1)
+    mean = torch.tensor([0.5, -0.25]).reshape(2, 1, 1, 1)
+    std = torch.tensor([2.0, 4.0]).reshape(2, 1, 1, 1)
+    normalized = (raw - mean) / std
+    denormalized = vae.denormalize_latent(normalized)
+    torch.testing.assert_close(denormalized[0], raw)
+
+
+def test_t2v_graph_emits_one_uint8_clip():
+    torch.manual_seed(0)
+    text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
+    text._tokenizer = _Tokenizer()
+    text._chat_template = Cosmos3ChatTemplate(text._tokenizer, generation_marker_ids=[1, 2], max_sequence_length=32)
+    mot = Cosmos3Mot(
+        Cosmos3MotConfig(
+            **_TINY_MOT,
+            ops_implementation={
+                "attn_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+    )
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1, loss_scale=1.0)
+    )
+    vae = Cosmos3Vae(
+        Cosmos3VaeConfig(
+            vae_config={
+                "base_dim": 4,
+                "decoder_base_dim": 4,
+                "z_dim": 2,
+                "dim_mult": [1, 2],
+                "num_res_blocks": 1,
+                "temperal_downsample": [False],
+                "latents_mean": [0.0, 0.0],
+                "latents_std": [1.0, 1.0],
+            }
+        )
+    )
+
+    def _decode(z, return_dict=True):
+        del return_dict
+        return SimpleNamespace(sample=torch.zeros(z.shape[0], 3, z.shape[2], 4, 4))
+
+    vae.vae.decode = _decode
+    modules = {
+        "cosmos3_text_encoder": text.eval(),
+        "cosmos3_mot": mot.eval(),
+        "cosmos3_flow_connector": connector.eval(),
+        "cosmos3_vae": vae.eval(),
+    }
+    graph = yaml.safe_load(open(_GRAPH, encoding="utf-8"))
+    model = OmniModel(
+        OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={},
+            generation_graphs={"t2v": graph},
+            infer_type="t2v",
+        ),
+        modules,
+    ).eval()
+    model.reset()
+    generated = model.generate(
+        {"conversation_list": [ConversationItem(type="text", value=torch.tensor([3, 4, 1, 2]), role="user")]},
+        generation_kwargs={
+            "num_frames": 5,
+            "height": 16,
+            "width": 16,
+            "spatial_scale": 16,
+            "temporal_scale": 4,
+            "num_inference_steps": 2,
+            "guidance_scale": 2.0,
+            "fps": 24,
+            "seed": 0,
+            "negative_prompt": "no",
+            "resolution": "256",
+        },
+    )
+    videos = [item for item in generated if item["type"] == "video"]
+    assert len(videos) == 1
+    frames = videos[0]["value"]
+    assert frames.dtype == torch.uint8 and frames.shape == (2, 3, 4, 4)
+    assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 24
+    assert model.generation_graph.is_done()
