@@ -243,6 +243,11 @@ class InferenceMixin:
         guidance = float(generation_kwargs.get("guidance_scale", 6.0))
         spatial_scale = int(generation_kwargs.get("spatial_scale", 16))
         temporal_scale = int(generation_kwargs.get("temporal_scale", 4))
+        if (spatial_scale, temporal_scale) != (16, 4):
+            raise ValueError(
+                "Cosmos3-Nano's released VAE compression requires spatial_scale=16 and temporal_scale=4; "
+                f"got spatial_scale={spatial_scale}, temporal_scale={temporal_scale}."
+            )
         channels = self._latent_channels()
         shape = video_latent_shape(
             num_frames=num_frames,

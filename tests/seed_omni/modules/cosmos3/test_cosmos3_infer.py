@@ -75,6 +75,19 @@ def test_video_shape_counts_wan_latent_frames():
     assert video_latent_shape(num_frames=17, height=256, width=448, latent_channels=48) == (48, 5, 16, 28)
 
 
+@pytest.mark.parametrize("overrides", [{"spatial_scale": 8}, {"temporal_scale": 2}])
+def test_t2v_rejects_incompatible_vae_compression(overrides):
+    connector = Cosmos3FlowConnector(Cosmos3FlowConnectorConfig(hidden_size=8))
+    prompt = torch.zeros(2, 8)
+    with pytest.raises(ValueError, match="compression"):
+        connector.prepare_denoise_query(
+            conversation_list=[ConversationItem(type="text", value=prompt, role="user")],
+            negative_hidden=prompt,
+            generation_kwargs={"num_frames": 5, "height": 32, "width": 32, "num_inference_steps": 1, **overrides},
+        )
+    assert connector._denoise_state is None
+
+
 def test_cfg_mix_is_the_negative_plus_scaled_delta():
     positive = torch.tensor([1.0, 3.0])
     negative = torch.tensor([0.0, 1.0])

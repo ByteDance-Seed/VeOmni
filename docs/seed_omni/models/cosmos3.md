@@ -220,6 +220,9 @@ The video is written to `<infer.output_dir>/t2v/generated_video_0.mp4`; the
 default output directory is `outputs/cosmos3_nano_t2v`. Pixel sides must be
 multiples of 32 and the frame count must be `4k+1`. A 720-class run uses
 704x1280; 720 itself is not a legal pixel height.
+The released VAE fixes spatial compression at 16 and temporal compression at 4;
+incompatible `spatial_scale` or `temporal_scale` request overrides are rejected
+before denoising.
 
 The FSM runs `prompt_encode`, loops over `denoise_step`, then enters
 `video_decode` when the flow connector signals `video_complete`.
