@@ -160,10 +160,13 @@ source names and the recovery options appended to the error.
 Two ways to resolve it:
 
 1. Normalize the sources to the same schema during preprocessing. For media columns,
-   path strings and raw binary (`Value("binary")`) columns are the two shapes every
-   VeOmni image loader accepts; embedded `{"bytes": ..., "path": ...}` entries (what
-   `Sequence(Image())` prints as) decode to `PIL.Image` objects, which the multimodal
-   `load_image` also accepts.
+   path strings and raw binary (`Value("binary")`) columns are accepted by every VeOmni
+   image loader. The embedded-image feature the error message spells out — the
+   `[{"bytes": ..., "path": ...}]` list — is also accepted by the multimodal
+   `veomni/data/multimodal/image_utils.py::load_image` that `tasks/train_vlm.py` VLM
+   jobs use, but not yet by the SeedOmni loader
+   (`veomni/data/seed_omni/utils/image.py`), which only takes path strings, `bytes`, and
+   `PIL.Image.Image`.
 2. Set `data.multisource_datasets_type: veomni_weighted_multisource` **and**
    `data.datasets_type: iterable`. The weighted multisource dataset is an iterable
    stream without `__len__`, so the default `datasets_type: mapping` makes step

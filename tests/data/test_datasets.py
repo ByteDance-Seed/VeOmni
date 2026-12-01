@@ -713,7 +713,13 @@ def test_get_data_files_empty_directory_errors(tmp_path):
 
 
 def _schema_mismatched_sources():
-    """The column shapes from the reported VLM failure: path strings vs embedded images."""
+    """The column shapes from the reported VLM failure: path strings vs embedded images.
+
+    The embedded column is the list-of-struct feature the error message prints as
+    ``[{'bytes': ..., 'path': ...}]``; it decodes to ``{'bytes': <bytes>, 'path': None}``,
+    the shape ``image_utils.load_image`` consumes. ``Sequence({...})`` is not used because
+    it decodes ``bytes`` as a single-element list, which no loader can read.
+    """
     import io
 
     from datasets import Dataset as HFDataset
@@ -729,7 +735,7 @@ def _schema_mismatched_sources():
     )
     embedded_images = HFDataset.from_dict(
         {"images": [[{"bytes": png, "path": None}]]},
-        features=Features({"images": Sequence({"bytes": Value("binary"), "path": Value("null")})}),
+        features=Features({"images": [{"bytes": Value("binary"), "path": Value("null")}]}),
     )
     return path_images, embedded_images
 
