@@ -8,6 +8,7 @@ a base class.
 
 - Graph collection: [`OmniModel.forward`](../../../veomni/models/seed_omni/modeling_omni.py)
 - Trainer reduction: [`OmniTrainer.forward_backward_step` / `train_step`](../../../veomni/trainer/omni/omni_trainer.py)
+  (helpers in [`veomni/utils/loss_utils.py`](../../../veomni/utils/loss_utils.py))
 - Reference implementations:
   [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/accelerated/accelerated.py),
   [`JanusVqvae`](../../../veomni/models/seed_omni/modules/janus/vqvae/accelerated/accelerated.py),
