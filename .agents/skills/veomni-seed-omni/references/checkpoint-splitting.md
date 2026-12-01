@@ -19,7 +19,10 @@ inference), and HF export. Put weight transforms beyond prefix renaming in the
 module's checkpoint tensor converter (e.g. MoE expert packing on the wrapper),
 list stored duplicates of tied weights in `tied_source_keys`, and use
 `convert_model.py` when combining multiple sources, repacking tensors, or
-generating assets.
+generating assets. If a converter packs or reshapes tensors, also declare
+`export_state` on `OmniHFModuleLayout` to map tensors back to the source layout
+— without it, `save_hf_source_checkpoint` raises when live keys or shapes
+differ from the source.
 
 Validate layouts with a round trip: load the upstream root, export via
 `save_hf_source_checkpoint`, and compare keys, dtypes, shards, and values
@@ -86,12 +89,20 @@ Validate layouts with a round trip: load the upstream root, export via
 
    - Override `validate_module_state(self, root, name, model)` (called before
      weight load while params may still be on `meta`) to compare expected vs
-     actual keys and shapes and raise on mismatch:
+     actual module-relative keys and shapes and raise on mismatch:
 
      ```python
      def validate_module_state(self, root, name, model):
          expected = {k: tuple(t.shape) for k, t in model.state_dict().items()}
-         actual = <source key -> shape map for this module>
+         # Route source keys into module-relative names for `name`, excluding
+         # `self.tied_source_keys` duplicates whose target is absent from `expected`.
+         actual = {
+             routed[1]: shape
+             for src_k, shape in <source key -> shape map>.items()
+             if (routed := self.route(src_k)) is not None
+             and routed[0] == name
+             and not (src_k in self.tied_source_keys and routed[1] not in expected)
+         }
          if expected != actual:
              raise ValueError(
                  f"{name} weight mismatch: missing={sorted(expected.keys() - actual.keys())}, "
@@ -101,11 +112,17 @@ Validate layouts with a round trip: load the upstream root, export via
      ```
 
 4. **Tie resolution & `tied_source_keys`.**
-   - Drive `tie_word_embeddings` from one config-based predicate shared by the
-     layout and the family converter:
-     - Respect explicit `tie_word_embeddings: false` even if stored weights
-       happen to be numerically equal.
-     - Still tie when `lm_head.weight` is omitted from the checkpoint.
+   - Decide `tie_word_embeddings` via one predicate shared by the layout and
+     family converter, checking stored checkpoint tensors before the config
+     (matching upstream `from_pretrained` behavior):
+     - Tie when `lm_head.weight` is absent from the checkpoint (otherwise an
+       independent head is randomly initialized).
+     - Keep untied when a stored `lm_head.weight` differs from the embedding,
+       even if the config sets `tie_word_embeddings: true`, so the stored head
+       is preserved.
+     - Otherwise (stored head equals embedding, or weights cannot be read),
+       follow the config flag — respecting explicit `tie_word_embeddings: false`
+       even when stored weights happen to match.
    - Leave `tied_source_keys` empty for untied models; populate it only when a
      tied checkpoint stores a duplicate copy of the weight.
    - Modules without an output head (e.g. vision encoders, VQVAEs) must set

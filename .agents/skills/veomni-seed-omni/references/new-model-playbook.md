@@ -79,7 +79,8 @@ Check:
 - Set `item.meta[_OMNI_TOKEN_LEN]` on **every** item (real and `is_dummy=True`),
   derived from module config (never fragile processor attributes or class constants).
 - Inject `is_dummy=True` placeholders **per sample** when `not inference`.
-- Implement `bind_dummy_inputs()` and reject processor/config image-size mismatches.
+- Implement `bind_dummy_inputs()` on each media `ModulePreprocessorBase` subclass
+  and reject processor/config image-size mismatches.
 - Chat template tests compare **token IDs and supervision labels** against
   upstream's Jinja template using the checkpoint's actual `tokenizer.json`
   (single-turn, multi-turn EOS boundaries, media turns, and generation prompt).

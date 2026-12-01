@@ -33,8 +33,10 @@ chat templates, raw data transforms, or request preprocessing.
 - Use `inference=True` for inference-only behavior (skip FSDP dummy injection;
   append generation prompts). When `inference=False` and a modality is absent,
   append a per-sample `is_dummy=True` item with `_OMNI_TOKEN_LEN` set.
-- Implement `bind_dummy_inputs()` on media modules and reject processor/config
-  image-size mismatches early rather than failing deep in forward.
+- Implement `bind_dummy_inputs()` on each media module's `ModulePreprocessorBase`
+  subclass (`OmniProcessor` invokes it on the preprocessor, not the model class)
+  and reject processor/config image-size mismatches early rather than failing
+  deep in forward.
 
 ## Dynamic Batching (`dyn_bsz`) Contract
 

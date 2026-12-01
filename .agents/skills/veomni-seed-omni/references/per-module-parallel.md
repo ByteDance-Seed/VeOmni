@@ -8,10 +8,12 @@ User-facing doc: `docs/seed_omni/distributed/per_module_parallelism.md`.
 
 - Top-level `accelerator` defines the default topology (`"base"`).
 - A module may override with its own `accelerator:` block in a modules YAML.
-- Each `ModuleRuntime` registers its `ParallelState` under `self.module_name` via
-  `init_parallel_state_from_config(accelerator, self.module_name)` and enters it
-  via `use_parallel_state(self.module_name)` (`ModuleRuntime._scoped()`). Never
-  rely on an unscoped ambient global `ParallelState`.
+- Each **distributed** `ModuleRuntime` registers its `ParallelState` under
+  `self.module_name` via `init_parallel_state_from_config(accelerator,
+  self.module_name)` and enters it via `use_parallel_state(self.module_name)`
+  (`ModuleRuntime._scoped()`). Eager modules register no module-scoped
+  `ParallelState` (`_scoped()` is a no-op; calling `use_parallel_state` for
+  them raises `ValueError`), so eager code must not depend on one.
 - Identical-topology modules share the cached `ParallelState` / device mesh in
   `_PARALLEL_STATE_CACHE`; different topologies build distinct meshes.
 - `accelerator.fsdp_config.fsdp_scope: model` wraps the composed `OmniModel`
@@ -38,8 +40,9 @@ backbone:
 
 ## Runtime Rules
 
-- Module code calling `get_parallel_state()` must run under the module's
-  parallel-state scope.
+- Distributed module code calling `get_parallel_state()` must run under that
+  module's `use_parallel_state(module_name)` scope (never rely on an unscoped
+  ambient global `ParallelState`); eager modules have no module-scoped state.
 - Modules with sharded weights should expose `get_parallel_plan()`.
 - DDP does not proxy all attributes: unwrap for `pre_forward` / `post_forward`
   while calling the wrapper for `forward`.
@@ -61,13 +64,19 @@ backbone:
 - The dataloader yields `dp_size` distinct shards replicated across each
   `sp_group`, so all ranks in an `sp_group` receive the same sample.
 - SP slicing/gathering lives inside `pre_forward` / `post_forward` (one forward
-  pass per module; `gather_outputs` all-gathers and strips padding; its backward
-  all-reduce cancels with FSDP2 grad averaging over `dp_shard_sp`):
+  pass per module; when gathering, `gather_outputs` all-gathers and strips
+  padding, and its backward all-reduce cancels with FSDP2 grad averaging over
+  `dp_shard_sp`):
   - `pre_forward`: stash pre-slice full seqlens for the meter first, rebuild
     varlen `cu_seqlens` over the full padded sequence, then `sp_pad` +
     `slice_input_tensor` / `sp_pad_and_slice` and save real pre-pad length.
-  - `post_forward`: `gather_outputs(chunk, gather_dim, group)` -> `narrow` off
-    SP pad -> SP-agnostic write-back.
+  - `post_forward`:
+    - When `skip_sp_gather_between_modules` is `False`: call
+      `gather_outputs(chunk, gather_dim, group)` -> `narrow` off SP pad ->
+      SP-agnostic write-back.
+    - When `skip_sp_gather_between_modules` is `True`: skip the gather and
+      write back the local window directly so the downstream shard packer
+      receives the expected local window width.
 - **Process group isolation**: `comm.py` getters resolve from the scoped
   `ParallelState`'s device-mesh subgroups (`ulysses_group`, `cp_group`,
   `sp_group`, `dp_group`) under `use_parallel_state`.

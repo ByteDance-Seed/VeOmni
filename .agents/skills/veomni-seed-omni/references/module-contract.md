@@ -69,9 +69,11 @@ modules/<family>/<submodule>/
   (e.g. TMRoPE/M-RoPE coordinates) under mixed precision must set
   `cast_forward_inputs: false` in their FSDP2 mixed-precision config so
   coordinates are not cast to BF16 before RoPE.
-- **LoRA-wrapped embeddings/heads**: when reading raw weights (e.g. for custom
-  lookup or tied-head logic), handle `peft`'s `base_layer.weight` indirection
-  rather than assuming `.weight` exists directly.
+- **LoRA-wrapped embeddings/heads**: use `getattr(module, "base_layer", module).weight`
+  only for metadata inspection (`.device`, `.dtype`, `.shape`). For forward
+  computation (custom lookups, projections, tied-head decode), call the wrapped
+  module or an adapter-aware equivalent rather than reading `base_layer.weight`
+  directly, which would drop the unmerged LoRA contribution and its gradient.
 
 ## 4. IDE Type Stubs on `TrainingMixin`
 
