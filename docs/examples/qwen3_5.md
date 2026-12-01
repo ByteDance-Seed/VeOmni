@@ -439,8 +439,7 @@ Qwen3.5 is a hybrid model alternating between softmax and linear attention layer
 
 For detailed implementation notes, see the
 [Ulysses documentation](../key_features/ulysses.md#-linear-attention-ulysses-gateddeltanet).
-For Triton code generation on Atlas A2 training products with 910B4 devices,
-export `TRITON_ASCEND_ARCH=Ascend910B4`
+For Atlas A2 training products Triton code generation, export `TRITON_ASCEND_ARCH=Ascend910B4`
 before the first Triton import. The NPU CI regression step sets this variable
 explicitly. The regression test checks the runtime device name and skips on
 runners without a 910B4 device.
