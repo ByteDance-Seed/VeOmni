@@ -441,6 +441,5 @@ For detailed implementation notes, see the
 [Ulysses documentation](../key_features/ulysses.md#-linear-attention-ulysses-gateddeltanet).
 For Atlas A2 training products Triton code generation, export `TRITON_ASCEND_ARCH=Ascend910B4`
 before the first Triton import. The NPU CI regression step sets this variable
-explicitly. The regression test checks the runtime device name and skips on
-runners outside the supported Atlas A2 training products (`Ascend910B4` and
-`Ascend910B4-1`).
+explicitly; on a non-Atlas A2 training products runner the regression test
+skips after checking the runtime device name.
