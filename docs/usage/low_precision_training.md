@@ -22,6 +22,10 @@ FSDP2 unshards parameters to BF16 and reduces gradients in FP32, and checkpoints
 remain standard floating-point weights. The projection operators load their
 optional torchao kernels when a torchao row executes.
 
+Quantizing `linear` and `gated_mlp` rows read projection weights directly,
+so forward and backward module hooks on those projections do not run.
+Register hooks on the enclosing attention or MLP module to observe its calls.
+
 `lm_head` is outside the `linear` and `gated_mlp` op families and is never
 quantized by these selections.
 
@@ -116,14 +120,6 @@ B200. GitHub Actions runs native tests only when a maintainer configures an
 SM100+ runner using `MXFP8_SM100_RUNNER_LABEL`. The distributed case needs
 two visible SM100+ GPUs. The regular GPU suite exercises emulated MXFP8
 with ordinary FSDP2 AllGather after installing the `float8` extra.
-
-MXFP8 reads each projection's weight directly. It rejects forward and backward
-module hooks registered on the selected linear projection or on the gate, up,
-or down projection of a selected MLP. To observe a whole block, register the
-hook on the enclosing module. VeOmni checks each decoder block before
-compilation. When using `torch.compile` directly across modules with different
-hook sets, set `torch._dynamo.config.skip_nnmodule_hook_guards = False` before
-the first compiled call so PyTorch checks the hooks when reusing a graph.
 
 Each group of 32 elements shares an E8M0 scale. The cuBLAS MXFP8 RCEIL
 recipe rounds the block maximum magnitude divided by 448 up to a power of
