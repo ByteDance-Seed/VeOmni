@@ -167,6 +167,13 @@ L2). The eager gradients matched the independent dequantized reference.
 VeOmni rejects both gated modes with Inductor. Use eager execution or
 `backend: aot_eager` for gated MLPs.
 
+For a SeedOmni Janus LLM using native MXFP8 on variable-length conversations,
+set `accelerator.torch_compile.enable: false` on the LLM to keep it eager.
+On B200, a two-layer Janus model with per-site MXFP8 exhausted Dynamo's default
+recompilation limit at 128 tokens with `backend: aot_eager` and `dynamic: null`.
+With emulated MXFP8, the same ten lengths (7–1024 tokens) completed and matched
+eager loss and all parameter gradients exactly.
+
 An independent B200 run isolated the effect of BF16 rounding on the same
 shape. Compiling only the clamp, SiLU and multiply changed the hidden
 activation by 0.30% relative L2. Feeding that activation to the eager down
