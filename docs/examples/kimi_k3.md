@@ -8,7 +8,7 @@ token, materialized by the data transform).
 
 This guide runs K3 end-to-end on Ascend NPUs through the standard VeOmni VLM
 trainer — `bash train.sh tasks/train_vlm.py <config>` — with no
-task-specific scripts. Verified on 8×Atlas A2 training products: a fresh run starts at loss
+task-specific scripts. Verified on 8×910B3: a fresh run starts at loss
 ≈ 13.6, and a 200-step full-parameter resume from a published step-10
 distributed checkpoint converges 9.2 → 6.9 on the fused stack,
 bit-reproducible run over run and in verified training parity with the
@@ -156,7 +156,7 @@ bash train.sh tasks/train_vlm.py configs/multimodal/kimi_k3/kimi_k3_vl_ascendc.y
     --data.train_path configs/multimodal/data/k3_coco.yaml
 ```
 
-Expected on 8×Atlas A2 training products: step-1 loss ≈ 13 (random init over the 163 840
+Expected on 8×910B3: step-1 loss ≈ 13 (random init over the 163 840
 vocab), checkpoints under `kimi_k3_sft/checkpoints/` (both the
 distributed model checkpoint and the resumable trainer state).
 
