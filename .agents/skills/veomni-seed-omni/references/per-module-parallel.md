@@ -72,7 +72,7 @@ backbone:
     `slice_input_tensor` / `sp_pad_and_slice` and save real pre-pad length.
   - `post_forward`:
     - When `skip_sp_gather_between_modules` is `False`: call
-      `gather_outputs(chunk, gather_dim, group)` -> `narrow` off SP pad ->
+      `gather_outputs(chunk, gather_dim, group=group)` -> `narrow` off SP pad ->
       SP-agnostic write-back.
     - When `skip_sp_gather_between_modules` is `True`: skip the gather and
       write back the local window directly so the downstream shard packer

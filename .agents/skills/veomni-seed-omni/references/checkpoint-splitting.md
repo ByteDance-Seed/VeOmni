@@ -19,10 +19,12 @@ inference), and HF export. Put weight transforms beyond prefix renaming in the
 module's checkpoint tensor converter (e.g. MoE expert packing on the wrapper),
 list stored duplicates of tied weights in `tied_source_keys`, and use
 `convert_model.py` when combining multiple sources, repacking tensors, or
-generating assets. If a converter packs or reshapes tensors, also declare
-`export_state` on `OmniHFModuleLayout` to map tensors back to the source layout
-— without it, `save_hf_source_checkpoint` raises when live keys or shapes
-differ from the source.
+generating assets. If a converter packs/reshapes tensors or converts from a quantized storage
+dtype (e.g. fp8, packed int8), also declare `export_state` on
+`OmniHFModuleLayout` to map tensors back to the source layout — without it,
+`save_hf_source_checkpoint` raises when live keys, shapes, or quantized dtypes
+differ from the source (plain casts among `float64`, `float32`, `bfloat16`, and
+`float16` do not need `export_state`).
 
 Validate layouts with a round trip: load the upstream root, export via
 `save_hf_source_checkpoint`, and compare keys, dtypes, shards, and values
@@ -89,13 +91,13 @@ Validate layouts with a round trip: load the upstream root, export via
 
    - Override `validate_module_state(self, root, name, model)` (called before
      weight load while params may still be on `meta`) to compare expected vs
-     actual module-relative keys and shapes and raise on mismatch:
+     actual module-relative keys and shapes and raise on mismatch. For an
+     untied, unpacked module (such as `cosmos3/hf_layout.py`), a 1:1 check
+     suffices:
 
      ```python
      def validate_module_state(self, root, name, model):
          expected = {k: tuple(t.shape) for k, t in model.state_dict().items()}
-         # Route source keys into module-relative names for `name`, excluding
-         # `self.tied_source_keys` duplicates whose target is absent from `expected`.
          actual = {
              routed[1]: shape
              for src_k, shape in <source key -> shape map>.items()
@@ -103,6 +105,9 @@ Validate layouts with a round trip: load the upstream root, export via
              and routed[0] == name
              and not (src_k in self.tied_source_keys and routed[1] not in expected)
          }
+         # If this module ties weights (e.g. lm_head.weight -> embed_tokens.weight)
+         # and the checkpoint omits the tied head, drop that omitted tied key from
+         # `expected` (when its tie target is present in `actual`) before comparing.
          if expected != actual:
              raise ValueError(
                  f"{name} weight mismatch: missing={sorted(expected.keys() - actual.keys())}, "
@@ -110,6 +115,12 @@ Validate layouts with a round trip: load the upstream root, export via
                  f"shape mismatch={sorted(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])}"
              )
      ```
+
+     When a module's checkpoint tensor converter packs or reshapes tensors
+     (e.g. fusing per-expert weights), raw source keys and shapes will not match
+     `model.state_dict()` directly — validate against the converter's target
+     layout instead (or check source keys/shapes against the expected source
+     layout and target keys/shapes against the module layout separately).
 
 4. **Tie resolution & `tied_source_keys`.**
    - Decide `tie_word_embeddings` via one predicate shared by the layout and
