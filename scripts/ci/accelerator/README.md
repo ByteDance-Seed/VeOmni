@@ -14,9 +14,9 @@ uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --c
 ```
 
 `--backend xpu` schedules workers on Intel GPU, with each worker's lease passed
-through `ZE_AFFINITY_MASK`. There is no XPU suite manifest yet: it reads
-`suites/gpu.json`, where cases that need kernels not registered for Intel GPU
-fail, so pick selections with `--only`.
+through `ZE_AFFINITY_MASK`. It reads `suites/xpu.json`, which lists the unit
+selections that do not need kernels missing on Intel GPU; it has no e2e
+selections yet.
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
@@ -246,7 +246,7 @@ projection deliberately raises instead of guessing whether to transpose it.
 | `runtime/devices.py` | GPU/NPU probing and child visibility |
 | `runtime/workers.py` | Workspaces, interruptible thread pools, subprocess timeouts and scoped cleanup |
 | `runtime/ports.py` | Live spawn rendezvous servers and legacy cooperative port allocation |
-| `suites/gpu.json`, `suites/npu.json` | Unit/e2e selections and environment settings |
+| `suites/gpu.json`, `suites/npu.json`, `suites/xpu.json` | Unit/e2e selections and environment settings |
 
-CPU scheduler tests live in `tests/ci/` and are selected by both manifests.
+CPU scheduler tests live in `tests/ci/` and are selected by every manifest.
 Documentation checks are separate; see the [CI tool index](../README.md).
