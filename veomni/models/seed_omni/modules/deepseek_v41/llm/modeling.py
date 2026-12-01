@@ -53,10 +53,10 @@ from ......models.transformers.deepseek_v4 import modeling_deepseek_v4 as _gener
 from ......models.transformers.deepseek_v4.dspark import (
     DSparkConfidenceHead,
     DSparkMarkovHead,
-    dense_sparse_attn,
     main_window_indices,
 )
 from ......ops import OpsSelection, VeomniOp
+from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn
 from ......ops.kernels.dsa.sparse_mqa_target import sparse_attn_tilelang, sparse_mqa_target_fwd
 from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.import_utils import is_package_available

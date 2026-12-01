@@ -932,8 +932,15 @@ def test_sequence_parallel_padding_remains_forward_local(monkeypatch, task):
 
 
 def _check_sequence_parallel_gradients(rank, init_method, cases):
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
+        # MiniMax owns the sequence exchange and passes skip_ulysses. The state
+        # still has to exist: veomni_sdpa and flash call get_parallel_state()
+        # before they honor skip_ulysses, and a default state does not multiply
+        # to this world size.
+        _init_parallel_state(dp_size=1, ulysses_size=2, device_type="cpu")
         minimax_h3_dit.get_ulysses_sequence_parallel_group = lambda: dist.group.WORLD
         for case, heads, state, sample, expected_loss, expected_grads in cases:
             model = tiny_model(heads)
@@ -948,6 +955,7 @@ def _check_sequence_parallel_gradients(rank, init_method, cases):
                 torch.testing.assert_close(grad / 2, expected_grads[name], rtol=2e-4, atol=2e-5, msg=f"{case} {name}")
     finally:
         dist.destroy_process_group()
+        clear_parallel_state()
 
 
 @pytest.mark.launch_plan(provider=_CI_CPU_2)

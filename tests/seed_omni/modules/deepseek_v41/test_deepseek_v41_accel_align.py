@@ -149,6 +149,7 @@ class TestAcceleratedHooks:
         assert anchor.grad is not None and not anchor.grad.any()
 
     def test_cp_allowlist_and_vision_ulysses_split(self, monkeypatch):
+        import veomni.distributed.context_parallel.support as cp_support_module
         import veomni.models.auto as auto_module
         from veomni.models.auto import CONTEXT_PARALLEL_MODEL_TYPES, check_context_parallel_supported
         from veomni.models.seed_omni.modules.deepseek_v41.convert_model import MODULES
@@ -159,7 +160,7 @@ class TestAcceleratedHooks:
         assert "deepseek_v41_vision" not in CONTEXT_PARALLEL_MODEL_TYPES
 
         state = type("PS", (), {"cp_enabled": False, "cp_size": 1, "ulysses_enabled": True, "ulysses_size": 4})()
-        monkeypatch.setattr(auto_module, "IS_NPU_AVAILABLE", False)
+        monkeypatch.setattr(cp_support_module, "IS_NPU_AVAILABLE", False)
         monkeypatch.setattr(auto_module, "is_parallel_state_initialized", lambda: True)
         monkeypatch.setattr(auto_module, "get_parallel_state", lambda: state)
         check_context_parallel_supported(DeepseekV41VisionEncoderConfig())
