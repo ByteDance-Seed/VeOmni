@@ -43,9 +43,8 @@ from .configuration import Cosmos3FlowConnectorConfig
 
 SIGNAL_VIDEO_COMPLETE = "video_complete"
 
-# The release ``scheduler/scheduler_config.json``. ``flow_shift`` is replaced per
-# request from the training resolution table (the file's own 1.0 is not the
-# 720p recipe).
+# The release ``scheduler/scheduler_config.json``. UniPC gives Karras sigmas
+# precedence over shifted-flow sigmas, so flow_shift does not change this schedule.
 _UNIPC_CONFIG = {
     "beta_end": 0.02,
     "beta_schedule": "linear",
@@ -202,6 +201,7 @@ class InferenceMixin:
         state = self._denoise_state
         if state is None or hidden_gen is None:
             raise ValueError("cosmos3_flow_connector.advance_denoise needs prepare_denoise_query earlier in the step.")
+        hidden_gen = hidden_gen.to(device=self.proj_out.weight.device, dtype=self.proj_out.weight.dtype)
         rows = self.proj_out(hidden_gen)
         branch = int(rows.shape[0]) // 2
         if branch * 2 != int(rows.shape[0]):
@@ -209,7 +209,9 @@ class InferenceMixin:
         shape = tuple(state.latents.shape)
         positive = unpatchify_latent(rows[:branch], shape, self.patch_size)
         negative = unpatchify_latent(rows[branch:], shape, self.patch_size)
-        velocity = combine_cfg(positive, negative, state.guidance_scale).to(dtype=state.latents.dtype)
+        velocity = combine_cfg(positive, negative, state.guidance_scale).to(
+            device=state.latents.device, dtype=state.latents.dtype
+        )
         timestep = state.scheduler.timesteps[state.step_index]
         state.latents = state.scheduler.step(velocity, timestep, state.latents).prev_sample
         state.step_index += 1

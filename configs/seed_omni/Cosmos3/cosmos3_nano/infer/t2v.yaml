@@ -5,12 +5,14 @@
 #
 # The default clip is 17 frames at 256x448 (both multiples of 32, and 17 is 4k+1).
 # 720 is not a multiple of 32, so it is not a legal size here. A 720-class clip is
-# 704x1280 with resolution 720, which selects shift 10 from the training table:
+# 704x1280:
 #
 #   --infer.generation_kwargs.height 704 \
 #   --infer.generation_kwargs.width 1280 \
-#   --infer.generation_kwargs.num_frames 189 \
-#   --infer.generation_kwargs.resolution 720
+#   --infer.generation_kwargs.num_frames 189
+#
+# The released UniPC Karras schedule takes precedence over shifted-flow sigmas.
+# Changing resolution or flow_shift does not change that schedule.
 #
 # `train_graph` is unused by infer_omni; the argument builder still requires one
 # when the checkpoint is the upstream release rather than a split omni config.

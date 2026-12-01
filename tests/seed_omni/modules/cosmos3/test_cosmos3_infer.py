@@ -27,6 +27,8 @@ from veomni.models.seed_omni.modules.cosmos3.vae.configuration import Cosmos3Vae
 from veomni.models.seed_omni.modules.cosmos3.vae.modeling import Cosmos3Vae
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 
+from .test_cosmos3 import _accelerator_device
+
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
@@ -84,7 +86,7 @@ def test_denormalize_inverts_the_encode_affine():
     torch.testing.assert_close(denormalized[0], raw)
 
 
-def test_t2v_graph_emits_one_uint8_clip():
+def _run_t2v_graph(mot_dtype, connector_dtype, mot_device="cpu"):
     torch.manual_seed(0)
     text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
     text._tokenizer = _Tokenizer()
@@ -98,10 +100,10 @@ def test_t2v_graph_emits_one_uint8_clip():
                 "rotary_pos_emb_implementation": "eager",
             },
         )
-    )
+    ).to(device=mot_device, dtype=mot_dtype)
     connector = Cosmos3FlowConnector(
         Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1, loss_scale=1.0)
-    )
+    ).to(dtype=connector_dtype)
     vae = Cosmos3Vae(
         Cosmos3VaeConfig(
             vae_config={
@@ -161,3 +163,16 @@ def test_t2v_graph_emits_one_uint8_clip():
     assert frames.dtype == torch.uint8 and frames.shape == (2, 3, 4, 4)
     assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 24
     assert model.generation_graph.is_done()
+
+
+@pytest.mark.parametrize(
+    "mot_dtype,connector_dtype",
+    [(torch.float32, torch.float32), (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)],
+)
+def test_t2v_graph_emits_one_uint8_clip(mot_dtype, connector_dtype):
+    _run_t2v_graph(mot_dtype, connector_dtype)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_t2v_graph_handles_independently_placed_modules():
+    _run_t2v_graph(torch.float32, torch.float32, mot_device=_accelerator_device())

@@ -202,8 +202,8 @@ python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v
 
 The default clip is 17 frames at 256x448, with 35 denoising steps, guidance 6,
 24 fps and seed 0. A single H20 96 GB has also been verified with 25 frames at
-480x832 and `flow_shift: 10` using the existing VeOmni environment (PyTorch
-2.11, Diffusers 0.37):
+480x832 using the released Karras schedule in the existing VeOmni environment
+(PyTorch 2.11, Diffusers 0.37):
 
 ```bash
 python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
@@ -212,16 +212,14 @@ python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v
   --infer.output_dir outputs/cosmos3_nano_t2v_480 \
   --infer.generation_kwargs.num_frames 25 \
   --infer.generation_kwargs.height 480 \
-  --infer.generation_kwargs.width 832 \
-  --infer.generation_kwargs.resolution 480 \
-  --infer.generation_kwargs.flow_shift 10
+  --infer.generation_kwargs.width 832
 ```
 
 Replace `<json caption>` with the JSON text training reads from `caption_json`.
 The video is written to `<infer.output_dir>/t2v/generated_video_0.mp4`; the
 default output directory is `outputs/cosmos3_nano_t2v`. Pixel sides must be
 multiples of 32 and the frame count must be `4k+1`. A 720-class run uses
-704x1280 with `resolution: "720"`; 720 itself is not a legal pixel height.
+704x1280; 720 itself is not a legal pixel height.
 
 The FSM runs `prompt_encode`, loops over `denoise_step`, then enters
 `video_decode` when the flow connector signals `video_complete`.
@@ -230,15 +228,18 @@ way for CFG. Each denoise step reruns both towers: the generation queries and th
 reasoner keys share a softmax, and this MoT has no KV cache. The flow connector
 packs the two prompts as two samples, predicts the training velocity
 `noise - clean`, combines them with `guidance_scale`, and steps the release
-UniPC scheduler. Its `flow_shift` setting comes from the training resolution
-table (3 for `"256"`, 5 for `"480"`, 10 for `"720"`), with an explicit
-`flow_shift` taking precedence. The VAE denormalizes the latent and decodes it
+UniPC scheduler, preserving the checkpoint's Karras sigmas. `resolution` and
+`flow_shift` remain accepted for configuration compatibility, but do not change
+the active Karras schedule: UniPC selects it before the shifted-flow branch.
+The VAE denormalizes the latent and decodes it
 to a uint8 clip at `fps` (24). RoPE inverse frequencies and sinusoidal timestep
 frequencies stay FP32 across model casts and materialization.
 
 The CPU tests under `tests/seed_omni/modules/cosmos3/` cover the T2V FSM, CFG,
 latent shapes, VAE denormalization, direct checkpoint loading, and frequency
-precision across dtype casts and meta materialization:
+precision across dtype casts and meta materialization. The inference tests also
+exercise modules with different dtypes and independently placed MoT/connector
+devices; the latter case requires an accelerator:
 
 ```bash
 pytest tests/seed_omni/modules/cosmos3/ -q
