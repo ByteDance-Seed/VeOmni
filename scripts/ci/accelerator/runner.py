@@ -76,7 +76,8 @@ def main():
     env["VEOMNI_GPU_TEST_PARALLEL"] = "0" if args.serial else "1"
     # Single-node torchrun agents must keep their bootstrap Store alive too.
     env["TORCH_DISABLE_SHARE_RDZV_TCP_STORE"] = "0"
-    manifest_path = Path(__file__).parent / "suites" / ("npu.json" if caps.backend == "npu" else "gpu.json")
+    manifest_name = {"npu": "npu.json", "xpu": "xpu.json"}.get(caps.backend, "gpu.json")
+    manifest_path = Path(__file__).parent / "suites" / manifest_name
     manifest = json.loads(manifest_path.read_text())
     selected = [
         row
