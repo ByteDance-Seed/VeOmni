@@ -118,7 +118,8 @@ def test_glm5_next_model_ep_plan_shards_routed_experts():
     assert "language_model.layers.*.mlp.experts.down_proj" in ep
 
 
-def test_glm5_next_registry_builds_text_and_conditional():
+def test_glm5_next_registry_builds_text_and_conditional(monkeypatch):
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     text = build_foundation_model(
         config_path=_tiny_config(),
         weights_path=None,
@@ -196,6 +197,77 @@ def test_glm5_next_rejects_packed_multi_sample():
         raise AssertionError("expected packed multi-sample rejection")
 
 
+def test_glm5_next_lora_targets_keep_dense_mlp_names():
+    from veomni.models.transformers.glm5_next import (
+        _convert_causal_lora_targets_to_parameters,
+        _convert_text_lora_targets_to_parameters,
+    )
+
+    modules, patterns = _convert_causal_lora_targets_to_parameters(
+        None, ["q_proj", "gate_proj", "up_proj", "down_proj"], []
+    )
+    assert modules == ["q_proj", "gate_proj", "up_proj", "down_proj"]
+    assert "model.layers.*.mlp.experts.gate_up_proj" in patterns
+    assert "model.layers.*.mlp.experts.down_proj" in patterns
+
+    modules, patterns = _convert_text_lora_targets_to_parameters(None, ["gate_proj", "down_proj"], [])
+    assert modules == ["gate_proj", "down_proj"]
+    assert "layers.*.mlp.experts.gate_up_proj" in patterns
+
+
+def test_glm5_next_text_registry_binds_checkpoint_hooks():
+    from veomni.models.transformers import glm5_next as glm5_pkg
+
+    # Force the text registration path (also exercised by build_foundation_model).
+    glm5_pkg.register_glm5_next_text_modeling("Glm5NextTextModel")
+    assert callable(Glm5NextTextModel._create_checkpoint_tensor_converter)
+    assert callable(Glm5NextTextModel._convert_fqn_to_index_mapping)
+
+
+def test_chunk_kda_full_chunk_keeps_finite_grads():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import chunk_kimi_delta_attention
+
+    torch.manual_seed(0)
+    batch, seq, heads, dim = 1, 64, 2, 4
+    query = torch.randn(batch, seq, heads, dim, requires_grad=True)
+    key = torch.randn(batch, seq, heads, dim, requires_grad=True)
+    value = torch.randn(batch, seq, heads, dim, requires_grad=True)
+    # Near the supported lower-bound gate so future decay terms would overflow
+    # if exponentiated before masking.
+    g = torch.full((batch, seq, heads, dim), -2.5, requires_grad=True)
+    beta = torch.ones(batch, seq, heads)
+
+    out, _ = chunk_kimi_delta_attention(
+        query,
+        key,
+        value,
+        g=g,
+        beta=beta,
+        chunk_size=64,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+    )
+    out.sum().backward()
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(query.grad).all()
+    assert torch.isfinite(key.grad).all()
+    assert torch.isfinite(value.grad).all()
+    assert torch.isfinite(g.grad).all()
+
+
+def test_vision_position_ids_from_host_grid_match_fallback():
+    from transformers.vision_utils import get_vision_position_ids
+
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _vision_position_ids_from_grid_list
+
+    grid = torch.tensor([[2, 4, 4], [1, 2, 2]], dtype=torch.long)
+    merge = 2
+    host = _vision_position_ids_from_grid_list(grid.tolist(), merge, device=torch.device("cpu"))
+    fallback = get_vision_position_ids(grid, merge)
+    assert torch.equal(host, fallback)
+
+
 def test_glm5_next_rejects_switch_style_router_aux():
     config = _tiny_config()
     ours = _build_ours(config, architecture="Glm5NextForCausalLM")
@@ -216,7 +288,7 @@ def test_glm5_next_rejects_switch_style_router_aux():
         raise AssertionError("expected Switch-style router aux rejection on CG")
 
 
-def test_glm5_next_text_rejects_missing_position_ids_under_ulysses(monkeypatch):
+def test_glm5_next_rejects_ulysses(monkeypatch):
     from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
 
     monkeypatch.setattr(
@@ -225,6 +297,7 @@ def test_glm5_next_text_rejects_missing_position_ids_under_ulysses(monkeypatch):
         lambda: SimpleNamespace(
             sp_enabled=True,
             ulysses_enabled=True,
+            ulysses_size=2,
             cp_size=1,
             sp_group=None,
             sp_size=2,
@@ -235,10 +308,42 @@ def test_glm5_next_text_rejects_missing_position_ids_under_ulysses(monkeypatch):
     input_ids = torch.randint(3, config.vocab_size, (1, 8))
     try:
         ours(input_ids=input_ids, use_cache=False)
-    except RuntimeError as exc:
-        assert "position_ids is None while Ulysses" in str(exc)
+    except ValueError as exc:
+        assert "does not support Ulysses sequence parallel" in str(exc)
     else:
-        raise AssertionError("expected missing position_ids rejection under Ulysses")
+        raise AssertionError("expected Ulysses rejection")
+
+
+def test_glm5_next_rejects_packed_via_host_slices():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_packed_multi_sample_batch
+
+    try:
+        _reject_packed_multi_sample_batch({"packed_sequence_slices": ((0, 3), (3, 8))})
+    except ValueError as exc:
+        assert "packed multi-sample" in str(exc)
+    else:
+        raise AssertionError("expected packed multi-sample rejection from host slices")
+
+    # Known pad tail is ignored so a single content sample passes.
+    _reject_packed_multi_sample_batch({"packed_sequence_slices": ((0, 3), (3, 8)), "tail_padding_length": 5})
+
+
+def test_eager_dsa_zeros_empty_query_rows():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import eager_attention_forward
+
+    module = SimpleNamespace(num_key_value_groups=1, training=False)
+    query = torch.ones(1, 1, 2, 4)
+    key = torch.ones(1, 1, 2, 4)
+    value = torch.ones(1, 1, 2, 4)
+    min_dtype = torch.finfo(torch.float32).min
+    # First query selects nothing; second query selects both keys.
+    attention_mask = torch.tensor([[[[min_dtype, min_dtype], [0.0, 0.0]]]], dtype=torch.float32)
+    attn_output, attn_weights = eager_attention_forward(
+        module, query, key, value, attention_mask, scaling=1.0, dropout=0.0
+    )
+    assert torch.equal(attn_weights[0, 0, 0], torch.zeros(2))
+    assert torch.allclose(attn_weights[0, 0, 1].sum(), torch.tensor(1.0))
+    assert attn_output.shape == (1, 2, 1, 4)
 
 
 def test_glm5_next_rejects_context_parallel(monkeypatch):
@@ -250,6 +355,7 @@ def test_glm5_next_rejects_context_parallel(monkeypatch):
         lambda: SimpleNamespace(
             sp_enabled=True,
             ulysses_enabled=False,
+            ulysses_size=1,
             cp_size=2,
             sp_group=None,
             sp_size=2,

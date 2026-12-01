@@ -243,7 +243,7 @@ text_test_cases = [
         True,  # is_moe
         _DEFAULT_RTOL,
         _DEFAULT_ATOL,
-        1,  # max_sp_size: SP experimental (gather-before-attn wired; no CI SP2 alignment)
+        1,  # max_sp_size: Ulysses SP refused for glm5_next until all-to-all exists
         None,  # max_ep_size
         # dyn_bsz=False is forced in prepare_exec_cmd for glm5_next
     ),

@@ -82,6 +82,33 @@ def get_glm5_next_position_ids(
     return {"position_ids": position_ids.unsqueeze(0).expand(input_ids.shape[0], -1)}
 
 
+def _vision_position_ids_from_grid_list(
+    grid_thw_list: list,
+    spatial_merge_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Host-list twin of ``get_vision_position_ids(..., include_temporal=False)``.
+
+    Avoids ``grid_thw.tolist()`` / device merge-size syncs when the collator already
+    shipped a Python grid list. Temporal axis is expanded with ``.repeat(t, 1)`` in
+    the same order as the transformers helper.
+    """
+    merge_size = int(spatial_merge_size)
+    position_ids = []
+    for t, h, w in grid_thw_list:
+        t, h, w = int(t), int(h), int(w)
+        hpos_ids, wpos_ids = torch.meshgrid(
+            torch.arange(h, device=device),
+            torch.arange(w, device=device),
+            indexing="ij",
+        )
+        block_shape = (h // merge_size, merge_size, w // merge_size, merge_size)
+        hpos_ids = hpos_ids.reshape(block_shape).transpose(1, 2).flatten()
+        wpos_ids = wpos_ids.reshape(block_shape).transpose(1, 2).flatten()
+        position_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
+    return torch.cat(position_ids, dim=0)
+
+
 def _reject_switch_style_router_aux(
     output_router_logits: bool | None,
     *,
@@ -98,11 +125,18 @@ def _reject_switch_style_router_aux(
 
 
 def _reject_unsupported_context_parallel() -> None:
-    """KDA/DSA only gather under Ulysses; CP would shard without a gather path."""
+    """CP would shard the sequence without a gather path for KDA/DSA."""
     if get_parallel_state().cp_size > 1:
+        raise ValueError("glm5_next does not support context parallelism (cp_size > 1). Set accelerator.cp_size=1.")
+
+
+def _reject_unsupported_ulysses() -> None:
+    """Refuse Ulysses until KDA/DSA use head/sequence all-to-all (not all-gather)."""
+    if get_parallel_state().ulysses_size > 1:
         raise ValueError(
-            "glm5_next does not support context parallelism (cp_size > 1); "
-            "gather-before-attn is Ulysses-only. Set accelerator.cp_size=1."
+            "glm5_next does not support Ulysses sequence parallel (ulysses_size > 1): "
+            "KDA/DSA still need a compatible all-to-all exchange rather than "
+            "gather-before-attn. Set accelerator.ulysses_size=1."
         )
 
 
@@ -111,20 +145,29 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
 
     KDA keeps a recurrent state across the whole row and DSA visibility is only
     causal+padding, so packed multi-sample batches silently leak across samples.
-    ``cu_seq_lens_q == [0, L]`` (single segment) is fine; reject only when more
-    than one non-empty content segment is present (ignore a known SP/pad tail).
+    Prefer the collator's host-side ``packed_sequence_slices`` (no device sync);
+    fall back to ``cu_seq_lens_q`` for direct callers. Ignore a known SP/pad tail.
     """
-    cu = kwargs.get("cu_seq_lens_q")
-    if cu is None:
-        return
-    if not isinstance(cu, torch.Tensor):
-        cu = torch.as_tensor(cu, dtype=torch.long)
-    seg_lens = torch.diff(cu)
     tail_pads = kwargs.get("tail_padding_length", 0)
     tail_pads = 0 if tail_pads is None else int(tail_pads)
-    if tail_pads > 0 and seg_lens.numel() > 0 and int(seg_lens[-1]) == tail_pads:
-        seg_lens = seg_lens[:-1]
-    num_samples = int((seg_lens > 0).sum())
+
+    slices = kwargs.get("packed_sequence_slices")
+    if slices is not None:
+        segs = [(int(start), int(end)) for start, end in slices]
+        if tail_pads > 0 and segs and (segs[-1][1] - segs[-1][0]) == tail_pads:
+            segs = segs[:-1]
+        num_samples = sum(1 for start, end in segs if end > start)
+    else:
+        cu = kwargs.get("cu_seq_lens_q")
+        if cu is None:
+            return
+        if not isinstance(cu, torch.Tensor):
+            cu = torch.as_tensor(cu, dtype=torch.long)
+        seg_lens = torch.diff(cu)
+        if tail_pads > 0 and seg_lens.numel() > 0 and int(seg_lens[-1]) == tail_pads:
+            seg_lens = seg_lens[:-1]
+        num_samples = int((seg_lens > 0).sum())
+
     if num_samples > 1:
         raise ValueError(
             f"glm5_next does not support packed multi-sample batches "
@@ -667,15 +710,39 @@ def chunk_kimi_delta_attention(
     # Intra chunk
     # Main difference to GDN is the per head application of `g` which was broadcasted across heads instead
     g = g.cumsum(dim=-2)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
-    decay_mask = (g.unsqueeze(-2) - g.unsqueeze(-3)).exp().float()
-    attn = -(k_beta.unsqueeze(-2) * key.unsqueeze(-3) * decay_mask).sum(dim=-1).masked_fill(mask, 0)
-    for i in range(1, chunk_size):
-        row = attn[..., i, :i].clone()
-        sub = attn[..., :i, :i].clone()
-        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+    # Mask strict-future (j > i) *before* exp so long-chunk autograd cannot see
+    # exp(overflow)=inf under a later zero mask (NaN grads). Build decay one
+    # chunk at a time so peak working set stays O(chunk^2 * head_dim) instead of
+    # O(n_chunks * chunk^2 * head_dim) (~8 GiB at 4k / 64 heads / dim 128).
+    eye = torch.eye(chunk_size, dtype=torch.float32, device=query.device)
+    causal_incl_diag = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0
+    )
+    future_mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
+    future_mask_bd = future_mask.view(1, 1, chunk_size, chunk_size, 1)
+    n_chunks = total_sequence_length // chunk_size
+    attn = torch.zeros(
+        batch_size,
+        num_heads,
+        n_chunks,
+        chunk_size,
+        chunk_size,
+        dtype=torch.float32,
+        device=query.device,
+    )
+    for chunk_idx in range(n_chunks):
+        g_c = g[:, :, chunk_idx]
+        diff = g_c.unsqueeze(-2) - g_c.unsqueeze(-3)
+        diff = diff.masked_fill(future_mask_bd, torch.finfo(diff.dtype).min)
+        decay_c = diff.exp()
+        attn_c = -(k_beta[:, :, chunk_idx].unsqueeze(-2) * key[:, :, chunk_idx].unsqueeze(-3) * decay_c).sum(dim=-1)
+        attn_c = attn_c.masked_fill(causal_incl_diag, 0)
+        for i in range(1, chunk_size):
+            row = attn_c[..., i, :i].clone()
+            sub = attn_c[..., :i, :i].clone()
+            attn_c[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+        attn[:, :, chunk_idx] = attn_c + eye
 
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp())
 
@@ -686,8 +753,7 @@ def chunk_kimi_delta_attention(
     )
     core_attn_out = torch.zeros_like(value)
 
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
-    for i in range(total_sequence_length // chunk_size):
+    for i in range(n_chunks):
         q_i = query[:, :, i]
         k_i = key[:, :, i]
         v_i = value[:, :, i]
@@ -695,8 +761,11 @@ def chunk_kimi_delta_attention(
 
         # Inter chunk
         attn_inter = (q_i * g_i.exp()) @ last_recurrent_state
-        # Intra chunk
-        attn_intra = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_mask[:, :, i]).sum(dim=-1).masked_fill(mask, 0)
+        # Intra chunk — recompute per-chunk decay (same mask-before-exp rule)
+        diff = g_i.unsqueeze(-2) - g_i.unsqueeze(-3)
+        diff = diff.masked_fill(future_mask_bd, torch.finfo(diff.dtype).min)
+        decay_c = diff.exp()
+        attn_intra = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_c).sum(dim=-1).masked_fill(future_mask, 0)
         # New update rule
         v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
         v_new = v_i - v_prime
@@ -1202,10 +1271,17 @@ def eager_attention_forward(
     value_states = repeat_kv(value, module.num_key_value_groups)
 
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    empty_query_rows = None
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
+        # Queries with no selected keys would otherwise softmax-uniform over the
+        # masked (including future) logits. Zero those rows after softmax.
+        min_dtype = torch.finfo(attention_mask.dtype).min
+        empty_query_rows = (attention_mask <= (min_dtype / 2)).all(dim=-1, keepdim=True)
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    if empty_query_rows is not None:
+        attn_weights = attn_weights.masked_fill(empty_query_rows, 0.0)
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
     attn_output = torch.matmul(attn_weights, value_states)
     attn_output = attn_output.transpose(1, 2).contiguous()
@@ -1640,6 +1716,7 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
+        _reject_unsupported_ulysses()
         _reject_packed_multi_sample_batch(kwargs)
         output_router_logits = kwargs.pop("output_router_logits", None)
         _reject_switch_style_router_aux(
@@ -2074,10 +2151,17 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
         precomputed_max_seqlen = vit_metadata.get("max_seqlen")
         # --- Patch.1 ---
 
-        # Position ids always come from the grid actually passed in (image raw, or
-        # video flattened by get_video_features) — metadata grid_thw_list stays
-        # unflattened for video and must not override this path.
-        position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
+        # Prefer host grid list from vit_metadata (no device→host sync). Unflattened
+        # video [t,h,w] expands with the same .repeat(t, 1) order as the HF helper /
+        # flattened [[1,h,w]] * t path from get_video_features.
+        if precomputed_grid_thw_list is not None:
+            position_ids = _vision_position_ids_from_grid_list(
+                precomputed_grid_thw_list,
+                self.spatial_merge_size,
+                device=hidden_states.device,
+            )
+        else:
+            position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
 
         if precomputed_cu_seqlens is not None:
             cu_seqlens = precomputed_cu_seqlens.to(
@@ -2249,18 +2333,43 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
 
     # Patch: Glm5NextModel.get_placeholder_mask
     # 1. return raw bool masks without feature-count validation (SP seq lens differ)
+    # 2. restore HF embeds-based placeholder detection when input_ids is absent
     def get_placeholder_mask(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         image_features: torch.FloatTensor | None = None,
         video_features: torch.FloatTensor | None = None,
     ):
-        del inputs_embeds, image_features, video_features
-        special_mm_mask = input_ids == self.config.image_token_id
-        in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
-            input_ids == self.config.video_end_token_id
-        ).cumsum(-1)
+        del image_features, video_features
+        if input_ids is None:
+            if inputs_embeds is None:
+                raise ValueError("get_placeholder_mask requires input_ids or inputs_embeds")
+            embed_tokens = self.get_input_embeddings()
+            special_mm_mask = (
+                inputs_embeds
+                == embed_tokens(
+                    torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
+            ).all(-1)
+            video_start_mask = (
+                inputs_embeds
+                == embed_tokens(
+                    torch.full((), self.config.video_start_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
+            ).all(-1)
+            video_end_mask = (
+                inputs_embeds
+                == embed_tokens(
+                    torch.full((), self.config.video_end_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
+            ).all(-1)
+            in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
+        else:
+            special_mm_mask = input_ids == self.config.image_token_id
+            in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
+                input_ids == self.config.video_end_token_id
+            ).cumsum(-1)
         return special_mm_mask & ~in_video_span, special_mm_mask & in_video_span
 
     # Patch: Glm5NextModel.forward
@@ -2288,6 +2397,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
+        _reject_unsupported_ulysses()
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
@@ -2299,14 +2409,19 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         # Accepted for API compatibility; encoder-output short-circuit is not
         # implemented. Drop it so it cannot leak into KDA/DSA **kwargs.
         kwargs.pop("mm_encoder_outputs", None)
-        if video_mask is None and image_mask is None and input_ids is not None:
-            if get_parallel_state().sp_enabled:
-                input_ids_list = [torch.zeros_like(input_ids) for _ in range(get_parallel_state().sp_size)]
-                dist.all_gather(input_ids_list, input_ids, group=get_parallel_state().sp_group)
-                input_ids_full = torch.cat(input_ids_list, dim=1)
+        # Explicit collator masks stay authoritative; otherwise detect placeholders
+        # from input_ids, or from inputs_embeds when ids were never provided.
+        if video_mask is None and image_mask is None:
+            if input_ids is not None:
+                if get_parallel_state().sp_enabled:
+                    input_ids_list = [torch.zeros_like(input_ids) for _ in range(get_parallel_state().sp_size)]
+                    dist.all_gather(input_ids_list, input_ids, group=get_parallel_state().sp_group)
+                    input_ids_full = torch.cat(input_ids_list, dim=1)
+                else:
+                    input_ids_full = input_ids
+                image_mask, video_mask = self.get_placeholder_mask(input_ids_full)
             else:
-                input_ids_full = input_ids
-            image_mask, video_mask = self.get_placeholder_mask(input_ids_full)
+                image_mask, video_mask = self.get_placeholder_mask(None, inputs_embeds=inputs_embeds)
         # --- Patch.2 ---
 
         # --- Patch.3 ---
@@ -2337,6 +2452,10 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             inputs_embeds = gather_outputs(inputs_embeds, gather_dim=1, group=get_parallel_state().sp_group)
         # --- Patch.1 ---
 
+        # --- Patch.4 ---
+        # Fixed image then video vision-tower slots on every FSDP rank. A rank
+        # that only has one modality (or neither) still runs a dummy through the
+        # missing slot so all-gather / reshard collectives stay matched.
         if pixel_values is not None:
             image_embeds = self.get_image_features(pixel_values, image_grid_thw, **image_vit_kwargs).pooler_output
             # --- Patch.1 ---
@@ -2348,6 +2467,10 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds.masked_scatter(embeds_image_mask, image_embeds)
+        elif get_parallel_state().fsdp_enabled:
+            fake_vision = self.visual.dummy_forward()
+            fake_embeds = fake_vision.pooler_output.mean() * 0.0
+            inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
         if pixel_values_videos is not None:
             video_embeds = self.get_video_features(
@@ -2362,15 +2485,11 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds.masked_scatter(embeds_video_mask, video_embeds)
-
-        if pixel_values is None and pixel_values_videos is None and get_parallel_state().fsdp_enabled:
-            # --- Patch.4 ---
-            # Shared visual tower: one dummy keeps FSDP params in-graph when this
-            # rank has neither image nor video pixels (avoid the old double call).
+        elif get_parallel_state().fsdp_enabled:
             fake_vision = self.visual.dummy_forward()
             fake_embeds = fake_vision.pooler_output.mean() * 0.0
             inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            # --- Patch.4 ---
+        # --- Patch.4 ---
 
         # --- Patch.1 ---
         # Gate on ulysses_enabled (same as decoder gather); CP is refused above.
@@ -2489,12 +2608,12 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
 
         hidden_states = outputs.last_hidden_state
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        hidden_states = hidden_states[:, slice_indices, :]
 
         loss = None
         logits = None
         fused_linear_aux = None
         if labels is not None:
+            # Keep full sequence for causal loss; logits_to_keep only trims returned logits.
             loss, logits, fused_linear_aux = self.loss_function(
                 logits=logits,
                 labels=labels,
@@ -2503,8 +2622,10 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
                 weights=self.lm_head.weight,
                 **kwargs,
             )
+            if logits is not None and (not isinstance(logits_to_keep, int) or logits_to_keep != 0):
+                logits = logits[:, slice_indices, ...]
         else:
-            logits = self.lm_head(hidden_states)
+            logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         return MoeCausalLMOutputWithLogProbs(
             loss=loss,
@@ -2650,12 +2771,12 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
         hidden_states = outputs.last_hidden_state
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        hidden_states = hidden_states[:, slice_indices, :]
 
         loss = None
         logits = None
         fused_linear_aux = None
         if labels is not None:
+            # Keep full sequence for causal loss; logits_to_keep only trims returned logits.
             loss, logits, fused_linear_aux = self.loss_function(
                 logits=logits,
                 labels=labels,
@@ -2664,8 +2785,10 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
                 weights=self.lm_head.weight,
                 **kwargs,
             )
+            if logits is not None and (not isinstance(logits_to_keep, int) or logits_to_keep != 0):
+                logits = logits[:, slice_indices, ...]
         else:
-            logits = self.lm_head(hidden_states)
+            logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         return MoeCausalLMOutputWithLogProbs(
             loss=loss,

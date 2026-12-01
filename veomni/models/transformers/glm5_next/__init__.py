@@ -18,8 +18,33 @@ from veomni.lora.target_mapping import convert_fused_moe_lora_targets
 from veomni.models.registry import MODELING_REGISTRY
 
 
+# Dense MLP / shared-expert Linears keep these semantic names; routed experts
+# fuse them into gate_up_proj / down_proj. Mapping must retain the dense names
+# while also adding fused-expert parameter globs.
+_DENSE_MLP_LORA_MODULES = ("gate_proj", "up_proj", "down_proj")
+
+
+def _convert_lora_targets_keep_dense(
+    lora_modules,
+    target_parameter_patterns,
+    gate_up_proj_pattern: str,
+    down_proj_pattern: str,
+):
+    requested_dense = [name for name in lora_modules if name in _DENSE_MLP_LORA_MODULES]
+    target_modules, patterns = convert_fused_moe_lora_targets(
+        lora_modules,
+        target_parameter_patterns,
+        gate_up_proj_pattern,
+        down_proj_pattern,
+    )
+    for name in requested_dense:
+        if name not in target_modules:
+            target_modules.append(name)
+    return target_modules, patterns
+
+
 def _convert_wrapped_lora_targets_to_parameters(_model, lora_modules, target_parameter_patterns):
-    return convert_fused_moe_lora_targets(
+    return _convert_lora_targets_keep_dense(
         lora_modules,
         target_parameter_patterns,
         "model.language_model.layers.*.mlp.experts.gate_up_proj",
@@ -28,7 +53,7 @@ def _convert_wrapped_lora_targets_to_parameters(_model, lora_modules, target_par
 
 
 def _convert_model_lora_targets_to_parameters(_model, lora_modules, target_parameter_patterns):
-    return convert_fused_moe_lora_targets(
+    return _convert_lora_targets_keep_dense(
         lora_modules,
         target_parameter_patterns,
         "language_model.layers.*.mlp.experts.gate_up_proj",
@@ -37,7 +62,7 @@ def _convert_model_lora_targets_to_parameters(_model, lora_modules, target_param
 
 
 def _convert_causal_lora_targets_to_parameters(_model, lora_modules, target_parameter_patterns):
-    return convert_fused_moe_lora_targets(
+    return _convert_lora_targets_keep_dense(
         lora_modules,
         target_parameter_patterns,
         "model.layers.*.mlp.experts.gate_up_proj",
@@ -46,7 +71,7 @@ def _convert_causal_lora_targets_to_parameters(_model, lora_modules, target_para
 
 
 def _convert_text_lora_targets_to_parameters(_model, lora_modules, target_parameter_patterns):
-    return convert_fused_moe_lora_targets(
+    return _convert_lora_targets_keep_dense(
         lora_modules,
         target_parameter_patterns,
         "layers.*.mlp.experts.gate_up_proj",
@@ -98,10 +123,10 @@ def register_glm5_next_text_modeling(architecture: str):
     )
     from .modeling_glm5_next import Glm5NextForCausalLM, Glm5NextTextModel
 
-    Glm5NextForCausalLM._create_checkpoint_tensor_converter = staticmethod(
-        create_glm5_next_checkpoint_tensor_converter
-    )
-    Glm5NextForCausalLM._convert_fqn_to_index_mapping = staticmethod(convert_glm5_next_fqn_to_index_mapping)
+    for model_cls in (Glm5NextForCausalLM, Glm5NextTextModel):
+        model_cls._create_checkpoint_tensor_converter = staticmethod(create_glm5_next_checkpoint_tensor_converter)
+        model_cls._convert_fqn_to_index_mapping = staticmethod(convert_glm5_next_fqn_to_index_mapping)
+
     Glm5NextForCausalLM._convert_lora_targets_to_parameters = staticmethod(_convert_causal_lora_targets_to_parameters)
     Glm5NextTextModel._convert_lora_targets_to_parameters = staticmethod(_convert_text_lora_targets_to_parameters)
 
