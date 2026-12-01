@@ -71,7 +71,7 @@ class Cosmos3Vae(OfflineEncodingMixin, PretrainedOmniModule):
                 "type": "video",
                 "value": frames,
                 "meta": {
-                    VIDEO_METADATA_KEY: VideoMetadata(total_num_frames=int(frames.shape[0]), fps=int(video_fps)),
+                    VIDEO_METADATA_KEY: VideoMetadata(total_num_frames=int(frames.shape[0]), fps=float(video_fps)),
                 },
             }
         }

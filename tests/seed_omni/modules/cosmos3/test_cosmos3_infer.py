@@ -220,3 +220,13 @@ def _generation_sp_worker(rank, endpoint):
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
 def test_t2v_generation_refuses_sequence_parallelism():
     spawn_with_rendezvous(_generation_sp_worker, nprocs=2)
+
+
+def test_decode_generated_preserves_frame_rate(monkeypatch):
+    vae = Cosmos3Vae.__new__(Cosmos3Vae)
+    frames = torch.zeros(5, 3, 4, 4, dtype=torch.uint8)
+    monkeypatch.setattr(vae, "_pixels_from_latent", lambda latent: frames)
+    result = vae.decode_generated(generated_latent=torch.zeros(1), video_fps=29.97)
+    metadata = result["generated"]["meta"][VIDEO_METADATA_KEY]
+    assert metadata.fps == pytest.approx(29.97)
+    assert metadata.duration == pytest.approx(5 / 29.97)

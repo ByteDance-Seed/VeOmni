@@ -232,7 +232,9 @@ UniPC scheduler, preserving the checkpoint's Karras sigmas. `resolution` and
 `flow_shift` remain accepted for configuration compatibility, but do not change
 the active Karras schedule: UniPC selects it before the shifted-flow branch.
 The VAE denormalizes the latent and decodes it
-to a uint8 clip at `fps` (24). RoPE inverse frequencies and sinusoidal timestep
+to a uint8 clip at `fps` (24), preserving that rate in the video metadata.
+The shared video writer requires whole-number frame rates and rejects fractional
+rates rather than silently truncating them. RoPE inverse frequencies and sinusoidal timestep
 frequencies stay FP32 across model casts and materialization.
 
 The CPU tests under `tests/seed_omni/modules/cosmos3/` cover the T2V FSM, CFG,
