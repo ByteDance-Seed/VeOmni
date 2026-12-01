@@ -289,28 +289,43 @@ class _MXFP8LinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, emulated):
         """Multiply rowwise-quantized inputs by rowwise-quantized weights."""
-        ctx.save_for_backward(x, weight)
+        ctx.input_shape, ctx.input_dtype = x.shape, x.dtype
+        ctx.weight_dtype = weight.dtype
         ctx.emulated = emulated
         shape = (*x.shape[:-1], weight.shape[0])
         if x.numel() == 0:
             return x.new_empty(shape, dtype=torch.bfloat16)
+        ctx.save_for_backward(x if ctx.needs_input_grad[1] else None, weight if ctx.needs_input_grad[0] else None)
         x_rows = x.reshape(-1, x.shape[-1])
         output = torch.mm(_quantize_mxfp8(x_rows, emulated), _quantize_mxfp8(weight, emulated).t())
         return output.reshape(shape)
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Quantize the transpose of the original weight for input gradients."""
+        """Quantize operands along the reduction axis of each requested gradient."""
+        grad_input = grad_weight = None
+        if grad_output.numel() == 0:
+            if ctx.needs_input_grad[0]:
+                grad_input = grad_output.new_empty(ctx.input_shape, dtype=ctx.input_dtype)
+            if ctx.needs_input_grad[1]:
+                grad_weight = grad_output.new_zeros(
+                    (grad_output.shape[-1], ctx.input_shape[-1]), dtype=ctx.weight_dtype
+                )
+            return grad_input, grad_weight, None
+
         x, weight = ctx.saved_tensors
-        if x.numel() == 0:
-            return torch.empty_like(x), torch.zeros_like(weight), None
-        x_rows = x.reshape(-1, x.shape[-1])
         grad_rows = grad_output.reshape(-1, grad_output.shape[-1])
-        grad_input = torch.mm(_quantize_mxfp8(grad_rows, ctx.emulated), _quantize_mxfp8(weight.t(), ctx.emulated).t())
-        grad_weight = torch.mm(
-            _mxfp8_wgrad_operand(grad_rows, ctx.emulated), _mxfp8_wgrad_operand(x_rows, ctx.emulated).t()
-        )
-        return grad_input.reshape_as(x).to(x.dtype), grad_weight.to(weight.dtype), None
+        if weight is not None:
+            grad_input = torch.mm(
+                _quantize_mxfp8(grad_rows, ctx.emulated), _quantize_mxfp8(weight.t(), ctx.emulated).t()
+            )
+            grad_input = grad_input.reshape(ctx.input_shape).to(ctx.input_dtype)
+        if x is not None:
+            x_rows = x.reshape(-1, x.shape[-1])
+            grad_weight = torch.mm(
+                _mxfp8_wgrad_operand(grad_rows, ctx.emulated), _mxfp8_wgrad_operand(x_rows, ctx.emulated).t()
+            ).to(ctx.weight_dtype)
+        return grad_input, grad_weight, None
 
 
 def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False) -> Tensor:

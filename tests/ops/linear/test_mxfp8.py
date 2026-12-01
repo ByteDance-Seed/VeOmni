@@ -3,6 +3,8 @@
 
 """Forward and backward numerical contract for the functional MXFP8 projection."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -107,6 +109,25 @@ def test_mxfp8_handles_empty_input():
     output.sum().backward()
     for operand in (x, weight, bias):
         torch.testing.assert_close(operand.grad, torch.zeros_like(operand))
+
+
+@pytest.mark.parametrize("grad_index", [0, 1], ids=["frozen-weight", "detached-input"])
+def test_mxfp8_backward_computes_only_the_requested_gradient(grad_index):
+    pytest.importorskip("torchao")
+    operands = [
+        torch.randn(2, 17, 64, dtype=torch.bfloat16, requires_grad=True),
+        torch.randn(128, 64, requires_grad=True),
+    ]
+    dy = torch.randn(2, 17, 128, dtype=torch.bfloat16)
+    full_output = torchao_mxfp8_linear(*operands, emulated=True)
+    expected = torch.autograd.grad(full_output, operands, dy)[grad_index]
+
+    operands[1 - grad_index] = operands[1 - grad_index].detach()
+    output = torchao_mxfp8_linear(*operands, emulated=True)
+    with patch.object(torch, "mm", wraps=torch.mm) as mm:
+        output.backward(dy)
+    assert mm.call_count == 1
+    torch.testing.assert_close(operands[grad_index].grad, expected, rtol=0, atol=0)
 
 
 def test_mxfp8_aot_autograd_matches_eager(monkeypatch):
