@@ -850,11 +850,14 @@ class ProfilerWithMem:
         if enabled == self._recording:
             return
         memory = get_torch_device().memory
-        if enabled and get_device_type() in ("cuda", "xpu"):
+        device_type = get_device_type()
+        if enabled and device_type in ("cuda", "xpu"):
+            # Cap the XPU event history so a long profiling window cannot grow it without bound.
+            limits = {"max_entries": 100000} if device_type == "xpu" else {}
             try:
                 # Keep stacks for live allocations; recording every free traceback
                 # can crash profiler-enabled training during activation recomputation.
-                memory._record_memory_history(enabled="all", context="state")
+                memory._record_memory_history(enabled="all", context="state", **limits)
             except TypeError:
                 memory._record_memory_history(enabled="all")
         else:
