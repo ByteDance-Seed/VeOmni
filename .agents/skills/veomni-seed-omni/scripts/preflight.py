@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Mechanical preflight for a SeedOmni model addition or change.
+"""CPU-only mechanical preflight for SeedOmni changes.
 
-Every check here corresponds to a defect class that reached review on the
-Qwen3-Omni (#1496), Cosmos3 (#1463) and Janus (#1449) ports: a launcher that
-cannot parse, a config path that points at a directory that does not exist, a
-graph that names a module the modules file does not load, a doc command that
-cannot run, a ``#L`` anchor that lands on the wrong symbol.
+Checks:
+- Launcher YAML parsing via ``parse_omni_args(OmniArguments)``
+- Existence of referenced ``configs/`` paths and valid module ``fsdp_mode``
+- ``TrainingGraph`` / ``GenerationGraph`` buildability and module coverage
+- Converter ``load_state_dict(..., assign=True)`` under ``init_empty_weights()``
+- Test hygiene (no ``state_dict().grad`` or ``inspect.getsource`` assertions)
+- Doc ``#L<line>`` anchor bounds
+- Repo CI scanners (``check_device_api_usage.py``, ``check_agent_doc_paths.py``)
 
-Run it from the repo root, with the project venv active::
+Run from the repo root with the project venv active::
 
-    python .agents/skills/veomni-seed-omni/scripts/preflight.py \
+    python .agents/skills/veomni-seed-omni/scripts/preflight.py \\
         --configs configs/seed_omni/Acme/acme_7b --docs docs/seed_omni/models/acme.md
 
-Exit status is 0 only when every check passes. Fix and re-run before asking for
-review; a green run here is the floor, not a substitute for the semantic checks
-in ``references/validation.md``.
+Exit status is 0 when every check passes. See ``references/validation.md`` for
+runtime and numerical parity checks.
 """
 
 from __future__ import annotations
@@ -96,18 +98,8 @@ def _graph_paths(launcher: dict) -> dict[str, str]:
     return found
 
 
-# --------------------------------------------------------------------------- #
-# 1. Launcher parsing
-# --------------------------------------------------------------------------- #
-
-
 def check_launchers(report: Report, launchers: list[Path]) -> dict[str, dict]:
-    """Parse each launcher through the real CLI parser.
-
-    This is the check that would have caught the `gated_mlp_implementation`
-    schema error in the Cosmos3 recipes: the parser rejects an unknown key
-    before any model is built, so it runs on a CPU-only machine.
-    """
+    """Parse each launcher through the real ``parse_omni_args`` CLI parser."""
     import yaml
 
     report.section("launcher parsing (parse_omni_args)")
@@ -133,23 +125,11 @@ def check_launchers(report: Report, launchers: list[Path]) -> dict[str, dict]:
     return parsed
 
 
-# --------------------------------------------------------------------------- #
-# 2. Referenced-path existence
-# --------------------------------------------------------------------------- #
-
-
 def check_paths(report: Report, launchers: dict[str, dict]) -> None:
-    """Every *config* file a launcher names must exist.
+    """Verify every ``configs/`` path referenced by a launcher exists.
 
-    Only paths under ``configs/`` are required: a launcher that points at
-    another launcher, modules file or graph must resolve, because a typo there
-    is a broken recipe. ``data.train_path`` and ``model.model_path`` are runtime
-    inputs -- shipped configs use placeholders -- so their existence is not
-    asserted here.
-
-    This catches the `run_smoke.sh` class of defect: five CONFIG paths pointing
-    at directories absent from the revision, so every phase failed before it
-    exercised a model.
+    Runtime input paths (``data.train_path``, ``model.model_path``) are not
+    checked because shipped configs may use placeholders.
     """
     report.section("referenced config paths exist")
     for label, config in launchers.items():
@@ -197,22 +177,11 @@ def _check_module_entries(report: Report, launcher_label: str, modules_path: str
     report.ok(f"{launcher_label}: {len(entries)} module entries in {modules_path}")
 
 
-# --------------------------------------------------------------------------- #
-# 3. Graph / modules coherence
-# --------------------------------------------------------------------------- #
-
-
 def check_graphs(report: Report, launchers: dict[str, dict]) -> None:
-    """Build each graph and require every endpoint names a loaded module.
+    """Build each graph and verify every endpoint names a loaded module.
 
-    Catches two defects from the review record: a graph whose endpoint names a
-    module the modules file does not load (the thinker-only recipe pointing at a
-    graph that needs the talker and codec), and a generation graph that declares
-    a reserved ``done`` state.
-
-    A training-only launcher (``training_task: offline_embedding`` and friends)
-    loads a subset of the modules on purpose, so its inference graphs are
-    skipped: the inference launcher is the one that has to load them.
+    Training-only launchers (e.g. ``training_task: offline_embedding``) load a
+    subset of modules intentionally, so their inference graphs are skipped.
     """
     import yaml
 
@@ -273,21 +242,11 @@ def check_graphs(report: Report, launchers: dict[str, dict]) -> None:
                 report.ok(f"{label}: {name} covers {len(named)} modules")
 
 
-# --------------------------------------------------------------------------- #
-# 4. Doc anchors
-# --------------------------------------------------------------------------- #
-
-
 _ANCHOR = re.compile(r"\]\(([^)\s]+?)#L(\d+)\)")
 
 
 def check_doc_anchors(report: Report, docs: list[Path]) -> None:
-    """``#L<n>`` links must land inside the target file.
-
-    Reviewers caught these anchors drifting three times on one page -- once
-    onto a mask-validation error. A full symbol check needs the AST; this
-    catches the out-of-range half mechanically.
-    """
+    """Verify ``#L<n>`` links point to existing files and in-range lines."""
     report.section("doc #L anchors")
     for doc in docs:
         if not doc.is_file():
@@ -316,13 +275,8 @@ def check_doc_anchors(report: Report, docs: list[Path]) -> None:
             report.ok(f"{doc.relative_to(REPO_ROOT)}: {len(anchors)} anchors in range")
 
 
-# --------------------------------------------------------------------------- #
-# 5. CI gates that reject the change regardless of the code
-# --------------------------------------------------------------------------- #
-
-
 def check_ci_gates(report: Report) -> None:
-    """Run the two scanners whose failure is invisible locally."""
+    """Run repo-level CI static scanners (device-API and agent doc paths)."""
     report.section("CI gates (device-api, agent doc paths)")
 
     device = REPO_ROOT / "tests" / "special_sanity" / "check_device_api_usage.py"
@@ -354,14 +308,7 @@ def check_ci_gates(report: Report) -> None:
             report.fail("agent-doc-paths", "\n        ".join(detail))
 
 
-# --------------------------------------------------------------------------- #
-# 6. Test-file hygiene
-# --------------------------------------------------------------------------- #
-
-
-# A test that cannot fail verifies nothing. These are the shapes that reached
-# review: a detached state_dict read for gradients, a source-string assertion,
-# and a file-wide CPU lease hiding accelerator cases.
+# Detect file-wide CPU launch plans beside accelerator-only code.
 _FILE_WIDE_CPU = re.compile(r"pytestmark\s*=\s*pytest\.mark\.launch_plan\(\s*provider=LaunchSpec\(\s*device=\"cpu\"")
 
 # Code that only has meaning on an accelerator. A file-wide CPU lease beside any
