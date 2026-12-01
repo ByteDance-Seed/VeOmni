@@ -192,6 +192,7 @@ def test_qwen2_5vl_is_an_alias_of_qwen2vl():
         ("qwen2vl", True),
         ("qwen2_5vl", True),
         ("qwen3vl", True),
+        ("glm5_next", True),
     ],
 )
 def test_one_registry_holds_both_template_kinds(template_name, is_multimodal):
@@ -240,6 +241,65 @@ def test_qwen_vl_rejects_pads_that_collide_with_unk(template_name):
 
     with pytest.raises(ValueError, match=r"requires the <\|image_pad\|> and <\|video_pad\|> tokenizer tokens"):
         build_chat_template(template_name, _Processor(_PadlessTokenizer()))
+
+
+class _Glm5NextSpecialTokenizer:
+    """Minimal tokenizer with GLM multimodal pads for chat-template coverage."""
+
+    unk_token_id = -1
+    _SPECIALS = {
+        "<|image|>": 10,
+        "<|video|>": 11,
+        "<|begin_of_image|>": 12,
+        "<|end_of_image|>": 13,
+        "<|begin_of_video|>": 14,
+        "<|end_of_video|>": 15,
+        "<|im_start|>": 5,
+        "<|im_end|>": 6,
+    }
+
+    def convert_tokens_to_ids(self, token):
+        return self._SPECIALS.get(token, self.unk_token_id)
+
+    def encode(self, text, add_special_tokens=False):
+        ids, position = [], 0
+        while position < len(text):
+            for token, token_id in self._SPECIALS.items():
+                if text.startswith(token, position):
+                    ids.append(token_id)
+                    position += len(token)
+                    break
+            else:
+                ids.append(ord(text[position]) + 1000)
+                position += 1
+        return ids
+
+
+def test_glm5_next_template_emits_distinct_image_and_video_masks():
+    template = build_chat_template("glm5_next", _Processor(_Glm5NextSpecialTokenizer()))
+    encoded = template.encode_messages(
+        [
+            ("user", ("image", None), ("text", "see"), ("video", None)),
+            ("assistant", ("text", "ok")),
+        ],
+        {"image": [2], "video": [3]},
+    )
+    input_ids = encoded["input_ids"]
+    image_slots = int((input_ids == TYPE2INDEX["input"]["image"]).sum())
+    video_slots = int((input_ids == TYPE2INDEX["input"]["video"]).sum())
+    assert image_slots == 2
+    assert video_slots == 3
+
+
+def test_glm5_next_rejects_pads_that_collide_with_unk():
+    class _PadlessTokenizer(_Glm5NextSpecialTokenizer):
+        unk_token_id = 7
+
+        def convert_tokens_to_ids(self, token):
+            return self.unk_token_id
+
+    with pytest.raises(ValueError, match=r"requires the <\|image\|> and <\|video\|> tokenizer tokens"):
+        build_chat_template("glm5_next", _Processor(_PadlessTokenizer()))
 
 
 @pytest.mark.parametrize("template_name", ["qwen2vl", "qwen3vl"])

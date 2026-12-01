@@ -491,6 +491,42 @@ class Qwen2VLChatTemplate(Qwen2VLTemplate):
 CHAT_TEMPLATE_REGISTRY.register("qwen2_5vl", Qwen2VLChatTemplate)
 
 
+@CHAT_TEMPLATE_REGISTRY.register("glm5_next")
+class Glm5NextChatTemplate(Qwen2VLChatTemplate):
+    """GLM-5.3-Flash multimodal pads (``<|image|>`` / ``<|video|>``).
+
+    Reuses the Qwen-VL conversation encode path so ``process_sample_qwen_vl`` can
+    remap pads to ``TYPE2INDEX`` image/video masks. Do not point VLM jobs at
+    ``qwen3vl``: the released GLM tokenizer has neither Qwen pad token.
+    """
+
+    system_prompt = "You are a helpful assistant."
+
+    def __init__(self, processor: "ProcessorMixin") -> None:
+        MultimodalChatTemplate.__init__(self, processor)
+        self.image_pad = "<|image|>"
+        self.video_pad = "<|video|>"
+        self.image_token_id = self.tokenizer.convert_tokens_to_ids(self.image_pad)
+        self.video_token_id = self.tokenizer.convert_tokens_to_ids(self.video_pad)
+        unk_token_id = getattr(self.tokenizer, "unk_token_id", None)
+        missing_pads = [
+            pad
+            for pad, token_id in ((self.image_pad, self.image_token_id), (self.video_pad, self.video_token_id))
+            if unk_token_id is not None and token_id == unk_token_id
+        ]
+        if missing_pads:
+            raise ValueError(
+                f"The glm5_next chat template requires the {' and '.join(missing_pads)} tokenizer tokens."
+            )
+        logger.info_rank0("Glm5NextChatTemplate will not truncate sequence when longer than [max_seq_lens].")
+
+    def image_pattern(self, token_num: int) -> str:
+        return f"<|begin_of_image|>{self.image_pad * token_num}<|end_of_image|>"
+
+    def video_pattern(self, token_num: int) -> str:
+        return f"<|begin_of_video|>{self.video_pad * token_num}<|end_of_video|>"
+
+
 @CHAT_TEMPLATE_REGISTRY.register("qwen3vl")
 class Qwen3VLChatTemplate(Qwen2VLTemplate):
     def _calculate_timestamps(self, indices: List[int], video_fps: float, temporal_patch_size: int):
