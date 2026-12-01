@@ -145,9 +145,11 @@ Key knobs (override on the CLI):
   `deepseek_v41_llm` and `deepseek_v41_mtp`; `ep_size` must divide both the world
   size and `n_routed_experts` / `dspark_n_routed_experts`.
 - **Sharded embeddings (`emb: 128`, `extra_parallel_only: true`)**: Shards the
-  large `embed_tokens` / `lm_head` (`deepseek_v41_text_encoder`) and frozen
-  Engram tables (`deepseek_v41_ngram`) across all 128 ranks without wrapping them
-  in redundant FSDP2 all-gathers.
+  large `embed_tokens` table (`deepseek_v41_text_encoder`) and frozen Engram
+  tables (`deepseek_v41_ngram`) across all 128 ranks without wrapping them in
+  redundant FSDP2 all-gathers. Because `DeepseekV41TextEncoder` uses an untied
+  `lm_head` that is outside the `emb` parallel plan, `lm_head` stays replicated
+  on every rank under `extra_parallel_only: true`.
 
 ---
 
