@@ -36,7 +36,7 @@ def main():
     """Collect suite cases, batch by device request, and schedule workers across devices."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("unit", "e2e"), required=True)
-    parser.add_argument("--backend", choices=("auto", "cuda", "npu", "cpu"), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cuda", "npu", "xpu", "cpu"), default="auto")
     parser.add_argument("--include-conditional", action="store_true")
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--keep-going", action="store_true")

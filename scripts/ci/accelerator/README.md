@@ -12,6 +12,9 @@ uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
 ```
 
+`--backend xpu` runs the `suites/gpu.json` selections on Intel GPU, with each
+worker's lease passed through `ZE_AFFINITY_MASK`.
+
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
 mapping are handled by accelerator adapters. NPU assignments stay inside the

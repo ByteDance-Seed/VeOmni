@@ -8,8 +8,8 @@ callback. HF models retain their existing metadata handling without a callback.
 
 Register a function under the config's `model_type` in
 [`FLOPS_METADATA_CALLBACKS`](../../veomni/utils/flops_meter.py#L96). The meter
-selects it during [`EnvironMeter.__init__`](../../veomni/utils/helper.py#L211)
-and calls it from [`add`](../../veomni/utils/helper.py#L276), once per input
+selects it during [`EnvironMeter.__init__`](../../veomni/utils/helper.py#L213)
+and calls it from [`add`](../../veomni/utils/helper.py#L278), once per input
 micro-batch. Callbacks receive the same input supplied to `add`: a batch
 dictionary or a list of batch dictionaries, depending on the training path.
 The default DiT callback preserves the existing dictionary-based latent path.
@@ -28,7 +28,7 @@ The callback returns `(batch_seqlens, model_metadata)`:
   passes the dictionary as `model_metadata` to the configured FLOPs counter.
 
 The callback is stateless. The meter accumulates lengths, and
-[`step`](../../veomni/utils/helper.py#L358) estimates FLOPs and sums achieved
+[`step`](../../veomni/utils/helper.py#L360) estimates FLOPs and sums achieved
 FLOPS, tokens and samples across the data-parallel group, then resets the
 per-step state. Inputs for which the callback returns no lengths contribute no
 FLOPs. Missing metadata on some inputs or ranks can therefore make the reported
