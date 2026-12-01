@@ -292,8 +292,7 @@ def _get_gdn_ops():
         from fla_npu.ops import ascendc
     except ImportError as error:
         raise RuntimeError(
-            "The fla_npu backend requires an installed fla_npu build for Atlas A3 training products "
-            "or Ascend 950PR&950DT products with "
+            "The fla_npu backend requires an installed A3/A5 fla_npu build with "
             "fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd and "
             "chunk_gated_delta_rule_bwd. Check the package and CANN environment."
         ) from error
