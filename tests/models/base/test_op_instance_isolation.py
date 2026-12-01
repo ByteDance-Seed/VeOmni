@@ -67,7 +67,7 @@ def test_unweighted_rms_norm_rejects_explicit_npu_backend(monkeypatch, family, i
         model_cfg._set_ops_implementation(cfg)
         build = partial(PytorchAdaZeroFunction, config=model_cfg)
     else:
-        from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+        from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
             DeepseekV4UnweightedRMSNorm,
         )
 
@@ -150,10 +150,15 @@ def _assert_isolated(
         for path in sticky_paths:
             assert _handle(model, path).impl == "eager", path
 
+    from veomni.arguments import OpsImplementationConfig
+
+    expected_eager_attn = OpsImplementationConfig.normalize_attention_backend(eager_cfg.attn_implementation)
+    expected_alt_attn = OpsImplementationConfig.normalize_attention_backend(alt_cfg.attn_implementation)
+
     eager = construct(eager_cfg)
     alternate = construct(alt_cfg)
-    check(eager, eager_cfg.attn_implementation)
-    check(alternate, alt_cfg.attn_implementation)
+    check(eager, expected_eager_attn)
+    check(alternate, expected_alt_attn)
 
     with torch.no_grad():
         eager_ref = _output_tensor(run(eager))
@@ -164,22 +169,22 @@ def _assert_isolated(
             for sub_cfg in _iter_configs(hf_config):
                 attention = sub_cfg._attn_implementation
                 sub_cfg.ops_implementation = dict(vars(poison_cfg))
-                check(eager, eager_cfg.attn_implementation)
-                check(alternate, alt_cfg.attn_implementation)
+                check(eager, expected_eager_attn)
+                check(alternate, expected_alt_attn)
                 # HF builds masks from the canonical selection on every forward.
                 # Restore that selection after verifying bound handles are stable.
                 sub_cfg.ops_implementation["attn_implementation"] = attention
         eager_out = _output_tensor(run(eager))
         alt_out = _output_tensor(run(alternate))
-        check(eager, eager_cfg.attn_implementation)
-        check(alternate, alt_cfg.attn_implementation)
+        check(eager, expected_eager_attn)
+        check(alternate, expected_alt_attn)
 
     torch.testing.assert_close(eager_out, eager_ref)
     torch.testing.assert_close(alt_out, alt_ref)
 
 
 def test_qwen2_text_forward_keeps_construction_impls():
-    from veomni.models.transformers.qwen2.generated.patched_modeling_qwen2_gpu import Qwen2ForCausalLM
+    from veomni.models.transformers.qwen2.modeling_qwen2 import Qwen2ForCausalLM
 
     config = tiny_qwen2_config()
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
@@ -196,7 +201,7 @@ def test_qwen2_text_forward_keeps_construction_impls():
 
 
 def test_qwen2_vl_vision_forward_keeps_construction_impls():
-    from veomni.models.transformers.qwen2_vl.generated.patched_modeling_qwen2_vl_gpu import (
+    from veomni.models.transformers.qwen2_vl.modeling_qwen2_vl import (
         Qwen2VLForConditionalGeneration,
     )
 
@@ -243,7 +248,7 @@ def test_wan_condition_forward_keeps_construction_impls():
 def test_flux_forward_keeps_construction_impls():
     from veomni.models.transformers.flux.modeling_flux import FluxModel
 
-    # This family has no local eager_attention_forward; eager delegates to SDPA.
+    # This family uses VeomniOp("attention", "standard", "eager") -> veomni_eager.
     config = tiny_flux_config()
     inputs = {
         "hidden_states": torch.randn(2, 4, 4, 6),
@@ -367,7 +372,7 @@ def test_qwen_image_forward_keeps_construction_impls():
 
 
 def test_qwen3_moe_text_forward_keeps_construction_impls():
-    from veomni.models.transformers.qwen3_moe.generated.patched_modeling_qwen3_moe_gpu import Qwen3MoeForCausalLM
+    from veomni.models.transformers.qwen3_moe.modeling_qwen3_moe import Qwen3MoeForCausalLM
 
     config = tiny_qwen3_moe_config()
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
@@ -387,18 +392,19 @@ def test_qwen3_moe_text_forward_keeps_construction_impls():
 
 
 def test_glm_moe_dsa_forward_keeps_construction_impls():
-    from veomni.models.transformers.glm_moe_dsa.generated.patched_modeling_glm_moe_dsa_gpu import GlmMoeDsaForCausalLM
+    from veomni.models.transformers.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM
+    from veomni.utils.device import IS_NPU_AVAILABLE
 
     config = tiny_glm_moe_dsa_config()
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    sticky_paths = ("model.layers.0.self_attn.veomni_dsa_attention",)
+    if not IS_NPU_AVAILABLE:
+        sticky_paths = (*sticky_paths, "model.layers.0.self_attn.indexer.veomni_dsa_indexer")
     _assert_isolated(
         build=lambda: GlmMoeDsaForCausalLM(config),
         run=lambda model: model(input_ids=input_ids, use_cache=False),
         attn_paths=(),
-        sticky_paths=(
-            "model.layers.0.self_attn.veomni_dsa_attention",
-            "model.layers.0.self_attn.indexer.veomni_dsa_indexer",
-        ),
+        sticky_paths=sticky_paths,
         eager_cfg=_attn_cfg("eager"),
         alt_cfg=_attn_cfg("veomni_sdpa"),
         poison_cfg=_poison_cfg(),
@@ -407,7 +413,7 @@ def test_glm_moe_dsa_forward_keeps_construction_impls():
 
 
 def test_gemma3_text_forward_keeps_construction_impls():
-    from veomni.models.transformers.gemma3.generated.patched_modeling_gemma3_gpu import Gemma3ForCausalLM
+    from veomni.models.transformers.gemma3.modeling_gemma3 import Gemma3ForCausalLM
 
     config = tiny_gemma3_text_config()
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
@@ -424,7 +430,7 @@ def test_gemma3_text_forward_keeps_construction_impls():
 
 
 def test_gemma3_eager_instance_keeps_first_token_causal_after_another_sdpa_model():
-    from veomni.models.transformers.gemma3.generated.patched_modeling_gemma3_gpu import Gemma3ForCausalLM
+    from veomni.models.transformers.gemma3.modeling_gemma3 import Gemma3ForCausalLM
 
     config = tiny_gemma3_text_config()
     config._set_ops_implementation(_attn_cfg("eager"))
@@ -436,7 +442,7 @@ def test_gemma3_eager_instance_keeps_first_token_causal_after_another_sdpa_model
     other_config = tiny_gemma3_text_config()
     other_config._set_ops_implementation(sdpa_cfg)
     other_model = Gemma3ForCausalLM(other_config).eval()
-    assert model.model.layers[0].self_attn.veomni_attn.impl == "eager"
+    assert model.model.layers[0].self_attn.veomni_attn.impl == "veomni_eager"
     assert other_model.model.layers[0].self_attn.veomni_attn.impl == "veomni_sdpa"
     with torch.no_grad():
         logits = model(input_ids=input_ids, use_cache=False).logits
@@ -445,16 +451,7 @@ def test_gemma3_eager_instance_keeps_first_token_causal_after_another_sdpa_model
 
 
 def test_deepseek_v3_rope_keeps_construction_impl():
-    from veomni.utils.device import IS_NPU_AVAILABLE
-
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.deepseek_v3.generated.patched_modeling_deepseek_v3_npu import (
-            DeepseekV3ForCausalLM,
-        )
-    else:
-        from veomni.models.transformers.deepseek_v3.generated.patched_modeling_deepseek_v3_gpu import (
-            DeepseekV3ForCausalLM,
-        )
+    from veomni.models.transformers.deepseek_v3.modeling_deepseek_v3 import DeepseekV3ForCausalLM
 
     config = tiny_deepseek_v3_config()
     if hasattr(config, "rope_interleave"):
@@ -477,16 +474,7 @@ def test_deepseek_v3_rope_keeps_construction_impl():
 
 
 def test_deepseek_v4_rope_keeps_construction_impl():
-    from veomni.utils.device import IS_NPU_AVAILABLE
-
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_npu import (
-            DeepseekV4ForCausalLM,
-        )
-    else:
-        from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
-            DeepseekV4ForCausalLM,
-        )
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
 
     config = tiny_deepseek_v4_config()
     eager_cfg = eager_ops_config()
