@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import yaml
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
+from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
+from veomni.models.seed_omni.accelerated.utils.executor import execute_generation_node
 from veomni.models.seed_omni.configuration_omni import OmniConfig
+from veomni.models.seed_omni.graphs.base import NodeDef
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
@@ -27,7 +33,7 @@ from veomni.models.seed_omni.modules.cosmos3.vae.configuration import Cosmos3Vae
 from veomni.models.seed_omni.modules.cosmos3.vae.modeling import Cosmos3Vae
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 
-from .test_cosmos3 import _accelerator_device
+from .test_cosmos3 import _accelerator_device, _modules
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -176,3 +182,41 @@ def test_t2v_graph_emits_one_uint8_clip(mot_dtype, connector_dtype):
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 def test_t2v_graph_handles_independently_placed_modules():
     _run_t2v_graph(torch.float32, torch.float32, mot_device=_accelerator_device())
+
+
+def _generation_sp_worker(rank, endpoint):
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2)
+    try:
+        for sp_size in (1, 2):
+            clear_parallel_state()
+            state = _init_parallel_state(
+                dp_size=2 // sp_size, dp_shard_size=2 // sp_size, ulysses_size=sp_size, device_type="cpu"
+            )
+            assert state.sp_size == sp_size
+            mot = _modules()["cosmos3_mot"]
+            ctx = {
+                "hidden_und": torch.randn(3, 64),
+                "hidden_gen": torch.randn(8, 64),
+                "und_lengths": [3],
+                "latent_grids": [(2, 2, 2)],
+                "fps": [24.0],
+            }
+            node = NodeDef.from_endpoint("cosmos3_mot.forward", default_method="generate")
+
+            expected = (
+                pytest.raises(NotImplementedError, match="sequence parallelism") if sp_size > 1 else nullcontext()
+            )
+            with use_parallel_state(state), torch.inference_mode(), expected:
+                execute_generation_node(
+                    {"cosmos3_mot": mot}, node, ctx, state_name="denoise_step", generation_kwargs={}
+                )
+            if sp_size == 1:
+                assert ctx["hidden_gen"].shape == (8, 64)
+    finally:
+        clear_parallel_state()
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_t2v_generation_refuses_sequence_parallelism():
+    spawn_with_rendezvous(_generation_sp_worker, nprocs=2)

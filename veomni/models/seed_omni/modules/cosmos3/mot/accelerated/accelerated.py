@@ -79,7 +79,13 @@ class VeOmniMixin(BaseMixin, TrainingMixin):
 
 
 class Cosmos3MotAccelerated(VeOmniMixin, Cosmos3Mot):
-    pass
+    def forward(self, *args, **kwargs):
+        # Generation calls forward without the training pre-hook's SP check.
+        if get_parallel_state().sp_size > 1:
+            raise NotImplementedError(
+                "Cosmos3 joint attention does not support sequence parallelism; set ulysses_size: 1 and cp_size: 1."
+            )
+        return super().forward(*args, **kwargs)
 
 
 __all__ = ["Cosmos3MotAccelerated"]
