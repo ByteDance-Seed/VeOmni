@@ -56,7 +56,13 @@ from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 from transformers.vision_utils import get_vision_attention_seqlens, get_vision_position_ids
 
 from veomni.distributed.parallel_state import get_parallel_state
-from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad_and_slice
+from veomni.distributed.sequence_parallel import (
+    gather_heads_scatter_seq,
+    gather_outputs,
+    gather_seq_scatter_heads,
+    slice_input_tensor,
+    sp_pad_and_slice,
+)
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
@@ -130,14 +136,13 @@ def _reject_unsupported_context_parallel() -> None:
         raise ValueError("glm5_next does not support context parallelism (cp_size > 1). Set accelerator.cp_size=1.")
 
 
-def _reject_unsupported_ulysses() -> None:
-    """Refuse Ulysses until KDA/DSA use head/sequence all-to-all (not all-gather)."""
-    if get_parallel_state().ulysses_size > 1:
-        raise ValueError(
-            "glm5_next does not support Ulysses sequence parallel (ulysses_size > 1): "
-            "KDA/DSA still need a compatible all-to-all exchange rather than "
-            "gather-before-attn. Set accelerator.ulysses_size=1."
-        )
+def _ulysses_head_shard_meta(num_heads: int, *, what: str) -> tuple[int, int, int]:
+    """Return ``(ulysses_size, ulysses_rank, local_heads)`` or raise if heads do not shard."""
+    parallel_state = get_parallel_state()
+    sp_size = int(parallel_state.ulysses_size)
+    if num_heads % sp_size != 0:
+        raise ValueError(f"glm5_next Ulysses SP requires {what} ({num_heads}) divisible by ulysses_size ({sp_size})")
+    return sp_size, int(parallel_state.ulysses_rank), num_heads // sp_size
 
 
 def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
@@ -832,6 +837,121 @@ class Glm5NextTextLinearAttention(nn.Module):
 
         self.layer_type = config.layer_types[layer_idx]
 
+    def _forget_gate_from_pre(self, forget_pre: torch.Tensor, head_slice: slice) -> torch.Tensor:
+        """Apply A_log / dt_bias / softplus on a head-sharded forget projection."""
+        gate = self.forget_gate
+        hs = head_slice.stop - head_slice.start
+        hidden_shape = (*forget_pre.shape[:2], hs, self.head_dim)
+        dt_bias = gate.dt_bias.float().view(self.num_heads, self.head_dim)[head_slice].reshape(-1)
+        g = (forget_pre.float() + dt_bias.view(1, 1, -1)).view(hidden_shape)
+        a_log = gate.A_log.float()[head_slice].view(1, 1, hs, 1)
+        decay_rate = torch.exp(a_log)
+        if gate.safe_gate_lower_bound is not None:
+            return gate.safe_gate_lower_bound * torch.sigmoid(decay_rate * g)
+        g_softplus = torch.where(g > 20.0, g, torch.log(1.0 + torch.exp(g)))
+        return -decay_rate * g_softplus
+
+    def _forward_ulysses(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        """Head-sharded KDA under Ulysses (kimi_k3 pattern).
+
+        Projections + o_proj stay on the local sequence shard; short-conv + chunk
+        KDA run on the full sequence restricted to this rank's head slice.
+        ``g_post`` never crosses the SP group (o_norm after restore).
+        """
+        if kwargs.get("cache_params") is not None:
+            raise RuntimeError("glm5_next KDA Ulysses SP does not support KV-cache decode")
+
+        parallel_state = get_parallel_state()
+        sp_size, sp_rank, local_heads = _ulysses_head_shard_meta(self.num_heads, what="linear_num_heads")
+        group = parallel_state.ulysses_group
+        head_slice = slice(sp_rank * local_heads, (sp_rank + 1) * local_heads)
+
+        hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
+        batch_size, local_seq = hidden_states.shape[:2]
+        head_dim = self.head_dim
+
+        q = self.q_proj(hidden_states).view(batch_size, local_seq, self.num_heads, head_dim)
+        k = self.k_proj(hidden_states).view(batch_size, local_seq, self.num_heads, head_dim)
+        v = self.v_proj(hidden_states).view(batch_size, local_seq, self.num_heads, head_dim)
+        forget_pre = self.forget_gate.f_b_proj(self.forget_gate.f_a_proj(hidden_states)).view(
+            batch_size, local_seq, self.num_heads, head_dim
+        )
+        beta = self.b_proj(hidden_states).unsqueeze(-1)  # [B, S, H, 1] so head_dim a2a works
+        g_post = self.g_b_proj(self.g_a_proj(hidden_states))
+
+        q = gather_seq_scatter_heads(q, seq_dim=1, head_dim=2, group=group)
+        k = gather_seq_scatter_heads(k, seq_dim=1, head_dim=2, group=group)
+        v = gather_seq_scatter_heads(v, seq_dim=1, head_dim=2, group=group)
+        forget_pre = gather_seq_scatter_heads(forget_pre, seq_dim=1, head_dim=2, group=group)
+        beta = gather_seq_scatter_heads(beta, seq_dim=1, head_dim=2, group=group).squeeze(-1)
+        beta = torch.sigmoid(beta)
+
+        full_seq = q.shape[1]
+        mixed_qkv = torch.cat([q, k, v], dim=2).reshape(batch_size, full_seq, -1).transpose(1, 2)
+        channel_index = torch.cat(
+            [
+                torch.arange(
+                    sp_rank * local_heads * head_dim, (sp_rank + 1) * local_heads * head_dim, device=q.device
+                ),
+                torch.arange(
+                    self.qkv_dim + sp_rank * local_heads * head_dim,
+                    self.qkv_dim + (sp_rank + 1) * local_heads * head_dim,
+                    device=q.device,
+                ),
+                torch.arange(
+                    2 * self.qkv_dim + sp_rank * local_heads * head_dim,
+                    2 * self.qkv_dim + (sp_rank + 1) * local_heads * head_dim,
+                    device=q.device,
+                ),
+            ]
+        )
+        conv_weight = self.conv1d.weight.squeeze(1).index_select(0, channel_index)
+        conv_bias = None if self.conv1d.bias is None else self.conv1d.bias.index_select(0, channel_index)
+        mixed_qkv = causal_conv1d_fn(
+            mixed_qkv,
+            weight=conv_weight,
+            bias=conv_bias,
+            activation=self.activation,
+            **kwargs,
+        )[:, :, -full_seq:]
+
+        local_qkv = local_heads * head_dim
+        query, key, value = torch.split(mixed_qkv.transpose(1, 2), [local_qkv] * 3, dim=-1)
+        hidden_shape = (batch_size, full_seq, local_heads, head_dim)
+        query = query.view(hidden_shape)
+        key = key.view(hidden_shape)
+        value = value.view(hidden_shape)
+        g = self._forget_gate_from_pre(forget_pre.reshape(batch_size, full_seq, -1), head_slice)
+
+        _kda_gate_kwargs = {
+            "use_qk_l2norm_in_kernel": True,
+            "use_beta_sigmoid_in_kernel": False,
+            "use_gate_in_kernel": False,
+            "safe_gate": False,
+            "lower_bound": None,
+        }
+        core_attn_out, _ = chunk_kimi_delta_attention(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=None,
+            output_final_state=False,
+            **kwargs,
+            **_kda_gate_kwargs,
+        )
+
+        core_attn_out = gather_heads_scatter_seq(core_attn_out, head_dim=2, seq_dim=1, group=group)
+        gate = g_post.view(batch_size, local_seq, self.num_heads, head_dim)
+        output = self.o_norm(core_attn_out, gate).reshape(batch_size, local_seq, -1)
+        return self.o_proj(output)
+
     @force_accelerate_hooks("conv1d")
     def forward(
         self,
@@ -840,6 +960,14 @@ class Glm5NextTextLinearAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
+        if get_parallel_state().ulysses_enabled:
+            return self._forward_ulysses(
+                hidden_states,
+                attention_mask,
+                cache_params=cache_params,
+                **kwargs,
+            )
+
         # Zero out padding
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
@@ -998,6 +1126,8 @@ class Glm5NextTextIndexer(nn.Module):
         q_resid: torch.Tensor,
         attention_mask: torch.BoolTensor,
         past_key_values: Cache | None,
+        query_start: int | None = None,
+        query_end: int | None = None,
     ) -> torch.LongTensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA) based on grouping pools (and tails).
@@ -1007,15 +1137,25 @@ class Glm5NextTextIndexer(nn.Module):
             q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
             attention_mask: Local boolean padding mask of shape `[B, S]`.
             past_key_values: Cache object containing the indexer state cache for this layer.
+            query_start / query_end: Optional half-open query-row window. Under Ulysses the
+                caller gathers the full sequence then asks each rank to score only its shard
+                of query rows (deepseek_v4 pattern); keys / pools stay full-sequence.
 
         Returns:
-            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S, topk]` (or `[B, S, 2*topk - 1]` with tail).
-            The eager / SDPA paths turn these into an additive sparse mask.
+            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S_q, topk]` (or
+            `[B, S_q, 2*topk - 1]` with tail). ``S_q`` is the query window width.
+            The eager / SDPA paths turn these into an additive sparse mask; the Ulysses
+            path uses indices attention directly.
         """
         batch_size, seq_len = hidden_states.shape[:2]
         hidden_shape = (batch_size, seq_len, -1, self.head_dim)
+        q_start = 0 if query_start is None else int(query_start)
+        q_end = seq_len if query_end is None else int(query_end)
+        if not (0 <= q_start <= q_end <= seq_len):
+            raise ValueError(f"Invalid indexer query window [{q_start}, {q_end}) for seq_len={seq_len}")
+        q_len = q_end - q_start
 
-        q = self.wq_b(q_resid).view(hidden_shape)
+        q = self.wq_b(q_resid).view(hidden_shape)[:, q_start:q_end]
         k = self.k_norm(self.wk(hidden_states)).view(hidden_shape).squeeze(2)
 
         gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
@@ -1035,10 +1175,11 @@ class Glm5NextTextIndexer(nn.Module):
 
         # Get pools based on the valid key entries (based on padding / causality)
         valid_keys = packed_states[..., -1].bool()
+        # Windowed queries sit at absolute rows [q_start, q_end) inside the KV buffer.
         visible_tokens = self.get_visible_tokens(
             valid_keys=valid_keys,
-            q_length=seq_len,
-            current_length=current_length,
+            q_length=q_len,
+            current_length=current_length - (seq_len - q_end),
         )
 
         # Key difference: Score across pools, not on a per token basis
@@ -1046,15 +1187,16 @@ class Glm5NextTextIndexer(nn.Module):
         scores = torch.matmul(q.float(), pool_keys.transpose(-1, -2).float().unsqueeze(1))
         scores = F.relu(scores * self.softmax_scale)
 
-        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, P] -> [B, S, P]
+        # Weight per head and sum across heads: [B, S_q, 1, H] @ [B, S_q, H, P] -> [B, S_q, P]
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
+        weights = weights[:, q_start:q_end]
         index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         # Clamp invalid / static pool ends
         pool_end = pool_indices[..., -1].clamp(0, kv_len - 1)
         pool_visible = visible_tokens.gather(
             dim=-1,
-            index=pool_end[:, None, :].expand(batch_size, seq_len, -1),
+            index=pool_end[:, None, :].expand(batch_size, q_len, -1),
         )
         # A pool is selectable only if its final token is visible to the query
         valid_candidates = pool_visible & pool_valid[:, None]
@@ -1093,7 +1235,7 @@ class Glm5NextTextIndexer(nn.Module):
         topk_indices = F.pad(topk_indices, (0, output_width - topk_indices.shape[-1]), value=-1)
 
         topk_indices = topk_indices[..., :output_width]
-        topk_indices = topk_indices.masked_fill(~attention_mask[..., None], -1)
+        topk_indices = topk_indices.masked_fill(~attention_mask[:, q_start:q_end, None], -1)
 
         return topk_indices.to(torch.int32)
 
@@ -1289,6 +1431,55 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
+def eager_topk_indexed_attention(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    topk_indices: torch.Tensor,
+    scaling: float,
+    dropout: float = 0.0,
+    num_key_value_groups: int | None = None,
+) -> tuple[torch.Tensor, None]:
+    """O(S·K) DSA attention over raw token indices (NoPE).
+
+    ``query`` / ``key`` / ``value`` are ``[B, H, S, D]`` (key/value may use fewer
+    KV heads; ``repeat_kv`` expands them). ``topk_indices`` is ``[B, S_q, K]`` with
+    ``-1`` marking invalid slots. Used under Ulysses so ranks never materialise a
+    dense ``[B,1,S,S]`` mask after head-sharding. Pass ``num_key_value_groups=1``
+    when Q/KV are already head-aligned after an Ulysses shard.
+    """
+    groups = module.num_key_value_groups if num_key_value_groups is None else num_key_value_groups
+    key_states = repeat_kv(key, groups)
+    value_states = repeat_kv(value, groups)
+
+    batch, num_heads, q_len, head_dim = query.shape
+    kv_len = key_states.shape[2]
+    topk = topk_indices.shape[-1]
+    valid = topk_indices.ge(0) & topk_indices.lt(kv_len)
+    safe = topk_indices.clamp(0, max(kv_len - 1, 0)).long()
+
+    batch_offset = torch.arange(batch, device=query.device, dtype=torch.long).view(batch, 1, 1) * kv_len
+    flat_idx = (safe + batch_offset).reshape(-1)
+    # [B, H, Sk, D] -> [B*Sk, H, D] so one index_select gathers every (b, q, k) row.
+    k_flat = key_states.permute(0, 2, 1, 3).reshape(batch * kv_len, num_heads, head_dim)
+    v_flat = value_states.permute(0, 2, 1, 3).reshape(batch * kv_len, num_heads, head_dim)
+    gathered_k = k_flat.index_select(0, flat_idx).view(batch, q_len, topk, num_heads, head_dim)
+    gathered_v = v_flat.index_select(0, flat_idx).view(batch, q_len, topk, num_heads, head_dim)
+    gathered_k = gathered_k.permute(0, 3, 1, 2, 4)  # [B, H, Sq, K, D]
+    gathered_v = gathered_v.permute(0, 3, 1, 2, 4)
+
+    scores = (query.unsqueeze(3).float() * gathered_k.float()).sum(-1) * scaling
+    scores = scores.masked_fill(~valid.unsqueeze(1), torch.finfo(scores.dtype).min)
+    attn_weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
+    empty_rows = ~valid.any(dim=-1)  # [B, Sq]
+    attn_weights = attn_weights.masked_fill(empty_rows.unsqueeze(1).unsqueeze(-1), 0.0)
+    if dropout > 0.0 and module.training:
+        attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=True)
+    attn_output = (attn_weights.unsqueeze(-1) * gathered_v).sum(dim=3)  # [B, H, Sq, D]
+    return attn_output.transpose(1, 2).contiguous(), None
+
+
 class Glm5NextTextAttention(nn.Module):
     """
     DeepSeek-V3 MLA + a DSA indexer, extended with **cross-layer top-k sharing**.
@@ -1392,6 +1583,8 @@ class Glm5NextTextAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
+        parallel_state = get_parallel_state()
+        ulysses_enabled = bool(parallel_state.ulysses_enabled)
 
         # LoRA based path is guaranteed based on the config validation
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
@@ -1404,7 +1597,86 @@ class Glm5NextTextAttention(nn.Module):
 
         key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-        # Cache update
+        if ulysses_enabled:
+            # Refuse before mutating the cache (same order as KDA `_forward_ulysses`).
+            if past_key_values is not None:
+                raise RuntimeError("glm5_next DSA Ulysses SP does not support KV-cache decode")
+            sp_size, sp_rank, local_heads = _ulysses_head_shard_meta(self.num_heads, what="num_attention_heads")
+            group = parallel_state.ulysses_group
+            if attention_mask is not None and attention_mask.dim() >= 2 and attention_mask.shape[-1] != seq_length:
+                raise ValueError(
+                    f"Ulysses SP expects a local attention_mask shard "
+                    f"(got last-dim {attention_mask.shape[-1]}, hidden_states {seq_length})."
+                )
+            # Indexer / shared top-k need the full sequence; Q uses true Ulysses
+            # a2a; expanded KV is all-gathered then narrowed to this rank's heads
+            # (deepseek_v4 hybrid skeleton; GLM expands MLA to multi-head).
+            indexer_hidden = gather_outputs(hidden_states, gather_dim=1, group=group)
+            indexer_q_resid = gather_outputs(q_resid, gather_dim=1, group=group)
+            indexer_mask = (
+                gather_outputs(attention_mask, gather_dim=-1, group=group) if attention_mask is not None else None
+            )
+            query_states = (
+                gather_seq_scatter_heads(
+                    query_states.transpose(1, 2).contiguous(),
+                    seq_dim=1,
+                    head_dim=2,
+                    group=group,
+                )
+                .transpose(1, 2)
+                .contiguous()
+            )
+            key_states = gather_outputs(key_states, gather_dim=2, group=group)
+            value_states = gather_outputs(value_states, gather_dim=2, group=group)
+            head_start = sp_rank * local_heads
+            key_states = key_states[:, head_start : head_start + local_heads]
+            value_states = value_states[:, head_start : head_start + local_heads]
+
+            full_seq = indexer_hidden.shape[1]
+            if full_seq % sp_size != 0:
+                raise ValueError(
+                    f"glm5_next DSA Ulysses SP requires sequence length ({full_seq}) "
+                    f"divisible by ulysses_size ({sp_size})"
+                )
+            local_q = full_seq // sp_size
+            q_start = sp_rank * local_q
+            q_end = q_start + local_q
+
+            if self.indexer is not None:
+                topk_local = self.indexer(
+                    hidden_states=indexer_hidden,
+                    q_resid=indexer_q_resid,
+                    attention_mask=indexer_mask,
+                    past_key_values=None,
+                    query_start=q_start,
+                    query_end=q_end,
+                )
+                topk_indices = gather_outputs(topk_local, gather_dim=1, group=group)
+            else:
+                if prev_topk_indices is None:
+                    raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
+                topk_indices = prev_topk_indices
+
+            attn_output, attn_weights = eager_topk_indexed_attention(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                topk_indices,
+                scaling=self.scaling,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                # expand_kv already materialised every query head; the Ulysses
+                # slice keeps Q/KV head-aligned, so do not repeat_kv again.
+                num_key_value_groups=1,
+            )
+            # eager returns [B, S_full, H_local, D]; restore local seq + full heads.
+            attn_output = gather_heads_scatter_seq(attn_output, head_dim=2, seq_dim=1, group=group)
+            attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+            attn_output = self.o_proj(attn_output)
+            # Keep full-sequence top-k for the next shared indexer layer.
+            return attn_output, attn_weights, topk_indices if self.next_skip_topk else None
+
+        # Cache update (non-Ulysses path only; SP refused cache above).
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
@@ -1516,7 +1788,7 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         self.ffn_hc = Glm5NextTextHyperConnection(config)  # noqa: F821
         self.veomni_mhc_post = VeomniOp("mhc", "post", config.ops_config.mhc_implementation)
 
-    # ── DecoderLayer: Ulysses gather-before-attn / slice-after ────────────────
+    # ── DecoderLayer: KDA/DSA own their Ulysses exchange; MoE stays local ─────
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1528,38 +1800,10 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         prev_topk_indices: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        parallel_state = get_parallel_state()  # noqa: F821
-        ulysses_enabled = bool(getattr(parallel_state, "ulysses_enabled", False))
-
         residual = hidden_states
         post, comb, hidden_states = self.attn_hc(hidden_states)
         hidden_states = self.input_layernorm(hidden_states)
         topk_indices = None
-
-        if ulysses_enabled:
-            # Gather the full sequence for non-fused KDA / DSA, then restore the
-            # local shard after attention. EP still applies inside the MoE block.
-            # attention_mask / position_ids must arrive as *local* shards (see
-            # TextModel / Glm5NextModel SP slice); gathering a full-sequence
-            # mask would stretch it to sp_size * L and corrupt DSA visibility.
-            local_seq = hidden_states.shape[1]
-            if attention_mask is not None and attention_mask.dim() >= 2 and attention_mask.shape[-1] != local_seq:
-                raise ValueError(
-                    f"Ulysses SP expects a local attention_mask shard "
-                    f"(got last-dim {attention_mask.shape[-1]}, hidden_states {local_seq})."
-                )
-            if position_ids is not None and position_ids.shape[-1] != local_seq:
-                raise ValueError(
-                    f"Ulysses SP expects local position_ids (got last-dim {position_ids.shape[-1]}, "
-                    f"hidden_states {local_seq})."
-                )
-            hidden_states = gather_outputs(hidden_states, gather_dim=1)
-            if attention_mask is not None and attention_mask.dim() >= 2:
-                attention_mask = gather_outputs(attention_mask, gather_dim=-1)
-            if position_ids is not None:
-                position_ids = gather_outputs(position_ids, gather_dim=-1)
-            if prev_topk_indices is not None:
-                prev_topk_indices = gather_outputs(prev_topk_indices, gather_dim=1)
 
         if self.block_type == "linear_attention":
             hidden_states = self.self_attn(
@@ -1579,11 +1823,6 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
                 prev_topk_indices=prev_topk_indices,
                 **kwargs,
             )
-
-        if ulysses_enabled:
-            hidden_states = slice_input_tensor(hidden_states, dim=1)
-            if topk_indices is not None:
-                topk_indices = slice_input_tensor(topk_indices, dim=1)
 
         hidden_states = self.veomni_mhc_post(hidden_states, residual, post, comb)
 
@@ -1716,7 +1955,6 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
-        _reject_unsupported_ulysses()
         _reject_packed_multi_sample_batch(kwargs)
         output_router_logits = kwargs.pop("output_router_logits", None)
         _reject_switch_style_router_aux(
@@ -1732,9 +1970,9 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
 
         # Collator keeps attention_mask full-sequence (sp_slice=False) while
         # input_ids / embeds are local. Slice the mask to the local shard so
-        # create_recurrent_attention_mask and decoder-layer Ulysses gather see
-        # matching lengths. Skip when already local (e.g. VLM pre-sliced).
-        # Gate on ulysses_enabled (same as gather); CP is refused above.
+        # create_recurrent_attention_mask and KDA/DSA Ulysses paths see matching
+        # lengths. Skip when already local (e.g. VLM pre-sliced).
+        # Gate on ulysses_enabled; CP is refused above.
         if (
             get_parallel_state().ulysses_enabled
             and attention_mask is not None
@@ -1925,9 +2163,9 @@ class Glm5NextVisionAttention(nn.Module):
         self.veomni_rope = VeomniOp("rope", "full", config.ops_config.rotary_pos_emb_vision_implementation)
         # --- Patch.2 ---
         # --- Patch.3 ---
-        # Text DSA keeps gather-before-attn + raw eager/sdpa. Vision patches are
-        # already sequence-sharded, so raw eager raises under Ulysses; use a
-        # VeOmni attention that performs the exchange.
+        # Text KDA/DSA exchange heads/sequence inside their modules. Vision
+        # patches are already sequence-sharded, so raw eager raises under
+        # Ulysses; use a VeOmni attention that performs the exchange.
         attn_impl = config.ops_config.attn_implementation
         if attn_impl in (None, "eager", "sdpa"):
             attn_impl = "veomni_sdpa"
@@ -2397,7 +2635,6 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
-        _reject_unsupported_ulysses()
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
@@ -2492,13 +2729,13 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         # --- Patch.4 ---
 
         # --- Patch.1 ---
-        # Gate on ulysses_enabled (same as decoder gather); CP is refused above.
+        # Gate on ulysses_enabled; CP is refused above. Text KDA/DSA exchange
+        # heads/sequence internally, so embeds and the padding mask stay local.
         if get_parallel_state().ulysses_enabled:
             sp_group = get_parallel_state().sp_group
             inputs_embeds = slice_input_tensor(inputs_embeds, dim=1, group=sp_group)
             # Collator keeps attention_mask full-sequence (sp_slice=False). Slice it
-            # with embeds so decoder-layer gather reconstructs the correct mask
-            # instead of stretching a full mask to sp_size * L.
+            # with embeds so the language tower sees a matching local shard.
             if attention_mask is not None and attention_mask.dim() >= 2:
                 attention_mask = slice_input_tensor(attention_mask, dim=-1, group=sp_group)
         # --- Patch.1 ---

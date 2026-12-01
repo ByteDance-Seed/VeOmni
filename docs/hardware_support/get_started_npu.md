@@ -85,7 +85,7 @@ VeOmni supports a wide range of models on Ascend NPUs, including large language 
 | [MiniMax M3 VL](../examples/minimax_m3_vl.md) | Checkpoint-dependent | ✅ | ✅ | ✅ | ✅ | Dense language layers use varlen FlashAttention; sparse layers use the eager indexer and default to the `torch_npu` attention implementation |
 | [Wan2.1](../examples/wan2.1.md) | 1.3B | ✅ | ✅ | | ✅ | Prototype |
 | [Qwen3-Omni](../examples/qwen3_omni_moe.md) | 30B | ✅ | ✅ | | ✅ | Prototype |
-| GLM-5.3-Flash (`glm5_next`) | — | ✅ | ✅ | ✅ | | Prototype: eager KDA/DSA; mHC via VeomniOp (`eager`/`cann`/`tilelang`); EP via routed experts; Ulysses SP / CP refused (keep `ulysses_size=1`, `cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; DSA/KDA NPU fused ops not wired yet |
+| GLM-5.3-Flash (`glm5_next`) | — | ✅ | ✅ | ✅ | | Prototype: eager KDA/DSA; mHC via VeomniOp (`eager`/`cann`/`tilelang`); EP via routed experts; Ulysses SP (KDA head-shard + DSA hybrid indices attn); CP refused (`cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; DSA/KDA NPU fused ops not wired yet |
 
 **Legend:**
 - **FSDP2**: PyTorch composable Fully Sharded Data Parallel, the only FSDP backend supported by VeOmni

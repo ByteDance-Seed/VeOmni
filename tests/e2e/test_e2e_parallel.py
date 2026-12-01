@@ -243,7 +243,7 @@ text_test_cases = [
         True,  # is_moe
         _DEFAULT_RTOL,
         _DEFAULT_ATOL,
-        1,  # max_sp_size: Ulysses SP refused for glm5_next until all-to-all exists
+        2,  # max_sp_size: eager KDA head-shard + DSA hybrid Ulysses path
         None,  # max_ep_size
         # dyn_bsz=False is forced in prepare_exec_cmd for glm5_next
     ),

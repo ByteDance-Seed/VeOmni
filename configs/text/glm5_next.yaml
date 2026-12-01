@@ -9,13 +9,14 @@
 # Pointing this YAML at a full VLM Flash checkpoint still builds
 # ForConditionalGeneration and pulls vision weights.
 #
-# EP is wired through get_parallel_plan. Keep ulysses_size=1 and cp_size=1:
-# Ulysses SP and context parallel are refused until KDA/DSA have a real
-# all-to-all exchange. Prefer moe_implementation: eager for the first
-# bring-up; fused_npu / fused_triton remain available once validated. mHC
-# pre/post bind via VeomniOp; DSA/KDA fused VeomniOp rows are not wired yet
-# (dense top-k mask + modeling-local KDA). Switch-style load_balancing_loss
-# is refused (sigmoid + bias router).
+# EP is wired through get_parallel_plan. Eager KDA uses head-sharded Ulysses
+# a2a; eager DSA follows the deepseek_v4 hybrid (Q a2a + KV/indexer gather +
+# O(S·K) indices attention). Context parallel is still refused — keep
+# cp_size=1. Prefer moe_implementation: eager for the first bring-up; fused_npu
+# / fused_triton remain available once validated. mHC pre/post bind via
+# VeomniOp; DSA/KDA fused VeomniOp rows are not wired yet. Switch-style
+# load_balancing_loss is refused (sigmoid + bias router). linear_num_heads and
+# num_attention_heads must be divisible by ulysses_size.
 #
 # Packed multi-sample dyn_bsz is NOT supported: KDA recurrent state and DSA
 # visibility ignore pack boundaries. Keep train.dyn_bsz=false and one sample

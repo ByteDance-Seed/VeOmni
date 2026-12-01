@@ -288,7 +288,68 @@ def test_glm5_next_rejects_switch_style_router_aux():
         raise AssertionError("expected Switch-style router aux rejection on CG")
 
 
-def test_glm5_next_rejects_ulysses(monkeypatch):
+def test_eager_topk_indexed_attention_matches_dense_mask():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import (
+        eager_attention_forward,
+        eager_topk_indexed_attention,
+    )
+
+    module = SimpleNamespace(num_key_value_groups=1, training=False)
+    torch.manual_seed(0)
+    query = torch.randn(2, 2, 4, 8)
+    key = torch.randn(2, 2, 4, 8)
+    value = torch.randn(2, 2, 4, 8)
+    topk = torch.tensor(
+        [
+            [[0, 1, -1], [0, 2, 3], [1, -1, -1], [0, 1, 2]],
+            [[0, -1, -1], [1, 2, -1], [0, 1, 3], [2, 3, -1]],
+        ],
+        dtype=torch.int32,
+    )
+    attn_idx, _ = eager_topk_indexed_attention(module, query, key, value, topk, scaling=0.5, dropout=0.0)
+
+    # Build the same additive mask the non-SP DSA path uses and compare.
+    kv_len = key.shape[2]
+    valid = topk.ge(0) & topk.lt(kv_len)
+    safe = topk.clamp(0, kv_len - 1)
+    counts = torch.zeros(2, 4, kv_len, dtype=torch.int32)
+    counts.scatter_add_(-1, safe, valid.to(torch.int32))
+    min_dtype = torch.finfo(query.dtype).min
+    mask = torch.where(counts.ne(0).unsqueeze(1), torch.zeros((), dtype=query.dtype), min_dtype)
+    attn_dense, _ = eager_attention_forward(module, query, key, value, mask, scaling=0.5, dropout=0.0)
+    assert torch.allclose(attn_idx, attn_dense, atol=1e-5, rtol=1e-5)
+
+
+def test_glm5_next_ulysses_requires_divisible_heads(monkeypatch):
+    from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
+
+    monkeypatch.setattr(
+        gen,
+        "get_parallel_state",
+        lambda: SimpleNamespace(
+            sp_enabled=True,
+            ulysses_enabled=True,
+            ulysses_size=3,
+            ulysses_rank=0,
+            ulysses_group=None,
+            cp_size=1,
+            sp_group=None,
+            sp_size=3,
+        ),
+    )
+    config = _tiny_config()  # linear_num_heads=4, not divisible by 3
+    ours = _build_ours(config)
+    input_ids = torch.randint(3, config.vocab_size, (1, 6))
+    position_ids = torch.arange(6).unsqueeze(0)
+    try:
+        ours(input_ids=input_ids, position_ids=position_ids, use_cache=False)
+    except ValueError as exc:
+        assert "divisible by ulysses_size" in str(exc)
+    else:
+        raise AssertionError("expected Ulysses head-divisibility rejection")
+
+
+def test_glm5_next_kda_ulysses_rejects_cache(monkeypatch):
     from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
 
     monkeypatch.setattr(
@@ -298,20 +359,22 @@ def test_glm5_next_rejects_ulysses(monkeypatch):
             sp_enabled=True,
             ulysses_enabled=True,
             ulysses_size=2,
+            ulysses_rank=0,
+            ulysses_group=None,
             cp_size=1,
             sp_group=None,
             sp_size=2,
         ),
     )
     config = _tiny_config()
-    ours = _build_ours(config)
-    input_ids = torch.randint(3, config.vocab_size, (1, 8))
+    layer = gen.Glm5NextTextLinearAttention(config, layer_idx=0)
+    hidden = torch.randn(1, 4, config.hidden_size)
     try:
-        ours(input_ids=input_ids, use_cache=False)
-    except ValueError as exc:
-        assert "does not support Ulysses sequence parallel" in str(exc)
+        layer(hidden_states=hidden, cache_params=object(), attention_mask=torch.ones(1, 4, dtype=torch.bool))
+    except RuntimeError as exc:
+        assert "does not support KV-cache decode" in str(exc)
     else:
-        raise AssertionError("expected Ulysses rejection")
+        raise AssertionError("expected KDA Ulysses cache rejection")
 
 
 def test_glm5_next_rejects_packed_via_host_slices():
