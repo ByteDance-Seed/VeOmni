@@ -27,6 +27,7 @@ from veomni.models.seed_omni.modules.cosmos3.core import (
     patchify_latent,
     unpatchify_latent,
 )
+from veomni.models.seed_omni.modules.cosmos3.core.timestep_embedder import TimestepEmbedder
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import COSMOS3_HF_LAYOUT
 from veomni.models.seed_omni.modules.cosmos3.item_meta import FPS_KEY, LATENT_KEY
@@ -617,6 +618,35 @@ def test_sft_jsonl_preprocess():
     }
     constructed, media = cosmos3_sft_jsonl_preprocess(blank, blank, data_dir="/data")
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["https://host/a.mp4"]}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_timestep_frequencies_survive_dtype_round_trip(dtype):
+    reference = TimestepEmbedder(32)
+    cast = TimestepEmbedder(32).to(dtype=dtype)
+    assert cast._timestep_frequencies.dtype == torch.float32
+    cast.float()
+    # Reload identical weights to isolate the non-persistent frequency buffer.
+    cast.load_state_dict(reference.state_dict())
+    assert cast._timestep_frequencies.dtype == torch.float32
+    torch.testing.assert_close(cast._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999])
+    torch.testing.assert_close(cast(timesteps), reference(timesteps), rtol=0, atol=0)
+    assert "_timestep_frequencies" not in cast.state_dict()
+
+
+@pytest.mark.parametrize("init_device", ["cpu", "meta"])
+def test_timestep_frequencies_survive_materialization(init_device):
+    reference = TimestepEmbedder(32)
+    with torch.device(init_device):
+        materialized = TimestepEmbedder(32).to(dtype=torch.bfloat16)
+    assert materialized._timestep_frequencies.device.type == init_device
+    materialized.to_empty(device="cpu").float()
+    materialized.load_state_dict(reference.state_dict())
+    assert materialized._timestep_frequencies.dtype == torch.float32
+    torch.testing.assert_close(materialized._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999])
+    torch.testing.assert_close(materialized(timesteps), reference(timesteps), rtol=0, atol=0)
 
 
 def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast():
