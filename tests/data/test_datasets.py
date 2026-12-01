@@ -757,6 +757,18 @@ def test_get_data_files_skips_auxiliary_metadata_files(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_metadata_only_directory_explains_itself(tmp_path, monkeypatch, caplog):
+    # Only metadata is left, so the generic "no supported data files" would name jsonl as
+    # supported right after skipping metadata.jsonl; say what was found instead.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "metadata.jsonl").write_text('{"file_name": "a.png"}\n')
+
+    with pytest.raises(FileNotFoundError, match="Only HuggingFace metadata files were found"):
+        get_data_files(str(tmp_path))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_iterable_drop_last_equalizes_ranks():
     source = list(range(15))
     ranks = [
