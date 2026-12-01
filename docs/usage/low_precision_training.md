@@ -127,10 +127,11 @@ two so the largest value fits in E4M3FN. MXFP4 QAT keeps torchao's
 OCP-style FLOOR recipe to match the E2M1 deployment format. Forward and
 input-gradient GEMMs quantize the supplied weight independently along their
 reduction dimensions. The weight-gradient GEMM quantizes the input and output
-gradient along the token dimension. The GEMMs produce BF16. Under BF16 or
-FP16 autocast the quantizer reads BF16 activations and keeps the supplied
-BF16 or FP32 weight precision. The projection returns the active autocast
-dtype, or the input dtype when autocast is off. This also allows an FP32 model
+gradient along the token dimension. The `torchao_mxfp8_linear` primitive
+returns BF16. Under BF16 or FP16 autocast the quantizer reads BF16 activations
+and keeps the supplied BF16 or FP32 weight precision. The model-facing
+projection returns the active autocast dtype, or the input dtype when autocast
+is off. This also allows an FP32 model
 to enable MXFP8 on a single attention projection. FSDP2 uses its ordinary
 floating-point AllGather.
 

@@ -117,8 +117,8 @@ def _record_quantizer_calls(dtype):
     with contextlib.ExitStack() as stack:
         for family, row in (("linear", linear_row), ("gated_mlp", mlp_row)):
             if dtype == "mxfp8":
-                fn = counted(family, row.mxfp8_model_projection)
-                stack.enter_context(patch.object(row, "mxfp8_model_projection", fn))
+                fn = counted(family, row._mxfp8_model_projection)
+                stack.enter_context(patch.object(row, "_mxfp8_model_projection", fn))
             else:
                 factory = fp4_factory(family, row.torchao_fake_quant)
                 stack.enter_context(patch.object(row, "torchao_fake_quant", factory))

@@ -34,8 +34,8 @@ from torch import Tensor, nn
 from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
+    _mxfp8_model_projection,
     default_emulated,
-    mxfp8_model_projection,
     torchao_fake_quant,
     torchao_fp8_linear,
     validate_float8_recipe,
@@ -103,7 +103,7 @@ def wrapper(
     assert shortcut is None
     bias = getattr(linear, "bias", None)
     if dtype == "mxfp8":
-        return mxfp8_model_projection(x, weight, bias, emulated=use_emulated)
+        return _mxfp8_model_projection(x, weight, bias, emulated=use_emulated)
     quantize = torchao_fake_quant(dtype)
     return F.linear(quantize(x, block_size), quantize(weight, block_size), bias)
 

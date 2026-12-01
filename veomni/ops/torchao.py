@@ -56,7 +56,6 @@ __all__ = [
     "NVFP4_BLOCK_SIZE",
     "TORCHAO_REQUIRED_VERSION",
     "default_emulated",
-    "mxfp8_model_projection",
     "nvfp4_fake_quant",
     "torchao_fake_quant",
     "torchao_fp8_linear",
@@ -337,7 +336,7 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
         raise ValueError("MXFP8 linear operands must be on the same device.")
     if torch.is_autocast_enabled(x.device.type):
         # The MX quantizer accepts BF16 or FP32. Keep the master weight's
-        # precision and cast the model-facing result in mxfp8_model_projection.
+        # precision and cast the result to the model dtype after the GEMM.
         x = x.to(torch.bfloat16)
     if x.dtype not in (torch.bfloat16, torch.float32) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"MXFP8 linear requires BF16 or FP32 inputs and weights, got {x.dtype} and {weight.dtype}.")
@@ -346,7 +345,9 @@ def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, 
     return output if bias is None else output + bias.to(output.dtype)
 
 
-def mxfp8_model_projection(x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False) -> Tensor:
+def _mxfp8_model_projection(
+    x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False
+) -> Tensor:
     """Return the BF16 MXFP8 result in the dtype used by neighboring model projections."""
     output = torchao_mxfp8_linear(x, weight, bias, emulated=emulated)
     output_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype

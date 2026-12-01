@@ -39,8 +39,8 @@ from ....activation import apply_activation
 from ....torchao import (
     DEFAULT_FLOAT8_RECIPE,
     MXFP8_BLOCK_SIZE,
+    _mxfp8_model_projection,
     default_emulated,
-    mxfp8_model_projection,
     torchao_fake_quant,
     torchao_fp8_linear,
     validate_float8_recipe,
@@ -106,7 +106,7 @@ def wrapper(
                 raise ValueError(
                     f"gated_mlp_implementation='torchao' with dtype='mxfp8' requires block_size={MXFP8_BLOCK_SIZE}."
                 )
-            project = partial(mxfp8_model_projection, emulated=use_emulated)
+            project = partial(_mxfp8_model_projection, emulated=use_emulated)
 
         gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao", activation=activation).weights
         gate = project(x, gate_w, _eager.optional_bias(gate_b))
