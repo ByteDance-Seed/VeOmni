@@ -298,14 +298,12 @@ See [`configs/text/deepseek_v4_mixed_precision.yaml`](../../configs/text/deepsee
 for a complete standalone override example. A bare string stays valid and means
 one row everywhere, which is what every existing config and checkpoint records.
 
-**The row name names the kernel; the format is an argument.** `qat` is TileLang's
-fake quantization, `torchao` is torchao's, `deepgemm` is the vendor's real GEMM --
-that much is what the name says. *Which* format it rounds to is `dtype`
-(`fp8`/`fp4` for `qat`, `fp8`/`mxfp8`/`nvfp4`/`mxfp4` for `torchao`, `fp8` for `deepgemm`), because
-one row serves several checkpoints and naming it after one format would either
-multiply rows or lie about the rest. There is no separate `enable` flag to keep in
-sync with it: turning quantization off for a site means naming a reference row such
-as `eager` or `liger_kernel` in that rule.
+**The row selects the kernel and `dtype` selects the format.** TileLang's `qat`
+rows fake-quantize dense projections to `fp8` and routed experts to `fp8` or
+`fp4`. For dense projections, `torchao` provides `fp8` and `mxfp8` GEMMs
+and `nvfp4` and `mxfp4` fake quantization. The `deepgemm` row runs native
+`fp8` GEMMs. To keep a site in the model dtype, select a reference row such
+as `eager` in its override.
 
 **The `emulated` argument selects the execution mode.** On the `torchao` row,
 `fp8` and `mxfp8` default to native GEMMs. Set `emulated: true` to run their
