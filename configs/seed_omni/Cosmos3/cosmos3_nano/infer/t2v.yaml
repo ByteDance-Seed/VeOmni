@@ -16,7 +16,7 @@
 # when the checkpoint is the upstream release rather than a split omni config.
 
 model:
-  model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
+  model_path: pretrained_models/Cosmos3-Nano
   model_config:
     modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
     train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
