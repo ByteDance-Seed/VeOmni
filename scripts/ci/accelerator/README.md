@@ -13,8 +13,10 @@ uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --collect-only
 ```
 
-`--backend xpu` runs the `suites/gpu.json` selections on Intel GPU, with each
-worker's lease passed through `ZE_AFFINITY_MASK`.
+`--backend xpu` schedules workers on Intel GPU, with each worker's lease passed
+through `ZE_AFFINITY_MASK`. There is no XPU suite manifest yet: it reads
+`suites/gpu.json`, where cases that need kernels not registered for Intel GPU
+fail, so pick selections with `--only`.
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
