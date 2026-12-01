@@ -474,7 +474,8 @@ def _select_packed_context_parallel(
         values = values.reshape(batch, last - first, top_k)
         # The kernel's selection addresses the sample's own compressed rows; the
         # contract addresses the replicated packed buffer. ``output_idx_offset``
-        # would do this on the device, but the supported Atlas products reject it.
+        # would do this on the device, but the supported Atlas A2 training
+        # products and Atlas A3 training products reject it.
         indices = torch.where(indices >= 0, indices + compressed_start, indices)
         pad = width - top_k
         if pad:

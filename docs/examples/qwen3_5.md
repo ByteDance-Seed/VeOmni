@@ -442,4 +442,5 @@ For detailed implementation notes, see the
 For Atlas A2 training products Triton code generation, export `TRITON_ASCEND_ARCH=Ascend910B4`
 before the first Triton import. The NPU CI regression step sets this variable
 explicitly. The regression test checks the runtime device name and skips on
-runners without a 910B4 device.
+runners outside the supported Atlas A2 training products (`Ascend910B4` and
+`Ascend910B4-1`).
