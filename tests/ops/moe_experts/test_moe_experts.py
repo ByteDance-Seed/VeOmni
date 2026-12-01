@@ -2091,7 +2091,7 @@ def test_a_served_activation_differentiates_under_fullgraph_compile(activation):
     stays traceable under `torch.compile(fullgraph=True)`. A name outside the set has
     to differentiate an arbitrary transformers callable through a fresh
     `requires_grad_(True)` leaf, which Dynamo rejects -- a limit recorded in
-    `veomni/ops/activation.py` and `constraints.md` rather than worked around,
+    `veomni/ops/activation.py` and `.agents/knowledge/topics/qat_and_ops.md` rather than worked around,
     because no model here configures such a name.
     """
     import torch
@@ -2123,7 +2123,7 @@ def test_an_unserved_activation_is_the_documented_compile_limit():
     """The limit is real and pinned, so it is not mistaken for a regression later.
 
     If a future change makes these compile too, this test fails and the documentation
-    in `activation.py` / `constraints.md` should be updated to match -- which is a
+    in `activation.py` / `.agents/knowledge/topics/qat_and_ops.md` should be updated to match -- which is a
     better outcome than silently having prose that no longer describes the code.
     """
     import torch
