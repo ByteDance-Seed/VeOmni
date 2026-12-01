@@ -417,6 +417,13 @@ class DeepseekV41VisionEncoder(PretrainedOmniModule):
         self.image_newline = nn.Parameter(torch.zeros(config.out_hidden_size))
         self.post_init()
 
+    def _init_weights(self, module: nn.Module) -> None:
+        super()._init_weights(module)
+        if isinstance(module, DeepseekV41VisionEncoder):
+            nn.init.zeros_(module.image_start)
+            nn.init.zeros_(module.image_end)
+            nn.init.zeros_(module.image_newline)
+
     def freeze_model(self) -> None:
         """When ``config.freeze``, freeze the ViT but keep the aligner trainable.
 

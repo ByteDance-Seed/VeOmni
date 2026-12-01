@@ -901,3 +901,73 @@ class TestReviewRegressions:
         hf_cfg["text_config"].pop("emit_draft_hiddens", None)
         _, _, _, llm_cfg, _ = _build_configs(hf_cfg)
         assert llm_cfg.emit_draft_hiddens is True
+
+    def test_meta_materialization_initializes_all_custom_parameters(self, monkeypatch):
+        """Random-init ``_materialize_and_load_weights`` restores every custom LLM, MTP, and Vision parameter."""
+        from veomni.distributed import torch_parallelize
+        from veomni.models.checkpoint.weights import init_empty_weights
+
+        materialize = torch_parallelize._to_empty_preserving_nonpersistent_buffers
+
+        def _poison_parameters(model, device, preserve_persistent_buffers=False):
+            materialize(model, device, preserve_persistent_buffers=preserve_persistent_buffers)
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.fill_(float("nan"))
+
+        monkeypatch.setattr(torch_parallelize, "_to_empty_preserving_nonpersistent_buffers", _poison_parameters)
+
+        mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
+        mtp_schedule.pop("kept_layer_ids", None)
+        llm_cfg = tiny_llm_config(engram_layer_ids=[0])
+        mtp_cfg = DeepseekV41MtpConfig(
+            **(
+                tiny_llm_config(
+                    dspark_block_size=2,
+                    dspark_markov_rank=16,
+                    dspark_n_routed_experts=4,
+                    dspark_num_experts_per_tok=2,
+                    **mtp_schedule,
+                ).to_dict()
+            )
+        )
+        vision_cfg = tiny_vision_config()
+
+        with init_empty_weights():
+            llm = DeepseekV41LlmAccelerated(llm_cfg)
+            mtp = DeepseekV41MtpAccelerated(mtp_cfg)
+            vision = DeepseekV41VisionEncoderAccelerated(vision_cfg)
+
+        for model in (llm, mtp, vision):
+            assert all(param.is_meta for param in model.parameters())
+            torch_parallelize._materialize_and_load_weights(
+                model,
+                None,
+                "cpu",
+                should_skip_hf_weight_load=False,
+                is_peft_model=False,
+                adapter_path=None,
+                broadcast_from_rank0=False,
+            )
+            bad = [name for name, p in model.named_parameters() if p.is_meta or not torch.isfinite(p).all()]
+            assert not bad, f"{type(model).__name__} left uninitialized parameters: {bad}"
+
+        # LLM: attn_sink == 0, Engram q_weight / k_weight == 1, HyperConnection base == 0 / scale == 1.
+        for layer in llm.model.layers:
+            assert torch.count_nonzero(layer.self_attn.attn_sink) == 0
+            assert torch.count_nonzero(layer.attn_hc.base) == 0
+            assert torch.all(layer.attn_hc.scale == 1)
+        engram0 = llm.model.layers[0].engram
+        assert engram0 is not None
+        assert torch.all(engram0.q_weight == 1)
+        assert torch.all(engram0.k_weight == 1)
+
+        # MTP: draft stage attn_sink == 0.
+        for stage in mtp.model.mtp:
+            assert torch.count_nonzero(stage.self_attn.attn_sink) == 0
+
+        # Vision: span delimiters == 0, RMSNorm weights == 1.
+        assert torch.count_nonzero(vision.image_start) == 0
+        assert torch.count_nonzero(vision.image_end) == 0
+        assert torch.count_nonzero(vision.image_newline) == 0
+        assert torch.all(vision.vision.blocks[0].norm1.weight == 1)

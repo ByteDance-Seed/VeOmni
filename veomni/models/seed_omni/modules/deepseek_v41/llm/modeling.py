@@ -2186,6 +2186,24 @@ class DeepseekV41Backbone(nn.Module):
         return outputs
 
 
+def init_deepseek_v41_module_weights(module: nn.Module, std: float) -> None:
+    """Initialize custom DeepSeek-V4.1 parameters skipped by ``PreTrainedModel._init_weights``."""
+    if isinstance(module, DeepseekV41HyperConnection):
+        nn.init.normal_(module.fn, mean=0.0, std=std)
+        nn.init.zeros_(module.base)
+        nn.init.ones_(module.scale)
+    elif isinstance(module, DeepseekV41EngramConnection):
+        nn.init.ones_(module.q_weight)
+        nn.init.ones_(module.k_weight)
+    elif isinstance(module, DeepseekV41Attention):
+        nn.init.zeros_(module.attn_sink)
+    elif isinstance(module, DeepseekV41TopKRouter):
+        nn.init.normal_(module.weight, mean=0.0, std=std)
+    elif isinstance(module, DeepseekV4Experts) and not getattr(module, "experts_are_quantized", False):
+        nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
+        nn.init.normal_(module.down_proj, mean=0.0, std=std)
+
+
 class DeepseekV41Llm(PretrainedOmniModule):
     """``deepseek_v41_llm`` -- the CED backbone as an OmniModule."""
 
@@ -2226,16 +2244,7 @@ class DeepseekV41Llm(PretrainedOmniModule):
         if getattr(module, "is_quantized", False):
             return
         super()._init_weights(module)
-        std = self.config.initializer_range
-        if isinstance(module, DeepseekV41HyperConnection):
-            nn.init.normal_(module.fn, mean=0.0, std=std)
-            nn.init.zeros_(module.base)
-            nn.init.ones_(module.scale)
-        elif isinstance(module, DeepseekV41TopKRouter):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-        elif isinstance(module, DeepseekV4Experts) and not getattr(module, "experts_are_quantized", False):
-            nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
-            nn.init.normal_(module.down_proj, mean=0.0, std=std)
+        init_deepseek_v41_module_weights(module, self.config.initializer_range)
 
     def get_input_embeddings(self) -> nn.Module:
         raise NotImplementedError(
@@ -2346,6 +2355,7 @@ __all__ = [
     "expert_quant_dtype",
     "identity_pre_mix",
     "indexer_kl_terms",
+    "init_deepseek_v41_module_weights",
     "is_quantized",
     "linear_quant_dtype",
     "main_window_indices",

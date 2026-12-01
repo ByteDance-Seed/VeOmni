@@ -37,13 +37,11 @@ from ......ops.kernels.dsa.sparse_mqa_target import sparse_attn_tilelang
 from ......utils.device import get_gpu_compute_capability
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import (
-    DeepseekV4Experts,
     DeepseekV4RMSNorm,
     DeepseekV41Attention,
     DeepseekV41HyperConnection,
     DeepseekV41RotaryEmbedding,
     DeepseekV41SparseMoeBlock,
-    DeepseekV41TopKRouter,
     DSparkConfidenceHead,
     DSparkMarkovHead,
     SequenceShard,
@@ -52,6 +50,7 @@ from ..llm.modeling import (
     dispatch_linear,
     expand_to_streams,
     identity_pre_mix,
+    init_deepseek_v41_module_weights,
     linear_quant_dtype,
     main_window_indices,
     make_linear,
@@ -334,16 +333,7 @@ class DeepseekV41Mtp(PretrainedOmniModule):
         if getattr(module, "is_quantized", False):
             return
         super()._init_weights(module)
-        std = self.config.initializer_range
-        if isinstance(module, DeepseekV41HyperConnection):
-            nn.init.normal_(module.fn, mean=0.0, std=std)
-            nn.init.zeros_(module.base)
-            nn.init.ones_(module.scale)
-        elif isinstance(module, DeepseekV41TopKRouter):
-            nn.init.normal_(module.weight, mean=0.0, std=std)
-        elif isinstance(module, DeepseekV4Experts) and not getattr(module, "experts_are_quantized", False):
-            nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
-            nn.init.normal_(module.down_proj, mean=0.0, std=std)
+        init_deepseek_v41_module_weights(module, self.config.initializer_range)
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs) -> None:
         checkpoint_kwargs = dict(gradient_checkpointing_kwargs or {})
