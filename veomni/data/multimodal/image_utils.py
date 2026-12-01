@@ -17,7 +17,7 @@ import io
 import math
 import os
 from io import BytesIO
-from typing import ByteString, List, Union
+from typing import Any, ByteString, Dict, List, Union
 
 import numpy as np
 import requests
@@ -30,6 +30,7 @@ ImageInput = Union[
     np.ndarray,
     ByteString,
     str,
+    Dict[str, Any],
 ]
 
 
@@ -107,12 +108,34 @@ def load_image_from_bytes(image: bytes, **kwargs):
 
 
 def load_image(image: ImageInput, **kwargs):
+    """Load an image into an RGB ``PIL.Image.Image``.
+
+    Accepts ``str`` (path/URL), raw encoded ``bytes``/``bytearray``,
+    ``PIL.Image.Image``, or a ``datasets``-style dict: ``path`` first (falling
+    back to ``bytes`` when it is an unavailable basename), then ``bytes``, then
+    ``image`` for dicts holding only a decoded ``PIL.Image.Image``.
+    """
     if isinstance(image, str):
         return load_image_from_path(image, **kwargs)
-    elif isinstance(image, bytes):
+    elif isinstance(image, (bytes, bytearray)):
         return load_image_from_bytes(image, **kwargs)
+    elif isinstance(image, Image.Image):
+        return image.convert("RGB")
+    elif isinstance(image, dict):
+        if isinstance(image.get("path"), str) and image["path"]:
+            try:
+                return load_image_from_path(image["path"], **kwargs)
+            except FileNotFoundError:
+                # `datasets` stores only a basename in "path" for embedded images.
+                if image.get("bytes") is None:
+                    raise
+        if image.get("bytes") is not None:
+            return load_image_from_bytes(image["bytes"], **kwargs)
+        if isinstance(image.get("image"), Image.Image):
+            return image["image"].convert("RGB")
+        raise ValueError(f"Unsupported image dict, expected 'path'/'bytes'/'image' keys, got: {sorted(image.keys())}")
     else:
-        raise NotImplementedError
+        raise NotImplementedError(f"Unsupported image type: {type(image)}")
 
 
 def fetch_images(images: List[ImageInput], **kwargs):
