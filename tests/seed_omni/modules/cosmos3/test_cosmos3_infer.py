@@ -105,6 +105,54 @@ def test_denormalize_inverts_the_encode_affine():
     torch.testing.assert_close(denormalized[0], raw)
 
 
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator")))],
+)
+def test_real_vae_decode_preserves_video_shape_and_metadata(device):
+    target = torch.device("cpu") if device == "cpu" else _accelerator_device()
+    vae = (
+        Cosmos3Vae(
+            Cosmos3VaeConfig(
+                vae_config={
+                    "base_dim": 4,
+                    "decoder_base_dim": 4,
+                    "z_dim": 2,
+                    "dim_mult": [1, 2, 2],
+                    "num_res_blocks": 1,
+                    "temperal_downsample": [True, False],
+                    "scale_factor_spatial": 4,
+                    "scale_factor_temporal": 2,
+                    "latents_mean": [0.0, 0.0],
+                    "latents_std": [1.0, 1.0],
+                }
+            )
+        )
+        .eval()
+        .to(target)
+    )
+    shape = video_latent_shape(
+        num_frames=5,
+        height=16,
+        width=16,
+        latent_channels=2,
+        spatial_scale=vae.vae.spatial_compression_ratio,
+        temporal_scale=vae.vae.config.scale_factor_temporal,
+        latent_patch_size=1,
+    )
+    # Keep the latent on CPU so the accelerator case exercises the decoder handoff.
+    latent = torch.zeros(shape, device="cpu")
+    with torch.inference_mode():
+        result = vae.decode_generated(generated_latent=latent, video_fps=24)
+    video = result["generated"]
+    assert video["value"].shape == (5, 3, 16, 16)
+    assert video["value"].dtype == torch.uint8
+    assert video["value"].device == target
+    metadata = video["meta"][VIDEO_METADATA_KEY]
+    assert metadata.total_num_frames == 5 and metadata.fps == 24
+    assert metadata.duration == pytest.approx(5 / 24)
+
+
 def _run_t2v_graph(mot_dtype, connector_dtype, mot_device="cpu"):
     torch.manual_seed(0)
     text = Cosmos3TextEncoder(Cosmos3TextEncoderConfig(vocab_size=32, hidden_size=64, generation_marker_ids=[1, 2]))
