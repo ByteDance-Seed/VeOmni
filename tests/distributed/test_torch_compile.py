@@ -1285,9 +1285,9 @@ def test_native_mxfp8_inductor_linear():
 
     require_nvidia_cuda("torchao", min_cc=100)
     torch.manual_seed(73)
-    model = nn.Sequential(_MXFP8Block("linear", emulated=False)).cuda()
+    model = nn.Sequential(_MXFP8Block("linear", emulated=False)).to(get_device_type())
     model._no_split_modules = ["_MXFP8Block"]
-    x, dy = torch.randn(2, 33, 64, device="cuda", dtype=torch.bfloat16).unbind()
+    x, dy = torch.randn(2, 33, 64, device=get_device_type(), dtype=torch.bfloat16).unbind()
     expected = _mxfp8_training_result(model, x, dy)
 
     assert compile_decoder_blocks(model, CompileConfig(backend="inductor", fullgraph=True)) == 1
@@ -1306,10 +1306,10 @@ def test_mxfp8_gated_inductor_down_gradient(emulated):
 
     require_nvidia_cuda("torchao", min_cc=100)
     torch.manual_seed(73)
-    model = _MXFP8Block("gated_mlp", emulated).cuda()
+    model = _MXFP8Block("gated_mlp", emulated).to(get_device_type())
     for proj in (model.gate_proj, model.up_proj, model.down_proj):
         proj.bias = None
-    x, dy = torch.randn(2, 33, 64, device="cuda", dtype=torch.bfloat16).unbind()
+    x, dy = torch.randn(2, 33, 64, device=get_device_type(), dtype=torch.bfloat16).unbind()
     expected = _mxfp8_training_result(model, x, dy)["down_proj.weight"]
     # VeOmni rejects this combination before compilation; deliberately bypass that check.
     model.compile(backend="inductor", fullgraph=True)
