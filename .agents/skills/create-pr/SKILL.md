@@ -27,7 +27,7 @@ Inspect `git diff origin/<base>...HEAD` and `git log origin/<base>..HEAD --oneli
 
 ## Step 3: Review Gate & Draft File
 
-1. **Run `/veomni-review`** over `origin/<base>...HEAD` (per its applicability table). Stop and wait for the user if the verdict is `risky`.
+1. **Run `/veomni-review`** over `origin/<base>...HEAD` (per its applicability table). Stop and wait for the user if the verdict is `block`.
 2. **Read `.github/PULL_REQUEST_TEMPLATE.md`** directly (never from memory) and fill every section — especially `### Test`.
 3. Write draft to `.pr-drafts/<pr-number>.md` (existing PR) or `.pr-drafts/<branch-name>.md` (new PR; rename after creation). Format: line 1 = PR title, line 2 = blank, line 3+ = body. Tell the user the draft path.
 

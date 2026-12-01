@@ -12,7 +12,7 @@ Cross-cutting invariants checked before every code change. Keep entries concise 
 
 ## Distributed Training (FSDP2, SP, EP, DDP)
 
-VeOmni uses **FSDP2 exclusively**. Entry points: `veomni/distributed/parallel_state.py`, `veomni/distributed/torch_parallelize.py`, `veomni/distributed/parallel_plan.py`.
+VeOmni uses **FSDP2** (and **DDP**; no FSDP1). Entry points: `veomni/distributed/parallel_state.py`, `veomni/distributed/torch_parallelize.py`, `veomni/distributed/parallel_plan.py`.
 
 6. **FSDP2 & device mesh**: `init_parallel_state_from_config()` builds a global `DeviceMesh` (`pp`, `dp_replicate`, `dp_shard`, `cp`, `ulysses`, `tp` — only `dp_shard` is always present; other dims are omitted when size is 1, so indexing an omitted dim fails) plus ExtraParallel `[para × para_fsdp]` submeshes. `parallelize_model_fsdp2()` shards transformer blocks then root on `fsdp_mesh` (which fuses with SP as `dp_shard_sp`), except when `extra_parallel_only=True`, which returns before wrapping blocks/root so unnamed params stay whole without FSDP storage savings.
 7. **Local `ParallelState` scoping**: Never store a `ParallelState` object on a runtime — resolve by name (`VeOmniModelRuntime.parallel_state`). Build scope lives inside `VeOmniModelRuntime.__init__`; run-time trainer ops wrap forward/postforward/backward per op in `use_parallel_state(...)`. `sequence_parallel/comm.py` has no group globals. See `.agents/knowledge/topics/distributed.md` and `docs/design/local_parallel_state.md`.

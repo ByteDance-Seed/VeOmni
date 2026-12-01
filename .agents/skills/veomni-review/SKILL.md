@@ -1,6 +1,6 @@
 ---
 name: veomni-review
-description: "Pre-PR code review gate. Run before opening a pull request, and again before pushing a substantive update to an open one — not per commit. Required when the PR's branch diff touches Python under veomni/, tasks/ or tests/, or CI workflows, pyproject.toml, uv.lock, docker/ or configs/. Docs, comments and .agents/-only changes use the self-check below. Launches a read-only subagent that checks quality, consistency, anti-bloat, and constraint violations, returning safe/needs-attention/risky."
+description: "Pre-PR code review gate. Run before opening a pull request, and again before pushing a substantive update to an open one — not per commit. Runs a read-only subagent over runtime, CI, dependency, or multi-file changes to check quality, consistency, anti-bloat, and constraint violations, returning pass/fix/block. Docs, comments, .agents/-only, and small isolated config/test edits use a lightweight self-check."
 ---
 
 ## When This Gate Applies
@@ -9,9 +9,8 @@ description: "Pre-PR code review gate. Run before opening a pull request, and ag
 
 | Branch diff touches | Review |
 |---|---|
-| Python under `veomni/`, `tasks/`, `tests/` | Required (subagent) |
-| `.github/workflows/`, `pyproject.toml`, `uv.lock`, `docker/`, `configs/` | Required (subagent) |
-| Docs, comments, or `.agents/` only | Skip subagent — self-check repo paths, config keys, and versions |
+| Core runtime (`veomni/`, `tasks/`), CI (`.github/workflows/`, `scripts/ci/`), dependencies (`pyproject.toml`, `uv.lock`), `docker/`, or multi-file / uncertain-risk changes | Required (subagent) |
+| Docs, comments, `.agents/` only, or small isolated `configs/` / `tests/` edits with clear scope | Skip subagent — self-check repo paths, config keys, versions, and CI test wiring |
 | Clean, exact revert or reapplication of a previously approved diff (no extra edits or conflict resolutions) | Skip |
 
 State explicitly which branch of the table applied.
@@ -25,9 +24,9 @@ State explicitly which branch of the table applied.
    If uncommitted work is also part of the review, inspect `git diff HEAD` and read untracked files from `git status --short` separately (do **not** run `git add -N .`, which mutates the real git index and can cause a later `git commit -a` to commit untracked files).
 2. Launch a read-only review subagent with the prompt below. Give it only the diff command and `.agents/knowledge/constraints.md` — **not** your own reasoning (avoids confirmation bias).
 3. Act on the verdict:
-   - **`safe`**: open or update the PR.
-   - **`needs-attention`**: fix listed findings (including deleting any flagged defensive bloat), then proceed.
-   - **`risky`**: report findings to the user and wait — do **not** open/push the PR.
+   - **`pass`**: open or update the PR.
+   - **`fix`**: clear local bug, constraint violation, or defensive bloat with an unambiguous fix — fix listed findings (including deleting flagged bloat), then proceed.
+   - **`block`**: architectural ambiguity, breaking change, or unverified distributed/numerical risk — report findings to the user and wait (do **not** open/push the PR).
 4. Run `make quality` before pushing.
 
 ## Subagent Prompt
@@ -49,7 +48,7 @@ You are a code reviewer for VeOmni, a distributed multi-modality training framew
 - Does the change depend on downstream code to silently clean up?
 
 ### 2. Anti-Bloat & Proportionality (CRITICAL)
-Flag speculative defensive scaffolding or synthetic unit tests for scenarios outside VeOmni's runtime contract as `needs-attention` and recommend **deleting** them (never promote them into `.agents/knowledge/`):
+Flag speculative defensive scaffolding or synthetic unit tests for scenarios outside VeOmni's runtime contract as `fix` and recommend **deleting** them (never promote them into `.agents/knowledge/`):
 - Thread locks, `asyncio`/thread-ID ownership checks, or epoch tokens on synchronous single-threaded-per-rank trainer/model/callback/op state.
 - Cross-rank SHA-256 digests, pickle checks, or preflight `all_gather`/`all_reduce` collectives defending against SP/DP ranks disagreeing on config or shared batch metadata.
 - Tensor-cloning guards checking whether trusted internal hooks (`metadata_collate_func`, callbacks) mutated inputs, or wrappers guarding against user keys colliding with private `_veomni_*` keys.
@@ -67,11 +66,15 @@ Flag speculative defensive scaffolding or synthetic unit tests for scenarios out
 - PR title matches `[{modules}] {type}: {description}` (`.github/workflows/check_pr_title.yml`); all comments/docstrings in English; `make quality` passes.
 - HF-derived `veomni/models/transformers/*/modeling_*.py` preserve `# Upstream-Module:` / `# Base-Transformers-Version:` headers, instance-local `VeomniOp`, and multi-backend safety.
 - Tests: extends an existing CI-enumerated test, sits in a wholesale dir (`tests/{ci,arguments,data,checkpoints,ops,models,seed_omni}/`, plus `tests/parallel/context_parallel/` on GPU), or is added to `scripts/ci/accelerator/suites/{gpu,npu}.json` (`.agents/knowledge/testing.md`).
-- Docs: update user-facing `docs/` only when user-facing usage, CLI/YAML config, or public APIs change (if a new page is added under `docs/`, wire it into a `docs/index.md` toctree so `make -C docs html SPHINXOPTS=-W` passes). Do **not** demand per-PR internal design essays, migration logs, or brittle `#L<line>` anchors — keep internal rationale in code docstrings and PR descriptions. When docs change, run `python3 scripts/ci/docs/check_doc_task_paths.py` and `make check-agent-docs`.
+- Docs: keep `docs/` untouched by default — only expect `docs/` edits when the user asked or public CLI/YAML/API contracts changed (if a new page is added under `docs/`, wire it into a `docs/index.md` toctree so `make -C docs html SPHINXOPTS=-W` passes). Flag unnecessary per-PR internal design essays, migration logs, or brittle `#L<line>` anchors as `fix` (keep internal rationale in docstrings and PR descriptions). When docs change, run `python3 scripts/ci/docs/check_doc_task_paths.py` and `make check-agent-docs`.
 
 ## Output
-### Verdict: safe / needs-attention / risky
-### Findings (for needs-attention or risky)
+### Verdict: pass / fix / block
+- `pass`: no blocking or actionable issues
+- `fix`: clear local bug, constraint violation, or bloat the author/agent should fix before pushing
+- `block`: architectural ambiguity, breaking change, or unverified high-risk change requiring human decision
+
+### Findings (for fix or block)
 For each issue:
 - **File**: path:line
 - **Concern**: what could go wrong (or why it is unnecessary bloat)

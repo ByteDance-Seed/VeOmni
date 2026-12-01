@@ -25,7 +25,7 @@ VeOmni ships a lightweight, skill-based workflow for AI coding agents following 
 ```text
 each commit    -> make quality + focused verification
 before opening or substantively updating a PR
-               -> /veomni-review -> safe / needs-attention (fix first) / risky (report & wait)
+               -> /veomni-review -> pass / fix (fix first) / block (report & wait)
 ```
 
 Additional gates:

@@ -12,7 +12,7 @@ veomni/
 │   ├── multimodal/     Vision/audio/video preprocessing and chat templates
 │   ├── diffusion/      Diffusion model data loading
 │   └── seed_omni/      SeedOmni preprocessing, transform, and collator
-├── distributed/        Parallelism strategies (FSDP2 only)
+├── distributed/        Parallelism strategies (FSDP2, DDP, SP, CP, EP)
 │   ├── parallel_state.py    init_parallel_state_from_config(), ParallelState, mesh setup
 │   ├── torch_parallelize.py build_parallelize_model(), parallelize_model_{fsdp2,ddp}()
 │   ├── parallel_plan.py     ParallelPlan for ExtraParallel (EP, embedding, PLE)
