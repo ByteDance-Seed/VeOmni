@@ -620,43 +620,58 @@ def test_sft_jsonl_preprocess():
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["https://host/a.mp4"]}
 
 
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param("accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))),
+    ]
+)
+def precision_device(request):
+    return torch.device("cpu") if request.param == "cpu" else _accelerator_device()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_timestep_frequencies_survive_dtype_round_trip(dtype):
-    reference = TimestepEmbedder(32)
-    cast = TimestepEmbedder(32).to(dtype=dtype)
+def test_timestep_frequencies_survive_dtype_round_trip(dtype, precision_device):
+    reference = TimestepEmbedder(32).to(device=precision_device)
+    cast = TimestepEmbedder(32).to(device=precision_device, dtype=dtype)
     assert cast._timestep_frequencies.dtype == torch.float32
+    assert cast._timestep_frequencies.device == precision_device
     cast.float()
     # Reload identical weights to isolate the non-persistent frequency buffer.
     cast.load_state_dict(reference.state_dict())
     assert cast._timestep_frequencies.dtype == torch.float32
     torch.testing.assert_close(cast._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
-    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999])
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999], device=precision_device)
     torch.testing.assert_close(cast(timesteps), reference(timesteps), rtol=0, atol=0)
     assert "_timestep_frequencies" not in cast.state_dict()
 
 
 @pytest.mark.parametrize("init_device", ["cpu", "meta"])
-def test_timestep_frequencies_survive_materialization(init_device):
-    reference = TimestepEmbedder(32)
+def test_timestep_frequencies_survive_materialization(init_device, precision_device):
+    reference = TimestepEmbedder(32).to(device=precision_device)
     with torch.device(init_device):
         materialized = TimestepEmbedder(32).to(dtype=torch.bfloat16)
     assert materialized._timestep_frequencies.device.type == init_device
-    materialized.to_empty(device="cpu").float()
+    materialized.to_empty(device=precision_device).float()
     materialized.load_state_dict(reference.state_dict())
     assert materialized._timestep_frequencies.dtype == torch.float32
+    assert materialized._timestep_frequencies.device == precision_device
     torch.testing.assert_close(materialized._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
-    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999])
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999], device=precision_device)
     torch.testing.assert_close(materialized(timesteps), reference(timesteps), rtol=0, atol=0)
 
 
-def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast():
+def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast(precision_device):
     """``.to(bfloat16)`` must not quantize the RoPE table. Generation ids sit near 16000."""
-    reference = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
-    cast = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(dtype=torch.bfloat16)
+    reference = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(device=precision_device)
+    cast = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(
+        device=precision_device, dtype=torch.bfloat16
+    )
     assert cast.inv_freq.dtype == torch.float32
+    assert cast.inv_freq.device == precision_device
     torch.testing.assert_close(cast.inv_freq, reference.inv_freq)
 
-    position_ids = torch.tensor([[16000.0], [0.0], [1.0]])
+    position_ids = torch.tensor([[16000.0], [0.0], [1.0]], device=precision_device)
     reference_cos, reference_sin = reference(position_ids)
     cast_cos, cast_sin = cast(position_ids)
     torch.testing.assert_close(cast_cos, reference_cos)
@@ -664,8 +679,9 @@ def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast():
 
     with torch.device("meta"):
         meta = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
-    materialized = meta.to_empty(device="cpu").to(dtype=torch.bfloat16)
+    materialized = meta.to_empty(device=precision_device).to(dtype=torch.bfloat16)
     assert materialized.inv_freq.dtype == torch.float32
+    assert materialized.inv_freq.device == precision_device
     torch.testing.assert_close(materialized.inv_freq, reference.inv_freq)
 
 
