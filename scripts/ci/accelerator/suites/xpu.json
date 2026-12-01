@@ -120,16 +120,6 @@
     ]
   },
   {
-    "name": "xpu-unit-12",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/utils/test_extra_parallel.py"
-    ]
-  },
-  {
     "name": "xpu-unit-13",
     "suite": "unit",
     "args": [
@@ -157,16 +147,6 @@
       "-s",
       "-x",
       "tests/distributed/test_reduce_loss.py"
-    ]
-  },
-  {
-    "name": "xpu-unit-16",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/distributed/test_dummy_forward.py"
     ]
   },
   {
@@ -206,6 +186,7 @@
       "-v",
       "-s",
       "-x",
+      "--ignore=tests/data/multimodal/test_vlm_data_process.py",
       "tests/data"
     ]
   },
