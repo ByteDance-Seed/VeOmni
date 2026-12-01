@@ -152,7 +152,7 @@ jobs:
           uv sync --frozen --extra gpu --extra float8 --group dev
       - name: Run the torchao float8 tests
         run: |
-          uv run --frozen pytest -q tests/models/test_float8_training.py
+          uv run --no-sync pytest -q tests/models/test_float8_training.py
       - name: Run the torchao projection tests
         shell: bash
         run: |
@@ -163,7 +163,7 @@ jobs:
             tests/models/test_qat_fsdp.py
             tests/distributed/test_torch_compile.py::test_mxfp8_aot_eager_training
           )
-          uv run --frozen pytest -q "${files[@]}"
+          uv run --no-sync pytest -q "${files[@]}"
 
   mxfp8_native:
     if: github.repository_owner == 'ByteDance-Seed' && vars.MXFP8_SM100_RUNNER_LABEL != ''
