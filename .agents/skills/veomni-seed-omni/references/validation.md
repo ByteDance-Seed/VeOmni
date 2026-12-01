@@ -2,28 +2,7 @@
 
 Run the checks matching your change before committing or opening a PR.
 
-## 1. Mechanical Preflight (CPU-Only)
-
-```bash
-python .agents/skills/veomni-seed-omni/scripts/preflight.py \
-    --configs configs/seed_omni/<Family>/<variant> \
-    --docs docs/seed_omni/models/<family>.md \
-    --tests tests/seed_omni/modules/<family> \
-    --converters veomni/models/seed_omni/modules/<family>
-```
-
-Verifies:
-- Every launcher YAML parses via `parse_omni_args(OmniArguments)`.
-- Referenced `configs/...` paths exist.
-- Every `TrainingGraph` / `GenerationGraph` builds cleanly and every node module
-  is loaded by the launcher's `modules` YAML.
-- Every `load_state_dict` in `convert*.py` passes `assign=True`.
-- Test files contain no `state_dict().grad` or `inspect.getsource` assertions
-  (and flags file-wide CPU `launch_plan` alongside accelerator-gated code).
-- Doc `#L<line>` anchors point to existing files and in-range lines.
-- Repo CI scanners (`check_device_api_usage.py`, `check_agent_doc_paths.py`).
-
-## 2. Targeted & Suite Tests
+## 1. Targeted & Suite Tests
 
 ```bash
 pytest tests/seed_omni/<target_test>.py -q
@@ -51,26 +30,34 @@ pytest tests/seed_omni -q
   - Decode/CE tests must run every selectable backend (`eager`, `chunk_loss`,
     `liger_kernel`) on realistic `[1, T, H]` shapes with head bias if present.
 
-## 3. Runtime & End-to-End Checks
+## 2. Config, Runtime & End-to-End Checks
 
+- **Configs & graphs**: parse every new or edited launcher YAML via
+  `parse_omni_args(OmniArguments)`, confirm all referenced `configs/` paths
+  exist, and verify every `TrainingGraph` / `GenerationGraph` builds cleanly
+  with all node modules loaded by its paired `modules.yaml`.
 - **Checkpoints**: reload via `OmniModel.from_pretrained`, run `OmniHFLayout`
-  round-trip (`save_hf_source_checkpoint`), and verify routed buckets load into
-  their real destination objects.
+  round-trip (`save_hf_source_checkpoint`), confirm converter `load_state_dict`
+  calls pass `assign=True`, and verify routed buckets load into their real
+  destination objects.
 - **Training & resume**: run a short train + DCP resume smoke test with
   `train.dyn_bsz: true` when touching preprocessors, hooks, or parallel plans.
 - **Inference**: test eager and/or FSDP inference for each supported `infer_type`.
 - **Docs**: execute every documented CLI command once, link files/symbols
-  instead of `#L` lines, and verify the Sphinx build passes with `-W` if docs
-  changed:
+  instead of fragile `#L<line>` anchors, and verify the Sphinx build passes
+  with `-W` if docs changed:
 
   ```bash
   sphinx-build -W -b html docs docs/_build/html
   ```
 
-## 4. Style, CI Gates & Pre-PR Review
+## 3. Style, CI Gates & Pre-PR Review
 
 ```bash
 make quality
+python3 tests/special_sanity/check_device_api_usage.py -d veomni
+python3 tests/special_sanity/check_device_api_usage.py -d tasks
+python3 tests/special_sanity/check_device_api_usage.py -d tests
 python3 scripts/ci/docs/check_doc_task_paths.py
 python3 scripts/ci/docs/check_agent_doc_paths.py
 ```

@@ -45,8 +45,9 @@ first checkpoint conversion so `OmniHFLayout` / `load_family_graphs` embed the
 default graphs into the split root.
 
 Check:
-- Run `preflight.py --configs configs/seed_omni/<Family>/<variant>` (parses every
-  launcher through `parse_omni_args`, verifies config paths and graph↔modules).
+- Parse every launcher YAML through `parse_omni_args(OmniArguments)` and verify
+  all referenced `configs/` paths exist and every graph endpoint is loaded by
+  its paired `modules.yaml`.
 - Each `infer_type` pairs with a `modules.yaml` that loads exactly its required
   modules.
 - Explicitly set boolean/mode flags in `model_config` when a recipe must not
@@ -61,8 +62,8 @@ Prefer `OmniHFLayout` when every module is a key-prefix slice; use
 generating assets (`checkpoint-splitting.md`).
 
 Check:
-- Every converter `load_state_dict` passes `assign=True` (run
-  `preflight.py --converters veomni/models/seed_omni/modules/<family>`).
+- Every converter `load_state_dict` passes `assign=True` under
+  `init_empty_weights()`.
 - Override `route()` to reject unexpected unclaimed keys and implement
   `validate_module_state()` for direct-load key/shape checking.
 - Register MoE/custom checkpoint tensor converters on the wrapper so direct
@@ -133,6 +134,6 @@ Check:
   not resolve Hub IDs; verify CLI flag nesting under `--model.*`).
 - Grep every symbol and path mentioned in docs; update `.agents/knowledge/` if
   any shared contract changed.
-- Run `preflight.py` across configs, docs, tests, and converters, then run
-  `references/validation.md` checks (`pytest tests/seed_omni -q`, `make quality`,
-  Sphinx `-W` docs build, and `/veomni-review`).
+- Run `references/validation.md` checks (`pytest tests/seed_omni -q`,
+  `make quality`, device-API & doc-path scanners, Sphinx `-W` docs build, and
+  `/veomni-review`).

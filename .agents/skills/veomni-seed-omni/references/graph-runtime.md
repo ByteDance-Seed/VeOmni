@@ -79,8 +79,8 @@ model:
   `collect_thinker_states: false`) in every recipe that must not inherit them.
 - **Verify step budgets**: ensure `save_steps` and `max_steps` are reachable and
   that offline-embedding configs do not silently truncate dataset passes.
-- Validate launchers, referenced paths, and graph↔modules coherence with
-  `.agents/skills/veomni-seed-omni/scripts/preflight.py --configs ...`.
+- Verify every launcher parses cleanly through `parse_omni_args(OmniArguments)`
+  and that all referenced `configs/` paths and graph endpoints resolve.
 
 ## Graphs In Checkpoints
 

@@ -37,5 +37,4 @@ Trust these files in priority order before editing SeedOmni.
 
 - `references/new-model-playbook.md` — end-to-end checklist for adding a new model family.
 - `references/*.md` — domain contracts (data flow, modules, graphs, parallelism, checkpoint splitting, validation).
-- `.agents/skills/veomni-seed-omni/scripts/preflight.py` — CPU-only static/structural pre-PR checker.
 - `templates/*.yaml` — config skeletons (compare against live configs before committing).

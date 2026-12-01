@@ -26,20 +26,6 @@ Use this file as a routing entrypoint and load only the references needed for th
 | `OmniHFLayout` and split-checkpoint conversion | `references/checkpoint-splitting.md` |
 | Validation, parity tests, and CI gates | `references/validation.md` |
 
-## Mechanical Preflight
-
-Before running full tests or opening a PR, run the CPU-only static/structural checker:
-
-```bash
-python .agents/skills/veomni-seed-omni/scripts/preflight.py \
-    --configs configs/seed_omni/<Family>/<variant> \
-    --docs docs/seed_omni/models/<family>.md \
-    --tests tests/seed_omni/modules/<family> \
-    --converters veomni/models/seed_omni/modules/<family>
-```
-
-Each flag accepts files or directories. It checks launcher argument parsing, config path existence, graph↔modules coherence, converter `assign=True`, test hygiene, doc `#L` anchor bounds, and the repo's device-API and agent-doc-path scanners. Non-zero exit indicates a failure; `CHECK` lines are manual advisories. See `references/validation.md` for runtime and numerical parity checks.
-
 ## Core Invariants
 
 - Samples use `{"conversation_list": [...]}`. `seedomni_transform` runs ordered CPU preprocessors (`OmniProcessor`) per sample in the Dataset stage; `SeedOmniCollator` groups them into a micro-batch.
