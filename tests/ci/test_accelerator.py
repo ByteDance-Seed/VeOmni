@@ -80,7 +80,7 @@ def test_device_pool_does_not_dispatch_after_failure():
     assert seen == ["bad"]
 
 
-@pytest.mark.parametrize("backend,count", [("cpu", 0), ("cuda", 1), ("npu", 1)])
+@pytest.mark.parametrize("backend,count", [("cpu", 0), ("cuda", 1), ("npu", 1), ("xpu", 1)])
 def test_launch_plan_default_and_sequential_concurrent_peaks(backend, count):
     from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec, RunnerCapabilities, default_plan
 

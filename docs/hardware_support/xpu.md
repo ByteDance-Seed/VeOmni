@@ -27,7 +27,7 @@ Intel GPU runs every op on its `eager` backend: the per-op fields (`rms_norm_imp
 
 ## Launch Training
 
-`train.sh` auto-detects the accelerator in order: `nvidia-smi` → `rocm-smi` → `cnmon` → Intel GPU → NPU. On Intel GPU:
+`train.sh` auto-detects the accelerator in order: `nvidia-smi` → `rocm-smi` → `cnmon` → NPU (`npu-smi` or `/dev/davinci_manager` present) → Intel GPU → NPU fallback. NPU hosts skip the Intel GPU probe, matching the NPU-before-XPU order of `get_device_type()`. On other hosts `train.sh` takes the Intel GPU branch when `torch.xpu.device_count()` is above zero and falls back to the NPU branch if not. On Intel GPU:
 
 - device count comes from `torch.xpu.device_count()`;
 - device visibility is controlled by `ZE_AFFINITY_MASK`, which plays the same role as `CUDA_VISIBLE_DEVICES` on GPU.
