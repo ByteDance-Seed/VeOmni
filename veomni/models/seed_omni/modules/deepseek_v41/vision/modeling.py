@@ -182,7 +182,12 @@ class DeepseekV41VisionAttention(nn.Module):
             k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, group=sp_group)
             v = gather_seq_scatter_heads(v, seq_dim=0, head_dim=1, group=sp_group)
 
-        force_sdpa = self.veomni_attn is not None and self.veomni_attn.impl in ("sdpa", "veomni_sdpa", "eager")
+        force_sdpa = self.veomni_attn is not None and self.veomni_attn.impl in (
+            "sdpa",
+            "veomni_sdpa",
+            "eager",
+            "veomni_eager",
+        )
         if not force_sdpa and USE_FLASH_ATTN_VARLEN:
             out = flash_attn_varlen_func(
                 q.to(torch.bfloat16),

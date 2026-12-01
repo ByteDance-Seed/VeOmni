@@ -190,8 +190,8 @@ def tiny_ngram_config(layer_ids) -> DeepseekV41NgramConfig:
     )
 
 
-def tiny_vision_config() -> DeepseekV41VisionEncoderConfig:
-    return DeepseekV41VisionEncoderConfig(
+def tiny_vision_config(**overrides) -> DeepseekV41VisionEncoderConfig:
+    params = dict(
         num_hidden_layers=1,
         hidden_size=16,
         num_attention_heads=2,
@@ -203,6 +203,8 @@ def tiny_vision_config() -> DeepseekV41VisionEncoderConfig:
         out_hidden_size=HIDDEN,
         ops_implementation={"attn_implementation": "sdpa", "rms_norm_implementation": "eager"},
     )
+    params.update(overrides)
+    return DeepseekV41VisionEncoderConfig(**params)
 
 
 def tiny_text_config() -> DeepseekV41TextEncoderConfig:
@@ -545,6 +547,33 @@ class TestLinearFactoryAndOpsBinding:
         v_block0 = vision.vision.blocks[0]
         assert isinstance(v_block0.attn.veomni_attn, VeomniOp) and v_block0.attn.veomni_attn.impl == "veomni_sdpa"
         assert isinstance(v_block0.norm1.veomni_rms_norm, VeomniOp)
+
+    @pytest.mark.parametrize("attn_impl", ["eager", "veomni_eager"])
+    def test_vision_attention_eager_selection_bypasses_flash_attn(self, monkeypatch, attn_impl):
+        """Explicit ``eager`` (normalized to ``veomni_eager`` under veomni backend) must not route to FlashAttention."""
+        from veomni.models.seed_omni.modules.deepseek_v41.vision import modeling as vision_modeling
+
+        cfg = tiny_vision_config(
+            ops_implementation={"attn_implementation": attn_impl, "rms_norm_implementation": "eager"}
+        )
+        vision = DeepseekV41VisionEncoderAccelerated(cfg)
+        attn = vision.vision.blocks[0].attn
+        assert isinstance(attn.veomni_attn, VeomniOp)
+        assert attn.veomni_attn.impl == "veomni_eager"
+
+        def _forbid_flash(*args, **kwargs):
+            raise AssertionError("flash_attn_varlen_func should not be called when eager/veomni_eager is selected")
+
+        monkeypatch.setattr(vision_modeling, "USE_FLASH_ATTN_VARLEN", True)
+        monkeypatch.setattr(vision_modeling, "flash_attn_varlen_func", _forbid_flash, raising=False)
+
+        x = torch.randn(4, cfg.hidden_size)
+        cos = torch.ones(4, 1, attn.head_dim // 2)
+        sin = torch.zeros(4, 1, attn.head_dim // 2)
+        cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+        out = attn(x, cos, sin, cu_seqlens, max_seqlen=4)
+        assert out.shape == x.shape
+        assert out.dtype == x.dtype
 
 
 class TestNgramPackingAndCP:
