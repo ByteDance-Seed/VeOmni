@@ -145,16 +145,12 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
     cc = get_gpu_compute_capability()
     if ("mxfp8", False) in configs and (torch.version.hip is not None or cc < NVIDIA_SM100_PLUS.min_cc):
         raise RuntimeError("Native MXFP8 (dtype='mxfp8', emulated=False) requires an NVIDIA CUDA SM100+ device.")
-    if not IS_CUDA_AVAILABLE:
-        return
-
-    if ("fp8", False) in configs:
-        if torch.version.hip or cc < 89:
-            raise RuntimeError(
-                "torchao native float8 (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer "
-                "device; this host cannot run native float8 GEMMs."
-            )
-    if cc < 80:
+    if ("fp8", False) in configs and (torch.version.hip is not None or cc < 89):
+        raise RuntimeError(
+            "torchao native float8 (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer "
+            "device; this host cannot run native float8 GEMMs."
+        )
+    if IS_CUDA_AVAILABLE and cc < 80:
         raise RuntimeError(
             "torchao low-precision rows require a CUDA device with native BF16 support (SM80 or newer); "
             "this host reports an older compute capability."

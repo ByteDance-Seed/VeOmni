@@ -100,18 +100,12 @@ def test_native_fp8_requires_nvidia_sm89(monkeypatch, field):
     )
     fp8_emulated = OpsSelection(name="torchao", kwargs={"dtype": "fp8", "emulated": True})
 
-    # SM80 rejects native FP8 (top-level and chained overrides) but permits emulated FP8.
-    _device(monkeypatch, cuda=True, capability=80)
-    with pytest.raises(RuntimeError, match="SM89"):
-        reject_qat_without_native_bf16(_model(**{field: fp8}))
-    with pytest.raises(RuntimeError, match="SM89"):
-        reject_qat_without_native_bf16(_model(**{field: fp8_chained}))
-    reject_qat_without_native_bf16(_model(**{field: fp8_emulated}))
-
-    # ROCm rejects native FP8 even with capability >= 89.
-    _device(monkeypatch, cuda=True, capability=90, hip="6.0")
-    with pytest.raises(RuntimeError, match="SM89"):
-        reject_qat_without_native_bf16(_model(**{field: fp8}))
+    for cuda, capability, hip in [(True, 80, None), (True, 90, "6.0"), (False, 0, None)]:
+        _device(monkeypatch, cuda=cuda, capability=capability, hip=hip)
+        for selection in (fp8, fp8_chained):
+            with pytest.raises(RuntimeError, match="SM89"):
+                reject_qat_without_native_bf16(_model(**{field: selection}))
+        reject_qat_without_native_bf16(_model(**{field: fp8_emulated}))
 
     # NVIDIA SM89+ permits native FP8.
     _device(monkeypatch, cuda=True, capability=89)
