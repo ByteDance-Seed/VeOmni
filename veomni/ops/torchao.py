@@ -277,7 +277,9 @@ def _quantize_mxfp8(tensor: Tensor, emulated: bool) -> Tensor:
 def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
     """Quantize the transpose in whole 32-token blocks, zero-filling the final block."""
     padding = (-rows.shape[0]) % MXFP8_BLOCK_SIZE
-    if padding:
+    # A symbolic pad width can be zero at runtime. Branching on its value
+    # specializes the compiled backward separately for aligned and ragged batches.
+    if isinstance(padding, torch.SymInt) or padding:
         rows = F.pad(rows, (0, 0, 0, padding))
     return _quantize_mxfp8(rows.t(), emulated)
 

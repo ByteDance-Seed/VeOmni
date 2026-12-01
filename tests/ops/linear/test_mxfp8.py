@@ -136,17 +136,19 @@ def test_mxfp8_aot_autograd_matches_eager(monkeypatch):
 
     # The first compiled call must also pass the package-version check.
     monkeypatch.setattr(torchao_ops, "_CHECKED_MXFP8_DEVICES", set())
-    compiled = torch.compile(torchao_mxfp8_linear, backend="aot_eager", fullgraph=True)
-    x = torch.randn(17, 64, dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.randn(128, 64, requires_grad=True)
-    expected_x, expected_w = x.detach().clone().requires_grad_(), weight.detach().clone().requires_grad_()
-    output = compiled(x, weight, emulated=True)
-    expected = torchao_mxfp8_linear(expected_x, expected_w, emulated=True)
-    dy = torch.randn_like(output)
-    output.backward(dy)
-    expected.backward(dy)
-    for actual, reference in ((output, expected), (x.grad, expected_x.grad), (weight.grad, expected_w.grad)):
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    compiled = torch.compile(torchao_mxfp8_linear, backend="aot_eager", fullgraph=True, dynamic=True)
+    # Aligned and ragged token counts must reuse the symbolic training graph.
+    for tokens, stance in ((65, "default"), (64, "fail_on_recompile")):
+        x = torch.randn(tokens, 64, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.randn(128, 64, requires_grad=True)
+        dy = torch.randn(tokens, 128, dtype=torch.bfloat16)
+        with torch.compiler.set_stance(stance):
+            output = compiled(x, weight, emulated=True)
+            grads = torch.autograd.grad(output, (x, weight), dy)
+        expected = torchao_mxfp8_linear(x, weight, emulated=True)
+        expected_grads = torch.autograd.grad(expected, (x, weight), dy)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        torch.testing.assert_close(grads, expected_grads, rtol=0, atol=0)
 
 
 def test_mxfp8_rejects_unsupported_shapes_and_device():
