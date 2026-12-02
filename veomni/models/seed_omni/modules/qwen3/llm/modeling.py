@@ -36,74 +36,22 @@ from ...module_modeling_base import PretrainedOmniModule
 from .configuration import Qwen3LlmConfig
 
 
-class Qwen3Llm(BaseMixin, TrainingModuleMixin, MetricMeterMixin, SimpleArGenerationMixin, PretrainedOmniModule):
-    """Qwen3 backbone (no wte, no lm_head).
+class Qwen3LlmHooks(TrainingModuleMixin):
+    """Packed-carrier training hooks shared by the dense and MoE Qwen3 backbones.
 
-    Multi-modal inputs are already embedded by the sibling text encoder and live
-    on the ``conversation_list`` items.  :meth:`pre_forward` concatenates every
-    non-dummy item's ``value`` in order into one packed bs=1 sequence.
-
-    ``generate()`` / inference-state reset come from :class:`SimpleArGenerationMixin`
-    — shared verbatim with the Qwen3-MoE backbone (:class:`~...qwen3_moe.llm.modeling.Qwen3MoeLlm`).
-
-    Training-graph hooks (:meth:`pre_forward` / :meth:`post_forward`), the SP
-    slicing they need, and this module's FLOP meter live on the same class: the
-    graph runtime only ever addresses one object per module, and an unused hook
-    is simply never invoked.
+    Both backbones hold a ``language_model`` that takes packed ``inputs_embeds``
+    and return ``hidden_states``, so the conversation walk, the SP slicing and
+    the scatter back onto the carrier are identical. The MoE backbone inherits
+    this mixin instead of duplicating it; only its ``forward`` and the
+    Expert-Parallel plan differ.
     """
 
-    config_class = Qwen3LlmConfig
-    # Hidden states are a plain per-item concatenation of the carrier, so
-    # ``forward_post`` can write this rank's slice back item by item.
-    supports_sp_sharded_handoff = True
-    base_model_prefix = "qwen3_llm"
-    main_input_name = "inputs_embeds"
-    _no_split_modules = Qwen3Model._no_split_modules
-    supports_gradient_checkpointing = Qwen3Model.supports_gradient_checkpointing
-    _supports_flash_attn = Qwen3Model._supports_flash_attn
-    _supports_sdpa = Qwen3Model._supports_sdpa
-    _supports_flex_attn = Qwen3Model._supports_flex_attn
-    _supports_attention_backend = Qwen3Model._supports_attention_backend
-
-    def __init__(self, config: Qwen3LlmConfig):
-        super().__init__(config)
-        self.config = config
-        self.language_model = Qwen3Model._from_config(self.config.text_config)
-        self.language_model.set_input_embeddings(nn.Identity())
-        self._past_key_values: Any = None
-        self._conversation_carrier: Optional[list[list[ConversationItem]]] = None
-        self._pack_inputs_embeds_shape: Optional[torch.Tensor] = None
-        # Active sample's pre-pad packed length. Under SP the output-gather hook
-        # (``forward_sp_post``) narrows the all-gathered (padded) output back to it.
-        self._sp_own_len: Optional[int] = None
-        self.post_init()
-
-    def freeze_model(self) -> None:
-        """Freeze the whole backbone when ``config.freeze`` (bootstrap setups)."""
-        if getattr(self.config, "freeze", False):
-            self.language_model.requires_grad_(False)
-
-    def forward(  # type: ignore[override]
-        self,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values=None,
-        use_cache: Optional[bool] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        outputs = self.language_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-            **kwargs,
-        )
-        return {
-            "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
-        }
+    config: "Qwen3LlmConfig"
+    device: torch.device
+    training: bool
+    _conversation_carrier: Optional[list[list[ConversationItem]]]
+    _pack_inputs_embeds_shape: Optional[torch.Tensor]
+    _sp_own_len: Optional[int]
 
     @pre_forward("forward")
     def forward_pre(
@@ -249,6 +197,76 @@ class Qwen3Llm(BaseMixin, TrainingModuleMixin, MetricMeterMixin, SimpleArGenerat
             hidden_states = hidden_states.squeeze(0)
         scatter_llm_hidden_states(conversation, unflatten(hidden_states, pack_shape))
         return {"conversation_list": conversation}
+
+
+class Qwen3Llm(Qwen3LlmHooks, BaseMixin, MetricMeterMixin, SimpleArGenerationMixin, PretrainedOmniModule):
+    """Qwen3 backbone (no wte, no lm_head).
+
+    Multi-modal inputs are already embedded by the sibling text encoder and live
+    on the ``conversation_list`` items.  :meth:`pre_forward` concatenates every
+    non-dummy item's ``value`` in order into one packed bs=1 sequence.
+
+    ``generate()`` / inference-state reset come from :class:`SimpleArGenerationMixin`
+    — shared verbatim with the Qwen3-MoE backbone (:class:`~...qwen3_moe.llm.modeling.Qwen3MoeLlm`).
+
+    Training-graph hooks (:meth:`pre_forward` / :meth:`post_forward`), the SP
+    slicing they need, and this module's FLOP meter live on the same class: the
+    graph runtime only ever addresses one object per module, and an unused hook
+    is simply never invoked.
+    """
+
+    config_class = Qwen3LlmConfig
+    # Hidden states are a plain per-item concatenation of the carrier, so
+    # ``forward_post`` can write this rank's slice back item by item.
+    supports_sp_sharded_handoff = True
+    base_model_prefix = "qwen3_llm"
+    main_input_name = "inputs_embeds"
+    _no_split_modules = Qwen3Model._no_split_modules
+    supports_gradient_checkpointing = Qwen3Model.supports_gradient_checkpointing
+    _supports_flash_attn = Qwen3Model._supports_flash_attn
+    _supports_sdpa = Qwen3Model._supports_sdpa
+    _supports_flex_attn = Qwen3Model._supports_flex_attn
+    _supports_attention_backend = Qwen3Model._supports_attention_backend
+
+    def __init__(self, config: Qwen3LlmConfig):
+        super().__init__(config)
+        self.config = config
+        self.language_model = Qwen3Model._from_config(self.config.text_config)
+        self.language_model.set_input_embeddings(nn.Identity())
+        self._past_key_values: Any = None
+        self._conversation_carrier: Optional[list[list[ConversationItem]]] = None
+        self._pack_inputs_embeds_shape: Optional[torch.Tensor] = None
+        # Active sample's pre-pad packed length. Under SP the output-gather hook
+        # (``forward_sp_post``) narrows the all-gathered (padded) output back to it.
+        self._sp_own_len: Optional[int] = None
+        self.post_init()
+
+    def freeze_model(self) -> None:
+        """Freeze the whole backbone when ``config.freeze`` (bootstrap setups)."""
+        if getattr(self.config, "freeze", False):
+            self.language_model.requires_grad_(False)
+
+    def forward(  # type: ignore[override]
+        self,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values=None,
+        use_cache: Optional[bool] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        outputs = self.language_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        return {
+            "hidden_states": outputs.last_hidden_state,
+            "past_key_values": outputs.past_key_values,
+        }
 
     def estimate_flops(self, seqlens: List[int]) -> float:
         # Transformer layers only: this backbone owns no wte / lm_head (those

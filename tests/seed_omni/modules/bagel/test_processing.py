@@ -17,8 +17,8 @@ from tests.seed_omni.modules.bagel.helpers import (
     tiny_bagel_qwen2_cfg,
 )
 from veomni.data.dataset import get_length_by_labels_fn, get_length_fn
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated import accelerated as mot_acc
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import TrainingMixin
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import TrainingMixin
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import accelerated as mot_acc
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.processing import preprocess_mot_inputs
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import (
     _OMNI_TOKEN_LEN as BAGEL_SIGLIP_TOKEN_LEN,

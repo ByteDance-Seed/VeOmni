@@ -308,108 +308,6 @@ def _module_weight(module: nn.Module) -> torch.Tensor:
     return getattr(module, "base_layer", module).weight
 
 
-class BagelFlowConnector(BaseMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule):
-    config_class = BagelFlowConnectorConfig
-    base_model_prefix = "bagel_flow_connector"
-    main_input_name = "hidden_states"
-    _no_split_modules: list[str] = []
-
-    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        # The flow connector projects latent tokens and timesteps; it does not execute attention.
-        return attn_implementation
-
-    def __init__(self, config: BagelFlowConnectorConfig) -> None:
-        super().__init__(config)
-        self.time_embedder = TimestepEmbedder(config.hidden_size, config.timestep_frequency_embedding_size)
-        self.vae2llm = nn.Linear(config.patch_latent_dim, config.hidden_size)
-        self.llm2vae = nn.Linear(config.hidden_size, config.patch_latent_dim)
-        self.latent_pos_embed = PositionEmbedding(config.max_latent_size, config.hidden_size)
-        self._generation_state = FlowGenerationState()
-        self.post_init()
-
-    def _init_weights(self, module: nn.Module) -> None:
-        if isinstance(module, PositionEmbedding):
-            module.reset_parameters()
-            return
-        if module is self.llm2vae:
-            nn.init.constant_(module.weight, 0)
-            if module.bias is not None:
-                nn.init.constant_(module.bias, 0)
-            return
-        super()._init_weights(module)
-
-    @property
-    def _vae2llm_device(self) -> torch.device:
-        return _module_weight(self.vae2llm).device
-
-    @property
-    def _llm2vae_device(self) -> torch.device:
-        return _module_weight(self.llm2vae).device
-
-    @property
-    def _pos_embed_device(self) -> torch.device:
-        return self.latent_pos_embed.pos_embed.device
-
-    @property
-    def _time_embedder_device(self) -> torch.device:
-        return _module_weight(self.time_embedder.mlp[0]).device
-
-    def embed_latent(
-        self,
-        latents: torch.Tensor,
-        position_ids: torch.LongTensor,
-        timesteps: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """Project patchified latents and add timestep and 2D sinusoidal position embeddings."""
-        vae2llm_weight = _module_weight(self.vae2llm)
-        latents = latents.to(device=vae2llm_weight.device, dtype=vae2llm_weight.dtype)
-        position_ids = position_ids.to(device=self._pos_embed_device, dtype=torch.long).reshape(-1)
-        timesteps = timesteps.to(device=self._time_embedder_device, dtype=torch.float32).reshape(-1)
-        if position_ids.numel() != latents.shape[0]:
-            raise ValueError("position_ids must have one value per latent token.")
-
-        latent_embeds = self.vae2llm(latents)
-        time_embeds = self.time_embedder(timesteps)
-        pos_embeds = self.latent_pos_embed(position_ids)
-        return {
-            "latent_embeds": latent_embeds
-            + time_embeds.to(device=latent_embeds.device, dtype=latent_embeds.dtype)
-            + pos_embeds.to(device=latent_embeds.device, dtype=latent_embeds.dtype)
-        }
-
-    def decode_velocity(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
-        llm2vae_weight = _module_weight(self.llm2vae)
-        hidden_states = hidden_states.to(device=llm2vae_weight.device, dtype=llm2vae_weight.dtype)
-        return {"velocity": self.llm2vae(hidden_states)}
-
-
-class TimestepEmbedder(nn.Module):
-    def __init__(self, hidden_size: int, frequency_embedding_size: int = 256) -> None:
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(frequency_embedding_size, hidden_size, bias=True),
-            nn.SiLU(),
-            nn.Linear(hidden_size, hidden_size, bias=True),
-        )
-        self.frequency_embedding_size = frequency_embedding_size
-
-    @staticmethod
-    def timestep_embedding(t: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
-        """Create sinusoidal timestep embeddings of width ``dim``."""
-        half = dim // 2
-        freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32, device=t.device) / half)
-        args = t[:, None].float() * freqs[None]
-        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-        if dim % 2:
-            embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
-        return embedding
-
-    def forward(self, t: torch.Tensor) -> torch.Tensor:
-        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
-        first_weight = _module_weight(self.mlp[0])
-        return self.mlp(t_freq.to(device=first_weight.device, dtype=first_weight.dtype))
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Training-graph carrier hooks — depends on :class:`BagelFlowConnector` modeling APIs."""
 
@@ -708,6 +606,108 @@ class MeterMixin(MetricMeterMixin):
         freq = int(cfg.timestep_frequency_embedding_size)
         per_token_n = latent * hidden + freq * hidden + hidden * hidden + hidden * latent
         return 6 * per_token_n * sum(seqlens) / 1e12
+
+
+class BagelFlowConnector(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    config_class = BagelFlowConnectorConfig
+    base_model_prefix = "bagel_flow_connector"
+    main_input_name = "hidden_states"
+    _no_split_modules: list[str] = []
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # The flow connector projects latent tokens and timesteps; it does not execute attention.
+        return attn_implementation
+
+    def __init__(self, config: BagelFlowConnectorConfig) -> None:
+        super().__init__(config)
+        self.time_embedder = TimestepEmbedder(config.hidden_size, config.timestep_frequency_embedding_size)
+        self.vae2llm = nn.Linear(config.patch_latent_dim, config.hidden_size)
+        self.llm2vae = nn.Linear(config.hidden_size, config.patch_latent_dim)
+        self.latent_pos_embed = PositionEmbedding(config.max_latent_size, config.hidden_size)
+        self._generation_state = FlowGenerationState()
+        self.post_init()
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, PositionEmbedding):
+            module.reset_parameters()
+            return
+        if module is self.llm2vae:
+            nn.init.constant_(module.weight, 0)
+            if module.bias is not None:
+                nn.init.constant_(module.bias, 0)
+            return
+        super()._init_weights(module)
+
+    @property
+    def _vae2llm_device(self) -> torch.device:
+        return _module_weight(self.vae2llm).device
+
+    @property
+    def _llm2vae_device(self) -> torch.device:
+        return _module_weight(self.llm2vae).device
+
+    @property
+    def _pos_embed_device(self) -> torch.device:
+        return self.latent_pos_embed.pos_embed.device
+
+    @property
+    def _time_embedder_device(self) -> torch.device:
+        return _module_weight(self.time_embedder.mlp[0]).device
+
+    def embed_latent(
+        self,
+        latents: torch.Tensor,
+        position_ids: torch.LongTensor,
+        timesteps: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Project patchified latents and add timestep and 2D sinusoidal position embeddings."""
+        vae2llm_weight = _module_weight(self.vae2llm)
+        latents = latents.to(device=vae2llm_weight.device, dtype=vae2llm_weight.dtype)
+        position_ids = position_ids.to(device=self._pos_embed_device, dtype=torch.long).reshape(-1)
+        timesteps = timesteps.to(device=self._time_embedder_device, dtype=torch.float32).reshape(-1)
+        if position_ids.numel() != latents.shape[0]:
+            raise ValueError("position_ids must have one value per latent token.")
+
+        latent_embeds = self.vae2llm(latents)
+        time_embeds = self.time_embedder(timesteps)
+        pos_embeds = self.latent_pos_embed(position_ids)
+        return {
+            "latent_embeds": latent_embeds
+            + time_embeds.to(device=latent_embeds.device, dtype=latent_embeds.dtype)
+            + pos_embeds.to(device=latent_embeds.device, dtype=latent_embeds.dtype)
+        }
+
+    def decode_velocity(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+        llm2vae_weight = _module_weight(self.llm2vae)
+        hidden_states = hidden_states.to(device=llm2vae_weight.device, dtype=llm2vae_weight.dtype)
+        return {"velocity": self.llm2vae(hidden_states)}
+
+
+class TimestepEmbedder(nn.Module):
+    def __init__(self, hidden_size: int, frequency_embedding_size: int = 256) -> None:
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(frequency_embedding_size, hidden_size, bias=True),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size, bias=True),
+        )
+        self.frequency_embedding_size = frequency_embedding_size
+
+    @staticmethod
+    def timestep_embedding(t: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
+        """Create sinusoidal timestep embeddings of width ``dim``."""
+        half = dim // 2
+        freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32, device=t.device) / half)
+        args = t[:, None].float() * freqs[None]
+        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        if dim % 2:
+            embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+        return embedding
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+        first_weight = _module_weight(self.mlp[0])
+        return self.mlp(t_freq.to(device=first_weight.device, dtype=first_weight.dtype))
 
 
 def slice_sp_token_inputs(method: str, **inputs: torch.Tensor) -> tuple[int, dict[str, torch.Tensor]]:

@@ -19,7 +19,7 @@ from tests.seed_omni.modules.bagel.helpers import (
     tiny_bagel_qwen2_cfg,
 )
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import BagelQwen2MoTAccelerated
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import (
     BagelSiglipNavitPreprocessor,
     BagelSiglipNavitProcessor,

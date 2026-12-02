@@ -46,69 +46,6 @@ class InferenceMixin:
         return {"conversation_list": conversation_list}
 
 
-class JanusSiglip(BaseMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule):
-    """SigLIP vision tower + MLP aligner for image understanding."""
-
-    config_class = JanusSiglipConfig
-    image_processor_class = JanusSiglipProcessor
-    preprocessor_class = JanusSiglipPreprocessor
-    base_model_prefix = "janus_siglip"
-    main_input_name = "pixel_values"
-    _no_split_modules = ["JanusVisionEncoderLayer"]
-    supports_gradient_checkpointing = True
-    # The tower runs through VeOmni's patched attention, which takes the selected
-    # backend explicitly; HF gates each spelling on these flags.
-    _supports_sdpa = True
-    _supports_flash_attn = True
-    _supports_flex_attn = True
-
-    def __init__(self, config: JanusSiglipConfig):
-        super().__init__(config)
-        self.config = config
-        self.vision_model = JanusVisionModel(self.config.vision_config)
-        self.aligner = JanusVisionAlignerMLP(self.config.vision_config)
-
-        self._image_processor: Optional[Any] = None
-        self.post_init()
-
-    def _dummy_image_embeds(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """Zero-row placeholder embeds for an FSDP dummy forward.
-
-        One row per patch, so the shape matches what ``_encode_pixel_values``
-        returns without running the vision tower.
-        """
-        cfg = self.config.vision_config
-        b, _, h, w = pixel_values.shape
-        num_patches = (h // cfg.patch_size) * (w // cfg.patch_size)
-        return pixel_values.new_zeros(b, num_patches, cfg.projection_dim)
-
-    def _encode_pixel_values(
-        self, pixel_values: torch.Tensor
-    ) -> torch.Tensor:  # ``skip_ulysses`` on the SP path: the accelerated ``forward_pre`` slices
-        # the image **batch** across the SP group, so each rank's rows are whole
-        # images, not a sequence shard. Letting attention gather along the token
-        # axis would splice patches from different images into one sequence and
-        # silently corrupt both embeddings and gradients. Under SP the caller
-        # all-gathers the batch back in ``forward_post``, so no Ulysses exchange
-        # belongs inside the tower. Without SP the flag is a no-op.
-        skip_ulysses = get_parallel_state().sp_size > 1
-        vision_out = self.vision_model(pixel_values, return_dict=True, skip_ulysses=skip_ulysses)
-        return self.aligner(vision_out.last_hidden_state)
-
-    def forward(
-        self,
-        pixel_values: Optional[torch.Tensor],
-        is_dummy: bool = False,
-        **kwargs: Any,
-    ) -> Dict[str, Any]:
-        del kwargs
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
-            image_embeds = self._dummy_image_embeds(pixel_values)
-        else:
-            image_embeds = self._encode_pixel_values(pixel_values)
-        return {"image_embeds": image_embeds}
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Training-graph hooks — depends on :class:`JanusSiglip` modeling APIs."""
 
@@ -197,6 +134,69 @@ class MeterMixin(MetricMeterMixin):
     config: JanusSiglipConfig
 
     _image_processor: JanusSiglipProcessor
+
+
+class JanusSiglip(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    """SigLIP vision tower + MLP aligner for image understanding."""
+
+    config_class = JanusSiglipConfig
+    image_processor_class = JanusSiglipProcessor
+    preprocessor_class = JanusSiglipPreprocessor
+    base_model_prefix = "janus_siglip"
+    main_input_name = "pixel_values"
+    _no_split_modules = ["JanusVisionEncoderLayer"]
+    supports_gradient_checkpointing = True
+    # The tower runs through VeOmni's patched attention, which takes the selected
+    # backend explicitly; HF gates each spelling on these flags.
+    _supports_sdpa = True
+    _supports_flash_attn = True
+    _supports_flex_attn = True
+
+    def __init__(self, config: JanusSiglipConfig):
+        super().__init__(config)
+        self.config = config
+        self.vision_model = JanusVisionModel(self.config.vision_config)
+        self.aligner = JanusVisionAlignerMLP(self.config.vision_config)
+
+        self._image_processor: Optional[Any] = None
+        self.post_init()
+
+    def _dummy_image_embeds(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Zero-row placeholder embeds for an FSDP dummy forward.
+
+        One row per patch, so the shape matches what ``_encode_pixel_values``
+        returns without running the vision tower.
+        """
+        cfg = self.config.vision_config
+        b, _, h, w = pixel_values.shape
+        num_patches = (h // cfg.patch_size) * (w // cfg.patch_size)
+        return pixel_values.new_zeros(b, num_patches, cfg.projection_dim)
+
+    def _encode_pixel_values(
+        self, pixel_values: torch.Tensor
+    ) -> torch.Tensor:  # ``skip_ulysses`` on the SP path: the accelerated ``forward_pre`` slices
+        # the image **batch** across the SP group, so each rank's rows are whole
+        # images, not a sequence shard. Letting attention gather along the token
+        # axis would splice patches from different images into one sequence and
+        # silently corrupt both embeddings and gradients. Under SP the caller
+        # all-gathers the batch back in ``forward_post``, so no Ulysses exchange
+        # belongs inside the tower. Without SP the flag is a no-op.
+        skip_ulysses = get_parallel_state().sp_size > 1
+        vision_out = self.vision_model(pixel_values, return_dict=True, skip_ulysses=skip_ulysses)
+        return self.aligner(vision_out.last_hidden_state)
+
+    def forward(
+        self,
+        pixel_values: Optional[torch.Tensor],
+        is_dummy: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs
+        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+            image_embeds = self._dummy_image_embeds(pixel_values)
+        else:
+            image_embeds = self._encode_pixel_values(pixel_values)
+        return {"image_embeds": image_embeds}
 
 
 __all__ = ["InferenceMixin", "JanusSiglip"]

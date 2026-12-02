@@ -12,7 +12,6 @@ import torch.nn.functional as F
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.seed_omni.modules.helpers import load_from_omni, save_as_omni
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_MODEL_REGISTRY,
 )
 from veomni.models.seed_omni.modules import OMNI_CONFIG_REGISTRY
@@ -36,7 +35,7 @@ def _model_cls(model_type: str):
 
 
 def _accelerated_model_cls(model_type: str):
-    return OMNI_ACCELERATED_MODEL_REGISTRY[model_type]()
+    return OMNI_MODEL_REGISTRY[model_type]()
 
 
 def _patch_local_loss_reducer(monkeypatch):
@@ -85,7 +84,7 @@ def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_maske
 ):
     """Unshifted ``labels`` (including masked prompt positions) must match native ``TextEncoder.decode``."""
     _patch_local_loss_reducer(monkeypatch)
-    import veomni.models.seed_omni.modules.text_encoder.accelerated.accelerated as text_encoder_accelerated
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_accelerated
 
     monkeypatch.setattr(
         text_encoder_accelerated,
@@ -209,7 +208,7 @@ def test_text_encoder_decode_inference_returns_logits_only():
 
 def test_text_encoder_decode_dispatches_pre_shifted_loss(monkeypatch):
     """Untied, bias-free heads delegate loss policy to the configured ops wrapper."""
-    import veomni.models.seed_omni.modules.text_encoder.accelerated.accelerated as text_encoder_accelerated
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_accelerated
 
     reduction_group = object()
     captured = {}

@@ -32,7 +32,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.data.seed_omni.collator import SeedOmniCollator
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -226,7 +226,7 @@ def _build_modules(*, attn_implementation: str, device: torch.device, dtype: tor
     """Three Qwen3-VL modules with a seeded, tiny architecture."""
     torch.manual_seed(2026)
     ops = make_eager_ops_config(attn_implementation=attn_implementation)
-    text_encoder = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_text_encoder"]()(
+    text_encoder = OMNI_MODEL_REGISTRY["qwen3vl_text_encoder"]()(
         OMNI_CONFIG_REGISTRY["qwen3vl_text_encoder"]()(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
@@ -236,14 +236,14 @@ def _build_modules(*, attn_implementation: str, device: torch.device, dtype: tor
         )
     )
     text_encoder._chat_template = Qwen3VLChatTemplate(_SmallTokenizer())
-    llm = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_llm"]()(
+    llm = OMNI_MODEL_REGISTRY["qwen3vl_llm"]()(
         OMNI_CONFIG_REGISTRY["qwen3vl_llm"]()(
             text_config=_TEXT_CONFIG,
             spatial_merge_size=2,
             ops_implementation=ops,
         )
     )
-    vision = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_vision"]()(
+    vision = OMNI_MODEL_REGISTRY["qwen3vl_vision"]()(
         OMNI_CONFIG_REGISTRY["qwen3vl_vision"]()(
             vision_config=_VISION_CONFIG,
             ops_implementation=ops,
@@ -303,12 +303,12 @@ def _graph_loss(
     restores = []
     if count_sp:
         from veomni.models.seed_omni.modules.base import sp_shard
-        from veomni.models.seed_omni.modules.qwen3vl.llm.accelerated import accelerated as llm_acc
-        from veomni.models.seed_omni.modules.qwen3vl.llm.accelerated import packed as llm_packed
-        from veomni.models.seed_omni.modules.qwen3vl.text_encoder.accelerated import packed as te_packed
-        from veomni.models.seed_omni.modules.qwen3vl.vision.accelerated import accelerated as vision_acc
-        from veomni.models.seed_omni.modules.qwen3vl.vision.accelerated import packed as vision_packed
-        from veomni.models.seed_omni.modules.text_encoder.accelerated import accelerated as base_te_acc
+        from veomni.models.seed_omni.modules.qwen3vl.llm import modeling as llm_acc
+        from veomni.models.seed_omni.modules.qwen3vl.llm import packed as llm_packed
+        from veomni.models.seed_omni.modules.qwen3vl.text_encoder import packed as te_packed
+        from veomni.models.seed_omni.modules.qwen3vl.vision import modeling as vision_acc
+        from veomni.models.seed_omni.modules.qwen3vl.vision import packed as vision_packed
+        from veomni.models.seed_omni.modules.text_encoder import modeling as base_te_acc
 
         targets = [llm_acc, llm_packed, te_packed, vision_acc, vision_packed, base_te_acc]
         for module in targets:
@@ -702,7 +702,7 @@ def test_vision_anchor_survives_a_zero_row_window():
     use it.
     """
     from veomni.models.seed_omni.modules.base.sp_shard import sp_valid_in_window
-    from veomni.models.seed_omni.modules.qwen3vl.llm.accelerated.accelerated import _fold_fsdp_dummy_anchors
+    from veomni.models.seed_omni.modules.qwen3vl.llm.modeling import _fold_fsdp_dummy_anchors
 
     # 4 merged dummy rows over 3 ranks: the last rank's window is empty.
     dummy_rows = 4

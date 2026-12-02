@@ -12,7 +12,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.core import (
@@ -111,7 +111,7 @@ LATENT_CHANNELS = 2  # patch_latent_dim = 2 * 2 * 2
 
 def _modules(attn_implementation: str = "eager", accelerated: bool = True, **mot_overrides):
     torch.manual_seed(0)
-    registry = OMNI_ACCELERATED_MODEL_REGISTRY if accelerated else OMNI_MODEL_REGISTRY
+    registry = OMNI_MODEL_REGISTRY if accelerated else OMNI_MODEL_REGISTRY
     ops = {**EAGER_OPS, "attn_implementation": attn_implementation}
     text_encoder = registry["cosmos3_text_encoder"]()(
         Cosmos3TextEncoderConfig(vocab_size=128, hidden_size=64, generation_marker_ids=[1, 2])
@@ -241,7 +241,7 @@ def _reference_loss(modules, samples) -> torch.Tensor:
 
 def test_every_module_is_registered():
     for model_type in MODULE_TYPES:
-        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY, OMNI_ACCELERATED_MODEL_REGISTRY):
+        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY, OMNI_MODEL_REGISTRY):
             assert model_type in registry.valid_keys(), (registry, model_type)
 
 

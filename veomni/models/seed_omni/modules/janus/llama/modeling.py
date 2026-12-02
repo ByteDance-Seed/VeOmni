@@ -193,64 +193,6 @@ class InferenceMixin:
         raise TypeError(f"Unexpected hidden_states shape: {tuple(hidden_states.shape)}")
 
 
-class JanusLlama(BaseMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule):
-    """LLaMA backbone (no wte, no lm_head).
-
-    Multi-modal inputs are already embedded by the sibling encoder modules
-    (text wte / SigLIP / VQVAE) and live on the ``conversation_list`` items.
-    :meth:`pre_forward` simply **concatenates** every non-dummy item's
-    ``value`` in order into one packed bs=1 sequence — there is no
-    ``masked_scatter`` and no placeholder-token mask.  ``inputs_embeds`` is
-    required; this module never falls back to an ``embed_tokens`` lookup.
-    """
-
-    config_class = JanusLlamaConfig
-    base_model_prefix = "janus_llama"
-    main_input_name = "inputs_embeds"
-    _no_split_modules = ["LlamaDecoderLayer"]
-    # Inner ``language_model`` is VeOmni's patched ``LlamaModel`` (fused ops + SP).
-    supports_gradient_checkpointing = True
-    # The backbone runs through VeOmni's patched attention, which takes the
-    # selected backend explicitly; HF gates each spelling on these flags.
-    _supports_sdpa = True
-    _supports_flash_attn = True
-    _supports_flex_attn = True
-
-    def __init__(self, config: JanusLlamaConfig):
-        super().__init__(config)
-        self.config = config
-        self.language_model = LlamaModel._from_config(self.config.text_config)
-        # Drop the embed_tokens parameters — owned by sibling TextEncoder.
-        self.language_model.set_input_embeddings(nn.Identity())
-
-        self._cfg_active: bool = False
-        self._past_key_values: Any = None
-        self._uncond_past_key_values: Any = None
-        self.post_init()
-
-    def forward(  # type: ignore[override]
-        self,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values=None,
-        use_cache: Optional[bool] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        outputs = self.language_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-            **kwargs,
-        )
-        return {
-            "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
-        }
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Training-graph hooks — depends on :class:`JanusLlama` modeling APIs."""
 
@@ -400,6 +342,64 @@ class MeterMixin(MetricMeterMixin):
         dense_flops = 6 * dense_n * tokens
         attn_flops = 12 * seqlen_sq * head_dim * num_heads * num_layers
         return (dense_flops + attn_flops) / 1e12
+
+
+class JanusLlama(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    """LLaMA backbone (no wte, no lm_head).
+
+    Multi-modal inputs are already embedded by the sibling encoder modules
+    (text wte / SigLIP / VQVAE) and live on the ``conversation_list`` items.
+    :meth:`pre_forward` simply **concatenates** every non-dummy item's
+    ``value`` in order into one packed bs=1 sequence — there is no
+    ``masked_scatter`` and no placeholder-token mask.  ``inputs_embeds`` is
+    required; this module never falls back to an ``embed_tokens`` lookup.
+    """
+
+    config_class = JanusLlamaConfig
+    base_model_prefix = "janus_llama"
+    main_input_name = "inputs_embeds"
+    _no_split_modules = ["LlamaDecoderLayer"]
+    # Inner ``language_model`` is VeOmni's patched ``LlamaModel`` (fused ops + SP).
+    supports_gradient_checkpointing = True
+    # The backbone runs through VeOmni's patched attention, which takes the
+    # selected backend explicitly; HF gates each spelling on these flags.
+    _supports_sdpa = True
+    _supports_flash_attn = True
+    _supports_flex_attn = True
+
+    def __init__(self, config: JanusLlamaConfig):
+        super().__init__(config)
+        self.config = config
+        self.language_model = LlamaModel._from_config(self.config.text_config)
+        # Drop the embed_tokens parameters — owned by sibling TextEncoder.
+        self.language_model.set_input_embeddings(nn.Identity())
+
+        self._cfg_active: bool = False
+        self._past_key_values: Any = None
+        self._uncond_past_key_values: Any = None
+        self.post_init()
+
+    def forward(  # type: ignore[override]
+        self,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values=None,
+        use_cache: Optional[bool] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        outputs = self.language_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        return {
+            "hidden_states": outputs.last_hidden_state,
+            "past_key_values": outputs.past_key_values,
+        }
 
 
 def _fold_fsdp_dummy_anchors(

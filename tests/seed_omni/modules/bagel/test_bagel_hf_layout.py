@@ -34,7 +34,7 @@ from veomni.arguments.omni_arguments_types import (
     _validate_hf_view_modules,
 )
 from veomni.models.checkpoint.weights import init_empty_weights, load_model_weights
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.bagel.flow_connector.modeling import BagelFlowConnector
@@ -316,7 +316,7 @@ def test_accelerated_mot_fuses_qkv_on_load_and_splits_back_on_export(tmp_path: P
     mot_cfg = omni_cfg._module_configs[MOT]
     mot_cfg.ops_implementation["attn_implementation"] = "eager"
 
-    mot_accel_cls = OMNI_ACCELERATED_MODEL_REGISTRY[MOT]()
+    mot_accel_cls = OMNI_MODEL_REGISTRY[MOT]()
     with init_empty_weights():
         mot_accel = mot_accel_cls._from_config(mot_cfg, torch_dtype=torch.bfloat16, attn_implementation="eager")
     attach_hf_source_converter(mot_accel, source, MOT)

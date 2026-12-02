@@ -29,13 +29,13 @@ from tests.seed_omni.modules.bagel.helpers import (
 )
 from tests.tools.launch_utils import torchrun
 from veomni.distributed.parallel_state import _init_parallel_state, use_parallel_state
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated import accelerated
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import BagelQwen2MoTAccelerated
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.configuration import BagelQwen2MoTConfig
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_attention_metadata,
     pad_mot_attention_metadata,
 )
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import accelerated
 from veomni.ops.kernels.attention.standard import flex as flex_backend
 from veomni.ops.kernels.attention.standard.magi import _kernel as magi_kernel
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device

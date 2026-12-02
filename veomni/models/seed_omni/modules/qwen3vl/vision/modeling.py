@@ -257,167 +257,6 @@ class InferenceMixin:
         return {"conversation_list": conversation_list}
 
 
-class Qwen3VLVisionEncoder(
-    BaseMixin, PackedTrainingMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule
-):
-    """Qwen3-VL vision tower for image understanding."""
-
-    config_class = Qwen3VLVisionEncoderConfig
-    # Merged tokens (and DeepStack features) are a run of carrier items, so both
-    # can be split at this rank's shard boundary and written back item by item.
-    supports_sp_sharded_handoff = True
-    image_processor_class = Qwen3VLVisionImageProcessor
-    video_processor_class = Qwen3VLVisionVideoProcessor
-    preprocessor_class = Qwen3VLVisionPreprocessor
-    base_model_prefix = "qwen3vl_vision"
-    main_input_name = "pixel_values"
-    _no_split_modules = ["Qwen3VLVisionBlock"]
-    supports_gradient_checkpointing = True
-    # This wrapper owns no attention — the tower inside `self.visual` does, and
-    # `Qwen3VLVisionModel` supports both SDPA and eager. Without this the base
-    # `_supports_sdpa = False` rejects `sdpa` / `veomni_sdpa` at construction,
-    # before the nested model gets a say.
-    _supports_sdpa = True
-
-    def __init__(self, config: Qwen3VLVisionEncoderConfig):
-        super().__init__(config)
-        self.config = config
-        # `model_config` overrides reach us through HF `from_pretrained`, which
-        # applies them via post-construction `setattr` on the top-level config —
-        # bypassing the vision_config derivation in Qwen3VLVisionEncoderConfig
-        # `__init__`. Reconcile here (idempotent) so the merger is built at the
-        # retargeted `out_hidden_size` and with deepstack disabled.
-        if config.out_hidden_size is not None:
-            config.vision_config.out_hidden_size = config.out_hidden_size
-        if config.disable_deepstack:
-            config.vision_config.deepstack_visual_indexes = []
-        self.visual = Qwen3VLVisionModel._from_config(self.config.vision_config)
-        self._image_processor: Optional[Any] = None
-        self._video_processor: Optional[Any] = None
-        self.post_init()
-
-    @staticmethod
-    def _create_checkpoint_tensor_converter(model: "PretrainedOmniModule") -> _MergerProjectionConverter:
-        return _MergerProjectionConverter(model)
-
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any):
-        """Load the tower, re-initialising a merger this config retargeted.
-
-        ``out_hidden_size`` rebuilds ``merger.linear_fc2`` at the LLM's width, so a
-        stock Qwen3-VL checkpoint no longer matches it. VeOmni's own loaders drop
-        that tensor through :class:`_MergerProjectionConverter`; single-process
-        eager inference loads through this HF entry point instead, which refuses to
-        start on the mismatch. Retry once accepting mismatches and keep that result
-        only when every mismatched key is one of the retargeted pair — any other
-        mismatch is re-raised with the offending keys. With ``out_hidden_size``
-        unset nothing is retried, so a standard Qwen3-VL load is untouched.
-
-        A caller's own ``ignore_mismatched_sizes=True`` still bypasses the check,
-        as it would on any HF model; this only supplies the retry the recipe needs.
-        """
-        if getattr(kwargs.get("config"), "out_hidden_size", None) is None:
-            return super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
-
-        # Both are popped so the attempts below can pass their own values: leaving
-        # either in `kwargs` would collide with the explicit keyword on the retry
-        # (`TypeError: got multiple values`). A caller's explicit `True` still wins —
-        # it is a deliberate override of the check this method adds.
-        want_info = kwargs.pop("output_loading_info", False)
-        user_ignore = kwargs.pop("ignore_mismatched_sizes", False)
-        try:
-            model, info = super().from_pretrained(
-                pretrained_model_name_or_path,
-                *args,
-                ignore_mismatched_sizes=user_ignore,
-                output_loading_info=True,
-                **kwargs,
-            )
-        except RuntimeError as error:
-            if user_ignore:
-                raise
-            # HF reports the mismatch two ways depending on version (a "size mismatch"
-            # state-dict error, or the generic "ignore_mismatched_sizes is False"), so
-            # retry rather than matching on the message, and let the check below decide.
-            model, info = super().from_pretrained(
-                pretrained_model_name_or_path,
-                *args,
-                ignore_mismatched_sizes=True,
-                output_loading_info=True,
-                **kwargs,
-            )
-            unexpected = {name for name, _, _ in info["mismatched_keys"]} - _RETARGETED_MERGER_KEYS
-            if unexpected:
-                raise RuntimeError(
-                    f"{cls.__name__}: the load failed, and its size mismatches are not the retargeted merger "
-                    f"({sorted(unexpected)})."
-                ) from error
-
-        # The base class received `(model, info)` above and so skipped its asset
-        # binding (`bind_module_assets` sees no `preprocessor_class` on a tuple and
-        # returns). Bind the bare model here instead of loading twice.
-        from ...module_processing_base import bind_module_assets
-
-        bind_module_assets(
-            model,
-            checkpoint_path=str(pretrained_model_name_or_path),
-            config_overrides={k: v for k, v in kwargs.items() if k != "config"},
-        )
-        return (model, info) if want_info else model
-
-    def freeze_model(self) -> None:
-        """When ``config.freeze``, freeze the ViT but keep the patch merger
-        trainable — the merger (with its retargeted ``linear_fc2``) is the
-        projection into the LLM embedding space."""
-        if self.config.freeze:
-            self.visual.requires_grad_(False)
-            self.visual.merger.requires_grad_(True)
-
-    def _encode(
-        self,
-        pixel_values: torch.Tensor,
-        image_grid_thw: torch.Tensor,
-        vit_metadata: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        out = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw, vit_metadata=vit_metadata)
-        return out.pooler_output, list(out.deepstack_features)
-
-    def _dummy_outputs(
-        self,
-        pixel_values: torch.Tensor,
-        image_grid_thw: torch.Tensor,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        """Zero stand-ins shaped exactly like :meth:`_encode`' output (merged-token
-        count + per-deepstack-layer features) for the non-FSDP dummy, whose ViT
-        forward is skipped (no gradient anchor needed without FSDP). Emitting
-        real-shaped zeros instead of ``None`` keeps the pre/post hooks branch-free."""
-        cfg = self.config.vision_config
-        merge_area = cfg.spatial_merge_size**2
-        num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
-        image_embeds = pixel_values.new_zeros(num_merged, cfg.out_hidden_size)
-        deepstack_features = [
-            pixel_values.new_zeros(num_merged, cfg.out_hidden_size) for _ in cfg.deepstack_visual_indexes
-        ]
-        return image_embeds, deepstack_features
-
-    def forward(
-        self,
-        pixel_values: Optional[torch.Tensor] = None,
-        image_grid_thw: Optional[torch.Tensor] = None,
-        vit_metadata: Optional[Dict[str, Any]] = None,
-        is_dummy: bool = False,
-    ) -> Dict[str, Any]:
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
-            image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
-        else:
-            image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)
-        return {
-            "image_embeds": image_embeds,
-            "deepstack_features": deepstack_features,
-            "image_grid_thw": image_grid_thw,
-        }
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the Qwen3-VL vision tower (training path).
 
@@ -640,3 +479,164 @@ class VisionMeterMixin(MetricMeterMixin):
         merger_flops = 6 * (fc1_n + fc2_n) * merged_tokens * merger_count
 
         return (dense_flops + attn_flops + patch_flops + merger_flops) / 1e12
+
+
+class Qwen3VLVisionEncoder(
+    TrainingMixin, VisionMeterMixin, BaseMixin, PackedTrainingMixin, InferenceMixin, PretrainedOmniModule
+):
+    """Qwen3-VL vision tower for image understanding."""
+
+    config_class = Qwen3VLVisionEncoderConfig
+    # Merged tokens (and DeepStack features) are a run of carrier items, so both
+    # can be split at this rank's shard boundary and written back item by item.
+    supports_sp_sharded_handoff = True
+    image_processor_class = Qwen3VLVisionImageProcessor
+    video_processor_class = Qwen3VLVisionVideoProcessor
+    preprocessor_class = Qwen3VLVisionPreprocessor
+    base_model_prefix = "qwen3vl_vision"
+    main_input_name = "pixel_values"
+    _no_split_modules = ["Qwen3VLVisionBlock"]
+    supports_gradient_checkpointing = True
+    # This wrapper owns no attention — the tower inside `self.visual` does, and
+    # `Qwen3VLVisionModel` supports both SDPA and eager. Without this the base
+    # `_supports_sdpa = False` rejects `sdpa` / `veomni_sdpa` at construction,
+    # before the nested model gets a say.
+    _supports_sdpa = True
+
+    def __init__(self, config: Qwen3VLVisionEncoderConfig):
+        super().__init__(config)
+        self.config = config
+        # `model_config` overrides reach us through HF `from_pretrained`, which
+        # applies them via post-construction `setattr` on the top-level config —
+        # bypassing the vision_config derivation in Qwen3VLVisionEncoderConfig
+        # `__init__`. Reconcile here (idempotent) so the merger is built at the
+        # retargeted `out_hidden_size` and with deepstack disabled.
+        if config.out_hidden_size is not None:
+            config.vision_config.out_hidden_size = config.out_hidden_size
+        if config.disable_deepstack:
+            config.vision_config.deepstack_visual_indexes = []
+        self.visual = Qwen3VLVisionModel._from_config(self.config.vision_config)
+        self._image_processor: Optional[Any] = None
+        self._video_processor: Optional[Any] = None
+        self.post_init()
+
+    @staticmethod
+    def _create_checkpoint_tensor_converter(model: "PretrainedOmniModule") -> _MergerProjectionConverter:
+        return _MergerProjectionConverter(model)
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any):
+        """Load the tower, re-initialising a merger this config retargeted.
+
+        ``out_hidden_size`` rebuilds ``merger.linear_fc2`` at the LLM's width, so a
+        stock Qwen3-VL checkpoint no longer matches it. VeOmni's own loaders drop
+        that tensor through :class:`_MergerProjectionConverter`; single-process
+        eager inference loads through this HF entry point instead, which refuses to
+        start on the mismatch. Retry once accepting mismatches and keep that result
+        only when every mismatched key is one of the retargeted pair — any other
+        mismatch is re-raised with the offending keys. With ``out_hidden_size``
+        unset nothing is retried, so a standard Qwen3-VL load is untouched.
+
+        A caller's own ``ignore_mismatched_sizes=True`` still bypasses the check,
+        as it would on any HF model; this only supplies the retry the recipe needs.
+        """
+        if getattr(kwargs.get("config"), "out_hidden_size", None) is None:
+            return super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+
+        # Both are popped so the attempts below can pass their own values: leaving
+        # either in `kwargs` would collide with the explicit keyword on the retry
+        # (`TypeError: got multiple values`). A caller's explicit `True` still wins —
+        # it is a deliberate override of the check this method adds.
+        want_info = kwargs.pop("output_loading_info", False)
+        user_ignore = kwargs.pop("ignore_mismatched_sizes", False)
+        try:
+            model, info = super().from_pretrained(
+                pretrained_model_name_or_path,
+                *args,
+                ignore_mismatched_sizes=user_ignore,
+                output_loading_info=True,
+                **kwargs,
+            )
+        except RuntimeError as error:
+            if user_ignore:
+                raise
+            # HF reports the mismatch two ways depending on version (a "size mismatch"
+            # state-dict error, or the generic "ignore_mismatched_sizes is False"), so
+            # retry rather than matching on the message, and let the check below decide.
+            model, info = super().from_pretrained(
+                pretrained_model_name_or_path,
+                *args,
+                ignore_mismatched_sizes=True,
+                output_loading_info=True,
+                **kwargs,
+            )
+            unexpected = {name for name, _, _ in info["mismatched_keys"]} - _RETARGETED_MERGER_KEYS
+            if unexpected:
+                raise RuntimeError(
+                    f"{cls.__name__}: the load failed, and its size mismatches are not the retargeted merger "
+                    f"({sorted(unexpected)})."
+                ) from error
+
+        # The base class received `(model, info)` above and so skipped its asset
+        # binding (`bind_module_assets` sees no `preprocessor_class` on a tuple and
+        # returns). Bind the bare model here instead of loading twice.
+        from ...module_processing_base import bind_module_assets
+
+        bind_module_assets(
+            model,
+            checkpoint_path=str(pretrained_model_name_or_path),
+            config_overrides={k: v for k, v in kwargs.items() if k != "config"},
+        )
+        return (model, info) if want_info else model
+
+    def freeze_model(self) -> None:
+        """When ``config.freeze``, freeze the ViT but keep the patch merger
+        trainable — the merger (with its retargeted ``linear_fc2``) is the
+        projection into the LLM embedding space."""
+        if self.config.freeze:
+            self.visual.requires_grad_(False)
+            self.visual.merger.requires_grad_(True)
+
+    def _encode(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        vit_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        out = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw, vit_metadata=vit_metadata)
+        return out.pooler_output, list(out.deepstack_features)
+
+    def _dummy_outputs(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Zero stand-ins shaped exactly like :meth:`_encode`' output (merged-token
+        count + per-deepstack-layer features) for the non-FSDP dummy, whose ViT
+        forward is skipped (no gradient anchor needed without FSDP). Emitting
+        real-shaped zeros instead of ``None`` keeps the pre/post hooks branch-free."""
+        cfg = self.config.vision_config
+        merge_area = cfg.spatial_merge_size**2
+        num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
+        image_embeds = pixel_values.new_zeros(num_merged, cfg.out_hidden_size)
+        deepstack_features = [
+            pixel_values.new_zeros(num_merged, cfg.out_hidden_size) for _ in cfg.deepstack_visual_indexes
+        ]
+        return image_embeds, deepstack_features
+
+    def forward(
+        self,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+        vit_metadata: Optional[Dict[str, Any]] = None,
+        is_dummy: bool = False,
+    ) -> Dict[str, Any]:
+        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+            image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
+        else:
+            image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)
+        return {
+            "image_embeds": image_embeds,
+            "deepstack_features": deepstack_features,
+            "image_grid_thw": image_grid_thw,
+        }

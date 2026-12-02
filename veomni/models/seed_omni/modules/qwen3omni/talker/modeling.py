@@ -221,7 +221,85 @@ def _require_talker_inputs(
         )
 
 
-class Qwen3OmniTalker(BaseMixin, TrainingModuleMixin, InferenceMixin, PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    config: Qwen3OmniTalkerConfig
+
+    @pre_forward("forward")
+    def forward_pre(
+        self,
+        conversation_list: Optional[List[List[ConversationItem]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs
+        if get_parallel_state().sp_size > 1:
+            # The talker's own attention is not Ulysses-aware, and its config
+            # propagates ``attn_implementation`` down to the decoder layers, so an
+            # SP variant would all-to-all a sequence nobody sliced. The thinker's
+            # traces have already been SP-gathered by the time they reach the
+            # carrier, so slicing here would also have to be undone.
+            raise NotImplementedError(
+                "qwen3omni_talker: training under sequence parallel is not implemented (sp_size="
+                f"{get_parallel_state().sp_size}). Run the talker graph with sp_size=1."
+            )
+        samples = conversation_list or []
+        # Assembled behind a catch, and the outcome agreed on before it is
+        # raised. Every check below is data-dependent, so one rank can find a
+        # bad sample while its peers find none; raising there would leave the
+        # peers blocking in the talker's all-gather until the NCCL timeout —
+        # the very hang these checks exist to prevent.
+        failure: Optional[str] = None
+        thinker_embeds: List[torch.Tensor] = []
+        thinker_hiddens: List[torch.Tensor] = []
+        talker_prompts: List[Dict[str, Any]] = []
+        target_codes: List[torch.Tensor] = []
+        metadata: List[Dict[str, Any]] = []
+        try:
+            for sample in samples:
+                # Every sample is scored, none skipped: ``forward`` all-gathers
+                # the sharded talker layers once per utterance, so a
+                # rank-dependent count would hang rather than fail.
+                codes = _target_codes(sample)
+                if codes is None:
+                    if any(item.role == "assistant" and item.type == "audio" for item in sample):
+                        raise ValueError(
+                            "a sample carries assistant audio but no codes for it, so the audio was never "
+                            "tokenised — qwen3omni_codec.encode must be a node in this graph, upstream of the "
+                            "talker."
+                        )
+                    raise ValueError(
+                        "a sample in this micro-batch has no assistant audio turn. This graph trains speech "
+                        "output, so every sample needs one; a partly-speech data mix would give the ranks "
+                        "different utterance counts, which hangs rather than fails."
+                    )
+                embed, hidden = _thinker_traces(sample)
+                thinker_embeds.append(embed)
+                thinker_hiddens.append(hidden)
+                talker_prompts.append(_talker_prompt(sample))
+                target_codes.append(codes)
+                metadata.append(collect_media_metadata(sample))
+        except ValueError as error:
+            failure = str(error)
+
+        _agree_on_the_batch(0 if failure else len(samples), failure, self.device)
+
+        # Raw tensors only. ``build_prompt`` runs the talker's own projections, so
+        # it belongs inside the FSDP-wrapped forward, not in this hook.
+        return {
+            "thinker_embeds": thinker_embeds,
+            "thinker_hiddens": thinker_hiddens,
+            "talker_prompts": talker_prompts,
+            "target_codes": target_codes,
+            "media_metadata": metadata,
+        }
+
+    @post_forward("forward")
+    def forward_post(self, loss: torch.Tensor, **outputs: Any) -> Dict[str, Any]:
+        del outputs
+        # V2 single-loss protocol: the graph collects the node's loss under ``_loss``.
+        return {"_loss": loss}
+
+
+class Qwen3OmniTalker(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
     """Qwen3-Omni talker — thinker hidden states to Mimi-compatible RVQ codes.
 
     The emitted codes are Mimi codes (16 quantizers over 2048-entry codebooks at
@@ -1065,84 +1143,6 @@ Qwen3OmniTalker._create_checkpoint_tensor_converter = staticmethod(
     _create_qwen3omni_talker_checkpoint_tensor_converter
 )
 Qwen3OmniTalker._convert_fqn_to_index_mapping = staticmethod(convert_qwen3_omni_moe_fqn_to_index_mapping)
-
-
-class TrainingMixin(TrainingModuleMixin):
-    config: Qwen3OmniTalkerConfig
-
-    @pre_forward("forward")
-    def forward_pre(
-        self,
-        conversation_list: Optional[List[List[ConversationItem]]] = None,
-        **kwargs: Any,
-    ) -> Dict[str, Any]:
-        del kwargs
-        if get_parallel_state().sp_size > 1:
-            # The talker's own attention is not Ulysses-aware, and its config
-            # propagates ``attn_implementation`` down to the decoder layers, so an
-            # SP variant would all-to-all a sequence nobody sliced. The thinker's
-            # traces have already been SP-gathered by the time they reach the
-            # carrier, so slicing here would also have to be undone.
-            raise NotImplementedError(
-                "qwen3omni_talker: training under sequence parallel is not implemented (sp_size="
-                f"{get_parallel_state().sp_size}). Run the talker graph with sp_size=1."
-            )
-        samples = conversation_list or []
-        # Assembled behind a catch, and the outcome agreed on before it is
-        # raised. Every check below is data-dependent, so one rank can find a
-        # bad sample while its peers find none; raising there would leave the
-        # peers blocking in the talker's all-gather until the NCCL timeout —
-        # the very hang these checks exist to prevent.
-        failure: Optional[str] = None
-        thinker_embeds: List[torch.Tensor] = []
-        thinker_hiddens: List[torch.Tensor] = []
-        talker_prompts: List[Dict[str, Any]] = []
-        target_codes: List[torch.Tensor] = []
-        metadata: List[Dict[str, Any]] = []
-        try:
-            for sample in samples:
-                # Every sample is scored, none skipped: ``forward`` all-gathers
-                # the sharded talker layers once per utterance, so a
-                # rank-dependent count would hang rather than fail.
-                codes = _target_codes(sample)
-                if codes is None:
-                    if any(item.role == "assistant" and item.type == "audio" for item in sample):
-                        raise ValueError(
-                            "a sample carries assistant audio but no codes for it, so the audio was never "
-                            "tokenised — qwen3omni_codec.encode must be a node in this graph, upstream of the "
-                            "talker."
-                        )
-                    raise ValueError(
-                        "a sample in this micro-batch has no assistant audio turn. This graph trains speech "
-                        "output, so every sample needs one; a partly-speech data mix would give the ranks "
-                        "different utterance counts, which hangs rather than fails."
-                    )
-                embed, hidden = _thinker_traces(sample)
-                thinker_embeds.append(embed)
-                thinker_hiddens.append(hidden)
-                talker_prompts.append(_talker_prompt(sample))
-                target_codes.append(codes)
-                metadata.append(collect_media_metadata(sample))
-        except ValueError as error:
-            failure = str(error)
-
-        _agree_on_the_batch(0 if failure else len(samples), failure, self.device)
-
-        # Raw tensors only. ``build_prompt`` runs the talker's own projections, so
-        # it belongs inside the FSDP-wrapped forward, not in this hook.
-        return {
-            "thinker_embeds": thinker_embeds,
-            "thinker_hiddens": thinker_hiddens,
-            "talker_prompts": talker_prompts,
-            "target_codes": target_codes,
-            "media_metadata": metadata,
-        }
-
-    @post_forward("forward")
-    def forward_post(self, loss: torch.Tensor, **outputs: Any) -> Dict[str, Any]:
-        del outputs
-        # V2 single-loss protocol: the graph collects the node's loss under ``_loss``.
-        return {"_loss": loss}
 
 
 def _agree_on_the_batch(local_count: int, failure: Optional[str], device: torch.device) -> None:

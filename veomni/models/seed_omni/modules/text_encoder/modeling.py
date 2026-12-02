@@ -244,7 +244,7 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         self.post_init()
 
     def get_parallel_plan(self):
-        from ..parallel_plan import get_parallel_plan as _get_parallel_plan
+        from .parallel_plan import get_parallel_plan as _get_parallel_plan
 
         return _get_parallel_plan()
 

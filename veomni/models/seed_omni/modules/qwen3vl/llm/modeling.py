@@ -337,70 +337,6 @@ class InferenceMixin:
         return hidden_states[:, -1:, :].contiguous()
 
 
-class Qwen3VLLlm(
-    BaseMixin, PackedTrainingMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule
-):
-    """Qwen3-VL text backbone (no wte, no lm_head).
-
-    Token / image embeds are produced by the sibling ``qwen3vl_text_encoder`` /
-    ``qwen3vl_vision`` modules and live on ``conversation_list`` items.
-    :meth:`pre_forward` concatenates them per sample, rebuilds M-RoPE position
-    ids, and threads the per-layer DeepStack features into the text model.
-    """
-
-    config_class = Qwen3VLLlmConfig
-    base_model_prefix = "qwen3vl_llm"
-    # Hidden states are a plain per-item concatenation of the carrier, so
-    # ``forward_post`` can write this rank's slice back item by item.
-    supports_sp_sharded_handoff = True
-    main_input_name = "inputs_embeds"
-    _no_split_modules = ["Qwen3VLTextDecoderLayer"]
-    supports_gradient_checkpointing = True
-    # This wrapper owns no attention — `self.language_model` does, and it supports
-    # both SDPA and eager. Without this the base `_supports_sdpa = False` rejects
-    # `sdpa` / `veomni_sdpa` at construction.
-    _supports_sdpa = True
-
-    def __init__(self, config: Qwen3VLLlmConfig):
-        super().__init__(config)
-        self.config = config
-        self.language_model = Qwen3VLTextModel._from_config(self.config.text_config)
-        self.language_model.set_input_embeddings(nn.Identity())
-        self._past_key_values: Any = None
-        self._next_position: int = 0
-        self.post_init()
-
-    @property
-    def _spatial_merge_size(self) -> int:
-        return self.config.spatial_merge_size
-
-    def forward(  # type: ignore[override]
-        self,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        visual_pos_masks: Optional[torch.Tensor] = None,
-        deepstack_visual_embeds: Optional[List[torch.Tensor]] = None,
-        past_key_values=None,
-        use_cache: Optional[bool] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        outputs = self.language_model(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            visual_pos_masks=visual_pos_masks,
-            deepstack_visual_embeds=deepstack_visual_embeds,
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-            **kwargs,
-        )
-        return {
-            "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
-        }
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the Qwen3-VL AR backbone (training path).
 
@@ -654,6 +590,68 @@ class LlmMeterMixin(MetricMeterMixin):
         dense_flops = 6 * dense_n * tokens
         attn_flops = 12 * seqlen_sq * head_dim * num_heads * num_layers
         return (dense_flops + attn_flops) / 1e12
+
+
+class Qwen3VLLlm(TrainingMixin, LlmMeterMixin, BaseMixin, PackedTrainingMixin, InferenceMixin, PretrainedOmniModule):
+    """Qwen3-VL text backbone (no wte, no lm_head).
+
+    Token / image embeds are produced by the sibling ``qwen3vl_text_encoder`` /
+    ``qwen3vl_vision`` modules and live on ``conversation_list`` items.
+    :meth:`pre_forward` concatenates them per sample, rebuilds M-RoPE position
+    ids, and threads the per-layer DeepStack features into the text model.
+    """
+
+    config_class = Qwen3VLLlmConfig
+    base_model_prefix = "qwen3vl_llm"
+    # Hidden states are a plain per-item concatenation of the carrier, so
+    # ``forward_post`` can write this rank's slice back item by item.
+    supports_sp_sharded_handoff = True
+    main_input_name = "inputs_embeds"
+    _no_split_modules = ["Qwen3VLTextDecoderLayer"]
+    supports_gradient_checkpointing = True
+    # This wrapper owns no attention — `self.language_model` does, and it supports
+    # both SDPA and eager. Without this the base `_supports_sdpa = False` rejects
+    # `sdpa` / `veomni_sdpa` at construction.
+    _supports_sdpa = True
+
+    def __init__(self, config: Qwen3VLLlmConfig):
+        super().__init__(config)
+        self.config = config
+        self.language_model = Qwen3VLTextModel._from_config(self.config.text_config)
+        self.language_model.set_input_embeddings(nn.Identity())
+        self._past_key_values: Any = None
+        self._next_position: int = 0
+        self.post_init()
+
+    @property
+    def _spatial_merge_size(self) -> int:
+        return self.config.spatial_merge_size
+
+    def forward(  # type: ignore[override]
+        self,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        visual_pos_masks: Optional[torch.Tensor] = None,
+        deepstack_visual_embeds: Optional[List[torch.Tensor]] = None,
+        past_key_values=None,
+        use_cache: Optional[bool] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        outputs = self.language_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            visual_pos_masks=visual_pos_masks,
+            deepstack_visual_embeds=deepstack_visual_embeds,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        return {
+            "hidden_states": outputs.last_hidden_state,
+            "past_key_values": outputs.past_key_values,
+        }
 
 
 def _fold_fsdp_dummy_anchors(

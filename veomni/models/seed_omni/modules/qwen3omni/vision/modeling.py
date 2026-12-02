@@ -192,102 +192,6 @@ class InferenceMixin:
         return {"conversation_list": conversation_list}
 
 
-class Qwen3OmniVisionEncoder(BaseMixin, TrainingModuleMixin, InferenceMixin, PretrainedOmniModule):
-    """Qwen3-Omni thinker vision tower for image and video understanding."""
-
-    config_class = Qwen3OmniVisionEncoderConfig
-    image_processor_class = Qwen3OmniVisionImageProcessor
-    video_processor_class = Qwen3OmniVisionVideoProcessor
-    preprocessor_class = Qwen3OmniVisionPreprocessor
-    base_model_prefix = "qwen3omni_vision"
-    main_input_name = "pixel_values"
-    # Merged tokens are a plain per-item concatenation of the carrier, so
-    # ``forward_post`` can write this rank's window back item by item — the same
-    # contract the qwen3-vl tower implements.
-    supports_sp_sharded_handoff = True
-    _no_split_modules = ["Qwen3OmniMoeVisionBlock"]
-    supports_gradient_checkpointing = True
-
-    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        return attn_implementation
-
-    def __init__(self, config: Qwen3OmniVisionEncoderConfig):
-        super().__init__(config)
-        self.config = config
-        self.visual = Qwen3OmniMoeVisionEncoder._from_config(self.config.vision_config)
-        self._image_processor: Optional[Any] = None
-        self._video_processor: Optional[Any] = None
-        self.post_init()
-
-    def freeze_model(self) -> None:
-        """When ``config.freeze``, freeze the ViT but keep the patch merger trainable.
-
-        The merger is the projection into the thinker's embedding space, so
-        freezing it too would leave the visual pathway unable to adapt at all.
-        The deepstack mergers stay frozen with the rest of the tower: they feed
-        interior decoder layers that the backbone can adapt on its own side.
-
-        ``freeze_merger`` takes even that away, which is what a round training
-        something *downstream* of a frozen thinker needs: one trainable
-        parameter here makes the backbone's ``inputs_embeds`` require grad, and
-        a 30B backbone then retains a full activation graph nobody backpropagates.
-        """
-        if self.config.freeze:
-            self.visual.requires_grad_(False)
-            if not self.config.freeze_merger:
-                self.visual.merger.requires_grad_(True)
-
-    def _encode(
-        self,
-        pixel_values: torch.Tensor,
-        image_grid_thw: torch.Tensor,
-        vit_metadata: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        out = self.visual(
-            hidden_states=pixel_values.type(self.visual.dtype),
-            grid_thw=image_grid_thw,
-            vit_metadata=vit_metadata,
-        )
-        return out.pooler_output, list(out.deepstack_features)
-
-    def _dummy_outputs(
-        self,
-        pixel_values: torch.Tensor,
-        image_grid_thw: torch.Tensor,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        """Zero stand-ins shaped exactly like :meth:`_encode`'s output.
-
-        For the non-FSDP dummy, whose ViT forward is skipped (no gradient anchor
-        is needed without FSDP). Emitting real-shaped zeros rather than ``None``
-        keeps the pre/post hooks branch-free.
-        """
-        cfg = self.config.vision_config
-        merge_area = cfg.spatial_merge_size**2
-        num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
-        image_embeds = pixel_values.new_zeros(num_merged, cfg.out_hidden_size)
-        deepstack_features = [
-            pixel_values.new_zeros(num_merged, cfg.out_hidden_size) for _ in cfg.deepstack_visual_indexes
-        ]
-        return image_embeds, deepstack_features
-
-    def forward(
-        self,
-        pixel_values: Optional[torch.Tensor] = None,
-        image_grid_thw: Optional[torch.Tensor] = None,
-        vit_metadata: Optional[Dict[str, Any]] = None,
-        is_dummy: bool = False,
-    ) -> Dict[str, Any]:
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
-            image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
-        else:
-            image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)
-        return {
-            "image_embeds": image_embeds,
-            "deepstack_features": deepstack_features,
-            "image_grid_thw": image_grid_thw,
-        }
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the Qwen3-Omni vision tower (training path).
 
@@ -428,6 +332,102 @@ class TrainingMixin(TrainingModuleMixin):
         self._visual_output_slots = None
         scatter_qwen3omni_visual_embeds(output_slots, image_embeds, deepstack_features)
         return {"conversation_list": carrier}
+
+
+class Qwen3OmniVisionEncoder(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    """Qwen3-Omni thinker vision tower for image and video understanding."""
+
+    config_class = Qwen3OmniVisionEncoderConfig
+    image_processor_class = Qwen3OmniVisionImageProcessor
+    video_processor_class = Qwen3OmniVisionVideoProcessor
+    preprocessor_class = Qwen3OmniVisionPreprocessor
+    base_model_prefix = "qwen3omni_vision"
+    main_input_name = "pixel_values"
+    # Merged tokens are a plain per-item concatenation of the carrier, so
+    # ``forward_post`` can write this rank's window back item by item — the same
+    # contract the qwen3-vl tower implements.
+    supports_sp_sharded_handoff = True
+    _no_split_modules = ["Qwen3OmniMoeVisionBlock"]
+    supports_gradient_checkpointing = True
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        return attn_implementation
+
+    def __init__(self, config: Qwen3OmniVisionEncoderConfig):
+        super().__init__(config)
+        self.config = config
+        self.visual = Qwen3OmniMoeVisionEncoder._from_config(self.config.vision_config)
+        self._image_processor: Optional[Any] = None
+        self._video_processor: Optional[Any] = None
+        self.post_init()
+
+    def freeze_model(self) -> None:
+        """When ``config.freeze``, freeze the ViT but keep the patch merger trainable.
+
+        The merger is the projection into the thinker's embedding space, so
+        freezing it too would leave the visual pathway unable to adapt at all.
+        The deepstack mergers stay frozen with the rest of the tower: they feed
+        interior decoder layers that the backbone can adapt on its own side.
+
+        ``freeze_merger`` takes even that away, which is what a round training
+        something *downstream* of a frozen thinker needs: one trainable
+        parameter here makes the backbone's ``inputs_embeds`` require grad, and
+        a 30B backbone then retains a full activation graph nobody backpropagates.
+        """
+        if self.config.freeze:
+            self.visual.requires_grad_(False)
+            if not self.config.freeze_merger:
+                self.visual.merger.requires_grad_(True)
+
+    def _encode(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        vit_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        out = self.visual(
+            hidden_states=pixel_values.type(self.visual.dtype),
+            grid_thw=image_grid_thw,
+            vit_metadata=vit_metadata,
+        )
+        return out.pooler_output, list(out.deepstack_features)
+
+    def _dummy_outputs(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Zero stand-ins shaped exactly like :meth:`_encode`'s output.
+
+        For the non-FSDP dummy, whose ViT forward is skipped (no gradient anchor
+        is needed without FSDP). Emitting real-shaped zeros rather than ``None``
+        keeps the pre/post hooks branch-free.
+        """
+        cfg = self.config.vision_config
+        merge_area = cfg.spatial_merge_size**2
+        num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
+        image_embeds = pixel_values.new_zeros(num_merged, cfg.out_hidden_size)
+        deepstack_features = [
+            pixel_values.new_zeros(num_merged, cfg.out_hidden_size) for _ in cfg.deepstack_visual_indexes
+        ]
+        return image_embeds, deepstack_features
+
+    def forward(
+        self,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+        vit_metadata: Optional[Dict[str, Any]] = None,
+        is_dummy: bool = False,
+    ) -> Dict[str, Any]:
+        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+            image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
+        else:
+            image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)
+        return {
+            "image_embeds": image_embeds,
+            "deepstack_features": deepstack_features,
+            "image_grid_thw": image_grid_thw,
+        }
 
 
 __all__ = [

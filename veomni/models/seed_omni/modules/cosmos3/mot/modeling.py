@@ -67,7 +67,60 @@ LAST_LAYER_REASONER_ONLY_KEYS = (
 )
 
 
-class Cosmos3Mot(BaseMixin, TrainingModuleMixin, PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    config: Cosmos3MotConfig
+
+    @pre_forward("forward")
+    def forward_pre(
+        self, conversation_list: Optional[list[list[ConversationItem]]] = None, **kwargs: Any
+    ) -> Dict[str, Any]:
+        del kwargs
+        if get_parallel_state().sp_size > 1:
+            raise NotImplementedError(
+                "Cosmos3 joint attention does not support sequence parallelism; set ulysses_size: 1."
+            )
+        patch = (1, self.config.latent_patch_size, self.config.latent_patch_size)
+        hidden_und, hidden_gen, und_lengths, latent_grids, fps = [], [], [], [], []
+        self._clip_items = []
+        for index, sample in enumerate(conversation_list or []):
+            prompts = [item for item in sample if item.type == "text" and not item.is_dummy]
+            clips = [item for item in sample if item.type == "video" and not item.is_dummy]
+            if len(prompts) != 1 or len(clips) != 1:
+                raise ValueError(
+                    f"Cosmos3 sample {index} has {len(prompts)} prompt(s) and {len(clips)} clip(s); expected one of each."
+                )
+            prompt, clip = prompts[0], clips[0]
+            hidden_und.append(prompt.value)
+            hidden_gen.append(clip.value)
+            und_lengths.append(int(prompt.value.shape[0]))
+            latent_grids.append(build_latent_grid(clip.meta[LATENT_SHAPE_KEY], patch))
+            fps.append(clip.meta.get(FPS_KEY))
+            self._clip_items.append(clip)
+        self._conversation_carrier = conversation_list
+        return {
+            "hidden_und": torch.cat(hidden_und, dim=0),
+            "hidden_gen": torch.cat(hidden_gen, dim=0),
+            "und_lengths": und_lengths,
+            "latent_grids": latent_grids,
+            "fps": fps,
+        }
+
+    @post_forward("forward")
+    def forward_post(self, hidden_gen: torch.Tensor) -> Dict[str, Any]:
+        lengths = [int(item.value.shape[0]) for item in self._clip_items]
+        for item, rows in zip(self._clip_items, hidden_gen.split(lengths)):
+            item.value = rows
+        conversation = self._conversation_carrier
+        self._conversation_carrier, self._clip_items = None, []
+        return {"conversation_list": conversation}
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._conversation_carrier: Any = None
+        self._clip_items: list[ConversationItem] = []
+
+
+class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
     config_class = Cosmos3MotConfig
     main_input_name = "hidden_gen"
     supports_gradient_checkpointing = True
@@ -171,59 +224,6 @@ class Cosmos3Mot(BaseMixin, TrainingModuleMixin, PretrainedOmniModule):
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError(f"fps must be positive and finite, got {fps!r}.")
         return fps
-
-
-class TrainingMixin(TrainingModuleMixin):
-    config: Cosmos3MotConfig
-
-    @pre_forward("forward")
-    def forward_pre(
-        self, conversation_list: Optional[list[list[ConversationItem]]] = None, **kwargs: Any
-    ) -> Dict[str, Any]:
-        del kwargs
-        if get_parallel_state().sp_size > 1:
-            raise NotImplementedError(
-                "Cosmos3 joint attention does not support sequence parallelism; set ulysses_size: 1."
-            )
-        patch = (1, self.config.latent_patch_size, self.config.latent_patch_size)
-        hidden_und, hidden_gen, und_lengths, latent_grids, fps = [], [], [], [], []
-        self._clip_items = []
-        for index, sample in enumerate(conversation_list or []):
-            prompts = [item for item in sample if item.type == "text" and not item.is_dummy]
-            clips = [item for item in sample if item.type == "video" and not item.is_dummy]
-            if len(prompts) != 1 or len(clips) != 1:
-                raise ValueError(
-                    f"Cosmos3 sample {index} has {len(prompts)} prompt(s) and {len(clips)} clip(s); expected one of each."
-                )
-            prompt, clip = prompts[0], clips[0]
-            hidden_und.append(prompt.value)
-            hidden_gen.append(clip.value)
-            und_lengths.append(int(prompt.value.shape[0]))
-            latent_grids.append(build_latent_grid(clip.meta[LATENT_SHAPE_KEY], patch))
-            fps.append(clip.meta.get(FPS_KEY))
-            self._clip_items.append(clip)
-        self._conversation_carrier = conversation_list
-        return {
-            "hidden_und": torch.cat(hidden_und, dim=0),
-            "hidden_gen": torch.cat(hidden_gen, dim=0),
-            "und_lengths": und_lengths,
-            "latent_grids": latent_grids,
-            "fps": fps,
-        }
-
-    @post_forward("forward")
-    def forward_post(self, hidden_gen: torch.Tensor) -> Dict[str, Any]:
-        lengths = [int(item.value.shape[0]) for item in self._clip_items]
-        for item, rows in zip(self._clip_items, hidden_gen.split(lengths)):
-            item.value = rows
-        conversation = self._conversation_carrier
-        self._conversation_carrier, self._clip_items = None, []
-        return {"conversation_list": conversation}
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._conversation_carrier: Any = None
-        self._clip_items: list[ConversationItem] = []
 
 
 __all__ = ["LAST_LAYER_REASONER_ONLY_KEYS", "TRAINABLE_NAME_KEYS", "Cosmos3Mot"]

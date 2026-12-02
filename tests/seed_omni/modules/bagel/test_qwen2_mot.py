@@ -21,13 +21,11 @@ from tests.seed_omni.modules.bagel.helpers import (
 )
 from veomni.models.checkpoint.weights import load_model_weights
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated import accelerated
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAttentionAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import BagelQwen2MoTAttentionAccelerated
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.configuration import BagelQwen2MoTConfig
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_attention_metadata,
@@ -35,8 +33,11 @@ from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_sdpa_mask,
     pad_mot_attention_metadata,
 )
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT, BagelQwen2RotaryEmbedding
-from veomni.models.seed_omni.modules.bagel.siglip_navit.accelerated.accelerated import BagelSiglipNavitAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import (
+    BagelQwen2MoT,
+    BagelQwen2RotaryEmbedding,
+    accelerated,
+)
 from veomni.models.seed_omni.modules.bagel.siglip_navit.configuration import BagelSiglipNavitConfig
 from veomni.models.seed_omni.modules.bagel.siglip_navit.modeling import BagelSiglipNavit
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import _OMNI_POSITION_IDS, _OMNI_TOKEN_LEN
@@ -95,16 +96,16 @@ def _expand_magi_mask(mask: MagiAttentionMask, sequence_length: int) -> torch.Te
 def test_bagel_registry_and_yaml_graphs_load(infer_graph: str) -> None:
     """Verify all five BAGEL modules are registered and train + infer YAML configs resolve cleanly."""
     expected = {
-        "bagel_text_encoder": ("BagelTextEncoder", "BagelTextEncoderAccelerated"),
-        "bagel_siglip_navit": ("BagelSiglipNavit", "BagelSiglipNavitAccelerated"),
+        "bagel_text_encoder": ("BagelTextEncoder", "BagelTextEncoder"),
+        "bagel_siglip_navit": ("BagelSiglipNavit", "BagelSiglipNavit"),
         "bagel_qwen2_mot": ("BagelQwen2MoT", "BagelQwen2MoTAccelerated"),
-        "bagel_flow_connector": ("BagelFlowConnector", "BagelFlowConnectorAccelerated"),
-        "bagel_vae": ("BagelVAE", "BagelVAEAccelerated"),
+        "bagel_flow_connector": ("BagelFlowConnector", "BagelFlowConnector"),
+        "bagel_vae": ("BagelVAE", "BagelVAE"),
     }
     for model_type, (native_name, accel_name) in expected.items():
         assert model_type in OMNI_CONFIG_REGISTRY.valid_keys()
         assert OMNI_MODEL_REGISTRY[model_type]().__name__ == native_name
-        assert OMNI_ACCELERATED_MODEL_REGISTRY[model_type]().__name__ == accel_name
+        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == accel_name
     assert {"bagel_siglip_navit", "bagel_vae"}.issubset(set(OMNI_PROCESSOR_REGISTRY.valid_keys()))
 
     cfg = load_omni_config(
@@ -258,7 +259,7 @@ def test_bagel_modules_ops_dispatch_meta_rotary_and_flops(available_nvidia_ops) 
     assert siglip.vision_model.encoder.layers[0].self_attn.veomni_attn.impl == "veomni_sdpa"
 
     # Multi-image SigLIP FLOPs meter uses per-image lengths while keeping per-sample token counts
-    acc_siglip = BagelSiglipNavitAccelerated(siglip_cfg)
+    acc_siglip = BagelSiglipNavit(siglip_cfg)
     acc_siglip.config.num_hidden_layers = 26
     patch_dim = siglip_cfg.num_channels * siglip_cfg.patch_size * siglip_cfg.patch_size
     items = [

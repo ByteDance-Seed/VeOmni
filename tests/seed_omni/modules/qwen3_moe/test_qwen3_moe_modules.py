@@ -44,7 +44,7 @@ from veomni.arguments.arguments_types import AcceleratorConfig, ModelArguments
 from veomni.arguments.omni_arguments_types import build_omni_module_runtime_args
 from veomni.models.checkpoint.convert import get_checkpoint_tensor_converter
 from veomni.models.checkpoint.weights import post_process_after_weight_loading
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -130,8 +130,8 @@ def _build_conversation_list() -> list[list[ConversationItem]]:
 
 def _build_qwen3_moe_modules(dtype: torch.dtype = torch.float32, *, moe_overrides: dict | None = None):
     """A fresh ``qwen3_text_encoder`` + ``qwen3_moe_llm`` pair on tiny configs."""
-    TextEncoderAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_text_encoder"]()
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    TextEncoderAcc = OMNI_MODEL_REGISTRY["qwen3_text_encoder"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     te_cfg = Qwen3TextEncoderConfig(
@@ -176,7 +176,7 @@ def test_qwen3_moe_registers_config_model_and_accelerated_factories():
     """A split-checkpoint subfolder resolves through all three registries."""
     assert "qwen3_moe_llm" in set(OMNI_CONFIG_REGISTRY.valid_keys())
     assert "qwen3_moe_llm" in set(OMNI_MODEL_REGISTRY.valid_keys())
-    assert "qwen3_moe_llm" in set(OMNI_ACCELERATED_MODEL_REGISTRY.valid_keys())
+    assert "qwen3_moe_llm" in set(OMNI_MODEL_REGISTRY.valid_keys())
     # The vocabulary half is MoE-agnostic and must stay the dense module.
     assert "qwen3_text_encoder" in set(OMNI_MODEL_REGISTRY.valid_keys())
 
@@ -203,7 +203,7 @@ def test_qwen3_moe_builds_under_each_dense_attention_backend(attn_implementation
 
 def test_qwen3_moe_declares_the_expert_parallel_plan():
     """Both fused expert tensors are ``Shard(0)`` over ``ep``, keyed module-locally."""
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
     model = MoeAcc(MoeConfig(text_config=_tiny_qwen3_moe_cfg(), ops_implementation=make_eager_ops_config()))
 
@@ -321,7 +321,7 @@ def test_qwen3_moe_backbone_never_ties_embeddings():
     caller set is preserved — ``qwen3_text_encoder`` reads it for the one tie that
     is real.
     """
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     cfg = MoeConfig(
@@ -589,7 +589,7 @@ def test_qwen3_moe_flops_account_for_dense_layers_mixed_into_the_stack():
     ``intermediate_size`` (2048), so a dense layer is *cheaper* than a sparse one.
     Counting every layer as sparse over-reports FLOPs for those configs.
     """
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     base = {

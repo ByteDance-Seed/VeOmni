@@ -259,135 +259,12 @@ class JanusVqvaeVectorQuantizer(JanusVQVAEVectorQuantizer):
         return quantized, loss, min_encoding_indices
 
 
-class JanusVqvae(BaseMixin, TrainingModuleMixin, MetricMeterMixin, InferenceMixin, PretrainedOmniModule):
-    """VQVAE + generation head for Janus VQ image generation.
+_FUSED_CE_IMPLS = frozenset({"chunk_loss", "liger_kernel"})
+"""CE rows that consume ``(hidden_states, weight)`` instead of materialised logits.
 
-    The VQVAE encoder/decoder is frozen by default (matching the Janus
-    paper).  Only the generation projection layers
-    (``generation_embeddings``, ``generation_aligner``,
-    ``generation_head``) are trainable.
-    """
-
-    config_class = JanusVqvaeConfig
-    image_processor_class = JanusVqvaeProcessor
-    preprocessor_class = JanusVqvaePreprocessor
-    base_model_prefix = "janus_vqvae"
-    main_input_name = "pixel_values"
-    # Mirrors HF ``JanusVQVAE._no_split_modules`` with our quantiser subclass in
-    # place of theirs, so the FSDP wrap plan is unchanged by the swap below.
-    _no_split_modules = ["JanusVQVAEAttnBlock", "JanusVQVAEResnetBlock", "JanusVqvaeVectorQuantizer"]
-    # The codec runs through VeOmni's patched attention, which takes the selected
-    # backend explicitly; HF gates each spelling on these flags.
-    _supports_sdpa = True
-    _supports_flash_attn = True
-    _supports_flex_attn = True
-
-    def __init__(self, config: JanusVqvaeConfig):
-        super().__init__(config)
-        self.config = config
-        self.vqmodel = JanusVQVAE._from_config(config.vq_config)
-        self.vqmodel.quantize = JanusVqvaeVectorQuantizer(config.vq_config)
-        self.generation_embeddings = nn.Embedding(config.vq_config.num_embeddings, config.vq_config.embed_dim)
-        self.generation_aligner = JanusVQVAEAlignerMLP(config.vq_config)
-        self.generation_head = JanusVQVAEHead(config.vq_config)
-        self._image_processor: JanusVqvaeProcessor = None
-        self._vq_buffer: List[int] = []
-        self.post_init()
-
-    def freeze_model(self) -> None:
-        """Partial freeze: only the inner VQVAE codec (``vqmodel``).
-
-        Matches the Janus recipe — the generation projection heads
-        (``generation_embeddings`` / ``generation_aligner`` /
-        ``generation_head``) stay trainable, so this module still gets an
-        optimizer (over those heads).  Overrides the base whole-module
-        default; gated on ``config.freeze`` (default ``True``).
-        """
-        if self.config.freeze:
-            self.vqmodel.requires_grad_(False)
-
-    def _encode_pixels(self, pixel_values: torch.Tensor) -> Dict[str, torch.Tensor]:
-        # ``vqmodel.encode`` returns a straight-through quantiser output whose
-        # ``embedding_loss`` is the only differentiable codec objective. The graph
-        # looks the discrete ``image_tokens`` up through a fresh embedding, so that
-        # loss never reaches the total and codec parameters receive no gradient —
-        # which is why ``freeze`` must stay on. Reject the other setting here rather
-        # than let it look trainable while nothing updates it.
-        if not self.config.freeze:
-            raise NotImplementedError(
-                "JanusVqvae: freeze=False is unsupported — the training graphs consume only the "
-                "discrete VQ tokens, so the codec receives no gradient. Add the codec's "
-                "embedding_loss to the loss before enabling this."
-            )
-        with torch.no_grad():
-            vq_out = self.vqmodel.encode(pixel_values)
-        vq_token_ids = vq_out.image_tokens
-        image_embeds = self.generation_aligner(self.generation_embeddings(vq_token_ids))
-        if vq_token_ids.dim() == 1:
-            b = pixel_values.size(0)
-            vq_token_ids = vq_token_ids.reshape(b, -1)
-            image_embeds = image_embeds.reshape(b, vq_token_ids.size(1), image_embeds.size(-1))
-        return {"image_embeds": image_embeds, "vq_token_ids": vq_token_ids}
-
-    def _dummy_encode_outputs(self, pixel_values: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Zero stand-ins shaped exactly like :meth:`_encode_pixels`' output (same
-        batch + per-image token count) for the non-FSDP dummy, whose codec forward
-        is skipped (no gradient anchor needed without FSDP). Emitting real-shaped
-        zeros instead of ``None`` lets the pre/post hooks treat every batch
-        identically — no ``None`` / dummy special-casing downstream."""
-        vq = self.config.vq_config
-        downsample = 2 ** (len(vq.channel_multiplier) - 1)
-        b, _, h, w = pixel_values.shape
-        num_tokens = (h // downsample) * (w // downsample)
-        return {
-            "image_embeds": pixel_values.new_zeros(b, num_tokens, vq.projection_dim),
-            "vq_token_ids": pixel_values.new_zeros(b, num_tokens, dtype=torch.long),
-        }
-
-    def encode(
-        self,
-        pixel_values: Optional[torch.Tensor] = None,
-        is_dummy: bool = False,
-    ) -> Dict[str, Any]:
-        del is_dummy
-        return self._encode_pixels(pixel_values)
-
-    def decode(
-        self,
-        hidden_states: Optional[torch.Tensor] = None,
-        labels: Optional[torch.Tensor] = None,
-        is_dummy: bool = False,
-        **kwargs: Any,
-    ) -> Dict[str, Any]:
-        del kwargs, is_dummy
-        if hidden_states is None or labels is None:
-            return {}
-        # Always route through ``_vq_loss`` — it reduces the loss over the whole
-        # ``dp_sp`` (``fsdp_group``) mesh, so EVERY data-parallel rank must reach
-        # the collective (an early ``is_dummy`` return on only some DP ranks would
-        # desync it and hang). An all-dummy span is handled naturally: its rows are
-        # ``-100`` so CE contributes 0 and the clamped denominator yields 0.0 (not
-        # NaN), while ``generation_head`` still runs as the FSDP gradient anchor.
-        labels_dev = labels.to(hidden_states.device)
-        loss_tokens = (labels_dev.reshape(-1) != -100).sum()
-        return {"loss": self._vq_loss(hidden_states, labels_dev), "loss_tokens": loss_tokens}
-
-    def _vq_loss(self, hidden_states: torch.Tensor, gt_token_ids: torch.Tensor) -> torch.Tensor:
-        # ``hidden_states`` is already teacher-forcing aligned in
-        # ``_prepare_decode_inputs`` (row i = hidden after the previous token,
-        # predicting VQ id i), so no further shift here — shifting again would
-        # mis-align by one and bleed across concatenated image spans. Labels are VQ
-        # codebook ids with -100 on dummy rows, so CE always uses ``ignore_index=-100``.
-        # ``generation_head`` runs unconditionally (FSDP gradient anchor), and the
-        # loss is a token-weighted mean over VALID rows: summing CE then dividing by
-        # the clamped valid-token count makes an all-dummy span yield 0.0 instead of
-        # NaN, on every path.
-        labels = gt_token_ids.to(hidden_states.device)
-        logits = self.generation_head(hidden_states)
-        flat_labels = labels.reshape(-1)
-        ce_sum = F.cross_entropy(logits.reshape(-1, logits.size(-1)), flat_labels, ignore_index=-100, reduction="sum")
-        n_valid_local = (flat_labels != -100).sum().clamp(min=1)
-        return ce_sum / n_valid_local
+They are fused-linear: passing logits leaves ``weight`` empty and the kernel
+raises ``chunk_loss requires a nonempty ``weight`` (fused-linear path)``.
+"""
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -584,6 +461,137 @@ class MeterMixin(MetricMeterMixin):
     config: JanusVqvaeConfig
 
     _image_processor: JanusVqvaeProcessor
+
+
+class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    """VQVAE + generation head for Janus VQ image generation.
+
+    The VQVAE encoder/decoder is frozen by default (matching the Janus
+    paper).  Only the generation projection layers
+    (``generation_embeddings``, ``generation_aligner``,
+    ``generation_head``) are trainable.
+    """
+
+    config_class = JanusVqvaeConfig
+    image_processor_class = JanusVqvaeProcessor
+    preprocessor_class = JanusVqvaePreprocessor
+    base_model_prefix = "janus_vqvae"
+    main_input_name = "pixel_values"
+    # Mirrors HF ``JanusVQVAE._no_split_modules`` with our quantiser subclass in
+    # place of theirs, so the FSDP wrap plan is unchanged by the swap below.
+    _no_split_modules = ["JanusVQVAEAttnBlock", "JanusVQVAEResnetBlock", "JanusVqvaeVectorQuantizer"]
+    # The codec runs through VeOmni's patched attention, which takes the selected
+    # backend explicitly; HF gates each spelling on these flags.
+    _supports_sdpa = True
+    _supports_flash_attn = True
+    _supports_flex_attn = True
+
+    def __init__(self, config: JanusVqvaeConfig):
+        super().__init__(config)
+        self.config = config
+        self.vqmodel = JanusVQVAE._from_config(config.vq_config)
+        self.vqmodel.quantize = JanusVqvaeVectorQuantizer(config.vq_config)
+        self.generation_embeddings = nn.Embedding(config.vq_config.num_embeddings, config.vq_config.embed_dim)
+        self.generation_aligner = JanusVQVAEAlignerMLP(config.vq_config)
+        self.generation_head = JanusVQVAEHead(config.vq_config)
+        self._image_processor: JanusVqvaeProcessor = None
+        self._vq_buffer: List[int] = []
+        self.post_init()
+
+    def freeze_model(self) -> None:
+        """Partial freeze: only the inner VQVAE codec (``vqmodel``).
+
+        Matches the Janus recipe — the generation projection heads
+        (``generation_embeddings`` / ``generation_aligner`` /
+        ``generation_head``) stay trainable, so this module still gets an
+        optimizer (over those heads).  Overrides the base whole-module
+        default; gated on ``config.freeze`` (default ``True``).
+        """
+        if self.config.freeze:
+            self.vqmodel.requires_grad_(False)
+
+    def _encode_pixels(self, pixel_values: torch.Tensor) -> Dict[str, torch.Tensor]:
+        # ``vqmodel.encode`` returns a straight-through quantiser output whose
+        # ``embedding_loss`` is the only differentiable codec objective. The graph
+        # looks the discrete ``image_tokens`` up through a fresh embedding, so that
+        # loss never reaches the total and codec parameters receive no gradient —
+        # which is why ``freeze`` must stay on. Reject the other setting here rather
+        # than let it look trainable while nothing updates it.
+        if not self.config.freeze:
+            raise NotImplementedError(
+                "JanusVqvae: freeze=False is unsupported — the training graphs consume only the "
+                "discrete VQ tokens, so the codec receives no gradient. Add the codec's "
+                "embedding_loss to the loss before enabling this."
+            )
+        with torch.no_grad():
+            vq_out = self.vqmodel.encode(pixel_values)
+        vq_token_ids = vq_out.image_tokens
+        image_embeds = self.generation_aligner(self.generation_embeddings(vq_token_ids))
+        if vq_token_ids.dim() == 1:
+            b = pixel_values.size(0)
+            vq_token_ids = vq_token_ids.reshape(b, -1)
+            image_embeds = image_embeds.reshape(b, vq_token_ids.size(1), image_embeds.size(-1))
+        return {"image_embeds": image_embeds, "vq_token_ids": vq_token_ids}
+
+    def _dummy_encode_outputs(self, pixel_values: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Zero stand-ins shaped exactly like :meth:`_encode_pixels`' output (same
+        batch + per-image token count) for the non-FSDP dummy, whose codec forward
+        is skipped (no gradient anchor needed without FSDP). Emitting real-shaped
+        zeros instead of ``None`` lets the pre/post hooks treat every batch
+        identically — no ``None`` / dummy special-casing downstream."""
+        vq = self.config.vq_config
+        downsample = 2 ** (len(vq.channel_multiplier) - 1)
+        b, _, h, w = pixel_values.shape
+        num_tokens = (h // downsample) * (w // downsample)
+        return {
+            "image_embeds": pixel_values.new_zeros(b, num_tokens, vq.projection_dim),
+            "vq_token_ids": pixel_values.new_zeros(b, num_tokens, dtype=torch.long),
+        }
+
+    def encode(
+        self,
+        pixel_values: Optional[torch.Tensor] = None,
+        is_dummy: bool = False,
+    ) -> Dict[str, Any]:
+        del is_dummy
+        return self._encode_pixels(pixel_values)
+
+    def decode(
+        self,
+        hidden_states: Optional[torch.Tensor] = None,
+        labels: Optional[torch.Tensor] = None,
+        is_dummy: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs, is_dummy
+        if hidden_states is None or labels is None:
+            return {}
+        # Always route through ``_vq_loss`` — it reduces the loss over the whole
+        # ``dp_sp`` (``fsdp_group``) mesh, so EVERY data-parallel rank must reach
+        # the collective (an early ``is_dummy`` return on only some DP ranks would
+        # desync it and hang). An all-dummy span is handled naturally: its rows are
+        # ``-100`` so CE contributes 0 and the clamped denominator yields 0.0 (not
+        # NaN), while ``generation_head`` still runs as the FSDP gradient anchor.
+        labels_dev = labels.to(hidden_states.device)
+        loss_tokens = (labels_dev.reshape(-1) != -100).sum()
+        return {"loss": self._vq_loss(hidden_states, labels_dev), "loss_tokens": loss_tokens}
+
+    def _vq_loss(self, hidden_states: torch.Tensor, gt_token_ids: torch.Tensor) -> torch.Tensor:
+        # ``hidden_states`` is already teacher-forcing aligned in
+        # ``_prepare_decode_inputs`` (row i = hidden after the previous token,
+        # predicting VQ id i), so no further shift here — shifting again would
+        # mis-align by one and bleed across concatenated image spans. Labels are VQ
+        # codebook ids with -100 on dummy rows, so CE always uses ``ignore_index=-100``.
+        # ``generation_head`` runs unconditionally (FSDP gradient anchor), and the
+        # loss is a token-weighted mean over VALID rows: summing CE then dividing by
+        # the clamped valid-token count makes an all-dummy span yield 0.0 instead of
+        # NaN, on every path.
+        labels = gt_token_ids.to(hidden_states.device)
+        logits = self.generation_head(hidden_states)
+        flat_labels = labels.reshape(-1)
+        ce_sum = F.cross_entropy(logits.reshape(-1, logits.size(-1)), flat_labels, ignore_index=-100, reduction="sum")
+        n_valid_local = (flat_labels != -100).sum().clamp(min=1)
+        return ce_sum / n_valid_local
 
 
 __all__ = ["InferenceMixin", "JanusVqvae"]

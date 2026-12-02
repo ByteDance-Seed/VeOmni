@@ -65,75 +65,6 @@ class InferenceMixin:
         return {"conversation_list": conversation_list}
 
 
-class Qwen3OmniAudioEncoder(BaseMixin, TrainingModuleMixin, InferenceMixin, PretrainedOmniModule):
-    """Qwen3-Omni audio tower — waveform mel features to LLM-space embeds."""
-
-    config_class = Qwen3OmniAudioEncoderConfig
-    preprocessor_class = Qwen3OmniAudioPreprocessor
-    base_model_prefix = "qwen3omni_audio"
-    main_input_name = "input_features"
-    # The tower's output rows are a plain per-clip concatenation, and each clip's
-    # output length is derivable from its mel length, so ``forward_post`` can hand
-    # the backbone this rank's window item by item.
-    supports_sp_sharded_handoff = True
-    _no_split_modules = ["Qwen3OmniMoeAudioEncoderLayer"]
-    supports_gradient_checkpointing = True
-
-    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        return attn_implementation
-
-    def __init__(self, config: Qwen3OmniAudioEncoderConfig):
-        super().__init__(config)
-        self.config = config
-        chunk = config.audio_config.n_window * 2
-        if chunk != UPSTREAM_CHUNK_FRAMES:
-            raise ValueError(
-                f"qwen3omni_audio: n_window={config.audio_config.n_window} gives a {chunk}-frame chunk, but the "
-                f"upstream audio tower hardcodes {UPSTREAM_CHUNK_FRAMES} frames when building its attention "
-                f"cu_seqlens. Only n_window={UPSTREAM_CHUNK_FRAMES // 2} (as shipped) is consistent; anything "
-                "else crashes inside attention with a split_with_sizes mismatch."
-            )
-        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(self.config.audio_config)
-        self.post_init()
-
-    def freeze_model(self) -> None:
-        """Freeze the whole tower when ``config.freeze`` (talker training)."""
-        if self.config.freeze:
-            self.audio_tower.requires_grad_(False)
-
-    @property
-    def compute_dtype(self) -> torch.dtype:
-        """The dtype the mel features must be in to meet the tower's first conv.
-
-        Read off the weight itself, and read *here* rather than in the caller,
-        because neither of the obvious answers is right under FSDP2 mixed
-        precision. ``PreTrainedModel.dtype`` reports the first parameter it
-        finds, which is an fp32 *shard* while the all-gather a forward body sees
-        is bf16; and a pre-forward hook that read this weight would read it
-        before the unshard, getting the same fp32 answer. By the time this
-        property runs, ``forward`` has been entered through ``__call__``, so the
-        unshard has happened and ``conv2d1`` is a real tensor.
-
-        ``conv2d1`` speaks for the tower: only ``Qwen3OmniMoeAudioEncoderLayer``
-        is in ``_no_split_modules``, so the conv stack shares this module's root
-        unit and one precision policy.
-        """
-        return self.audio_tower.conv2d1.weight.dtype
-
-    def forward(  # type: ignore[override]
-        self,
-        input_features: Optional[torch.FloatTensor] = None,
-        feature_lens: Optional[torch.LongTensor] = None,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        del kwargs
-        if input_features is None:
-            return {"audio_embeds": None}
-        input_features = input_features.to(dtype=self.compute_dtype)
-        outputs = self.audio_tower(input_features, feature_lens=feature_lens)
-        return {"audio_embeds": outputs.last_hidden_state}
-
-
 class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the audio tower.
 
@@ -242,6 +173,75 @@ class TrainingMixin(TrainingModuleMixin):
         return {"conversation_list": carrier}
 
 
+class Qwen3OmniAudioEncoder(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):
+    """Qwen3-Omni audio tower — waveform mel features to LLM-space embeds."""
+
+    config_class = Qwen3OmniAudioEncoderConfig
+    preprocessor_class = Qwen3OmniAudioPreprocessor
+    base_model_prefix = "qwen3omni_audio"
+    main_input_name = "input_features"
+    # The tower's output rows are a plain per-clip concatenation, and each clip's
+    # output length is derivable from its mel length, so ``forward_post`` can hand
+    # the backbone this rank's window item by item.
+    supports_sp_sharded_handoff = True
+    _no_split_modules = ["Qwen3OmniMoeAudioEncoderLayer"]
+    supports_gradient_checkpointing = True
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        return attn_implementation
+
+    def __init__(self, config: Qwen3OmniAudioEncoderConfig):
+        super().__init__(config)
+        self.config = config
+        chunk = config.audio_config.n_window * 2
+        if chunk != UPSTREAM_CHUNK_FRAMES:
+            raise ValueError(
+                f"qwen3omni_audio: n_window={config.audio_config.n_window} gives a {chunk}-frame chunk, but the "
+                f"upstream audio tower hardcodes {UPSTREAM_CHUNK_FRAMES} frames when building its attention "
+                f"cu_seqlens. Only n_window={UPSTREAM_CHUNK_FRAMES // 2} (as shipped) is consistent; anything "
+                "else crashes inside attention with a split_with_sizes mismatch."
+            )
+        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(self.config.audio_config)
+        self.post_init()
+
+    def freeze_model(self) -> None:
+        """Freeze the whole tower when ``config.freeze`` (talker training)."""
+        if self.config.freeze:
+            self.audio_tower.requires_grad_(False)
+
+    @property
+    def compute_dtype(self) -> torch.dtype:
+        """The dtype the mel features must be in to meet the tower's first conv.
+
+        Read off the weight itself, and read *here* rather than in the caller,
+        because neither of the obvious answers is right under FSDP2 mixed
+        precision. ``PreTrainedModel.dtype`` reports the first parameter it
+        finds, which is an fp32 *shard* while the all-gather a forward body sees
+        is bf16; and a pre-forward hook that read this weight would read it
+        before the unshard, getting the same fp32 answer. By the time this
+        property runs, ``forward`` has been entered through ``__call__``, so the
+        unshard has happened and ``conv2d1`` is a real tensor.
+
+        ``conv2d1`` speaks for the tower: only ``Qwen3OmniMoeAudioEncoderLayer``
+        is in ``_no_split_modules``, so the conv stack shares this module's root
+        unit and one precision policy.
+        """
+        return self.audio_tower.conv2d1.weight.dtype
+
+    def forward(  # type: ignore[override]
+        self,
+        input_features: Optional[torch.FloatTensor] = None,
+        feature_lens: Optional[torch.LongTensor] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        del kwargs
+        if input_features is None:
+            return {"audio_embeds": None}
+        input_features = input_features.to(dtype=self.compute_dtype)
+        outputs = self.audio_tower(input_features, feature_lens=feature_lens)
+        return {"audio_embeds": outputs.last_hidden_state}
+
+
 def _scatter_audio_window(
     items: List[ConversationItem],
     embeds: torch.Tensor,
@@ -257,7 +257,7 @@ def _scatter_audio_window(
     same derivation the gather path uses, so both paths agree on the segment
     boundaries by construction.
     """
-    from ....base.sp_shard import split_sp_sharded_tensor
+    from ...base.sp_shard import split_sp_sharded_tensor
 
     if not items:
         return
