@@ -35,9 +35,9 @@ trainer times the whole step once.
 
 Metering is opt-in through multiple inheritance. `BaseMixin` does **not**
 inherit `MetricMeterMixin`, and modules that do not mix it in contribute nothing.
-Add it next to the module's other VeOmni mixins (the
-[`VeOmniMixin`](../../../veomni/models/seed_omni/modules/fake_model/fake_module_a/accelerated/accelerated.py#L47)
-in the module's `accelerated/accelerated.py`) and implement `estimate_flops`.
+Add it next to the module's other training mixins (the
+[`MeterMixin`](../../../veomni/models/seed_omni/modules/fake_model/fake_module_a/modeling.py)
+in the module's `modeling.py`) and implement `estimate_flops`.
 Call `metric_meter_set_seqlens` from the module's
 [`@pre_forward`](../../../veomni/models/seed_omni/mixins/training_module_mixin.py#L26)
 hook:

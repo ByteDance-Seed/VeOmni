@@ -9,9 +9,9 @@ a base class.
 - Graph collection: [`OmniModel.forward`](../../../veomni/models/seed_omni/modeling_omni.py)
 - Trainer reduction: [`OmniTrainer.forward_backward_step` / `train_step`](../../../veomni/trainer/omni/omni_trainer.py)
 - Reference implementations:
-  [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/accelerated/accelerated.py),
-  [`JanusVqvae`](../../../veomni/models/seed_omni/modules/janus/vqvae/accelerated/accelerated.py),
-  [`BagelFlowConnector`](../../../veomni/models/seed_omni/modules/bagel/flow_connector/accelerated/accelerated.py)
+  [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/modeling.py),
+  [`JanusVqvae`](../../../veomni/models/seed_omni/modules/janus/vqvae/modeling.py),
+  [`BagelFlowConnector`](../../../veomni/models/seed_omni/modules/bagel/flow_connector/modeling.py)
 
 ## Why modules report it
 
@@ -45,10 +45,10 @@ model-specific shifting rules.
    - Reporting an **unreduced local** count alongside a **group-reduced** loss
      silently produces wrong (`local_tokens^2 / group_tokens`) weighting across
      ranks.
-3. **`post_forward` ownership**: The pure-HF `decode` / `forward` method may
-   return a local `"loss_tokens"` count, while the accelerated `post_forward`
-   (or accelerated `decode`) owns the distributed reduction and writes
-   `"_loss_tokens"` into the batch dict alongside `"_loss"`. `OmniModel.forward`
+3. **`post_forward` ownership**: The `decode` / `forward` endpoint may return a
+   local `"loss_tokens"` count, while the module's `post_forward` (or its
+   `decode`) owns the distributed reduction and writes `"_loss_tokens"` into the
+   batch dict alongside `"_loss"`. `OmniModel.forward`
    pops both keys per node into `result["losses"]` and `result["loss_tokens"]`.
 4. **Zero-supervision micro-batches**: When a rank has zero valid targets,
    emit `_loss = 0.0` (anchored to the graph so FSDP2 collectives still run)
@@ -73,7 +73,7 @@ from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.seed_omni.mixins.training_module_mixin import post_forward
 
 
-class MyAcceleratedHeadMixin:
+class TrainingMixin(TrainingModuleMixin):
     def decode(self, hidden_states, shift_labels, **kwargs):
         ps = get_parallel_state()
         reduce_group = (

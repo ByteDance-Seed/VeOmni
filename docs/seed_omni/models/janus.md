@@ -241,7 +241,7 @@ The two inference launches are described in
   (`OmniModel.from_pretrained`, `modeling.py`, no runtime).
 * **VeOmni Inferencer** — `python tasks/omni/infer_omni.py <base.yaml> …`
   (all-eager still loads native `OmniModel`; any FSDP2 / DDP / ExtraParallel
-  module builds `OmniModelRuntime` + `accelerated/accelerated.py`).
+  module builds `OmniModelRuntime` over the same `modeling.py` classes).
 
 `tasks/omni/infer_omni.py` runs a generation graph selected by
 `--model.model_config.infer_type` (a key into the `model.model_config.infer_graph`
