@@ -438,7 +438,8 @@
       "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
       "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
       "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
-      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently"
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
     ]
   },
   {

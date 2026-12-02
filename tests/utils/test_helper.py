@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 from transformers import Qwen2Config
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, VeOmniArguments, parse_args
 from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.lora import VeOmniLoraConfig
@@ -369,6 +370,7 @@ def _usable_devices() -> int:
     return count
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
 @pytest.mark.skipif(
     _usable_devices() < 2,
     reason="requires >= 2 usable accelerator devices to observe a per-device reseed",
@@ -392,14 +394,15 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
     previous_device = device_module.current_device()
     count = device_module.device_count()
     try:
-        # Give every device a genuinely *different* state. `torch.manual_seed()`
-        # seeds every device to the same value, so seeding alone would leave the
-        # two identical and make a single-device restore indistinguishable from an
-        # all-device one -- the test would pass without proving anything.
-        # Advancing each stream by a different number of draws separates them.
+        # Seed ONCE, outside the loop: `torch.manual_seed()` seeds every device,
+        # so calling it per device would reset the streams of the devices already
+        # visited and leave them identical again -- with three or more devices the
+        # last call collapses all of them. Different draw counts then separate the
+        # streams, which is what makes a single-device restore distinguishable
+        # from an all-device one.
+        torch.manual_seed(1000)
         for index in range(count):
             device_module.set_device(index)
-            torch.manual_seed(1000 + index)
             for _ in range(index + 1):
                 torch.rand(1, device=torch.device(device_module.current_device()))
         before = get_all()
