@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -14,7 +15,13 @@ from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, V
 from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.lora import VeOmniLoraConfig
 from veomni.utils import helper
-from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
+from veomni.utils.device import (
+    get_device_rng_state,
+    get_device_type,
+    get_dist_comm_backend,
+    get_torch_device,
+    set_device_rng_state,
+)
 
 
 logger = helper.create_logger(__name__)
@@ -196,11 +203,13 @@ def _restore_determinism_state():
     """Undo everything ``enable_full_determinism`` touches, even on failure.
 
     It writes six environment variables and flips ``torch.use_deterministic_*``
-    plus three ``torch.backends.cudnn`` flags. Without a restore, a test that
-    runs it leaks ``FLASH_ATTENTION_DETERMINISTIC=1`` into every later flash call
-    in the same process -- the tests would then pass or fail depending on order.
-    ``monkeypatch`` is not used because the function under test writes
-    ``os.environ`` directly rather than through the fixture.
+    plus three ``torch.backends.cudnn`` flags. It also reseeds four RNG streams
+    -- Python's, NumPy's global one, and both Torch CPU and CUDA -- so any of
+    them left behind changes what a later test in the same process draws.
+
+    ``monkeypatch`` is not relied on for the environment because the function
+    under test writes ``os.environ`` directly; the snapshot below is restored in
+    a ``finally`` so a failing assertion cannot leak either.
     """
     env_before = {name: os.environ.get(name) for name in _DETERMINISM_ENV}
     deterministic_before = torch.are_deterministic_algorithms_enabled()
@@ -210,7 +219,13 @@ def _restore_determinism_state():
         torch.backends.cudnn.benchmark,
         torch.backends.cudnn.enabled,
     )
-    rng_before = (random.getstate(), torch.get_rng_state())
+    py_rng_before = random.getstate()
+    np_rng_before = np.random.get_state()
+    torch_rng_before = torch.get_rng_state()
+    # `veomni.utils.device` owns the accelerator RNG accessor: it resolves the
+    # right namespace per backend and returns None when the host has none, so
+    # this stays device-agnostic and the device-api gate stays happy.
+    device_rng_before = get_device_rng_state()
     try:
         yield
     finally:
@@ -225,8 +240,10 @@ def _restore_determinism_state():
             torch.backends.cudnn.benchmark,
             torch.backends.cudnn.enabled,
         ) = cudnn_before
-        random.setstate(rng_before[0])
-        torch.set_rng_state(rng_before[1])
+        random.setstate(py_rng_before)
+        np.random.set_state(np_rng_before)
+        torch.set_rng_state(torch_rng_before)
+        set_device_rng_state(device_rng_before)
 
 
 def test_full_determinism_strict_controls_warn_only(monkeypatch):

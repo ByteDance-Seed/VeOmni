@@ -487,8 +487,8 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 ### Reproducibility
 
 `enable_full_determinism: true` seeds Python, NumPy, Torch and the accelerator,
-disables cuDNN autotuning, and narrows SDPA to its math backend. It is **not**
-sufficient for a bitwise-reproducible run on its own.
+and disables cuDNN autotuning. It does **not** change which SDPA backend runs,
+and it is **not** sufficient for a bitwise-reproducible run on its own.
 
 Determinism has two strengths, and only one of them is a guarantee:
 
@@ -499,29 +499,35 @@ Determinism has two strengths, and only one of them is a guarantee:
 
 SDPA's and FlashAttention's backwards both have nondeterministic kernels, so the
 default mode leaves low-order bits of e.g. an attention projection's gradient
-varying between runs; the difference compounds over steps until losses visibly
-diverge. Strict mode is opt-in because the deterministic kernels are slower.
+varying between runs; the difference compounds over steps. Strict mode is opt-in
+because the deterministic kernels are slower.
 
-`FLASH_ATTENTION_DETERMINISTIC` is what carries strict mode onto the flash path:
-the adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per
-call and forwards `deterministic=` to the kernel. A caller that passes its own
-`deterministic=` keyword wins over the environment variable — `wan` resolves the
-flag itself, for instance.
+`FLASH_ATTENTION_DETERMINISTIC` is set by `enable_full_determinism` in **both**
+modes — it is not switched on by strict mode. It selects the *kernel*: the
+adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per call and
+forwards `deterministic=` to FlashAttention. Strict mode selects the
+*enforcement* (`warn_only`), i.e. what happens elsewhere when no deterministic
+kernel exists. A caller that passes its own `deterministic=` keyword wins over
+the environment variable — `wan` resolves the flag itself, for instance.
 
 Two things strict mode does not do:
 
-- It does not narrow the SDPA backend list beyond what `enable_full_determinism`
-  already does. Run with `strict` on a path whose masked attention still lands
-  on a nondeterministic backend, and it raises rather than silently degrading.
+- It does not narrow the SDPA backend list. A masked-attention path that lands
+  on a nondeterministic backend simply raises under `strict` rather than
+  silently degrading, so a configuration that needs bitwise equality there has
+  to narrow the backends itself.
 - It does not cover every custom kernel. MoE expert routing and the scatter-add
   style reductions in `veomni/ops/` have their own atomic-accumulation kernels
   with no deterministic variant; strict mode cannot make those bitwise.
   `enable_batch_invariant_mode` is a different guarantee (one token's result does
   not depend on what else shares its batch), not a substitute for this one.
 
-To confirm a change did not alter training arithmetic, run the same config twice
-with strict mode on and compare `loss` and `grad_norm` — they should match
-exactly, not approximately.
+So running a config twice under strict mode reproduces bit for bit **only if
+every kernel the run executes has a deterministic path** — true for the
+mask-attention and dense-MLP families exercised in CI, not guaranteed for a
+configuration that routes through one of the kernels above. When it does hold,
+`loss` and `grad_norm` match exactly rather than approximately, which is what
+makes them usable as a refactoring check.
 
 ### TorchCompileConfig
 
