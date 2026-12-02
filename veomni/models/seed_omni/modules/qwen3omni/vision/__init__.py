@@ -22,13 +22,6 @@ def register_qwen3omni_vision_model():
     return Qwen3OmniVisionEncoder
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("qwen3omni_vision")
-def register_qwen3omni_vision_accelerated_model():
-    from .accelerated import Qwen3OmniVisionEncoderAccelerated
-
-    return Qwen3OmniVisionEncoderAccelerated
-
-
 @OMNI_PROCESSOR_REGISTRY.register("qwen3omni_vision")
 def register_qwen3omni_vision_processor():
     from .processing import Qwen3OmniVisionImageProcessor
