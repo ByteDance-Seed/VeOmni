@@ -43,7 +43,7 @@ are fp8 with a scale every 32 columns. This converter **does not change that**.
 Each scale rides with its weight as ``P + "_scale"``
 (``...wq_a.weight`` -> ``...wq_a.weight_scale``,
 ``...experts.gate_up_proj`` -> ``...gate_up_proj_scale``). Training spends the
-scale at load; inference keeps the quantized modules. See ``dequant.py`` and
+scale at load; inference keeps the quantized modules. See
 ``checkpoint_tensor_converter.py``.
 
 Not converted
@@ -76,8 +76,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from ...utils.convert_registry import OMNI_CONVERT_REGISTRY, load_family_graphs
-from .dequant import fuse_gate_up
-from .released_names import (
+from .checkpoint_tensor_converter import fuse_gate_up
+from .hf_layout import (
     MODULES,
     TEXT_ENCODER_NAMES,
     VISION_PREFIXES,

@@ -65,7 +65,7 @@ from ....base.sp_shard import (
     sp_valid_in_window,
     split_sp_sharded_tensor,
 )
-from ...quant_scheme import quantized_storage_dtype
+from ...checkpoint_tensor_converter import quantized_storage_dtype
 from ..configuration import DeepseekV41LlmConfig
 from ..modeling import DeepseekV41Llm, SequenceShard
 

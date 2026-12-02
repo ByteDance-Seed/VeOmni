@@ -12,36 +12,248 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load-time dequant for the split DeepSeek-V4.1 checkpoint.
+"""Quantization scheme, FP8/FP4 blockwise quant/dequant, and load-time converters for DeepSeek-V4.1.
 
-The converter writes the released dtypes (fp8 dense, packed fp4 experts, fp8
-n-gram tables) and carries each scale as ``<param>_scale``. Training builds
-ordinary bf16 parameters -- the same graph DeepSeek-V4 uses -- so this hook
-spends the scale while the tensors stream in, the way
-``DeepseekV4CheckpointTensorConverter`` does. Inference keeps
-``config.weight_quantization`` and does not install the hook: the quantized
-modules already match the file.
-
-The split checkpoint has already fused experts and renamed keys, so this
-converter only pairs a weight with its scale. It does not restack ``w1``/``w2``/``w3``.
+Covers three tightly coupled pieces of DeepSeek-V4.1 checkpoint storage:
+- **Quantization scheme**: block size ``32``, ``ue8m0`` scale format, and
+  :func:`quantized_storage_dtype` (training / quantizing GEMM ops allocate bf16
+  master weights and trigger load-time dequantization).
+- **Blockwise FP8/FP4 primitives**: undo the released checkpoint's FP8 dense
+  (``(32, 32)`` / ``(1, 32)``) and packed FP4 routed-expert quantizations, and
+  re-quantize them back for export.
+- **Load-time converters**: pair weights with their ``<param>_scale`` tensors,
+  dequantize to bf16 for training, and stack per-expert ``w1``/``w2``/``w3``
+  slabs when loading straight from a release directory.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Callable, Generator
+from typing import Callable, Generator, Sequence
 
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from .....models.transformers.deepseek_v4.checkpoint_tensor_converter import (
+    _FP4_E2M1_VALUES,
+    _dequantize_scaled_weight,
+)
 from ....checkpoint.convert import ConvertedCheckpointTensor
-from .dequant import dequant_fp4_blockwise, dequant_fp8_blockwise, quant_fp4_blockwise, quant_fp8_blockwise
 from .llm.configuration import (
     RELEASED_ENGRAM_LAYER_IDS,
     RELEASED_NUM_HIDDEN_LAYERS,
     shrink_layer_schedule,
 )
-from .quant_scheme import QUANT_BLOCK_SIZE, SCALE_DTYPE, quantized_storage_dtype
+
+
+# ---------------------------------------------------------------------------
+# Released quantization scheme
+# ---------------------------------------------------------------------------
+
+#: ``quantization_config.weight_block_size`` in the released config, and the
+#: width of one activation quantization block. Both sides must agree: the
+#: kernels index a weight's scale by the same block counter as the activation's.
+QUANT_BLOCK_SIZE = 32
+
+#: ``quantization_config.scale_fmt``. Rounds every scale up to a power of two,
+#: which is what lets it be stored as a bare exponent.
+SCALE_FMT = "ue8m0"
+
+#: The bare exponent that ``SCALE_FMT`` makes possible: no mantissa, one byte.
+SCALE_DTYPE = torch.float8_e8m0fnu
+
+#: The GEMM families that carry quantized weights. Quantizing training rows
+#: consume bf16 parameters and quantize GEMM operands on the fly, so selecting
+#: any of them (as default or in a per-site override) implies bf16 allocation
+#: and load-time dequantization.
+_GEMM_FIELDS = ("moe_implementation", "linear_implementation", "gated_mlp_implementation")
+_QUANTIZING_OP_IMPLS = frozenset({"deepgemm", "qat", "torchao"})
+
+
+def _llm_uses_quantizing_ops(config) -> bool:
+    """Whether any GEMM family on ``config`` can resolve to a quantizing training row."""
+    if getattr(config, "model_type", None) not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
+        return False
+    from .....ops import OpsSelection
+    from .llm.modeling import resolve_module_op_impl
+
+    for field in _GEMM_FIELDS:
+        selection = resolve_module_op_impl(config, field)
+        if selection is None:
+            continue
+        if any(impl in _QUANTIZING_OP_IMPLS for impl in OpsSelection.from_config_value(selection).all_impls()):
+            return True
+    return False
+
+
+def quantized_storage_dtype(config) -> torch.dtype | None:
+    """The dtype the released weights are stored in, or ``None`` for bf16.
+
+    ``config.weight_quantization`` is present on the converted files (released
+    dtypes). Training clears it so the llm allocates bf16 Parameters and
+    ``DeepseekV41DequantConverter`` spends the scales at load. Selecting a
+    quantizing training op (``deepgemm``, ``qat``, or ``torchao``) on any GEMM
+    family of ``deepseek_v41_llm`` implies the same bf16 parameter allocation
+    and load-time dequantization automatically, since those rows consume bf16
+    parameters and quantize GEMM operands on the fly.
+
+    The scheme is checked rather than assumed. The kernels index a weight's
+    scale by the same block counter as the activation's, so a checkpoint
+    quantized on a different block width would not fail to run -- it would read
+    the wrong scale for every block and return plausible nonsense.
+    """
+    declared = getattr(config, "weight_quantization", None)
+    if not declared or _llm_uses_quantizing_ops(config):
+        return None
+
+    block_size = declared.get("weight_block_size", [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE])
+    if tuple(block_size) != (QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE):
+        raise ValueError(
+            f"This checkpoint is quantized in {tuple(block_size)} blocks, but the kernels here are "
+            f"built for {(QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE)}. Running it anyway would pair every "
+            "block with the wrong scale."
+        )
+    scale_fmt = declared.get("scale_fmt", SCALE_FMT)
+    if scale_fmt != SCALE_FMT:
+        raise ValueError(
+            f"This checkpoint's scales are {scale_fmt!r}, not {SCALE_FMT!r}. Only the latter rounds "
+            f"every scale to a power of two, which is what lets it be stored as the bare exponent "
+            f"{SCALE_DTYPE} the kernels read."
+        )
+    return torch.float8_e4m3fn
+
+
+# ---------------------------------------------------------------------------
+# Blockwise FP8 / packed FP4 quantize & dequantize primitives
+# ---------------------------------------------------------------------------
+
+#: e2m1 in bit order: 8 magnitudes, then the same 8 negated. Shared with
+#: ``veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter``.
+FP4_VALUES = _FP4_E2M1_VALUES
+
+
+def fp4_table(device: torch.device | None = None) -> torch.Tensor:
+    return torch.tensor(FP4_VALUES, dtype=torch.float32, device=device)
+
+
+def dequant_fp8_blockwise(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """``[out, in]`` fp8 plus its ``[out/bo, in/bi]`` block scale -> ``out_dtype``."""
+    if weight.ndim != 2 or scale.ndim != 2:
+        raise ValueError(f"expected 2-D weight and scale, got {tuple(weight.shape)} and {tuple(scale.shape)}")
+    if weight.size(0) % scale.size(0) or weight.size(1) % scale.size(1):
+        raise ValueError(
+            f"weight {tuple(weight.shape)} is not an integer number of blocks of scale {tuple(scale.shape)}"
+        )
+    out_block = weight.size(0) // scale.size(0)
+    in_block = weight.size(1) // scale.size(1)
+    if in_block not in (32, 128) or out_block not in (1, 32, 128):
+        raise ValueError(
+            f"unsupported fp8 block {(out_block, in_block)}: the released checkpoint uses (32, 32) for the "
+            "projections and (1, 32) for the engram tables, and the reference also accepts (128, 128). A "
+            "block outside that set means the scale was read for the wrong tensor, which would rescale "
+            "every block rather than fail."
+        )
+    return _dequantize_scaled_weight(weight, scale, packed_fp4=False).to(out_dtype)
+
+
+def dequant_fp4_blockwise(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """``[out, in/2]`` packed e2m1 plus its block scale -> ``[out, in]`` ``out_dtype`` (low nibble first)."""
+    if packed.dtype not in (torch.int8, torch.uint8):
+        raise ValueError(f"packed fp4 must arrive as int8/uint8, got {packed.dtype}")
+    if packed.ndim != 2:
+        raise ValueError(f"expected a 2-D packed weight, got {tuple(packed.shape)}")
+
+    out_dim = packed.size(0)
+    in_dim = packed.size(1) * 2
+    if scale.ndim != 2 or scale.size(0) != out_dim or in_dim % scale.size(1):
+        raise ValueError(f"fp4 scale {tuple(scale.shape)} does not block the unpacked weight {(out_dim, in_dim)}")
+    return _dequantize_scaled_weight(packed.view(torch.int8), scale, packed_fp4=True).to(out_dtype)
+
+
+#: Largest finite magnitudes of the two element formats.
+FP8_E4M3_MAX = 448.0
+FP4_E2M1_MAX = 6.0
+
+#: Midpoints between consecutive e2m1 magnitudes. A magnitude rounds to the
+#: smaller neighbour on a tie.
+_FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+#: Smallest block amax a scale is derived from, as in the reference, so an
+#: all-zero block gets a finite scale.
+_MIN_AMAX = 1e-4
+
+
+def _ue8m0_scale(amax: torch.Tensor, element_max: float) -> torch.Tensor:
+    """The power-of-two scale ``ue8m0`` stores: the smallest that fits ``amax`` in the element range."""
+    return torch.exp2(torch.ceil(torch.log2(amax.clamp_min(_MIN_AMAX) / element_max)))
+
+
+def quant_fp8_blockwise(
+    weight: torch.Tensor,
+    block: tuple[int, int] = (32, 32),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[out, in]`` -> fp8 e4m3 weight and its ``[out/bo, in/bi]`` ue8m0 block scale."""
+    if weight.ndim != 2:
+        raise ValueError(f"expected a 2-D weight, got {tuple(weight.shape)}")
+    out_block, in_block = block
+    if weight.size(0) % out_block or weight.size(1) % in_block:
+        raise ValueError(f"weight {tuple(weight.shape)} is not an integer number of {block} blocks")
+    blocked = weight.float().unflatten(0, (-1, out_block)).unflatten(-1, (-1, in_block))
+    scale = _ue8m0_scale(blocked.abs().amax(dim=(1, 3)), FP8_E4M3_MAX)
+    values = (blocked / scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+    quantized = values.flatten(2, 3).flatten(0, 1).to(torch.float8_e4m3fn)
+    return quantized, scale.to(torch.float8_e8m0fnu)
+
+
+def quant_fp4_blockwise(weight: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[out, in]`` -> packed e2m1 ``[out, in/2]`` int8 and its ``[out, in/block]`` ue8m0 scale."""
+    if weight.ndim != 2:
+        raise ValueError(f"expected a 2-D weight, got {tuple(weight.shape)}")
+    if weight.size(1) % block or block % 2:
+        raise ValueError(f"weight {tuple(weight.shape)} does not split into blocks of {block} columns")
+    blocked = weight.float().unflatten(-1, (-1, block))
+    scale = _ue8m0_scale(blocked.abs().amax(dim=-1), FP4_E2M1_MAX)
+    values = (blocked / scale[..., None]).flatten(1)
+    abs_vals = values.abs()
+    midpoints = torch.tensor(_FP4_MIDPOINTS, dtype=torch.float32, device=weight.device)
+    codes = torch.bucketize(abs_vals, midpoints).to(torch.uint8)
+    # Match IEEE/FP4 QAT nearest-even tie breaking: bucketize(right=False) maps
+    # every midpoint to the lower code, so round exact ties at odd codes up.
+    odd_ties = (abs_vals == 0.75) | (abs_vals == 1.75) | (abs_vals == 3.5)
+    codes = codes + odd_ties.to(torch.uint8)
+    codes = codes | torch.signbit(values).to(torch.uint8) << 3
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return packed.view(torch.int8), scale.to(torch.float8_e8m0fnu)
+
+
+def fuse_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """``w1`` and ``w3`` -> the ``[2I, H]`` slab ``DeepseekV4Experts`` expects (gate rows first)."""
+    if gate.shape != up.shape:
+        raise ValueError(f"w1 {tuple(gate.shape)} and w3 {tuple(up.shape)} must match")
+    return torch.cat([gate, up], dim=0)
+
+
+def stack_experts(per_expert: Sequence[torch.Tensor]) -> torch.Tensor:
+    """``[E, ...]`` from one tensor per expert, in expert-index order."""
+    return torch.stack(list(per_expert), dim=0)
+
+
+def split_block_shape(weight: torch.Tensor, scale: torch.Tensor) -> tuple[int, int]:
+    """The ``(out, in)`` block the scale implies. Exposed for diagnostics."""
+    return weight.size(0) // scale.size(0), weight.size(1) // scale.size(1)
+
+
+# ---------------------------------------------------------------------------
+# Load-time checkpoint tensor converters
+# ---------------------------------------------------------------------------
 
 
 _LAYER_ENGRAM_KEY = re.compile(r"^model\.layers\.(\d+)\.engram\.(.*)$")
@@ -669,13 +881,28 @@ def create_deepseek_v41_mtp_checkpoint_tensor_converter(model) -> DeepseekV41Llm
 
 
 __all__ = [
+    "FP4_E2M1_MAX",
+    "FP4_VALUES",
+    "FP8_E4M3_MAX",
+    "QUANT_BLOCK_SIZE",
+    "SCALE_DTYPE",
+    "SCALE_FMT",
     "DeepseekV41DequantConverter",
     "DeepseekV41LlmConverter",
     "create_deepseek_v41_llm_checkpoint_tensor_converter",
     "create_deepseek_v41_mtp_checkpoint_tensor_converter",
     "dequant_converted_weight",
+    "dequant_fp4_blockwise",
+    "dequant_fp8_blockwise",
+    "fp4_table",
+    "fuse_gate_up",
     "is_quantized_weight",
+    "quant_fp4_blockwise",
+    "quant_fp8_blockwise",
+    "quantized_storage_dtype",
     "remap_shrunk_checkpoint_key",
     "scale_key",
+    "split_block_shape",
+    "stack_experts",
     "weight_name_from_scale_name",
 ]

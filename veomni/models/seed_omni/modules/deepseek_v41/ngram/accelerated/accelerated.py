@@ -45,7 +45,7 @@ from .....mixins.base_mixin import BaseMixin
 from .....mixins.metric_meter_mixin import MetricMeterMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from .....utils.conversation import ConversationItem
-from ...quant_scheme import quantized_storage_dtype
+from ...checkpoint_tensor_converter import quantized_storage_dtype
 from ..configuration import DeepseekV41NgramConfig
 from ..modeling import DeepseekV41Ngram, pack_ngram_inputs
 

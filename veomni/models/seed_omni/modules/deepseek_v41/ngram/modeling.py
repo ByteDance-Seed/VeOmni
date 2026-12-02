@@ -48,8 +48,12 @@ from .....checkpoint.convert import ConvertedCheckpointTensor
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len
 from ...module_modeling_base import PretrainedOmniModule
-from ..dequant import dequant_fp8_blockwise
-from ..quant_scheme import QUANT_BLOCK_SIZE, SCALE_DTYPE, quantized_storage_dtype
+from ..checkpoint_tensor_converter import (
+    QUANT_BLOCK_SIZE,
+    SCALE_DTYPE,
+    dequant_fp8_blockwise,
+    quantized_storage_dtype,
+)
 from .configuration import DeepseekV41NgramConfig
 
 

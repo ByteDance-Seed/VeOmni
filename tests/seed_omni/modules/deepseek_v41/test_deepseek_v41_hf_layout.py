@@ -28,23 +28,22 @@ from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter im
     DeepseekV41DequantConverter,
     DeepseekV41LlmConverter,
     dequant_converted_weight,
-)
-from veomni.models.seed_omni.modules.deepseek_v41.convert_model import convert_deepseek_v41_checkpoint
-from veomni.models.seed_omni.modules.deepseek_v41.dequant import (
     dequant_fp4_blockwise,
     dequant_fp8_blockwise,
     quant_fp4_blockwise,
     quant_fp8_blockwise,
 )
-from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import build_deepseek_v41_hf_layout
-from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import DeepseekV41Llm
-from veomni.models.seed_omni.modules.deepseek_v41.released_names import (
+from veomni.models.seed_omni.modules.deepseek_v41.convert_model import convert_deepseek_v41_checkpoint
+from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import (
     LLM,
     MODULES,
+    MTP,
     NGRAM,
+    build_deepseek_v41_hf_layout,
     llm_layer_names,
     mtp_layer_names,
 )
+from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import DeepseekV41Llm
 from veomni.models.seed_omni.utils.hf_layout import (
     HFSource,
     attach_hf_source_converter,
@@ -331,9 +330,9 @@ def _load_direct_llm(release: str):
 @pytest.fixture(autouse=True)
 def _miniature_is_the_release(monkeypatch):
     """Any other depth reads as a shrunk stack, which remaps the release's layer ids."""
-    from veomni.models.seed_omni.modules.deepseek_v41 import checkpoint_tensor_converter, export
+    from veomni.models.seed_omni.modules.deepseek_v41 import checkpoint_tensor_converter, hf_layout
 
-    for module in (checkpoint_tensor_converter, export):
+    for module in (checkpoint_tensor_converter, hf_layout):
         monkeypatch.setattr(module, "RELEASED_NUM_HIDDEN_LAYERS", N_LAYERS)
         monkeypatch.setattr(module, "RELEASED_ENGRAM_LAYER_IDS", list(ENGRAM_LAYERS), raising=False)
 
@@ -464,7 +463,6 @@ _EXPERT_PARAM = re.compile(r"\.mlp\.experts\.(gate_up_proj|down_proj)(_scale)?$"
 
 def _load_direct_mtp(path: str):
     from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
-    from veomni.models.seed_omni.modules.deepseek_v41.released_names import MTP
 
     layout = build_deepseek_v41_hf_layout(path)
     config = layout.build_module_configs(path)[MTP]
@@ -533,7 +531,6 @@ def _stream_as_rank(
 class TestStreamLoad:
     def test_each_rank_streams_only_its_experts_of_both_ranges(self, release, monkeypatch):
         """Main layers hold 4 experts (``deepseek_v41_llm``) and draft stages 2 (``deepseek_v41_mtp``)."""
-        from veomni.models.seed_omni.modules.deepseek_v41.released_names import MTP
 
         path, _, _ = release
         for module_name, loader, kind, count in (
@@ -659,7 +656,7 @@ def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, 
 class TestNgramStreamLoad:
     def test_each_rank_streams_its_table_rows_and_gets_the_token_map(self, release, monkeypatch):
         """The tables shard by row with their scales read beside them; ``token_map`` is built, not read."""
-        from veomni.models.seed_omni.modules.deepseek_v41 import hf_layout as v41_hf_layout
+        from veomni.models.seed_omni.modules.deepseek_v41 import convert_model as v41_convert_model
         from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
 
         path, _, _ = release
@@ -674,7 +671,7 @@ class TestNgramStreamLoad:
         config = build_deepseek_v41_hf_layout(path).build_module_configs(path)[NGRAM]
         tables = _add_ngram_tables(path, config)
         token_map = torch.arange(config.vocab_size, dtype=torch.int64) % config.compressed_vocab_size
-        monkeypatch.setattr(v41_hf_layout, "build_ngram_token_map", lambda _path, _config: token_map.clone())
+        monkeypatch.setattr(v41_convert_model, "build_ngram_token_map", lambda _path, _config: token_map.clone())
 
         source = HFSource(path=os.path.realpath(path), model_type="deepseek_v41")
         whole = load_module_from_hf_source(DeepseekV41Ngram, config, source, NGRAM, device_map="cpu").state_dict()
@@ -748,7 +745,7 @@ class TestExport:
         from torch.distributed.tensor import DTensor, Shard
         from torch.testing._internal.distributed.fake_pg import FakeStore
 
-        from veomni.models.seed_omni.modules.deepseek_v41.export import _local_experts
+        from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import _local_experts
 
         # Rank 2 in a 2x2 (ep_fsdp=2, ep=2) mesh has ep_fsdp_rank=1, ep_rank=0 ->
         # physical chunk index = 0 * 2 + 1 = 1 -> start expert = 2.
@@ -913,7 +910,7 @@ def test_ngram_stream_load_rejects_truncated_table_below_logical_rows(tmp_path, 
     """Streaming EP load must reject checkpoint tables with fewer than logical ``num_embeddings`` rows."""
     import copy
 
-    from veomni.models.seed_omni.modules.deepseek_v41 import hf_layout as v41_hf_layout
+    from veomni.models.seed_omni.modules.deepseek_v41 import convert_model as v41_convert_model
 
     path = str(tmp_path / f"release_trunc_{quantized}")
     _release(path, quantized=quantized)
@@ -930,7 +927,7 @@ def test_ngram_stream_load_rejects_truncated_table_below_logical_rows(tmp_path, 
     trunc_cfg.num_embeddings = [512] * len(ENGRAM_LAYERS)
     _add_ngram_tables(path, trunc_cfg)
     token_map = torch.arange(config.vocab_size, dtype=torch.int64) % config.compressed_vocab_size
-    monkeypatch.setattr(v41_hf_layout, "build_ngram_token_map", lambda _path, _config: token_map.clone())
+    monkeypatch.setattr(v41_convert_model, "build_ngram_token_map", lambda _path, _config: token_map.clone())
 
     with pytest.raises(RuntimeError, match="below required logical dim0=1000"):
         _stream_ngram_as_rank(path, monkeypatch, rank=0)

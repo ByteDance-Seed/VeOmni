@@ -59,7 +59,7 @@ from ......ops import OpsSelection, VeomniOp
 from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ...module_modeling_base import PretrainedOmniModule
-from ..quant_scheme import QUANT_BLOCK_SIZE, SCALE_DTYPE, SCALE_FMT, quantized_storage_dtype
+from ..checkpoint_tensor_converter import QUANT_BLOCK_SIZE, SCALE_DTYPE, SCALE_FMT, quantized_storage_dtype
 from .configuration import DeepseekV41LlmConfig
 
 
