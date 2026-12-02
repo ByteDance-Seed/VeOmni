@@ -490,7 +490,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 and disables cuDNN autotuning. It does **not** change which SDPA backend runs,
 and it is **not** sufficient for a bitwise-reproducible run on its own.
 
-Determinism has two strengths, and only one of them is a guarantee:
+Determinism has two strengths, and only one of them enforces anything:
 
 | Mode | How to enable | Behaviour on an operator with no deterministic kernel |
 | --- | --- | --- |

@@ -222,10 +222,15 @@ def _restore_determinism_state():
     py_rng_before = random.getstate()
     np_rng_before = np.random.get_state()
     torch_rng_before = torch.get_rng_state()
-    # `veomni.utils.device` owns the accelerator RNG accessor: it resolves the
-    # right namespace per backend and returns None when the host has none, so
-    # this stays device-agnostic and the device-api gate stays happy.
-    device_rng_before = get_device_rng_state()
+    # `enable_full_determinism` calls `manual_seed_all`, so it reseeds *every*
+    # device, not just the current one. Restoring only the current device would
+    # leave the others carrying the seed it planted. The device module is
+    # reached through `veomni.utils.device` (never a literal accelerator
+    # namespace) and the `_all` accessors are probed with `getattr` because
+    # `torch.cpu` -- what a CPU-only host resolves to -- has neither.
+    device_module = get_torch_device()
+    get_all = getattr(device_module, "get_rng_state_all", None)
+    device_rng_before = get_all() if get_all is not None else get_device_rng_state()
     try:
         yield
     finally:
@@ -243,7 +248,11 @@ def _restore_determinism_state():
         random.setstate(py_rng_before)
         np.random.set_state(np_rng_before)
         torch.set_rng_state(torch_rng_before)
-        set_device_rng_state(device_rng_before)
+        set_all = getattr(device_module, "set_rng_state_all", None)
+        if get_all is not None and set_all is not None and device_rng_before is not None:
+            set_all(device_rng_before)
+        else:
+            set_device_rng_state(device_rng_before)
 
 
 def test_full_determinism_strict_controls_warn_only(monkeypatch):
