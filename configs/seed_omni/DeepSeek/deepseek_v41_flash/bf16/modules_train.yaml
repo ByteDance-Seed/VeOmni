@@ -69,7 +69,9 @@ deepseek_v41_llm:
     gated_mlp_implementation: liger_kernel
     kv_round_implementation: none
     mhc_implementation: tilelang
+    dsa_attention_implementation: tilelang
     dsa_indexer_implementation: tilelang
+    rotary_pos_emb_implementation: triton
     rms_norm_implementation: liger_kernel
   optimizer:
     type: muon
@@ -121,7 +123,8 @@ deepseek_v41_mtp:
     gated_mlp_implementation: liger_kernel
     kv_round_implementation: none
     mhc_implementation: tilelang
-    dsa_indexer_implementation: tilelang
+    dsa_attention_implementation: tilelang
+    rotary_pos_emb_implementation: triton
     rms_norm_implementation: liger_kernel
   optimizer:
     type: muon

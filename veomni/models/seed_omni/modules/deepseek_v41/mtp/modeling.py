@@ -33,8 +33,6 @@ import torch.nn.functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from ......ops import VeomniOp
-from ......ops.kernels.dsa.sparse_mqa_target import sparse_attn_tilelang
-from ......utils.device import get_gpu_compute_capability
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import (
     DeepseekV4RMSNorm,
@@ -46,7 +44,6 @@ from ..llm.modeling import (
     DSparkMarkovHead,
     SequenceShard,
     apply_interleaved_rope,
-    dense_sparse_attn,
     dispatch_linear,
     expand_to_streams,
     identity_pre_mix,
@@ -90,6 +87,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
+        self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
         if stage_id == 0:
@@ -156,7 +154,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         attn = self.self_attn
         cos, sin = rotary_emb(position_ids, compressed=False)
         kv = attn.kv_norm(dispatch_linear(attn.veomni_wkv, attn.wkv, hidden_states))
-        kv = apply_interleaved_rope(kv, cos, sin)
+        kv = apply_interleaved_rope(kv, cos, sin, op=attn.veomni_rope)
         return round_window_kv(
             kv,
             training=attn.training,
@@ -175,7 +173,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_streams
         attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix)
+        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
         attn_out = self._packed_draft_attention(
             self.input_layernorm(collapsed), position_ids, rotary_emb, main_x, shard
         )
@@ -183,7 +181,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
 
         residual = hidden_streams
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre)
+        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
         mlp_out, _ = self.mlp(self.post_attention_layernorm(collapsed), image_mask=image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
         return hidden_streams, ffn_pre
@@ -206,7 +204,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
 
         q_residual = attn.q_norm(dispatch_linear(attn.veomni_wq_a, attn.wq_a, hidden_states))
         query = dispatch_linear(attn.veomni_wq_b, attn.wq_b, q_residual).unflatten(-1, (attn.n_heads, attn.head_dim))
-        query = apply_interleaved_rope(query, cos.unsqueeze(-2), sin.unsqueeze(-2))
+        query = apply_interleaved_rope(query, cos.unsqueeze(-2), sin.unsqueeze(-2), op=attn.veomni_rope)
 
         kv = self._window_kv(hidden_states, position_ids, rotary_emb)
         main_kv = self._window_kv(main_x, position_ids, rotary_emb)
@@ -219,17 +217,18 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         own_idxs = main_kv.shape[1] + torch.arange(seq_len, device=hidden_states.device, dtype=torch.int32)
         topk_idxs = torch.cat([main_idxs, own_idxs.view(1, -1, 1).expand(batch, -1, -1)], dim=-1)
 
-        if query.is_cuda and query.dtype == torch.bfloat16 and get_gpu_compute_capability() >= 90:
-            output = sparse_attn_tilelang(
-                query.contiguous(),
-                pool.contiguous(),
-                attn.attn_sink.float().contiguous(),
-                topk_idxs.contiguous(),
-                attn.softmax_scale,
-            )
-        else:
-            output = dense_sparse_attn(query, pool, attn.attn_sink, topk_idxs, attn.softmax_scale)
-        output = apply_interleaved_rope(output, cos.unsqueeze(-2), -sin.unsqueeze(-2))
+        output = attn.veomni_dsa_attention(
+            query.contiguous(),
+            pool.contiguous(),
+            None,
+            attn.attn_sink.float().contiguous(),
+            position_ids,
+            sliding_window=attn.sliding_window,
+            compress_ratio=attn.compress_ratio,
+            sm_scale=attn.softmax_scale,
+            topk_idxs=topk_idxs.contiguous(),
+        )
+        output = apply_interleaved_rope(output, cos.unsqueeze(-2), -sin.unsqueeze(-2), op=attn.veomni_rope)
         grouped = dispatch_linear(attn.veomni_wo_a, attn.wo_a, output.reshape(batch, seq_len, attn.n_groups, -1))
         return dispatch_linear(attn.veomni_wo_b, attn.wo_b, grouped.flatten(2))
 
@@ -239,7 +238,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
     def collapse_draft(self, hidden_streams: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
         if not hasattr(self, "norm"):
             raise RuntimeError("only the last DSpark stage owns the draft norm")
-        return self.norm(mhc_collapse(hidden_streams, pre_mix))
+        return self.norm(mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse))
 
 
 def build_dspark_blocks(config: DeepseekV41MtpConfig) -> nn.ModuleList:

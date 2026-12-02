@@ -234,9 +234,6 @@ def _tiny_vision_sp_config() -> DeepseekV41VisionEncoderConfig:
 def _vision_sp_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
-        from veomni.models.seed_omni.modules.deepseek_v41.vision import modeling as vision_modeling
-
-        vision_modeling.USE_FLASH_ATTN_VARLEN = False
         config = _tiny_vision_sp_config()
         torch.manual_seed(0)
         model = DeepseekV41VisionEncoder(config).float().train()

@@ -43,7 +43,6 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.functional import scaled_dot_product_attention
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from veomni.distributed.parallel_state import get_parallel_state
@@ -54,8 +53,6 @@ from veomni.distributed.sequence_parallel import (
     sp_pad_and_slice,
 )
 from veomni.ops import VeomniOp
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
-from veomni.utils.import_utils import is_flash_attn_2_available
 
 from ....utils.conversation import ConversationItem
 from ...module_modeling_base import PretrainedOmniModule
@@ -70,16 +67,6 @@ from .processing import (
     DeepseekV41VisionImageProcessor,
     DeepseekV41VisionPreprocessor,
 )
-
-
-# FA2 ships no aarch64 wheel, so a CUDA box is not proof the kernel is there:
-# Grace-Blackwell has CUDA and no ``flash_attn``. Dispatch on the package.
-USE_FLASH_ATTN_VARLEN = IS_CUDA_AVAILABLE and is_flash_attn_2_available()
-
-if USE_FLASH_ATTN_VARLEN:
-    from flash_attn import flash_attn_varlen_func
-elif IS_NPU_AVAILABLE:
-    import torch_npu
 
 
 class _VisualOutputSlot(NamedTuple):
@@ -103,22 +90,6 @@ def _vision_freqs(n_h: int, n_w: int, dim: int, theta: float) -> tuple[torch.Ten
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
-
-
-def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    dtype = x.dtype
-    x1, x2 = x.float().chunk(2, dim=-1)
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
-
-
-def _sdpa_varlen_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-    """Per-segment SDPA fallback for platforms without a varlen kernel."""
-    outputs = []
-    for i in range(cu_seqlens.numel() - 1):
-        start, end = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
-        qi, ki, vi = (t[start:end].transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-        outputs.append(scaled_dot_product_attention(qi, ki, vi).squeeze(0).transpose(0, 1))
-    return torch.cat(outputs, dim=0)
 
 
 class DeepseekV41VisionRMSNorm(nn.Module):
@@ -153,15 +124,20 @@ class DeepseekV41VisionAttention(nn.Module):
 
     def __init__(self, config: DeepseekV41VisionEncoderConfig):
         super().__init__()
+        self.config = config
         self.n_heads = config.num_attention_heads
         self.head_dim = config.head_dim
+        self.scaling = 1.0 / math.sqrt(self.head_dim)
+        self.is_causal = False
         self.wqkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size)
+        rope_impl = config.ops_implementation.get("rotary_pos_emb_implementation")
+        self.veomni_rope = VeomniOp("rope", "full", rope_impl)
         attn_impl = config.ops_implementation.get(
             "attn_implementation",
             getattr(config, "_attn_implementation", None),
         )
-        self.veomni_attn = VeomniOp("attention", "standard", attn_impl) if attn_impl else None
+        self.veomni_attn = VeomniOp("attention", "standard", attn_impl or "sdpa")
 
     def forward(
         self,
@@ -173,8 +149,11 @@ class DeepseekV41VisionAttention(nn.Module):
     ) -> torch.Tensor:
         n = x.size(0)
         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
-        q = _apply_rotary(q, cos, sin)
-        k = _apply_rotary(k, cos, sin)
+        cos_half = cos.squeeze(1)
+        sin_half = sin.squeeze(1)
+        cos_full = torch.cat([cos_half, cos_half], dim=-1)
+        sin_full = torch.cat([sin_half, sin_half], dim=-1)
+        q, k = self.veomni_rope(q, k, cos_full, sin_full)
 
         if get_parallel_state().sp_enabled:
             sp_group = get_parallel_state().sp_group
@@ -182,40 +161,28 @@ class DeepseekV41VisionAttention(nn.Module):
             k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, group=sp_group)
             v = gather_seq_scatter_heads(v, seq_dim=0, head_dim=1, group=sp_group)
 
-        force_sdpa = self.veomni_attn is not None and self.veomni_attn.impl in (
-            "sdpa",
-            "veomni_sdpa",
-            "eager",
-            "veomni_eager",
+        attn_dtype = (
+            torch.bfloat16 if v.dtype == torch.float32 and "flash_attention" in self.veomni_attn.impl else v.dtype
         )
-        if not force_sdpa and USE_FLASH_ATTN_VARLEN:
-            out = flash_attn_varlen_func(
-                q.to(torch.bfloat16),
-                k.to(torch.bfloat16),
-                v.to(torch.bfloat16),
-                cu_seqlens_q=cu_seqlens,
-                cu_seqlens_k=cu_seqlens,
-                max_seqlen_q=max_seqlen,
-                max_seqlen_k=max_seqlen,
-                causal=False,
-            )
-        elif not force_sdpa and IS_NPU_AVAILABLE:
-            seqlens = tuple(cu_seqlens[1:].cpu().numpy().tolist())
-            out = torch_npu.npu_fusion_attention(
-                q.to(torch.bfloat16),
-                k.to(torch.bfloat16),
-                v.to(torch.bfloat16),
-                q.size(1),
-                pse=None,
-                atten_mask=None,
-                scale=1.0 / math.sqrt(self.head_dim),
-                keep_prob=1,
-                input_layout="TND",
-                actual_seq_qlen=seqlens,
-                actual_seq_kvlen=seqlens,
-            )[0]
-        else:
-            out = _sdpa_varlen_attn(q, k, v, cu_seqlens)
+        q_attn = q.to(attn_dtype).transpose(0, 1).unsqueeze(0)
+        k_attn = k.to(attn_dtype).transpose(0, 1).unsqueeze(0)
+        v_attn = v.to(attn_dtype).transpose(0, 1).unsqueeze(0)
+        out, _ = self.veomni_attn(
+            self,
+            q_attn,
+            k_attn,
+            v_attn,
+            attention_mask=None,
+            scaling=self.scaling,
+            dropout=0.0,
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            max_length_q=max_seqlen,
+            max_length_k=max_seqlen,
+            is_causal=False,
+            skip_ulysses=True,
+        )
+        out = out.squeeze(0)
 
         if get_parallel_state().sp_enabled:
             out = gather_heads_scatter_seq(out, head_dim=1, seq_dim=0, group=sp_group)

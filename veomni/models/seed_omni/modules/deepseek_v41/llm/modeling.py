@@ -57,24 +57,10 @@ from ......models.transformers.deepseek_v4.dspark import (
 )
 from ......ops import OpsSelection, VeomniOp
 from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn
-from ......ops.kernels.dsa.sparse_mqa_target import sparse_attn_tilelang, sparse_mqa_target_fwd
-from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
-from ......utils.import_utils import is_package_available
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ...module_modeling_base import PretrainedOmniModule
 from ..quant_scheme import QUANT_BLOCK_SIZE, SCALE_DTYPE, SCALE_FMT, quantized_storage_dtype
 from .configuration import DeepseekV41LlmConfig
-
-
-_HAS_TRITON = is_package_available("triton")
-if _HAS_TRITON:
-    import triton
-    import triton.language as tl
-
-if is_package_available("tilelang"):
-    from ......ops.kernels.dsa.vendor import (
-        tilelang_indexer_fwd as _dsa_tl_indexer_fwd,  # noqa: F401
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -549,78 +535,6 @@ class SequenceShard:
 POST_MULTIPLIER = 2.0
 
 
-if _HAS_TRITON:
-
-    @triton.jit
-    def _triton_mhc_collapse4_kernel(
-        Streams_ptr,
-        Pre_ptr,
-        Out_ptr,
-        D: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        pid_d = tl.program_id(1).to(tl.int64)
-        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        mask_d = offs_d < D
-
-        p0 = tl.load(Pre_ptr + row * 4 + 0).to(tl.float32)
-        p1 = tl.load(Pre_ptr + row * 4 + 1).to(tl.float32)
-        p2 = tl.load(Pre_ptr + row * 4 + 2).to(tl.float32)
-        p3 = tl.load(Pre_ptr + row * 4 + 3).to(tl.float32)
-
-        base = Streams_ptr + row * (4 * D) + offs_d
-        s0 = tl.load(base + 0 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s1 = tl.load(base + 1 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s2 = tl.load(base + 2 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s3 = tl.load(base + 3 * D, mask=mask_d, other=0.0).to(tl.float32)
-
-        acc = ((p0 * s0 + p1 * s1) + p2 * s2) + p3 * s3
-        tl.store(Out_ptr + row * D + offs_d, acc.to(Out_ptr.dtype.element_ty), mask=mask_d)
-
-    @triton.jit
-    def _triton_mhc_collapse4_bwd_kernel(
-        GradOut_ptr,
-        Streams_ptr,
-        Pre_ptr,
-        GradStreams_ptr,
-        GradPre_ptr,
-        D: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        pid_d = tl.program_id(1).to(tl.int64)
-        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        mask_d = offs_d < D
-
-        g = tl.load(GradOut_ptr + row * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-        p0 = tl.load(Pre_ptr + row * 4 + 0).to(tl.float32)
-        p1 = tl.load(Pre_ptr + row * 4 + 1).to(tl.float32)
-        p2 = tl.load(Pre_ptr + row * 4 + 2).to(tl.float32)
-        p3 = tl.load(Pre_ptr + row * 4 + 3).to(tl.float32)
-
-        base = Streams_ptr + row * (4 * D) + offs_d
-        s0 = tl.load(base + 0 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s1 = tl.load(base + 1 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s2 = tl.load(base + 2 * D, mask=mask_d, other=0.0).to(tl.float32)
-        s3 = tl.load(base + 3 * D, mask=mask_d, other=0.0).to(tl.float32)
-
-        g_base = GradStreams_ptr + row * (4 * D) + offs_d
-        tl.store(g_base + 0 * D, (g * p0).to(GradStreams_ptr.dtype.element_ty), mask=mask_d)
-        tl.store(g_base + 1 * D, (g * p1).to(GradStreams_ptr.dtype.element_ty), mask=mask_d)
-        tl.store(g_base + 2 * D, (g * p2).to(GradStreams_ptr.dtype.element_ty), mask=mask_d)
-        tl.store(g_base + 3 * D, (g * p3).to(GradStreams_ptr.dtype.element_ty), mask=mask_d)
-
-        dp0 = tl.sum(g * s0, axis=0)
-        dp1 = tl.sum(g * s1, axis=0)
-        dp2 = tl.sum(g * s2, axis=0)
-        dp3 = tl.sum(g * s3, axis=0)
-        tl.atomic_add(GradPre_ptr + row * 4 + 0, dp0)
-        tl.atomic_add(GradPre_ptr + row * 4 + 1, dp1)
-        tl.atomic_add(GradPre_ptr + row * 4 + 2, dp2)
-        tl.atomic_add(GradPre_ptr + row * 4 + 3, dp3)
-
-
 class DeepseekV41HyperConnection(nn.Module):
     """One site's mHC coefficients: ``(pre, post, comb)`` from the stream itself."""
 
@@ -630,10 +544,10 @@ class DeepseekV41HyperConnection(nn.Module):
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
         self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps, config=config)
-        self.veomni_mhc_post = VeomniOp("mhc", "post", resolve_module_op_impl(config, "mhc_implementation"))
-        self._use_tile_kernels = resolve_module_op_impl(
-            config, "mhc_implementation"
-        ) == "tilelang" and is_package_available("tile_kernels")
+        mhc_impl = resolve_module_op_impl(config, "mhc_implementation")
+        self.veomni_mhc_pre = VeomniOp("mhc", "pre", mhc_impl)
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", mhc_impl)
+        self.veomni_mhc_post = VeomniOp("mhc", "post", mhc_impl)
         mix = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
         self.base = nn.Parameter(torch.empty(mix))
@@ -648,138 +562,29 @@ class DeepseekV41HyperConnection(nn.Module):
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``[B, S, hc, D]`` -> ``pre[B, S, hc]``, ``post[B, S, hc]``, ``comb[B, S, hc, hc]``."""
-        hc = self.hc_mult
-        if (
-            torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and getattr(self, "_use_tile_kernels", False)
-            and hidden_streams.is_cuda
-            and hidden_streams.dtype == torch.bfloat16
-            and hidden_streams.ndim == 4
-            and hc == 4
-            and self.hc_sinkhorn_iters >= 1
-        ):
-            from tile_kernels.modeling.mhc.ops import (
-                mhc_pre_norm_fn,
-                mhc_pre_split_mixes,
-                sinkhorn_normalize,
-            )
-
-            seq_len = hidden_streams.shape[1]
-            pad_s = -seq_len % 128
-            hs_in = F.pad(hidden_streams, (0, 0, 0, 0, 0, pad_s)) if pad_s else hidden_streams.contiguous()
-            mixes = mhc_pre_norm_fn(
-                hs_in,
-                self.fn.float().contiguous(),
-                None,
-                float(self.input_norm.eps),
-                fuse_grad_acc=False,
-            )
-            pre, post, comb = mhc_pre_split_mixes(
-                mixes,
-                self.scale.float().contiguous(),
-                self.base.float().contiguous(),
-                hc,
-                POST_MULTIPLIER,
-                self.hc_eps,
-            )
-            comb = sinkhorn_normalize(comb, repeat=self.hc_sinkhorn_iters, eps=self.hc_eps)
-            if pad_s:
-                pre = pre[:, :seq_len]
-                post = post[:, :seq_len]
-                comb = comb[:, :seq_len]
-            return pre.squeeze(-1), post.squeeze(-1), comb
-
-        flat = self.input_norm(hidden_streams.flatten(start_dim=2).float())
-        pre_w, post_w, comb_w = F.linear(flat, self.fn.float()).split([hc, hc, hc * hc], dim=-1)
-        pre_b, post_b, comb_b = self.base.split([hc, hc, hc * hc])
-        pre_scale, post_scale, comb_scale = self.scale.unbind(0)
-
-        pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
-        post = POST_MULTIPLIER * torch.sigmoid(post_w * post_scale + post_b)
-        comb_logits = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.view(hc, hc)
-        comb = torch.softmax(comb_logits, dim=-1) + self.hc_eps
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
-        for _ in range(self.hc_sinkhorn_iters - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + self.hc_eps)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
-        return pre, post, comb
+        return self.veomni_mhc_pre(
+            hidden_streams,
+            self.fn,
+            self.scale,
+            self.base,
+            float(self.input_norm.eps),
+            self.hc_mult,
+            self.hc_sinkhorn_iters,
+            self.hc_eps,
+            collapse=False,
+        )
 
 
-class _MhcCollapse4Function(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, hidden_streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
-        lead_shape = hidden_streams.shape[:-2]
-        d = hidden_streams.shape[-1]
-        m = hidden_streams.numel() // (4 * d)
-        streams_c = hidden_streams.contiguous()
-        pre_c = pre.contiguous()
-        out = torch.empty((*lead_shape, d), dtype=hidden_streams.dtype, device=hidden_streams.device)
-        if m > 0:
-            with get_torch_device().device(hidden_streams.device):
-                _triton_mhc_collapse4_kernel[(m, triton.cdiv(d, 1024))](
-                    streams_c,
-                    pre_c,
-                    out,
-                    D=d,
-                    BLOCK_D=1024,
-                    enable_fp_fusion=False,
-                )
-        ctx.save_for_backward(streams_c, pre_c)
-        return out
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output: torch.Tensor):
-        streams_c, pre_c = ctx.saved_tensors
-        d = streams_c.shape[-1]
-        m = streams_c.numel() // (4 * d)
-        grad_out_c = grad_output.contiguous()
-        grad_streams = torch.empty_like(streams_c)
-        grad_pre = torch.zeros_like(pre_c, dtype=torch.float32)
-        if m > 0:
-            with get_torch_device().device(streams_c.device):
-                _triton_mhc_collapse4_bwd_kernel[(m, triton.cdiv(d, 1024))](
-                    grad_out_c,
-                    streams_c,
-                    pre_c,
-                    grad_streams,
-                    grad_pre,
-                    D=d,
-                    BLOCK_D=1024,
-                    enable_fp_fusion=False,
-                )
-        return grad_streams, grad_pre.to(pre_c.dtype) if ctx.needs_input_grad[1] else None
-
-
-def mhc_collapse(hidden_streams: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+def mhc_collapse(
+    hidden_streams: torch.Tensor,
+    pre: torch.Tensor,
+    *,
+    op: VeomniOp | None = None,
+) -> torch.Tensor:
     """Weight the ``hc_mult`` copies down into one sublayer input."""
-    if (
-        IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and hidden_streams.is_cuda
-        and hidden_streams.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and pre.dtype == torch.float32
-        and hidden_streams.shape[-2] == 4
-    ):
-        if torch.is_grad_enabled() and (hidden_streams.requires_grad or pre.requires_grad):
-            return _MhcCollapse4Function.apply(hidden_streams, pre)
-        lead_shape = hidden_streams.shape[:-2]
-        d = hidden_streams.shape[-1]
-        m = hidden_streams.numel() // (4 * d)
-        out = torch.empty((*lead_shape, d), dtype=hidden_streams.dtype, device=hidden_streams.device)
-        if m > 0:
-            with get_torch_device().device(hidden_streams.device):
-                _triton_mhc_collapse4_kernel[(m, triton.cdiv(d, 1024))](
-                    hidden_streams.contiguous(),
-                    pre.contiguous(),
-                    out,
-                    D=d,
-                    BLOCK_D=1024,
-                    enable_fp_fusion=False,
-                )
-        return out
-    return (pre.unsqueeze(-1) * hidden_streams.float()).sum(dim=2).to(hidden_streams.dtype)
+    if op is None:
+        op = VeomniOp("mhc", "collapse")
+    return op(hidden_streams, pre)
 
 
 def mhc_expand(
@@ -877,8 +682,6 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 # Hybrid sliding-window + compressed-KV attention & two-level DSA indexer
 # ---------------------------------------------------------------------------
-
-INDEXER_QUERY_CHUNK = 512
 
 
 @dataclass
@@ -1046,89 +849,6 @@ def rotate_half_interleaved(x: torch.Tensor) -> torch.Tensor:
     return torch.stack((-odd, even), dim=-1).flatten(-2)
 
 
-if _HAS_TRITON:
-
-    @triton.jit
-    def _triton_interleaved_rope_inplace_kernel(
-        X_ptr,
-        Cos_ptr,
-        Sin_ptr,
-        STRIDE_M,
-        H,
-        D: tl.constexpr,
-        ROPE_HALF: tl.constexpr,
-        CONJUGATE: tl.constexpr,
-    ):
-        m = tl.program_id(0).to(tl.int64)
-        h = tl.program_id(1).to(tl.int64)
-        p = tl.arange(0, ROPE_HALF)
-        c = tl.load(Cos_ptr + m * ROPE_HALF + p).to(tl.float32)
-        s = tl.load(Sin_ptr + m * ROPE_HALF + p).to(tl.float32)
-        if CONJUGATE:
-            s = -s
-        base = X_ptr + m * STRIDE_M + h * D + (D - 2 * ROPE_HALF)
-        even = tl.load(base + 2 * p).to(tl.float32)
-        odd = tl.load(base + 2 * p + 1).to(tl.float32)
-        rot_even = (even * c + (-odd) * s).to(X_ptr.dtype.element_ty)
-        rot_odd = (odd * c + even * s).to(X_ptr.dtype.element_ty)
-        tl.store(base + 2 * p, rot_even)
-        tl.store(base + 2 * p + 1, rot_odd)
-
-
-class _InterleavedRoPEFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, conjugate: bool) -> torch.Tensor:
-        r_half = cos.shape[-1]
-        d = x.shape[-1]
-        h = x.shape[2] if x.ndim == 4 else 1
-        m = x.numel() // (h * d)
-        out = x.contiguous().clone()
-        cos_c = cos if cos.is_contiguous() else cos.contiguous()
-        sin_c = sin if sin.is_contiguous() else sin.contiguous()
-        stride_m = h * d
-        with get_torch_device().device(x.device):
-            _triton_interleaved_rope_inplace_kernel[(m, h)](
-                out,
-                cos_c,
-                sin_c,
-                stride_m,
-                h,
-                D=d,
-                ROPE_HALF=r_half,
-                CONJUGATE=conjugate,
-                num_warps=1,
-                enable_fp_fusion=False,
-            )
-        ctx.save_for_backward(cos_c, sin_c)
-        ctx.conjugate = conjugate
-        return out
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output: torch.Tensor):
-        cos_c, sin_c = ctx.saved_tensors
-        r_half = cos_c.shape[-1]
-        d = grad_output.shape[-1]
-        h = grad_output.shape[2] if grad_output.ndim == 4 else 1
-        m = grad_output.numel() // (h * d)
-        dx = grad_output.contiguous().clone()
-        stride_m = h * d
-        with get_torch_device().device(grad_output.device):
-            _triton_interleaved_rope_inplace_kernel[(m, h)](
-                dx,
-                cos_c,
-                sin_c,
-                stride_m,
-                h,
-                D=d,
-                ROPE_HALF=r_half,
-                CONJUGATE=not ctx.conjugate,
-                num_warps=1,
-                enable_fp_fusion=False,
-            )
-        return dx, None, None, None
-
-
 def apply_interleaved_rope(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -1136,59 +856,25 @@ def apply_interleaved_rope(
     *,
     inplace: bool = False,
     conjugate: bool = False,
+    op: VeomniOp | None = None,
 ) -> torch.Tensor:
     """Rotate the trailing ``2 * cos.shape[-1]`` channels of ``x``, leaving NoPE alone."""
-    if (
-        IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and x.is_cuda
-        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and x.ndim in (2, 3, 4)
-        and not cos.requires_grad
-        and not sin.requires_grad
-    ):
-        r_half = cos.shape[-1]
-        d = x.shape[-1]
-        if r_half > 0 and (r_half & (r_half - 1)) == 0 and 2 * r_half <= d:
-            h = x.shape[2] if x.ndim == 4 else 1
-            m = x.numel() // (h * d)
-            if m > 0 and cos.numel() == m * r_half and sin.numel() == m * r_half:
-                if torch.is_grad_enabled() and x.requires_grad:
-                    return _InterleavedRoPEFunction.apply(x, cos, sin, conjugate)
-                can_strided_inplace = (
-                    inplace
-                    and not torch.is_grad_enabled()
-                    and x.stride(-1) == 1
-                    and (h == 1 or x.stride(-2) == d)
-                    and (x.is_contiguous() or x.ndim == 2 or (x.ndim in (3, 4) and x.shape[0] == 1))
-                )
-                out = x if can_strided_inplace else x.contiguous().clone()
-                if out.is_contiguous() or m == 1:
-                    stride_m = h * d
-                elif out.ndim == 2:
-                    stride_m = out.stride(0)
-                else:
-                    stride_m = out.stride(1)
-                with get_torch_device().device(x.device):
-                    _triton_interleaved_rope_inplace_kernel[(m, h)](
-                        out,
-                        cos if cos.is_contiguous() else cos.contiguous(),
-                        sin if sin.is_contiguous() else sin.contiguous(),
-                        stride_m,
-                        h,
-                        D=d,
-                        ROPE_HALF=r_half,
-                        CONJUGATE=conjugate,
-                        num_warps=1,
-                        enable_fp_fusion=False,
-                    )
-                return out
+    del inplace
+    if op is not None and x.ndim in (3, 4):
+        s = -sin if conjugate else sin
+        if x.ndim == 4:
+            c3 = cos.squeeze(-2) if cos.ndim == 4 else cos
+            s3 = s.squeeze(-2) if s.ndim == 4 else s
+            return op(x.transpose(1, 2), c3, s3, unsqueeze_dim=1).transpose(1, 2)
+        c3 = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
+        s3 = s.unsqueeze(0).expand(x.shape[0], -1, -1) if s.ndim == 2 else s
+        return op(x.unsqueeze(1), c3, s3, unsqueeze_dim=1).squeeze(1)
 
-    cos = cos.repeat_interleave(2, dim=-1)
-    sin = (-sin if conjugate else sin).repeat_interleave(2, dim=-1)
-    rope_dim = cos.shape[-1]
+    cos_r = cos.repeat_interleave(2, dim=-1)
+    sin_r = (-sin if conjugate else sin).repeat_interleave(2, dim=-1)
+    rope_dim = cos_r.shape[-1]
     nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
-    rotated = (rope.float() * cos + rotate_half_interleaved(rope).float() * sin).to(x.dtype)
+    rotated = (rope.float() * cos_r + rotate_half_interleaved(rope).float() * sin_r).to(x.dtype)
     return torch.cat([nope, rotated], dim=-1)
 
 
@@ -1285,92 +971,30 @@ class DeepseekV41Compressor(nn.Module):
         return self.norm(pooled.to(hidden_states.dtype))
 
 
-def select_candidate_blocks(
-    scores: torch.Tensor,
-    range_ends: torch.Tensor,
-    topk_blocks: int,
-    block_size: int,
-    *,
-    return_block_mask: bool = False,
-) -> torch.Tensor:
-    """Level one of the two-level selection: the best ``topk_blocks`` blocks per query."""
-    width = scores.shape[-1]
-    pad_w = -width % block_size
-    padded = torch.nn.functional.pad(scores, (0, pad_w), value=-torch.inf) if pad_w else scores
-    block_scores = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = block_scores.shape[-1]
-
-    last = (range_ends.to(torch.long) - 1) // block_size
-    block_ids = torch.arange(num_blocks, device=scores.device)
-    block_scores = block_scores.masked_fill(block_ids == last.unsqueeze(-1), torch.inf)
-
-    top = block_scores.topk(min(topk_blocks, num_blocks), dim=-1)
-    keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > -torch.inf)
-    if return_block_mask:
-        return keep
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
-
-
-def _mask_scores_by_candidates(
-    scores: torch.Tensor,
-    candidates: torch.Tensor,
-    block_size: int,
-    *,
-    inplace: bool = False,
-) -> torch.Tensor:
-    width = scores.shape[-1]
-    if candidates.shape[-1] == width:
-        return scores.masked_fill_(~candidates, -torch.inf) if inplace else scores.masked_fill(~candidates, -torch.inf)
-    num_blocks = candidates.shape[-1]
-    if width == num_blocks * block_size:
-        target = scores if inplace else scores.clone()
-        target.view(*scores.shape[:-1], num_blocks, block_size).masked_fill_(~candidates.unsqueeze(-1), -torch.inf)
-        return target
-    expanded = candidates.repeat_interleave(block_size, dim=-1)[..., :width]
-    return scores.masked_fill_(~expanded, -torch.inf) if inplace else scores.masked_fill(~expanded, -torch.inf)
-
-
 def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
     impl = resolve_module_op_impl(config, "kv_round_implementation")
     return "none" if impl is None else impl
 
 
-class _V41TileLangIndexerStudentFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        query: torch.Tensor,
-        index_k: torch.Tensor,
-        weights_fp32: torch.Tensor,
-        topk_idxs: torch.Tensor,
-        range_starts: torch.Tensor,
-        range_ends: torch.Tensor,
-        student_scores: torch.Tensor,
-    ) -> torch.Tensor:
-        q_sbhd = query.transpose(0, 1).contiguous()
-        k_sbd = index_k.transpose(0, 1).contiguous()
-        w_sbh = weights_fp32.transpose(0, 1).contiguous()
-        ctx.save_for_backward(q_sbhd, k_sbd, w_sbh, topk_idxs, range_starts, range_ends)
-        return student_scores
-
-    @staticmethod
-    def backward(ctx, grad_student: torch.Tensor):
-        from ......ops.kernels.dsa.vendor.tilelang_indexer_bwd import batched_indexer_bwd
-
-        q_sbhd, k_sbd, w_sbh, topk_idxs, range_starts, range_ends = ctx.saved_tensors
-        grad_q_sbhd, grad_w_sbh, grad_k_sbd = batched_indexer_bwd(
-            q_sbhd,
-            w_sbh,
-            k_sbd,
-            topk_idxs,
-            grad_student.contiguous(),
-            cu_seqlen_ks=range_starts,
-            cu_seqlen_ke=range_ends,
-        )
-        grad_q = grad_q_sbhd.transpose(0, 1).contiguous()
-        grad_k = grad_k_sbd.transpose(0, 1).to(q_sbhd.dtype).contiguous()
-        grad_w = grad_w_sbh.transpose(0, 1).contiguous()
-        return grad_q, grad_k, grad_w, None, None, None, None
+def dense_sparse_mqa_target(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    lse: torch.Tensor,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Pure PyTorch sparse-MQA teacher target matching ``sparse_mqa_target_fwd``."""
+    if sm_scale is None:
+        sm_scale = q.shape[-1] ** -0.5
+    kv_len = kv.shape[1]
+    valid = (topk_idxs >= 0) & (topk_idxs < kv_len)
+    safe = topk_idxs.clamp(0, max(kv_len - 1, 0)).long()
+    gathered = kv[:, None, :, :].expand(-1, q.shape[1], -1, -1)
+    gathered = gathered.gather(2, safe.unsqueeze(-1).expand(-1, -1, -1, kv.shape[-1]))
+    scores = torch.einsum("bmhd,bmkd->bmhk", q.float(), gathered.float()) * sm_scale
+    contrib = torch.exp2(scores * math.log2(math.e) - lse.float().unsqueeze(-1))
+    contrib = contrib.masked_fill(~valid.unsqueeze(2), 0.0)
+    return contrib.sum(dim=2)
 
 
 class DeepseekV41Indexer(nn.Module):
@@ -1412,11 +1036,16 @@ class DeepseekV41Indexer(nn.Module):
             _resolve_kv_round_impl(config),
             site=f"layers.{layer_idx}.indexer",
         )
-        indexer_impl = resolve_module_op_impl(config, "dsa_indexer_implementation")
-        self.dsa_indexer_implementation = (
-            indexer_impl.resolve(site=f"layers.{layer_idx}.indexer")[0]
-            if isinstance(indexer_impl, OpsSelection)
-            else indexer_impl
+        self.veomni_rope = VeomniOp(
+            "rope",
+            "deepseek_v4",
+            resolve_module_op_impl(config, "rotary_pos_emb_implementation"),
+        )
+        self.veomni_dsa_indexer = VeomniOp(
+            "dsa_indexer",
+            "deepseek_v41",
+            resolve_module_op_impl(config, "dsa_indexer_implementation"),
+            site=f"layers.{layer_idx}.indexer",
         )
 
     def build_keys(
@@ -1427,7 +1056,7 @@ class DeepseekV41Indexer(nn.Module):
     ) -> torch.Tensor:
         latent = latent.detach()
         keys = self.k_norm(self.wk(latent))
-        keys = apply_interleaved_rope(keys, cos, sin)
+        keys = apply_interleaved_rope(keys, cos, sin, op=self.veomni_rope)
         return round_index_act(
             keys,
             training=self.training,
@@ -1445,10 +1074,6 @@ class DeepseekV41Indexer(nn.Module):
         sin: torch.Tensor,
         return_scores: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        batch, seq_len, _ = hidden_states.shape
-        device = hidden_states.device
-        compressed_len = plan.compressed_len
-
         hidden_states = hidden_states.detach()
         q_residual = q_residual.detach()
 
@@ -1456,7 +1081,7 @@ class DeepseekV41Indexer(nn.Module):
             query = dispatch_linear(self.veomni_wq_b, self.wq_b, q_residual).unflatten(
                 -1, (self.n_heads, self.head_dim)
             )
-            query = apply_interleaved_rope(query, cos.unsqueeze(-2), sin.unsqueeze(-2))
+            query = apply_interleaved_rope(query, cos.unsqueeze(-2), sin.unsqueeze(-2), op=self.veomni_rope)
             query = round_index_act(
                 query,
                 training=self.training,
@@ -1464,171 +1089,26 @@ class DeepseekV41Indexer(nn.Module):
             )
             weights = self.weights_proj(hidden_states) * (self.softmax_scale * self.n_heads**-0.5)
 
-        topk = min(self.index_topk, compressed_len)
-        use_tl_indexer = (
-            self.dsa_indexer_implementation == "tilelang"
-            and IS_CUDA_AVAILABLE
-            and query.is_cuda
-            and query.dtype == torch.bfloat16
-            and index_k.dtype == torch.bfloat16
-            and compressed_len > 0
-            and self.n_heads <= 64
-            and self.n_heads % 8 == 0
-            and self.head_dim >= 32
+        if self.uses_candidates and shared.candidates is None:
+            raise RuntimeError(
+                f"Layer {self.layer_idx} indexes inside the candidate blocks but none were published; "
+                "candidate_source_layer_id must name a layer in index_source_layer_ids"
+            )
+        topk_idxs, student, emitted = self.veomni_dsa_indexer(
+            query,
+            index_k,
+            weights,
+            plan.range_starts,
+            plan.range_ends,
+            self.index_topk,
+            return_scores=return_scores,
+            candidate_block_size=self.candidate_block_size,
+            candidate_topk_blocks=self.candidate_topk_blocks,
+            is_candidate_source=self.is_candidate_source,
+            candidates=shared.candidates if self.uses_candidates else None,
         )
-        if use_tl_indexer:
-            weights_fp32 = weights.float()
-            with torch.no_grad():
-                q_sbhd = query.detach().transpose(0, 1).contiguous()
-                k_sbd = index_k.detach().transpose(0, 1).contiguous()
-                w_sbh = weights_fp32.detach().transpose(0, 1).contiguous()
-                if self.uses_candidates and shared.candidates is None:
-                    raise RuntimeError(
-                        f"Layer {self.layer_idx} indexes inside the candidate blocks but none were published; "
-                        "candidate_source_layer_id must name a layer in index_source_layer_ids"
-                    )
-                tl_chunk = 1024 if compressed_len > 32768 else seq_len
-                if seq_len <= tl_chunk:
-                    scores = torch.ops.DSA.lighting_indexer_fwd(
-                        q_sbhd, k_sbd, w_sbh, plan.range_starts, plan.range_ends
-                    )
-                    ranked = scores
-                    if self.is_candidate_source:
-                        shared.candidates = select_candidate_blocks(
-                            scores,
-                            plan.range_ends,
-                            self.candidate_topk_blocks,
-                            self.candidate_block_size,
-                            return_block_mask=True,
-                        )
-                    elif self.uses_candidates:
-                        assert shared.candidates is not None
-                        ranked = _mask_scores_by_candidates(
-                            scores,
-                            shared.candidates,
-                            self.candidate_block_size,
-                            inplace=not return_scores,
-                        )
-
-                    topk_res = ranked.topk(topk, dim=-1, sorted=False)
-                    selected, order = topk_res.indices.sort(dim=-1)
-                    reachable = (selected >= plan.range_starts.view(1, -1, 1)) & (
-                        selected < plan.range_ends.view(1, -1, 1)
-                    )
-                    if self.uses_candidates:
-                        reachable = reachable & torch.isfinite(topk_res.values.gather(-1, order))
-                    topk_idxs = selected.to(torch.int32).masked_fill(~reachable, -1)
-                    student_scores = (
-                        scores.gather(-1, selected).masked_fill(~reachable, -torch.inf) if return_scores else None
-                    )
-                    del scores, ranked, topk_res, order
-                else:
-                    topk_idxs = torch.empty((batch, seq_len, topk), dtype=torch.int32, device=device)
-                    student_scores = (
-                        torch.empty((batch, seq_len, topk), dtype=torch.float32, device=device)
-                        if return_scores
-                        else None
-                    )
-                    num_blocks = (compressed_len + self.candidate_block_size - 1) // self.candidate_block_size
-                    candidates_buf = (
-                        torch.empty((batch, seq_len, num_blocks), dtype=torch.bool, device=device)
-                        if self.is_candidate_source
-                        else None
-                    )
-                    for begin in range(0, seq_len, tl_chunk):
-                        end = min(begin + tl_chunk, seq_len)
-                        rs_chunk = plan.range_starts[begin:end]
-                        re_chunk = plan.range_ends[begin:end]
-                        scores_chunk = torch.ops.DSA.lighting_indexer_fwd(
-                            q_sbhd[begin:end], k_sbd, w_sbh[begin:end], rs_chunk, re_chunk
-                        )
-                        ranked_chunk = scores_chunk
-                        if self.is_candidate_source:
-                            assert candidates_buf is not None
-                            candidates_buf[:, begin:end] = select_candidate_blocks(
-                                scores_chunk,
-                                re_chunk,
-                                self.candidate_topk_blocks,
-                                self.candidate_block_size,
-                                return_block_mask=True,
-                            )
-                        elif self.uses_candidates:
-                            assert shared.candidates is not None
-                            ranked_chunk = _mask_scores_by_candidates(
-                                scores_chunk,
-                                shared.candidates[:, begin:end],
-                                self.candidate_block_size,
-                                inplace=not return_scores,
-                            )
-                        topk_chunk = ranked_chunk.topk(topk, dim=-1, sorted=False)
-                        sel_chunk, order_chunk = topk_chunk.indices.sort(dim=-1)
-                        reach_chunk = (sel_chunk >= rs_chunk.view(1, -1, 1)) & (sel_chunk < re_chunk.view(1, -1, 1))
-                        if self.uses_candidates:
-                            reach_chunk = reach_chunk & torch.isfinite(topk_chunk.values.gather(-1, order_chunk))
-                        topk_idxs[:, begin:end] = sel_chunk.to(torch.int32).masked_fill(~reach_chunk, -1)
-                        if student_scores is not None:
-                            student_scores[:, begin:end] = scores_chunk.gather(-1, sel_chunk).masked_fill(
-                                ~reach_chunk, -torch.inf
-                            )
-                        del scores_chunk, ranked_chunk, topk_chunk, sel_chunk, order_chunk, reach_chunk
-                    if self.is_candidate_source:
-                        shared.candidates = candidates_buf
-            if not return_scores:
-                return topk_idxs, None
-            student = _V41TileLangIndexerStudentFunction.apply(
-                query,
-                index_k,
-                weights_fp32,
-                topk_idxs,
-                plan.range_starts,
-                plan.range_ends,
-                student_scores,
-            )
-            return topk_idxs, student
-
-        visible = plan.visibility_mask(device)
-        with torch.no_grad():
-            scores = torch.empty(batch, seq_len, compressed_len, device=device, dtype=torch.float32)
-            for begin in range(0, seq_len, INDEXER_QUERY_CHUNK):
-                end = min(begin + INDEXER_QUERY_CHUNK, seq_len)
-                chunk = torch.einsum("bshd,btd->bsht", query[:, begin:end], index_k)
-                chunk = (chunk.float().relu() * weights[:, begin:end].float().unsqueeze(-1)).sum(dim=2)
-                scores[:, begin:end] = chunk.masked_fill(~visible[begin:end], -torch.inf)
-
-            ranked = scores
-            if self.is_candidate_source:
-                shared.candidates = select_candidate_blocks(
-                    scores, plan.range_ends, self.candidate_topk_blocks, self.candidate_block_size
-                )
-            elif self.uses_candidates:
-                if shared.candidates is None:
-                    raise RuntimeError(
-                        f"Layer {self.layer_idx} indexes inside the candidate blocks but none were published; "
-                        "candidate_source_layer_id must name a layer in index_source_layer_ids"
-                    )
-                ranked = _mask_scores_by_candidates(scores, shared.candidates, self.candidate_block_size, inplace=True)
-
-            topk_res = ranked.topk(topk, dim=-1, sorted=False)
-            selected, order = topk_res.indices.sort(dim=-1)
-            reachable = visible.unsqueeze(0).expand(batch, -1, -1).gather(-1, selected)
-            if self.uses_candidates:
-                reachable = reachable & torch.isfinite(topk_res.values.gather(-1, order))
-            topk_idxs = selected.to(torch.int32).masked_fill(~reachable, -1)
-            del scores, ranked, topk_res, order
-        if not return_scores:
-            return topk_idxs, None
-        student_chunks = []
-        for begin in range(0, seq_len, INDEXER_QUERY_CHUNK):
-            end = min(begin + INDEXER_QUERY_CHUNK, seq_len)
-            sel_chunk = selected[:, begin:end]
-            k_sel = index_k.gather(1, sel_chunk.reshape(batch, -1, 1).expand(-1, -1, index_k.size(-1))).unflatten(
-                1, (end - begin, topk)
-            )
-            q_chunk = query[:, begin:end]
-            w_chunk = weights[:, begin:end].float().unsqueeze(-1)
-            s_chunk = (torch.einsum("bshd,bskd->bshk", q_chunk, k_sel).float().relu() * w_chunk).sum(dim=2)
-            student_chunks.append(s_chunk)
-        student = torch.cat(student_chunks, dim=1).masked_fill(~reachable, -torch.inf)
+        if self.is_candidate_source and emitted is not None:
+            shared.candidates = emitted
         return topk_idxs, student
 
 
@@ -1692,6 +1172,17 @@ class DeepseekV41Attention(nn.Module):
             "kv_round", "standard", kv_round_impl, site=f"layers.{layer_idx}.compress_kv"
         )
         self.veomni_kv_round_fp4 = VeomniOp("kv_round", "fp4", kv_round_impl, site=f"layers.{layer_idx}.compress_kv")
+        self.veomni_rope = VeomniOp(
+            "rope",
+            "deepseek_v4",
+            resolve_module_op_impl(config, "rotary_pos_emb_implementation"),
+        )
+        self.veomni_dsa_attention = VeomniOp(
+            "dsa_attention",
+            "deepseek_v4",
+            resolve_module_op_impl(config, "dsa_attention_implementation"),
+            site=f"layers.{layer_idx}.attn",
+        )
 
     @property
     def rope_is_compressed(self) -> bool:
@@ -1724,10 +1215,12 @@ class DeepseekV41Attention(nn.Module):
         wkv_out = dispatch_linear(self.veomni_wkv, self.wkv, hidden_states)
         q_residual = self.q_norm(wq_a_out)
         query = dispatch_linear(self.veomni_wq_b, self.wq_b, q_residual).unflatten(-1, (self.n_heads, self.head_dim))
-        query = apply_interleaved_rope(query, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace)
+        query = apply_interleaved_rope(
+            query, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, op=self.veomni_rope
+        )
 
         kv = self.kv_norm(wkv_out)
-        kv = apply_interleaved_rope(kv, cos, sin, inplace=can_inplace)
+        kv = apply_interleaved_rope(kv, cos, sin, inplace=can_inplace, op=self.veomni_rope)
         kv = round_window_kv(
             kv,
             training=self.training,
@@ -1768,14 +1261,35 @@ class DeepseekV41Attention(nn.Module):
 
         indexer_loss = None
         if student is None:
-            output = sparse_attn_tilelang(query, kv, sink, topk_idxs, self.softmax_scale)
+            output = self.veomni_dsa_attention(
+                query,
+                kv,
+                None,
+                sink,
+                position_ids,
+                sliding_window=self.sliding_window,
+                compress_ratio=self.compress_ratio,
+                sm_scale=self.softmax_scale,
+                topk_idxs=topk_idxs,
+            )
         else:
-            output, lse = sparse_attn_tilelang(query, kv, sink, topk_idxs, self.softmax_scale, return_lse=True)
+            output, lse = self.veomni_dsa_attention(
+                query,
+                kv,
+                None,
+                sink,
+                position_ids,
+                sliding_window=self.sliding_window,
+                compress_ratio=self.compress_ratio,
+                sm_scale=self.softmax_scale,
+                return_lse=True,
+                topk_idxs=topk_idxs,
+            )
             valid_rows = None if shard is None else shard.valid_rows(query.device)
             indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
         output = apply_interleaved_rope(
-            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True
+            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
         )
         grouped = dispatch_linear(self.veomni_wo_a, self.wo_a, output.reshape(batch, seq_len, self.n_groups, -1))
         return dispatch_linear(self.veomni_wo_b, self.wo_b, grouped.flatten(2)), indexer_loss
@@ -1798,7 +1312,13 @@ class DeepseekV41Attention(nn.Module):
                 f"the indexer scored {width} slots but the attention selected {topk_idxs.shape[-1]} in total; "
                 "the compressed slice cannot be wider than the concatenation holding it"
             )
-        target = sparse_mqa_target_fwd(query, kv, topk_idxs[:, :, -width:].contiguous(), lse, self.softmax_scale)
+        target_idxs = topk_idxs[:, :, -width:].contiguous()
+        if self.veomni_dsa_attention.impl == "tilelang" and query.is_cuda and query.dtype == torch.bfloat16:
+            from ......ops.kernels.dsa.sparse_mqa_target import sparse_mqa_target_fwd
+
+            target = sparse_mqa_target_fwd(query, kv, target_idxs, lse, self.softmax_scale)
+        else:
+            target = dense_sparse_mqa_target(query, kv, target_idxs, lse, self.softmax_scale)
         mass = target.sum(-1, keepdim=True)
         tiny = torch.finfo(torch.float32).tiny
         target = torch.where(mass > tiny, target / mass.clamp_min(tiny), 0.0)
@@ -1844,7 +1364,7 @@ class DeepseekV41Attention(nn.Module):
             group_cos, group_sin = rotary_emb(plan.window_positions, compressed=True)
             if self.indexer is not None:
                 shared.index_k = self.indexer.build_keys(latent, group_cos, group_sin)
-            rotated = apply_interleaved_rope(latent, group_cos, group_sin)
+            rotated = apply_interleaved_rope(latent, group_cos, group_sin, op=self.veomni_rope)
             shared.compress_kv = round_compress_kv(
                 rotated,
                 self.compress_kv_dtype,
@@ -2027,6 +1547,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
+        self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
         self.veomni_mhc_post = self.attn_hc.veomni_mhc_post
 
     def forward(
@@ -2049,7 +1570,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         draft_input = hidden_streams.mean(dim=2) if capture_draft_input else None
         residual = hidden_streams
         attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, pre_mix)
+        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
         attn_out, indexer_loss = self.self_attn(
             self.input_layernorm(collapsed),
             position_ids,
@@ -2062,7 +1583,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
 
         residual = hidden_streams
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-        collapsed = mhc_collapse(hidden_streams, attn_pre)
+        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
         mlp_out, router_logits = self.mlp(self.post_attention_layernorm(collapsed), image_mask)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
 
@@ -2080,6 +1601,7 @@ class DeepseekV41Backbone(nn.Module):
         )
         self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
+        self.veomni_mhc_collapse = VeomniOp("mhc", "collapse", resolve_module_op_impl(config, "mhc_implementation"))
 
     @property
     def has_engram(self) -> bool:
@@ -2163,7 +1685,7 @@ class DeepseekV41Backbone(nn.Module):
                 "dsa_indexer_loss_coef is non-positive. The flag would be accepted and train nothing."
             )
 
-        hidden_states = self.norm(mhc_collapse(hidden_streams, pre_mix))
+        hidden_states = self.norm(mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse))
 
         outputs: dict[str, Any] = {
             "hidden_states": hidden_states,
@@ -2369,7 +1891,6 @@ __all__ = [
     "round_compress_kv",
     "round_index_act",
     "round_window_kv",
-    "select_candidate_blocks",
     "sequence_slices_from_positions",
     "trailing_partial_group",
 ]

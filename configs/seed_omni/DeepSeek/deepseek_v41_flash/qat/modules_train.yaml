@@ -76,7 +76,9 @@ deepseek_v41_llm:
       kwargs: {block_size: 32, dtype: fp8}
     kv_round_implementation: triton
     mhc_implementation: tilelang
+    dsa_attention_implementation: tilelang
     dsa_indexer_implementation: tilelang
+    rotary_pos_emb_implementation: triton
     rms_norm_implementation: liger_kernel
   optimizer:
     type: muon
@@ -134,7 +136,8 @@ deepseek_v41_mtp:
       kwargs: {block_size: 32, dtype: fp8}
     kv_round_implementation: triton
     mhc_implementation: tilelang
-    dsa_indexer_implementation: tilelang
+    dsa_attention_implementation: tilelang
+    rotary_pos_emb_implementation: triton
     rms_norm_implementation: liger_kernel
   optimizer:
     type: muon

@@ -32,7 +32,6 @@ from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import Deeps
 from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41Linear,
     DeepseekV41QuantizedExperts,
-    dense_sparse_attn,
     make_grouped_linear,
     make_linear,
 )
@@ -105,18 +104,8 @@ def eager_sparse_mqa_target_fwd(q, kv, topk_idxs, lse, sm_scale=None):
 
 
 def _patch_cpu_attention(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.modules.deepseek_v41.llm.modeling.sparse_attn_tilelang",
-        dense_sparse_attn,
-    )
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.modules.deepseek_v41.llm.modeling.sparse_mqa_target_fwd",
-        eager_sparse_mqa_target_fwd,
-    )
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.modules.deepseek_v41.vision.modeling.USE_FLASH_ATTN_VARLEN",
-        False,
-    )
+    """No-op kept for compatibility: VeomniOps default to eager/sdpa on CPU."""
+    del monkeypatch
 
 
 def tiny_llm_config(**overrides) -> DeepseekV41LlmConfig:
@@ -533,26 +522,46 @@ class TestLinearFactoryAndOpsBinding:
                 "gated_mlp_implementation": "eager",
                 "linear_implementation": "eager",
                 "kv_round_implementation": "eager",
+                "dsa_attention_implementation": "eager",
+                "dsa_indexer_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
             }
         )
         llm = DeepseekV41LlmAccelerated(llm_cfg)
         layer0 = llm.model.layers[0]
+        assert isinstance(llm.model.veomni_mhc_collapse, VeomniOp) and llm.model.veomni_mhc_collapse.impl == "eager"
+        assert isinstance(layer0.attn_hc.veomni_mhc_pre, VeomniOp) and layer0.attn_hc.veomni_mhc_pre.impl == "eager"
+        assert isinstance(layer0.veomni_mhc_collapse, VeomniOp) and layer0.veomni_mhc_collapse.impl == "eager"
         assert isinstance(layer0.veomni_mhc_post, VeomniOp) and layer0.veomni_mhc_post.impl == "eager"
         assert isinstance(layer0.mlp.experts.veomni_moe, VeomniOp) and layer0.mlp.experts.veomni_moe.impl == "eager"
         assert isinstance(layer0.mlp.shared_experts.veomni_gated_mlp, VeomniOp)
         assert isinstance(layer0.self_attn.veomni_wq_a, VeomniOp) and layer0.self_attn.veomni_wq_a.impl == "eager"
+        assert isinstance(layer0.self_attn.veomni_rope, VeomniOp) and layer0.self_attn.veomni_rope.impl == "eager"
+        assert (
+            isinstance(layer0.self_attn.veomni_dsa_attention, VeomniOp)
+            and layer0.self_attn.veomni_dsa_attention.impl == "eager"
+        )
+        assert (
+            layer0.self_attn.indexer is not None
+            and isinstance(layer0.self_attn.indexer.veomni_dsa_indexer, VeomniOp)
+            and layer0.self_attn.indexer.veomni_dsa_indexer.impl == "eager"
+        )
         assert isinstance(layer0.input_layernorm.veomni_rms_norm, VeomniOp)
 
         vision = DeepseekV41VisionEncoderAccelerated(tiny_vision_config())
         v_block0 = vision.vision.blocks[0]
         assert isinstance(v_block0.attn.veomni_attn, VeomniOp) and v_block0.attn.veomni_attn.impl == "veomni_sdpa"
+        assert isinstance(v_block0.attn.veomni_rope, VeomniOp)
         assert isinstance(v_block0.norm1.veomni_rms_norm, VeomniOp)
 
-    @pytest.mark.parametrize("attn_impl", ["eager", "veomni_eager"])
-    def test_vision_attention_eager_selection_bypasses_flash_attn(self, monkeypatch, attn_impl):
-        """Explicit ``eager`` (normalized to ``veomni_eager`` under veomni backend) must not route to FlashAttention."""
-        from veomni.models.seed_omni.modules.deepseek_v41.vision import modeling as vision_modeling
+        text_eager_cfg = tiny_text_config()
+        text_eager_cfg.ops_implementation = {"cross_entropy_loss_implementation": "eager"}
+        text_eager = DeepseekV41TextEncoderAccelerated(text_eager_cfg)
+        assert text_eager.veomni_dspark_ce.impl == "eager"
 
+    @pytest.mark.parametrize("attn_impl", ["eager", "veomni_eager"])
+    def test_vision_attention_eager_selection_bypasses_flash_attn(self, attn_impl):
+        """Explicit ``eager`` (normalized to ``veomni_eager`` under veomni backend) runs through VeomniOp."""
         cfg = tiny_vision_config(
             ops_implementation={"attn_implementation": attn_impl, "rms_norm_implementation": "eager"}
         )
@@ -560,12 +569,6 @@ class TestLinearFactoryAndOpsBinding:
         attn = vision.vision.blocks[0].attn
         assert isinstance(attn.veomni_attn, VeomniOp)
         assert attn.veomni_attn.impl == "veomni_eager"
-
-        def _forbid_flash(*args, **kwargs):
-            raise AssertionError("flash_attn_varlen_func should not be called when eager/veomni_eager is selected")
-
-        monkeypatch.setattr(vision_modeling, "USE_FLASH_ATTN_VARLEN", True)
-        monkeypatch.setattr(vision_modeling, "flash_attn_varlen_func", _forbid_flash, raising=False)
 
         x = torch.randn(4, cfg.hidden_size)
         cos = torch.ones(4, 1, attn.head_dim // 2)
@@ -679,6 +682,7 @@ class TestReviewRegressions:
             DeepseekV41Llm,
             SharedAttentionState,
             build_compression_plans,
+            resolve_module_op_impl,
         )
 
         # Mapping-form OpsSelection and per-site overrides resolve cleanly in both directions.
@@ -691,7 +695,9 @@ class TestReviewRegressions:
             "kv_round_implementation": "eager",
         }
         cfg = tiny_llm_config(ops_implementation={**base_ops, "dsa_indexer_implementation": {"name": "tilelang"}})
-        assert DeepseekV41Indexer(cfg, layer_idx=1).dsa_indexer_implementation == "tilelang"
+        assert (
+            resolve_module_op_impl(cfg, "dsa_indexer_implementation").resolve(site="layers.1.indexer")[0] == "tilelang"
+        )
 
         cfg_override_tl = tiny_llm_config(
             ops_implementation={
@@ -702,8 +708,10 @@ class TestReviewRegressions:
                 },
             }
         )
-        assert DeepseekV41Indexer(cfg_override_tl, layer_idx=0).dsa_indexer_implementation == "eager"
-        assert DeepseekV41Indexer(cfg_override_tl, layer_idx=1).dsa_indexer_implementation == "tilelang"
+        sel_tl = resolve_module_op_impl(cfg_override_tl, "dsa_indexer_implementation")
+        assert sel_tl.resolve(site="layers.0.indexer")[0] == "eager"
+        assert sel_tl.resolve(site="layers.1.indexer")[0] == "tilelang"
+        assert DeepseekV41Indexer(cfg_override_tl, layer_idx=0).veomni_dsa_indexer.impl == "eager"
 
         cfg_override_eager = tiny_llm_config(
             ops_implementation={
@@ -714,8 +722,10 @@ class TestReviewRegressions:
                 },
             }
         )
-        assert DeepseekV41Indexer(cfg_override_eager, layer_idx=0).dsa_indexer_implementation == "tilelang"
-        assert DeepseekV41Indexer(cfg_override_eager, layer_idx=1).dsa_indexer_implementation == "eager"
+        sel_eager = resolve_module_op_impl(cfg_override_eager, "dsa_indexer_implementation")
+        assert sel_eager.resolve(site="layers.0.indexer")[0] == "tilelang"
+        assert sel_eager.resolve(site="layers.1.indexer")[0] == "eager"
+        assert DeepseekV41Indexer(cfg_override_eager, layer_idx=1).veomni_dsa_indexer.impl == "eager"
 
         # Rejected non-candidate slots become -1 / -inf when fewer than topk candidates survive.
         cfg_cand = tiny_llm_config(

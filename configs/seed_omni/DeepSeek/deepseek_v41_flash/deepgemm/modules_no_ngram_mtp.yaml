@@ -55,7 +55,9 @@ deepseek_v41_llm:
     gated_mlp_implementation: deepgemm
     kv_round_implementation: triton
     mhc_implementation: tilelang
+    dsa_attention_implementation: tilelang
     dsa_indexer_implementation: tilelang
+    rotary_pos_emb_implementation: triton
     rms_norm_implementation: liger_kernel
   optimizer:
     type: muon

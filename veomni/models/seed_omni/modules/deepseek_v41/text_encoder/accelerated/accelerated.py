@@ -31,7 +31,7 @@ import torch.distributed as dist
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.loss_utils import ForCausalLMLoss
-from veomni.ops import VeomniOp
+from veomni.ops import OpsSelection, VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
 
 from .....mixins.training_module_mixin import post_forward, pre_forward
@@ -39,6 +39,7 @@ from .....utils.conversation import ConversationItem
 from ....base.llm_packing import item_token_len
 from ....text_encoder.accelerated import TrainingMixin as BaseTrainingMixin
 from ....text_encoder.accelerated import VeOmniMixin as BaseVeOmniMixin
+from ...llm.modeling import resolve_module_op_impl
 from ..chat_template import DeepseekV41ChatTemplate
 from ..configuration import DeepseekV41TextEncoderConfig
 from ..modeling import DeepseekV41TextEncoder
@@ -55,7 +56,12 @@ class TrainingMixin(BaseTrainingMixin):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.veomni_dspark_ce = VeomniOp("cross_entropy_loss", "standard", "chunk_loss")
+        # DSpark CE passes ``logits_bias`` / ``logits_bias_weight``, which ``liger_kernel``
+        # does not accept; respect ``eager`` when requested and default to ``chunk_loss``.
+        ce_impl = resolve_module_op_impl(self.config, "cross_entropy_loss_implementation")
+        ce_name = ce_impl.name if isinstance(ce_impl, OpsSelection) else ce_impl
+        dspark_ce_impl = "eager" if ce_name == "eager" else "chunk_loss"
+        self.veomni_dspark_ce = VeomniOp("cross_entropy_loss", "standard", dspark_ce_impl)
 
     @pre_forward("encode")
     def encode_pre(
