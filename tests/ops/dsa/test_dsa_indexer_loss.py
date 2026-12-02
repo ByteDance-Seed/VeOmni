@@ -388,9 +388,13 @@ def test_rocm_target_rejects_mismatched_shapes():
     lse = torch.zeros(1, 2, 16, device=DEVICE, dtype=torch.float32)
 
     with pytest.raises(RuntimeError, match=r"kv must be \[B=1, P, D=64\]"):
+        sparse_mqa_target_fwd_interface(q, kv[:, 0], topk, lse)
+    with pytest.raises(RuntimeError, match=r"kv must be \[B=1, P, D=64\]"):
         sparse_mqa_target_fwd_interface(q, kv.repeat(2, 1, 1), topk, lse)
     with pytest.raises(RuntimeError, match=r"kv must be \[B=1, P, D=64\]"):
         sparse_mqa_target_fwd_interface(q, kv[..., :-1], topk, lse)
+    with pytest.raises(RuntimeError, match=r"topk_idxs must be \[B=1, S=2, C\]"):
+        sparse_mqa_target_fwd_interface(q, kv, topk[..., 0], lse)
     with pytest.raises(RuntimeError, match=r"topk_idxs must be \[B=1, S=2, C\]"):
         sparse_mqa_target_fwd_interface(q, kv, topk.repeat(2, 1, 1), lse)
     with pytest.raises(RuntimeError, match=r"lse must be \[B=1, S=2, H=16\]"):
