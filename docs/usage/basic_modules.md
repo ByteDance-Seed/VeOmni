@@ -146,6 +146,54 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
     --data.datasets_type iterable \
 ```
 
+#### Schema alignment requirement
+
+`interleave` builds each source with its own schema and then combines them through
+`datasets.interleave_datasets`, which requires the per-source schemas to be aligned:
+every column shared between sources must have a compatible type (a text-only source
+without `images` is fine — the column is null-padded in that source). Mixing sources whose
+media columns differ in *type* — e.g. `images` as path strings in one source and as
+embedded image entries (`[{"bytes": ..., "path": ...}]`) in another — fails with
+`ValueError: The features can't be aligned ...` before training starts, with the
+source names and the recovery options appended to the error.
+
+Two ways to resolve it:
+
+1. Normalize the sources to the same schema during preprocessing. For media columns,
+   path strings and raw binary (`Value("binary")`) columns are accepted by every VeOmni
+   image loader. The embedded-image feature the error message spells out — the
+   `[{"bytes": ..., "path": ...}]` list — is also accepted by the multimodal
+   `veomni/data/multimodal/image_utils.py::load_image` that `tasks/train_vlm.py` VLM
+   jobs use, but not yet by the SeedOmni loader
+   (`veomni/data/seed_omni/utils/image.py`), which only takes path strings, `bytes`, and
+   `PIL.Image.Image`.
+2. Set `data.multisource_datasets_type: veomni_weighted_multisource` **and**
+   `data.datasets_type: iterable`. The weighted multisource dataset is an iterable
+   stream without `__len__`, so the default `datasets_type: mapping` makes step
+   computation fail; VeOmni's own weighted sampler then interleaves the sources
+   without schema alignment.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
+    --data.train_path configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml \
+    --data.multisource_datasets_type veomni_weighted_multisource \
+    --data.datasets_type iterable
+```
+
+The example config sets neither sampler key, so it runs the defaults described below;
+set `level` / `stopping_strategy` in the multisource YAML to control the mixture.
+
+The sampler switch is not a drop-in equivalent of `interleave`:
+
+- it supports a single `const` schedule only — a `changing` schedule in the
+  multisource YAML raises;
+- `dataset_repeat: true` is ignored (warned); set `stopping_strategy:
+  never_exhausted` in the multisource YAML instead;
+- its `level` and `stopping_strategy` default to `sample` / `first_exhausted`,
+  which stops the mixture as soon as the first source runs dry. Set them
+  explicitly — the Qwen3-VL / SeedOmni multisource configs use `level: token`
+  with `stopping_strategy: all_exhausted`.
+
 ### Train Steps Computation
 
 `args.compute_train_steps` is used to compute the number of training steps. without this, the train steps will be computed incorrectly.
@@ -368,7 +416,7 @@ model = build_parallelize_model(
     early_stop=args.model.accelerator.gradient_checkpointing.early_stop,
     enable_forward_prefetch=args.model.accelerator.fsdp_config.forward_prefetch,
     broadcast_model_weights_from_rank0=args.model.broadcast_model_weights_from_rank0, # load model weights
-    ep_sharded_stream_load=args.model.ep_sharded_stream_load,
+    extra_parallel_stream_load=args.model.extra_parallel_stream_load,
     max_load_broadcast_size=args.model.accelerator.fsdp_config.max_load_broadcast_size, # max load broadcast size
     # Muon's zero-comm expert layout is decided here, not by build_optimizer.
     muon_expert_zero_comm=args.model.optimizer.type == "muon" and args.model.optimizer.muon_expert_zero_comm,
@@ -383,12 +431,24 @@ model = build_parallelize_model(
 |------|-------------|
 | `adamw` (default) | Standard `torch.optim.AdamW`. |
 | `anyprecision_adamw` | Mixed-precision AdamW (Llama-recipes' AnyPrecisionAdamW). |
-| `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases and norms. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
+| `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases, norms, and 2D matrices that route, mix or gate rather than transform features (MoE router gates, mHC stream mixing, the DSA indexer's `weights_proj`, compressor `gate_proj`) — see `_DEFAULT_ADAMW_NAME_PATTERNS` in `veomni/optim/muon.py`. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
 
-`model.optimizer.state_offload: cpu` (with `type: adamw`) keeps the AdamW moment
-states in host buffers — pinned by default, pageable when `state_offload_pin_memory`
-is `false` or a pinned allocation fails — and streams them to the device in
-batches, lowering peak device memory.
+`model.optimizer.state_offload: cpu` (supported for `type: adamw` and `type: muon`)
+keeps the moment states in host buffers — pinned by default, pageable when
+`state_offload_pin_memory` is `false` or a pinned allocation fails — lowering
+peak device memory, with a different shape per algorithm:
+
+* `adamw` streams its two moments to the device in batches sized from the
+  currently free device memory.
+* `muon` holds one `momentum_buffer` per parameter, which no other tensor reads,
+  so it streams that buffer in immediately before each parameter's update and
+  writes it back straight after. Non-all-to-all parameters (single-device and
+  3D local expert stacks under `muon_expert_zero_comm`) stage one local shard at
+  a time; FSDP2-sharded 2D parameters entering the owner-assigned all-to-all
+  path keep up to one chunk of `shard_world_size` local update shards live until
+  the chunk flushes (still bounded by roughly one full parameter instead of the
+  entire Muon group). Under `type: muon` the AdamW sibling group (embeddings,
+  `lm_head`, norms) offloads in batches too via `SwapAdamW`.
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 

@@ -263,14 +263,15 @@ class OptimizerState(Stateful):
 
     On save, only optimizer state that actually exists is persisted — params
     that never received a gradient (e.g. unused MoE experts, frozen LoRA
-    base weights) are simply absent from the checkpoint.  ``SwapAdamW`` is the
-    exception for the parameters it owns as trainable: it allocates their state
-    at construction, so those entries are dense and never-stepped ones carry
-    zero moments and ``step`` 0 — fresh state, as a newly built optimizer has
-    it.  A parameter it was built with frozen (or added while frozen) has no
-    state until its first gradient, like a stock optimizer's, and is absent
-    from the checkpoint until then.  A stock optimizer resumed through this
-    class instead ends an absent param at ``step`` 1 (the checkpoint
+    base weights) are simply absent from the checkpoint.  ``SwapAdamW`` and
+    ``DistributedMuon(state_offload=True)`` are the exceptions for the
+    parameters they own as trainable: they allocate host-resident state at
+    construction, so those entries are dense and never-stepped ones carry
+    zero moments (and ``step`` 0 for ``SwapAdamW``) — fresh state, as a newly
+    built optimizer has it.  A parameter built frozen (or added while frozen)
+    has no state until its first gradient, like a stock optimizer's, and is
+    absent from the checkpoint until then.  A stock optimizer resumed through
+    this class instead ends an absent param at ``step`` 1 (the checkpoint
     machinery's eager zero-grad initialization); a direct ``load_state_dict``
     that omits the param leaves it stateless until its next ``step()``.
 
@@ -433,7 +434,8 @@ def restore_extra_parallel_dim(
             ``(ep_fsdp, ep)`` for plain FSDP or 3D
             ``(ep_replicate, ep_fsdp, ep)`` for HSDP.
         extra_parallel_fsdp_mesh (DeviceMesh): The FSDP sub-mesh (ExtraParallel
-            dim excluded), used for the pure-ExtraParallel (no FSDP) path.
+            dim excluded). Unused: a plain (unwrapped) tensor shards on the
+            ExtraParallel dim of ``fsdp_mesh`` alone.
         ep_shard_dim (int): Tensor dim the ExtraParallel dim shards along.
         fsdp_shard_dim (int): Tensor dim FSDP shards along.
 
@@ -465,14 +467,16 @@ def restore_extra_parallel_dim(
             placements=placements,
         )
     elif torch.is_tensor(orgin_tensor):
-        # If there is no FSDP but only ExtraParallel. Use the helper here too:
-        # ``DTensor.from_local`` copies a host-resident local onto the mesh
-        # device, which would materialize the swap optimizer's host state on the
-        # accelerator during a save.
+        # No FSDP wrap (``extra_parallel_only``): the plain tensor is this rank's
+        # slice along the ExtraParallel dim alone. Placing it on the FSDP sub-mesh,
+        # which has size 1 there, would save one rank's slice as the whole tensor.
+        # Use ``rewrap_dtensor_local`` so a host-resident local tensor is not copied
+        # onto the mesh device during a save.
+        para_mesh = fsdp_mesh[fsdp_mesh.mesh_dim_names[-1]]
         dtensor = rewrap_dtensor_local(
             orgin_tensor,
-            mesh=extra_parallel_fsdp_mesh,
-            placements=[Shard(0)],
+            mesh=para_mesh,
+            placements=[Shard(ep_shard_dim)],
         )
     else:
         raise RuntimeError(f"origin_tensor - {orgin_tensor} is not a tensor!")

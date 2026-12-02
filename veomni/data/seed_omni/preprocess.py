@@ -6,6 +6,9 @@ Maps each multisource ``names`` entry to a conversation layout understood by
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import random
 
 from ...models.seed_omni.utils.conversation import _IMG_TAG_KEY
@@ -128,6 +131,128 @@ def voice_assistant_preprocess(conversations, example, **kwargs):
             f"they are paired by position, so an unequal count would misattach them."
         )
     return constructed, {"audio": audio_refs}
+
+
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register("voice_assistant_talker")
+def voice_assistant_talker_preprocess(conversations, example, **kwargs):
+    """Text question -> spoken answer: the shape talker training needs.
+
+    The assistant turn carries **both** its text and its speech. Both are
+    required and they are not interchangeable: the talker is taught to say this
+    text, so the text is the content of the speech span, while the waveform is
+    the label the RVQ codes are derived from. A row with only one of them is not
+    a training pair.
+
+    Order within the turn is deliberate — text first. The waveform is held out
+    of the thinker's packed sequence entirely (see ``qwen3omni/carrier.py``), so
+    it takes no position in the conversation and only the codec reads it; the
+    chat template defers it to the tail of the sample.
+
+    Produced by `scripts/seed_omni/qwen3omni_build_talker_corpus.py`, which
+    records the model answering out loud. That makes it self-distilled: useful
+    for bringing the round up and for overfitting a sample, not for a run whose
+    output is meant to be a better talker than the checkpoint it came from.
+    """
+    del kwargs
+    audio_refs = list(example.get("audios", []) or [])
+
+    constructed = []
+    spoken = 0
+
+    for message in conversations:
+        if message["from"] == "human":
+            constructed.append(["user", ("text", message["value"])])
+        elif message["from"] == "gpt":
+            constructed.append(["assistant", ("text", message["value"]), ("audio", None)])
+            spoken += 1
+        else:
+            raise ValueError(f"voice_assistant_talker: unexpected speaker {message['from']!r}")
+
+    if spoken != len(audio_refs):
+        raise ValueError(
+            f"voice_assistant_talker: sample has {spoken} spoken assistant turn(s) but {len(audio_refs)} clip(s); "
+            f"they are paired by position, so an unequal count would attach the wrong speech to the wrong text."
+        )
+    if not spoken:
+        raise ValueError(
+            "voice_assistant_talker: sample carries no assistant turn to speak. Every sample needs one — the "
+            "talker all-gathers its sharded layers once per utterance, so a partly-speech mix would give the "
+            "ranks different call counts."
+        )
+    return constructed, {"audio": audio_refs}
+
+
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register("voice_assistant_talker_omni")
+def voice_assistant_talker_omni_preprocess(conversations, example, **kwargs):
+    """Omni question -> spoken answer: every Qwen3-Omni module on the same sample.
+
+    Same assistant side as ``voice_assistant_talker`` — text plus the waveform
+    the RVQ targets come from — with the user side carrying an image and a
+    spoken turn as well as text. That is the one shape where all six modules do
+    real work at once: audio tower on the user's clip, vision tower on the
+    image, backbone on the joined sequence, codec on the assistant's clip, and
+    the talker on the codes.
+
+    Both audio turns are ``type="audio"`` and only ``role`` separates them, so
+    ``audios`` is ordered user-first to match the turn order — they are paired
+    by position, and swapping them would feed the assistant's speech to the
+    encoder and train the talker on the question.
+
+    ``images`` may be empty (an audio+text row); the user turn then carries no
+    image placeholder. ``audios`` may hold one clip (assistant only) or two.
+    """
+    del kwargs
+    audio_refs = list(example.get("audios", []) or [])
+    image_refs = list(example.get("images", []) or [])
+    has_user_audio = bool(example.get("user_audio", False))
+
+    constructed = []
+    # Counted while building rather than derived afterwards: the placeholders are
+    # what gets paired with the refs by position, so counting anything else
+    # (turns, roles) is a restatement of the layout that can disagree with it.
+    spoken = 0
+    n_image_slots = 0
+    n_audio_slots = 0
+    for message in conversations:
+        if message["from"] == "human":
+            turn = ["user"]
+            if image_refs:
+                turn.append(("image", None, {_IMG_TAG_KEY: "und"}))
+                n_image_slots += 1
+            if has_user_audio:
+                turn.append(("audio", None))
+                n_audio_slots += 1
+            turn.append(("text", message["value"]))
+            constructed.append(turn)
+        elif message["from"] == "gpt":
+            constructed.append(["assistant", ("text", message["value"]), ("audio", None)])
+            n_audio_slots += 1
+            spoken += 1
+        else:
+            raise ValueError(f"voice_assistant_talker_omni: unexpected speaker {message['from']!r}")
+
+    if n_audio_slots != len(audio_refs):
+        raise ValueError(
+            f"voice_assistant_talker_omni: sample lays out {n_audio_slots} audio placeholder(s) "
+            f"({spoken} spoken assistant turn(s)"
+            f"{f', {n_audio_slots - spoken} user turn(s)' if has_user_audio else ''}) "
+            f"but carries {len(audio_refs)} clip(s); they are paired by position, so an unequal count would "
+            f"attach the wrong speech to the wrong turn — and could feed the talker's target to the encoder. "
+            f"A multi-turn row lands here: this layout puts a user clip on every human turn."
+        )
+    if n_image_slots != len(image_refs):
+        raise ValueError(
+            f"voice_assistant_talker_omni: sample lays out {n_image_slots} image placeholder(s) but carries "
+            f"{len(image_refs)}. One image per human turn is the layout, so a row with several images, or "
+            f"several human turns, needs its own preprocessor rather than a silent positional shift."
+        )
+    if not spoken:
+        raise ValueError(
+            "voice_assistant_talker_omni: sample carries no assistant turn to speak. Every sample needs one — "
+            "the talker all-gathers its sharded layers once per utterance, so a partly-speech mix would give "
+            "the ranks different call counts."
+        )
+    return constructed, {"image": image_refs, "audio": audio_refs}
 
 
 def _sharegpt4v_sft_layout(conversations):
@@ -255,6 +380,56 @@ def seed_edit_p23_multi_turn_preprocess(conversations, example, **kwargs):
             if text:
                 constructed_conversation.append([role, ("text", text)])
     return constructed_conversation, {"image": image_refs}
+
+
+def _per_sample_draw(seed: int, *identity: str) -> float:
+    """A uniform draw in ``[0, 1)`` that depends only on ``seed`` and the sample.
+
+    Python's ``hash`` is salted per process and the global ``random`` is not
+    checkpointed, so neither gives the same answer in a DataLoader worker after a
+    resume; a digest of the sample does.
+    """
+    digest = hashlib.sha256(json.dumps([int(seed), *identity], ensure_ascii=False).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") / 2.0**64
+
+
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register("cosmos3_sft_jsonl")
+def cosmos3_sft_jsonl_preprocess(
+    conversations, example, data_dir="", cfg_dropout_rate=0.0, cfg_dropout_seed=0, **kwargs
+):
+    """One row of the Cosmos3 SFT JSONL dump: a prompt and the clip it describes.
+
+    The prompt is ``t2w_windows[0]``'s structured ``caption_json`` (serialized
+    verbatim), else that window's dense ``caption``, else the row's; a blank value
+    falls through. ``cfg_dropout_rate`` blanks the prompt so the unconditional
+    branch trains too. Whether a row is dropped is a function of
+    ``cfg_dropout_seed``, its clip path and its prompt only, so a resumed run and
+    the two-stage recipe see the same prompts as an uninterrupted online run.
+    ``vision_path`` is joined to ``data_dir`` unless it is absolute or a URI.
+    """
+    del example, kwargs
+
+    def caption_of(window, row):
+        structured = window.get("caption_json")
+        if isinstance(structured, str):
+            if structured.strip():
+                return structured.strip()
+        elif structured is not None:
+            return json.dumps(structured, ensure_ascii=False)
+        for caption in (window.get("caption"), row.get("caption")):
+            if isinstance(caption, str) and caption.strip():
+                return caption.strip().rstrip(".") + "."
+        raise ValueError(f"cosmos3_sft_jsonl needs a 'caption_json' or a 'caption'; window keys are {sorted(window)}.")
+
+    windows = conversations.get("t2w_windows") or [{}]
+    prompt = caption_of(windows[0], conversations)
+    vision_path = conversations["vision_path"]
+    rate = float(cfg_dropout_rate or 0.0)
+    if rate >= 1.0 or (rate > 0.0 and _per_sample_draw(cfg_dropout_seed, vision_path, prompt) < rate):
+        prompt = ""
+    if data_dir and "://" not in vision_path and not os.path.isabs(vision_path):
+        vision_path = os.path.join(data_dir, vision_path)
+    return [["user", ("text", prompt)], ["assistant", ("video", None)]], {"video": [vision_path]}
 
 
 __all__ = ["SEED_OMNI_PREPROCESSOR_REGISTRY", "conv_preprocess"]
