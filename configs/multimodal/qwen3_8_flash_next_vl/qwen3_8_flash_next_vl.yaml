@@ -1,6 +1,7 @@
 # Qwen3.8-Flash-Next VLM SFT: full 48 layers ple=ON 4-node 32 GPUs
-# Launch (on each node): NNODES=4 NPROC_PER_NODE=8 NODE_RANK=<0-3> MASTER_ADDR=<master_ip>
-#   bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_8_flash_next_vl/qwen3_8_flash_next_4node32gpu_vl.yaml
+# Launch (on each node): NNODES=4 NPROC_PER_NODE=8 NODE_RANK=<0-3> MASTER_ADDR=<ip>
+#   bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_8_flash_next_vl/qwen3_8_flash_next_vl.yaml
+# Offload: Adam states + activations to host; PLE weights/grads stay on device.
 model:
   model_path: Qwen/Qwen3.8-Flash-Next
   ops_implementation:
@@ -47,6 +48,8 @@ model:
 data:
   train_path: configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml
   data_type: conversation
+  #datasets_type: iterable
+  #dataset_repeat: true
   source_name: sharegpt4v_captioner_sft
   max_seq_len: 16384
   train_size: 8192000
@@ -66,13 +69,13 @@ train:
   wandb:
     enable: false
     project: VeOmni
-    name: Qwen3.8-Flash-Next-vl-4node32gpu-sft
+    name: Qwen3.8-Flash-Next-vl-sft
   freeze_vit: false
   num_train_epochs: 2
   micro_batch_size: 1
   global_batch_size: 32
   checkpoint:
-    output_dir: Qwen3.8-Flash-Next-vl-4node32gpu-sft
+    output_dir: Qwen3.8-Flash-Next-vl-sft
     manager: dcp
     save_hf_weights: true
     save_steps: 100
