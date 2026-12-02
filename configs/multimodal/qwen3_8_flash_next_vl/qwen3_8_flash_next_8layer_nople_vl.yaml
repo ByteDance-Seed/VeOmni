@@ -1,0 +1,81 @@
+# layers=8/48 ple=OFF seq_len=1024 cards=8
+# bf16 params ~= 41.8 GiB; estimated per-rank training states + activations ~= 45.8 GiB / 91.75 GiB
+model:
+  model_path: Qwen/Qwen3.8-Flash-Next
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    moe_implementation: fused_npu
+    chunk_gated_delta_rule_implementation: fla_npu
+    causal_conv1d_implementation: triton
+    rms_norm_implementation: torch_npu
+    rms_norm_gated_implementation: torch_npu
+    rotary_pos_emb_implementation: torch_npu
+    rotary_pos_emb_vision_implementation: torch_npu
+    cross_entropy_loss_implementation: chunk_loss
+    swiglu_mlp_implementation: eager
+    load_balancing_loss_implementation: eager
+    qsa_attention_implementation: torch_npu
+  optimizer:
+    lr: 1.0e-05
+    lr_decay_style: cosine
+  accelerator:
+    ulysses_size: 1
+    cp_size: 1
+    ep_size: 4
+    fsdp_config:
+      fsdp_mode: fsdp2
+    gradient_checkpointing:
+      enable: true
+    init_device: meta
+  broadcast_model_weights_from_rank0: false
+  ep_sharded_stream_load: true
+  chat_template: qwen3vl
+  model_config:
+    text_config:
+      num_hidden_layers: 8
+      layer_types:
+        - linear_attention
+        - linear_attention
+        - linear_attention
+        - full_attention
+        - linear_attention
+        - linear_attention
+        - linear_attention
+        - full_attention
+      ple_layer_ids: []
+
+data:
+  train_path: configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml
+  data_type: conversation
+  #datasets_type: iterable
+  source_name: sharegpt4v_captioner_sft
+  max_seq_len: 1024
+  train_size: 8192000
+  mm_configs:
+    image_max_pixels: 200704
+    video_max_pixels: 602112
+    video_total_pixels: 2889523
+    max_frames: 16
+    fps: 2.0
+    use_audio_in_video: false
+  dataloader:
+    type: native
+    num_workers: 4
+    pin_memory: true
+
+train:
+  wandb:
+    enable: false
+    project: VeOmni
+    name: Qwen3.8-Flash-Next-vl-sft
+  freeze_vit: false
+  num_train_epochs: 1
+  micro_batch_size: 1
+  global_batch_size: 8
+  max_steps: 10
+  checkpoint:
+    output_dir: Qwen3.8-Flash-Next-vl-sft
+    manager: dcp
+    save_hf_weights: false
+    save_steps: 0
+    save_epochs: 0
