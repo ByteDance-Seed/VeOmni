@@ -76,6 +76,7 @@ examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
 examples/minimax_h3.md
 examples/minimax_h3_smoke_test.md
+examples/minimax_m3_vl.md
 examples/minimax_h3_image.md
 examples/hunyuanvideo15.md
 examples/wan2.1.md
@@ -121,6 +122,7 @@ seed_omni/distributed/per_module_parallelism.md
 seed_omni/distributed/sequence_parallel.md
 seed_omni/mixins/module_preprocessor.md
 seed_omni/mixins/metric_meter.md
+seed_omni/mixins/loss_tokens.md
 seed_omni/mixins/offline_encoding.md
 seed_omni/mixins/configure_optimizer.md
 seed_omni/mixins/module_rng_state.md
@@ -134,6 +136,7 @@ seed_omni/models/cosmos3.md
 seed_omni/models/janus.md
 seed_omni/models/qwen3.md
 seed_omni/models/qwen3_moe.md
+seed_omni/models/qwen3omni.md
 seed_omni/models/qwen3vl.md
 seed_omni/models/bagel.md
 ```
