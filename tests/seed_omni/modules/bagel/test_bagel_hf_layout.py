@@ -151,6 +151,26 @@ def _save_tokenizer(path: Path) -> None:
     ).save_pretrained(path)
 
 
+def _split_fused_qkv(state: dict, mot) -> dict:
+    """Rewrite fused ``qkv_proj_{und,gen}`` keys as the released split Q/K/V schema."""
+    out = {}
+    attn = mot.model.layers[0].self_attn
+    sizes = list(attn.qkv_split_sizes)
+    for key, value in state.items():
+        if ".self_attn.qkv_proj_" not in key:
+            out[key] = value
+            continue
+        branch = "gen" if "qkv_proj_gen" in key else "und"
+        suffix = "_moe_gen" if branch == "gen" else ""
+        kind = key.rsplit(".", 1)[1]
+        q, k, v = value.split(sizes, dim=0)
+        base = key.split(".self_attn.")[0]
+        out[f"{base}.self_attn.q_proj{suffix}.{kind}"] = q
+        out[f"{base}.self_attn.k_proj{suffix}.{kind}"] = k
+        out[f"{base}.self_attn.v_proj{suffix}.{kind}"] = v
+    return out
+
+
 def _write_bagel_hf_checkpoint(
     root: Path,
     *,
@@ -183,7 +203,13 @@ def _write_bagel_hf_checkpoint(
 
     ema_tensors: dict[str, torch.Tensor] = {}
     for mod_name, mod in ((SIGLIP, siglip), (TEXT_ENCODER, text_encoder), (FLOW, flow), (MOT, mot)):
-        for key, value in mod.state_dict().items():
+        state = mod.state_dict()
+        if mod_name == MOT:
+            # The module keeps one fused projection per MoT branch, while the
+            # released checkpoint stores split Q/K/V keys: write what upstream
+            # ships so the loader's fused-adapter path is exercised.
+            state = _split_fused_qkv(state, mod)
+        for key, value in state.items():
             source_key = BAGEL_HF_LAYOUT.source_key(mod_name, key)
             assert source_key is not None, (mod_name, key)
             ema_tensors[source_key] = value.detach().clone().contiguous()
@@ -297,7 +323,12 @@ def test_omni_model_loads_from_hf_root_with_or_without_index(tmp_path: Path, wit
 
     compared = set()
     for name, module in model.modules_dict.items():
-        for key, value in module.state_dict().items():
+        state = module.state_dict()
+        if name == MOT:
+            # The fused runtime layout is what the module holds; the source
+            # checkpoint carries the released split Q/K/V keys.
+            state = _split_fused_qkv(state, module)
+        for key, value in state.items():
             source_key = layout.source_key(name, key)
             assert source_key in all_source_tensors, (name, key, source_key)
             assert torch.equal(value, all_source_tensors[source_key]), (name, key)

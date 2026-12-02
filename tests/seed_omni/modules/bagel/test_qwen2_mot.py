@@ -25,7 +25,7 @@ from veomni.models.seed_omni import (
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import BagelQwen2MoTAttentionAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot import modeling as accelerated
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.configuration import BagelQwen2MoTConfig
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_attention_metadata,
@@ -35,8 +35,8 @@ from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
 )
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import (
     BagelQwen2MoT,
+    BagelQwen2MoTAttention,
     BagelQwen2RotaryEmbedding,
-    accelerated,
 )
 from veomni.models.seed_omni.modules.bagel.siglip_navit.configuration import BagelSiglipNavitConfig
 from veomni.models.seed_omni.modules.bagel.siglip_navit.modeling import BagelSiglipNavit
@@ -98,7 +98,7 @@ def test_bagel_registry_and_yaml_graphs_load(infer_graph: str) -> None:
     expected = {
         "bagel_text_encoder": ("BagelTextEncoder", "BagelTextEncoder"),
         "bagel_siglip_navit": ("BagelSiglipNavit", "BagelSiglipNavit"),
-        "bagel_qwen2_mot": ("BagelQwen2MoT", "BagelQwen2MoTAccelerated"),
+        "bagel_qwen2_mot": ("BagelQwen2MoT", "BagelQwen2MoT"),
         "bagel_flow_connector": ("BagelFlowConnector", "BagelFlowConnector"),
         "bagel_vae": ("BagelVAE", "BagelVAE"),
     }
@@ -140,13 +140,30 @@ def test_mot_attention_masks_and_sp_padding() -> None:
     assert not bool(visible[:13, 13:].any())
     assert bool(visible[13:, 13:].all())
     assert isinstance(
-        BagelQwen2MoTAttentionAccelerated.build_attention_mask(padded, attn_implementation="veomni_flex_attention"),
+        BagelQwen2MoTAttention.build_attention_mask(padded, attn_implementation="veomni_flex_attention"),
         BlockMask,
     )
     assert isinstance(
-        BagelQwen2MoTAttentionAccelerated.build_attention_mask(padded, attn_implementation="veomni_magi_attention"),
+        BagelQwen2MoTAttention.build_attention_mask(padded, attn_implementation="veomni_magi_attention"),
         MagiAttentionMask,
     )
+
+
+def _split_fused_qkv(fused_state: dict, model: BagelQwen2MoT) -> dict:
+    """Rewrite fused ``qkv_proj_{und,gen}`` keys as the released split Q/K/V schema."""
+    attn = model.model.layers[0].self_attn
+    out = dict(fused_state)
+    for branch, suffix in (("und", ""), ("gen", "_moe_gen")):
+        for kind in ("weight", "bias"):
+            key = f"model.layers.0.self_attn.qkv_proj_{branch}.{kind}"
+            if key not in out:
+                continue
+            fused = out.pop(key)
+            q, k, v = fused.split(list(attn.qkv_split_sizes), dim=0)
+            out[f"model.layers.0.self_attn.q_proj{suffix}.{kind}"] = q
+            out[f"model.layers.0.self_attn.k_proj{suffix}.{kind}"] = k
+            out[f"model.layers.0.self_attn.v_proj{suffix}.{kind}"] = v
+    return out
 
 
 def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Path) -> None:
@@ -154,9 +171,12 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     torch.manual_seed(3014)
     eager_cfg = BagelQwen2MoTConfig(**{**tiny_bagel_qwen2_cfg(), "num_key_value_heads": 1})
     eager_ref = BagelQwen2MoT(eager_cfg)
-    eager_split_state = eager_ref.state_dict()
+    # The module keeps one fused projection per MoT branch, so the released
+    # split Q/K/V schema is what the *checkpoint* carries, not what it holds.
+    fused_state = eager_ref.state_dict()
+    eager_split_state = _split_fused_qkv(fused_state, eager_ref)
 
-    reference = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    reference = accelerated.BagelQwen2MoT(_flex_config())
     reference.load_state_dict(eager_split_state)
     runtime_state = reference.state_dict()
     dcp_state = get_model_state_dict(reference)
@@ -165,7 +185,7 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     assert "model.layers.0.self_attn.q_proj.weight" not in runtime_state
     assert set(dcp_state) == set(runtime_state)
 
-    dcp_loaded = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    dcp_loaded = accelerated.BagelQwen2MoT(_flex_config())
     set_model_state_dict(dcp_loaded, dcp_state)
     for name in ("qkv_proj_und", "qkv_proj_gen"):
         expected = getattr(reference.model.layers[0].self_attn, name)
@@ -188,8 +208,8 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     assert "model.layers.0.self_attn.q_proj.weight" in checkpoint_keys
     assert "model.layers.0.self_attn.qkv_proj_und.weight" not in checkpoint_keys
 
-    hf_loaded = accelerated.BagelQwen2MoTAccelerated.from_pretrained(tmp_path, config=_flex_config())
-    veomni_loaded = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    hf_loaded = accelerated.BagelQwen2MoT.from_pretrained(tmp_path, config=_flex_config())
+    veomni_loaded = accelerated.BagelQwen2MoT(_flex_config())
     load_model_weights(veomni_loaded, str(tmp_path), init_device="cpu")
     for name in ("qkv_proj_und", "qkv_proj_gen"):
         expected = getattr(reference.model.layers[0].self_attn, name)
@@ -213,7 +233,7 @@ def test_bagel_modules_ops_dispatch_meta_rotary_and_flops(available_nvidia_ops) 
     assert default_cfg._attn_implementation == "veomni_flex_attention"
 
     with torch.device("meta"):
-        meta_model = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+        meta_model = accelerated.BagelQwen2MoT(_flex_config())
     materialized = meta_model.to_empty(device="cpu").to(dtype=torch.bfloat16)
     layer = materialized.model.layers[0]
     assert layer.self_attn.veomni_async_ulysses_qkv.variant == "bagel"

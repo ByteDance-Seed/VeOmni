@@ -19,7 +19,7 @@ from tests.seed_omni.modules.bagel.helpers import (
     tiny_bagel_qwen2_cfg,
 )
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.modeling import BagelQwen2MoTAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import (
     BagelSiglipNavitPreprocessor,
     BagelSiglipNavitProcessor,
@@ -201,7 +201,7 @@ def test_bagel_e2e_generation_across_und_gen_and_edit_scenarios(tmp_path: Path) 
 
 def test_bagel_qwen2_mot_accelerated_denoise_branch_packs_cfg_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify accelerated ``denoise_branch`` stacks active CFG branches into one packed ``forward_inference`` call."""
-    model = BagelQwen2MoTAccelerated(config_cls("bagel_qwen2_mot")(**tiny_bagel_qwen2_cfg()))
+    model = BagelQwen2MoT(config_cls("bagel_qwen2_mot")(**tiny_bagel_qwen2_cfg()))
     state = model._generation_state
     for branch, length, next_pos in ((state.main, 2, 3), (state.cfg_text, 0, 7), (state.cfg_img, 3, 11)):
         cache = model._new_empty_cache()

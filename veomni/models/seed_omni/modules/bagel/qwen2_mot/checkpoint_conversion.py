@@ -148,13 +148,14 @@ def _qkv_weight_converters() -> list[WeightConverter]:
 
 
 def register_accelerated_qkv_conversion_mapping() -> None:
-    """Register fused-QKV converters for the accelerated class only.
+    """Register the fused-QKV converters for :class:`BagelQwen2MoT`.
 
-    Lookups prefer class name over ``model_type``. Do not register
-    ``bagel_qwen2_mot`` here: eager ``BagelQwen2MoT`` uses native split keys.
+    The module keeps one fused ``qkv_proj_{und,gen}`` projection per MoT branch
+    while the released checkpoint stores split ``q``/``k``/``v`` keys, so the
+    converter is registered on the class name that the load/export path walks.
     """
     register_checkpoint_conversion_mapping(
-        "BagelQwen2MoTAccelerated",
+        "BagelQwen2MoT",
         _qkv_weight_converters(),
         overwrite=True,
     )
