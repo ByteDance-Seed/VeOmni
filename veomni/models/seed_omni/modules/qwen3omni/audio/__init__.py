@@ -1,7 +1,6 @@
 """Qwen3-Omni audio tower OmniModule."""
 
 from ... import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
