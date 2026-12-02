@@ -13,11 +13,11 @@ _ACCELERATOR_2_RANKS = LaunchSpec(nproc=2, device="accelerator")
 
 
 def _worker(rank, rendezvous):
-    from veomni.distributed.moe.ep_grad import weight_grad_config_metadata
     from veomni.distributed.moe.ep_load_balance import (
         _build_ep_balance_plan_from_counts,
         build_ep_balance_plan,
     )
+    from veomni.ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
 
     device = torch.device(get_device_type(), rank)
     get_torch_device().set_device(device)
@@ -38,7 +38,7 @@ def _worker(rank, rendezvous):
                     16,
                     rank,
                     2,
-                    token_granularity=weight_grad_config_metadata()[0],
+                    token_granularity=_GROUP_GEMM_BLOCK["BLOCK_K"],
                 )
                 actual = build_ep_balance_plan(selected, 16, dist.group.WORLD, 2)
                 assert actual.selected_physical_experts.device == selected.device

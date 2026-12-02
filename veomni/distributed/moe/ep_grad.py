@@ -1,19 +1,7 @@
 """Ordered FP32 expert-weight reduction without changing the disabled kernel."""
 
-import hashlib
-import json
-
 import torch
 import torch.distributed as dist
-
-
-def weight_grad_config_metadata() -> tuple[int, int]:
-    """Identify the exact tile configuration shared by an ordered EP group."""
-    from ...ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
-
-    serialized = json.dumps(_GROUP_GEMM_BLOCK, sort_keys=True).encode()
-    signature = int.from_bytes(hashlib.sha256(serialized).digest()[:8], "little") & ((1 << 63) - 1)
-    return _GROUP_GEMM_BLOCK["BLOCK_K"], signature
 
 
 def _launch_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):

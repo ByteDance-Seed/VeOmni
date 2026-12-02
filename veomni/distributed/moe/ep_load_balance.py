@@ -724,18 +724,6 @@ def _build_ep_balance_plan_from_counts(
     )
 
 
-def _gather_counts_with_kernel_metadata(local_counts, ep_group, metadata):
-    """Check configuration agreement in the existing histogram collective."""
-    local = torch.cat((local_counts, local_counts.new_tensor(metadata)))
-    gathered = local.new_empty(dist.get_world_size(ep_group) * local.numel())
-    dist.all_gather_into_tensor(gathered, local, group=ep_group)
-    gathered = gathered.reshape(-1, local.numel()).cpu()
-    configurations = gathered[:, -2:].tolist()
-    if any(config != configurations[0] for config in configurations[1:]):
-        raise ValueError("Ordered EP weight gradients require identical kernel configurations on every EP rank.")
-    return gathered[:, :-2]
-
-
 def build_ep_balance_plan(
     selected_experts: torch.Tensor,
     num_experts: int,
@@ -798,15 +786,12 @@ def build_ep_balance_plan(
         local_counts = selected_experts.new_full((num_experts,), -1, dtype=torch.long)
     granularity = 1
     if selected_experts.is_cuda:
-        from .ep_grad import weight_grad_config_metadata
+        from ...ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
 
-        metadata = weight_grad_config_metadata()
-        granularity = metadata[0]
-        gathered_counts = _gather_counts_with_kernel_metadata(local_counts, ep_group, metadata)
-    else:
-        gathered_counts_flat = local_counts.new_empty(ep_size * num_experts)
-        dist.all_gather_into_tensor(gathered_counts_flat, local_counts, group=ep_group)
-        gathered_counts = gathered_counts_flat.reshape(ep_size, num_experts)
+        granularity = _GROUP_GEMM_BLOCK["BLOCK_K"]
+    gathered_counts_flat = local_counts.new_empty(ep_size * num_experts)
+    dist.all_gather_into_tensor(gathered_counts_flat, local_counts, group=ep_group)
+    gathered_counts = gathered_counts_flat.reshape(ep_size, num_experts)
     try:
         plan = _build_ep_balance_plan_from_counts(
             selected_experts=planning_selected,

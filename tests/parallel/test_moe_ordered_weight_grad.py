@@ -17,7 +17,6 @@ from veomni.distributed.moe import ep_grad
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
 
 
-_CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 _CPU_4_RANKS = LaunchSpec(nproc=4, device="cpu")
 
 
@@ -93,23 +92,6 @@ def test_invalid_weight_gradient_tile_granularity(granularity):
             1,
             token_granularity=granularity,
         )
-
-
-def _metadata_worker(rank, rendezvous):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    try:
-        gathered = ep._gather_counts_with_kernel_metadata(torch.tensor([rank, 5]), dist.group.WORLD, (32, 7))
-        assert torch.equal(gathered, torch.tensor([[0, 5], [1, 5]]))
-        for metadata in ((32 * (rank + 1), 7), (32, 7 + rank)):
-            with pytest.raises(ValueError, match="identical kernel configurations"):
-                ep._gather_counts_with_kernel_metadata(torch.tensor([rank, 5]), dist.group.WORLD, metadata)
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_kernel_metadata_collectively_rejects_different_tiles_and_signatures(tmp_path):
-    mp.spawn(_metadata_worker, args=(f"file://{tmp_path / 'metadata'}",), nprocs=_CPU_2_RANKS.nproc, join=True)
 
 
 def _prefix_worker(rank, rendezvous):
