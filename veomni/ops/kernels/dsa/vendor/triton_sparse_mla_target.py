@@ -82,9 +82,9 @@ def sparse_mqa_target_fwd_interface(q, kv, topk_idxs, lse, sm_scale=None):
         [B, S, C] fp32. L1-normalise in the caller.
     """
     batch, seq_len, heads, dim = q.shape
-    if kv.shape[0] != batch or kv.shape[-1] != dim:
+    if kv.ndim != 3 or kv.shape[0] != batch or kv.shape[-1] != dim:
         raise RuntimeError(f"kv must be [B={batch}, P, D={dim}], got {tuple(kv.shape)}")
-    if topk_idxs.shape[:2] != (batch, seq_len):
+    if topk_idxs.ndim != 3 or topk_idxs.shape[:2] != (batch, seq_len):
         raise RuntimeError(f"topk_idxs must be [B={batch}, S={seq_len}, C], got {tuple(topk_idxs.shape)}")
     if lse.shape != (batch, seq_len, heads):
         raise RuntimeError(f"lse must be [B={batch}, S={seq_len}, H={heads}], got {tuple(lse.shape)}")
