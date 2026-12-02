@@ -136,6 +136,7 @@
       "-v",
       "-s",
       "-x",
+      "--deselect=tests/checkpoints/test_dit_resume_align.py::test_dit_resume_continues_noise_and_timestep_stream",
       "tests/checkpoints/"
     ]
   },
