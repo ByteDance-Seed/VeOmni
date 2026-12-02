@@ -507,8 +507,21 @@ modes — it is not switched on by strict mode. It selects the *kernel*: the
 adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per call and
 forwards `deterministic=` to FlashAttention. Strict mode selects the
 *enforcement* (`warn_only`), i.e. what happens elsewhere when no deterministic
-kernel exists. A caller that passes its own `deterministic=` keyword wins over
-the environment variable — `wan` resolves the flag itself, for instance.
+kernel exists.
+
+Both are overridable at the call site, and an explicit value always beats the
+environment:
+
+| Setting | Environment | Explicit argument |
+| --- | --- | --- |
+| Enforcement | `VEOMNI_DETERMINISM_STRICT=1` | `enable_full_determinism(seed, strict=True)` |
+| Flash kernel | `FLASH_ATTENTION_DETERMINISTIC=1` | `deterministic=` passed to the attention call |
+
+`enable_full_determinism(seed, strict=True)` and `VEOMNI_DETERMINISM_STRICT=1`
+produce the same result; the keyword exists so a launcher that cannot set
+environment variables still gets strict mode. `wan` resolves the flash flag
+itself and passes `deterministic=` explicitly, which is why that value wins over
+the variable.
 
 Two things strict mode does not do:
 
