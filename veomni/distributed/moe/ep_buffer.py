@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from threading import Lock
-
 import torch
 
 from ...utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, create_event, get_device_type, get_torch_device
@@ -85,22 +83,20 @@ class ReplicaBufferPool:
             raise ValueError("max_cached must be a nonnegative integer.")
         self._max_cached = max_cached
         self._idle = []
-        self._lock = Lock()
 
     def acquire(self, reference: torch.Tensor, shape: tuple[int, ...]) -> ReplicaBufferLease:
         """Borrow zeroed storage, waiting on its previous uses without a host wait."""
         shape = tuple(shape)
         tensor = None
         events = []
-        with self._lock:
-            for index, (candidate, _) in enumerate(self._idle):
-                if (
-                    candidate.shape == shape
-                    and candidate.dtype == reference.dtype
-                    and candidate.device == reference.device
-                ):
-                    tensor, events = self._idle.pop(index)
-                    break
+        for index, (candidate, _) in enumerate(self._idle):
+            if (
+                candidate.shape == shape
+                and candidate.dtype == reference.dtype
+                and candidate.device == reference.device
+            ):
+                tensor, events = self._idle.pop(index)
+                break
         # Inference forwards must not leave inference-only tensors in a cache
         # that a later training forward may borrow.
         with torch.inference_mode(False), torch.no_grad():
@@ -119,6 +115,5 @@ class ReplicaBufferPool:
         return ReplicaBufferLease(self, tensor)
 
     def _put(self, tensor: torch.Tensor, events: list) -> None:
-        with self._lock:
-            if len(self._idle) < self._max_cached:
-                self._idle.append((tensor, events))
+        if len(self._idle) < self._max_cached:
+            self._idle.append((tensor, events))

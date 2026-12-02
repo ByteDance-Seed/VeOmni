@@ -1,9 +1,6 @@
 import gc
 import sys
-import threading
-import time
 import types
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -376,36 +373,6 @@ def test_pool_separates_shape_dtype_and_bounds_total_idle_storage():
     for lease, tensor in zip(borrowed, tensors):
         assert lease.tensor.shape == tensor.shape
         assert lease.tensor.dtype == tensor.dtype
-
-
-def test_concurrent_returns_preserve_total_idle_cap():
-    pool = _buffer_pool()
-    leases = [pool.acquire(torch.empty(1), (4,)) for _ in range(8)]
-    tensors = [lease.tensor for lease in leases]
-    for lease in leases:
-        lease.record_use()
-
-    class YieldingList(list):
-        def __len__(self):
-            size = super().__len__()
-            # Force a scheduling point between the size check and append.
-            # The stored tensors and actual cache operations remain real.
-            time.sleep(0.01)
-            return size
-
-    pool._idle = YieldingList(pool._idle)
-    barrier = threading.Barrier(len(leases))
-
-    def release(lease):
-        barrier.wait()
-        lease.release()
-
-    with ThreadPoolExecutor(max_workers=len(leases)) as executor:
-        list(executor.map(release, leases))
-    borrowed = [pool.acquire(tensors[0], (4,)) for _ in leases]
-    old_pointers = {tensor.data_ptr() for tensor in tensors}
-    assert sum(lease.tensor.data_ptr() in old_pointers for lease in borrowed) == 2
-    assert len({lease.tensor.data_ptr() for lease in borrowed}) == len(borrowed)
 
 
 def test_unrecorded_lease_is_not_cached():
