@@ -241,7 +241,7 @@ def test_multi_batch_step_matches_torch_adamw(cpu_mesh, monkeypatch):
 
     # Exactly one parameter's moments per batch (two fp32 moments per element).
     one_param_state = 2 * shape[0] * shape[1] * torch.tensor(0.0).element_size()
-    monkeypatch.setattr(swap_opt, "_batch_budget_bytes", lambda: one_param_state)
+    monkeypatch.setattr(swap_opt, "_batch_budget_bytes", lambda *_args: one_param_state)
 
     batch_ends = []
     real_swap_in = swap_opt._swap_in_batch
@@ -676,8 +676,32 @@ def test_state_dict_load_state_dict_round_trip(cpu_mesh):
     assert int(dst.state[dst_param]["step"]) == int(src.state[src_param]["step"])
 
 
+def test_load_state_dict_shape_mismatch_is_atomic(cpu_mesh):
+    """A bad shape on a later parameter must not touch earlier state or options."""
+    torch.manual_seed(11)
+    first = _swap_param(torch.randn(4, 3), cpu_mesh)
+    second = _swap_param(torch.randn(4, 3), cpu_mesh)
+    opt = SwapAdamW([first, second], lr=1e-2, pin_memory=False)
+    first.grad = _partition(torch.randn(4, 3), cpu_mesh)
+    second.grad = _partition(torch.randn(4, 3), cpu_mesh)
+    opt.step()
+
+    before = {p: {key: value.clone() for key, value in opt._host_states[p].items()} for p in (first, second)}
+    bad = opt.state_dict()
+    bad["param_groups"][0]["lr"] = 5e-1
+    bad["state"][0]["exp_avg"] = torch.full((4, 3), 7.0)
+    bad["state"][1]["exp_avg"] = torch.zeros(1, 3)
+
+    with pytest.raises(ValueError, match="has shape"):
+        opt.load_state_dict(bad)
+    assert opt.param_groups[0]["lr"] == 1e-2
+    for p in (first, second):
+        for key, value in before[p].items():
+            torch.testing.assert_close(opt._host_states[p][key], value, atol=0.0, rtol=0.0)
+
+
 def test_device_free_bytes_driver_free_plus_pool_cache(monkeypatch):
-    from veomni.optim import swap_adamw
+    from veomni.optim import host_state
 
     class _FakeDevice:
         @staticmethod
@@ -692,14 +716,14 @@ def test_device_free_bytes_driver_free_plus_pool_cache(monkeypatch):
         def memory_allocated():
             return 8 << 30
 
-    monkeypatch.setattr(swap_adamw, "get_torch_device", lambda: _FakeDevice)
+    monkeypatch.setattr(host_state, "get_torch_device", lambda: _FakeDevice)
     param = nn.Parameter(torch.randn(4, 3))
     opt = SwapAdamW([param], pin_memory=False)
     assert opt._device_free_bytes() == 14 << 30
 
 
 def test_device_free_bytes_falls_back_to_total_minus_allocated(monkeypatch):
-    from veomni.optim import swap_adamw
+    from veomni.optim import host_state
 
     class _Props:
         total_memory = 64 << 30
@@ -717,8 +741,8 @@ def test_device_free_bytes_falls_back_to_total_minus_allocated(monkeypatch):
         def memory_allocated():
             return 8 << 30
 
-    monkeypatch.setattr(swap_adamw, "get_torch_device", lambda: _FakeDevice)
-    monkeypatch.setattr(swap_adamw, "get_device_id", lambda: 0)
+    monkeypatch.setattr(host_state, "get_torch_device", lambda: _FakeDevice)
+    monkeypatch.setattr(host_state, "get_device_id", lambda: 0)
     param = nn.Parameter(torch.randn(4, 3))
     opt = SwapAdamW([param], pin_memory=False)
     assert opt._device_free_bytes() == 56 << 30
@@ -729,9 +753,9 @@ def test_could_not_fit_guard_raises_for_oversized_param(cpu_mesh, monkeypatch):
     # error instead of a raw device OOM.
     param = _swap_param(torch.randn(4, 3), cpu_mesh)
     opt = SwapAdamW([param], lr=1e-2, pin_memory=False)
-    monkeypatch.setattr(opt, "_batch_budget_bytes", lambda: 8)
+    monkeypatch.setattr(opt, "_batch_budget_bytes", lambda *_args: 8)
     param.grad = _partition(torch.randn(4, 3), cpu_mesh)
-    with pytest.raises(RuntimeError, match="could not fit any optimizer state"):
+    with pytest.raises(RuntimeError, match="could not fit one parameter's state"):
         opt.step()
 
     # Empty shards (uneven EP/FSDP sharding) move zero bytes: they must not
@@ -739,10 +763,10 @@ def test_could_not_fit_guard_raises_for_oversized_param(cpu_mesh, monkeypatch):
     empty = _swap_param(torch.empty(0, 3), cpu_mesh)
     real = _swap_param(torch.randn(4, 3), cpu_mesh)
     opt = SwapAdamW([empty, real], lr=1e-2, pin_memory=False)
-    monkeypatch.setattr(opt, "_batch_budget_bytes", lambda: 0)
+    monkeypatch.setattr(opt, "_batch_budget_bytes", lambda *_args: 0)
     empty.grad = _partition(torch.empty(0, 3), cpu_mesh)
     real.grad = _partition(torch.randn(4, 3), cpu_mesh)
-    with pytest.raises(RuntimeError, match="could not fit any optimizer state"):
+    with pytest.raises(RuntimeError, match="could not fit one parameter's state"):
         opt.step()
 
 
