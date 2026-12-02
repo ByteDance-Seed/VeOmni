@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 from transformers import Qwen2Config
@@ -180,19 +181,73 @@ def test_environ_meter():
     assert result.returncode == 0
 
 
-def test_full_determinism_strict_controls_warn_only():
-    """``strict`` is the only mode that reproduces: ``warn_only`` just warns."""
-    original = torch.are_deterministic_algorithms_enabled()
+_DETERMINISM_ENV = (
+    "PYTHONHASHSEED",
+    "CUBLAS_WORKSPACE_CONFIG",
+    "NCCL_DETERMINISTIC",
+    "FLASH_ATTENTION_DETERMINISTIC",
+    "CLOSE_MATMUL_K_SHIFT",
+    "VEOMNI_DETERMINISM_STRICT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_determinism_state():
+    """Undo everything ``enable_full_determinism`` touches, even on failure.
+
+    It writes six environment variables and flips ``torch.use_deterministic_*``
+    plus three ``torch.backends.cudnn`` flags. Without a restore, a test that
+    runs it leaks ``FLASH_ATTENTION_DETERMINISTIC=1`` into every later flash call
+    in the same process -- the tests would then pass or fail depending on order.
+    ``monkeypatch`` is not used because the function under test writes
+    ``os.environ`` directly rather than through the fixture.
+    """
+    env_before = {name: os.environ.get(name) for name in _DETERMINISM_ENV}
+    deterministic_before = torch.are_deterministic_algorithms_enabled()
+    warn_only_before = torch.is_deterministic_algorithms_warn_only_enabled()
+    cudnn_before = (
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.benchmark,
+        torch.backends.cudnn.enabled,
+    )
+    rng_before = (random.getstate(), torch.get_rng_state())
     try:
-        helper.enable_full_determinism(0, strict=True)
-        assert torch.are_deterministic_algorithms_enabled()
-        # warn_only=True is still "enabled", so the flag alone cannot tell them
-        # apart; the observable difference is that a missing deterministic kernel
-        # warns instead of raising.
-        helper.enable_full_determinism(0, strict=False)
-        assert torch.are_deterministic_algorithms_enabled()
+        yield
     finally:
-        torch.use_deterministic_algorithms(original)
+        for name, value in env_before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        torch.use_deterministic_algorithms(deterministic_before, warn_only=warn_only_before)
+        (
+            torch.backends.cudnn.deterministic,
+            torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.enabled,
+        ) = cudnn_before
+        random.setstate(rng_before[0])
+        torch.set_rng_state(rng_before[1])
+
+
+def test_full_determinism_strict_controls_warn_only(monkeypatch):
+    """``strict`` is the only mode that reproduces: ``warn_only`` just warns.
+
+    ``are_deterministic_algorithms_enabled()`` is True in *both* modes, so
+    asserting it alone passes for an implementation that ignores ``strict``.
+    The ``warn_only`` argument is what distinguishes them, and an explicit
+    keyword must beat the environment variable.
+    """
+    calls = []
+    monkeypatch.setattr(torch, "use_deterministic_algorithms", lambda *a, **k: calls.append(k))
+
+    # The environment says one thing, the explicit keyword the other: the keyword wins.
+    monkeypatch.setenv("VEOMNI_DETERMINISM_STRICT", "0")
+    helper.enable_full_determinism(0, strict=True)
+    assert calls[-1]["warn_only"] is False
+
+    monkeypatch.setenv("VEOMNI_DETERMINISM_STRICT", "1")
+    helper.enable_full_determinism(0, strict=False)
+    assert calls[-1]["warn_only"] is True
 
 
 def test_full_determinism_strict_from_env(monkeypatch):

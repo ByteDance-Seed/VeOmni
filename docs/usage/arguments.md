@@ -469,7 +469,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | pad_to_length | `bool` | `False` | Pad packed sequences to a fixed length (requires `dyn_bsz`). |
 | bsz_warmup_ratio | `float` | `0` | Ratio of batch size warmup steps. |
 | bsz_warmup_init_mbtoken | `int` | `200` | Initial number of tokens in a batch during warmup. |
-| enable_full_determinism | `bool` | `False` | Enable full determinism (bitwise alignment). |
+| enable_full_determinism | `bool` | `False` | Seed everything and disable nondeterministic kernels. Bitwise repeatability additionally needs `VEOMNI_DETERMINISM_STRICT=1`; see [Reproducibility](#reproducibility). |
 | enable_batch_invariant_mode | `bool` | `False` | Enable batch invariant mode. |
 | sync_each_train_step | `bool` | `True` | Synchronize the accelerator before each training step's forward/backward work. Disable to allow async dataloader and H2D work to overlap with the next step. |
 | empty_cache_steps | `int` | `500` | Steps between device-cache cleanup calls. A non-positive value disables scheduled cleanup. |
@@ -483,6 +483,45 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | profile | `ProfileConfig` | — | Torch profiler settings. |
 | channel_loss | `ChannelLossConfig` | — | Detached per-channel causal-LM loss logging. |
 | checkpoint | `CheckpointConfig` | — | Checkpoint saving and loading. |
+
+### Reproducibility
+
+`enable_full_determinism: true` seeds Python, NumPy, Torch and the accelerator,
+disables cuDNN autotuning, and narrows SDPA to its math backend. It is **not**
+sufficient for a bitwise-reproducible run on its own.
+
+Determinism has two strengths, and only one of them is a guarantee:
+
+| Mode | How to enable | Behaviour on an operator with no deterministic kernel |
+| --- | --- | --- |
+| Default | `enable_full_determinism: true` | prints a warning, then runs the **nondeterministic** kernel |
+| Strict | the above **plus** `VEOMNI_DETERMINISM_STRICT=1` | raises, or picks a deterministic kernel where one exists |
+
+SDPA's and FlashAttention's backwards both have nondeterministic kernels, so the
+default mode leaves low-order bits of e.g. an attention projection's gradient
+varying between runs; the difference compounds over steps until losses visibly
+diverge. Strict mode is opt-in because the deterministic kernels are slower.
+
+`FLASH_ATTENTION_DETERMINISTIC` is what carries strict mode onto the flash path:
+the adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per
+call and forwards `deterministic=` to the kernel. A caller that passes its own
+`deterministic=` keyword wins over the environment variable — `wan` resolves the
+flag itself, for instance.
+
+Two things strict mode does not do:
+
+- It does not narrow the SDPA backend list beyond what `enable_full_determinism`
+  already does. Run with `strict` on a path whose masked attention still lands
+  on a nondeterministic backend, and it raises rather than silently degrading.
+- It does not cover every custom kernel. MoE expert routing and the scatter-add
+  style reductions in `veomni/ops/` have their own atomic-accumulation kernels
+  with no deterministic variant; strict mode cannot make those bitwise.
+  `enable_batch_invariant_mode` is a different guarantee (one token's result does
+  not depend on what else shares its batch), not a substitute for this one.
+
+To confirm a change did not alter training arithmetic, run the same config twice
+with strict mode on and compare `loss` and `grad_norm` — they should match
+exactly, not approximately.
 
 ### TorchCompileConfig
 
