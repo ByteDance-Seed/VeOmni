@@ -1454,6 +1454,8 @@ def eager_topk_indexed_attention(
     value_states = repeat_kv(value, groups)
 
     batch, num_heads, q_len, head_dim = query.shape
+    # V may use a narrower head than Q/K (official configs allow v_head_dim != qk).
+    v_head_dim = value_states.shape[-1]
     kv_len = key_states.shape[2]
     topk = topk_indices.shape[-1]
     valid = topk_indices.ge(0) & topk_indices.lt(kv_len)
@@ -1463,9 +1465,9 @@ def eager_topk_indexed_attention(
     flat_idx = (safe + batch_offset).reshape(-1)
     # [B, H, Sk, D] -> [B*Sk, H, D] so one index_select gathers every (b, q, k) row.
     k_flat = key_states.permute(0, 2, 1, 3).reshape(batch * kv_len, num_heads, head_dim)
-    v_flat = value_states.permute(0, 2, 1, 3).reshape(batch * kv_len, num_heads, head_dim)
+    v_flat = value_states.permute(0, 2, 1, 3).reshape(batch * kv_len, num_heads, v_head_dim)
     gathered_k = k_flat.index_select(0, flat_idx).view(batch, q_len, topk, num_heads, head_dim)
-    gathered_v = v_flat.index_select(0, flat_idx).view(batch, q_len, topk, num_heads, head_dim)
+    gathered_v = v_flat.index_select(0, flat_idx).view(batch, q_len, topk, num_heads, v_head_dim)
     gathered_k = gathered_k.permute(0, 3, 1, 2, 4)  # [B, H, Sq, K, D]
     gathered_v = gathered_v.permute(0, 3, 1, 2, 4)
 
@@ -2547,11 +2549,23 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         video_grid_thw: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
-        t = video_grid_thw[:, 0]
-        hw = video_grid_thw[:, 1:]
-        flattened_hw = torch.repeat_interleave(hw, t, dim=0)
-        prefix_ones = video_grid_thw.new_ones(flattened_hw.shape[0], 1)
-        flattened_video_grid_thw = torch.cat([prefix_ones, flattened_hw], dim=1)
+        # Prefer host grid_thw_list from vit_metadata so frame expansion needs no
+        # device→host sync. Fallback keeps the tensor path for direct callers.
+        vit_metadata = kwargs.get("vit_metadata") or {}
+        grid_thw_list = vit_metadata.get("grid_thw_list")
+        if grid_thw_list is not None:
+            rows: list[list[int]] = []
+            for entry in grid_thw_list:
+                t_i, h_i, w_i = (int(x) for x in entry)
+                rows.extend([[1, h_i, w_i]] * t_i)
+            flattened_video_grid_thw = torch.tensor(rows, dtype=video_grid_thw.dtype, device=video_grid_thw.device)
+        else:
+            t = video_grid_thw[:, 0]
+            hw = video_grid_thw[:, 1:]
+            output_size = int(t.sum().item())
+            flattened_hw = torch.repeat_interleave(hw, t, dim=0, output_size=output_size)
+            prefix_ones = video_grid_thw.new_ones(flattened_hw.shape[0], 1)
+            flattened_video_grid_thw = torch.cat([prefix_ones, flattened_hw], dim=1)
         pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
         return self.visual(pixel_values_videos, grid_thw=flattened_video_grid_thw, **kwargs)
 
@@ -2646,19 +2660,22 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         # Accepted for API compatibility; encoder-output short-circuit is not
         # implemented. Drop it so it cannot leak into KDA/DSA **kwargs.
         kwargs.pop("mm_encoder_outputs", None)
-        # Explicit collator masks stay authoritative; otherwise detect placeholders
-        # from input_ids, or from inputs_embeds when ids were never provided.
-        if video_mask is None and image_mask is None:
-            if input_ids is not None:
-                if get_parallel_state().sp_enabled:
-                    input_ids_list = [torch.zeros_like(input_ids) for _ in range(get_parallel_state().sp_size)]
-                    dist.all_gather(input_ids_list, input_ids, group=get_parallel_state().sp_group)
-                    input_ids_full = torch.cat(input_ids_list, dim=1)
-                else:
-                    input_ids_full = input_ids
-                image_mask, video_mask = self.get_placeholder_mask(input_ids_full)
+        # Explicit collator masks stay authoritative. Detect each missing mask
+        # independently so a sole image_mask does not skip video detection.
+        need_mask_detect = image_mask is None or video_mask is None
+        if need_mask_detect and input_ids is not None:
+            if get_parallel_state().sp_enabled:
+                input_ids_list = [torch.zeros_like(input_ids) for _ in range(get_parallel_state().sp_size)]
+                dist.all_gather(input_ids_list, input_ids, group=get_parallel_state().sp_group)
+                input_ids_full = torch.cat(input_ids_list, dim=1)
             else:
-                image_mask, video_mask = self.get_placeholder_mask(None, inputs_embeds=inputs_embeds)
+                input_ids_full = input_ids
+            detected_image_mask, detected_video_mask = self.get_placeholder_mask(input_ids_full)
+            if image_mask is None:
+                image_mask = detected_image_mask
+            if video_mask is None:
+                video_mask = detected_video_mask
+        # embeds-only fallback runs after SP gather below (local shard is wrong).
         # --- Patch.2 ---
 
         # --- Patch.3 ---
@@ -2688,6 +2705,14 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         if get_parallel_state().sp_enabled:
             inputs_embeds = gather_outputs(inputs_embeds, gather_dim=1, group=get_parallel_state().sp_group)
         # --- Patch.1 ---
+
+        # Embedding-based placeholder detection must see the full sequence under SP.
+        if (image_mask is None or video_mask is None) and input_ids is None:
+            detected_image_mask, detected_video_mask = self.get_placeholder_mask(None, inputs_embeds=inputs_embeds)
+            if image_mask is None:
+                image_mask = detected_image_mask
+            if video_mask is None:
+                video_mask = detected_video_mask
 
         # --- Patch.4 ---
         # Fixed image then video vision-tower slots on every FSDP rank. A rank
@@ -2859,8 +2884,13 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
                 weights=self.lm_head.weight,
                 **kwargs,
             )
-            if logits is not None and (not isinstance(logits_to_keep, int) or logits_to_keep != 0):
-                logits = logits[:, slice_indices, ...]
+            # ForCausalLMLoss often returns logits=None when given hidden states +
+            # weights. Project the requested slice when the caller asks for it.
+            if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                if logits is None:
+                    logits = self.lm_head(hidden_states[:, slice_indices, :])
+                else:
+                    logits = logits[:, slice_indices, ...]
         else:
             logits = self.lm_head(hidden_states[:, slice_indices, :])
 
@@ -3022,8 +3052,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
                 weights=self.lm_head.weight,
                 **kwargs,
             )
-            if logits is not None and (not isinstance(logits_to_keep, int) or logits_to_keep != 0):
-                logits = logits[:, slice_indices, ...]
+            # ForCausalLMLoss often returns logits=None when given hidden states +
+            # weights. Project the requested slice when the caller asks for it.
+            if not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                if logits is None:
+                    logits = self.lm_head(hidden_states[:, slice_indices, :])
+                else:
+                    logits = logits[:, slice_indices, ...]
         else:
             logits = self.lm_head(hidden_states[:, slice_indices, :])
 

@@ -492,31 +492,60 @@ CHAT_TEMPLATE_REGISTRY.register("qwen2_5vl", Qwen2VLChatTemplate)
 
 
 @CHAT_TEMPLATE_REGISTRY.register("glm5_next")
-class Glm5NextChatTemplate(Qwen2VLChatTemplate):
-    """GLM-5.3-Flash multimodal pads (``<|image|>`` / ``<|video|>``).
+class Glm5NextChatTemplate(MultimodalChatTemplate):
+    """GLM-5.3-Flash media expansion with the processor's native chat template.
 
-    Reuses the Qwen-VL conversation encode path so ``process_sample_qwen_vl`` can
-    remap pads to ``TYPE2INDEX`` image/video masks. Do not point VLM jobs at
-    ``qwen3vl``: the released GLM tokenizer has neither Qwen pad token.
+    Media placeholders are expanded from Qwen-VL-style ``num_tokens`` so
+    ``process_sample_qwen_vl`` can still derive ``image_mask`` / ``video_mask``
+    via TYPE2INDEX remapping. Conversation text is rendered with the
+    checkpoint's own jinja (``apply_chat_template``) so training matches
+    native inference (``[gMASK]<sop>``, Reasoning Effort system, ``<think>``).
+    Assistant-only labels use turn-by-turn prefix diffs like MiniMax M3 VL.
+    A supervised ``eos_token`` is appended only after the **final** assistant
+    turn: mid-conversation native history is ``…answer<|user|>…`` (no
+    ``<|endoftext|>``), while a last-turn stop still needs an explicit target
+    because the released GLM jinja omits eos.
+
+    Do not point VLM jobs at ``qwen3vl``: the released GLM tokenizer has
+    neither Qwen pad token.
     """
 
-    system_prompt = "You are a helpful assistant."
+    _MEDIA_MARKERS = (
+        "<|image|>",
+        "<|video|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+    _ROLE_MARKERS = ("<|system|>", "<|user|>", "<|assistant|>")
+    _PREFIX_TOKENS = ("[gMASK]", "<sop>")
+    _THINK_TOKENS = ("<think>", "</think>")
 
     def __init__(self, processor: "ProcessorMixin") -> None:
-        MultimodalChatTemplate.__init__(self, processor)
+        super().__init__(processor)
         self.image_pad = "<|image|>"
         self.video_pad = "<|video|>"
         self.image_token_id = self.tokenizer.convert_tokens_to_ids(self.image_pad)
         self.video_token_id = self.tokenizer.convert_tokens_to_ids(self.video_pad)
         unk_token_id = getattr(self.tokenizer, "unk_token_id", None)
-        missing_pads = [
-            pad
-            for pad, token_id in ((self.image_pad, self.image_token_id), (self.video_pad, self.video_token_id))
-            if unk_token_id is not None and token_id == unk_token_id
-        ]
-        if missing_pads:
+        required = self._MEDIA_MARKERS + self._ROLE_MARKERS + self._PREFIX_TOKENS + self._THINK_TOKENS
+        missing = []
+        for token in required:
+            token_id = self.tokenizer.convert_tokens_to_ids(token)
+            if token_id is None or (unk_token_id is not None and token_id == unk_token_id):
+                missing.append(token)
+        if missing:
+            raise ValueError(f"The glm5_next chat template requires the {' and '.join(missing)} tokenizer tokens.")
+        if getattr(self.tokenizer, "eos_token_id", None) is None:
+            raise ValueError("The glm5_next chat template requires tokenizer.eos_token_id for supervised stop tokens.")
+        if (
+            getattr(self.processor, "apply_chat_template", None) is None
+            and getattr(self.tokenizer, "apply_chat_template", None) is None
+        ):
             raise ValueError(
-                f"The glm5_next chat template requires the {' and '.join(missing_pads)} tokenizer tokens."
+                "The glm5_next chat template requires processor.apply_chat_template "
+                "or tokenizer.apply_chat_template (checkpoint native jinja)."
             )
         logger.info_rank0("Glm5NextChatTemplate will not truncate sequence when longer than [max_seq_lens].")
 
@@ -525,6 +554,97 @@ class Glm5NextChatTemplate(Qwen2VLChatTemplate):
 
     def video_pattern(self, token_num: int) -> str:
         return f"<|begin_of_video|>{self.video_pad * token_num}<|end_of_video|>"
+
+    def _apply_chat_template(self, messages: List[Dict[str, str]], *, add_generation_prompt: bool) -> str:
+        apply = getattr(self.processor, "apply_chat_template", None)
+        if apply is None:
+            apply = self.tokenizer.apply_chat_template
+        return apply(messages, tokenize=False, add_generation_prompt=add_generation_prompt)
+
+    def _render_and_tokenize(self, messages: List[Dict[str, str]], *, add_generation_prompt: bool) -> List[int]:
+        rendered = self._apply_chat_template(messages, add_generation_prompt=add_generation_prompt)
+        return self.tokenizer.encode(rendered, add_special_tokens=False)
+
+    @staticmethod
+    def _require_prefix(prefix: List[int], sequence: List[int], context: str) -> None:
+        if sequence[: len(prefix)] != prefix:
+            raise ValueError(
+                f"The glm5_next native chat template rewrote the {context}; "
+                "assistant-only loss masking requires prefix-stable rendering."
+            )
+
+    def _tokenize_and_label(self, messages: List[Dict[str, str]]) -> Dict[str, torch.Tensor]:
+        """Render turn by turn with native jinja; supervise assistant content (+ final eos)."""
+        if messages and messages[0]["role"] == "assistant":
+            raise ValueError("glm5_next conversations must not start with an assistant message.")
+
+        input_ids: List[int] = []
+        labels: List[int] = []
+        eos_id = int(self.tokenizer.eos_token_id)
+
+        for end, message in enumerate(messages, start=1):
+            if message["role"] == "assistant":
+                prefix = self._render_and_tokenize(messages[: end - 1], add_generation_prompt=True)
+                self._require_prefix(input_ids, prefix, "rendered conversation history")
+                current_ids = self._render_and_tokenize(messages[:end], add_generation_prompt=False)
+                self._require_prefix(prefix, current_ids, "assistant generation prefix")
+                boundary = len(prefix)
+                labels.extend([IGNORE_INDEX] * (boundary - len(input_ids)) + current_ids[boundary:])
+                input_ids = current_ids
+                # Only the last turn gets an explicit stop: mid-conversation native
+                # histories continue with <|user|> / <|observation|>, not <|endoftext|>.
+                if end == len(messages):
+                    input_ids = input_ids + [eos_id]
+                    labels = labels + [eos_id]
+            else:
+                current_ids = self._render_and_tokenize(messages[:end], add_generation_prompt=False)
+                self._require_prefix(input_ids, current_ids, "rendered conversation history")
+                labels.extend([IGNORE_INDEX] * (len(current_ids) - len(input_ids)))
+                input_ids = current_ids
+
+        return {
+            "input_ids": torch.tensor(input_ids),
+            "attention_mask": torch.ones(len(input_ids), dtype=torch.long),
+            "labels": torch.tensor(labels),
+        }
+
+    def encode_messages(
+        self, conversations: Sequence[Any], num_tokens: Dict[str, List[int]] = None, **kwargs
+    ) -> Dict[str, torch.Tensor]:
+        """Expand media from token counts, then render with the native chat template.
+
+        Unlike Qwen-VL, this does not inject a hand-written system prompt: the
+        checkpoint jinja already emits ``Reasoning Effort: Max`` (or the
+        configured effort). ``video_metadata`` is accepted for API compatibility
+        with ``process_sample_qwen_vl`` but not consumed yet (per-frame GLM
+        expansion is deferred).
+        """
+        del kwargs  # video_metadata etc. reserved for per-frame expansion
+        if num_tokens is None:
+            num_tokens = defaultdict(list)
+        image_token_num_list = iter(num_tokens.get("image", []))
+        video_token_num_list = iter(num_tokens.get("video", []))
+        messages: List[Dict[str, str]] = []
+        for message in conversations:
+            role = message[0]
+            content = ""
+            for value in message[1:]:
+                if value[0] == "text":
+                    content += value[1]
+                elif value[0] == "image":
+                    content += self.image_pattern(Qwen2VLTemplate._next_token_num(image_token_num_list, "image"))
+                elif value[0] == "video":
+                    content += self.video_pattern(Qwen2VLTemplate._next_token_num(video_token_num_list, "video"))
+                else:
+                    raise ValueError(f"Unknown value type: {value[0]}")
+            messages.append({"role": role, "content": content})
+
+        tokenized_example = self._tokenize_and_label(messages)
+        image_mask = tokenized_example["input_ids"] == self.image_token_id
+        tokenized_example["input_ids"][image_mask] = TYPE2INDEX["input"]["image"]
+        video_mask = tokenized_example["input_ids"] == self.video_token_id
+        tokenized_example["input_ids"][video_mask] = TYPE2INDEX["input"]["video"]
+        return tokenized_example
 
 
 @CHAT_TEMPLATE_REGISTRY.register("qwen3vl")

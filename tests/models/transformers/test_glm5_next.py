@@ -320,6 +320,20 @@ def test_eager_topk_indexed_attention_matches_dense_mask():
     assert torch.allclose(attn_idx, attn_dense, atol=1e-5, rtol=1e-5)
 
 
+def test_eager_topk_indexed_attention_supports_narrower_v():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import eager_topk_indexed_attention
+
+    module = SimpleNamespace(num_key_value_groups=1, training=False)
+    torch.manual_seed(1)
+    query = torch.randn(1, 2, 4, 16)
+    key = torch.randn(1, 2, 4, 16)
+    value = torch.randn(1, 2, 4, 8)
+    topk = torch.tensor([[[0, 1, -1], [0, 2, 3], [1, -1, -1], [0, 1, 2]]], dtype=torch.int32)
+    attn, _ = eager_topk_indexed_attention(module, query, key, value, topk, scaling=0.5, dropout=0.0)
+    assert attn.shape == (1, 4, 2, 8)
+    assert torch.isfinite(attn).all()
+
+
 def test_glm5_next_ulysses_requires_divisible_heads(monkeypatch):
     from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
 
