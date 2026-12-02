@@ -1268,11 +1268,12 @@ class TestDeepseekV4ConverterConvert:
             fqn_to_index_mapping=scaled_mapping
         )
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_validate_deepseek_v4_export_quant_support_on_amd(self, monkeypatch):
         """FP8 export passes on gfx942; FP4 experts still need an SM90+ NVIDIA GPU."""
         from veomni.models.transformers.deepseek_v4 import export_quant
 
-        monkeypatch.setattr(export_quant, "fp8_quantizer_backend", lambda device=None: "triton")
+        monkeypatch.setattr(export_quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
         error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
         monkeypatch.setattr(export_quant, "require_tilelang_sm90", lambda device=None: (_ for _ in ()).throw(error))
         expert_mapping = {"layers.0.ffn.experts.0.w1.weight": 1, "layers.0.ffn.experts.0.w1.scale": 1}

@@ -35,7 +35,9 @@ def _qat_kwargs_for_sites(selection, sites: list[str]) -> list[dict]:
 
 
 def _deepseek_v4_qat_kwargs(config) -> tuple[list[dict], list[dict], list[dict]]:
-    total_layers = config.num_hidden_layers + config.num_nextn_predict_layers
+    num_nextn_predict_layers = getattr(config, "num_nextn_predict_layers", 0)
+    num_dspark_layers = num_nextn_predict_layers if getattr(config, "dspark_block_size", 0) > 0 else 0
+    total_layers = config.num_hidden_layers + num_dspark_layers
     linear_sites = [
         f"layers.{layer_idx}.{name}"
         for layer_idx in range(total_layers)
@@ -46,7 +48,7 @@ def _deepseek_v4_qat_kwargs(config) -> tuple[list[dict], list[dict], list[dict]]
         for layer_idx, layer_type in enumerate(config.layer_types or ())
         if layer_type == "compressed_sparse_attention"
     )
-    if config.num_nextn_predict_layers > 0:
+    if num_dspark_layers > 0:
         linear_sites.append("mtp.0.main_proj")
     gated_mlp_sites = [f"layers.{layer_idx}.mlp" for layer_idx in range(total_layers)]
     moe_sites = [f"layers.{layer_idx}.experts" for layer_idx in range(total_layers)]
@@ -275,8 +277,10 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {effective_dtypes!r}.")
         if inherits_checkpoint_dtype and expert_dtype not in ("fp8", "fp4"):
             raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {expert_dtype!r}.")
-        if expert_dtype in ("fp8", "fp4"):
-            self.expert_dtype = expert_dtype
+        if len(effective_dtypes) == 1:
+            effective_dtype = next(iter(effective_dtypes))
+            self.expert_dtype = effective_dtype
+            quant_config["expert_dtype"] = effective_dtype
 
         if "fp4" in effective_dtypes:
             import torch
