@@ -307,6 +307,44 @@ def test_triton_indexer_adapter_delegates_to_dsa_vendor(monkeypatch):
     vendor.triton_lighting_indexer = lambda *args: calls.append(args) or ("scores", "indices")
     monkeypatch.setitem(sys.modules, "veomni.ops.kernels.dsa.vendor.triton_indexer", vendor)
 
-    result = triton_indexer_adapter.wrapper("q", "k", "w", 4, 8, "idx", "ks", "ke", ((0, 1),))
+    result = triton_indexer_adapter.wrapper(
+        "q",
+        "k",
+        "w",
+        4,
+        8,
+        "idx",
+        "ks",
+        "ke",
+        ((0, 1),),
+        position_ids="positions",
+        require_score_grad=True,
+    )
     assert result == ("scores", "indices")
     assert calls == [("q", "k", "w", 4, 8, "idx", "ks", "ke")]
+
+
+def test_triton_indexer_adapter_derives_ranges_from_position_ids(monkeypatch):
+    calls = []
+    vendor = ModuleType("veomni.ops.kernels.dsa.vendor.triton_indexer")
+    vendor.triton_lighting_indexer = lambda *args: calls.append(args) or ("scores", "indices")
+    monkeypatch.setitem(sys.modules, "veomni.ops.kernels.dsa.vendor.triton_indexer", vendor)
+
+    q = torch.empty(4, 1, 8, 128)
+    position_ids = torch.tensor([[0, 1, 4, 7]])
+    result = triton_indexer_adapter.wrapper(
+        q,
+        "k",
+        "w",
+        compress_ratio=4,
+        topk=8,
+        position_ids=position_ids,
+        require_score_grad=True,
+    )
+
+    assert result == ("scores", "indices")
+    q_arg, k_arg, w_arg, ratio_arg, topk_arg, indices_arg, ks_arg, ke_arg = calls[0]
+    assert q_arg is q
+    assert (k_arg, w_arg, ratio_arg, topk_arg, indices_arg) == ("k", "w", 4, 8, None)
+    assert torch.equal(ks_arg, torch.zeros(4, dtype=torch.int32))
+    assert torch.equal(ke_arg, torch.tensor([0, 0, 1, 2], dtype=torch.int32))
