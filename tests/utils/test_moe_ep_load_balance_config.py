@@ -5,6 +5,7 @@ import sys
 import pytest
 import yaml
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import (
     AcceleratorConfig,
     CheckpointConfig,
@@ -20,6 +21,9 @@ from veomni.arguments import (
 )
 from veomni.arguments.arguments_types import MoEEPBalanceConfig
 from veomni.utils import device
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _supported_moe_implementation():

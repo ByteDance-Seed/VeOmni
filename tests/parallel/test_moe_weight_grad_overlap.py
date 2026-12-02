@@ -8,9 +8,13 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe import ep_grad
 from veomni.ops.kernels.moe_experts import shared
 from veomni.ops.kernels.moe_experts.shared import ep
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 @pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True), (False, False)])

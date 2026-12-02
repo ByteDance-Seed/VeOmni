@@ -20,6 +20,7 @@ from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_de
 _CPU_4_RANKS = LaunchSpec(nproc=4, device="cpu")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("total", [0, 1, 31, 32, 33, 127, 128, 129, 251, 8193])
 @pytest.mark.parametrize("granularity", [1, 32, 64])
 def test_quantized_plan_conserves_occurrences_and_improves_load(total, granularity):
@@ -36,6 +37,7 @@ def test_quantized_plan_conserves_occurrences_and_improves_load(total, granulari
         assert sorted(plans[0].rank_loads_after, reverse=True) < sorted(plans[0].rank_loads_before, reverse=True)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_quantized_top8_plan_keeps_a_feasible_whole_tile_transfer():
     totals = [64] + [16] * 7 + [14] * 24
     rows = [[] for _ in range(64)]
@@ -57,6 +59,7 @@ def test_quantized_top8_plan_keeps_a_feasible_whole_tile_transfer():
     assert [(r.source_expert, r.target_rank, r.moved_tokens) for r in plans[0].replicas] == [(0, 1, 32)]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_quantized_plan_recovers_a_tile_with_only_one_possible_recipient():
     counts = [[80, 0, 56, 0]] * 2
     plans = [
@@ -69,6 +72,7 @@ def test_quantized_plan_recovers_a_tile_with_only_one_possible_recipient():
     assert [replica.moved_tokens for replica in plans[0].replicas] == [32]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize(
     ("counts", "loads"),
     [([[16, 8, 8, 8]] * 4, (64, 32, 32, 32)), ([[15, 15, 0, 0]] * 2, (60, 0))],
@@ -81,6 +85,7 @@ def test_quantized_plan_keeps_identity_without_an_improving_whole_tile(counts, l
     assert plan.rank_loads_after == plan.rank_loads_before == loads
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("granularity", [0, -1, 1.5, True])
 def test_invalid_weight_gradient_tile_granularity(granularity):
     with pytest.raises(ValueError, match="granularity"):

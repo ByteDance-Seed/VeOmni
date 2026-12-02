@@ -81,6 +81,7 @@ def test_ep_p2p_batches_preserve_directed_message_order(monkeypatch, device_type
         assert calls[0] is operations
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_executor_symbols_are_publicly_exported():
     assert "ExpertReplicaTransfer" in ep_load_balance.__all__
     assert "cat_local_and_replica_weights" in ep_load_balance.__all__
@@ -335,6 +336,7 @@ def _buffer_pool(max_cached=2):
     return ep_load_balance.ReplicaBufferPool(max_cached=max_cached)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_pool_refreshes_reused_storage_without_reusing_live_leases():
     pool = _buffer_pool()
     reference = torch.empty(2)
@@ -357,6 +359,7 @@ def test_pool_refreshes_reused_storage_without_reusing_live_leases():
     assert torch.equal(live.tensor, torch.zeros(2, 3))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_pool_separates_shape_dtype_and_bounds_total_idle_storage():
     pool = _buffer_pool()
     leases = [
@@ -375,6 +378,7 @@ def test_pool_separates_shape_dtype_and_bounds_total_idle_storage():
         assert lease.tensor.dtype == tensor.dtype
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_unrecorded_lease_is_not_cached():
     pool = _buffer_pool()
     lease = pool.acquire(torch.empty(1), (4,))
@@ -383,6 +387,7 @@ def test_unrecorded_lease_is_not_cached():
     assert pool.acquire(old_tensor, old_tensor.shape).tensor.data_ptr() != old_tensor.data_ptr()
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("failure", [False, True])
 def test_unfinished_or_failed_transfer_cannot_reenter_pool(failure):
     pool = _buffer_pool()
@@ -419,6 +424,7 @@ class _GraphHeldReplica(torch.autograd.Function):
         return result, None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_graph_owned_transfer_survives_retained_backward_and_refreshes_after_gc():
     pool = _buffer_pool()
     value = torch.ones(4, requires_grad=True)
@@ -443,6 +449,7 @@ def test_graph_owned_transfer_survives_retained_backward_and_refreshes_after_gc(
     assert torch.equal(recycled.tensor, torch.zeros(4))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_no_grad_transfer_recycles_on_gc_without_graph():
     pool = _buffer_pool()
     value = torch.ones(4)
@@ -499,6 +506,7 @@ def test_pooled_two_rank_refresh_and_noncontiguous_gradient_parts(tmp_path):
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("failure_stage", ["record_stream", "event"])
 def test_stream_record_failure_permanently_excludes_storage(monkeypatch, failure_stage):
     # The host has no accelerator. Substitute only the stream API boundary;
@@ -536,6 +544,7 @@ def test_stream_record_failure_permanently_excludes_storage(monkeypatch, failure
     assert torch.equal(tensor, torch.ones(4))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_inference_forward_storage_can_be_reused_by_training():
     pool = _buffer_pool()
     with torch.inference_mode():

@@ -13,6 +13,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe import ep_load_balance
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 
 

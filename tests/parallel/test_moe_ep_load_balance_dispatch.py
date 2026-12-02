@@ -17,6 +17,7 @@ from veomni.distributed.parallel_state import _init_parallel_state, clear_parall
 from veomni.ops.kernels.moe_experts.standard import npu, triton
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 
 

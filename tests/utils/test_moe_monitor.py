@@ -121,6 +121,7 @@ def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2):
     return monitor, model
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_attach_and_record_basic():
     monitor, model = _make_monitor_and_attach()
     try:
@@ -144,6 +145,7 @@ def test_attach_and_record_basic():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_disable_is_sticky_against_resume():
     """A subsequent ``resume()`` must not un-do an explicit ``disable()``."""
     monitor, model = _make_monitor_and_attach()
@@ -159,6 +161,7 @@ def test_disable_is_sticky_against_resume():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_pause_resume_gates_accumulation():
     monitor, model = _make_monitor_and_attach()
     try:
@@ -182,6 +185,7 @@ def test_pause_resume_gates_accumulation():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_get_load_matrix_resets_counts():
     monitor, model = _make_monitor_and_attach()
     try:
@@ -198,6 +202,7 @@ def test_get_load_matrix_resets_counts():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_compute_vio_numerics():
     # 1 layer, 4 experts. Uniform: each expert gets 1/4. deviation = 0.
     uniform = torch.tensor([[0.25, 0.25, 0.25, 0.25]])
@@ -216,6 +221,7 @@ def test_compute_vio_numerics():
     assert torch.allclose(vio_c["avg_vio"], torch.tensor([1.5]))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_compute_metrics_key_shape():
     monitor, model = _make_monitor_and_attach(num_experts=4, top_k=2)
     try:
@@ -243,12 +249,14 @@ def test_compute_metrics_key_shape():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_compute_metrics_empty_returns_empty():
     monitor = MoERouterMonitor(num_experts=4)
     # No record() ever called.
     assert monitor.compute_metrics(current_step=0) == {}
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("physical", [False, True])
 def test_scalar_only_metrics_skip_image_builders_and_preserve_interval_state(monkeypatch, physical):
     monitor = MoERouterMonitor(num_experts=4)
@@ -284,6 +292,7 @@ def test_scalar_only_metrics_skip_image_builders_and_preserve_interval_state(mon
     assert all(torch.count_nonzero(value) == 0 for value in monitor._counts.values())
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_active_monitor_singleton_roundtrip():
     assert get_active_monitor() is None
     m = MoERouterMonitor(num_experts=4)
@@ -295,6 +304,7 @@ def test_active_monitor_singleton_roundtrip():
     assert get_active_monitor() is None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_physical_plan_totals_include_checkpoint_recomputation(checkpointing):
     from functools import partial
@@ -329,6 +339,7 @@ def test_physical_plan_totals_include_checkpoint_recomputation(checkpointing):
     assert metrics["moe/ep_moved_token_fraction/avg"] == 0.5
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_hook_noop_when_inactive():
     """The forward hook should be a cheap no-op when no monitor is active."""
     monitor = MoERouterMonitor(num_experts=4)
@@ -343,6 +354,7 @@ def test_hook_noop_when_inactive():
     assert monitor._counts == {}
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_extractor_returning_none_fails_loud():
     """A registered extractor that returns None means the router shape drifted."""
     import pytest
@@ -365,6 +377,7 @@ def test_extractor_returning_none_fails_loud():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_attach_is_idempotent():
     """Re-attaching to the same model must not duplicate heatmap rows."""
     monitor = MoERouterMonitor(num_experts=4)
@@ -384,6 +397,7 @@ def test_attach_is_idempotent():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_unfired_layers_appear_as_zero_rows():
     """A router registered at attach time but never invoked must not crash.
 
@@ -411,6 +425,7 @@ def test_unfired_layers_appear_as_zero_rows():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_deepseek_v3_style_external_record_path():
     """DeepSeek-V3's top-k math lives in the MoE block, not the router.
 
@@ -470,6 +485,7 @@ def test_deepseek_v3_style_external_record_path():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_record_router_indices_noop_when_paused_or_inactive():
     """record_router_indices must be a cheap no-op when the monitor is paused/off."""
 
@@ -498,6 +514,7 @@ def test_record_router_indices_noop_when_paused_or_inactive():
         set_active_monitor(None)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_register_external_record_router_is_idempotent():
     """Registering the same class twice must not break anything."""
     before = len(EXTERNAL_RECORD_ROUTERS)
@@ -506,6 +523,7 @@ def test_register_external_record_router_is_idempotent():
     assert len(EXTERNAL_RECORD_ROUTERS) == before
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_attach_returns_zero_when_no_routers():
     class Plain(nn.Module):
         def __init__(self):
@@ -519,6 +537,7 @@ def test_attach_returns_zero_when_no_routers():
     assert attach_moe_router_monitor(Plain(), monitor) == 0
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_qwen3_extractor_handles_non_tensor_output():
     """Defensive: malformed router output must not crash the extractor."""
     extract = ROUTER_EXTRACTORS["Qwen3MoeTopKRouter"]
@@ -529,6 +548,7 @@ def test_qwen3_extractor_handles_non_tensor_output():
     assert extract((torch.zeros(1), torch.zeros(1), indices)) is indices
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_qwen3_5_router_reuses_qwen_tuple_extractor():
     assert ROUTER_EXTRACTORS["Qwen3_5MoeTopKRouter"] is ROUTER_EXTRACTORS["Qwen3MoeTopKRouter"]
     indices = torch.tensor([[1, 3]], dtype=torch.long)
@@ -544,6 +564,7 @@ def _register_router_counts(monitor: MoERouterMonitor, num_layers: int = 1, *, d
     return routers
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize(
     ("args", "match"),
     [
@@ -563,6 +584,7 @@ def test_record_ep_balance_validation(args, match):
         monitor.record_ep_balance(*args)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_record_ep_balance_requires_consistent_rank_width_across_layers():
     monitor = MoERouterMonitor(num_experts=4)
     _register_router_counts(monitor, num_layers=2)
@@ -571,6 +593,7 @@ def test_record_ep_balance_requires_consistent_rank_width_across_layers():
         monitor.record_ep_balance(1, (3, 0, 0), (1, 1, 1), 1, 2)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_record_ep_balance_respects_pause_and_sticky_disable():
     monitor = MoERouterMonitor(num_experts=4)
     _register_router_counts(monitor)
@@ -586,6 +609,7 @@ def test_record_ep_balance_respects_pause_and_sticky_disable():
     assert monitor._ep_rank_loads_before == {}
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_ep_balance_metrics_accumulate_exact_formulas_keys_and_reset(monkeypatch):
     monitor = MoERouterMonitor(num_experts=4)
     _register_router_counts(monitor, num_layers=2)
@@ -639,7 +663,13 @@ def test_ep_balance_metrics_accumulate_exact_formulas_keys_and_reset(monkeypatch
     assert not any("/ep_" in key for key in second_interval)
 
 
-@pytest.mark.parametrize("accelerated", [False, True], ids=["cpu", "accelerator"])
+@pytest.mark.parametrize(
+    "accelerated",
+    [
+        pytest.param(False, id="cpu", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))),
+        pytest.param(True, id="accelerator"),
+    ],
+)
 def test_ep_balance_accumulates_on_host_before_snapshot_transfer(accelerated):
     device = get_device_type() if accelerated else "cpu"
     if accelerated and (device == "cpu" or not get_torch_device().is_available()):
@@ -741,6 +771,7 @@ def test_ep_balance_real_world2_asymmetric_record_uses_matching_collectives(tmp_
             process.join(timeout=5)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_metric_format_failure_preserves_interval_for_exact_retry(monkeypatch):
     monitor = MoERouterMonitor(num_experts=4)
     routers = _register_router_counts(monitor)
@@ -882,6 +913,7 @@ def _monitor_callback_trainer(*, config, wandb_enabled=False, global_rank=0):
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_monitor_callback_resolves_nested_qwen3_5_text_config(monkeypatch):
     from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
 
@@ -895,6 +927,7 @@ def test_monitor_callback_resolves_nested_qwen3_5_text_config(monkeypatch):
         callback.on_train_end(SimpleNamespace())
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_monitor_callback_collects_without_wandb_and_propagates_only_scalars(monkeypatch):
     from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
 
@@ -922,6 +955,7 @@ def test_monitor_callback_collects_without_wandb_and_propagates_only_scalars(mon
     }
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_monitor_callback_nonzero_rank_collects_and_resets_without_formatting():
     from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
 
@@ -944,6 +978,7 @@ def test_monitor_callback_nonzero_rank_collects_and_resets_without_formatting():
     assert calls == [(2, False, False)]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_monitor_callback_wandb_directly_logs_only_heatmaps_and_handles_missing_logical_keys(monkeypatch):
     from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
 
@@ -981,6 +1016,7 @@ def test_monitor_callback_wandb_directly_logs_only_heatmaps_and_handles_missing_
     ]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_base_trainer_orders_monitor_after_metric_producers_before_wandb(monkeypatch):
     import veomni.trainer.base as trainer_base
 
@@ -1022,12 +1058,14 @@ def test_base_trainer_orders_monitor_after_metric_producers_before_wandb(monkeyp
     assert order.index("moe_monitor") < order.index("wandb")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_module_dunder_safety():
     # moe_monitor.__name__ sanity — guards against stray import-time errors
     # when the module is loaded by callbacks early in trainer init.
     assert moe_monitor.MoERouterMonitor.__name__ == "MoERouterMonitor"
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_alternating_hotspots_do_not_cancel_per_plan_imbalance():
     monitor = MoERouterMonitor(num_experts=4)
     _register_router_counts(monitor)
