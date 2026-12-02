@@ -49,9 +49,10 @@ def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
 
     Maps must be permutations produced by the EP dispatcher (not arbitrary
     user indices). Metadata shape/device checks do not add GPU value scans.
-    The CUDA BF16 path supports first-order gradients for hidden widths aligned
-    to 16 elements; other widths, dtypes, layouts, devices and top-k sizes retain
-    the original PyTorch implementation.
+    The CUDA and Ascend BF16 paths support first-order gradients for hidden
+    widths aligned to 16 elements. Ascend additionally bounds packed sort keys
+    to exact FP32 integers and requires Triton-Ascend. Other inputs retain the
+    original PyTorch implementation.
     """
     if value.ndim != 2 or weights.ndim != 2 or weights.shape[1] <= 0:
         raise ValueError("Expected expert rows and nonempty top-k weights as matrices.")
@@ -68,8 +69,13 @@ def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
             or mapping.device != value.device
         ):
             raise ValueError("Alias maps must be matching one-dimensional int64 tensors on the value device.")
+    supported_device = is_nvidia_cuda_device(value.device)
+    if value.device.type == "npu" and count * weights.shape[1] <= 1 << 24:
+        from ...ops.kernels.moe_experts.standard.npu import _is_triton_ascend_available
+
+        supported_device = _is_triton_ascend_available()
     compatible = (
-        is_nvidia_cuda_device(value.device)
+        supported_device
         and value.dtype == weights.dtype == torch.bfloat16
         # ATen's vectorized sum handles a misaligned row head separately.
         # Reordering rows is bit-preserving only when every row starts at the
