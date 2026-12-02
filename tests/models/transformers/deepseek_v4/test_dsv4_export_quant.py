@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -81,6 +81,7 @@ def test_export_fp8_runs_triton_on_gfx942_and_fp4_stays_nvidia_only(monkeypatch)
     backend.fp8_weight_quant = lambda x, *args: calls.append(args) or (x, x)
     monkeypatch.setitem(sys.modules, "veomni.ops.qat.triton_quant", backend)
     monkeypatch.setattr(quant, "fp8_quantizer_backend", lambda device=None: "triton")
+    monkeypatch.setattr(quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
     error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
     monkeypatch.setattr(quant, "require_tilelang_sm90", lambda device=None: (_ for _ in ()).throw(error))
 
@@ -91,3 +92,21 @@ def test_export_fp8_runs_triton_on_gfx942_and_fp4_stays_nvidia_only(monkeypatch)
         quant.require_export_quantizers(fp4=True)
     with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
         quant.fp4_act_quant(torch.empty(0))
+
+
+def test_export_preflight_checks_selected_backend_package(monkeypatch):
+    import veomni.models.transformers.deepseek_v4.export_quant as quant
+
+    missing_triton = RuntimeError("requires package 'triton'")
+    monkeypatch.setattr(
+        quant,
+        "FP8_QUANTIZER_REQUIREMENT",
+        SimpleNamespace(check=lambda: (_ for _ in ()).throw(missing_triton)),
+    )
+    with pytest.raises(RuntimeError, match="triton"):
+        quant.require_export_quantizers(fp4=False)
+
+    monkeypatch.setattr(quant, "require_tilelang_sm90", lambda: None)
+    monkeypatch.setattr(quant, "is_package_available", lambda package: False)
+    with pytest.raises(RuntimeError, match="tilelang"):
+        quant.require_export_quantizers(fp4=True)

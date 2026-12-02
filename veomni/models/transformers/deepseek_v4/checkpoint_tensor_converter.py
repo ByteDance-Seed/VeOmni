@@ -52,6 +52,8 @@ from transformers.core_model_loading import WeightRenaming, rename_source_key
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor, export_weights
 from veomni.utils import logging
 
+from .configuration_deepseek_v4 import _effective_moe_qat_dtypes
+
 
 logger = logging.get_logger(__name__)
 
@@ -263,13 +265,28 @@ def _extract_quant_config(config) -> tuple[dict, int, str, bool]:
     quant_cfg = getattr(config, "quantization_config", None) or {}
     if not isinstance(quant_cfg, dict):
         quant_cfg = quant_cfg.to_dict() if hasattr(quant_cfg, "to_dict") else vars(quant_cfg)
-    weight_block_size = quant_cfg.get("weight_block_size") or (128, 128)
+    weight_block_size = quant_cfg.get("weight_block_size")
+    if weight_block_size is None:
+        weight_block_size = (128, 128)
     fp8_block_size = int(weight_block_size[0])
-    expert_dtype = getattr(config, "expert_dtype", None) or quant_cfg.get("expert_dtype") or "fp8"
+    top_level_expert_dtype = getattr(config, "expert_dtype", None)
+    metadata_expert_dtype = quant_cfg.get("expert_dtype")
+    if top_level_expert_dtype is not None:
+        expert_dtype = top_level_expert_dtype
+    elif metadata_expert_dtype is not None:
+        expert_dtype = metadata_expert_dtype
+    else:
+        expert_dtype = "fp8"
+    effective_dtypes = _effective_moe_qat_dtypes(config, expert_dtype) if config is not None else set()
+    if len(effective_dtypes) > 1:
+        raise ValueError(f"DeepSeek-V4 HF export requires one expert dtype, got {sorted(effective_dtypes)}.")
+    if effective_dtypes:
+        expert_dtype = next(iter(effective_dtypes))
     has_quant = bool(
         quant_cfg.get("quant_method") == "fp8"
         or getattr(config, "expert_dtype", None) in ("fp4", "fp8")
         or quant_cfg.get("expert_dtype") in ("fp4", "fp8")
+        or effective_dtypes
     )
     return quant_cfg, fp8_block_size, expert_dtype, has_quant
 

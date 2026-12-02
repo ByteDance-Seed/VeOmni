@@ -164,6 +164,7 @@ def test_triton_act_quant_propagates_nonfinite_blocks_like_reference(scale_fmt):
     quantizers = _require_triton_quantizers()
     x = torch.zeros(3, 128, device=DEVICE, dtype=torch.bfloat16)
     x[0, 0] = float("nan")
+    x[0, 1] = 1.0
     x[1, 0] = float("inf")
     x[2, 0] = float("-inf")
 
@@ -178,6 +179,7 @@ def test_triton_act_quant_propagates_nonfinite_blocks_like_reference(scale_fmt):
     actual_dequant = quantizers.act_quant(x, scale_fmt=scale_fmt, dequant=True)
     expected_dequant = reference_act_quant(x, scale_fmt=scale_fmt, dequant=True)
     assert torch.equal(torch.isnan(actual_dequant), torch.isnan(expected_dequant))
+    assert torch.isnan(actual_dequant[0]).all()
     assert torch.equal(torch.nan_to_num(actual_dequant), torch.nan_to_num(expected_dequant))
 
 

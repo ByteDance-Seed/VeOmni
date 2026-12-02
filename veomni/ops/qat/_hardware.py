@@ -24,7 +24,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ...utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability, get_rocm_gcn_arch, normalize_cuda_device
+from ...utils.device import get_gpu_compute_capability, get_rocm_gcn_arch, normalize_cuda_device
 from ...utils.import_utils import is_package_available
 from ..platform import NVIDIA_SM90_PLUS, NVIDIA_SM100_PLUS, ROCM_GFX942_GFX950, GpuKernelRequirement
 
@@ -150,9 +150,6 @@ def reject_qat_without_native_bf16(model: nn.Module) -> None:
     if not configs:
         return
     from ...utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability
-
-    if not IS_CUDA_AVAILABLE:
-        return
 
     cc = get_gpu_compute_capability()
     if ("mxfp8", False) in configs and (torch.version.hip is not None or cc < NVIDIA_SM100_PLUS.min_cc):

@@ -72,7 +72,8 @@ def fast_pow2(x):
 
 def fast_round_scale(amax, fp8_max_inv):
     """Round an amax-derived scale upward to its E8M0 power of two."""
-    return fast_pow2(fast_log2_ceil(amax * fp8_max_inv))
+    scaled = amax * fp8_max_inv
+    return T.if_then_else(scaled != scaled, scaled, fast_pow2(fast_log2_ceil(scaled)))
 
 
 @tilelang.jit(pass_configs=pass_configs)

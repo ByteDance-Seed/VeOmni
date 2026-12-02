@@ -298,9 +298,10 @@ See [`configs/text/deepseek_v4_mixed_precision.yaml`](../../configs/text/deepsee
 for a complete standalone override example. A bare string stays valid and means
 one row everywhere, which is what every existing config and checkpoint records.
 
-**The row selects the kernel and `dtype` selects the format.** TileLang's `qat`
-rows fake-quantize dense projections to `fp8` and routed experts to `fp8` or
-`fp4`. For dense projections, `torchao` provides `fp8` and `mxfp8` GEMMs
+**The row selects the kernel and `dtype` selects the format.** The `qat` rows use
+TileLang on NVIDIA and Triton on supported AMD GPUs; they fake-quantize dense
+projections to `fp8` and routed experts to `fp8` or `fp4` (FP4 remains NVIDIA-only).
+For dense projections, `torchao` provides `fp8` and `mxfp8` GEMMs
 and `nvfp4` and `mxfp4` fake quantization. The `deepgemm` row runs native
 `fp8` GEMMs. To keep a site in the model dtype, select a reference row such
 as `eager` in its override.
@@ -349,7 +350,11 @@ layers.<i>.hca_kv      the heavily-compressed attention's stored KV
 layers.<i>.csa_kv      the compressed-sparse attention's stored KV
 layers.<i>.indexer     the indexer's stored activations
 layers.<i>.indexer_q_b_proj
+mtp.0.main_proj        the first DSpark stage's main-state projection
 ```
+
+`layers.<i>` includes both backbone layers and DSpark stages; DSpark indices
+continue after `num_hidden_layers`.
 
 Projections that do not go through a site-tagged `VeomniOp` (such as plain
 `nn.Linear` router/compressor layers, or models that publish no sites) are
@@ -920,7 +925,7 @@ raise during config validation or op binding.
 | `eager` | PyTorch expert loop | Any | Yes |
 | `fused_triton` | Triton group-gemm | GPU, SM70+ or MLU | Yes |
 | `fused_quack` | Quack CUTLASS/CuTe | GPU, SM90+ (H100+) | Yes |
-| `qat` | TileLang blockwise FP8/FP4 fake quantization over the Triton group-gemm | GPU, SM90+ (needs `tilelang`) | Yes |
+| `qat` | Blockwise FP8/FP4 fake quantization over the Triton group-gemm | FP8: NVIDIA SM90+ with TileLang or AMD gfx942/gfx950 with Triton; FP4: NVIDIA only | Yes |
 | `deepgemm` | DeepGEMM FP8 forward/dgrad/wgrad | NVIDIA Hopper SM90 / Blackwell SM100 | Yes |
 | `fused_npu` | NPU group-gemm | Ascend NPU | Yes |
 | `fused_mlu` | Apex grouped-GEMM | Cambricon MLU | Yes |

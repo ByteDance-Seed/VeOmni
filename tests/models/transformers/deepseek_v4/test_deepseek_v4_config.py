@@ -190,6 +190,57 @@ def test_qat_recipe_allows_explicit_fp8_experts_for_fp4_checkpoint_on_rocm(monke
     config.validate_build_prerequisites()
 
 
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])
+def test_dense_qat_rejects_non_fp8_dtype(field):
+    config = _qat_config(moe_qat=False)
+    config.ops_config.linear_implementation = "eager"
+    config.ops_config.gated_mlp_implementation = "eager"
+    setattr(config.ops_config, field, OpsSelection(name="qat", kwargs={"dtype": "fp4"}))
+
+    with pytest.raises(ValueError, match="supports only dtype='fp8'"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_validates_dspark_attention_and_expert_sites(monkeypatch):
+    config = _qat_config(moe_qat=False)
+    config.num_hidden_layers = 1
+    config.num_nextn_predict_layers = 1
+    config.layer_types = ["sliding_attention"]
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.1\.q_a_proj", name="qat", kwargs={"block_size": 32})],
+    )
+    config.ops_config.gated_mlp_implementation = "eager"
+    with pytest.raises(ValueError, match="weight tiles"):
+        config.validate_build_prerequisites()
+
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config.ops_config.linear_implementation = "eager"
+    config.ops_config.moe_implementation = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.1\.experts", name="qat", kwargs={"dtype": "fp4"})],
+    )
+    with pytest.raises(ValueError, match="FP4 expert QAT requires NVIDIA"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_ignores_nonexistent_mtp_and_hca_indexer_sites():
+    config = _qat_config(moe_qat=False)
+    config.num_hidden_layers = 1
+    config.num_nextn_predict_layers = 2
+    config.layer_types = ["heavily_compressed_attention"]
+    config.ops_config.gated_mlp_implementation = "eager"
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[
+            SiteOverride(site=r"mtp\.1\.main_proj", name="qat", kwargs={"block_size": 32}),
+            SiteOverride(site=r"layers\.0\.indexer_q_b_proj", name="qat", kwargs={"block_size": 32}),
+        ],
+    )
+
+    config.validate_build_prerequisites()
+
+
 @pytest.mark.parametrize("coef", [-1.0, -1e-8, float("nan"), float("inf"), float("-inf")])
 def test_indexer_loss_coef_rejects_negative_and_non_finite(coef):
     with pytest.raises(ValueError, match="dsa_indexer_loss_coef"):

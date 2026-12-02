@@ -26,6 +26,45 @@ from veomni.utils import logging
 logger = logging.get_logger(__name__)
 
 
+def _qat_kwargs_for_sites(selection, sites: list[str]) -> list[dict]:
+    if hasattr(selection, "resolve"):
+        resolved = (selection.resolve(site) for site in sites)
+    else:
+        resolved = ((selection, {}) for _site in sites)
+    return [kwargs for name, kwargs in resolved if name == "qat"]
+
+
+def _deepseek_v4_qat_kwargs(config) -> tuple[list[dict], list[dict], list[dict]]:
+    total_layers = config.num_hidden_layers + config.num_nextn_predict_layers
+    linear_sites = [
+        f"layers.{layer_idx}.{name}"
+        for layer_idx in range(total_layers)
+        for name in ("q_a_proj", "q_b_proj", "kv_proj", "o_a_proj", "o_b_proj")
+    ]
+    linear_sites.extend(
+        f"layers.{layer_idx}.indexer_q_b_proj"
+        for layer_idx, layer_type in enumerate(config.layer_types or ())
+        if layer_type == "compressed_sparse_attention"
+    )
+    if config.num_nextn_predict_layers > 0:
+        linear_sites.append("mtp.0.main_proj")
+    gated_mlp_sites = [f"layers.{layer_idx}.mlp" for layer_idx in range(total_layers)]
+    moe_sites = [f"layers.{layer_idx}.experts" for layer_idx in range(total_layers)]
+    ops = config.ops_config
+    return (
+        _qat_kwargs_for_sites(ops.linear_implementation, linear_sites),
+        _qat_kwargs_for_sites(ops.gated_mlp_implementation, gated_mlp_sites),
+        _qat_kwargs_for_sites(ops.moe_implementation, moe_sites),
+    )
+
+
+def _effective_moe_qat_dtypes(config, checkpoint_dtype: str) -> set[str]:
+    if not hasattr(config, "ops_config"):
+        return set()
+    _linear_qat, _gated_mlp_qat, moe_qat = _deepseek_v4_qat_kwargs(config)
+    return {kwargs.get("dtype", checkpoint_dtype) for kwargs in moe_qat}
+
+
 class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
     """DeepSeek-V4 config with Lightning Indexer KL and DSpark MTP fields.
 
@@ -175,32 +214,10 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
                     )
 
     def _validate_qat_prerequisites(self) -> None:
-        ops = self.ops_config
-
-        def qat_kwargs(selection, sites: list[str]) -> list[dict]:
-            if hasattr(selection, "resolve"):
-                resolved = (selection.resolve(site) for site in sites)
-            else:
-                resolved = ((selection, {}) for _site in sites)
-            return [kwargs for name, kwargs in resolved if name == "qat"]
-
-        linear_sites = [
-            f"layers.{layer_idx}.{name}"
-            for layer_idx in range(self.num_hidden_layers)
-            for name in ("q_a_proj", "q_b_proj", "kv_proj", "o_a_proj", "o_b_proj")
-        ]
-        linear_sites.extend(
-            f"layers.{layer_idx}.indexer_q_b_proj"
-            for layer_idx, layer_type in enumerate(self.layer_types or ())
-            if layer_type != "sliding_attention"
-        )
-        linear_sites.extend(f"mtp.{stage_idx}.main_proj" for stage_idx in range(self.num_nextn_predict_layers))
-        gated_mlp_sites = [f"layers.{layer_idx}.mlp" for layer_idx in range(self.num_hidden_layers)]
-        moe_sites = [f"layers.{layer_idx}.experts" for layer_idx in range(self.num_hidden_layers)]
-
-        linear_qat = qat_kwargs(ops.linear_implementation, linear_sites)
-        gated_mlp_qat = qat_kwargs(ops.gated_mlp_implementation, gated_mlp_sites)
-        moe_qat = qat_kwargs(ops.moe_implementation, moe_sites)
+        linear_qat, gated_mlp_qat, moe_qat = _deepseek_v4_qat_kwargs(self)
+        dense_qat_dtypes = {kwargs.get("dtype", "fp8") for kwargs in (*linear_qat, *gated_mlp_qat)}
+        if dense_qat_dtypes - {"fp8"}:
+            raise ValueError(f"DeepSeek-V4 linear/gated-MLP QAT supports only dtype='fp8', got {dense_qat_dtypes!r}.")
         qat_blocks = {kwargs.get("block_size", 128) for kwargs in (*linear_qat, *gated_mlp_qat, *moe_qat)}
         if not qat_blocks:
             return

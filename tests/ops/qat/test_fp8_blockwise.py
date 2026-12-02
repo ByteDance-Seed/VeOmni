@@ -170,6 +170,24 @@ def test_fp8_weight_quant_preserves_x_keyword(reference_quantizers):
     torch.testing.assert_close(actual, reference_fp8_weight_quant(weight, dequant=True))
 
 
+@pytest.mark.parametrize("block_size", [0, 3])
+def test_public_fp8_quantizers_reject_invalid_block_size_before_dispatch(block_size):
+    activation = torch.empty(1, 128, dtype=torch.bfloat16)
+    weight = torch.empty(128, 128, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="positive power of two"):
+        qat.act_quant(activation, block_size=block_size)
+    with pytest.raises(ValueError, match="positive power of two"):
+        qat.fp8_weight_quant(weight, block_size=block_size)
+
+
+def test_public_fp8_quantizers_reject_invalid_shapes_before_dispatch():
+    with pytest.raises(ValueError, match="nonzero last dimension"):
+        qat.act_quant(torch.tensor(0, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="2D weight"):
+        qat.fp8_weight_quant(torch.empty(1, 1, 128, dtype=torch.bfloat16))
+
+
 def test_fp8_weight_quant_rejects_sharded_dtensor_before_reading_local_weight(monkeypatch):
     class ShardedWeight:
         placements = (Shard(0),)

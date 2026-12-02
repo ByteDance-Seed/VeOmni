@@ -80,6 +80,11 @@ def act_quant(
 ):
     """Quantize an activation with the backend selected for its device."""
     x = _local_activation_operand(x)
+    _validate_block_size(block_size)
+    if x.dim() == 0 or x.shape[-1] == 0:
+        raise ValueError(f"activation must have a nonzero last dimension, got shape {tuple(x.shape)}")
+    if x.shape[-1] % block_size:
+        raise ValueError(f"activation of {x.shape[-1]} channels is not divisible by block_size {block_size}")
     backend = _check_operand(x, scale_fmt, "activation")
     return _act_quant_impl(x, block_size, scale_fmt, scale_dtype, dequant=dequant, backend=backend)
 
@@ -93,6 +98,12 @@ def fp8_weight_quant(
 ):
     """Quantize a 2D weight with the backend selected for its device."""
     x = _local_weight_operand(x)
+    if x.dim() != 2:
+        raise ValueError(f"FP8 weight quantization expects a 2D weight, got shape {tuple(x.shape)}")
+    _validate_block_size(block_size)
+    rows, cols = x.shape
+    if rows % block_size or cols % block_size:
+        raise ValueError(f"weight shape {(rows, cols)} is not divisible by block_size {block_size}")
     backend = _check_operand(x, scale_fmt, "weight")
     return _weight_quant_impl(x, block_size, scale_fmt, scale_dtype, dequant=dequant, backend=backend)
 

@@ -42,6 +42,7 @@ from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
     DeepseekV4CheckpointTensorConverter,
     _dequantize_scaled_weight,
+    _extract_quant_config,
     _get_fp4_e2m1_table,
     convert_deepseek_v4_checkpoint_key,
     create_deepseek_v4_checkpoint_tensor_converter,
@@ -73,6 +74,7 @@ from veomni.models.transformers.qwen3_vl_moe.checkpoint_tensor_converter import 
     Qwen3VLMoeCheckpointTensorConverter,
     create_qwen3_vl_moe_checkpoint_tensor_converter,
 )
+from veomni.ops import OpsSelection, SiteOverride
 
 
 # ---------------------------------------------------------------------------
@@ -925,6 +927,47 @@ class TestDeepseekV4ConverterConvert:
         assert restored.name == target
         assert torch.equal(restored.tensor, weight)
 
+    def test_export_uses_effective_moe_qat_dtype(self):
+        ops = SimpleNamespace(
+            linear_implementation="eager",
+            gated_mlp_implementation="eager",
+            moe_implementation=OpsSelection(name="qat", kwargs={"dtype": "fp8"}),
+        )
+        config = SimpleNamespace(
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            layer_types=["sliding_attention"],
+            ops_config=ops,
+            expert_dtype="fp4",
+            quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+        )
+
+        _quant_cfg, _block_size, expert_dtype, _has_quant = _extract_quant_config(config)
+
+        assert expert_dtype == "fp8"
+
+    def test_export_rejects_mixed_effective_moe_qat_dtypes(self):
+        ops = SimpleNamespace(
+            linear_implementation="eager",
+            gated_mlp_implementation="eager",
+            moe_implementation=OpsSelection(
+                name="qat",
+                kwargs={"dtype": "fp8"},
+                overrides=[SiteOverride(site=r"layers\.1\.experts", kwargs={"dtype": "fp4"})],
+            ),
+        )
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            num_nextn_predict_layers=0,
+            layer_types=["sliding_attention", "sliding_attention"],
+            ops_config=ops,
+            expert_dtype="fp4",
+            quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+        )
+
+        with pytest.raises(ValueError, match="requires one expert dtype"):
+            _extract_quant_config(config)
+
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     @pytest.mark.parametrize(
         ("expert_dtype", "scale_dtype"),
@@ -1197,7 +1240,11 @@ class TestDeepseekV4ConverterConvert:
         from veomni.models.transformers.deepseek_v4 import export_quant
 
         error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
-        monkeypatch.setattr(export_quant, "fp8_quantizer_backend", lambda device=None: (_ for _ in ()).throw(error))
+        monkeypatch.setattr(
+            export_quant,
+            "FP8_QUANTIZER_REQUIREMENT",
+            SimpleNamespace(check=lambda: (_ for _ in ()).throw(error)),
+        )
 
         # Unquantized mapping (no .scale keys) succeeds on non-SM90
         validate_deepseek_v4_export_quant_support({"layers.0.attn.wq_a.weight": 1, "embed.weight": 1})
@@ -1215,7 +1262,7 @@ class TestDeepseekV4ConverterConvert:
             )
 
         # On SM90+, preflight validation succeeds
-        monkeypatch.setattr(export_quant, "fp8_quantizer_backend", lambda device=None: "tilelang")
+        monkeypatch.setattr(export_quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
         validate_deepseek_v4_export_quant_support(scaled_mapping)
         DeepseekV4CheckpointTensorConverter(num_experts=NUM_EXPERTS).validate_export_support(
             fqn_to_index_mapping=scaled_mapping
@@ -1244,7 +1291,11 @@ class TestDeepseekV4ConverterConvert:
         from veomni.utils import save_safetensor_utils
 
         error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
-        monkeypatch.setattr(export_quant, "fp8_quantizer_backend", lambda device=None: (_ for _ in ()).throw(error))
+        monkeypatch.setattr(
+            export_quant,
+            "FP8_QUANTIZER_REQUIREMENT",
+            SimpleNamespace(check=lambda: (_ for _ in ()).throw(error)),
+        )
         monkeypatch.setattr("veomni.models.checkpoint.manager.build_checkpointer", lambda **kwargs: object())
 
         scaled_mapping = {"layers.0.attn.wq_a.weight": 1, "layers.0.attn.wq_a.scale": 1}

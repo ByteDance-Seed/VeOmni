@@ -22,15 +22,18 @@ FP4 runs TileLang on SM90+ NVIDIA GPUs only.
 
 import torch
 
-from veomni.ops.qat._hardware import fp8_quantizer_backend, require_tilelang_sm90
+from veomni.ops.qat._hardware import FP8_QUANTIZER_REQUIREMENT, fp8_quantizer_backend, require_tilelang_sm90
+from veomni.utils.import_utils import is_package_available
 
 
 def require_export_quantizers(*, fp4: bool) -> None:
     """Reject this GPU unless it runs the FP8 quantizer, and the FP4 one when ``fp4`` is set."""
     if fp4:
         require_tilelang_sm90()
+        if not is_package_available("tilelang"):
+            raise RuntimeError("DeepSeek-V4 FP4 export requires package 'tilelang'")
     else:
-        fp8_quantizer_backend()
+        FP8_QUANTIZER_REQUIREMENT.check()
 
 
 def fp4_act_quant(
