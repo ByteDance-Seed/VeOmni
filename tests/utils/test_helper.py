@@ -349,16 +349,23 @@ def _usable_devices() -> int:
     ``is_available()`` is not enough: a host with a driver too old for the
     installed torch still reports the devices while every allocation fails.
     A one-element tensor is the cheapest way to tell the two apart.
+
+    This runs at collection time, when ``skipif`` evaluates its condition, so it
+    puts the current device back before returning -- leaving device 0 selected
+    would silently change what every later test in the session allocates on.
     """
     device_module = get_torch_device()
     count = getattr(device_module, "device_count", lambda: 0)()
     if not device_module.is_available() or count < 2:
         return 0
+    previous = device_module.current_device()
     try:
         device_module.set_device(0)
-        torch.zeros(1, device=device_module.current_device())
+        torch.zeros(1, device=torch.device(device_module.current_device()))
     except Exception:  # noqa: BLE001 - any failure means "not usable here"
         return 0
+    finally:
+        device_module.set_device(previous)
     return count
 
 
@@ -380,19 +387,34 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
     if get_all is None or set_all is None:
         pytest.skip(f"{device_module.__name__} exposes no all-device RNG accessor")
 
+    # The loop below selects each device in turn; put the caller's back so this
+    # test does not change what a later one allocates on.
+    previous_device = device_module.current_device()
     count = device_module.device_count()
-    # Give every device a distinct state, so restoring the wrong one is visible.
-    for index in range(count):
-        device_module.set_device(index)
-        torch.manual_seed(1000 + index)
-    before = get_all()
+    try:
+        # Give every device a genuinely *different* state. `torch.manual_seed()`
+        # seeds every device to the same value, so seeding alone would leave the
+        # two identical and make a single-device restore indistinguishable from an
+        # all-device one -- the test would pass without proving anything.
+        # Advancing each stream by a different number of draws separates them.
+        for index in range(count):
+            device_module.set_device(index)
+            torch.manual_seed(1000 + index)
+            for _ in range(index + 1):
+                torch.rand(1, device=torch.device(device_module.current_device()))
+        before = get_all()
+        assert not any(torch.equal(before[i], before[j]) for i in range(count) for j in range(i + 1, count)), (
+            "devices hold identical RNG states; the comparison below would be vacuous"
+        )
 
-    with save_determinism_state():
-        helper.enable_full_determinism(9999)
+        with save_determinism_state():
+            helper.enable_full_determinism(9999)
 
-    after = get_all()
-    for index in range(count):
-        assert torch.equal(before[index], after[index]), f"device {index} RNG state was not restored"
+        after = get_all()
+        for index in range(count):
+            assert torch.equal(before[index], after[index]), f"device {index} RNG state was not restored"
+    finally:
+        device_module.set_device(previous_device)
 
 
 if __name__ == "__main__":
