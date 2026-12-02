@@ -981,3 +981,60 @@ class TestReviewRegressions:
         assert torch.count_nonzero(vision.image_end) == 0
         assert torch.count_nonzero(vision.image_newline) == 0
         assert torch.all(vision.vision.blocks[0].norm1.weight == 1)
+
+    def test_indexer_kl_trains_indexer_without_teacher_qk_gradients(self):
+        """With eager DSA attention, indexer KL trains the indexer without flowing into teacher Q/KV or backbone."""
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
+            DeepseekV41Attention,
+            DeepseekV41RotaryEmbedding,
+            SharedAttentionState,
+            build_compression_plans,
+        )
+
+        torch.manual_seed(0)
+        cfg = tiny_llm_config(
+            dsa_indexer_loss=True,
+            dsa_indexer_loss_coef=1.0,
+            ops_implementation={
+                "mhc_implementation": "eager",
+                "moe_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "gated_mlp_implementation": "eager",
+                "linear_implementation": "eager",
+                "kv_round_implementation": "eager",
+                "dsa_attention_implementation": "eager",
+                "dsa_indexer_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+        layer_idx = cfg.index_source_layer_ids[0]
+        attn = DeepseekV41Attention(cfg, layer_idx=layer_idx).float().train()
+        assert attn.indexer is not None and attn.veomni_dsa_attention.impl == "eager"
+
+        seq_len = 12
+        hidden = torch.randn(1, seq_len, cfg.hidden_size, requires_grad=True)
+        pos = torch.arange(seq_len).unsqueeze(0)
+        rotary = DeepseekV41RotaryEmbedding(cfg)
+        plans = build_compression_plans(cfg, pos, [(0, seq_len)])
+        shared = SharedAttentionState()
+
+        _, indexer_loss = attn(hidden, pos, rotary, shared, plans)
+        assert indexer_loss is not None
+        assert indexer_loss.kl.requires_grad
+        indexer_loss.kl.backward()
+
+        # Indexer query/weight projections receive non-zero gradients from KL.
+        assert attn.indexer.wq_b.weight.grad is not None and attn.indexer.wq_b.weight.grad.abs().sum() > 0
+        assert (
+            attn.indexer.weights_proj.weight.grad is not None and attn.indexer.weights_proj.weight.grad.abs().sum() > 0
+        )
+
+        # Teacher attention projections, compressor, and input hidden_states must receive zero / None gradient.
+        assert hidden.grad is None
+        for teacher_mod in (attn.wq_a, attn.wq_b, attn.wkv, attn.wo_a, attn.wo_b, attn.q_norm, attn.kv_norm):
+            for p in teacher_mod.parameters():
+                assert p.grad is None
+        assert attn.attn_sink.grad is None
+        if attn.compressor is not None:
+            for p in attn.compressor.parameters():
+                assert p.grad is None

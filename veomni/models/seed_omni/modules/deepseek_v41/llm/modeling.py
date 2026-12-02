@@ -976,6 +976,7 @@ def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
     return "none" if impl is None else impl
 
 
+@torch.no_grad()
 def dense_sparse_mqa_target(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -983,7 +984,7 @@ def dense_sparse_mqa_target(
     lse: torch.Tensor,
     sm_scale: float | None = None,
 ) -> torch.Tensor:
-    """Pure PyTorch sparse-MQA teacher target matching ``sparse_mqa_target_fwd``."""
+    """Pure PyTorch sparse-MQA teacher target matching ``sparse_mqa_target_fwd`` (detached)."""
     if sm_scale is None:
         sm_scale = q.shape[-1] ** -0.5
     kv_len = kv.shape[1]
@@ -1312,16 +1313,17 @@ class DeepseekV41Attention(nn.Module):
                 f"the indexer scored {width} slots but the attention selected {topk_idxs.shape[-1]} in total; "
                 "the compressed slice cannot be wider than the concatenation holding it"
             )
-        target_idxs = topk_idxs[:, :, -width:].contiguous()
-        if self.veomni_dsa_attention.impl == "tilelang" and query.is_cuda and query.dtype == torch.bfloat16:
-            from ......ops.kernels.dsa.sparse_mqa_target import sparse_mqa_target_fwd
+        with torch.no_grad():
+            target_idxs = topk_idxs[:, :, -width:].contiguous()
+            if self.veomni_dsa_attention.impl == "tilelang" and query.is_cuda and query.dtype == torch.bfloat16:
+                from ......ops.kernels.dsa.sparse_mqa_target import sparse_mqa_target_fwd
 
-            target = sparse_mqa_target_fwd(query, kv, target_idxs, lse, self.softmax_scale)
-        else:
-            target = dense_sparse_mqa_target(query, kv, target_idxs, lse, self.softmax_scale)
-        mass = target.sum(-1, keepdim=True)
-        tiny = torch.finfo(torch.float32).tiny
-        target = torch.where(mass > tiny, target / mass.clamp_min(tiny), 0.0)
+                target = sparse_mqa_target_fwd(query, kv, target_idxs, lse, self.softmax_scale)
+            else:
+                target = dense_sparse_mqa_target(query, kv, target_idxs, lse, self.softmax_scale)
+            mass = target.sum(-1, keepdim=True)
+            tiny = torch.finfo(torch.float32).tiny
+            target = torch.where(mass > tiny, target / mass.clamp_min(tiny), 0.0)
         kl, uniform = indexer_kl_terms(student, target)
         if valid_rows is not None:
             kl = torch.where(valid_rows, kl, 0.0)
