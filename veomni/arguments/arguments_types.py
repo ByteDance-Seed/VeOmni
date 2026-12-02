@@ -95,10 +95,10 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
-                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
+                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the optimizer states "
                 "in host buffers, lowering peak device memory (supported for type='adamw' and "
-                "type='muon': AdamW swaps its two moments in batches, and Muon streams its single "
-                "momentum buffer one parameter at a time while its AdamW leaf swaps in batches)."
+                "type='muon': both optimizers stream their state in budget-sized batches; under "
+                "type='muon' the Muon leaves stream their momentum and the AdamW leaf its moments)."
             )
         },
     )
@@ -164,10 +164,9 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
-                "used to size one streamed batch of SwapAdamW optimizer states (for type='adamw', and for "
-                "the AdamW sibling leaf under type='muon'). It is recomputed every step; an AdamW parameter "
-                "whose states exceed it cannot be swapped in and step() raises. Muon's own momentum "
-                "streaming is not capped by this setting."
+                "used to size one streamed batch of optimizer states (both leaves under type='muon'). "
+                "It is recomputed every batch; a parameter whose states exceed it cannot be swapped in "
+                "and step() raises. Lower this value if an offloaded step still runs out of memory."
             )
         },
     )
@@ -315,9 +314,8 @@ class OptimizerConfig:
                 # YAML resolves an exponent literal without a decimal point
                 # (``8e-1``) to a string, so coerce before the range check (same
                 # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
-                # ``muon`` reads the fraction for its AdamW leaf (embeddings,
-                # lm_head, norms); its own momentum streams one parameter at a
-                # time and needs no budget.
+                # Under ``muon`` both leaves read it: the AdamW sibling
+                # (embeddings, lm_head, norms) and Muon's own budgeted batches.
                 self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
                 if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
                     raise ValueError(
