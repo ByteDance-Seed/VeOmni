@@ -177,32 +177,31 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
     def _validate_qat_prerequisites(self) -> None:
         ops = self.ops_config
 
-        def qat_block_sizes(selection) -> set[int]:
-            if not hasattr(selection, "overrides"):
-                return {128} if selection == "qat" else set()
-            states = {(selection.name, selection.kwargs.get("block_size", 128))}
-            for rule in selection.overrides:
-                rule_kwargs = rule.kwargs or {}
-                next_states = set(states)
-                for name, block_size in states:
-                    if rule.name is not None and rule.name != name:
-                        next_states.add((rule.name, rule_kwargs.get("block_size", 128)))
-                    else:
-                        next_states.add(
-                            (
-                                rule.name if rule.name is not None else name,
-                                rule_kwargs.get("block_size", block_size),
-                            )
-                        )
-                states = next_states
-            return {block_size for name, block_size in states if name == "qat"}
+        def qat_kwargs(selection, sites: list[str]) -> list[dict]:
+            if hasattr(selection, "resolve"):
+                resolved = (selection.resolve(site) for site in sites)
+            else:
+                resolved = ((selection, {}) for _site in sites)
+            return [kwargs for name, kwargs in resolved if name == "qat"]
 
-        qat_blocks = set().union(
-            *(
-                qat_block_sizes(selection)
-                for selection in (ops.linear_implementation, ops.gated_mlp_implementation, ops.moe_implementation)
-            )
+        linear_sites = [
+            f"layers.{layer_idx}.{name}"
+            for layer_idx in range(self.num_hidden_layers)
+            for name in ("q_a_proj", "q_b_proj", "kv_proj", "o_a_proj", "o_b_proj")
+        ]
+        linear_sites.extend(
+            f"layers.{layer_idx}.indexer_q_b_proj"
+            for layer_idx, layer_type in enumerate(self.layer_types or ())
+            if layer_type != "sliding_attention"
         )
+        linear_sites.extend(f"mtp.{stage_idx}.main_proj" for stage_idx in range(self.num_nextn_predict_layers))
+        gated_mlp_sites = [f"layers.{layer_idx}.mlp" for layer_idx in range(self.num_hidden_layers)]
+        moe_sites = [f"layers.{layer_idx}.experts" for layer_idx in range(self.num_hidden_layers)]
+
+        linear_qat = qat_kwargs(ops.linear_implementation, linear_sites)
+        gated_mlp_qat = qat_kwargs(ops.gated_mlp_implementation, gated_mlp_sites)
+        moe_qat = qat_kwargs(ops.moe_implementation, moe_sites)
+        qat_blocks = {kwargs.get("block_size", 128) for kwargs in (*linear_qat, *gated_mlp_qat, *moe_qat)}
         if not qat_blocks:
             return
         if any(
@@ -214,7 +213,6 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
         ):
             raise ValueError(f"DeepSeek-V4 QAT block_size values must be positive powers of two, got {qat_blocks}.")
 
-        moe_qat = bool(qat_block_sizes(ops.moe_implementation))
         quant_config = getattr(self, "quantization_config", None) or {}
         if not isinstance(quant_config, dict):
             quant_config = quant_config.to_dict() if hasattr(quant_config, "to_dict") else vars(quant_config)
@@ -238,8 +236,10 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             return
         top_level_expert_dtype = getattr(self, "expert_dtype", None)
         metadata_expert_dtype = quant_config.get("expert_dtype")
+        inherits_checkpoint_dtype = any("dtype" not in kwargs for kwargs in moe_qat)
         if (
-            top_level_expert_dtype is not None
+            inherits_checkpoint_dtype
+            and top_level_expert_dtype is not None
             and metadata_expert_dtype is not None
             and top_level_expert_dtype != metadata_expert_dtype
         ):
@@ -253,11 +253,15 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             expert_dtype = metadata_expert_dtype
         else:
             expert_dtype = "fp8"
-        if expert_dtype not in ("fp8", "fp4"):
+        effective_dtypes = {kwargs.get("dtype", expert_dtype) for kwargs in moe_qat}
+        if any(dtype not in ("fp8", "fp4") for dtype in effective_dtypes):
+            raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {effective_dtypes!r}.")
+        if inherits_checkpoint_dtype and expert_dtype not in ("fp8", "fp4"):
             raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {expert_dtype!r}.")
-        self.expert_dtype = expert_dtype
+        if expert_dtype in ("fp8", "fp4"):
+            self.expert_dtype = expert_dtype
 
-        if expert_dtype == "fp4":
+        if "fp4" in effective_dtypes:
             import torch
 
             if torch.version.hip is not None:

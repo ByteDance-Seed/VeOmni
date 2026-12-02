@@ -155,12 +155,39 @@ def test_qat_recipe_accepts_matching_per_family_geometry():
     config.validate_build_prerequisites()
 
 
+def test_qat_recipe_resolves_all_site_overrides_before_geometry_validation():
+    config = _qat_config(
+        expert_dtype="fp8",
+        quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]},
+    )
+    qat32 = OpsSelection(
+        name="qat",
+        overrides=[SiteOverride(site=r".*", kwargs={"block_size": 32})],
+    )
+    config.ops_config.linear_implementation = qat32
+    config.ops_config.gated_mlp_implementation = qat32
+    config.ops_config.moe_implementation = qat32
+
+    config.validate_build_prerequisites()
+
+
 def test_qat_recipe_rejects_fp4_experts_on_rocm(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
     config = _qat_config(expert_dtype="fp4")
 
     with pytest.raises(ValueError, match="FP4 expert QAT requires NVIDIA"):
         config.validate_build_prerequisites()
+
+
+def test_qat_recipe_allows_explicit_fp8_experts_for_fp4_checkpoint_on_rocm(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config = _qat_config(
+        expert_dtype="fp4",
+        quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+    )
+    config.ops_config.moe_implementation = OpsSelection(name="qat", kwargs={"dtype": "fp8"})
+
+    config.validate_build_prerequisites()
 
 
 @pytest.mark.parametrize("coef", [-1.0, -1e-8, float("nan"), float("inf"), float("-inf")])
