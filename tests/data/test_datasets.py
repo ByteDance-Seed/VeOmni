@@ -786,6 +786,62 @@ def test_interleave_multisource_non_alignment_errors_pass_through():
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_warns_when_skipping_dir_artifacts(tmp_path, monkeypatch, caplog):
+    # VeOmni's logger does not propagate to pytest's root capture handler.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "shard.jsonl").write_text("{}\n")
+    (tmp_path / "readme.md").write_text("not data")
+
+    files, _ = get_data_files(str(tmp_path))
+    assert files == [str(tmp_path / "shard.jsonl")]
+    warnings = [r for r in caplog.records if r.name == dataset_module.__name__]
+    assert any("readme.md" in r.getMessage() for r in warnings)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_rejects_unsupported_explicit_file(tmp_path):
+    # An explicitly listed path is a user assertion (usually a typo): keep the hard
+    # error so the typo surfaces, instead of a warning the user may never read.
+    readme = tmp_path / "readme.md"
+    readme.write_text("not data")
+
+    with pytest.raises(ValueError, match="md files are not supported"):
+        get_data_files(str(readme))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_skips_auxiliary_metadata_files(tmp_path, monkeypatch, caplog):
+    # HuggingFace metadata files carry a supported extension, so a scan used to
+    # collect them as data and reject the directory with "Mixed data file types".
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        (tmp_path / name).write_text("{}")
+    parquet = tmp_path / "train-00000-of-00001.parquet"
+    parquet.write_bytes(b"PAR1")
+
+    files, loader = get_data_files(str(tmp_path))
+    assert loader == "parquet"
+    assert files == [str(parquet)]
+    messages = [r.getMessage() for r in caplog.records if r.name == dataset_module.__name__]
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        assert any(name in message for message in messages)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_metadata_only_directory_explains_itself(tmp_path, monkeypatch, caplog):
+    # Only metadata is left, so the generic "no supported data files" would name jsonl as
+    # supported right after skipping metadata.jsonl; say what was found instead.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "metadata.jsonl").write_text('{"file_name": "a.png"}\n')
+
+    with pytest.raises(FileNotFoundError, match="Only HuggingFace metadata files were found"):
+        get_data_files(str(tmp_path))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_iterable_drop_last_equalizes_ranks():
     source = list(range(15))
     ranks = [

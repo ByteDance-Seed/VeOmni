@@ -1634,7 +1634,7 @@ class DynamicBatchingSizeDataset(IterableDataset):
 
 
 # HuggingFace `load_dataset` loader names. `jsonl` is loaded as `json`.
-_DATA_FILE_EXTENSIONS = ("parquet", "jsonl", "json", "csv", "arrow")
+# Single source of truth: the supported-extension set derives from the loader map.
 _HF_LOADER_BY_EXT = {
     "parquet": "parquet",
     "jsonl": "json",
@@ -1642,56 +1642,113 @@ _HF_LOADER_BY_EXT = {
     "csv": "csv",
     "arrow": "arrow",
 }
+_DATA_FILE_EXTENSIONS = tuple(_HF_LOADER_BY_EXT)
+
+# HuggingFace `datasets` metadata files that can sit next to the data shards. They carry a
+# supported extension (json), so a scan would otherwise collect them as data and trip the
+# mixed-types check. `metadata.jsonl` is the imagefolder-style manifest: its rows describe
+# the other files in the folder, so it is not a shard either -- list it in `train_path`
+# explicitly to train on it. `dataset_dict.json` stays out, because skipping it would load
+# every split's shards at once; the mixed-types check keeps rejecting such roots instead.
+_AUXILIARY_DATA_FILES = frozenset({"dataset_infos.json", "dataset_info.json", "state.json", "metadata.jsonl"})
+_AUXILIARY_DATA_SUFFIX = ", ".join(sorted(_AUXILIARY_DATA_FILES))
 
 
 def _local_data_extension(path: str) -> str:
     return os.path.splitext(path)[-1][1:].lower()
 
 
-def _collect_local_data_files(root: str) -> list[str]:
-    collected = []
+def _scan_data_files(names: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split sorted directory entry names into data files, auxiliary metadata, and ignored.
+
+    A "data" name carries a supported extension and is not one of the HuggingFace
+    metadata names, so the caller decides how to open it (local path or HDFS download).
+    """
+    data, auxiliary, ignored = [], [], []
+    for filename in names:
+        if filename in _AUXILIARY_DATA_FILES:
+            auxiliary.append(filename)
+        elif _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
+            ignored.append(filename)
+        else:
+            data.append(filename)
+    return data, auxiliary, ignored
+
+
+def _warn_skipped_files(root: str, ignored: list[str], auxiliary: list[str]) -> None:
+    """Warn once per rank about the files a scan skipped.
+
+    ``get_data_files`` runs on every rank before ``main_process_first()``, so these use
+    ``warning_rank0``: one line per category, at most 10 names shown.
+    """
+    if ignored:
+        shown = ", ".join(ignored[:10]) + (", ..." if len(ignored) > 10 else "")
+        logger.warning_rank0(
+            f"Ignored {len(ignored)} unsupported file(s) under {root} "
+            f"(supported: {', '.join(_DATA_FILE_EXTENSIONS)}): {shown}"
+        )
+    if auxiliary:
+        shown = ", ".join(sorted(auxiliary)[:10]) + (", ..." if len(auxiliary) > 10 else "")
+        logger.warning_rank0(f"Ignored {len(auxiliary)} HuggingFace metadata file(s) under {root}: {shown}")
+
+
+def _collect_local_data_files(root: str) -> tuple[list[str], list[str], list[str]]:
+    """Recursively collect data paths under ``root`` plus the skipped and auxiliary names."""
+    collected, ignored, auxiliary = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
-        for filename in sorted(filenames):
-            if filename.startswith("."):
-                continue
-            if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
-                continue
-            collected.append(os.path.join(dirpath, filename))
-    return collected
+        data, found_auxiliary, found_ignored = _scan_data_files(
+            [filename for filename in sorted(filenames) if not filename.startswith(".")]
+        )
+        collected.extend(os.path.join(dirpath, filename) for filename in data)
+        auxiliary.extend(found_auxiliary)
+        ignored.extend(found_ignored)
+    return collected, ignored, auxiliary
 
 
 def get_data_files(train_path):
     data_files = []
+    ignored_files, auxiliary_files = [], []
     data_paths = train_path.split(",")
     for data_path in data_paths:
         if data_path.startswith("hdfs://"):
             if not isdir(data_path):
                 raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
-            for filename in sorted(listdir(data_path)):
-                if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
-                    continue
-                from ..utils.helper import get_cache_dir
+            data, auxiliary, ignored = _scan_data_files(sorted(listdir(data_path)))
+            auxiliary_files.extend(auxiliary)
+            ignored_files.extend(ignored)
+            from ..utils.helper import get_cache_dir
 
-                data_files.append(hf_hub_download(data_path, os.path.split(filename)[-1], cache_dir=get_cache_dir()))
+            data_files.extend(hf_hub_download(data_path, filename, cache_dir=get_cache_dir()) for filename in data)
 
         elif os.path.isdir(data_path):
-            data_files.extend(_collect_local_data_files(data_path))
+            collected, ignored, auxiliary = _collect_local_data_files(data_path)
+            data_files.extend(collected)
+            ignored_files.extend(ignored)
+            auxiliary_files.extend(auxiliary)
         elif os.path.isfile(data_path):
+            if _local_data_extension(data_path) not in _DATA_FILE_EXTENSIONS:
+                # An explicitly listed path is a user assertion (usually a typo): fail
+                # loudly, naming the extension, instead of degrading to a warning.
+                raise ValueError(f"{_local_data_extension(data_path)} files are not supported.")
             data_files.append(data_path)
         else:
             raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
+    _warn_skipped_files(train_path, ignored_files, auxiliary_files)
     if not data_files:
         raise FileNotFoundError(
             f"No supported data files ({', '.join(_DATA_FILE_EXTENSIONS)}) found under {train_path}."
+            + (
+                f" Only HuggingFace metadata files were found ({_AUXILIARY_DATA_SUFFIX}); point train_path "
+                "at the directory that holds the shards."
+                if auxiliary_files
+                else ""
+            )
         )
 
     loader_names = {_HF_LOADER_BY_EXT.get(_local_data_extension(path)) for path in data_files}
-    if None in loader_names:
-        bad = [path for path in data_files if _local_data_extension(path) not in _DATA_FILE_EXTENSIONS]
-        raise ValueError(f"{_local_data_extension(bad[0])} files are not supported.")
     if len(loader_names) != 1:
         raise ValueError(f"Mixed data file types under {train_path}: {sorted(loader_names)}")
 
