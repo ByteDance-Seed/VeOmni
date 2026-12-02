@@ -9,6 +9,8 @@ from typing import Optional
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+
 
 def _cpu_launcher():
     # Load only the real Python launcher when Triton itself cannot import on CPU.
@@ -46,6 +48,7 @@ def _cpu_launcher():
     return namespace["group_gemm_same_nk"], calls
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("compact", [False, True])
 def test_two_storage_launcher_preserves_total_geometry_and_original_pointers(transpose, compact):
@@ -80,6 +83,7 @@ def test_two_storage_launcher_preserves_total_geometry_and_original_pointers(tra
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("bad", ["shape", "dtype", "device", "strides", "groups"])
 def test_two_storage_launcher_rejects_incompatible_extra_before_launch(bad):
     launch, calls = _cpu_launcher()
