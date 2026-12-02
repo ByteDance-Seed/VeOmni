@@ -59,7 +59,6 @@ deepseek_v41_llm:
   broadcast_model_weights_from_rank0: false
   extra_parallel_stream_load: true
   model_config:
-    weight_quantization: null
     dsa_indexer_loss: true
     emit_draft_hiddens: true
     dspark_block_size: 5
@@ -113,7 +112,6 @@ deepseek_v41_mtp:
   broadcast_model_weights_from_rank0: false
   extra_parallel_stream_load: true
   model_config:
-    weight_quantization: null
     dspark_block_size: 5
     num_nextn_predict_layers: 3
     freeze: false

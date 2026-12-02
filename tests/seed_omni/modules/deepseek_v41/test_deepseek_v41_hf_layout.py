@@ -246,7 +246,7 @@ def build_released_checkpoint(path, config):
 
 
 def _write_released_config(path):
-    text = {k: v for k, v in llm_config().to_dict().items() if not k.startswith("_")}
+    text = {k: v for k, v in llm_config().to_dict().items() if not k.startswith("_") and k != "ops_implementation"}
     text.update(
         engram_layer_ids=ENGRAM_LAYERS,
         engram_num_embeddings=[1024],
@@ -983,3 +983,53 @@ def test_quant_fp4_blockwise_matches_nearest_even_reference_on_midpoints():
     # Explicitly verify 0.75 -> 1.0, 1.75 -> 2.0, 2.5 -> 2.0, 3.5 -> 4.0, 5.0 -> 4.0.
     assert deq[0, :7].tolist() == [0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0]
     assert deq[0, 7:14].tolist() == [0.0, -1.0, -1.0, -2.0, -2.0, -4.0, -4.0]
+
+
+def test_training_gemm_ops_imply_bf16_storage_and_clean_export_dict():
+    """Training recipes need not set ``weight_quantization: null``; GEMM ops imply BF16 storage."""
+    import yaml
+
+    from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import quantized_storage_dtype
+    from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
+    from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
+
+    recipe_files = [
+        "configs/seed_omni/DeepSeek/deepseek_v41_flash/bf16/modules_train.yaml",
+        "configs/seed_omni/DeepSeek/deepseek_v41_flash/deepgemm/modules_train.yaml",
+        "configs/seed_omni/DeepSeek/deepseek_v41_flash/deepgemm/modules_no_ngram_mtp.yaml",
+        "configs/seed_omni/DeepSeek/deepseek_v41_flash/qat/modules_train.yaml",
+    ]
+    for path in recipe_files:
+        with open(path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f)
+        for mod_name, cls in ((LLM, DeepseekV41LlmConfig), (MTP, DeepseekV41MtpConfig)):
+            if mod_name not in raw:
+                continue
+            assert "weight_quantization" not in (raw[mod_name].get("model_config") or {}), (path, mod_name)
+            cfg = cls(weight_quantization=dict(QUANTIZATION))
+            cfg._apply_composed_overwrites(
+                model_config=raw[mod_name].get("model_config"),
+                processor_config=None,
+                ops_implementation=raw[mod_name].get("ops_implementation"),
+                base_ops_implementation=None,
+            )
+            assert quantized_storage_dtype(cfg) is None, (path, mod_name)
+
+            # Non-quantized export clears weight_quantization in serialized config.json.
+            cfg._export_strip_qat = True
+            cfg._export_quantized = False
+            bf16_dict = cfg.to_dict()
+            assert bf16_dict["weight_quantization"] is None, (path, mod_name)
+
+            # Quantized export restores weight_quantization and strips training GEMM ops.
+            cfg._export_strip_qat = True
+            cfg._export_quantized = True
+            quant_dict = cfg.to_dict()
+            assert quant_dict["weight_quantization"] == QUANTIZATION, (path, mod_name)
+            for field in ("moe_implementation", "linear_implementation", "gated_mlp_implementation"):
+                assert field not in quant_dict["ops_implementation"], (path, mod_name, field)
+
+    # Frozen ngram module still keeps FP8 static storage.
+    ngram_cfg = DeepseekV41NgramConfig(weight_quantization=dict(QUANTIZATION))
+    assert quantized_storage_dtype(ngram_cfg) == torch.float8_e4m3fn

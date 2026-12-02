@@ -62,26 +62,23 @@ SCALE_FMT = "ue8m0"
 #: The bare exponent that ``SCALE_FMT`` makes possible: no mantissa, one byte.
 SCALE_DTYPE = torch.float8_e8m0fnu
 
-#: The GEMM families that carry quantized weights. Quantizing training rows
-#: consume bf16 parameters and quantize GEMM operands on the fly, so selecting
-#: any of them (as default or in a per-site override) implies bf16 allocation
-#: and load-time dequantization.
+#: The GEMM families that carry quantized weights. Every registered training GEMM
+#: op (``eager``, ``fused_triton``, ``liger_kernel``, ``deepgemm``, ``qat``,
+#: ``torchao``, etc.) consumes bf16 master parameters (with dynamic on-the-fly
+#: quantization for ``deepgemm``/``qat``/``torchao``), so selecting any of them
+#: on ``deepseek_v41_llm`` / ``deepseek_v41_mtp`` implies bf16 allocation and
+#: load-time dequantization.
 _GEMM_FIELDS = ("moe_implementation", "linear_implementation", "gated_mlp_implementation")
-_QUANTIZING_OP_IMPLS = frozenset({"deepgemm", "qat", "torchao"})
 
 
-def _llm_uses_quantizing_ops(config) -> bool:
-    """Whether any GEMM family on ``config`` can resolve to a quantizing training row."""
+def _llm_uses_bf16_gemm_ops(config) -> bool:
+    """Whether any GEMM family on ``config`` explicitly selects a bf16-parameter op."""
     if getattr(config, "model_type", None) not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
         return False
-    from .....ops import OpsSelection
     from .llm.modeling import resolve_module_op_impl
 
     for field in _GEMM_FIELDS:
-        selection = resolve_module_op_impl(config, field)
-        if selection is None:
-            continue
-        if any(impl in _QUANTIZING_OP_IMPLS for impl in OpsSelection.from_config_value(selection).all_impls()):
+        if resolve_module_op_impl(config, field) is not None:
             return True
     return False
 
@@ -89,13 +86,14 @@ def _llm_uses_quantizing_ops(config) -> bool:
 def quantized_storage_dtype(config) -> torch.dtype | None:
     """The dtype the released weights are stored in, or ``None`` for bf16.
 
-    ``config.weight_quantization`` is present on the converted files (released
-    dtypes). Training clears it so the llm allocates bf16 Parameters and
-    ``DeepseekV41DequantConverter`` spends the scales at load. Selecting a
-    quantizing training op (``deepgemm``, ``qat``, or ``torchao``) on any GEMM
-    family of ``deepseek_v41_llm`` implies the same bf16 parameter allocation
-    and load-time dequantization automatically, since those rows consume bf16
-    parameters and quantize GEMM operands on the fly.
+    ``config.weight_quantization`` is present on the released / converted files
+    (static pre-quantized storage: FP8 dense + packed FP4 experts + FP8 n-gram
+    tables). Frozen ``deepseek_v41_ngram`` keeps it so the 196.6B tables stay in
+    FP8 + scale in memory. For ``deepseek_v41_llm`` and ``deepseek_v41_mtp``,
+    clearing ``weight_quantization`` OR selecting any GEMM training op
+    (``fused_triton``, ``eager``, ``liger_kernel``, ``deepgemm``, ``qat``,
+    ``torchao``, ...) implies bf16 master parameter allocation and load-time
+    dequantization, since all training ops consume bf16 parameters.
 
     The scheme is checked rather than assumed. The kernels index a weight's
     scale by the same block counter as the activation's, so a checkpoint
@@ -103,7 +101,7 @@ def quantized_storage_dtype(config) -> torch.dtype | None:
     the wrong scale for every block and return plausible nonsense.
     """
     declared = getattr(config, "weight_quantization", None)
-    if not declared or _llm_uses_quantizing_ops(config):
+    if not declared or _llm_uses_bf16_gemm_ops(config):
         return None
 
     block_size = declared.get("weight_block_size", [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE])

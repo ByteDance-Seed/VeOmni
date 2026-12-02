@@ -41,7 +41,6 @@ deepseek_v41_llm:
   broadcast_model_weights_from_rank0: false
   extra_parallel_stream_load: true
   model_config:
-    weight_quantization: null
     compress_kv_dtype: fp4
     dsa_indexer_loss: true
     engram_layer_ids: []

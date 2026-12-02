@@ -450,8 +450,6 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
     def to_dict(self) -> dict[str, Any]:
         from copy import deepcopy
 
-        from ......ops import OpsSelection
-
         output = super().to_dict()
         ckpt_quant = output.pop("_checkpoint_weight_quantization", None)
         export_quantized = output.pop("_export_quantized", False)
@@ -460,18 +458,15 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
             output["weight_quantization"] = deepcopy(ckpt_quant)
             if "expert_dtype" in ckpt_quant:
                 output["expert_dtype"] = ckpt_quant["expert_dtype"]
+        elif export_strip_qat and not export_quantized:
+            output["weight_quantization"] = None
         if export_strip_qat or export_quantized:
             output.pop("qat_implementation", None)
             ops = dict(output.get("ops_implementation") or {})
             ops.pop("qat_implementation", None)
             if export_quantized:
-                quantizing_impls = frozenset({"deepgemm", "qat", "torchao"})
                 for field in ("moe_implementation", "linear_implementation", "gated_mlp_implementation"):
-                    val = ops.get(field)
-                    if val is None:
-                        continue
-                    if any(impl in quantizing_impls for impl in OpsSelection.from_config_value(val).all_impls()):
-                        ops.pop(field, None)
+                    ops.pop(field, None)
             output["ops_implementation"] = ops
         return output
 
