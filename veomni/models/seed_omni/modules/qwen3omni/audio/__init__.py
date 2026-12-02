@@ -22,13 +22,6 @@ def register_qwen3omni_audio_model():
     return Qwen3OmniAudioEncoder
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("qwen3omni_audio")
-def register_qwen3omni_audio_accelerated_model():
-    from .accelerated import Qwen3OmniAudioEncoderAccelerated
-
-    return Qwen3OmniAudioEncoderAccelerated
-
-
 @OMNI_PROCESSOR_REGISTRY.register("qwen3omni_audio")
 def register_qwen3omni_audio_processor():
     from transformers import WhisperFeatureExtractor

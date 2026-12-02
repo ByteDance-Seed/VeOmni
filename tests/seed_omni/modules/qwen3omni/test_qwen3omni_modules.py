@@ -978,8 +978,9 @@ def test_talker_generate_fsdp_converter_and_carrier_helpers(monkeypatch):
     monkeypatch.setattr(
         module,
         "generate_codes",
-        lambda prompt, kwargs, media_metadata=None: seen.__setitem__("meta", media_metadata)
-        or torch.randint(0, 100, (num_groups, 12)),
+        lambda prompt, kwargs, media_metadata=None: (
+            seen.__setitem__("meta", media_metadata) or torch.randint(0, 100, (num_groups, 12))
+        ),
     )
     conv = [
         ConversationItem(type="text", value=torch.zeros(1), role="user"),

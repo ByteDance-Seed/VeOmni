@@ -14,13 +14,17 @@
 
 from typing import Any
 
+import torch
 import torch.nn as nn
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import FakeModuleAConfig
 
 
-class FakeModuleA(PretrainedOmniModule):
+class FakeModuleA(BaseMixin, TrainingModuleMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Identity-sized linear map: ``hidden → hidden``. No preprocessor / conversation."""
 
     config_class = FakeModuleAConfig
@@ -46,3 +50,23 @@ class FakeModuleA(PretrainedOmniModule):
         if hidden is not None:
             outputs["hidden"] = self.proj(hidden)
         return outputs
+
+
+class TrainingMixin(TrainingModuleMixin):
+    """Turn a collated batch into the ``hidden`` the chain carries.
+
+    The module has no preprocessor, so the batch reaches it as the collator
+    left it: one ``conversation_list`` per sample. One ``hidden`` row per sample
+    is all the chain needs to produce a loss that backpropagates through both
+    modules.
+    """
+
+    @pre_forward("forward")
+    def forward_pre(self, conversation_list: list[Any], hidden: Any = None, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        if hidden is None:
+            weight = self.proj.weight
+            hidden = torch.ones(
+                len(conversation_list), self.config.hidden_size, device=weight.device, dtype=weight.dtype
+            )
+        return {"hidden": hidden}
