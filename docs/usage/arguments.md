@@ -497,10 +497,13 @@ Determinism has two strengths, and only one of them enforces anything:
 | Default | `enable_full_determinism: true` | prints a warning, then runs the **nondeterministic** kernel |
 | Strict | the above **plus** `VEOMNI_DETERMINISM_STRICT=1` | raises, or picks a deterministic kernel where one exists |
 
-SDPA's and FlashAttention's backwards both have nondeterministic kernels, so the
-default mode leaves low-order bits of e.g. an attention projection's gradient
-varying between runs; the difference compounds over steps. Strict mode is opt-in
-because the deterministic kernels are slower.
+The SDPA backwards have nondeterministic kernels, and `enable_full_determinism`
+does not narrow the SDPA backend list, so on a path that lands there the default
+mode leaves low-order bits of e.g. an attention projection's gradient varying
+between runs; the difference compounds over steps. FlashAttention is a separate
+story: `enable_full_determinism` asks for its deterministic kernel in both modes
+(see below), so it stops contributing here unless a caller overrides that.
+Strict mode is opt-in because the deterministic kernels are slower.
 
 `FLASH_ATTENTION_DETERMINISTIC` is set by `enable_full_determinism` in **both**
 modes — it is not switched on by strict mode. It selects the *kernel*: the

@@ -1,3 +1,4 @@
+import contextlib
 import os
 import random
 import subprocess
@@ -198,18 +199,19 @@ _DETERMINISM_ENV = (
 )
 
 
-@pytest.fixture(autouse=True)
-def _restore_determinism_state():
-    """Undo everything ``enable_full_determinism`` touches, even on failure.
+@contextlib.contextmanager
+def save_determinism_state():
+    """Snapshot and restore everything ``enable_full_determinism`` touches.
 
     It writes six environment variables and flips ``torch.use_deterministic_*``
-    plus three ``torch.backends.cudnn`` flags. It also reseeds four RNG streams
-    -- Python's, NumPy's global one, and both Torch CPU and CUDA -- so any of
-    them left behind changes what a later test in the same process draws.
+    plus three ``torch.backends.cudnn`` flags. It also reseeds four kinds of RNG
+    state -- Python's, NumPy's global one, Torch's CPU one, and *every*
+    accelerator device's -- so any of them left behind changes what a later test
+    in the same process draws.
 
-    ``monkeypatch`` is not relied on for the environment because the function
-    under test writes ``os.environ`` directly; the snapshot below is restored in
-    a ``finally`` so a failing assertion cannot leak either.
+    ``monkeypatch`` is not used for the environment because the function under
+    test writes ``os.environ`` directly; the snapshot is restored in a
+    ``finally`` so a failing assertion cannot leak either.
     """
     env_before = {name: os.environ.get(name) for name in _DETERMINISM_ENV}
     deterministic_before = torch.are_deterministic_algorithms_enabled()
@@ -223,13 +225,14 @@ def _restore_determinism_state():
     np_rng_before = np.random.get_state()
     torch_rng_before = torch.get_rng_state()
     # `enable_full_determinism` calls `manual_seed_all`, so it reseeds *every*
-    # device, not just the current one. Restoring only the current device would
-    # leave the others carrying the seed it planted. The device module is
-    # reached through `veomni.utils.device` (never a literal accelerator
-    # namespace) and the `_all` accessors are probed with `getattr` because
-    # `torch.cpu` -- what a CPU-only host resolves to -- has neither.
+    # device, not just the current one; restoring only the current one would
+    # leave the others carrying the seed it planted. The device module comes
+    # from `veomni.utils.device` (never a literal accelerator namespace), and
+    # the `_all` accessors are probed because `torch.cpu` -- what a CPU-only host
+    # resolves to -- exposes neither.
     device_module = get_torch_device()
     get_all = getattr(device_module, "get_rng_state_all", None)
+    set_all = getattr(device_module, "set_rng_state_all", None)
     device_rng_before = get_all() if get_all is not None else get_device_rng_state()
     try:
         yield
@@ -248,11 +251,17 @@ def _restore_determinism_state():
         random.setstate(py_rng_before)
         np.random.set_state(np_rng_before)
         torch.set_rng_state(torch_rng_before)
-        set_all = getattr(device_module, "set_rng_state_all", None)
         if get_all is not None and set_all is not None and device_rng_before is not None:
             set_all(device_rng_before)
         else:
             set_device_rng_state(device_rng_before)
+
+
+@pytest.fixture(autouse=True)
+def _restore_determinism_state():
+    """Apply :func:`save_determinism_state` around every test in this file."""
+    with save_determinism_state():
+        yield
 
 
 def test_full_determinism_strict_controls_warn_only(monkeypatch):
@@ -332,6 +341,58 @@ def test_the_flash_adapter_reads_the_env_var_leniently(monkeypatch):
 
     monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC")
     assert _flash_deterministic({}) is None
+
+
+def _usable_devices() -> int:
+    """How many accelerator devices this process can actually use.
+
+    ``is_available()`` is not enough: a host with a driver too old for the
+    installed torch still reports the devices while every allocation fails.
+    A one-element tensor is the cheapest way to tell the two apart.
+    """
+    device_module = get_torch_device()
+    count = getattr(device_module, "device_count", lambda: 0)()
+    if not device_module.is_available() or count < 2:
+        return 0
+    try:
+        device_module.set_device(0)
+        torch.zeros(1, device=device_module.current_device())
+    except Exception:  # noqa: BLE001 - any failure means "not usable here"
+        return 0
+    return count
+
+
+@pytest.mark.skipif(
+    _usable_devices() < 2,
+    reason="requires >= 2 usable accelerator devices to observe a per-device reseed",
+)
+def test_the_fixture_restores_every_device_not_just_the_current_one():
+    """``enable_full_determinism`` reseeds all devices; the restore must too.
+
+    ``manual_seed_all`` touches every device, so a restore that snapshots only
+    the current one leaves the others carrying the seed the function planted.
+    Two devices are needed to see the difference: with one, "all" and "current"
+    are the same state.
+    """
+    device_module = get_torch_device()
+    get_all = getattr(device_module, "get_rng_state_all", None)
+    set_all = getattr(device_module, "set_rng_state_all", None)
+    if get_all is None or set_all is None:
+        pytest.skip(f"{device_module.__name__} exposes no all-device RNG accessor")
+
+    count = device_module.device_count()
+    # Give every device a distinct state, so restoring the wrong one is visible.
+    for index in range(count):
+        device_module.set_device(index)
+        torch.manual_seed(1000 + index)
+    before = get_all()
+
+    with save_determinism_state():
+        helper.enable_full_determinism(9999)
+
+    after = get_all()
+    for index in range(count):
+        assert torch.equal(before[index], after[index]), f"device {index} RNG state was not restored"
 
 
 if __name__ == "__main__":
