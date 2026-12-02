@@ -82,7 +82,7 @@ class DiffusionGemmaOmniPreprocessor(ModulePreprocessorBase):
         *,
         config_overrides: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> "DiffusionGemmaOmniPreprocessor":
+    ) -> DiffusionGemmaOmniPreprocessor:
         """Build from the checkpoint subfolder alone, mirroring HF's ``from_pretrained``.
 
         ``module_config`` is the launcher's ``model_config`` block, which is where the
@@ -91,7 +91,10 @@ class DiffusionGemmaOmniPreprocessor(ModulePreprocessorBase):
         checkpoint's ``config.json`` can answer is read from it instead.
         """
         overrides = dict(config_overrides or {})
-        overrides.update(kwargs)
+        # `kwargs` are the HF *load* options forwarded to the module's
+        # `from_pretrained` (`torch_dtype` / `device_map` / ...); they are not
+        # config fields. Only `config_overrides` may set one.
+        del kwargs
         tokenizer = build_tokenizer(module_path)
         template_name = overrides.pop("chat_template", None)
         if template_name is None:

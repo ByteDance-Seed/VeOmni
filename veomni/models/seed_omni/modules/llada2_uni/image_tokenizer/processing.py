@@ -23,7 +23,7 @@ LLaDA2.0-Uni vocabulary) to the next even grid side, matching
 
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any
 
 import torch
 from PIL import Image
@@ -74,10 +74,10 @@ def _to_rgb_pil(image: Any) -> Image.Image:
 
 
 def patchify_llada2_uni_images(
-    images: List[Any],
+    images: list[Any],
     image_processor: GlmImageImageProcessor,
-    dtype: Optional[torch.dtype] = None,
-) -> tuple[List[torch.Tensor], List[List[int]]]:
+    dtype: torch.dtype | None = None,
+) -> tuple[list[torch.Tensor], list[list[int]]]:
     """Patchify images into per-image ``(t*h*w, patch_dim)`` tensors and ``[t, h, w]`` grids."""
     patch_size = int(image_processor.patch_size)
     merge_size = int(getattr(image_processor, "merge_size", 1))
@@ -85,8 +85,8 @@ def patchify_llada2_uni_images(
     shortest_edge = size.get("shortest_edge", 512 * 512) if isinstance(size, dict) else size.shortest_edge
     longest_edge = size.get("longest_edge", 2048 * 2048) if isinstance(size, dict) else size.longest_edge
 
-    patches_list: List[torch.Tensor] = []
-    grids_list: List[List[int]] = []
+    patches_list: list[torch.Tensor] = []
+    grids_list: list[list[int]] = []
     for raw in images:
         pil = _to_rgb_pil(raw)
         height, width = smart_resize(
@@ -121,7 +121,7 @@ class LladaUniImageTokenizerPreprocessor(ModulePreprocessorBase):
     def __init__(
         self,
         image_processor: LladaUniImageProcessor,
-        dtype: Optional[torch.dtype] = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         self._image_processor = image_processor
         self._dtype = dtype
@@ -133,9 +133,12 @@ class LladaUniImageTokenizerPreprocessor(ModulePreprocessorBase):
         *,
         config_overrides: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> "LladaUniImageTokenizerPreprocessor":
-        del config_overrides
-        image_processor = LladaUniImageProcessor.from_pretrained(module_path, **kwargs)
+    ) -> LladaUniImageTokenizerPreprocessor:
+        # `kwargs` are the HF *load* options forwarded to the module's
+        # `from_pretrained`; passing them on to the processor would apply them as
+        # config overrides (`torch_dtype=...` is not a processor field).
+        del config_overrides, kwargs
+        image_processor = LladaUniImageProcessor.from_pretrained(module_path)
         return cls(image_processor)
 
     def bind_dummy_inputs(self, config: Any, dtype: Any = None) -> None:

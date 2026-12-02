@@ -70,10 +70,13 @@ class LladaOmniPreprocessor(ModulePreprocessorBase):
         *,
         config_overrides: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> "LladaOmniPreprocessor":
+    ) -> LladaOmniPreprocessor:
         """Build from the checkpoint subfolder alone, mirroring HF's ``from_pretrained``."""
         overrides = dict(config_overrides or {})
-        overrides.update(kwargs)
+        # `kwargs` are the HF *load* options forwarded to the module's
+        # `from_pretrained` (`torch_dtype` / `device_map` / ...); they are not
+        # config fields. Only `config_overrides` may set one.
+        del kwargs
         tokenizer = build_tokenizer(module_path)
         template_name = overrides.pop("chat_template", "llada")
         chat_template = build_chat_template(template_name, tokenizer)
