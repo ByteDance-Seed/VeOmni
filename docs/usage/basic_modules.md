@@ -442,9 +442,11 @@ lowering peak device memory. Both algorithms use the same batched pipeline:
 * `adamw` streams its two moments.
 * `muon` streams its single `momentum_buffer`. An owner-assigned all-to-all
   chunk can span batch boundaries, and its parameters keep their device state
-  until the chunk flushes; peak state can therefore include up to
-  `world - 1` pending shards. Under `type: muon` the AdamW sibling group
-  (embeddings, `lm_head`, norms) offloads through the same path.
+  until the chunk flushes; one live chunk holds up to `world - 1` pending
+  shards. A separate chunk is kept per shard mesh and dtype, so peak state can
+  include up to `world - 1` pending shards for each incomplete chunk. Under
+  `type: muon` the AdamW sibling group (embeddings, `lm_head`, norms)
+  offloads through the same path.
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 
