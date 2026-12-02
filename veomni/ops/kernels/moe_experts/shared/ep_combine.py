@@ -23,7 +23,9 @@ def _alias_maps(
 
 
 @triton.jit
-def _weighted_combine_forward(X, W, RANKS, MAP, Y, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr):
+def _weighted_combine_forward(
+    X, W, RANKS, MAP, Y, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr, NPU: tl.constexpr
+):
     tiles: tl.constexpr = triton.cdiv(H, BLOCK)
     program = tl.program_id(0).to(tl.int64)
     token = program // tiles
@@ -31,7 +33,13 @@ def _weighted_combine_forward(X, W, RANKS, MAP, Y, H: tl.constexpr, TOPK: tl.con
     slots = tl.arange(0, TOPK)
     logical = tl.load(RANKS + token * TOPK + slots)
     # The wrapper bounds count*TOPK so packing cannot overflow int64.
-    keys = tl.sort(logical * TOPK + slots, descending=False)
+    keys = logical * TOPK + slots
+    if NPU:
+        # Ascend sort accepts FP32. Its wrapper limits keys to exact FP32 integers.
+        keys = keys.to(tl.float32)
+    keys = tl.sort(keys, descending=False)
+    if NPU:
+        keys = keys.to(tl.int32)
     result = tl.full((BLOCK,), 0, tl.float32)
     for ordinal in tl.static_range(TOPK):
         slot = tl.sum(tl.where(slots == ordinal, keys % TOPK, 0), axis=0)
@@ -94,6 +102,7 @@ def weighted_combine_forward(value, weights, ranks, direct, output):
         hidden,
         weights.shape[1],
         256,
+        value.device.type == "npu",
         num_warps=4,
         enable_fp_fusion=False,
     )
