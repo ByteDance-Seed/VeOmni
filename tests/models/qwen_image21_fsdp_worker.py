@@ -42,7 +42,7 @@ from veomni.models import build_foundation_model
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
     QwenImage21Transformer2DModel,
 )
-from veomni.utils.device import get_device_type, get_dist_comm_backend, set_device
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_dist_comm_backend, set_device
 
 
 def tree_to(value, device):
@@ -84,16 +84,6 @@ def parallel_config(world_size, ulysses):
         dp_shard_size=world_size // ulysses,
         ulysses_size=ulysses,
     )
-
-
-def gloo_all_to_all(output_tensors, input_tensors, group=None, async_op=False):
-    """Exercise the list collective through Gloo's supported tensor collective."""
-    assert not async_op
-    inputs = torch.stack(input_tensors)
-    outputs = torch.empty_like(inputs)
-    torch.distributed.all_to_all_single(outputs, inputs, group=group)
-    for destination, source in zip(output_tensors, outputs.unbind(0), strict=True):
-        destination.copy_(source)
 
 
 def run_cpu_sp():
@@ -177,10 +167,7 @@ def run_cpu_sp():
 
 def main(output_dir, mode):
     if mode == "sp-cpu":
-        with (
-            patch("veomni.distributed.parallel_state.get_device_type", return_value="cpu"),
-            patch("torch.distributed.all_to_all", gloo_all_to_all),
-        ):
+        with patch("veomni.distributed.parallel_state.get_device_type", return_value="cpu"):
             run_cpu_sp()
         return
     if mode not in ("fp32", "bf16-gc", "sp-fp32", "sp-bf16-gc"):
@@ -188,7 +175,7 @@ def main(output_dir, mode):
     bf16 = mode.endswith("bf16-gc")
     sequence_parallel = mode.startswith("sp-")
     device = get_device_type()
-    if device not in ("cuda", "npu"):
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
         raise RuntimeError("This worker requires real accelerator execution; no CPU fallback is allowed.")
     set_device(int(os.environ["LOCAL_RANK"]))
     torch.set_num_threads(1)
@@ -263,10 +250,8 @@ def main(output_dir, mode):
             cpu_samples = [sample_inputs(False, requires_grad=False), sample_inputs(True, requires_grad=False)]
             cpu_targets = [torch.randn(1, prod(sample["img_shapes"][0][-1]), 8) for sample in cpu_samples]
             samples, targets = tree_to(cpu_samples, device), tree_to(cpu_targets, device)
-            # A BF16 model is not an elementwise FP32 reference: even upstream
-            # CPU BF16 exceeds that bound. The FP32 case checks upstream math;
-            # BF16 checks the default precision/GC against the same-precision
-            # singleton mesh, including FP32 master weights and updates.
+            # Check FP32 against the native CPU model. BF16 uses a same-precision
+            # singleton mesh to compare FP32 master weights and updates.
             models = (unsharded, sharded) if bf16 else (reference, unsharded, sharded)
             plain_parameters = dict(unsharded.named_parameters())
             for name, parameter in sharded.named_parameters():
@@ -332,7 +317,7 @@ def main(output_dir, mode):
                             "ranks": world_size,
                             "steps": 2,
                             "mode": mode,
-                            "upstream_cpu": "covered-by-fp32-case" if bf16 else "PASS",
+                            "native_cpu_fp32": "covered-by-fp32-case" if bf16 else "PASS",
                             "fsdp2": "PASS",
                             **({"sp_bf16_max_relative_l2": max_relative_l2} if bf16_sp else {}),
                         }

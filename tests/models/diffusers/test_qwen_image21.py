@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from math import prod
 
 import diffusers
@@ -23,14 +24,17 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match
 from tests.models.tiny_configs import tiny_qwen_image21_config
 from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.models import save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
     QwenImage21Transformer2DModel,
 )
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 OfficialTransformer = getattr(diffusers, "QwenImage21Transformer2DModel", None)
 requires_upstream = pytest.mark.skipif(
     OfficialTransformer is None, reason="Optional Diffusers 0.41 reference comparison"
@@ -183,6 +187,26 @@ def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, s
         expected = model(**sample, return_dict=False)[0]
         actual = reloaded(**sample, return_dict=False)[0]
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("shard_size", [8_192, 5_000_000_000], ids=["sharded", "single-file"])
+def test_trainer_export_converts_to_diffusers(tmp_path, shard_size):
+    model = QwenImage21Transformer2DModel(tiny_config()).to(torch.bfloat16)
+    export_dir = tmp_path / "hf_export"
+    save_model_weights(str(export_dir), model.state_dict(), shard_size=shard_size, model_assets=[model.config])
+    loaded = QwenImage21Transformer2DModel.from_pretrained(export_dir, dtype="auto", attn_implementation="sdpa")
+    component_dir = tmp_path / "transformer"
+    loaded.save_pretrained(component_dir)
+    # Released Diffusers configs omit VeOmni's ops selections.
+    config_file = component_dir / "config.json"
+    config = json.loads(config_file.read_text())
+    config.pop("ops_implementation")
+    config_file.write_text(json.dumps(config))
+    native = QwenImage21Transformer2DModel.from_pretrained(component_dir, dtype="auto")
+    torch.testing.assert_close(native.state_dict(), model.state_dict(), atol=0, rtol=0)
+    if OfficialTransformer is not None:
+        official = OfficialTransformer.from_pretrained(component_dir, torch_dtype=torch.bfloat16)
+        torch.testing.assert_close(official.state_dict(), model.state_dict(), atol=0, rtol=0)
 
 
 @requires_upstream

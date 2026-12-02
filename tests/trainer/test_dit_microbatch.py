@@ -163,9 +163,9 @@ def test_train_step_matches_equal_sample_adamw_update(monkeypatch, task, micro_b
     runtime.model_name = "base"
     runtime.model = model
     runtime.condition_model = condition
-    runtime.optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, foreach=False)
+    runtime.optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
     runtime.lr_scheduler = torch.optim.lr_scheduler.StepLR(runtime.optimizer, step_size=1, gamma=0.5)
-    reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01, foreach=False)
+    reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     gradients = []
 
     def clip():

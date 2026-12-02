@@ -51,8 +51,15 @@ from veomni.ops import VeomniOp
 from .configuration_qwen_image21_transformer import QWEN_IMAGE21_MODEL_FIELDS, QwenImage21Transformer2DConfig
 
 
-_SUPPORTED_ATTENTION = frozenset({"eager", "sdpa", "veomni_sdpa"})
+_SUPPORTED_ATTENTION = frozenset({"eager", "veomni_eager", "sdpa", "veomni_sdpa"})
 _LATENT_TOKENS_PER_IMAGE_SLOT = 4
+
+
+class _RotaryTable:
+    """Keep per-forward FP32 frequencies outside FSDP's input dtype conversion."""
+
+    def __init__(self, values: torch.Tensor):
+        self.values = values
 
 
 class QwenImage21Rope(nn.Module):
@@ -97,7 +104,7 @@ class QwenImage21Rope(nn.Module):
 
 def apply_rotary(hidden_states, frequencies):
     pairs = hidden_states.float().unflatten(-1, (-1, 2))
-    if hidden_states.device.type in ("cpu", "cuda"):
+    if hidden_states.is_cpu or hidden_states.is_cuda:
         rotated = torch.view_as_complex(pairs) * torch.view_as_complex(frequencies).unsqueeze(1)
         return torch.view_as_real(rotated).flatten(-2).to(hidden_states.dtype)
     real, imaginary = pairs.unbind(-1)
@@ -237,8 +244,9 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
         joint = slice_input_tensor(joint, dim=1, group=parallel.ulysses_group)
         if modulation_mask is not None:
             block_modulation_mask = slice_input_tensor(modulation_mask, dim=0, group=parallel.ulysses_group)
+    rotary_table = _RotaryTable(rotary)
     for block in model.transformer_blocks:
-        args = (joint, modulation, rotary, block_modulation_mask, segments, key_valid, length)
+        args = (joint, modulation, rotary_table, block_modulation_mask, segments, key_valid, length)
         if torch.is_grad_enabled() and model.gradient_checkpointing:
             joint = model._gradient_checkpointing_func(block, *args)
         else:
@@ -312,8 +320,8 @@ class QwenImage21Attention(nn.Module):
             query = gather_seq_scatter_heads(query, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
             key = gather_seq_scatter_heads(key, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
             value = gather_seq_scatter_heads(value, seq_dim=1, head_dim=2, group=parallel.ulysses_group)
-        query = apply_rotary(query, rotary)
-        key = apply_rotary(key, rotary)
+        query = apply_rotary(query, rotary.values)
+        key = apply_rotary(key, rotary.values)
         prefix_length = segments[-1][1] if segments else 0
         outputs = []
         for start, end, is_text in [*segments, (prefix_length, key.shape[1], False)]:
@@ -409,7 +417,8 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
     def _check_and_adjust_attn_implementation(self, attn_implementation, is_init_check=False, **kwargs):
         if attn_implementation not in _SUPPORTED_ATTENTION:
             raise ValueError(
-                f"Unsupported Qwen-Image 2.1 attention {attn_implementation!r}; choose eager, sdpa, or veomni_sdpa."
+                f"Unsupported Qwen-Image 2.1 attention {attn_implementation!r}. "
+                f"Supported implementations: {', '.join(sorted(_SUPPORTED_ATTENTION))}."
             )
         return attn_implementation
 

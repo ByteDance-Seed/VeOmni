@@ -48,6 +48,7 @@ from .device import (
     get_torch_device,
 )
 from .dist_utils import all_reduce
+from .flops_meter import get_flops_metadata_callback
 from .multisource_utils import parse_multisource_config
 from .seqlen_pos_transform_utils import valid_seqlens_from_cu_seqlens
 
@@ -131,41 +132,25 @@ def _compute_image_seqlens(
     return image_seqlens
 
 
-def _compute_wan_seqlens(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
-    if "latents" not in micro_batch:
-        return []
-    dit_latents_seqlens = []
-    for latents in micro_batch["latents"]:
-        latent_shape = latents.shape
-        if len(latent_shape) == 3:
-            B, seq_len, _C = latent_shape
-            dit_latents_seqlens.append(B * seq_len)
-            continue
-        if len(latent_shape) == 5:
-            B = latent_shape[0]
-        else:
-            B = 1
-        C, T, H, W = latent_shape[-4:]
-        T_out = int((T - 1) / 1 + 1)
-        H_out = int((H - 2) / 2 + 1)
-        W_out = int((W - 2) / 2 + 1)
-        seqlens = B * T_out * H_out * W_out
-        dit_latents_seqlens.append(seqlens)
-    return dit_latents_seqlens
+def _as_index_list(ds_idx: Any) -> List[int]:
+    """Normalize a batch's per-sample source indices to a plain ``list[int]``.
+
+    Three shapes reach this: a tensor (``PackingCollator`` concatenates per-sample
+    indices), a list (a collator that keeps them per sample), or a bare int (a
+    single-sample micro batch).
+    """
+    if isinstance(ds_idx, torch.Tensor):
+        return ds_idx.tolist()
+    if isinstance(ds_idx, list):
+        return [int(idx) for idx in ds_idx]
+    return [int(ds_idx)]
 
 
 def _get_multisource_ds_idx(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
     ds_idx = micro_batch.pop("ds_idx")
     micro_batch.pop("source_name", None)
     micro_batch.pop("cur_token_num", None)
-    if isinstance(ds_idx, torch.Tensor):
-        # packed micro batch (e.g. PackingCollator)
-        return ds_idx.tolist()
-    if isinstance(ds_idx, list):
-        # SeedOmniCollator gathers per-sample ds_idx into a list
-        return [int(idx) for idx in ds_idx]
-    # single-sample micro batch
-    return [int(ds_idx)]
+    return _as_index_list(ds_idx)
 
 
 def compute_device_memory_metrics() -> Dict[str, Any]:
@@ -247,6 +232,8 @@ class EnvironMeter:
         self.batch_seqlens = []
         self.batch_ds_idx = []
         self.images_seqlens = []
+        self._flops_metadata_callback = get_flops_metadata_callback(config)
+        self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True
 
@@ -301,8 +288,11 @@ class EnvironMeter:
                 self._record_token_stats(micro_batch)
                 if self.enable_multisource:
                     self.batch_ds_idx.extend(_get_multisource_ds_idx(micro_batch))
-        else:  # dit diffusers model
-            self.batch_seqlens.extend(_compute_wan_seqlens(micro_batch))
+        else:
+            seq_lens, model_metadata = self._flops_metadata_callback(micro_batch)
+            self.batch_seqlens.extend(seq_lens)
+            for name, values in model_metadata.items():
+                self._model_metadata.setdefault(name, []).extend(values)
 
     def _record_token_stats(self, batch):
         """Meter standard packed batches without changing existing data-cursor accounting.
@@ -387,6 +377,10 @@ class EnvironMeter:
                 self._warned_unsupported_lora_flops = True
         if freeze_vit is not None and self.supports_lora_flops:
             flops_kwargs["freeze_vit"] = freeze_vit
+        # Omit empty metadata for existing counters; metadata-aware estimators
+        # must accept an omitted argument for steps without model-specific data.
+        if self._model_metadata:
+            flops_kwargs["model_metadata"] = self._model_metadata
         flops_achieved, flops_promised = self.estimate_flops(
             self.batch_seqlens,
             delta_time,
@@ -477,6 +471,7 @@ class EnvironMeter:
         self.batch_seqlens = []
         self.batch_ds_idx = []
         self.images_seqlens = []
+        self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True
 
@@ -819,36 +814,68 @@ def make_list(item):
 
 
 class ProfilerWithMem:
-    """Thin wrapper that toggles CUDA-allocator tracing around profiler.step()"""
+    """Thin wrapper that records the CUDA-allocator history for the profiled steps.
+
+    The history captures a stack trace on every allocation, so it follows the
+    schedule rather than ``start()``: recorded from the first step, it costs
+    every step before ``start_step`` and fills the snapshot with them.
+    """
 
     def __init__(self, inner):
         self._p = inner
+        self._recording = False
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
 
     # delegate ctx-manager behaviour
     def __enter__(self):
-        return self._p.__enter__()
+        self._p.__enter__()
+        self._follow_schedule()
+        return self
 
     def __exit__(self, *a):
-        return self._p.__exit__(*a)
+        try:
+            return self._p.__exit__(*a)
+        finally:
+            self._set_recording(False)
+
+    def _set_recording(self, enabled: bool) -> None:
+        if enabled == self._recording:
+            return
+        memory = get_torch_device().memory
+        if enabled and get_device_type() == "cuda":
+            try:
+                # Keep stacks for live allocations; recording every free traceback
+                # can crash profiler-enabled training during activation recomputation.
+                memory._record_memory_history(enabled="all", context="state")
+            except TypeError:
+                memory._record_memory_history(enabled="all")
+        else:
+            memory._record_memory_history(enabled="all" if enabled else None)
+        self._recording = enabled
+
+    def _follow_schedule(self) -> None:
+        # The trace handler dumps the snapshot inside the step that ends the
+        # window, before this runs, so stopping here keeps the dumped history.
+        action = getattr(self._p, "current_action", None)
+        self._set_recording(action is None or action.name != "NONE")
 
     def start(self):
         out = self._p.start()
-        memory = get_torch_device().memory
-        if get_device_type() == "cuda":
-            # Keep stacks for live allocations; recording every free traceback
-            # can crash profiler-enabled training during activation recomputation.
-            memory._record_memory_history(context="state")
-        else:
-            memory._record_memory_history()
+        self._follow_schedule()
         return out
 
     def stop(self):
-        out = self._p.stop()
-        get_torch_device().memory._record_memory_history(enabled=None)  # step recording memory snapshot
-        return out
+        try:
+            return self._p.stop()
+        finally:
+            self._set_recording(False)
 
     def step(self, *a, **kw):
-        return self._p.step(*a, **kw)
+        out = self._p.step(*a, **kw)
+        self._follow_schedule()
+        return out
 
 
 def create_profiler(
@@ -900,8 +927,9 @@ def create_profiler(
             p.export_chrome_trace(trace_file)
         logger.info(f"Profiling result saved at {trace_file}.")
 
-        get_torch_device().memory._dump_snapshot(gpu_memory_file)
-        logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
+        if profile_memory:
+            get_torch_device().memory._dump_snapshot(gpu_memory_file)
+            logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
 
         if trace_dir.startswith("hdfs://"):
             copy(trace_file, trace_dir)

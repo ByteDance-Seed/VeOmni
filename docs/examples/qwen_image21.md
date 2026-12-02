@@ -183,11 +183,33 @@ Only load caches you produced or trust because the format serializes tensors wit
 - `max_sequence_length` in the condition config is an optional encoded-prompt
   limit. Exceeding it raises an error; it never truncates image slots. Generic
   `data.max_seq_len` does not resize images or truncate the DiT joint sequence.
-- Supported attention selections are `eager` and `sdpa` (`veomni_sdpa` alias).
+- Supported attention selections are `eager`, `veomni_eager`, `sdpa`, and `veomni_sdpa`.
   The training YAMLs use `veomni_sdpa`, which selects the same PyTorch SDPA
   computation. Eager materializes attention scores. NPU rotary uses real
   positional tables, avoiding complex NPU tensors.
 - Tensor batches must share a layout. List samples are processed separately.
+
+## Load a trained transformer
+
+With `train.checkpoint.save_hf_weights` enabled, the trainer writes the DiT in
+Hugging Face layout. The export contains `config.json` and `model.safetensors`
+or `model.safetensors.index.json` with its shards. VeOmni can load that directory
+directly. To use the trained DiT with the official Diffusers pipeline, export a
+Diffusers `transformer/` component in the VeOmni training environment first.
+
+```python
+from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
+    QwenImage21Transformer2DModel,
+)
+
+model = QwenImage21Transformer2DModel.from_pretrained(
+    "/path/to/checkpoint-step/hf_ckpt", dtype="auto", attn_implementation="sdpa"
+)
+model.save_pretrained("/path/to/converted/transformer")
+```
+
+The component uses Diffusers' `diffusion_pytorch_model` filenames. Load the VAE,
+processor and text encoder from the original base snapshot in the inference environment.
 
 ## Performance profiling
 
@@ -195,8 +217,10 @@ All three example YAMLs include a disabled `train.profile` section. Add
 `--train.profile.enable true` to the training command to collect steps `[5, 7)`
 (steps 5 and 6), with tensor shapes and memory statistics on rank 0. On Ascend,
 the framework uses `torch_npu.profiler`; no model-code changes are required.
-Traces are written under `output/qwen_image21_<stage>/profile`, where `<stage>`
-is `sft`, `embedding`, or `offline`. Run enough batches to reach step 7 so the
+The SFT and offline traces are written under `output/qwen_image21_sft/profile`
+and `output/qwen_image21_offline/profile`. Embedding writes its traces to
+`output/qwen_image21_embedding_run/profile` so the offline data loader reads
+only Parquet shards from `output/qwen_image21_embedding`. Run enough batches to reach step 7 so the
 collection can finish. Set `--train.profile.rank0_only false` for all-rank
 communication analysis; this increases overhead and output size. Profiling adds
 overhead, so measure final throughput separately with profiling disabled.
@@ -219,7 +243,8 @@ over two optimizer steps in FP32 and in BF16 with gradient checkpointing, using
 plain FSDP2 and Ulysses SP. The four-process CPU case compares Ulysses SP
 (`ulysses_size=2`, `dp_size=2`) against the unsharded model, with and without
 gradient checkpointing, including padding, weighted loss, parameter gradients,
-and updates. These Ulysses-only cases need a fresh run after removing CP support.
+and updates. The four-process CPU test passed with the native Gloo collectives.
+GPU and Ascend FSDP2 results for this revision require accelerator CI.
 
 An independent CPU comparison against the pinned DiffSynth implementation
 matched the BF16 condition features, clean and noisy latents, sampled time and

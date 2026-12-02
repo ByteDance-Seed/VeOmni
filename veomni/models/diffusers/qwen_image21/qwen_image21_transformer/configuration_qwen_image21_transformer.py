@@ -51,6 +51,8 @@ class QwenImage21Transformer2DConfig(VeOmniPretrainedConfig):
         self.eps = eps
         self.causal_condition = causal_condition
         super().__init__(**kwargs)
+        if self.ops_implementation.get("attn_implementation") is None:
+            self._attn_implementation = "sdpa"
         if patch_size != 1:
             raise ValueError("Qwen-Image 2.1 consumes unpatched latents; patch_size must be 1.")
         if len(axes_dims_rope) != 3 or any(dim <= 0 or dim % 2 for dim in axes_dims_rope):

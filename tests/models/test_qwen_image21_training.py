@@ -42,11 +42,12 @@ from transformers import (
 )
 
 from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec, runner_device_count
-from tests.models.diffusers.test_qwen_image21 import tiny_config, tiny_ops
+from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config, tiny_ops
+from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
 from veomni.data import build_data_transform, build_dataloader, build_dataset
 from veomni.distributed import parallel_state
-from veomni.models import build_foundation_model
+from veomni.models import build_foundation_model, save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition import modeling_qwen_image21_condition
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition import (
     QwenImage21ConditionModelConfig,
@@ -59,14 +60,29 @@ from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen
     QwenImage21Transformer2DModel,
 )
 from veomni.optim import build_optimizer
-from veomni.trainer.dit_trainer import DiTDataCollator, DiTTrainer, OfflineEmbeddingSaver
-from veomni.utils.device import get_device_type
+from veomni.trainer.dit_trainer import DiTDataCollator, DiTTrainer, OfflineEmbeddingSaver, VeOmniDiTArguments
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 ROOT = Path(__file__).resolve().parents[2]
 _TWO_RANKS = LaunchSpec(nproc=2)
 _SP_CPU = LaunchSpec(nproc=4, device="cpu")
 _CPU_LAUNCH = LaunchSpec(device="cpu")
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+@pytest.mark.parametrize(
+    ("name", "task"), [("sft", "online_training"), ("embedding", "offline_embedding"), ("offline", "offline_training")]
+)
+def test_example_configs_parse(monkeypatch, name, task):
+    path = ROOT / "configs" / "dit" / f"qwen_image21_{name}.yaml"
+    monkeypatch.setattr(sys, "argv", ["train_dit.py", str(path)])
+    args = parse_args(VeOmniDiTArguments)
+    assert args.train.training_task == task
+    if task == "offline_embedding":
+        shard_dir = Path(args.data.offline_embedding_save_dir)
+        assert not Path(args.train.profile.trace_dir).is_relative_to(shard_dir)
+        assert not Path(args.train.checkpoint.output_dir).is_relative_to(shard_dir)
 
 
 @pytest.fixture(scope="module")
@@ -361,6 +377,7 @@ def test_condition_rng_resume_requires_same_sp_group_size(snapshot):
         model.load_rng_state_dict({**state, "sp_size": 4})
 
 
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_legacy_condition_config_has_no_recipe_selector(tmp_path):
     config = QwenImage21ConditionModelConfig.from_pretrained(tmp_path, training_recipe="diffsynth")
     assert "training_recipe" not in config.to_dict()
@@ -380,6 +397,7 @@ class _Runtime:
 
 @pytest.mark.parametrize("edit", [False, True], ids=["text-to-image", "edit"])
 @pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_native_trainer_updates_only_dit_and_roundtrips(snapshot, tmp_path, edit, offline):
     batch = raw_batch(tmp_path, edit)
     condition = condition_model(snapshot, edit=edit)
@@ -416,7 +434,7 @@ def test_native_trainer_updates_only_dit_and_roundtrips(snapshot, tmp_path, edit
     with torch.no_grad():
         expected = model(**inputs).predictions[0]
     checkpoint = tmp_path / "transformer"
-    model.save_pretrained(checkpoint)
+    save_model_weights(str(checkpoint), model.state_dict(), save_dtype="float32", model_assets=[model.config])
     reloaded = build_foundation_model(
         str(checkpoint),
         weights_path=str(checkpoint),
@@ -426,6 +444,30 @@ def test_native_trainer_updates_only_dit_and_roundtrips(snapshot, tmp_path, edit
     ).eval()
     with torch.no_grad():
         actual = reloaded(**inputs).predictions[0]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_fsdp_bf16_block_input_cast_preserves_rotary(cpu_rank):
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    sample = sample_inputs(edit=True, requires_grad=False)
+    mesh = parallel_state.get_parallel_state().fsdp_mesh
+
+    def run(cast_block_inputs):
+        torch.manual_seed(427)
+        model = QwenImage21Transformer2DModel(tiny_config()).train()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, cast_forward_inputs=cast_block_inputs)
+        for block in model.transformer_blocks:
+            fully_shard(block, mesh=mesh, mp_policy=policy)
+        fully_shard(model, mesh=mesh, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
+        prediction = model(**sample, return_dict=False)[0].float()
+        prediction.square().mean().backward()
+        return prediction.detach(), model.transformer_blocks[0].attn.to_q.weight.grad.full_tensor()
+
+    expected = run(False)
+    actual = run(True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -470,7 +512,7 @@ def test_sp_cpu_predictions_gradients_and_updates(tmp_path):
 
 
 @pytest.mark.skipif(
-    get_device_type() not in ("cuda", "npu") or runner_device_count() < 2,
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or runner_device_count() < 2,
     reason="requires at least two accelerators for real FSDP2 gradient and update parity",
 )
 @pytest.mark.launch_plan(provider=lambda context: CasePlan.sequential(context.params["launch"]))
@@ -493,7 +535,7 @@ def test_accelerator_and_fsdp2_two_optimizer_steps(tmp_path, mode, launch):
         "ranks": launch.nproc,
         "steps": 2,
         "mode": mode,
-        "upstream_cpu": "covered-by-fp32-case" if mode.endswith("bf16-gc") else "PASS",
+        "native_cpu_fp32": "covered-by-fp32-case" if mode.endswith("bf16-gc") else "PASS",
         "fsdp2": "PASS",
     }
 
@@ -567,6 +609,7 @@ def reference_schedule(steps):
 
 
 @pytest.mark.parametrize("steps", [16, 1000])
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_diffsynth_training_schedule_and_weight(snapshot, steps):
     model = condition_model(snapshot, offline=True, steps=steps)
     reference, timesteps, weights = reference_schedule(steps)
@@ -598,6 +641,7 @@ def test_diffsynth_bf16_timestep_lookup_and_noisy_latents(snapshot, monkeypatch)
     assert_tree_equal(weight, weights[nearest])
 
 
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_diffsynth_weight_flows_from_condition_to_training(snapshot):
     condition = condition_model(snapshot)
     encoded = condition.get_condition(inputs=["a boat"], images=[[Image.new("RGBA", (32, 32))]])
