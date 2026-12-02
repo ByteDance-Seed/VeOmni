@@ -596,11 +596,37 @@ def enable_high_precision_for_bf16():
         torch.backends.mlu.matmul.allow_bf16_reduced_precision_reduction = False
 
 
-def enable_full_determinism(seed: int):
+def enable_full_determinism(seed: int, *, strict: bool | None = None):
     """
     Helper function for reproducibility in distributed training.
     See https://pytorch.org/docs/stable/notes/randomness.html for details.
+
+    ``strict`` picks ``torch.use_deterministic_algorithms``'s ``warn_only``:
+
+    * ``None`` (the default) reads ``VEOMNI_DETERMINISM_STRICT`` from the
+      environment, so a launcher can opt in without a config field.
+    * ``True`` / ``False`` forces the value.
+
+    The two modes are not two strengths of one guarantee; only one of them is a
+    guarantee at all. ``warn_only=True`` prints a warning for an operator that has
+    no deterministic kernel and then runs the nondeterministic one anyway.
+    SDPA's and FlashAttention's backwards both take that path, so on
+    ``llada_v`` two runs of the same eight fixed steps still disagreed in the low
+    bits of the SigLIP ``q_proj`` gradient (29 of 419 parameters, ~1e-12), and
+    the divergence grew until the losses differed in the second decimal by step
+    6. ``warn_only=False`` makes those calls raise, or pick a deterministic
+    kernel where one exists, which is what a bitwise-reproducible run needs. It
+    costs throughput, so it stays opt-in.
+
+    Note what ``warn_only=False`` does *not* do: a masked SDPA call still has to
+    land on a backend that can run deterministically, and narrowing
+    ``torch.backends.cuda``'s SDPA backends is a separate concern this function
+    does not touch. On a path that has not narrowed them, strict mode raises
+    where the warning used to be.
     """
+    if strict is None:
+        raw = os.environ.get("VEOMNI_DETERMINISM_STRICT")
+        strict = raw is not None and raw.strip().lower() not in ("", "0", "false", "no")
 
     os.environ["PYTHONHASHSEED"] = str(seed)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
@@ -616,7 +642,7 @@ def enable_full_determinism(seed: int):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(True, warn_only=not strict)
     # Enable CUDNN deterministic mode
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False

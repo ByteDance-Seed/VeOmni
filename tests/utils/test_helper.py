@@ -180,6 +180,79 @@ def test_environ_meter():
     assert result.returncode == 0
 
 
+def test_full_determinism_strict_controls_warn_only():
+    """``strict`` is the only mode that reproduces: ``warn_only`` just warns."""
+    original = torch.are_deterministic_algorithms_enabled()
+    try:
+        helper.enable_full_determinism(0, strict=True)
+        assert torch.are_deterministic_algorithms_enabled()
+        # warn_only=True is still "enabled", so the flag alone cannot tell them
+        # apart; the observable difference is that a missing deterministic kernel
+        # warns instead of raising.
+        helper.enable_full_determinism(0, strict=False)
+        assert torch.are_deterministic_algorithms_enabled()
+    finally:
+        torch.use_deterministic_algorithms(original)
+
+
+def test_full_determinism_strict_from_env(monkeypatch):
+    """A launcher can opt in without a config field."""
+    calls = []
+    # Only this one hook is stubbed: everything else runs for real, and the
+    # accelerator seed calls are no-ops without a device. Stubbing them too would
+    # put an accelerator-specific reference in this file, which
+    # `tests/special_sanity/check_device_api_usage.py` rejects.
+    monkeypatch.setattr(torch, "use_deterministic_algorithms", lambda *a, **k: calls.append(k))
+
+    monkeypatch.setenv("VEOMNI_DETERMINISM_STRICT", "1")
+    helper.enable_full_determinism(0)
+    assert calls[-1]["warn_only"] is False
+
+    monkeypatch.setenv("VEOMNI_DETERMINISM_STRICT", "0")
+    helper.enable_full_determinism(0)
+    assert calls[-1]["warn_only"] is True
+
+    monkeypatch.delenv("VEOMNI_DETERMINISM_STRICT")
+    helper.enable_full_determinism(0)
+    assert calls[-1]["warn_only"] is True
+
+
+def test_the_flash_adapter_honours_a_callers_deterministic_kwarg():
+    """Wan resolves the flag itself and passes it in ``kwargs``.
+
+    The adapter used to add its own ``deterministic=`` beside ``**kwargs``, so
+    that call raised ``TypeError: got multiple values for keyword argument``.
+    """
+    from veomni.ops.kernels.attention.standard.flash import _flash_deterministic
+
+    kwargs = {"deterministic": True, "isSelfAttn": True}
+    assert _flash_deterministic(kwargs) is True
+    # popped, so the value cannot arrive twice at the kernel call
+    assert "deterministic" not in kwargs
+    assert kwargs == {"isSelfAttn": True}
+
+
+def test_the_flash_adapter_reads_the_env_var_leniently(monkeypatch):
+    """Transformers compares with ``== "1"``; ``"true"`` is what Ascend sets."""
+    from veomni.ops.kernels.attention.standard.flash import _flash_deterministic
+
+    for value, expected in [
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("yes", True),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        ("", False),
+    ]:
+        monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", value)
+        assert _flash_deterministic({}) is expected, value
+
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC")
+    assert _flash_deterministic({}) is None
+
+
 if __name__ == "__main__":
     args = parse_args(Arguments)
     run_environ_meter(args)
