@@ -53,12 +53,23 @@ class QwenImage21Transformer2DConfig(VeOmniPretrainedConfig):
         super().__init__(**kwargs)
         if self.ops_implementation.get("attn_implementation") is None:
             self._attn_implementation = "sdpa"
-        if patch_size != 1:
+        self.validate_model_fields()
+
+    def validate_model_fields(self):
+        if self.patch_size != 1:
             raise ValueError("Qwen-Image 2.1 consumes unpatched latents; patch_size must be 1.")
-        if len(axes_dims_rope) != 3 or any(dim <= 0 or dim % 2 for dim in axes_dims_rope):
+        if len(self.axes_dims_rope) != 3 or any(dim <= 0 or dim % 2 for dim in self.axes_dims_rope):
             raise ValueError("axes_dims_rope must contain three positive even dimensions.")
-        if sum(axes_dims_rope) != attention_head_dim:
+        if sum(self.axes_dims_rope) != self.attention_head_dim:
             raise ValueError("axes_dims_rope must sum to attention_head_dim.")
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        config_dict = dict(config_dict)
+        for key in QWEN_IMAGE21_MODEL_FIELDS:
+            if key in kwargs:
+                config_dict[key] = kwargs.pop(key)
+        return super().from_dict(config_dict, **kwargs)
 
     def to_diffuser_dict(self):
         return {key: getattr(self, key) for key in QWEN_IMAGE21_MODEL_FIELDS}

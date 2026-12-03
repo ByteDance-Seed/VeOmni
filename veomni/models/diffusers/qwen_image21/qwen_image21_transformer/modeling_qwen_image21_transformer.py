@@ -553,6 +553,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         elif isinstance(config, cls.config_class):
             config = copy.deepcopy(config)
             config.update(overrides)
+            config.validate_model_fields()
             config._apply_ops_overrides(ops_implementation=ops, attn_implementation=attention)
         else:
             raise TypeError("config must be a QwenImage21Transformer2DConfig or a mapping.")
@@ -584,6 +585,9 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             for key in ("device_map", "max_memory", "offload_folder", "offload_buffers")
             if key in kwargs
         }
+        dtype = kwargs.pop("dtype", kwargs.pop("torch_dtype", None))
+        if dtype is not None and dtype != "auto":
+            kwargs["torch_dtype"] = getattr(torch, dtype) if isinstance(dtype, str) else dtype
         loaded = Checkpoint.from_pretrained(path, **config.to_diffuser_dict(), **kwargs)
         source = loaded[0] if isinstance(loaded, tuple) else loaded
         model = super().from_pretrained(

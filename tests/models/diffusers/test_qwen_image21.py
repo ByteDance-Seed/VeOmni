@@ -187,6 +187,18 @@ def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, s
         expected = model(**sample, return_dict=False)[0]
         actual = reloaded(**sample, return_dict=False)[0]
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    cast = QwenImage21Transformer2DModel.from_pretrained(tmp_path, dtype=torch.bfloat16, **load_options)
+    for name, param in cast.named_parameters():
+        torch.testing.assert_close(param, model.get_parameter(name).to(torch.bfloat16), atol=0, rtol=0)
+
+
+def test_all_checkpoint_config_inputs_validate_patch_size(tmp_path):
+    model = QwenImage21Transformer2DModel(tiny_config())
+    model.save_pretrained(tmp_path)
+    for config in (None, model.config.to_dict(), model.config):
+        with pytest.raises(ValueError, match="patch_size must be 1"):
+            QwenImage21Transformer2DModel.from_pretrained(tmp_path, config=config, patch_size=2)
+    assert model.config.patch_size == 1
 
 
 @pytest.mark.parametrize("shard_size", [8_192, 5_000_000_000], ids=["sharded", "single-file"])
