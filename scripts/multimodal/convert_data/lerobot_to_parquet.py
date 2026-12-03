@@ -12,9 +12,24 @@ import torch
 from torchvision.transforms.functional import to_pil_image
 
 
-def _encode_camera(frame: torch.Tensor) -> bytes:
+def _validate_rgb_camera(key: str, feature: dict) -> None:
+    shape = feature["shape"]
+    names = feature.get("names") or ()
+    info = feature.get("info") or {}
+    channel_axis = 0 if names and names[0] in ("channel", "channels") else -1
+    is_depth = info.get("video.is_depth_map") or info.get("is_depth_map")
+    if len(shape) != 3 or shape[channel_axis] != 3 or info.get("video.channels", 3) != 3 or is_depth:
+        raise ValueError(
+            f"Camera {key!r} has unsupported metadata (shape={tuple(shape)}, depth={bool(is_depth)}). "
+            "The exporter supports only three-channel RGB cameras."
+        )
+
+
+def _encode_camera(key: str, frame: torch.Tensor) -> bytes:
     if frame.ndim != 3 or frame.shape[0] != 3:
-        raise ValueError(f"Expected a single CHW RGB frame, got shape {tuple(frame.shape)}.")
+        raise ValueError(
+            f"Camera {key!r} returned shape {tuple(frame.shape)}. The exporter supports only three-channel RGB cameras."
+        )
     if frame.is_floating_point():
         frame = frame.mul(255).round().to(torch.uint8)
     with BytesIO() as buffer:
@@ -29,13 +44,16 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
     if not len(dataset):
         raise ValueError("No frames found in the selected episodes.")
 
+    features = dataset.meta.features
     camera_keys = dataset.meta.camera_keys
-    vector_keys = ("observation.state", "action")
-    missing_features = set(vector_keys) - dataset.meta.features.keys()
-    if missing_features or not camera_keys:
-        raise ValueError(
-            f"Expected RGB cameras, state, and actions. Missing numeric features: {sorted(missing_features)}"
-        )
+    required_vectors = ("observation.state", "action")
+    missing_features = set(required_vectors) - features.keys()
+    if missing_features:
+        raise ValueError(f"Missing required features: {sorted(missing_features)}.")
+    if not camera_keys:
+        raise ValueError("Expected at least one three-channel RGB camera.")
+    for key in camera_keys:
+        _validate_rgb_camera(key, features[key])
 
     scalar_fields = [
         ("index", pa.int64()),
@@ -43,6 +61,13 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
         ("frame_index", pa.int64()),
         ("timestamp", pa.float32()),
     ]
+    reserved_keys = {key for key, _ in scalar_fields} | set(required_vectors)
+    extra_vectors = tuple(
+        key
+        for key, feature in features.items()
+        if key not in reserved_keys and feature["dtype"] == "float32" and len(feature["shape"]) == 1
+    )
+    vector_keys = (*required_vectors, *extra_vectors)
     vector_fields = [(key, pa.list_(pa.float32())) for key in vector_keys]
     camera_fields = [(key, pa.binary()) for key in camera_keys]
     schema = pa.schema([("task", pa.string()), *scalar_fields, *vector_fields, *camera_fields])
@@ -51,13 +76,14 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
         for index in range(len(dataset)):
             sample = dataset[index]
             row = {key: sample[key].tolist() for key, _ in scalar_fields}
-            # LeRobot returns shape-(1,) state and action features as scalar tensors.
+            # LeRobot returns features of shape (1,) as scalar tensors.
             row.update({key: torch.atleast_1d(sample[key]).tolist() for key in vector_keys})
             row["task"] = sample["task"]
-            row.update({key: _encode_camera(sample[key]) for key in camera_keys})
+            row.update({key: _encode_camera(key, sample[key]) for key in camera_keys})
             yield row
 
     frames = rows()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete file so the loader cannot pick up a partial export.
     with TemporaryDirectory(dir=output_path.parent, prefix=".lerobot-") as tmp_dir:
         tmp_path = Path(tmp_dir) / output_path.name

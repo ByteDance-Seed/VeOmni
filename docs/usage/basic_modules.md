@@ -142,11 +142,15 @@ python scripts/multimodal/convert_data/lerobot_to_parquet.py \
 ```
 
 Pass `--root` to use an existing local dataset. The `--revision` option
-selects the Hub revision for downloads. Each row contains the
-original frame, episode and global indices, the timestamp in seconds,
-the task string, `observation.state`, `action`, and one PNG byte column per
-RGB camera using the original camera key. Exporting individual camera
-frames uses more disk space than the source MP4 files.
+selects the Hub revision for downloads. The converter creates missing output directories.
+
+Each row contains the original frame, episode and global indices, the timestamp
+in seconds, the task string, `observation.state`, `action`, and any additional
+one-dimensional `float32` features declared in LeRobot metadata. Numeric vectors
+with one component are stored as one-element lists. Each camera keeps its original
+key and is stored as PNG bytes. The converter supports three-channel RGB cameras
+and rejects datasets containing depth or grayscale streams before decoding frames.
+Exporting individual camera frames uses more disk space than the source MP4 files.
 
 In the VeOmni environment, read the file with the existing builder:
 

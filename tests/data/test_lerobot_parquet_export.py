@@ -16,19 +16,44 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 class _RobotEpisode:
     meta = SimpleNamespace(
-        features={"observation.state": {}, "action": {}},
+        features={
+            "observation.state": {"dtype": "float32", "shape": (2,)},
+            "observation.joint_vel": {"dtype": "float32", "shape": (3,)},
+            "observation.eef_pos": {"dtype": "float32", "shape": (1,)},
+            "action": {"dtype": "float32", "shape": (2,)},
+            "timestamp": {"dtype": "float32", "shape": (1,)},
+            "observation.images.front": {
+                "dtype": "image",
+                "shape": (2, 4, 3),
+                "names": ["height", "width", "channels"],
+            },
+            "observation.images.wrist": {
+                "dtype": "video",
+                "shape": (3, 2, 4),
+                "names": ["channel", "height", "width"],
+            },
+        },
         camera_keys=["observation.images.front", "observation.images.wrist"],
     )
 
     def __init__(self, single_component):
         self.single_component = single_component
+        if single_component:
+            self.meta = SimpleNamespace(
+                features={
+                    **self.meta.features,
+                    "observation.state": {"dtype": "float32", "shape": (1,)},
+                    "action": {"dtype": "float32", "shape": (1,)},
+                },
+                camera_keys=self.meta.camera_keys,
+            )
 
     def __len__(self):
         return 65
 
     def __getitem__(self, index):
-        front = torch.full((3, 2, 3), index / 255, dtype=torch.float32)
-        wrist = torch.full((3, 2, 3), (200 - index) / 255, dtype=torch.float32)
+        front = torch.full((3, 2, 4), index / 255, dtype=torch.float32)
+        wrist = torch.full((3, 2, 4), (200 - index) / 255, dtype=torch.float32)
         state = torch.tensor([0.5, index], dtype=torch.float32)
         action = torch.tensor([-index, 0.25], dtype=torch.float32)
         if self.single_component:
@@ -42,6 +67,8 @@ class _RobotEpisode:
             "timestamp": torch.tensor(index / 20, dtype=torch.float32),
             "task": "Pick up the cube",
             "observation.state": state,
+            "observation.joint_vel": torch.tensor([index, -index, 0.5], dtype=torch.float32),
+            "observation.eef_pos": torch.tensor(index * 0.5, dtype=torch.float32),
             "action": action,
             "observation.images.front": front,
             "observation.images.wrist": wrist,
@@ -51,7 +78,7 @@ class _RobotEpisode:
 @pytest.mark.parametrize("single_component", [False, True], ids=["multi-component", "single-component"])
 def test_exported_lerobot_episode_loads_through_veomni(tmp_path, single_component):
     source = _RobotEpisode(single_component)
-    output = tmp_path / "episode.parquet"
+    output = tmp_path / "new" / "nested" / "episode.parquet"
     export_lerobot_dataset(source, output)
 
     dataset = build_dataset("mapping", train_path=str(output))
@@ -66,6 +93,32 @@ def test_exported_lerobot_episode_loads_through_veomni(tmp_path, single_componen
         for key in ("observation.state", "action"):
             value = expected[key].tolist()
             assert row[key] == ([value] if single_component else value)
+        assert row["observation.joint_vel"] == expected["observation.joint_vel"].tolist()
+        assert row["observation.eef_pos"] == [expected["observation.eef_pos"].item()]
         for key in source.meta.camera_keys:
             with Image.open(BytesIO(row[key])) as image:
                 torch.testing.assert_close(pil_to_tensor(image), expected[key].mul(255).round().to(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("shape", "names", "info"),
+    [
+        ((8, 8, 1), ["height", "width", "channels"], {}),
+        ((1, 8, 8), ["channels", "height", "width"], {}),
+        ((8, 8, 3), ["height", "width", "channels"], {"video.is_depth_map": True}),
+    ],
+    ids=["grayscale", "channel-first", "depth"],
+)
+def test_non_rgb_camera_fails_before_reading_frames(tmp_path, shape, names, info):
+    class MixedEpisode(_RobotEpisode):
+        def __getitem__(self, index):
+            pytest.fail("Camera metadata must be checked before reading frames")
+
+    source = MixedEpisode(single_component=False)
+    key = "observation.images.unsupported"
+    source.meta = SimpleNamespace(
+        features={**source.meta.features, key: {"dtype": "video", "shape": shape, "names": names, "info": info}},
+        camera_keys=[*source.meta.camera_keys, key],
+    )
+    with pytest.raises(ValueError, match=r"observation\.images\.unsupported.*only three-channel RGB"):
+        export_lerobot_dataset(source, tmp_path / "episode.parquet")
