@@ -12,18 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA as a single SeedOmni module.
-
-The mask predictor supervises itself in place, so the graph is one node deep and
-the module needs no sibling to hand anything to. ``model_type`` is
-``llada_omni`` rather than ``llada`` so the composed-model registries stay
-disjoint from the vendored ``veomni.models.transformers.llada`` entries.
-
-This family currently covers LLaDA only -- the dense 8B mask predictor. The
-``llada_moe`` / ``llada_v`` / ``llada2_uni`` variants each need their own module
-shape (expert routing, a vision tower, an image tokenizer) and are not part of
-this slice.
-"""
+"""LLaDA SeedOmni modules (``llada_text_encoder`` + ``llada_llm``)."""
 
 from .. import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
@@ -31,38 +20,53 @@ from .. import (
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
+from . import hf_layout  # noqa: F401 - register LLADA_HF_LAYOUT at import time
 
 
-@OMNI_CONFIG_REGISTRY.register("llada_omni")
-def register_llada_omni_config():
-    from .configuration import LladaOmniConfig
+@OMNI_CONFIG_REGISTRY.register("llada_text_encoder")
+def _register_llada_text_encoder_config():
+    from .text_encoder.configuration import LladaTextEncoderConfig
 
-    return LladaOmniConfig
-
-
-@OMNI_MODEL_REGISTRY.register("llada_omni")
-def register_llada_omni_modeling():
-    from .modeling import LladaOmni
-
-    return LladaOmni
+    return LladaTextEncoderConfig
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_omni")
-def register_llada_omni_accelerated_model():
-    from .accelerated import LladaOmniAccelerated
+@OMNI_MODEL_REGISTRY.register("llada_text_encoder")
+def _register_llada_text_encoder_model():
+    from .text_encoder.modeling import LladaTextEncoder
 
-    return LladaOmniAccelerated
-
-
-@OMNI_PROCESSOR_REGISTRY.register("llada_omni")
-def register_llada_omni_processor():
-    from .processing import LladaOmniPreprocessor
-
-    return LladaOmniPreprocessor
+    return LladaTextEncoder
 
 
-# Side-effect only: register the HF layout so `OmniModel.from_pretrained` (and the
-# trainer/inferencer that go through it) can read a `LLaDA-8B-Instruct-veomni`
-# checkpoint in place. Imported last so the layout module's own imports of
-# `.configuration` resolve against an already-populated package.
-from . import hf_layout  # noqa: F401  E402
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_text_encoder")
+def _register_llada_text_encoder_accelerated():
+    from .text_encoder.accelerated import LladaTextEncoderAccelerated
+
+    return LladaTextEncoderAccelerated
+
+
+@OMNI_PROCESSOR_REGISTRY.register("llada_text_encoder")
+def _register_llada_text_encoder_processor():
+    from .text_encoder.processing import LladaTextEncoderPreprocessor
+
+    return LladaTextEncoderPreprocessor
+
+
+@OMNI_CONFIG_REGISTRY.register("llada_llm")
+def _register_llada_llm_config():
+    from .llm.configuration import LladaLlmConfig
+
+    return LladaLlmConfig
+
+
+@OMNI_MODEL_REGISTRY.register("llada_llm")
+def _register_llada_llm_model():
+    from .llm.modeling import LladaLlm
+
+    return LladaLlm
+
+
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_llm")
+def _register_llada_llm_accelerated():
+    from .llm.accelerated import LladaLlmAccelerated
+
+    return LladaLlmAccelerated

@@ -1,13 +1,9 @@
 # Per-module training overrides for LLaDA-V (SeedOmni).
 #
-# Two modules: `llada_v_vision` owns the SigLIP tower and the projector; it
-# stays on sdpa because Ulysses would all-to-all the patch sequence every rank
-# holds whole, and it needs no gradient checkpointing (26 blocks, one forward per
-# step). `llada_v_omni` owns the 32-layer mask predictor and keeps
-# gradient checkpointing and flash_attention_2 on.
-#
-# Deep-merged onto the launcher's `model.*` block, so only what differs is
-# restated here.
+# Three modules split across the upstream checkpoint via `LLADA_V_HF_LAYOUT`:
+#   llada_v_vision       (SigLIP tower + mlp2x_gelu projector + image_newline)
+#   llada_v_text_encoder (embed_tokens + lm_head + tokenizer + image_processor)
+#   llada_v_llm          (bidirectional LLaDA-8B decoder layers + final norm)
 llada_v_vision:
   model_path: llada_v_vision
   ops_implementation:
@@ -16,10 +12,17 @@ llada_v_vision:
     gradient_checkpointing:
       enable: false
 
-llada_v_omni:
-  model_path: llada_v_omni
+llada_v_text_encoder:
+  model_path: llada_v_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+llada_v_llm:
+  model_path: llada_v_llm
   ops_implementation:
     attn_implementation: flash_attention_2
   accelerator:
     gradient_checkpointing:
       enable: true
+      enable_reentrant: false

@@ -1,9 +1,10 @@
-"""Unit tests for the two-module LLaDA-V Omni family (`llada_v_vision` + `llada_v_omni`).
+"""Unit tests for the three-module LLaDA-V Omni family (``llada_v_vision`` + ``llada_v_text_encoder`` + ``llada_v_llm``).
 
-The packing, sample counting and step-mean declaration are inherited from the
-dense module and covered by
-``tests/seed_omni/modules/llada/test_llada_omni_batching.py``. What is specific to
-this family is the image handoff between ``llada_v_vision`` and ``llada_v_omni``:
+The text packing, sample counting, and step-mean declaration are inherited from
+``llada_text_encoder`` and covered by
+``tests/seed_omni/modules/llada/test_llada_omni_batching.py``. What is specific
+to this family is the image handoff across ``llada_v_vision``,
+``llada_v_text_encoder``, and ``llada_v_llm``:
 
 * the carrier holds pixels as a ``(C, H, W)`` uint8 tensor while the shared
   transform speaks PIL;
@@ -11,25 +12,30 @@ this family is the image handoff between ``llada_v_vision`` and ``llada_v_omni``
   carrier — including multi-image samples — or runs a zero tile and emits
   ``_vision_dummy_anchor`` when a micro-batch has no image so FSDP
   forward/backward collectives stay symmetric;
-* ``llada_v_omni`` concatenates per-sample ``image_embeds`` along row dim 0,
-  packs ``image_mask`` across mixed batches, and forwards ``vision_dummy_anchor``
-  on image-free batches.
+* ``llada_v_llm.forward_pre`` runs after both ``llada_v_vision`` and
+  ``llada_v_text_encoder.encode``, concatenates per-sample ``image_embeds``
+  along row dim 0, packs ``image_mask`` across mixed batches, and forwards
+  ``vision_dummy_anchor`` on image-free batches.
 """
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.modules.llada_v.accelerated.accelerated import (
-    LladaVOmniAccelerated,
-    TrainingMixin,
+from veomni.models.seed_omni.modules.llada_v.llm.accelerated.accelerated import (
+    LladaVLlmAccelerated,
 )
-from veomni.models.seed_omni.modules.llada_v.configuration import LladaVOmniConfig
-from veomni.models.seed_omni.modules.llada_v.processing import _to_pil
+from veomni.models.seed_omni.modules.llada_v.llm.accelerated.accelerated import (
+    TrainingMixin as LlmTrainingMixin,
+)
+from veomni.models.seed_omni.modules.llada_v.llm.configuration import LladaVLlmConfig
+from veomni.models.seed_omni.modules.llada_v.text_encoder.accelerated.accelerated import (
+    LladaVTextEncoderAccelerated,
+)
+from veomni.models.seed_omni.modules.llada_v.text_encoder.configuration import LladaVTextEncoderConfig
+from veomni.models.seed_omni.modules.llada_v.text_encoder.processing import _to_pil
 from veomni.models.seed_omni.modules.llada_v.vision.accelerated.accelerated import (
     LladaVVisionAccelerated,
 )
@@ -42,7 +48,7 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _text_item(length: int, image_seq_len: int = 0, hidden: int = 8) -> ConversationItem:
-    """One processed carrier item, matching what ``LladaVOmniPreprocessor`` emits."""
+    """One processed carrier item, matching what ``LladaVTextEncoderPreprocessor`` emits."""
     value = {
         "input_ids": torch.arange(length),
         "attention_mask": torch.ones(length, dtype=torch.long),
@@ -57,13 +63,6 @@ def _text_item(length: int, image_seq_len: int = 0, hidden: int = 8) -> Conversa
         mask[:image_seq_len] = True
         value["image_mask"] = mask
     return ConversationItem(type="text", value=value, role="assistant", meta={})
-
-
-def _module() -> TrainingMixin:
-    module = TrainingMixin()
-    module.config = SimpleNamespace(pad_token_id=0, router_aux_loss_coef=0.0)
-    module.get_input_embeddings = lambda: SimpleNamespace(weight=torch.zeros(1))
-    return module
 
 
 def _toy_vision_config() -> LladaVVisionConfig:
@@ -89,57 +88,56 @@ def _toy_vision() -> LladaVVision:
 
 
 def test_the_carrier_tensor_becomes_the_pil_image_the_transform_reads():
-    """`fetch_images` keeps pixels as uint8 to make the worker's IPC cheap, while
-    `process_llada_v_example` speaks PIL."""
     pil = _to_pil(torch.zeros(3, 5, 7, dtype=torch.uint8))
-
     assert pil.mode == "RGB"
-    assert pil.size == (7, 5)  # (W, H) after the (C, H, W) -> (H, W, C) move
+    assert pil.size == (7, 5)
 
 
 def test_a_payload_the_transform_already_accepts_passes_through():
-    """A carrier built by a different preprocessor may still hold a path."""
     assert _to_pil("some/path.png") == "some/path.png"
 
 
 def test_the_image_embeds_of_a_micro_batch_are_concatenated_not_stacked():
-    """`image_embeds` is `[rows, hidden]` for the whole micro-batch."""
-    batch = _module().batch_pre(conversation_list=[[_text_item(6, image_seq_len=4, hidden=8)]])
+    llm_mixin = LlmTrainingMixin()
+    batch = llm_mixin.forward_pre(
+        conversation_list=[[_text_item(6, image_seq_len=4, hidden=8)]],
+        inputs_embeds=torch.zeros(1, 6, 8),
+    )
 
     assert batch["image_embeds"].shape == (4, 8)
-    assert batch["image_mask"].shape == batch["input_ids"].shape
+    assert batch["image_mask"].shape == (1, 6)
     assert bool(batch["image_mask"].any())
 
 
 def test_a_mixed_batch_keeps_every_sample_s_image_mask():
-    """Samples are laid end to end, so one that carries an image and one that does
-    not must still produce a mask matching the packed row."""
-    batch = _module().batch_pre(conversation_list=[[_text_item(6, image_seq_len=4, hidden=8)], [_text_item(5)]])
+    llm_mixin = LlmTrainingMixin()
+    batch = llm_mixin.forward_pre(
+        conversation_list=[[_text_item(6, image_seq_len=4, hidden=8)], [_text_item(5)]],
+        inputs_embeds=torch.zeros(1, 11, 8),
+    )
 
-    assert batch["input_ids"].shape == (1, 11)
     assert batch["image_mask"].shape == (1, 11)
     assert int(batch["image_mask"].sum()) == 4
     assert batch["image_embeds"].shape == (4, 8)
 
 
 def test_a_batch_without_images_omits_image_keys_and_forwards_dummy_anchor():
-    """An image-free batch omits `image_embeds` / `image_mask` and forwards any
-    `_vision_dummy_anchor` emitted by `llada_v_vision`."""
+    llm_mixin = LlmTrainingMixin()
     anchor = torch.tensor(0.0, requires_grad=True)
-    batch = _module().batch_pre(conversation_list=[[_text_item(5)]], _vision_dummy_anchor=anchor)
+    batch = llm_mixin.forward_pre(
+        conversation_list=[[_text_item(5)]],
+        inputs_embeds=torch.zeros(1, 5, 8),
+        _vision_dummy_anchor=anchor,
+    )
 
     assert "image_embeds" not in batch
     assert "image_mask" not in batch
     assert batch["vision_dummy_anchor"] is anchor
-    assert batch["input_ids"].shape == (1, 5)
 
 
 def test_vision_module_forward_and_dummy_tile():
-    """`LladaVVision.forward` encodes real pixels and handles image-free dummy tiles
-    without breaking the autograd graph or preloading FlashAttention on CPU."""
     vision = _toy_vision()
     assert vision.config._attn_implementation == "sdpa"
-    # 8x8 image with patch_size=4 -> 2x2 grid + 1 newline per row = 2 * 3 = 6 rows.
     assert vision.image_seq_len == 6
 
     out = vision(pixel_values=torch.randn(2, 3, 8, 8))
@@ -152,7 +150,6 @@ def test_vision_module_forward_and_dummy_tile():
 
 
 def test_vision_module_generate_writes_image_embeds_onto_carrier():
-    """FSM `prompt_encode` step projects carrier `pixel_values` into `image_embeds`."""
     vision = _toy_vision().eval()
     item = _text_item(10, image_seq_len=0)
     item.value["pixel_values"] = torch.randn(1, 3, 8, 8)
@@ -163,10 +160,10 @@ def test_vision_module_generate_writes_image_embeds_onto_carrier():
 
 
 def test_vision_hooks_slice_multi_image_samples_by_per_sample_image_count():
-    """Multi-image samples carry `pixel_values` of shape `[n_i, 3, H, W]` with `n_i > 1`;
-    `forward_post` must slice `n_i * image_seq_len` rows back onto each sample."""
     vision = LladaVVisionAccelerated(_toy_vision_config())
     assert vision.emits_loss is False
+    assert LladaVLlmAccelerated.emits_loss is False
+    assert LladaVTextEncoderAccelerated.loss_is_step_mean is True
 
     item_two = _text_item(20, image_seq_len=0)
     item_two.value["pixel_values"] = torch.randn(2, 3, 8, 8)
@@ -184,8 +181,6 @@ def test_vision_hooks_slice_multi_image_samples_by_per_sample_image_count():
 
 
 def test_vision_meta_init_initializes_projector_and_zeroes_newline():
-    """Meta materialization + `init_weights()` must leave every parameter finite,
-    including `mm_projector` weights/biases and zeroed `image_newline`."""
     with torch.device("meta"):
         vision = _toy_vision()
     vision.to_empty(device="cpu")
@@ -202,7 +197,6 @@ def test_vision_meta_init_initializes_projector_and_zeroes_newline():
 
 
 def test_vision_validate_checkpoint_missing_parameters():
-    """Missing non-LoRA keys fail loudly; LoRA adapter keys are ignored."""
     vision = _toy_vision()
     vision._validate_checkpoint_missing_parameters(set())
     vision._validate_checkpoint_missing_parameters({"mm_projector.0.lora_A.weight"})
@@ -210,33 +204,51 @@ def test_vision_validate_checkpoint_missing_parameters():
         vision._validate_checkpoint_missing_parameters({"image_newline"})
 
 
-def _toy_backbone() -> LladaVOmniAccelerated:
-    cfg = LladaVOmniConfig(
-        vocab_size=32,
-        hidden_size=12,
-        intermediate_size=24,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=6,
-        max_position_embeddings=32,
-        mask_token_id=31,
-        eos_token_id=3,
-        pad_token_id=1,
-        mm_hidden_size=16,
-        mm_vision_select_layer=-1,
-        vision_config=_toy_vision_config().vision_config,
+def _toy_text_encoder_and_llm() -> tuple[LladaVTextEncoderAccelerated, LladaVLlmAccelerated]:
+    text_enc = LladaVTextEncoderAccelerated(
+        LladaVTextEncoderConfig(
+            vocab_size=32,
+            hidden_size=12,
+            tie_word_embeddings=False,
+            pad_token_id=1,
+            mask_token_id=31,
+            image_seq_len=6,
+        )
     )
-    cfg._attn_implementation = "eager"
-    return LladaVOmniAccelerated(cfg)
+    llm_cfg = LladaVLlmConfig(
+        text_config={
+            "vocab_size": 32,
+            "hidden_size": 12,
+            "intermediate_size": 24,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 6,
+            "max_position_embeddings": 32,
+            "mask_token_id": 31,
+            "eos_token_id": 3,
+            "pad_token_id": 1,
+            "mm_hidden_size": 16,
+            "mm_vision_select_layer": -1,
+            "vision_config": _toy_vision_config().vision_config,
+        },
+        attn_implementation="eager",
+    )
+    llm = LladaVLlmAccelerated(llm_cfg)
+    return text_enc, llm
 
 
 @pytest.mark.parametrize("with_image", [True, False])
-def test_two_module_training_forward_backward_reaches_vision_parameters(with_image: bool):
+def test_three_module_training_forward_backward_reaches_vision_and_text_parameters(with_image: bool, monkeypatch):
     """Both image-bearing and image-free micro-batches propagate finite gradients
-    from `llada_v_omni` back through `llada_v_vision`."""
+    from ``llada_v_text_encoder.decode`` back through ``llada_v_llm``,
+    ``llada_v_text_encoder.encode``, and ``llada_v_vision``."""
+    from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import accelerated as llada_te_acc
+
+    monkeypatch.setattr(llada_te_acc, "dllm_mean_global_loss", lambda loss, n, **_kw: loss / max(n, 1))
+
     vision = LladaVVisionAccelerated(_toy_vision_config())
-    backbone = _toy_backbone()
+    text_enc, llm = _toy_text_encoder_and_llm()
     img_len = vision.image_seq_len
 
     length = img_len + 4
@@ -260,18 +272,34 @@ def test_two_module_training_forward_backward_reaches_vision_parameters(with_ima
         value["image_mask"] = mask
     conv = [[ConversationItem(type="text", value=value, role="assistant", meta={})]]
 
-    backbone.on_micro_batches_ready([{"conversation_list": conv}])
+    text_enc.on_micro_batches_ready([{"conversation_list": conv}])
 
+    # 1. llada_v_vision
     vis_pre = vision.forward_pre(conversation_list=conv)
     vis_out = vision(**vis_pre)
     vis_post = vision.forward_post(**vis_out)
 
-    bb_pre = backbone.batch_pre(conversation_list=conv, **vis_post)
-    bb_out = backbone(**bb_pre)
-    loss = bb_out["_loss"]
+    # 2. llada_v_text_encoder.encode
+    enc_pre = text_enc.encode_pre(conversation_list=conv)
+    enc_out = text_enc.encode(**enc_pre)
+    enc_post = text_enc.encode_post(**enc_out)
+
+    # 3. llada_v_llm
+    batch = {"conversation_list": conv, **vis_post, **enc_post}
+    llm_pre = llm.forward_pre(**batch)
+    llm_out = llm(**llm_pre)
+
+    # 4. llada_v_text_encoder.decode
+    dec_pre = text_enc.decode_pre(**batch, **llm_out)
+    dec_out = text_enc.decode(**dec_pre)
+    dec_post = text_enc.decode_post(**dec_out)
+
+    loss = dec_post["_loss"]
     assert torch.isfinite(loss)
     loss.backward()
 
+    assert text_enc.embed_tokens.weight.grad is not None
+    assert text_enc.lm_head.weight.grad is not None
     assert vision.image_newline.grad is not None
     assert vision.mm_projector[0].weight.grad is not None
     assert torch.isfinite(vision.image_newline.grad).all()

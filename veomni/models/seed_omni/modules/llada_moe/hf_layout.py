@@ -14,23 +14,32 @@
 
 """``OmniHFLayout`` for LLaDA-MoE (``model_type: llada_moe``).
 
-Lets ``OmniTrainer`` / ``OmniModel.from_pretrained`` read a
-``LLaDA-MoE-7B-A1B-Instruct-VeOmni`` checkpoint in place, without an offline
-split.
+Splits an upstream ``LLaDA-MoE-7B-A1B-Instruct-VeOmni`` checkpoint across two
+SeedOmni modules, reusing the dense ``llada_text_encoder`` for the vocabulary
+boundary (same reuse pattern as ``qwen3_moe`` reusing ``qwen3_text_encoder``):
 
-The family is a single module, so the layout is the degenerate case: one entry
-that claims every weight key unchanged. ``key_prefixes=(("", ""),)`` is what
-expresses that -- the empty *source* prefix matches every key. An empty tuple
-would mean "this module owns no keys at all", and the loader would take its
-weight-free branch and leave the model uninitialised.
+* ``llada_text_encoder`` — ``model.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer
+* ``llada_moe_llm``      — the rest of ``model.*`` (decoder layers + fused experts + final norm)
+
+Upstream checkpoints store per-expert weights
+(``model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight``); loading fuses
+them via ``LladaMoeLlm._create_checkpoint_tensor_converter``, and
+:class:`LladaMoeHFLayout.extract_module_save_state` splits fused tensors back on
+export.
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from typing import Any
 
+import torch
+
+from ....transformers.llada_moe.configuration_llada_moe import LLaDAMoEConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
-from .configuration import LladaMoeOmniConfig
+from ..llada.text_encoder.configuration import LladaTextEncoderConfig
+from .llm.configuration import LladaMoeLlmConfig
 
 
 def _load_tokenizer(model_path: str) -> dict[str, Any]:
@@ -39,39 +48,89 @@ def _load_tokenizer(model_path: str) -> dict[str, Any]:
     return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
 
 
-def _build_llada_moe_config(hf: Any) -> LladaMoeOmniConfig:
-    """Turn the upstream config dict into this module's config.
-
-    ``LLaDAMoEConfig`` is a ``@strict`` dataclass, so ``from_dict`` materialises
-    every key in the source dict as an *instance* attribute -- including
-    ``model_type: "llada_moe"``, which then shadows the class attribute
-    ``"llada_moe_omni"`` the SeedOmni registries key on. ``convert_model.py``
-    reads that attribute to pick the module class, so leaving it as
-    ``llada_moe`` makes the conversion fail with ``Unknown OmniModel name``.
-    """
-    config = LladaMoeOmniConfig.from_dict(hf.to_dict())
-    config.model_type = LladaMoeOmniConfig.model_type
-    return config
-
-
-def _load_llada_moe_config(model_path: str) -> LladaMoeOmniConfig:
-    """Read the checkpoint's ``config.json`` and restore the registry key."""
-    cfg = LladaMoeOmniConfig.from_pretrained(model_path)
-    cfg.model_type = LladaMoeOmniConfig.model_type
+def _load_llada_moe_config(model_path: str) -> LLaDAMoEConfig:
+    cfg = LLaDAMoEConfig.from_pretrained(model_path)
     cfg._name_or_path = str(model_path)
     return cfg
 
 
-LLADA_MOE_HF_LAYOUT = OmniHFLayout(
+def _text_encoder_config(hf: Any) -> LladaTextEncoderConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return LladaTextEncoderConfig(
+        vocab_size=hf.vocab_size,
+        hidden_size=hf.hidden_size,
+        tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", False)),
+        lm_head_bias=False,
+        pad_token_id=getattr(hf, "pad_token_id", None),
+        mask_token_id=getattr(hf, "mask_token_id", 156895),
+        **kwargs,
+    )
+
+
+def _llm_config(hf: Any) -> LladaMoeLlmConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return LladaMoeLlmConfig(text_config=hf.to_dict(), **kwargs)
+
+
+def _split_fused_experts(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """``experts.{gate_up,down}_proj`` -> ``experts.{j}.{gate,up,down}_proj.weight``."""
+    out: dict[str, torch.Tensor] = {}
+    fused_pattern = re.compile(r"^(?P<prefix>.+\.mlp)\.experts\.(?P<proj>gate_up_proj|down_proj)$")
+    for name, tensor in state.items():
+        match = fused_pattern.match(name)
+        if match is None:
+            out[name] = tensor
+            continue
+        prefix, proj = match.group("prefix"), match.group("proj")
+        num_experts = tensor.shape[0]
+        if proj == "down_proj":
+            for expert in range(num_experts):
+                out[f"{prefix}.experts.{expert}.down_proj.weight"] = tensor[expert].clone()
+            continue
+        gate, up = tensor.chunk(2, dim=1)
+        for expert in range(num_experts):
+            out[f"{prefix}.experts.{expert}.gate_proj.weight"] = gate[expert].clone()
+            out[f"{prefix}.experts.{expert}.up_proj.weight"] = up[expert].clone()
+    return out
+
+
+class LladaMoeHFLayout(OmniHFLayout):
+    """LLaDA-MoE layout with fused -> per-expert splitting on export."""
+
+    def extract_module_save_state(
+        self,
+        module_name: str,
+        model: torch.nn.Module,
+        parallel_state: Any = None,
+    ) -> Mapping[str, torch.Tensor]:
+        state = super().extract_module_save_state(module_name, model, parallel_state)
+        if module_name != "llada_moe_llm":
+            return state
+        return _split_fused_experts(state)
+
+
+LLADA_MOE_HF_LAYOUT = LladaMoeHFLayout(
     modules={
-        "llada_moe_omni": OmniHFModuleLayout(
-            # `("", "")` -- the empty source prefix matches every key, so this one
-            # module claims the whole checkpoint under its own names.
-            key_prefixes=(("", ""),),
-            build_config=_build_llada_moe_config,
+        "llada_text_encoder": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.embed_tokens.", "embed_tokens."),
+                ("lm_head.", "lm_head."),
+            ),
+            build_config=_text_encoder_config,
             build_assets=_load_tokenizer,
         ),
+        "llada_moe_llm": OmniHFModuleLayout(
+            key_prefixes=(("model.", "language_model."),),
+            build_config=_llm_config,
+        ),
     },
+    tied_source_keys={"lm_head.weight": "model.embed_tokens.weight"},
     graph_dir="configs/seed_omni/Llada_moe/llada_moe_7b",
     training_graphs="train/graph_train.yaml",
     generation_graphs="infer/graph_infer_gen.yaml",
@@ -84,4 +143,4 @@ def _register_llada_moe_hf_layout() -> OmniHFLayout:
     return LLADA_MOE_HF_LAYOUT
 
 
-__all__ = ["LLADA_MOE_HF_LAYOUT"]
+__all__ = ["LLADA_MOE_HF_LAYOUT", "LladaMoeHFLayout"]

@@ -1,6 +1,5 @@
-# Launcher-style training DAG for LLaDA-8B: a single node.
-#
-# The mask predictor reads its own sequence and returns `_loss` from the masked
-# positions; there is no second module, so the edge list is one entry and the
-# executor sums a single per-node loss.
-- {from: llada_omni, to: end}
+# LLaDA-8B training DAG:
+#   llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end
+- { from: llada_text_encoder.encode, to: llada_llm }
+- { from: llada_llm,                 to: llada_text_encoder.decode }
+- { from: llada_text_encoder.decode, to: end }

@@ -2,9 +2,10 @@
 
 The LLaDA models are **masked-diffusion** LMs: a bidirectional mask predictor trained
 to recover masked answer tokens in place. They train as **SeedOmni modules** under
-`OmniTrainer` (launched from `tasks/omni/train_omni.py`): one node for the text-only
-models (`llada`, `llada_moe`), two nodes for `llada_v` (`llada_v_vision -> llada_v_omni`),
-and four nodes for `llada2_uni`. Do not use `tasks/train_text.py`, whose collator shifts
+`OmniTrainer` (launched from `tasks/omni/train_omni.py`): two modules for the text-only
+models (`llada_text_encoder` + `llada_llm` / `llada_moe_llm`), three modules for
+`llada_v` (`llada_v_vision` + `llada_v_text_encoder` + `llada_v_llm`), and four modules
+for `llada2_uni`. Do not use `tasks/train_text.py`, whose collator shifts
 labels for next-token prediction.
 
 | Model | `model_type` | Chat template | `[MASK]` id | Config |
@@ -104,8 +105,9 @@ python scripts/convert_llada_to_veomni.py --self-test   # key mapping only, no w
 ```
 
 Checkpoints saved by training (`save_hf_weights: true`) stay in the Llama key layout.
-The Omni module declares `model_type: llada_omni`, so a dump is a split SeedOmni
-checkpoint rather than a drop-in replacement for the `llada` entry; upstream LLaDA code
+`LLADA_HF_LAYOUT` splits the checkpoint into `llada_text_encoder` (`embed_tokens` +
+`lm_head`) and `llada_llm` (transformer blocks + norm), and exports back to the
+single-checkpoint Llama layout via `save_hf_source_checkpoint`; upstream LLaDA code
 (`trust_remote_code`) cannot load either without renaming the keys back.
 
 LLaDA-MoE's weights are already in the Qwen3-MoE key layout, so its conversion only
@@ -117,8 +119,9 @@ python scripts/convert_lladamoe_to_veomni.py --src LLaDA-MoE-7B-A1B-Instruct --d
 ```
 
 LLaDA-V's weights already use the LLaVA names that `LLADA_V_HF_LAYOUT` routes directly
-into `llada_v_vision` (SigLIP tower, projector, `image_newline`) and `llada_v_omni`
-(LLaDA-8B backbone), so no offline conversion script is needed — point `model.model_path`
+into `llada_v_vision` (SigLIP tower, projector, `image_newline`), `llada_v_text_encoder`
+(`embed_tokens` + `lm_head` + tokenizer), and `llada_v_llm` (LLaDA-8B transformer
+blocks), so no offline conversion script is needed — point `model.model_path`
 directly at the native `LLaDA-V` checkpoint (`model_type: llava_llada`).
 
 The native checkpoint keeps only the 26 SigLIP layers up to the one LLaDA-V reads, omits
@@ -156,10 +159,11 @@ step's micro-batches and logged as `aux_loss`.
 ## LLaDA-V
 
 `LLaDAVForConditionalGeneration` combines the LLaDA backbone with a SigLIP tower, an
-`mlp2x_gelu` projector and an `image_newline` embedding. In SeedOmni, those halves run
-as two graph modules — `llada_v_vision` (SigLIP + projector + `image_newline`) feeding
-`image_embeds` into `llada_v_omni` (the LLaDA mask predictor) — loaded directly from
-an upstream `llava_llada` or `llada_v` checkpoint via `LLADA_V_HF_LAYOUT`. Each image
+`mlp2x_gelu` projector and an `image_newline` embedding. In SeedOmni, those run as
+three graph modules — `llada_v_vision` (SigLIP + projector + `image_newline`),
+`llada_v_text_encoder` (`embed_tokens` + `lm_head` + masking/loss), and `llada_v_llm`
+(the LLaDA transformer blocks) — loaded directly from an upstream `llava_llada` or
+`llada_v` checkpoint via `LLADA_V_HF_LAYOUT`. Each image
 is resized to one 384 px tile, and its 27x27 patch features go through the projector
 with a newline closing every row, which gives 756 embeddings. The upstream AnyRes
 multi-tile path (`image_aspect_ratio: anyres_max_4`) is not implemented, as in the

@@ -22,7 +22,7 @@ an image.
 
 A micro-batch where **no** sample carries an image still runs the tower, on the
 zero tile ``LladaVVision.forward`` builds, and passes a zero scalar anchor
-``_vision_dummy_anchor`` forward to ``llada_v_omni``. That keeps both FSDP
+``_vision_dummy_anchor`` forward to ``llada_v_llm``. That keeps both FSDP
 forward all-gathers and backward reduce-scatters matched with ranks that do
 carry an image.
 """
@@ -42,7 +42,7 @@ from ..modeling import LladaVVision
 class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the LLaDA-V vision tower."""
 
-    #: This node hands projected rows to `llada_v_omni`; it emits no `_loss`.
+    #: This node hands projected rows to `llada_v_llm`; it emits no `_loss`.
     emits_loss: bool = False
 
     config: Any

@@ -1,13 +1,13 @@
-# DiffusionGemma-26B-A4B block-diffusion training as a single SeedOmni module.
+# DiffusionGemma-26B-A4B block-diffusion training (3 SeedOmni modules: vision + text_encoder + llm).
 #
 #   bash train.sh tasks/omni/train_omni.py \
 #     configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/train/base.yaml \
 #     --model.model_path /path/to/diffusiongemma-26B-A4B-it \
 #     --data.train_path /path/to/train.jsonl
 #
-# The batch is built by `DiffusionGemmaCollator` itself, instantiated inside the
-# module's `batch_pre` -- that is where packing, the left-padded prompt path and the
-# canvas stack live, and a second copy would be a second canvas geometry.
+# The batch is built by `DiffusionGemmaCollator` inside `diffusion_gemma_text_encoder`'s
+# `encode_pre` hook, then flows through the multi-endpoint DAG:
+#   text_encoder.encode -> vision -> llm.self_cond -> text_encoder.soft_embed -> llm.forward -> text_encoder.decode
 #
 # Memory is the binding constraint at 26B: the weights are 49GB and an FSDP
 # all-gather of a fully unsharded layer does not fit on one card. `ep_size` must
@@ -34,14 +34,13 @@ model:
     canvas_start: 0
     compute_all_canvas_df_loss: true
     canvas_batching: flat_seq_pack
-    # The signal `block_autoregressive_generate` feeds at every denoising step, so
+    # The signal block-diffusion generation feeds at every denoising step, so
     # training has to show the model the same one. Drawn per micro-batch from
-    # `(seed, global_step, micro_step)` by the module's `batch_pre`.
+    # `(seed, global_step, micro_step)` by `diffusion_gemma_text_encoder.encode_pre`.
     self_conditioning_prob: 0.5
     encoder_ar_loss: true
-    # Generation FSM for `tasks/omni/infer_omni.py`: one node that calls the
-    # block-diffusion sampler. Not usable under `ep_size > 1` -- the sampler drives the
-    # KV cache itself and bypasses the expert-parallel dispatch.
+    # Generation FSM for `tasks/omni/infer_omni.py`: `prompt_encode` -> `diffuse` loop.
+    # Not usable under `ep_size > 1` -- the encoder/decoder KV cache runs single-device eager.
     infer_graph:
       infer_gen: configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/graph_infer_gen.yaml
     infer_type: infer_gen

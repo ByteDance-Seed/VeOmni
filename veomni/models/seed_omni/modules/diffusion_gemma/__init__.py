@@ -12,16 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DiffusionGemma as a single SeedOmni module.
-
-A block-diffusion language model: the encoder prefills the prompt and exports a KV
-cache, and the decoder denoises a fixed-length canvas against it. Both passes run
-inside one node, so the graph is one entry deep -- there is no cache to hand to a
-sibling module.
-
-``model_type`` is ``diffusion_gemma_omni`` so the composed-model registries stay
-disjoint from the vendored ``veomni.models.transformers.diffusion_gemma`` entry.
-"""
+"""DiffusionGemma SeedOmni modules (``diffusion_gemma_vision`` + ``diffusion_gemma_text_encoder`` + ``diffusion_gemma_llm``)."""
 
 from .. import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
@@ -29,38 +20,74 @@ from .. import (
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
+from . import hf_layout  # noqa: F401 - register DIFFUSION_GEMMA_HF_LAYOUT at import time
 
 
-@OMNI_CONFIG_REGISTRY.register("diffusion_gemma_omni")
-def register_diffusion_gemma_omni_config():
-    from .configuration import DiffusionGemmaOmniConfig
+@OMNI_CONFIG_REGISTRY.register("diffusion_gemma_vision")
+def _register_diffusion_gemma_vision_config():
+    from .vision.configuration import DiffusionGemmaVisionConfig
 
-    return DiffusionGemmaOmniConfig
-
-
-@OMNI_MODEL_REGISTRY.register("diffusion_gemma_omni")
-def register_diffusion_gemma_omni_modeling():
-    from .modeling import DiffusionGemmaOmni
-
-    return DiffusionGemmaOmni
+    return DiffusionGemmaVisionConfig
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_omni")
-def register_diffusion_gemma_omni_accelerated_model():
-    from .accelerated import DiffusionGemmaOmniAccelerated
+@OMNI_MODEL_REGISTRY.register("diffusion_gemma_vision")
+def _register_diffusion_gemma_vision_model():
+    from .vision.modeling import DiffusionGemmaVision
 
-    return DiffusionGemmaOmniAccelerated
-
-
-@OMNI_PROCESSOR_REGISTRY.register("diffusion_gemma_omni")
-def register_diffusion_gemma_omni_processor():
-    from .processing import DiffusionGemmaOmniPreprocessor
-
-    return DiffusionGemmaOmniPreprocessor
+    return DiffusionGemmaVision
 
 
-# Side-effect only: register the HF layout so `OmniModel.from_pretrained` (and the
-# trainer/inferencer that go through it) can read a `diffusiongemma-26B-A4B-it`
-# checkpoint in place. Imported last so the layout module's own imports of
-# `.configuration` resolve against an already-populated package.
-from . import hf_layout  # noqa: F401  E402
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_vision")
+def _register_diffusion_gemma_vision_accelerated():
+    from .vision.accelerated import DiffusionGemmaVisionAccelerated
+
+    return DiffusionGemmaVisionAccelerated
+
+
+@OMNI_CONFIG_REGISTRY.register("diffusion_gemma_text_encoder")
+def _register_diffusion_gemma_text_encoder_config():
+    from .text_encoder.configuration import DiffusionGemmaTextEncoderConfig
+
+    return DiffusionGemmaTextEncoderConfig
+
+
+@OMNI_MODEL_REGISTRY.register("diffusion_gemma_text_encoder")
+def _register_diffusion_gemma_text_encoder_model():
+    from .text_encoder.modeling import DiffusionGemmaTextEncoder
+
+    return DiffusionGemmaTextEncoder
+
+
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_text_encoder")
+def _register_diffusion_gemma_text_encoder_accelerated():
+    from .text_encoder.accelerated import DiffusionGemmaTextEncoderAccelerated
+
+    return DiffusionGemmaTextEncoderAccelerated
+
+
+@OMNI_PROCESSOR_REGISTRY.register("diffusion_gemma_text_encoder")
+def _register_diffusion_gemma_text_encoder_processor():
+    from .text_encoder.processing import DiffusionGemmaTextEncoderPreprocessor
+
+    return DiffusionGemmaTextEncoderPreprocessor
+
+
+@OMNI_CONFIG_REGISTRY.register("diffusion_gemma_llm")
+def _register_diffusion_gemma_llm_config():
+    from .llm.configuration import DiffusionGemmaLlmConfig
+
+    return DiffusionGemmaLlmConfig
+
+
+@OMNI_MODEL_REGISTRY.register("diffusion_gemma_llm")
+def _register_diffusion_gemma_llm_model():
+    from .llm.modeling import DiffusionGemmaLlm
+
+    return DiffusionGemmaLlm
+
+
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_llm")
+def _register_diffusion_gemma_llm_accelerated():
+    from .llm.accelerated import DiffusionGemmaLlmAccelerated
+
+    return DiffusionGemmaLlmAccelerated

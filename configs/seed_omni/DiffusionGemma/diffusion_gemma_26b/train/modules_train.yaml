@@ -1,10 +1,23 @@
-# Per-module training overrides for DiffusionGemma (SeedOmni).
+# Per-module training overrides for DiffusionGemma-26B-A4B (3 modules: vision + text_encoder + llm).
 #
-# One module: the encoder and decoder run inside the same node, so there is no
-# sibling to hand the KV cache to. Deep-merged onto the launcher's `model.*` block,
-# so only what differs is restated here.
-diffusion_gemma_omni:
-  model_path: diffusion_gemma_omni
+# Deep-merged onto the launcher's `model.*` block, so only what differs per module
+# is restated here.
+diffusion_gemma_vision:
+  model_path: diffusion_gemma_vision
+  accelerator:
+    ep_size: 1
+    gradient_checkpointing:
+      enable: false
+
+diffusion_gemma_text_encoder:
+  model_path: diffusion_gemma_text_encoder
+  accelerator:
+    ep_size: 1
+    gradient_checkpointing:
+      enable: false
+
+diffusion_gemma_llm:
+  model_path: diffusion_gemma_llm
   ops_implementation:
     attn_implementation: sdpa
     moe_implementation: fused_triton

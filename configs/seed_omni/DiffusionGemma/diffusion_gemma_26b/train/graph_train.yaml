@@ -1,7 +1,18 @@
-# Launcher-style training DAG for DiffusionGemma: a single node.
+# Multi-endpoint training DAG for DiffusionGemma (3 modules: vision + text_encoder + llm).
 #
-# The encoder prefill and the decoder denoising both run inside the one module --
-# the KV cache never leaves the call -- so the node returns `_loss` the same way
-# the LLaDA modules do, and the executor sums a single per-node loss. The two
-# component terms (`diffusion_loss`, `encoder_ar_loss`) ride along for logging.
-- { from: diffusion_gemma_omni, to: end }
+#   text_encoder.encode     — collate + align K + embed encoder & decoder canvases
+#   vision                  — encode pixel_values and scatter into encoder_inputs_embeds (no-op if text-only)
+#   llm.self_cond           — Pass 1 (no_grad) over detached embeddings with zero self-conditioning
+#   text_encoder.soft_embed — chunked lm_head -> softmax -> expected embedding (or skip when inactive)
+#   llm.forward             — Pass 2 (with grad) conditioned on soft_embed output
+#   text_encoder.decode     — dual-path chunked diffusion + encoder AR loss (Eq. 13)
+#
+# Every module holds its own weights cleanly (embed_tokens / lm_head only in text_encoder,
+# vision tower only in vision, shared encoder/decoder transformer blocks only in llm), and
+# FSDP2 unshards each module cleanly on every graph-endpoint call.
+- { from: diffusion_gemma_text_encoder.encode, to: diffusion_gemma_vision }
+- { from: diffusion_gemma_vision, to: diffusion_gemma_llm.self_cond }
+- { from: diffusion_gemma_llm.self_cond, to: diffusion_gemma_text_encoder.soft_embed }
+- { from: diffusion_gemma_text_encoder.soft_embed, to: diffusion_gemma_llm.forward }
+- { from: diffusion_gemma_llm.forward, to: diffusion_gemma_text_encoder.decode }
+- { from: diffusion_gemma_text_encoder.decode, to: end }

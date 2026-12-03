@@ -14,23 +14,25 @@
 
 """``OmniHFLayout`` for DiffusionGemma (``model_type: diffusion_gemma``).
 
-Lets ``OmniTrainer`` / ``OmniModel.from_pretrained`` read a
-``diffusiongemma-26B-A4B-it`` checkpoint in place, without an offline split.
+Splits an upstream ``diffusiongemma-26B-A4B-it`` checkpoint directly in place
+across three SeedOmni modules without an offline rewrite:
 
-The family is a single module, so the layout is the degenerate case: one entry
-that claims every weight key unchanged. ``key_prefixes=(("", ""),)`` expresses
-that -- the empty *source* prefix matches every key, including the
-``model.text_model.`` / ``model.vision_tower.`` names. An empty tuple would mean
-"this module owns no keys at all", and the loader would take its weight-free
-branch and leave the model uninitialised.
+* ``diffusion_gemma_vision``       — ``model.encoder.vision_tower.*`` + ``model.encoder.embed_vision.*``
+  (empty no-op module on text-only checkpoints with ``vision_config=None``)
+* ``diffusion_gemma_text_encoder`` — ``model.decoder.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer
+* ``diffusion_gemma_llm``          — shared encoder/decoder layers + norm + ``self_conditioning``
+  (``model.decoder.*`` + ``model.encoder.language_model.*``)
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from ....transformers.diffusion_gemma.configuration_diffusion_gemma import DiffusionGemmaConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
-from .configuration import DiffusionGemmaOmniConfig
+from .llm.configuration import DiffusionGemmaLlmConfig
+from .text_encoder.configuration import DiffusionGemmaTextEncoderConfig
+from .vision.configuration import DiffusionGemmaVisionConfig
 
 
 def _load_tokenizer(model_path: str) -> dict[str, Any]:
@@ -39,39 +41,103 @@ def _load_tokenizer(model_path: str) -> dict[str, Any]:
     return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
 
 
-def _build_diffusion_gemma_config(hf: Any) -> DiffusionGemmaOmniConfig:
-    """Turn the upstream config dict into this module's config.
-
-    ``DiffusionGemmaConfig`` is a ``@strict`` dataclass, so ``from_dict``
-    materialises every key in the source dict as an *instance* attribute --
-    including ``model_type: "diffusion_gemma"``, which then shadows the class
-    attribute ``"diffusion_gemma_omni"`` the SeedOmni registries key on.
-    ``convert_model.py`` reads that attribute to pick the module class, so leaving
-    it as ``diffusion_gemma`` makes the conversion fail with
-    ``Unknown OmniModel name``.
-    """
-    config = DiffusionGemmaOmniConfig.from_dict(hf.to_dict())
-    config.model_type = DiffusionGemmaOmniConfig.model_type
-    return config
-
-
-def _load_diffusion_gemma_config(model_path: str) -> DiffusionGemmaOmniConfig:
-    """Read the checkpoint's ``config.json`` and restore the registry key."""
-    cfg = DiffusionGemmaOmniConfig.from_pretrained(model_path)
-    cfg.model_type = DiffusionGemmaOmniConfig.model_type
+def _load_diffusion_gemma_config(model_path: str) -> DiffusionGemmaConfig:
+    cfg = DiffusionGemmaConfig.from_pretrained(model_path)
     cfg._name_or_path = str(model_path)
     return cfg
 
 
+def _build_vision_config(hf: Any) -> DiffusionGemmaVisionConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    vision_cfg = getattr(hf, "vision_config", None)
+    if hasattr(vision_cfg, "to_dict"):
+        vision_cfg = vision_cfg.to_dict()
+    text_cfg = hf.text_config
+    text_hidden = text_cfg["hidden_size"] if isinstance(text_cfg, dict) else text_cfg.hidden_size
+    return DiffusionGemmaVisionConfig(
+        vision_config=vision_cfg,
+        text_hidden_size=int(text_hidden),
+        **kwargs,
+    )
+
+
+def _build_text_encoder_config(hf: Any) -> DiffusionGemmaTextEncoderConfig:
+    if not bool(getattr(hf, "tie_word_embeddings", True)):
+        raise ValueError(
+            "DIFFUSION_GEMMA_HF_LAYOUT requires `tie_word_embeddings=True`: the 3-module split "
+            "houses a single shared `embed_tokens` table in `diffusion_gemma_text_encoder` and "
+            "cannot preserve an independent `model.encoder.language_model.embed_tokens.weight`."
+        )
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    text_cfg = hf.text_config
+    get_t = (
+        (lambda k, d=None: text_cfg.get(k, d))
+        if isinstance(text_cfg, dict)
+        else (lambda k, d=None: getattr(text_cfg, k, d))
+    )
+    return DiffusionGemmaTextEncoderConfig(
+        vocab_size=int(get_t("vocab_size", 262144)),
+        hidden_size=int(get_t("hidden_size", 3840)),
+        pad_token_id=int(get_t("pad_token_id", 0) or 0),
+        eos_token_id=get_t("eos_token_id", 1),
+        image_token_id=int(getattr(hf, "image_token_id", 258880)),
+        tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", True)),
+        final_logit_softcapping=get_t("final_logit_softcapping", 30.0),
+        canvas_length=int(getattr(hf, "canvas_length", 256)),
+        canvas_batching=str(getattr(hf, "canvas_batching", "serial")),
+        self_conditioning_prob=float(getattr(hf, "self_conditioning_prob", 0.0)),
+        encoder_ar_loss=bool(getattr(hf, "encoder_ar_loss", True)),
+        mask_prompt_ar_loss=bool(getattr(hf, "mask_prompt_ar_loss", False)),
+        mask_other_tail_eos=bool(getattr(hf, "mask_other_tail_eos", False)),
+        **kwargs,
+    )
+
+
+def _build_llm_config(hf: Any) -> DiffusionGemmaLlmConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    cfg_dict = hf.to_dict()
+    cfg_dict["vision_config"] = None
+    return DiffusionGemmaLlmConfig(backbone_config=cfg_dict, **kwargs)
+
+
 DIFFUSION_GEMMA_HF_LAYOUT = OmniHFLayout(
     modules={
-        "diffusion_gemma_omni": OmniHFModuleLayout(
-            # `("", "")` -- the empty source prefix matches every key, so this one
-            # module claims the whole checkpoint under its own names.
-            key_prefixes=(("", ""),),
-            build_config=_build_diffusion_gemma_config,
+        "diffusion_gemma_vision": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.encoder.vision_tower.", "vision_tower."),
+                ("model.encoder.embed_vision.", "embed_vision."),
+            ),
+            build_config=_build_vision_config,
+        ),
+        "diffusion_gemma_text_encoder": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.decoder.embed_tokens.", "embed_tokens."),
+                ("lm_head.", "lm_head."),
+            ),
+            build_config=_build_text_encoder_config,
             build_assets=_load_tokenizer,
         ),
+        "diffusion_gemma_llm": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.decoder.", "model.decoder."),
+                ("model.encoder.language_model.layers.", "model.encoder.language_model.layers."),
+                ("model.encoder.language_model.norm.", "model.encoder.language_model.norm."),
+            ),
+            build_config=_build_llm_config,
+        ),
+    },
+    tied_source_keys={
+        "lm_head.weight": "model.decoder.embed_tokens.weight",
+        "model.encoder.language_model.embed_tokens.weight": "model.decoder.embed_tokens.weight",
     },
     graph_dir="configs/seed_omni/DiffusionGemma/diffusion_gemma_26b",
     training_graphs="train/graph_train.yaml",

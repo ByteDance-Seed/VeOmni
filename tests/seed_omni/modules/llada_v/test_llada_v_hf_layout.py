@@ -1,17 +1,17 @@
-"""Running the ``llada_v`` SeedOmni family straight off an upstream HF checkpoint.
+"""Running the three-module ``llada_v`` SeedOmni family straight off an upstream HF checkpoint.
 
 A tiny ``llada_v`` checkpoint stands in for the upstream one, alongside a native
 ``llava_llada`` config/key fixture. The tests check that:
 
 * ``LLADA_V_HF_LAYOUT`` is registered for both ``llada_v`` and ``llava_llada``,
-  routes every key onto ``llada_v_vision`` or ``llada_v_omni``, and maps keys
-  back symmetrically;
+  routes every key onto ``llada_v_vision``, ``llada_v_text_encoder``, or
+  ``llada_v_llm``, and maps keys back symmetrically;
 * ``OmniModel.from_pretrained`` reads the HF root directly, synthesizes a
   ``SiglipImageProcessor`` matching ``vision_config.image_size`` when
   ``preprocessor_config.json`` is absent, and matches offline
   ``convert_checkpoint``;
 * ``save_hf_source_checkpoint`` writes back the source's own keys;
-* two-module forward logits match monolithic ``LLaDAVForConditionalGeneration``
+* three-module forward logits match monolithic ``LLaDAVForConditionalGeneration``
   and two-state ``OmniModel.generate`` (``prompt_encode -> diffuse``) runs
   end to end.
 """
@@ -44,13 +44,13 @@ from veomni.models.transformers.llada_v.modeling_llada_v import LLaDAVForConditi
 
 
 VISION = "llada_v_vision"
-BACKBONE = "llada_v_omni"
+TEXT_ENC = "llada_v_text_encoder"
+LLM = "llada_v_llm"
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _tiny_llada_v_config() -> LLaDAVConfig:
-    """Small enough for fast CPU tests while sharing all real LLaDA-V key names."""
     config = LLaDAVConfig(
         vocab_size=32,
         hidden_size=16,
@@ -137,27 +137,35 @@ def test_llada_v_registers_layout_for_both_converted_and_native_model_types():
     assert has_hf_layout("llava_llada")
 
 
-def test_layout_routes_vision_and_backbone_keys_symmetrically():
+def test_layout_routes_vision_text_encoder_and_llm_keys_symmetrically():
     layout = LLADA_V_HF_LAYOUT
     vision_key = "model.vision_tower.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"
     assert layout.route(vision_key) == (VISION, "vision_model.encoder.layers.0.self_attn.q_proj.weight")
     assert layout.route("model.mm_projector.0.weight") == (VISION, "mm_projector.0.weight")
     assert layout.route("model.image_newline") == (VISION, "image_newline")
-    assert layout.route("model.embed_tokens.weight") == (BACKBONE, "model.embed_tokens.weight")
-    assert layout.route("lm_head.weight") == (BACKBONE, "lm_head.weight")
+    assert layout.route("model.embed_tokens.weight") == (TEXT_ENC, "embed_tokens.weight")
+    assert layout.route("lm_head.weight") == (TEXT_ENC, "lm_head.weight")
+    assert layout.route("model.layers.0.self_attn.q_proj.weight") == (
+        LLM,
+        "language_model.layers.0.self_attn.q_proj.weight",
+    )
+    assert layout.route("model.norm.weight") == (LLM, "language_model.norm.weight")
 
     assert layout.source_key(VISION, "vision_model.encoder.layers.0.self_attn.q_proj.weight") == vision_key
     assert layout.source_key(VISION, "mm_projector.0.weight") == "model.mm_projector.0.weight"
     assert layout.source_key(VISION, "image_newline") == "model.image_newline"
-    assert layout.source_key(BACKBONE, "model.embed_tokens.weight") == "model.embed_tokens.weight"
-    # Vision keys route to `llada_v_vision`, so `llada_v_omni` does not claim them.
-    assert layout.source_key(BACKBONE, "model.mm_projector.0.weight") is None
-    assert layout.source_key(BACKBONE, "model.image_newline") is None
+    assert layout.source_key(TEXT_ENC, "embed_tokens.weight") == "model.embed_tokens.weight"
+    assert layout.source_key(TEXT_ENC, "lm_head.weight") == "lm_head.weight"
+    assert (
+        layout.source_key(LLM, "language_model.layers.0.self_attn.q_proj.weight")
+        == "model.layers.0.self_attn.q_proj.weight"
+    )
+    # Vision & embedding keys belong to sibling modules, so `llada_v_llm` must not claim them.
+    assert layout.source_key(LLM, "language_model.embed_tokens.weight") is None
+    assert layout.source_key(LLM, "language_model.mm_projector.0.weight") is None
 
 
 def test_native_llava_llada_root_normalizes_view_configs(tmp_path: Path):
-    """A native upstream ``llava_llada`` checkpoint resolves to a weight-free split
-    view whose ``mm_vision_select_layer`` reflects the stored vision layers."""
     root = tmp_path / "LLaDA-V-native"
     root.mkdir()
     _save_tokenizer(root)
@@ -173,7 +181,6 @@ def test_native_llava_llada_root_normalizes_view_configs(tmp_path: Path):
         "mm_vision_select_layer": -2,
     }
     (root / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
-    # 26 stored vision layers (0..25) mimic the upstream 26-layer SigLIP checkpoint.
     dummy_weights = {
         f"model.vision_tower.vision_tower.vision_model.encoder.layers.{i}.layer_norm1.weight": torch.zeros(1)
         for i in range(26)
@@ -183,11 +190,13 @@ def test_native_llava_llada_root_normalizes_view_configs(tmp_path: Path):
     view = resolve_omni_checkpoint_root(root)
     source = read_hf_source(view)
     assert source.model_type == "llava_llada" and source.path == os.path.realpath(root)
-    assert set(OmniConfig.from_pretrained(str(root)).module_names) == {VISION, BACKBONE}
+    assert set(OmniConfig.from_pretrained(str(root)).module_names) == {VISION, TEXT_ENC, LLM}
 
     vision_cfg = json.loads(Path(view, VISION, "config.json").read_text(encoding="utf-8"))
     assert vision_cfg["vision_config"]["num_hidden_layers"] == 26
     assert vision_cfg["mm_vision_select_layer"] == -1
+    text_cfg = json.loads(Path(view, TEXT_ENC, "config.json").read_text(encoding="utf-8"))
+    assert text_cfg["image_seq_len"] == (384 // 14) * (384 // 14 + 1)
 
 
 def test_omni_model_loads_every_weight_and_synthesizes_matching_image_processor(hf_root):
@@ -206,12 +215,10 @@ def test_omni_model_loads_every_weight_and_synthesizes_matching_image_processor(
             compared.add(source_key)
     assert compared == set(tensors)
 
-    # Without `preprocessor_config.json`, `_load_tokenizer` synthesizes a
-    # SiglipImageProcessor matching `vision_config.image_size` (8, not 384).
-    backbone = model.modules_dict[BACKBONE]
-    assert backbone._tokenizer is not None
-    assert backbone._image_processor is not None
-    assert backbone._image_processor.size == {"height": 8, "width": 8}
+    text_enc = model.modules_dict[TEXT_ENC]
+    assert text_enc._tokenizer is not None
+    assert text_enc._image_processor is not None
+    assert text_enc._image_processor.size == {"height": 8, "width": 8}
     assert model.modules_dict[VISION].image_seq_len == (8 // 4) * (8 // 4 + 1)
     assert "default" in model.config.generation_graphs
 
@@ -229,7 +236,7 @@ def test_offline_convert_and_export_round_trip(hf_root, tmp_path: Path):
     runtime = OmniModel.from_pretrained(
         str(root), torch_dtype=torch.float32, device_map="cpu", attn_implementation="eager"
     )
-    for name in (VISION, BACKBONE):
+    for name in (VISION, TEXT_ENC, LLM):
         expected = runtime.modules_dict[name].state_dict()
         actual = split.modules_dict[name].state_dict()
         assert expected.keys() == actual.keys()
@@ -251,9 +258,7 @@ def test_offline_convert_and_export_round_trip(hf_root, tmp_path: Path):
             assert torch.equal(exported[key], value), key
 
 
-def test_two_module_logits_match_monolithic_model_and_two_state_generate_runs(hf_root):
-    """Splitting the tower and backbone preserves logits exactly and drives the
-    two-state ``prompt_encode -> diffuse`` generation graph."""
+def test_three_module_logits_match_monolithic_model_and_two_state_generate_runs(hf_root):
     root, config, tensors = hf_root
     omni = OmniModel.from_pretrained(
         str(root), torch_dtype=torch.float32, device_map="cpu", attn_implementation="eager"
@@ -264,8 +269,9 @@ def test_two_module_logits_match_monolithic_model_and_two_state_generate_runs(hf
     mono.eval()
 
     vision = omni.modules_dict[VISION]
-    backbone = omni.modules_dict[BACKBONE]
-    img_len = vision.image_seq_len  # 6 rows for 8x8 / patch 4
+    text_enc = omni.modules_dict[TEXT_ENC]
+    llm = omni.modules_dict[LLM]
+    img_len = vision.image_seq_len
 
     torch.manual_seed(7)
     pixels = torch.randn(1, 3, 8, 8)
@@ -281,19 +287,19 @@ def test_two_module_logits_match_monolithic_model_and_two_state_generate_runs(hf
             image_mask=image_mask,
             use_cache=False,
         ).logits
-        embeds = vision(pixel_values=pixels)["image_embeds"]
-        split_logits = LLaDAVForConditionalGeneration.forward(
-            backbone,
-            input_ids=input_ids,
+        img_embeds = vision(pixel_values=pixels)["image_embeds"]
+        txt_embeds = text_enc.encode(input_ids=input_ids)["inputs_embeds"]
+        hidden = llm.forward(
+            inputs_embeds=txt_embeds,
             attention_mask=attention_mask,
-            image_embeds=embeds,
+            image_embeds=img_embeds,
             image_mask=image_mask,
-            use_cache=False,
-        ).logits
+        )["hidden_states"]
+        split_logits = text_enc._project(hidden)
 
     torch.testing.assert_close(split_logits, mono_logits, atol=1e-5, rtol=1e-5)
 
-    # Two-state FSM: `prompt_encode` (`llada_v_vision`) -> `diffuse` (`llada_v_omni`).
+    # Two-state FSM: `prompt_encode` (`llada_v_vision`) -> `diffuse` (`llada_v_text_encoder -> llada_v_llm`).
     item = ConversationItem(
         type="text",
         value={

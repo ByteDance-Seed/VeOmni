@@ -379,6 +379,8 @@ class OmniHFLayout:
         from ....checkpoint.dcp_checkpointer import ModelState
 
         del module_name
+        if next(model.parameters(), None) is None and next(model.buffers(), None) is None:
+            return {}
         return ModelState(model, parallel_state=parallel_state).state_dict()
 
     def build_fqn_to_index_mapping(self, weight_files: Mapping[str, str]) -> dict[str, int]:

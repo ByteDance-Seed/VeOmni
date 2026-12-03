@@ -1,4 +1,4 @@
-# DiffusionGemma-26B-A4B inference: block diffusion, one module.
+# DiffusionGemma-26B-A4B inference: 3-module block diffusion (`vision` + `text_encoder` + `llm`).
 #
 #   bash train.sh tasks/omni/infer_omni.py configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/base.yaml \
 #     --model.model_path /path/to/diffusiongemma-26B-A4B-it \
@@ -50,5 +50,5 @@ infer:
     entropy_budget: 0.1
     stop_threshold: 0.005
     max_blocks: 4
-    # One FSM pass; the sampler's own budgets do the rest.
-    max_new_tokens: 4
+    # Must be >= num_steps * max_blocks + 2 to accommodate all FSM denoising passes.
+    max_new_tokens: 256

@@ -1,21 +1,27 @@
-# DiffusionGemma generation FSM: one node, one pass.
+# DiffusionGemma generation FSM (3 modules: vision + text_encoder + llm):
 #
-# Block diffusion is not a per-token loop. `diffusion_gemma_omni.generate` calls
-# `block_autoregressive_generate`, which prefills the prompt into a KV cache, denoises
-# a whole canvas against it, re-encodes that canvas back into the cache (Equation 4),
-# and repeats until an end-of-turn token or `max_blocks`. The canvas cache lives inside
-# that call, so there is no state to carry between FSM passes and the graph is a single
-# node that emits `text_done` immediately.
+#   prompt_encode: text_encoder embeds prompt -> vision scatters image patches -> llm prefills KV cache
+#   diffuse:       text_encoder runs one entropy-bounded denoising step (and emits canvas embeds +
+#                  optional commit_canvas_embeds on block rollover) -> llm runs decoder (+ optional
+#                  encoder commit) -> loop until text_done.
 #
-# The budgets are the sampler's, not the framework's: `num_steps` caps denoising steps
-# per canvas, `max_blocks` caps canvases, and `max_new_tokens` here only has to be
-# large enough to admit the single pass.
-initial: generate
+# Budgets live in `infer.generation_kwargs`: `num_steps` caps denoising steps per
+# canvas, `max_blocks` caps canvases, and `max_new_tokens` must be >= `num_steps * max_blocks + 2`.
+initial: prompt_encode
 
 states:
-  generate:
+  prompt_encode:
     body:
-      - { from: diffusion_gemma_omni, to: end }
+      - { from: diffusion_gemma_text_encoder, to: diffusion_gemma_vision }
+      - { from: diffusion_gemma_vision, to: diffusion_gemma_llm }
+      - { from: diffusion_gemma_llm, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: diffuse }
+
+  diffuse:
+    body:
+      - { from: diffusion_gemma_text_encoder, to: diffusion_gemma_llm }
+      - { from: diffusion_gemma_llm, to: end }
     transitions:
       - { condition: { type: module_signal, key: text_done }, next_state: done }
-      - { condition: { type: default }, next_state: done }
+      - { condition: { type: default }, next_state: diffuse }

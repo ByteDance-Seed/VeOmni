@@ -1,4 +1,5 @@
-# LLaDA-8B-Instruct masked-diffusion SFT as a single SeedOmni module.
+# LLaDA-8B-Instruct masked-diffusion SFT as two SeedOmni modules:
+#   llada_text_encoder (wte + lm_head + tokenizer) + llada_llm (bidirectional layers).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada/llada_8b/train/base.yaml \
 #     --model.model_path /path/to/LLaDA-8B-Instruct-veomni \
@@ -7,16 +8,16 @@
 # The checkpoint must already be in the Llama key layout (a pure key rename):
 #   python scripts/convert_llada_to_veomni.py --src LLaDA-8B-Instruct --dst LLaDA-8B-Instruct-veomni
 #
-# LLaDA is a mask predictor, so the graph is a single node: the CPU preprocessor
-# draws the corruption (`t ~ U(1e-3, 1)` per sample, weights `1/(t*N)`) and
-# `LladaOmniTrainingMixin` divides the local sum by the step's sample count --
+# Training DAG: `llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end`.
+# The CPU preprocessor draws the corruption (`t ~ U(1e-3, 1)` per sample, weights `1/(t*N)`)
+# and `llada_text_encoder.decode` divides the local sum by the step's sample count --
 # the `Eq. 13` normalization the objective defines.
 model:
   model_path: LLaDA-8B-Instruct-veomni
   model_config:
     modules: configs/seed_omni/Llada/llada_8b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada/llada_8b/train/graph_train.yaml
-    # Fed to `LladaOmniPreprocessor.from_pretrained`, which needs the template and
+    # Fed to `LladaTextEncoderPreprocessor.from_pretrained`, which needs the template and
     # the sequence budget at CPU time; `mask_token_id` is read from the
     # checkpoint's config.json so the worker needs no live model.
     chat_template: llada

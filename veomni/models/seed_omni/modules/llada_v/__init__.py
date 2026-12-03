@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA-V as a single SeedOmni module.
-
-The vision sibling of :mod:`..llada`. Same one-node graph and same sample-mean
-objective; the SigLIP tower and projector run inside that node, scattering image
-rows into the text embeddings before the backbone.
-``model_type`` is ``llada_v_omni`` so the composed-model registries stay disjoint
-from the vendored ``veomni.models.transformers.llada_v`` entries.
-"""
+"""LLaDA-V SeedOmni modules (``llada_v_vision`` + ``llada_v_text_encoder`` + ``llada_v_llm``)."""
 
 from .. import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
@@ -29,42 +22,56 @@ from .. import (
 )
 
 
-@OMNI_CONFIG_REGISTRY.register("llada_v_omni")
-def register_llada_v_omni_config():
-    from .configuration import LladaVOmniConfig
+@OMNI_CONFIG_REGISTRY.register("llada_v_text_encoder")
+def _register_llada_v_text_encoder_config():
+    from .text_encoder.configuration import LladaVTextEncoderConfig
 
-    return LladaVOmniConfig
-
-
-@OMNI_MODEL_REGISTRY.register("llada_v_omni")
-def register_llada_v_omni_modeling():
-    from .modeling import LladaVOmni
-
-    return LladaVOmni
+    return LladaVTextEncoderConfig
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_omni")
-def register_llada_v_omni_accelerated_model():
-    from .accelerated import LladaVOmniAccelerated
+@OMNI_MODEL_REGISTRY.register("llada_v_text_encoder")
+def _register_llada_v_text_encoder_model():
+    from .text_encoder.modeling import LladaVTextEncoder
 
-    return LladaVOmniAccelerated
-
-
-@OMNI_PROCESSOR_REGISTRY.register("llada_v_omni")
-def register_llada_v_omni_processor():
-    from .processing import LladaVOmniPreprocessor
-
-    return LladaVOmniPreprocessor
+    return LladaVTextEncoder
 
 
-# Side-effect only: register the HF layout so `OmniModel.from_pretrained` (and the
-# trainer/inferencer that go through it) can read a `LLaDA-V-VeOmni` checkpoint in
-# place. Imported last so the layout module's own imports of `.configuration`
-# resolve against an already-populated package.
-# Side-effect only: register the split-out tower. Imported after `hf_layout` for
-# the same reason, and it has to happen at all because the training graph names
-# `llada_v_vision` as a node -- an unregistered module type fails at graph build.
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_text_encoder")
+def _register_llada_v_text_encoder_accelerated():
+    from .text_encoder.accelerated import LladaVTextEncoderAccelerated
+
+    return LladaVTextEncoderAccelerated
+
+
+@OMNI_PROCESSOR_REGISTRY.register("llada_v_text_encoder")
+def _register_llada_v_text_encoder_processor():
+    from .text_encoder.processing import LladaVTextEncoderPreprocessor
+
+    return LladaVTextEncoderPreprocessor
+
+
+@OMNI_CONFIG_REGISTRY.register("llada_v_llm")
+def _register_llada_v_llm_config():
+    from .llm.configuration import LladaVLlmConfig
+
+    return LladaVLlmConfig
+
+
+@OMNI_MODEL_REGISTRY.register("llada_v_llm")
+def _register_llada_v_llm_model():
+    from .llm.modeling import LladaVLlm
+
+    return LladaVLlm
+
+
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_llm")
+def _register_llada_v_llm_accelerated():
+    from .llm.accelerated import LladaVLlmAccelerated
+
+    return LladaVLlmAccelerated
+
+
 from . import (
-    hf_layout,  # noqa: F401  E402
-    vision,  # noqa: F401  E402
+    hf_layout,  # noqa: F401, E402
+    vision,  # noqa: F401, E402
 )

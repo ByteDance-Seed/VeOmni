@@ -1,4 +1,5 @@
-# LLaDA-MoE-7B-A1B-Instruct masked-diffusion SFT as a single SeedOmni module.
+# LLaDA-MoE-7B-A1B-Instruct masked-diffusion SFT as two SeedOmni modules:
+#   llada_text_encoder (reused from dense LLaDA) + llada_moe_llm (sparse MoE backbone).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada_moe/llada_moe_7b/train/base.yaml \
 #     --model.model_path /path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
@@ -19,7 +20,7 @@ model:
   model_config:
     modules: configs/seed_omni/Llada_moe/llada_moe_7b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada_moe/llada_moe_7b/train/graph_train.yaml
-    # Fed to `LladaMoeOmniPreprocessor.from_pretrained`. `mask_token_id` is read
+    # Fed to `LladaTextEncoderPreprocessor.from_pretrained`. `mask_token_id` is read
     # from the checkpoint's config.json so the worker needs no live model.
     chat_template: llada_moe
     max_seq_len: 2048

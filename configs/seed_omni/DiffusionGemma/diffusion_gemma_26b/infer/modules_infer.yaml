@@ -1,13 +1,25 @@
-# Per-module inference overrides for DiffusionGemma-26B-A4B (SeedOmni).
+# Per-module inference overrides for DiffusionGemma-26B-A4B (3 modules: vision + text_encoder + llm).
 #
-# Single-process eager, not FSDP2 + EP. The sampler
-# (`block_autoregressive_generate`) reaches into `model.model.encoder` and drives the
-# KV cache itself, which bypasses the FSDP2 root pre-forward hook and the expert
-# parallel dispatch -- under `ep_size: 8` the router's global expert index lands on a
-# tensor holding only the local shard (measured: `index 19 out of bounds for
-# dimension 0 with size 16`). Its own docstring states the same limit.
-diffusion_gemma_omni:
-  model_path: diffusion_gemma_omni
+# Single-process eager, not FSDP2 + EP: block-diffusion decoding drives the
+# encoder/decoder KV cache directly on one device.
+diffusion_gemma_vision:
+  model_path: diffusion_gemma_vision
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+
+diffusion_gemma_text_encoder:
+  model_path: diffusion_gemma_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+
+diffusion_gemma_llm:
+  model_path: diffusion_gemma_llm
   ops_implementation:
     attn_implementation: sdpa
   accelerator:

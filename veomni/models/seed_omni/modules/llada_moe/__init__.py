@@ -12,53 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA-MoE as a single SeedOmni module.
-
-The sparse sibling of :mod:`..llada`. Same one-node graph, same sample-mean
-objective, plus a router load-balancing term and an Expert Parallel plan.
-``model_type`` is ``llada_moe_omni`` so the composed-model registries stay
-disjoint from the vendored ``veomni.models.transformers.llada_moe`` entries.
-"""
+"""LLaDA-MoE SeedOmni module (``llada_moe_llm``; reuses ``llada_text_encoder``)."""
 
 from .. import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
-    OMNI_PROCESSOR_REGISTRY,
 )
+from . import hf_layout  # noqa: F401 - register LLADA_MOE_HF_LAYOUT at import time
 
 
-@OMNI_CONFIG_REGISTRY.register("llada_moe_omni")
-def register_llada_moe_omni_config():
-    from .configuration import LladaMoeOmniConfig
+@OMNI_CONFIG_REGISTRY.register("llada_moe_llm")
+def _register_llada_moe_llm_config():
+    from .llm.configuration import LladaMoeLlmConfig
 
-    return LladaMoeOmniConfig
-
-
-@OMNI_MODEL_REGISTRY.register("llada_moe_omni")
-def register_llada_moe_omni_modeling():
-    from .modeling import LladaMoeOmni
-
-    return LladaMoeOmni
+    return LladaMoeLlmConfig
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_moe_omni")
-def register_llada_moe_omni_accelerated_model():
-    from .accelerated import LladaMoeOmniAccelerated
+@OMNI_MODEL_REGISTRY.register("llada_moe_llm")
+def _register_llada_moe_llm_model():
+    from .llm.modeling import LladaMoeLlm
 
-    return LladaMoeOmniAccelerated
-
-
-@OMNI_PROCESSOR_REGISTRY.register("llada_moe_omni")
-def register_llada_moe_omni_processor():
-    from .processing import LladaMoeOmniPreprocessor
-
-    return LladaMoeOmniPreprocessor
+    return LladaMoeLlm
 
 
-# Side-effect only: register the HF layout so `OmniModel.from_pretrained` (and the
-# trainer/inferencer that go through it) can read a
-# `LLaDA-MoE-7B-A1B-Instruct-VeOmni` checkpoint in place. Imported last so the
-# layout module's own imports of `.configuration` resolve against an
-# already-populated package.
-from . import hf_layout  # noqa: F401  E402
+@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_moe_llm")
+def _register_llada_moe_llm_accelerated():
+    from .llm.accelerated import LladaMoeLlmAccelerated
+
+    return LladaMoeLlmAccelerated

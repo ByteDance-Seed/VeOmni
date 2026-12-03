@@ -1,16 +1,11 @@
-# LLaDA-MoE generation FSM: the dense module's low-confidence remasking loop.
-#
-# Same loop as `Llada/llada_8b/infer/graph_infer_gen.yaml`: `generate` lays out the
-# prompt plus a masked answer span on the first pass and commits the most
-# confident masked positions on each later one. The router changes how a token is
-# computed, not which positions are masked or the order they are committed, so
-# the FSM is identical and only the module name differs.
+# LLaDA-MoE-7B-A1B generation FSM: low-confidence remasking across `llada_text_encoder` and `llada_moe_llm`.
 initial: diffuse
 
 states:
   diffuse:
     body:
-      - { from: llada_moe_omni, to: end }
+      - { from: llada_text_encoder, to: llada_moe_llm }
+      - { from: llada_moe_llm,      to: end }
     transitions:
       - { condition: { type: module_signal, key: text_done }, next_state: done }
       - { condition: { type: default }, next_state: diffuse }

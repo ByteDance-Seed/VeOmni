@@ -1,4 +1,4 @@
-# Per-module inference overrides for LLaDA-V-8B (SeedOmni).
+# Per-module inference overrides for LLaDA-V (SeedOmni).
 llada_v_vision:
   model_path: llada_v_vision
   ops_implementation:
@@ -7,8 +7,14 @@ llada_v_vision:
     gradient_checkpointing:
       enable: false
 
-llada_v_omni:
-  model_path: llada_v_omni
+llada_v_text_encoder:
+  model_path: llada_v_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+llada_v_llm:
+  model_path: llada_v_llm
   ops_implementation:
     attn_implementation: flash_attention_2
   accelerator:

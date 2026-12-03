@@ -1,8 +1,5 @@
-# Launcher-style training DAG for LLaDA-MoE: a single node.
-#
-# The mask predictor reads its own sequence and returns `_loss` (the local
-# weighted CE sum) plus an unweighted `aux_loss` from the router. There is no
-# second module, so the edge list is one entry and the executor sums a single
-# per-node loss; the module folds `router_aux_loss_coef * aux_loss` into `_loss`
-# after the sample-count division.
-- { from: llada_moe_omni, to: end }
+# LLaDA-MoE-7B-A1B training DAG:
+#   llada_text_encoder.encode -> llada_moe_llm -> llada_text_encoder.decode -> end
+- { from: llada_text_encoder.encode, to: llada_moe_llm }
+- { from: llada_moe_llm,             to: llada_text_encoder.decode }
+- { from: llada_text_encoder.decode, to: end }

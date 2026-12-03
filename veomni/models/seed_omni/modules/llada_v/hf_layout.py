@@ -14,21 +14,18 @@
 
 """``OmniHFLayout`` for LLaDA-V (native ``llava_llada`` and VeOmni ``llada_v``).
 
-Lets ``OmniTrainer`` / ``OmniModel.from_pretrained`` (and ``convert_model.py``)
-read a LLaDA-V HuggingFace checkpoint directly in place, splitting it into:
+Splits a LLaDA-V HuggingFace checkpoint directly in place across three SeedOmni
+modules without requiring an offline rewrite:
 
-* ``llada_v_vision`` — the SigLIP tower, ``mlp2x_gelu`` projector and
-  ``image_newline`` (``model.vision_tower.vision_tower.vision_model.*``,
-  ``model.mm_projector.*``, ``model.image_newline``);
-* ``llada_v_omni`` — the LLaDA-8B mask predictor backbone, embeddings and
-  ``lm_head`` (all remaining keys).
+* ``llada_v_vision``       — SigLIP tower + ``mlp2x_gelu`` projector + ``image_newline``
+* ``llada_v_text_encoder`` — ``model.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer + image_processor
+* ``llada_v_llm``          — the rest of ``model.*`` (LLaDA-8B decoder layers + final norm)
 
 Native upstream checkpoints (``model_type: llava_llada``) omit ``vision_config``
 and ``preprocessor_config.json``, store only the 26 truncated SigLIP layers
 while keeping ``mm_vision_select_layer: -2`` (relative to 27 layers), and ship
 an out-of-vocabulary ``bos_token_id: 128000``. Normalization of those fields is
-kept private to this module so the global ``hf_layout`` machinery stays generic
-and no offline checkpoint rewrite is required.
+kept private to this module so the global ``hf_layout`` machinery stays generic.
 """
 
 from __future__ import annotations
@@ -38,19 +35,20 @@ import os
 from collections.abc import Iterable
 from typing import Any
 
+from ....transformers.llada_v.configuration_llada_v import LLaDAVConfig
 from ...utils.hf_layout import (
     OMNI_HF_LAYOUT_REGISTRY,
     OmniHFLayout,
     OmniHFModuleLayout,
     read_source_weight_files,
 )
-from .configuration import LladaVOmniConfig
+from .llm.configuration import LladaVLlmConfig
+from .text_encoder.configuration import LladaVTextEncoderConfig
 
 
 _DEFAULT_MASK_TOKEN_ID = 126336
 _MASK_TOKEN_NAMES = ("<|mdm_mask|>", "<|mask|>")
 _VISION_LAYER_PREFIX = "model.vision_tower.vision_tower.vision_model.encoder.layers."
-# google/siglip2-so400m-patch14-384; its full depth is what upstream `mm_vision_select_layer` counts from.
 _SO400M_VISION = {
     "model_type": "siglip_vision_model",
     "hidden_size": 1152,
@@ -63,7 +61,6 @@ _SO400M_VISION = {
     "layer_norm_eps": 1e-6,
     "vision_use_head": False,
 }
-# Upstream fields whose other values select code paths this port does not implement.
 _REQUIRED_SOURCE_VALUES = {
     "mm_projector_type": "mlp2x_gelu",
     "mm_vision_select_feature": "patch",
@@ -114,14 +111,7 @@ def convert_llava_llada_config(
     mask_token_id: int,
     bos_token_id: int | None = None,
 ) -> dict[str, Any]:
-    """Normalize a native ``llava_llada`` config dict into a ``llada_v`` config dict.
-
-    Upstream LLaVA deletes the SigLIP layers after ``mm_vision_select_layer``
-    before saving (leaving 26 layers ``0..25``) while leaving the raw ``-2``
-    index (measured against 27 layers) in ``config.json``. Shift the index by
-    the number of omitted layers so the 26-layer tower reads layer 25
-    (``hidden_states[-1]``), matching upstream LLaDA-V.
-    """
+    """Normalize a native ``llava_llada`` config dict into a ``llada_v`` config dict."""
     for field, expected in _REQUIRED_SOURCE_VALUES.items():
         if src_cfg.get(field, expected) != expected:
             raise ValueError(f"`{field}: {src_cfg[field]!r}` is not supported (expected {expected!r}).")
@@ -142,8 +132,8 @@ def convert_llava_llada_config(
         )
     n_heads = src_cfg["num_attention_heads"]
     out: dict[str, Any] = {
-        "model_type": LladaVOmniConfig.model_type,
-        "architectures": ["LladaVOmni"],
+        "model_type": "llada_v",
+        "architectures": ["LLaDAVForConditionalGeneration"],
         "hidden_size": src_cfg["hidden_size"],
         "intermediate_size": src_cfg["intermediate_size"],
         "num_hidden_layers": src_cfg["num_hidden_layers"],
@@ -174,14 +164,35 @@ def convert_llava_llada_config(
     return out
 
 
-def _load_tokenizer(model_path: str) -> dict[str, Any]:
+def _load_llada_v_config(model_path: str) -> LLaDAVConfig:
+    """Read the checkpoint's ``config.json`` (normalizing native ``llava_llada`` in memory)."""
+    config_path = os.path.join(model_path, "config.json")
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            raw_cfg = json.load(f)
+        if raw_cfg.get("model_type") == "llava_llada":
+            normalized = convert_llava_llada_config(
+                raw_cfg,
+                _count_vision_layers(read_source_weight_files(model_path).keys()),
+                _resolve_mask_token_id(model_path),
+                _resolve_bos_token_id(model_path),
+            )
+            cfg = LLaDAVConfig.from_dict(normalized)
+            cfg._name_or_path = str(model_path)
+            return cfg
+
+    cfg = LLaDAVConfig.from_pretrained(model_path)
+    cfg._name_or_path = str(model_path)
+    return cfg
+
+
+def _load_assets(model_path: str) -> dict[str, Any]:
     from transformers import AutoImageProcessor, AutoTokenizer, SiglipImageProcessor
 
     cfg = _load_llada_v_config(model_path)
     if os.path.exists(os.path.join(model_path, "preprocessor_config.json")):
         image_processor = AutoImageProcessor.from_pretrained(model_path)
     else:
-        # Upstream LLaDA-V omits preprocessor_config.json; synthesize the matching SigLIP processor.
         vision_cfg = getattr(cfg, "vision_config", None)
         if isinstance(vision_cfg, dict):
             size = int(vision_cfg.get("image_size", _SO400M_VISION["image_size"]))
@@ -198,51 +209,7 @@ def _load_tokenizer(model_path: str) -> dict[str, Any]:
     }
 
 
-def _build_llada_v_config(hf: Any) -> LladaVOmniConfig:
-    """Turn the loaded HF config into the backbone module's config.
-
-    ``LLaDAVConfig`` is a ``@strict`` dataclass, so ``from_dict`` materialises every
-    key in the source dict as an *instance* attribute -- including
-    ``model_type: "llada_v"``, which then shadows the class attribute
-    ``"llada_v_omni"`` the SeedOmni registries key on. Restoring the registry
-    key ensures ``convert_model.py`` and ``OmniModel`` resolve ``LladaVOmni``.
-    """
-    config = LladaVOmniConfig.from_dict(hf.to_dict())
-    config.model_type = LladaVOmniConfig.model_type
-    return config
-
-
-def _load_llada_v_config(model_path: str) -> LladaVOmniConfig:
-    """Read the checkpoint's ``config.json`` (normalizing native ``llava_llada`` in memory)."""
-    config_path = os.path.join(model_path, "config.json")
-    if os.path.exists(config_path):
-        with open(config_path) as f:
-            raw_cfg = json.load(f)
-        if raw_cfg.get("model_type") == "llava_llada":
-            normalized = convert_llava_llada_config(
-                raw_cfg,
-                _count_vision_layers(read_source_weight_files(model_path).keys()),
-                _resolve_mask_token_id(model_path),
-                _resolve_bos_token_id(model_path),
-            )
-            cfg = LladaVOmniConfig.from_dict(normalized)
-            cfg.model_type = LladaVOmniConfig.model_type
-            cfg._name_or_path = str(model_path)
-            return cfg
-
-    cfg = LladaVOmniConfig.from_pretrained(model_path)
-    cfg.model_type = LladaVOmniConfig.model_type
-    cfg._name_or_path = str(model_path)
-    return cfg
-
-
 def _build_vision_config(hf: Any) -> Any:
-    """The tower's half of the upstream config, plus the two projector widths.
-
-    ``mm_hidden_size`` is the tower's output width and ``hidden_size`` the
-    backbone's; the projector maps between them, so both have to reach the
-    vision node even though only one of them is a ``vision_config`` field.
-    """
     from .vision.configuration import LladaVVisionConfig
 
     dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
@@ -258,33 +225,61 @@ def _build_vision_config(hf: Any) -> Any:
     )
 
 
+def _build_text_encoder_config(hf: Any) -> LladaVTextEncoderConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    vision_cfg = hf.vision_config
+    if isinstance(vision_cfg, dict):
+        side = int(vision_cfg["image_size"]) // int(vision_cfg["patch_size"])
+    else:
+        side = int(vision_cfg.image_size) // int(vision_cfg.patch_size)
+    image_seq_len = side * (side + 1)
+    return LladaVTextEncoderConfig(
+        vocab_size=hf.vocab_size,
+        hidden_size=hf.hidden_size,
+        tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", False)),
+        lm_head_bias=False,
+        pad_token_id=getattr(hf, "pad_token_id", None),
+        mask_token_id=getattr(hf, "mask_token_id", _DEFAULT_MASK_TOKEN_ID),
+        image_seq_len=image_seq_len,
+        **kwargs,
+    )
+
+
+def _build_llm_config(hf: Any) -> LladaVLlmConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return LladaVLlmConfig(text_config=hf.to_dict(), **kwargs)
+
+
 LLADA_V_HF_LAYOUT = OmniHFLayout(
     modules={
         "llada_v_vision": OmniHFModuleLayout(
-            # The tower and the projector it feeds. `key_prefixes` stays a slice of
-            # the same checkpoint, so no offline split step is needed: the router
-            # hands these 426 tensors to this module and the rest to the backbone.
             key_prefixes=(
-                # The vendored `LLaDAVVisionTower` rebuilds a `vision_model` level
-                # that transformers v5 dropped, so the source nests it three deep.
-                # Mapping the whole prefix (rather than `model.vision_tower.`) is
-                # what makes the module's own keys start at `vision_model.`, which
-                # is where `SiglipVisionModel` reads them.
                 ("model.vision_tower.vision_tower.vision_model.", "vision_model."),
                 ("model.mm_projector.", "mm_projector."),
                 ("model.image_newline", "image_newline"),
             ),
             build_config=_build_vision_config,
         ),
-        "llada_v_omni": OmniHFModuleLayout(
-            # Everything else: the mask predictor, its embedding and its head. The
-            # empty source prefix is the fallback -- the router sorts longest-first,
-            # so the tower's prefixes win for the keys they name.
-            key_prefixes=(("", ""),),
-            build_config=_build_llada_v_config,
-            build_assets=_load_tokenizer,
+        "llada_v_text_encoder": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.embed_tokens.", "embed_tokens."),
+                ("lm_head.", "lm_head."),
+            ),
+            build_config=_build_text_encoder_config,
+            build_assets=_load_assets,
+        ),
+        "llada_v_llm": OmniHFModuleLayout(
+            key_prefixes=(("model.", "language_model."),),
+            build_config=_build_llm_config,
         ),
     },
+    tied_source_keys={"lm_head.weight": "model.embed_tokens.weight"},
     graph_dir="configs/seed_omni/Llada_v/llada_v_8b",
     training_graphs="train/graph_train.yaml",
     generation_graphs="infer/graph_infer_gen.yaml",

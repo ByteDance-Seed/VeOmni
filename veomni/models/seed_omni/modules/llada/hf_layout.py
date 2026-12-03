@@ -14,21 +14,21 @@
 
 """``OmniHFLayout`` for LLaDA (``model_type: llada``).
 
-Lets ``OmniTrainer`` / ``OmniModel.from_pretrained`` read a
-``LLaDA-8B-Instruct-veomni`` checkpoint in place, without an offline split.
+Splits an upstream ``LLaDA-8B-Instruct-veomni`` checkpoint in place across two
+SeedOmni modules without requiring an offline split:
 
-The family is a single module, so the layout is the degenerate case: one entry
-that claims every weight key unchanged. ``key_prefixes=()`` means "no rewriting"
--- the ``OmniHFModuleLayout`` docstring reserves an empty tuple for a module whose
-source names already match, which is what a one-module family always is.
+* ``llada_text_encoder`` — ``model.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer
+* ``llada_llm``          — the rest of ``model.*`` (decoder layers + final norm)
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from ....transformers.llada.configuration_llada import LLaDAConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
-from .configuration import LladaOmniConfig
+from .llm.configuration import LladaLlmConfig
+from .text_encoder.configuration import LladaTextEncoderConfig
 
 
 def _load_tokenizer(model_path: str) -> dict[str, Any]:
@@ -37,48 +37,52 @@ def _load_tokenizer(model_path: str) -> dict[str, Any]:
     return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
 
 
-def _build_llada_config(hf: Any) -> LladaOmniConfig:
-    """Turn the upstream config dict into this module's config.
-
-    ``LLaDAConfig`` is a ``@strict`` dataclass, so ``from_dict`` materialises
-    every key in the source dict as an *instance* attribute -- including
-    ``model_type: "llada"``, which then shadows the class attribute
-    ``"llada_omni"`` the SeedOmni registries key on. ``convert_model.py`` reads
-    that attribute to pick the module class, so leaving it as ``llada`` makes the
-    conversion fail with ``Unknown OmniModel name``.
-    """
-    config = LladaOmniConfig.from_dict(hf.to_dict())
-    config.model_type = LladaOmniConfig.model_type
-    return config
-
-
-def _load_llada_config(model_path: str) -> LladaOmniConfig:
-    """Read the checkpoint's own config through the Omni subclass.
-
-    ``from_pretrained`` on the subclass picks up the vendored ``LLaDAConfig``
-    fields (``mask_token_id``, head counts, vocabulary) and stamps the
-    ``llada_omni`` ``model_type`` the registries key on.
-    """
-    cfg = LladaOmniConfig.from_pretrained(model_path)
-    cfg.model_type = LladaOmniConfig.model_type
+def _load_llada_config(model_path: str) -> LLaDAConfig:
+    cfg = LLaDAConfig.from_pretrained(model_path)
     cfg._name_or_path = str(model_path)
     return cfg
 
 
+def _text_encoder_config(hf: Any) -> LladaTextEncoderConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return LladaTextEncoderConfig(
+        vocab_size=hf.vocab_size,
+        hidden_size=hf.hidden_size,
+        tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", False)),
+        lm_head_bias=False,
+        pad_token_id=getattr(hf, "pad_token_id", None),
+        mask_token_id=getattr(hf, "mask_token_id", 126336),
+        **kwargs,
+    )
+
+
+def _llm_config(hf: Any) -> LladaLlmConfig:
+    dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
+    kwargs: dict[str, Any] = {}
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    return LladaLlmConfig(text_config=hf.to_dict(), **kwargs)
+
+
 LLADA_HF_LAYOUT = OmniHFLayout(
     modules={
-        "llada_omni": OmniHFModuleLayout(
-            # `("", "")` -- the empty source prefix matches every key, so this
-            # one module claims the whole checkpoint under its own names. An
-            # empty *tuple* would mean "this module owns no keys at all":
-            # `_rules` flattens the pairs, so `()` yields no rule, `route()`
-            # returns None for every key, and `load_module_from_hf_source` takes
-            # its weight-free branch and leaves the model uninitialised.
-            key_prefixes=(("", ""),),
-            build_config=_build_llada_config,
+        "llada_text_encoder": OmniHFModuleLayout(
+            key_prefixes=(
+                ("model.embed_tokens.", "embed_tokens."),
+                ("lm_head.", "lm_head."),
+            ),
+            build_config=_text_encoder_config,
             build_assets=_load_tokenizer,
         ),
+        "llada_llm": OmniHFModuleLayout(
+            key_prefixes=(("model.", "language_model."),),
+            build_config=_llm_config,
+        ),
     },
+    tied_source_keys={"lm_head.weight": "model.embed_tokens.weight"},
     graph_dir="configs/seed_omni/Llada/llada_8b",
     training_graphs="train/graph_train.yaml",
     generation_graphs="infer/graph_infer_gen.yaml",

@@ -1,4 +1,4 @@
-# LLaDA-MoE-7B-A1B inference: low-confidence remasking, one module.
+# LLaDA-MoE-7B-A1B inference: low-confidence remasking across `llada_text_encoder` and `llada_moe_llm`.
 #
 #   bash train.sh tasks/omni/infer_omni.py configs/seed_omni/Llada_moe/llada_moe_7b/infer/base.yaml \
 #     --model.model_path /path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \

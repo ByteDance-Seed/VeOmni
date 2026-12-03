@@ -12,25 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for DiffusionGemma's generation entry point.
+"""Unit tests for DiffusionGemma's 3-module generation FSM driver (`DiffusionGemmaTextEncoder`).
 
-The sampler itself is covered where it lives
-(``tests/models/test_diffusion_gemma_generation.py``); what these tests pin is the
-FSM contract around it: one pass must emit exactly one ``generated`` row and one
-``text_done``, a second pass must emit nothing, and the end-of-turn ids must come
-from the tokenizer rather than from a guess.
-
-A 26B checkpoint cannot load here, and calling the sampler for real would only
-re-test the sampler, so it is stubbed -- but the stub receives the real argument
-names, which is what catches a rename.
+Pins the FSM contract:
+* End-of-turn ids come from the tokenizer's EOT markers, NOT from ``eos_token_id``.
+* ``prompt_encode`` embeds the prompt and flags ``is_prompt_prefill=True``.
+* ``diffuse`` runs entropy-bounded denoising steps, commits finished blocks via
+  ``commit_canvas_embeds``, emits ``SIGNAL_TEXT_DONE`` and a single ``generated``
+  item when EOT or ``max_blocks`` is reached, and emits nothing on subsequent passes.
+* Missing prompt tensors fail loudly instead of sampling from nothing.
+* ``reset_local_inference_state()`` clears all per-request state.
 """
 
 from __future__ import annotations
 
+import pytest
 import torch
 
-from veomni.models.seed_omni.modules.diffusion_gemma import modeling as mod
-from veomni.models.seed_omni.modules.diffusion_gemma.modeling import SIGNAL_TEXT_DONE, DiffusionGemmaOmni
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder import (
+    DiffusionGemmaTextEncoder,
+    DiffusionGemmaTextEncoderConfig,
+)
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder import modeling as mod
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.modeling import SIGNAL_TEXT_DONE
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 class _StubTokenizer:
@@ -54,18 +62,21 @@ class _StubConversationItem:
         self.meta = {}
 
 
-def _bare_module() -> DiffusionGemmaOmni:
-    """A module carrying only what ``generate`` reads.
-
-    ``__new__`` plus a real ``nn.Module.__init__``: loading the 26B config would
-    allocate a 26B skeleton, and the fields ``generate`` touches are five.
-    """
-    module = DiffusionGemmaOmni.__new__(DiffusionGemmaOmni)
-    torch.nn.Module.__init__(module)
-    module._stub_anchor = torch.nn.Parameter(torch.zeros(1))
-    module._tokenizer = _StubTokenizer()
-    module._infer_done = False
-    return module
+def _tiny_text_encoder(canvas_length: int = 3) -> DiffusionGemmaTextEncoder:
+    cfg = DiffusionGemmaTextEncoderConfig(
+        vocab_size=64,
+        hidden_size=16,
+        pad_token_id=0,
+        eos_token_id=1,
+        image_token_id=60,
+        canvas_length=canvas_length,
+        tie_word_embeddings=True,
+    )
+    cfg._attn_implementation = "eager"
+    te = DiffusionGemmaTextEncoder(cfg)
+    te.tokenizer = _StubTokenizer()
+    te.eval()
+    return te
 
 
 def _request(prompt_ids: list[int]) -> list[list[_StubConversationItem]]:
@@ -74,82 +85,62 @@ def _request(prompt_ids: list[int]) -> list[list[_StubConversationItem]]:
 
 def test_end_of_turn_ids_come_from_the_tokenizer_not_from_eos():
     """``eos`` does not close a turn on these checkpoints; ``eot`` does."""
-    module = _bare_module()
+    te = _tiny_text_encoder()
 
-    ids = module._end_of_turn_ids()
+    ids = te._end_of_turn_ids()
 
     assert 42 in ids
-    # `eos_token_id` is 1 here and is deliberately absent: treating it as an
-    # end-of-turn would truncate the answer after its first sentence.
+    assert 43 in ids
     assert 1 not in ids
     assert ids == sorted(ids)
 
 
-def test_one_pass_emits_text_done_and_the_decoded_span(monkeypatch):
-    """The FSM relies on exactly one `generated` row from the single pass."""
-    captured: dict = {}
+def test_prompt_then_single_step_block_emits_text_done_and_stops():
+    """Full FSM cycle: prompt_encode -> diffuse init -> diffuse step -> text_done -> no-op."""
+    te = _tiny_text_encoder(canvas_length=3)
 
-    def fake_generate(model, prompt_inputs, eos_token_ids, config, max_blocks):
-        captured["prompt_inputs"] = prompt_inputs
-        captured["eos_token_ids"] = eos_token_ids
-        captured["num_steps"] = config.num_steps
-        captured["max_blocks"] = max_blocks
-        return torch.tensor([[7, 8, 42]])
+    # Pass 1: prompt_encode
+    out1 = te.generate(conversation_list=_request([2, 5, 6]), generation_kwargs={"num_steps": 1, "max_blocks": 1})
+    assert out1["is_prompt_prefill"] is True
+    assert out1["encoder_inputs_embeds"].shape == (1, 3, 16)
 
-    monkeypatch.setattr(mod, "block_autoregressive_generate", fake_generate)
-    module = _bare_module()
+    # Pass 2: diffuse step 0 init (emits initial canvas embeds for llm)
+    out2 = te.generate(generation_kwargs={"num_steps": 1, "max_blocks": 1})
+    assert out2["is_prompt_prefill"] is False
+    assert out2["decoder_inputs_embeds"].shape == (1, 3, 16)
+    assert out2["self_conditioning_embeddings"] is None
+    assert out2["commit_canvas_embeds"] is None
 
-    out = module.generate(
-        conversation_list=_request([1, 2, 3]),
-        generation_kwargs={"num_steps": 12, "max_blocks": 2},
-    )
+    # Pass 3: diffuse receives llm hidden states -> num_steps==1 & max_blocks==1 finishes immediately.
+    fake_hidden = torch.randn(1, 3, 16)
+    out3 = te.generate(dg_hidden_states=fake_hidden, generation_kwargs={"num_steps": 1, "max_blocks": 1})
+    assert out3[mod.FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
+    assert out3["generated"]["type"] == "text"
+    assert 1 <= len(out3["generated"]["meta"]["token_ids"]) <= 3
 
-    assert out[mod.FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
-    assert out["generated"]["type"] == "text"
-    assert out["generated"]["meta"]["token_ids"] == [7, 8, 42]
-    # The sampler's budget reaches it through the argument names, not a positional
-    # guess: a rename in `EntropyBoundedSamplerConfig` has to fail here.
-    assert captured["num_steps"] == 12
-    assert captured["max_blocks"] == 2
-    assert 42 in captured["eos_token_ids"]
-    assert captured["prompt_inputs"]["input_ids"].tolist() == [1, 2, 3]
-
-
-def test_second_pass_emits_nothing(monkeypatch):
-    """A repeated FSM pass must not sample a second answer."""
-    calls = {"n": 0}
-
-    def fake_generate(*args, **kwargs):  # noqa: ARG001
-        calls["n"] += 1
-        return torch.tensor([[5]])
-
-    monkeypatch.setattr(mod, "block_autoregressive_generate", fake_generate)
-    module = _bare_module()
-
-    module.generate(conversation_list=_request([1]), generation_kwargs={})
-    out = module.generate(conversation_list=_request([1]), generation_kwargs={})
-
-    assert calls["n"] == 1
-    assert out == {}
+    # Pass 4: post-done pass must not emit another answer.
+    out4 = te.generate(dg_hidden_states=fake_hidden, generation_kwargs={"num_steps": 1, "max_blocks": 1})
+    assert "generated" not in out4
+    assert out4["decoder_inputs_embeds"] is None
 
 
 def test_missing_prompt_is_refused_rather_than_sampled_from_nothing():
     """An unprocessed carrier must fail loudly instead of sampling a blank prompt."""
-    module = _bare_module()
+    te = _tiny_text_encoder()
 
-    try:
-        module.generate(conversation_list=[[_StubConversationItem("<not encoded>")]], generation_kwargs={})
-    except ValueError as error:
-        assert "preprocessor" in str(error)
-    else:
-        raise AssertionError("generate accepted a carrier with no encoded prompt")
+    with pytest.raises(ValueError, match="preprocessor"):
+        te.generate(conversation_list=[[_StubConversationItem("<not encoded>")]], generation_kwargs={})
 
 
-def test_reset_clears_the_emit_guard_between_requests():
-    """Without the reset, the second request would return an empty answer."""
-    module = _bare_module()
-    module._infer_done = True
+def test_reset_clears_fsm_state_between_requests():
+    """Without the reset, the second request would stay in done state."""
+    te = _tiny_text_encoder()
+    te._dg_done = True
+    te._dg_phase = "diffuse"
+    te._dg_canvas = torch.zeros(1, 3, dtype=torch.long)
 
-    module.reset_local_inference_state()
+    te.reset_local_inference_state()
 
-    assert module._infer_done is False
+    assert te._dg_done is False
+    assert te._dg_phase == "prompt"
+    assert te._dg_canvas is None
