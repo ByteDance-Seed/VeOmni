@@ -597,12 +597,16 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             for key in ("device_map", "max_memory", "offload_folder", "offload_buffers")
             if key in kwargs
         }
-        dtype = kwargs.pop("dtype", kwargs.pop("torch_dtype", None))
-        if dtype is not None and dtype != "auto":
-            kwargs["torch_dtype"] = getattr(torch, dtype) if isinstance(dtype, str) else dtype
+        torch_dtype = kwargs.pop("torch_dtype", None)
+        dtype = kwargs.pop("dtype", None) or torch_dtype
+        if dtype == "auto":
+            dtype = None
+        if dtype is not None:
+            dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
+            kwargs["torch_dtype"] = dtype
         loaded = Checkpoint.from_pretrained(path, **config.to_diffuser_dict(), **kwargs)
         source = loaded[0] if isinstance(loaded, tuple) else loaded
         model = super().from_pretrained(
-            None, *args, config=config, state_dict=source.state_dict(), dtype=source.dtype, **dispatch
+            None, *args, config=config, state_dict=source.state_dict(), dtype=dtype or source.dtype, **dispatch
         )
         return (model, loaded[1]) if isinstance(loaded, tuple) else model
