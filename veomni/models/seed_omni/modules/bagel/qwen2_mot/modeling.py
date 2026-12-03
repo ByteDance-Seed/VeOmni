@@ -189,30 +189,25 @@ class InferenceMixin:
         generation_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run serial CFG denoise forwards over active branches and write ``flow_hidden``."""
+        """Run one stacked CFG denoise forward across all active branches."""
         del kwargs
         tail, query = self._prepare_denoise_query(conversation_list, generation_kwargs)
-
-        hiddens: list[torch.Tensor] = []
-        for inputs in self._generation_state.iter_serial_denoise_inputs(
+        inputs = self._generation_state.preprocess_parallel_denoise_inputs(
             query,
             generation_kwargs or {},
             timestep=tail.meta.get("timestep"),
+            empty_cache_factory=self._new_empty_cache,
             device=self.device,
             dtype=self.dtype,
-        ):
-            outputs = self.forward_inference(
-                **inputs,
-                update_past_key_values=False,
-                is_causal=False,
-                mode="gen",
-            )
-            hiddens.append(outputs["hidden_states"])
-        if not hiddens:
-            raise RuntimeError("BAGEL Qwen2-MoT denoise branch produced no branch hidden states.")
-
+        )
+        outputs = self.forward_inference(
+            **inputs,
+            update_past_key_values=False,
+            is_causal=False,
+            mode="gen",
+        )
         tail.meta[BAGEL_PHASE_KEY] = BAGEL_FLOW_HIDDEN
-        tail.value = torch.cat(hiddens, dim=0).to(device=self.device, dtype=self.dtype)
+        tail.value = outputs["hidden_states"].to(device=self.device, dtype=self.dtype)
         return {"conversation_list": conversation_list}
 
     def collect_velocity(
@@ -733,42 +728,6 @@ class MeterMixin(MetricMeterMixin):
         return (dense_flops + attn_flops) / 1e12
 
 
-class InferenceMixinAccelerated(InferenceMixin):
-    """Packed CFG denoise for the FSDP/runtime MoT class.
-
-    Stacks active CFG branches into one ``forward_inference`` call so decoder
-    layers unshard once per denoise step. ``generate`` and ``collect_velocity``
-    stay on :class:`~.modeling.InferenceMixin`.
-    """
-
-    def denoise_branch(
-        self,
-        conversation_list: list[ConversationItem] | None = None,
-        generation_kwargs: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        """Run one stacked CFG denoise forward across all active branches."""
-        del kwargs
-        tail, query = self._prepare_denoise_query(conversation_list, generation_kwargs)
-        inputs = self._generation_state.preprocess_parallel_denoise_inputs(
-            query,
-            generation_kwargs or {},
-            timestep=tail.meta.get("timestep"),
-            empty_cache_factory=self._new_empty_cache,
-            device=self.device,
-            dtype=self.dtype,
-        )
-        outputs = self.forward_inference(
-            **inputs,
-            update_past_key_values=False,
-            is_causal=False,
-            mode="gen",
-        )
-        tail.meta[BAGEL_PHASE_KEY] = BAGEL_FLOW_HIDDEN
-        tail.value = outputs["hidden_states"].to(device=self.device, dtype=self.dtype)
-        return {"conversation_list": conversation_list}
-
-
 class BagelQwen2MoTCore(PretrainedOmniModule):
     """Shared weights, packed train/infer forward, and generation-state shell.
 
@@ -814,7 +773,7 @@ class BagelQwen2MoTCore(PretrainedOmniModule):
         return {"hidden_states": output.packed_query_sequence}
 
 
-class BagelQwen2MoT(TrainingMixin, MeterMixin, InferenceMixinAccelerated, BaseMixin, BagelQwen2MoTCore):
+class BagelQwen2MoT(TrainingMixin, MeterMixin, InferenceMixin, BaseMixin, BagelQwen2MoTCore):
     """HF-native eager Qwen2-MoT with serial CFG denoise."""
 
 

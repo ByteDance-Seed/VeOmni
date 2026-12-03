@@ -158,23 +158,6 @@ class TrainingMixin(TrainingModuleMixin):
             rates.append(self._rate_of(item))
         return {"waveforms": waveforms, "sampling_rates": rates}
 
-    def encode(self, **kwargs: Any) -> Dict[str, Any]:
-        """All-gather the units inside Mimi that nothing else will, encode, give the memory back.
-
-        Done here rather than in ``encode_pre`` because a ``pre_forward`` hook
-        runs *outside* the FSDP-wrapped call: at that point not even this
-        module's own root unit has unsharded, so Mimi's convolutional encoder —
-        in no ``_no_split_modules`` entry, hence part of that root unit — is
-        still sharded. Inside the endpoint body both halves are readable, which
-        is the same reason the audio tower casts its mel features in ``forward``
-        rather than in its pre-hook.
-        """
-        self._unshard_mimi_units()
-        try:
-            return super().encode(**kwargs)
-        finally:
-            self._reshard_mimi_units()
-
     def _unshard_mimi_units(self) -> None:
         """All-gather every FSDP2 unit under Mimi, once per encode.
 
@@ -325,9 +308,9 @@ class Qwen3OmniCodec(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMod
     # normally, but ``MimiResidualVectorQuantizer`` is only ever reached by
     # *method* (``_encode_frame`` -> ``quantizer.encode`` -> the semantic and
     # acoustic instances' ``encode``), where FSDP2 installs no hook. The
-    # accelerated wrapper all-gathers the units under Mimi itself; see
-    # ``accelerated.TrainingMixin._unshard_mimi_units``, which also explains why
-    # it is one window rather than FSDP's per-method registration.
+    # ``encode`` all-gathers the units under Mimi itself; see
+    # :meth:`_unshard_mimi_units`, which also explains why it is one window
+    # rather than FSDP's per-method registration.
     _no_split_modules = [
         "Qwen3OmniMoeCode2WavTransformerLayer",
         "Qwen3OmniMoeCode2WavDecoderBlock",
@@ -431,10 +414,18 @@ class Qwen3OmniCodec(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMod
         batched beside a long one would end with codes for its own silence and
         train the talker to emit them. A frozen 79M encoder over a handful of
         clips is not where a step's time goes, so there is nothing to buy back.
+
+        All-gathers the units inside Mimi that nothing else will, then gives the
+        memory back: a ``pre_forward`` hook runs *outside* the FSDP-wrapped call,
+        where Mimi's convolutional encoder is still sharded.
         """
         waveforms = waveforms or []
         rates = sampling_rates or []
-        return {"codes": [self.encode_wav(w, sampling_rate=r) for w, r in zip(waveforms, rates, strict=True)]}
+        self._unshard_mimi_units()
+        try:
+            return {"codes": [self.encode_wav(w, sampling_rate=r) for w, r in zip(waveforms, rates, strict=True)]}
+        finally:
+            self._reshard_mimi_units()
 
     def decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
         """Decode ``(num_quantizers, T)`` or ``(B, num_quantizers, T)`` codes to a waveform.

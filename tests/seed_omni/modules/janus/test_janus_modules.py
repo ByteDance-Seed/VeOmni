@@ -86,13 +86,23 @@ _VQ_CONFIG = {
 
 
 @_CPU
-def test_every_module_registers_config_model_accelerated_and_processor():
+def test_every_module_registers_config_model_and_processor():
+    """Each Janus module resolves through the config and model registries.
+
+    There is one class per module, so the useful check is that the registry
+    entries exist, build a class, and that class is a SeedOmni module carrying
+    its own graph hooks.
+    """
+    from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
+    from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
+
     for name in MODULES:
         assert name in OMNI_CONFIG_REGISTRY, name
         assert name in OMNI_MODEL_REGISTRY, name
-        assert name in OMNI_MODEL_REGISTRY, name
         # Registry lookups are factories, so the entry has to be called.
-        assert issubclass(OMNI_MODEL_REGISTRY[name](), OMNI_MODEL_REGISTRY[name]()), name
+        module_cls = OMNI_MODEL_REGISTRY[name]()
+        assert issubclass(module_cls, PretrainedOmniModule), name
+        assert issubclass(module_cls, BaseMixin), name
     # Only the towers bind a processor; the backbone and the vocabulary module
     # have nothing to preprocess on the CPU side.
     assert "janus_siglip" in OMNI_PROCESSOR_REGISTRY

@@ -330,16 +330,6 @@ class TrainingMixin(TrainingModuleMixin):
         start = ps.sp_rank * per_rank
         return {"pixel_values": padded_pixels[start : start + per_rank]}
 
-    def encode(
-        self,
-        pixel_values: torch.Tensor | list[torch.Tensor],
-        **kwargs: object,
-    ) -> dict[str, Any]:
-        """Encode ``pixel_values``; under SP, defer posterior sampling until ``encode_post`` gathers all shards."""
-        if get_parallel_state().sp_size > 1 and self._sp_encode_count is not None:
-            return {"latents": self.offline_encode(pixel_values=pixel_values, **kwargs)["encoded_cache"]}
-        return super().encode(pixel_values=pixel_values, **kwargs)
-
     @post_forward("encode", "online_process")
     def encode_post(self, latents: torch.Tensor | list[torch.Tensor]) -> dict[str, Any]:
         """Gather SP posterior shards, sample scaled latents after gather, and write latents onto conversation items."""
@@ -408,27 +398,6 @@ class TrainingMixin(TrainingModuleMixin):
                 cache_tensor = cache_tensor.reshape(2, z_channels, *cache_tensor.shape[-2:])
             cropped_caches.append(cache_tensor)
         return self._sample_posteriors_list(cropped_caches)
-
-    def _encode_posterior_list(
-        self,
-        pixel_values: list[torch.Tensor],
-        *,
-        min_passes: int = 0,
-    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Align the number of encoder passes across ``fsdp_group`` / ``sp_group`` so FSDP unshards stay in lockstep."""
-        if pixel_values and dist.is_initialized():
-            ps = get_parallel_state()
-            shard_group = ps.fsdp_group if ps.fsdp_group is not None else (ps.sp_group if ps.sp_size > 1 else None)
-            if shard_group is not None:
-                local_shapes = {(int(image.shape[-2]), int(image.shape[-1])) for image in pixel_values}
-                passes_tensor = torch.tensor(
-                    max(len(local_shapes), min_passes),
-                    device=self._encoder_device,
-                    dtype=torch.int64,
-                )
-                dist.all_reduce(passes_tensor, op=dist.ReduceOp.MAX, group=shard_group)
-                min_passes = int(passes_tensor.item())
-        return super()._encode_posterior_list(pixel_values, min_passes=min_passes)
 
     def _gather_encode_output(self, output: torch.Tensor) -> torch.Tensor:
         """All-gather batch-sharded VAE outputs across the SP group and trim SP batch padding."""
@@ -621,7 +590,14 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
         pixel_values: torch.Tensor | list[torch.Tensor],
         **kwargs: object,
     ) -> dict[str, Any]:
-        """Encode ``pixel_values`` into scaled VAE latent grids."""
+        """Encode ``pixel_values`` into scaled VAE latent grids.
+
+        Under SP, defer posterior sampling until ``encode_post`` has gathered
+        every rank's shard: sampling per rank would draw different noise on each
+        and the shards would no longer line up.
+        """
+        if get_parallel_state().sp_size > 1 and self._sp_encode_count is not None:
+            return {"latents": self.offline_encode(pixel_values=pixel_values, **kwargs)["encoded_cache"]}
         del kwargs
         if isinstance(pixel_values, list):
             posteriors = self._encode_posterior_list(pixel_values)
@@ -659,9 +635,28 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
         *,
         min_passes: int = 0,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Encode a list of ``[C, H, W]`` images at their native shapes, batching equal shapes."""
+        """Encode a list of ``[C, H, W]`` images at their native shapes, batching equal shapes.
+
+        The pass count is aligned across ``fsdp_group`` / ``sp_group`` first: FSDP
+        unshards every rank's root unit on the first pass, so a rank whose shapes
+        group differently would issue a different number of encoder passes and
+        desync the collectives.
+        """
         if not pixel_values:
             return []
+
+        if dist.is_initialized():
+            ps = get_parallel_state()
+            shard_group = ps.fsdp_group if ps.fsdp_group is not None else (ps.sp_group if ps.sp_size > 1 else None)
+            if shard_group is not None:
+                local_shapes = {(int(image.shape[-2]), int(image.shape[-1])) for image in pixel_values}
+                passes_tensor = torch.tensor(
+                    max(len(local_shapes), min_passes),
+                    device=self._encoder_device,
+                    dtype=torch.int64,
+                )
+                dist.all_reduce(passes_tensor, op=dist.ReduceOp.MAX, group=shard_group)
+                min_passes = int(passes_tensor.item())
 
         shape_groups: dict[tuple[int, int], list[int]] = {}
         normalized: list[torch.Tensor] = []

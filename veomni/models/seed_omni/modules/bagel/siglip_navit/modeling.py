@@ -211,22 +211,6 @@ class TrainingMixin(TrainingModuleMixin):
             "token_lens": local_token_lens,
         }
 
-    def forward(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """Isolate SP-sharded attention dropout RNG from downstream modules when enabled."""
-        if (
-            get_parallel_state().sp_size > 1
-            and self.training
-            and float(getattr(self.config, "attention_dropout", 0.0)) > 0.0
-        ):
-            fork_kwargs: dict[str, Any] = (
-                {"devices": []}
-                if self.device.type == "cpu"
-                else {"devices": [self.device], "device_type": self.device.type}
-            )
-            with torch.random.fork_rng(**fork_kwargs):
-                return super().forward(*args, **kwargs)
-        return super().forward(*args, **kwargs)
-
     @post_forward("forward")
     def forward_post(
         self,
@@ -392,6 +376,49 @@ class BagelSiglipNavit(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pre
         return self.vit_pos_embed.pos_embed.device
 
     def forward(  # type: ignore[override]
+        self,
+        patchified_pixel_values: torch.Tensor,
+        patchified_position_ids: torch.LongTensor,
+        cu_seqlens: torch.IntTensor,
+        max_seqlen: int,
+        token_lens: torch.IntTensor,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Isolate SP-sharded attention dropout RNG from downstream modules when enabled.
+
+        Every SP rank runs the same sharded attention with a different dropout
+        mask; without the fork, each rank advances the global generator by a
+        different amount and the following modules diverge.
+        """
+        if (
+            get_parallel_state().sp_size > 1
+            and self.training
+            and float(getattr(self.config, "attention_dropout", 0.0)) > 0.0
+        ):
+            fork_kwargs: dict[str, Any] = (
+                {"devices": []}
+                if self.device.type == "cpu"
+                else {"devices": [self.device], "device_type": self.device.type}
+            )
+            with torch.random.fork_rng(**fork_kwargs):
+                return self._forward_encoder(
+                    patchified_pixel_values,
+                    patchified_position_ids,
+                    cu_seqlens,
+                    max_seqlen,
+                    token_lens,
+                    **kwargs,
+                )
+        return self._forward_encoder(
+            patchified_pixel_values,
+            patchified_position_ids,
+            cu_seqlens,
+            max_seqlen,
+            token_lens,
+            **kwargs,
+        )
+
+    def _forward_encoder(  # type: ignore[override]
         self,
         patchified_pixel_values: torch.Tensor,
         patchified_position_ids: torch.LongTensor,
