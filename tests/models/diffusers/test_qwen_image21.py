@@ -28,8 +28,10 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match
 from tests.models.tiny_configs import tiny_qwen_image21_config
 from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.distributed.async_offload import apply_async_activation_offload
 from veomni.models import save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
+    QwenImage21Rope,
     QwenImage21Transformer2DModel,
 )
 
@@ -199,6 +201,54 @@ def test_all_checkpoint_config_inputs_validate_patch_size(tmp_path):
         with pytest.raises(ValueError, match="patch_size must be 1"):
             QwenImage21Transformer2DModel.from_pretrained(tmp_path, config=config, patch_size=2)
     assert model.config.patch_size == 1
+
+
+def test_rope_checks_signed_bounds_before_lookup():
+    rope = QwenImage21Rope((2, 2, 2))
+    cpu = torch.device("cpu")
+    frequencies = rope([(1, 2048, 2)], [True] * 4096, cpu)
+    torch.testing.assert_close(frequencies[0, 1], rope.frequencies[1][-1024, 0])
+    with pytest.raises(ValueError, match="RoPE"):
+        rope([(1, 2050, 2)], [True] * 4100, cpu)
+    frequencies = rope([(1, 2, 2)], [False] * 8191 + [True] * 4, cpu)
+    torch.testing.assert_close(frequencies[-1, 0], rope.frequencies[0][8191, 0])
+    with pytest.raises(ValueError, match="RoPE"):
+        rope([(1, 2, 2)], [False] * 8192 + [True] * 4, cpu)
+
+
+def test_async_offload_preserves_block_recomputation_and_gradients():
+    torch.manual_seed(42)
+    reference = QwenImage21Transformer2DModel(tiny_config()).train()
+    model = QwenImage21Transformer2DModel(tiny_config()).train()
+    model.load_state_dict(reference.state_dict())
+    sample = sample_inputs(requires_grad=False)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    apply_async_activation_offload(model, [])
+    calls = []
+    with model.transformer_blocks[0].attn.register_forward_pre_hook(lambda *_: calls.append(1)):
+        prediction = model(**sample).sample
+        assert len(calls) == 1
+        prediction.square().mean().backward()
+        assert len(calls) == 2
+    expected = reference(**sample).sample
+    expected.square().mean().backward()
+    torch.testing.assert_close(prediction, expected)
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
+
+
+def test_masked_first_prompt_query_has_finite_native_gradients():
+    torch.manual_seed(11)
+    model = QwenImage21Transformer2DModel(tiny_config("eager"))
+    sample = sample_inputs()
+    sample["encoder_hidden_states_mask"][:, 0] = False
+    prediction = model(**sample).sample
+    assert torch.isfinite(prediction).all()
+    prediction.square().mean().backward()
+    for name, param in model.named_parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all(), name
+    for key in ("hidden_states", "encoder_hidden_states"):
+        assert sample[key].grad is not None and torch.isfinite(sample[key].grad).all(), key
 
 
 @pytest.mark.parametrize("shard_size", [8_192, 5_000_000_000], ids=["sharded", "single-file"])

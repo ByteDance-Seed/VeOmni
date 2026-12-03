@@ -35,6 +35,7 @@ from diffusers.utils import SAFE_WEIGHTS_INDEX_NAME as DIFFUSERS_SAFE_WEIGHTS_IN
 from diffusers.utils import SAFETENSORS_WEIGHTS_NAME as DIFFUSERS_SAFE_WEIGHTS_NAME
 from torch import nn
 from transformers import initialization
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import ModelOutput
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, cached_file
 
@@ -65,10 +66,18 @@ class _RotaryTable:
 class QwenImage21Rope(nn.Module):
     """Three-axis RoPE with centered image coordinates and sequential text."""
 
+    positive_positions = 8192
+    negative_positions = 1024
+
     def __init__(self, axes_dims):
         super().__init__()
         # Keep deterministic tables outside the state dict and meta/FSDP buffers.
-        positions = torch.cat([torch.arange(8192, device="cpu"), torch.arange(-1024, 0, device="cpu")])
+        positions = torch.cat(
+            [
+                torch.arange(self.positive_positions, device="cpu"),
+                torch.arange(-self.negative_positions, 0, device="cpu"),
+            ]
+        )
         self.frequencies = []
         for dim in axes_dims:
             inverse = 1.0 / torch.pow(10000, torch.arange(0, dim, 2, dtype=torch.float32, device="cpu") / dim)
@@ -82,6 +91,10 @@ class QwenImage21Rope(nn.Module):
             start = image_tokens.index(True, cursor)
             text = list(range(position, position + start - cursor))
             position += len(text)
+            if position >= self.positive_positions or max(h, w) > 2 * self.negative_positions:
+                raise ValueError(
+                    f"Qwen-Image 2.1 RoPE grid {(h, w)} at position {position} exceeds its coordinate table."
+                )
             frame.extend(text)
             height.extend(text)
             width.extend(text)
@@ -90,7 +103,10 @@ class QwenImage21Rope(nn.Module):
             width.extend(list(range(w // 2 - w, w // 2)) * h)
             position += max(h, w)
             cursor = start + h * w
-        text = list(range(position, position + len(image_tokens) - cursor))
+        remaining = len(image_tokens) - cursor
+        if remaining and position + remaining > self.positive_positions:
+            raise ValueError("Qwen-Image 2.1 RoPE text positions exceed the coordinate table.")
+        text = list(range(position, position + remaining))
         frame.extend(text)
         height.extend(text)
         width.extend(text)
@@ -246,11 +262,7 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
             block_modulation_mask = slice_input_tensor(modulation_mask, dim=0, group=parallel.ulysses_group)
     rotary_table = _RotaryTable(rotary)
     for block in model.transformer_blocks:
-        args = (joint, modulation, rotary_table, block_modulation_mask, segments, key_valid, length)
-        if torch.is_grad_enabled() and model.gradient_checkpointing:
-            joint = model._gradient_checkpointing_func(block, *args)
-        else:
-            joint = block(*args)
+        joint = block(joint, modulation, rotary_table, block_modulation_mask, segments, key_valid, length)
     if parallel.ulysses_enabled:
         # Every SP rank computes the full loss. Gather backward sums its
         # replicated gradients before FSDP averages over DP and SP ranks.
@@ -341,7 +353,7 @@ class QwenImage21Attention(nn.Module):
         return self.to_out[1](self.to_out[0](output.flatten(2).to(query.dtype)))
 
 
-class QwenImage21TransformerBlock(nn.Module):
+class QwenImage21TransformerBlock(GradientCheckpointingLayer):
     def __init__(self, config, dim):
         super().__init__()
         self.img_norm1 = nn.LayerNorm(dim, eps=config.eps, elementwise_affine=False)
