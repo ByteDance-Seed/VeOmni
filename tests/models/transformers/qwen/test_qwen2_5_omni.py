@@ -317,3 +317,24 @@ def test_qwen2_5_omni_hf_export_keeps_every_released_key():
     model = cls(config).eval()
 
     assert_released_checkpoint_exports_completely(model)
+
+
+def test_qwen2_5_omni_loads_a_released_flat_checkpoint():
+    """A released (pre-5.23) checkpoint must load into every parameter.
+
+    `load_model_weights` logs missing keys and initialises them instead of
+    raising, so a stale `_checkpoint_conversion_mapping` yields a model with
+    random towers and LLM layers and no error. Round-trip and compare tensors.
+    """
+    from tests.models.tiny_configs import tiny_qwen2_5_omni_config
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_loads_completely
+    from veomni.models.transformers.qwen2_5_omni import register_qwen2_5_omni_modeling
+
+    cls = register_qwen2_5_omni_modeling("Qwen2_5OmniForConditionalGeneration")
+
+    def build():
+        config = tiny_qwen2_5_omni_config()
+        config._set_ops_implementation(None)
+        return cls(config).eval()
+
+    assert_released_checkpoint_loads_completely(build(), build)

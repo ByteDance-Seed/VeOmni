@@ -9,9 +9,6 @@ justified 5.20.2, and the repo chose 5.24.1 to stay on the newest stable release
 signature drift; the changes from 5.23.0 on restructure module trees and the
 gradient-checkpointing boundary. Read the "5.23.0" section first.
 
-The pin bump alone would have justified 5.20.2; the repo chose 5.24.1 to stay on
-the newest stable release.
-
 ## Final pin: 5.24.1
 
 | Item | Value |
@@ -51,8 +48,9 @@ Two traps in the version list itself:
 
 ## Finding the drift
 
-Measured baseline (CPU, no GPU). Counts drift by a few tests between runs, so
-treat the failure counts as the signal and the pass counts as approximate:
+Measured baseline (CPU-only, before the GPU box was available). Both pass and
+skip counts drift by a few between runs — collection depends on which optional
+kernels are importable — so treat the **failure** counts as the signal:
 
 | Suite | 5.16.1 | 5.24.1 before fixes | after fixes |
 |---|---|---|---|
@@ -97,18 +95,24 @@ Measured with one `forward_pre_hook` on a checkpointed layer:
 
 **VeOmni's activation offload still works.** `veomni/distributed/async_offload.py`
 patches `__call__`, which remains *outside* the new boundary, so
-`async_save_on_cpu` still captures the checkpoint's inputs. Verified by wrapping
-the offload hook and observing the `(4, 8)` hidden-states tensor pass through it.
+`async_save_on_cpu` still wraps the checkpointed call and captures its inputs.
 Constraint 6a holds; the design comment in `async_offload.py` and
 `test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary` now
-pin that.
+pin the observable half of that — the offload context packs the layer's hidden
+states, and the layer really is recomputed on backward.
+
+What that test cannot show, and the docstring says so: `_NoopSaveInputs` inside
+the checkpoint and the leaf `Linear` both save the same tensor, so a packed
+`(4, 8)` is recorded whether the offload context sits inside or outside the
+boundary. The nesting is structural (`__call__` wraps `forward`'s checkpoint
+wrapper); the memory consequence is measured by
+`test_async_offload_accelerator_gradient_parity_and_peak_memory` instead.
 
 **What did break** were tests that observed recomputation through a hook on the
 checkpointed module. Two files were affected (`test_minimax_h3_packing.py` and
 `test_minimax_h3_image.py`, four hooks in total). The fix is to hook a module
 *inside* the block — MiniMax H3 uses `blocks[i].adaln_proj` — which still sees
 the replay.
-
 ## 5.23.0: output classes and thinker module trees
 
 ### Deleted `*CausalLMOutputWithPast` classes
@@ -116,7 +120,6 @@ the replay.
 qwen2_vl, qwen2_5_vl, qwen3_vl, qwen2_5_omni and qwen3_omni_moe lost their
 per-model output dataclasses in favour of generic `Multimodal*OutputWithPast`
 bases. None of the generic bases carry `rope_deltas`.
-
 `veomni/utils/model_outputs.py` now defines these five classes locally (plus
 `Qwen3VLMoeCausalLMOutputWithPast`, whose upstream class survives but was
 re-parented onto a base without `rope_deltas`). Import them from there, never
@@ -131,11 +134,18 @@ subclasses unchanged.
 `Qwen3OmniMoeThinkerForConditionalGeneration` into a new `*ThinkerModel`, so
 parameter names became `model.<tower>.*` and `model.language_model.*`.
 
-Upstream's own `conversion_mapping` entries for `qwen3_omni_moe` cover only the
-expert-weight fusion (`mlp.experts.*.{gate,up}_proj.weight` → `gate_up_proj`),
-not this rename. VeOmni therefore adds `_checkpoint_conversion_mapping` to remap
-pre-5.23 flat checkpoints (`audio_tower.*` → `model.audio_tower.*`,
-`model.layers.*` → `model.language_model.layers.*`, and so on).
+Upstream does describe this rename, in `transformers/conversion_mapping.py`
+(`PrefixChange(prefix_to_remove="thinker")` plus
+`WeightRenaming(r"^model(?!\.(language_model|visual|audio_tower))", "model.language_model")`
+for `Qwen2_5OmniThinkerForConditionalGeneration`), but that lives in HF's own
+loader and never runs on VeOmni's `load_model_weights` path. VeOmni therefore
+adds `_checkpoint_conversion_mapping` to apply the same rename itself.
+
+Its last entry is deliberately a catch-all (`^thinker\.model\.(?!language_model\.)`)
+rather than one pattern per backbone child. Enumerating `layers.` /
+`embed_tokens.` / `norm.` covers today's three children and silently drops any
+child a future transformers adds, which is the same class of bug the enumerated
+form was introduced to fix.
 
 **That mapping belongs on the outer `*ForConditionalGeneration`, not the thinker.**
 The outer class is what `build_foundation_model()` instantiates and what
@@ -174,10 +184,10 @@ documented defaults.
 |---|---|
 | GLM-MoE-DSA `layer_types` value `deepseek_sparse_attention` → `indexed_attention` | mask mapping key updated to match the new config default |
 | `MiniMaxM3VL3DRotaryEmbedding` split into `MiniMaxM3VLRotaryEmbedding` + `MiniMaxM3VLVisionRotaryEmbedding` | tests rebuild the vision reference from a minimal config; the VeOmni class is unchanged and was verified bit-exact against it |
-| `compute_default_rope_parameters` dropped its positional `device` | only two call sites exist repo-wide. bagel's rope override (`seed_omni/modules/bagel/qwen2_mot/modeling.py`) used to pass `device` positionally and now moves the table explicitly with `.to(device)`; the ltx2_3 encoder passes `layer_type` by keyword and is unaffected |
+| `compute_default_rope_parameters` dropped its positional `device` | 45 references across 21 `modeling_*.py` files, but only one *calls* it positionally: bagel's rope override (`seed_omni/modules/bagel/qwen2_mot/modeling.py`), which now moves the table explicitly with `.to(device)`. The rest either define it, pass it as `rope_init_fn`, or call it by keyword |
 | `KimiDynamicCache` base now reads `self.layers` from `is_sliding` / `is_linear` / `is_dummy` | those three overridden from `layer_types`, since this cache deliberately keeps flat per-layer lists and never calls the base `__init__` |
 | `apply_multimodal_rotary_pos_emb` deleted | rope test rebuilds the reference from `Qwen2VLRotaryEmbedding`'s remix (`cat([m[i % 3] ...])`) + the generic `apply_rotary_pos_emb`, so it stays a parity check rather than a copied implementation |
-| `ALL_ATTENTION_FUNCTIONS` dropped the `paged|flash_attention_{2,3,4}` and `paged|sdpa` entries (the plain `flash_attention_2/3/4`, `flex_attention` and `sdpa` entries remain) | no VeOmni code path referenced the removed keys |
+| `ALL_ATTENTION_FUNCTIONS` dropped the `paged\|sdpa` entries | no VeOmni code path referenced them; `flash_attention_2/3/4`, `flex_attention`, `sdpa` and `paged\|eager` all remain in 5.24.1 |
 
 ### `mrope_section * 2` is repetition, not doubling
 
@@ -201,15 +211,29 @@ execute a different kernel after the bump. On a machine without Triton, FLA
 0.4.1 raises `AttributeError: module 'torch.cpu' has no attribute 'device'`.
 
 The affected parity tests are gated on `HF GDN bound to FLA and no CUDA`, which
-keeps them running on accelerators. **Someone must still verify FLA numerics
-against the torch reference on GPU** — a skip is not that verification.
+keeps them running on accelerators. Where a test wants the reference math rather
+than whatever the environment bound, `tests/tools/gdn_reference.py` exposes
+`torch_gdn_reference()` — the undecorated implementation on `__wrapped__` — and
+`pin_hf_gdn_module_globals()`, which writes it back into the modeling module's
+globals. That indirection matters: the layer's `forward` resolves the name from
+module globals on each call, so assigning it on the *instance* pins nothing.
+
+Verified on 8×H20 against the torch reference: the eager kernel matches to
+1.5e-8, while the FLA binding differs by ~4e-4 at float32 (above
+`EAGER_ATOL = 1e-6`, which is why comparing against it is not a parity test).
+The GDN forward itself is therefore *not* bitwise against HF's torch path; the
+`qwen3_5` / `qwen3_5_moe` parity tests use the documented 1e-6 close bound,
+while their full-attention counterparts remain bitwise.
 
 ## Known follow-ups
 
-- **GPU verification is outstanding.** Every number in this note is CPU-only.
-  Specifically unverified: FLA vs torch parity, activation offload memory
-  savings under the new checkpoint boundary, and all of `tests/parallel/` and
-  `tests/distributed/`.
+- **GPU verification: done on 8×H20 (driver 535, CUDA 13.0, torch 2.11.0+cu130).**
+  Covered: FLA vs torch parity for GatedDeltaNet, the activation-offload
+  checkpoint-boundary test, `tests/parallel/`, `tests/distributed/`, and an HF
+  export/load round trip for both omni families on disk. Still unverified:
+  activation-offload peak-memory savings compared against a 5.16.1 baseline (the
+  invariant test asserts "no worse than off", not "as good as before"), and real
+  multi-rank FSDP2 / SP / EP training runs.
 - **Test-order fragility (pre-existing).** Running `tests/ops/` and
   `tests/models/` in one pytest invocation can leave
   `torch.backends.cudnn` flags frozen via
@@ -218,6 +242,15 @@ against the torch reference on GPU** — a skip is not that verification.
   torch.backends.cudnn flags". It reproduces on 5.16.1 too, so it is not
   upgrade damage; it is recorded here because it will be seen during the
   upgrade verification and should not be misattributed.
+- **`tests/data/` and `tests/lora/` carry 8 pre-existing failures** under this
+  environment: 5 in `test_token_meter.py` (CUDA re-init in a forked subprocess),
+  `tests/lora/test_dense_mlp_lora.py::test_mlp_lora_refuses_the_quantizing_row`
+  (message text drifted from the asserted regex),
+  `test_process_classification_example_whitespace_with_real_qwen3_tokenizer` and
+  `test_vlm_data_process.py::test_vlm_processor_comparison[qwen3_5]`. All eight
+  reproduce on `main` with transformers 5.16.1, so they are not upgrade damage.
+  The 10 `test_qwen3_omni_offline_av` **errors** that *were* upgrade damage are
+  fixed.
 - **Muse Spark support itself is not part of this change.** The pin makes
   `muse_spark` importable and the checkpoint loadable; wiring it into SeedOmni
   as split modules is separate work.

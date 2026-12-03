@@ -2159,9 +2159,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
     _checkpoint_conversion_mapping = {
         r"^audio_tower\.": "model.audio_tower.",
         r"^visual\.": "model.visual.",
-        r"^model\.layers\.": "model.language_model.layers.",
-        r"^model\.embed_tokens\.": "model.language_model.embed_tokens.",
-        r"^model\.norm\.": "model.language_model.norm.",
+        r"^model\.(?!language_model\.)": "model.language_model.",
     }
     _no_split_modules = [
         "Qwen2_5OmniAudioEncoderLayer",
@@ -3015,9 +3013,7 @@ class Qwen2_5OmniForConditionalGeneration(Qwen2_5OmniPreTrainedModel, Generation
     _checkpoint_conversion_mapping = {
         r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
         r"^thinker\.visual\.": "thinker.model.visual.",
-        r"^thinker\.model\.layers\.": "thinker.model.language_model.layers.",
-        r"^thinker\.model\.embed_tokens\.": "thinker.model.language_model.embed_tokens.",
-        r"^thinker\.model\.norm\.": "thinker.model.language_model.norm.",
+        r"^thinker\.model\.(?!language_model\.)": "thinker.model.language_model.",
     }
 
     # ================================================================

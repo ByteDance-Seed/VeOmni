@@ -21,7 +21,7 @@ The image is based on `rocm/primus:v26.4` and ships a ROCm 7.14 stack tuned for 
 | triton | `3.7.0+gitb4e20bbe.rocm7.14.0a20260608` |
 | flash-attn | `2.8.3` |
 | aiter | `0.1.12.post2.dev214+gb5e03ed19` |
-| transformers | `5.16.1` |
+| transformers | `5.24.1` |
 | diffusers | `0.37.0` |
 | python | `3.12` |
 
@@ -123,8 +123,9 @@ python -c "from importlib.metadata import version; print(version('amd_aiter'))"
 
 ### Numerical parity
 
-Measured against a `flash_attention_2` baseline with the same seed and data
-(`transformers==5.16.1`, 8×MI308X):
+Measured against a `flash_attention_2` baseline with the same seed and data,
+on 8×MI308X. These numbers were collected under `transformers==5.16.1` and have
+not been re-measured on 5.24.1:
 
 | model | run | result |
 |---|---|---|
@@ -133,8 +134,8 @@ Measured against a `flash_attention_2` baseline with the same seed and data
 
 ### Expected speedup
 
-Measured in end-to-end training with the default configs
-(`transformers==5.16.1`, 8×MI308X):
+Measured in end-to-end training with the default configs, on 8×MI308X. As
+above, collected under `transformers==5.16.1` and not re-measured on 5.24.1:
 
 | model | attention share of kernel time | s/step FA2 → aiter | speedup |
 |---|---|---|---|

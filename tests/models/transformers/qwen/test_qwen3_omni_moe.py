@@ -456,3 +456,24 @@ def test_qwen3_omni_moe_processor_prefers_top_level_video_timing_kwarg():
     legacy = merged(videos_kwargs={"position_id_per_seconds": 20})
     assert legacy["videos_kwargs"]["position_id_per_seconds"] == 20
     assert merged()["seconds_per_chunk"] == 2.0
+
+
+def test_qwen3_omni_moe_loads_a_released_flat_checkpoint():
+    """A released (pre-5.23) checkpoint must load into every parameter.
+
+    `load_model_weights` logs missing keys and initialises them rather than
+    raising, so a stale `_checkpoint_conversion_mapping` produces a model whose
+    towers and LLM layers are random, and nothing fails. Round-trip a
+    released-format checkpoint back through the loader and compare tensors.
+    """
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_loads_completely
+    from veomni.models.transformers.qwen3_omni_moe import register_qwen3_omni_moe_modeling
+
+    cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+
+    def build():
+        config = tiny_qwen3_omni_moe_config()
+        config._set_ops_implementation(None)
+        return cls(config).eval()
+
+    assert_released_checkpoint_loads_completely(build(), build)

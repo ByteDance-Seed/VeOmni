@@ -2153,9 +2153,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     _checkpoint_conversion_mapping = {
         r"^audio_tower\.": "model.audio_tower.",
         r"^visual\.": "model.visual.",
-        r"^model\.layers\.": "model.language_model.layers.",
-        r"^model\.embed_tokens\.": "model.language_model.embed_tokens.",
-        r"^model\.norm\.": "model.language_model.norm.",
+        r"^model\.(?!language_model\.)": "model.language_model.",
     }
     _no_split_modules = [
         "Qwen3OmniMoeAudioEncoderLayer",
@@ -2892,14 +2890,19 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, Generati
     # what `build_foundation_model()` instantiates and what `load_model_weights()`
     # receives, and its keys carry the `thinker.` prefix. Mapping on the thinker
     # class alone would never fire. `_convert_weight_key()` applies the first
-    # matching pattern, so the deeper `model.language_model.` forms are listed
-    # before the generic `model.` fallback would otherwise catch them.
+    # matching pattern.
+    #
+    # The last entry is a catch-all mirroring upstream's
+    # `WeightRenaming(r"^model(?!\.(language_model|visual|audio_tower))",
+    # "model.language_model")`. Enumerating the backbone's children instead
+    # (`layers.` / `embed_tokens.` / `norm.`) works today but drops any child a
+    # future transformers adds, and `weights.py` logs missing keys rather than
+    # raising, so the failure is a silently half-random model. The negative
+    # lookahead keeps the already-nested forms and the two towers out.
     _checkpoint_conversion_mapping = {
         r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
         r"^thinker\.visual\.": "thinker.model.visual.",
-        r"^thinker\.model\.layers\.": "thinker.model.language_model.layers.",
-        r"^thinker\.model\.embed_tokens\.": "thinker.model.language_model.embed_tokens.",
-        r"^thinker\.model\.norm\.": "thinker.model.language_model.norm.",
+        r"^thinker\.model\.(?!language_model\.)": "thinker.model.language_model.",
     }
 
     # ================================================================

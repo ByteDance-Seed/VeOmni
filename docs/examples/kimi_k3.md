@@ -267,7 +267,8 @@ performance.
 
 Table provenance — NPU: CANN 9.1.0, torch_npu 2.10.0.post2,
 `flash-linear-attention-npu-a2 26.10.0+main.dev3f4c016`; GPU: an offline
-environment (torch 2.11.0+cu130, transformers 5.16.1, tokenizers 0.23.3),
+environment (torch 2.11.0+cu130, transformers 5.16.1 at the time of measurement,
+now 5.24.1, tokenizers 0.23.3),
 KDA pinned to the eager reference. Cross-machine data identity is
 enforced by a fingerprint protocol (dataset manifest hashes,
 order-critical library pins, and a first-batch `input_ids` diff), so a

@@ -36,6 +36,16 @@ import os
 import tempfile
 
 
+def _flatten_name(name: str, thinker_prefix: str = "thinker.") -> str:
+    """Map one live parameter name onto its pre-5.23 spelling."""
+    prefixed = name.startswith(thinker_prefix)
+    rest = name[len(thinker_prefix) :] if prefixed else name
+    rest = rest.replace("model.language_model.", "model.")
+    rest = rest.replace("model.audio_tower.", "audio_tower.")
+    rest = rest.replace("model.visual.", "visual.")
+    return (thinker_prefix if prefixed else "") + rest
+
+
 def released_index_keys(model, thinker_prefix: str = "thinker.") -> dict[str, int]:
     """Rebuild the pre-5.23 flat index spelling from a live omni model.
 
@@ -46,19 +56,12 @@ def released_index_keys(model, thinker_prefix: str = "thinker.") -> dict[str, in
     """
     released: dict[str, int] = {}
 
-    def flatten(name: str) -> str:
-        rest = name[len(thinker_prefix) :] if name.startswith(thinker_prefix) else name
-        rest = rest.replace("model.language_model.", "model.")
-        rest = rest.replace("model.audio_tower.", "audio_tower.")
-        rest = rest.replace("model.visual.", "visual.")
-        return (thinker_prefix if name.startswith(thinker_prefix) else "") + rest
-
     for name, parameter in model.named_parameters():
         if ".experts.gate_up_proj" not in name and ".experts.down_proj" not in name:
-            released[flatten(name)] = 1
+            released[_flatten_name(name, thinker_prefix)] = 1
             continue
         # One fused tensor per rank-shaped expert stack; a released file keeps them apart.
-        base, leaf = flatten(name).rsplit(".", 1)
+        base, leaf = _flatten_name(name, thinker_prefix).rsplit(".", 1)
         for expert in range(parameter.shape[0]):
             if leaf == "gate_up_proj":
                 released[f"{base}.{expert}.gate_proj.weight"] = 1
@@ -123,3 +126,62 @@ def assert_released_checkpoint_exports_completely(model, thinker_prefix: str = "
     # A near-empty export is the exact symptom of the mapping being filtered away,
     # and it is the failure mode that reports success in the logs.
     assert len(written) == len(live), f"exported {len(written)} tensors for {len(live)} live parameters"
+
+
+def released_checkpoint_tensors(model, thinker_prefix: str = "thinker.") -> dict:
+    """Build a released-format checkpoint's contents from a live model.
+
+    Same spelling as :func:`released_index_keys`, but carrying the tensors so the
+    result can be written to disk and loaded back. The fused MoE parameters are
+    split into per-expert ``gate``/``up``/``down`` tensors.
+    """
+    tensors: dict = {}
+    for name, tensor in model.state_dict().items():
+        flat = _flatten_name(name, thinker_prefix)
+        if ".experts.gate_up_proj" in name:
+            base = flat.rsplit(".", 1)[0]
+            gate, up = tensor.chunk(2, dim=-2)
+            for expert in range(tensor.shape[0]):
+                tensors[f"{base}.{expert}.gate_proj.weight"] = gate[expert].clone()
+                tensors[f"{base}.{expert}.up_proj.weight"] = up[expert].clone()
+        elif ".experts.down_proj" in name:
+            base = flat.rsplit(".", 1)[0]
+            for expert in range(tensor.shape[0]):
+                tensors[f"{base}.{expert}.down_proj.weight"] = tensor[expert].clone()
+        else:
+            tensors[flat] = tensor.clone()
+    return tensors
+
+
+def assert_released_checkpoint_loads_completely(model, build_model, thinker_prefix: str = "thinker.") -> None:
+    """Every tensor of a released checkpoint must land in a freshly built model.
+
+    This is the mirror of :func:`assert_released_checkpoint_exports_completely`
+    and the more dangerous direction: ``load_model_weights`` logs missing keys and
+    then initialises them, so an incomplete ``_checkpoint_conversion_mapping``
+    yields a model that trains on random towers and random LLM layers without
+    raising anything.
+    """
+    import torch
+    from safetensors.torch import save_file
+
+    from veomni.models.checkpoint.weights import load_model_weights
+
+    expected = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
+    released = released_checkpoint_tensors(model, thinker_prefix)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        save_file(released, os.path.join(tmp, "model.safetensors"), metadata={"format": "pt"})
+        fresh = build_model()
+        load_model_weights(fresh, tmp, device=next(fresh.parameters()).device)
+        actual = fresh.state_dict()
+
+    missing = [name for name in expected if name not in actual]
+    assert not missing, f"{len(missing)} live parameters are absent from the reloaded model. First: {missing[:5]}"
+    differing = [
+        name for name, tensor in expected.items() if not torch.equal(actual[name].detach().cpu(), tensor.cpu())
+    ]
+    assert not differing, (
+        f"{len(differing)} of {len(expected)} parameters did not load from the released checkpoint; "
+        f"the load-side key mapping is missing or stale. First: {differing[:5]}"
+    )
