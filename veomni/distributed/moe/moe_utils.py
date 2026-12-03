@@ -62,8 +62,7 @@ def sum_entries_per_token(
     FP32 and disagree by ~1e-6, which the cast back to bf16 discards, so in isolation the
     old forward repeats bit for bit at every bfloat16 shape tried; only the backward,
     which accumulated in bf16 itself, drifts visibly on a single call. What the model has
-    and one call does not is scale. ``scripts/bench_moe_token_permutation.py`` measures
-    both.
+    and one call does not is scale.
 
     ``use_deterministic_algorithms`` does not catch any of this: only the 1-D CUDA form
     of ``scatter_add_`` raises, and the ``index_add`` behind a gather's backward is

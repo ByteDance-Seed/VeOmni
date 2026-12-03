@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU worker for :class:`LladaTextEncoder`.
+"""CPU worker, chat templates, and dLLM masking utilities for :class:`LladaTextEncoder`.
 
 Tokenizing, chat-templating and the dLLM corruption for ``type == "text"`` items
 all happen here, in a DataLoader worker, before ``dyn_bsz`` measures the sample.
@@ -23,22 +23,245 @@ downstream LLM merges embeddings in conversation order.
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
-from ......data.chat_template import build_chat_template
-from ......data.data_transform import (
-    apply_dllm_masking,
-    diffusion_gemma_noise_generator,
-    diffusion_gemma_sample_key,
-    process_conversation_example,
-    process_llada_example,
-)
+from ......data.chat_template import CHAT_TEMPLATE_REGISTRY, ChatTemplate, build_chat_template
+from ......data.data_transform import process_conversation_example
 from ......models.auto import build_tokenizer
 from ......utils.constants import IGNORE_INDEX
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from ...module_processing_base import ModulePreprocessorBase
+
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizer
+
+
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+class DllmCorruptionEpoch:
+    """Epoch counter shared between the trainer and a dLLM data transform.
+
+    A plain int cannot work: the dataset builders re-wrap the transform in a second
+    ``functools.partial``, which flattens the nested one by copying its keyword dict,
+    so a write to the trainer's copy never lands. The copy still points at this object.
+    DataLoader workers snapshot it on fork, so the trainer writes the epoch before the
+    epoch's iterator is created.
+    """
+
+    def __init__(self, epoch: int = 0):
+        self.epoch = int(epoch)
+
+
+def _corruption_epoch_value(corruption_epoch: int | DllmCorruptionEpoch) -> int:
+    """Unwrap the shared counter; tests pass a bare int."""
+    if isinstance(corruption_epoch, DllmCorruptionEpoch):
+        return corruption_epoch.epoch
+    return int(corruption_epoch)
+
+
+def dllm_sample_key(
+    corruption_seed: int,
+    corruption_epoch: int | DllmCorruptionEpoch,
+    token_ids: torch.Tensor,
+) -> bytes:
+    """Fold the run seed, the epoch and the sample's own tokens into one digest.
+
+    Keying on what a sample *is* rather than on where it sits in the stream makes the
+    draw independent of which rank, worker or pack it lands in, and identical across a
+    resume. The epoch stops a sample from redrawing the same corruption all run.
+    """
+    digest = hashlib.blake2b(digest_size=8)
+    digest.update((int(corruption_seed) & _U64_MASK).to_bytes(8, "little"))
+    digest.update((_corruption_epoch_value(corruption_epoch) & _U64_MASK).to_bytes(8, "little"))
+    digest.update(token_ids.to("cpu", torch.int64).numpy().tobytes())
+    return digest.digest()
+
+
+def dllm_noise_generator(sample_key: bytes, slot_index: int = 0) -> torch.Generator:
+    """CPU generator for one sample/canvas corruption draw.
+
+    Every rank calls ``set_seed(train.seed)`` with no rank offset and workers seed from
+    that same base, so the process RNG is one shared stream; seeding per
+    ``(sample_key, slot_index)`` keeps each sample's corruption independent across ranks
+    and reproducible on resume.
+    """
+    digest = hashlib.blake2b(sample_key + (int(slot_index) & _U64_MASK).to_bytes(8, "little"), digest_size=8)
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int.from_bytes(digest.digest(), "little"))
+    return generator
+
+
+def apply_dllm_masking(
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    mask_token_id: int,
+    mask_eps: float = 1e-3,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """LLaDA's absorbing-state forward process over one sample's answer tokens.
+
+    Draws one mask ratio ``t ~ U(mask_eps, 1)`` for the sample and masks each answer
+    token (``labels != IGNORE_INDEX``) with probability ``t``. Returns the corrupted
+    ``input_ids``, ``labels`` kept only at masked positions, and ``loss_weight`` of
+    ``1 / (t * N)`` there, ``N`` being the answer length, so that ``sum_i w_i * CE_i``
+    is this sample's unbiased ELBO term and a batch averages it over samples.
+    """
+    answer = labels != IGNORE_INDEX
+    num_answer = int(answer.sum())
+    mask_ratio = (1.0 - mask_eps) * float(torch.rand((), generator=generator)) + mask_eps
+    loss_weight = torch.zeros(labels.shape, dtype=torch.float32)
+    if num_answer == 0:
+        return input_ids, torch.full_like(labels, IGNORE_INDEX), loss_weight
+    masked = (torch.rand(labels.shape, generator=generator) < mask_ratio) & answer
+    input_ids = input_ids.masked_fill(masked, mask_token_id)
+    labels = torch.where(masked, labels, torch.full_like(labels, IGNORE_INDEX))
+    loss_weight = loss_weight.masked_fill(masked, 1.0 / (mask_ratio * num_answer))
+    return input_ids, labels, loss_weight
+
+
+def process_llada_example(
+    example: dict[str, Any],
+    chat_template: ChatTemplate,
+    max_seq_len: int,
+    mask_token_id: int | None = None,
+    text_keys: str | list[str] = "messages",
+    mask_eps: float = 1e-3,
+    mask_seed: int = 0,
+    mask_epoch: int | DllmCorruptionEpoch = 0,
+    **kwargs: Any,
+) -> list[dict[str, torch.Tensor]]:
+    """Chat-template a conversation and apply ``apply_dllm_masking`` to its answers."""
+    del kwargs
+    if mask_token_id is None:
+        raise ValueError(
+            "LLaDA preprocessing needs the model's `mask_token_id`; the model config does not define one."
+        )
+    (tokenized,) = process_conversation_example(example, chat_template, max_seq_len, text_keys)
+    generator = dllm_noise_generator(dllm_sample_key(mask_seed, mask_epoch, tokenized["input_ids"]), 0)
+    input_ids, labels, loss_weight = apply_dllm_masking(
+        tokenized["input_ids"], tokenized["labels"], mask_token_id, mask_eps, generator=generator
+    )
+    return [
+        {
+            "input_ids": input_ids,
+            "attention_mask": tokenized["attention_mask"],
+            "labels": labels,
+            "loss_weight": loss_weight,
+            "answer_mask": (tokenized["labels"] != IGNORE_INDEX).long(),
+        }
+    ]
+
+
+def _encode_segments(
+    tokenizer: PreTrainedTokenizer, segments: Sequence[tuple[str, bool]], max_seq_len: int
+) -> dict[str, list[int]]:
+    """Tokenize ``(text, is_target)`` segments one by one and concatenate them.
+
+    The LLaDA checkpoints were fine-tuned on this segmentation (header, content, and
+    terminator encoded separately), so encoding a turn in one go could merge BPE pieces
+    across a boundary the model never saw merged.
+    """
+    input_ids, labels = [], []
+    for text, is_target in segments:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        input_ids += ids
+        labels += ids if is_target else [IGNORE_INDEX] * len(ids)
+    model_inputs = {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
+    return {k: v[-max_seq_len:] for k, v in model_inputs.items()}
+
+
+def _is_target(message: dict[str, str]) -> bool:
+    return message.get("loss_mask", 1 if message["role"] == "assistant" else 0) == 1
+
+
+@CHAT_TEMPLATE_REGISTRY.register("llada")
+class LladaTemplate(ChatTemplate):
+    """LLaDA-8B-Instruct / LLaDA-V: Llama-3 headers, BOS on the first message only.
+
+    ``{bos}<|start_header_id|>{role}<|end_header_id|>\\n\\n{content}<|eot_id|>...``; an
+    answer's content and its closing ``<|eot_id|>`` are the loss targets.
+    """
+
+    start_header = "<|start_header_id|>"
+    end_header = "<|end_header_id|>"
+    eot = "<|eot_id|>"
+
+    def encode_messages(self, messages: Sequence[dict[str, str]], max_seq_len: int = 8192) -> dict[str, list[int]]:
+        segments = []
+        for index, message in enumerate(messages):
+            header = self.start_header + message["role"] + self.end_header + "\n\n"
+            if index == 0:
+                header = self.tokenizer.bos_token + header
+            target = _is_target(message)
+            segments += [(header, False), (str(message["content"]).strip(), target), (self.eot, target)]
+        return _encode_segments(self.tokenizer, segments, max_seq_len)
+
+    def get_jinja_template(self) -> str:
+        if self.tokenizer.chat_template is not None:
+            return self.tokenizer.chat_template
+        return (
+            "{% for message in messages %}"
+            "{% if loop.index0 == 0 %}{{ bos_token }}{% endif %}"
+            "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' }}"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
+        )
+
+
+@CHAT_TEMPLATE_REGISTRY.register("llada_moe")
+class LladaMoeTemplate(ChatTemplate):
+    """LLaDA-MoE-7B-A1B-Instruct: Bailing role markers, no BOS, text-only SFT subset.
+
+    ``<role>SYSTEM</role>{system\\n?}detailed thinking off<|role_end|><role>HUMAN</role>{q}<|role_end|>``
+    ``<role>ASSISTANT</role>{a}<|role_end|>``, as the checkpoint's own template renders it
+    without tools or reasoning. A leading system message folds into the always-present
+    preamble, and an answer's content plus its ``<|role_end|>`` is the loss target.
+    """
+
+    system_prefix = "<role>SYSTEM</role>"
+    human_prefix = "<role>HUMAN</role>"
+    assistant_prefix = "<role>ASSISTANT</role>"
+    role_end = "<|role_end|>"
+    thinking = "detailed thinking off"
+
+    def encode_messages(self, messages: Sequence[dict[str, str]], max_seq_len: int = 8192) -> dict[str, list[int]]:
+        body = list(messages)
+        system_text = ""
+        if body and body[0]["role"] == "system":
+            system_text = str(body[0]["content"]) + "\n"
+            body = body[1:]
+        segments = [(self.system_prefix + system_text + self.thinking + self.role_end, False)]
+        for message in body:
+            if message["role"] == "assistant":
+                segments += [
+                    (self.assistant_prefix, False),
+                    (str(message["content"]) + self.role_end, _is_target(message)),
+                ]
+            else:
+                prefix = self.system_prefix if message["role"] == "system" else self.human_prefix
+                segments.append((prefix + str(message["content"]) + self.role_end, False))
+        return _encode_segments(self.tokenizer, segments, max_seq_len)
+
+    def get_jinja_template(self) -> str:
+        if self.tokenizer.chat_template is not None:
+            return self.tokenizer.chat_template
+        return (
+            "{% set ns = namespace(system='') %}"
+            "{% if messages and messages[0]['role'] == 'system' %}{% set ns.system = messages[0]['content'] + '\n' %}"
+            "{% set body = messages[1:] %}{% else %}{% set body = messages %}{% endif %}"
+            "{{ '<role>SYSTEM</role>' + ns.system + 'detailed thinking off<|role_end|>' }}"
+            "{% for message in body %}"
+            "{% if message['role'] == 'assistant' %}{{ '<role>ASSISTANT</role>' + message['content'] + '<|role_end|>' }}"
+            "{% elif message['role'] == 'system' %}{{ '<role>SYSTEM</role>' + message['content'] + '<|role_end|>' }}"
+            "{% else %}{{ '<role>HUMAN</role>' + message['content'] + '<|role_end|>' }}{% endif %}"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<role>ASSISTANT</role>' }}{% endif %}"
+        )
 
 
 def _group_turns(sample: list[Any]) -> list[tuple[str, list[Any]]]:
@@ -245,9 +468,7 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
         else:
             if self._mask_token_id is None:
                 raise ValueError("LladaTextEncoderPreprocessor requires `mask_token_id` for training.")
-            generator = diffusion_gemma_noise_generator(
-                diffusion_gemma_sample_key(self._mask_seed, mask_epoch, ids_t), 0
-            )
+            generator = dllm_noise_generator(dllm_sample_key(self._mask_seed, mask_epoch, ids_t), 0)
             masked_ids, masked_labels, loss_weight = apply_dllm_masking(
                 ids_t, labels_t, int(self._mask_token_id), self._mask_eps, generator=generator
             )
@@ -305,4 +526,15 @@ def processed_len(value: Any) -> int:
     return 0
 
 
-__all__ = ["LladaTextEncoderPreprocessor", "_ASSISTANT_HEADER", "processed_len"]
+__all__ = [
+    "DllmCorruptionEpoch",
+    "LladaMoeTemplate",
+    "LladaTemplate",
+    "LladaTextEncoderPreprocessor",
+    "_ASSISTANT_HEADER",
+    "apply_dllm_masking",
+    "dllm_noise_generator",
+    "dllm_sample_key",
+    "process_llada_example",
+    "processed_len",
+]

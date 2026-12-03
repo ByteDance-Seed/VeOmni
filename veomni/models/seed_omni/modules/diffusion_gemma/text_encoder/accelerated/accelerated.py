@@ -33,7 +33,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from .......data.data_collator import DiffusionGemmaCollator, _local_canvas_count, pad_decoder_canvases
 from .......distributed.parallel_state import get_parallel_state
 from .......utils.dist_utils import all_reduce
 from .......utils.loss_utils import dllm_mean_global_loss
@@ -41,6 +40,7 @@ from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ..modeling import DiffusionGemmaTextEncoder
+from ..processing import DiffusionGemmaCollator, _local_canvas_count, pad_decoder_canvases
 
 
 _DECODE_KEYS = (

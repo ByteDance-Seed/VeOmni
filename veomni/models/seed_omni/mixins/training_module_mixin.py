@@ -113,6 +113,15 @@ class TrainingModuleMixin:
         del micro_batches
         return None
 
+    def on_epoch_begin(self, epoch: int) -> None:
+        """Called at the start of each training epoch on every live module instance.
+
+        Default: no-op. Modules that carry epoch-scoped state (such as a per-epoch
+        deterministic corruption seed) override this hook.
+        """
+        del epoch
+        return None
+
     def on_step_context(self, *, seed: int, global_step: int, batch_invariant: bool = False) -> None:
         """Called once per optimizer step, before any micro-batch, with where training is.
 

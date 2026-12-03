@@ -46,24 +46,16 @@ def _detect_lora(all_hf_keys: Sequence[str]) -> bool:
 
 
 def _aliased_hf_keys(model_assets_dir: str) -> Optional[set[str]]:
-    """The state-dict names that are only a second name for a tensor exported elsewhere.
+    """Return state-dict names that alias another canonical parameter or buffer.
 
-    A tensor shared under several names is reported under all of them by ``state_dict()``,
-    so the training DCP carries all of them too. Every model with ``tie_word_embeddings``
-    has ``lm_head.weight`` aliasing the embedding that way; DiffusionGemma is far worse,
-    because its encoder *is* its decoder and 628 of its 1675 names are aliases --
-    exporting them duplicates real bytes, and before the ExtraParallel spec covered alias
-    FQNs the expert aliases were also the wrong shape, which made the export unloadable.
+    A tensor shared under several names (e.g. ``lm_head.weight`` when
+    ``tie_word_embeddings=True``) is reported under all of them by ``state_dict()``
+    and stored under all of them in DCP. ``named_parameters`` / ``named_buffers``
+    deduplicate and keep the canonical name; everything in ``state_dict()`` beyond
+    that set is an alias that ``from_pretrained`` re-establishes on load.
 
-    ``named_parameters`` deduplicates and keeps the first registered name, which is the
-    canonical one by construction: DiffusionGemma registers ``decoder`` before ``encoder``
-    precisely so the published checkpoint is keyed by it. Everything in ``state_dict()``
-    beyond that set is an alias, and ``from_pretrained`` re-establishes those ties itself.
-
-    Returned as the names to *drop* rather than the names to keep, so a key-space
-    mismatch -- the wrong assets directory, a different wrapper depth -- cannot silently
-    prune real weights. Returns ``None`` when the model class cannot be resolved, which
-    leaves the export as it was rather than guessing at which names are aliases.
+    Returns ``None`` when the model class cannot be resolved, leaving the export
+    unchanged rather than guessing which names are aliases.
     """
     try:
         from veomni.models.checkpoint.weights import init_empty_weights

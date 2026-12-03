@@ -28,13 +28,12 @@ from safetensors.torch import save_file
 from transformers import SiglipImageProcessor
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.data.chat_template import LladaTemplate
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import LladaTextEncoderAccelerated
 from veomni.models.seed_omni.modules.llada.text_encoder.configuration import LladaTextEncoderConfig
 from veomni.models.seed_omni.modules.llada.text_encoder.modeling import LladaTextEncoder
-from veomni.models.seed_omni.modules.llada.text_encoder.processing import LladaTextEncoderPreprocessor
+from veomni.models.seed_omni.modules.llada.text_encoder.processing import LladaTemplate, LladaTextEncoderPreprocessor
 from veomni.models.seed_omni.modules.llada_v.hf_layout import LLADA_V_HF_LAYOUT
 from veomni.models.seed_omni.modules.llada_v.llm.accelerated import LladaVLlmAccelerated
 from veomni.models.seed_omni.modules.llada_v.llm.configuration import LLaDAVConfig, LladaVLlmConfig

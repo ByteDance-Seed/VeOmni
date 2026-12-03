@@ -24,9 +24,9 @@ These tests pin the replacement: a generator derived from `(seed, sample, canvas
 
 import torch
 
-from veomni.data.data_transform import (
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import (
     _build_diffusion_gemma_decoder_targets,
-    diffusion_gemma_sample_key,
+    dllm_sample_key,
     process_diffusion_gemma_example,
 )
 
@@ -74,7 +74,7 @@ def build_targets(
         EOS_TOKEN_ID,
         BLOCKS,
         compute_all_canvas_df_loss,
-        diffusion_gemma_sample_key(corruption_seed, corruption_epoch, encoder_ids),
+        dllm_sample_key(corruption_seed, corruption_epoch, encoder_ids),
     )
 
 

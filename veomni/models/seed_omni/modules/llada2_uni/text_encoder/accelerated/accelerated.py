@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any
 
 import torch
 
@@ -36,7 +36,7 @@ from ....text_encoder.accelerated import (
 )
 from ..chat_template import (
     _OMNI_TOKENIZED,
-    DiffusionGemmaCorruptionEpoch,
+    DllmCorruptionEpoch,
     LladaUniChatMarkers,
     prepare_llada2_uni_sample_training,
 )
@@ -60,38 +60,34 @@ class TrainingMixin(BaseTrainingMixin):
     @pre_forward("encode")
     def encode_pre(
         self,
-        conversation_list: Optional[list[list[ConversationItem]]] = None,
+        conversation_list: list[list[ConversationItem]] | None = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
         return super().encode_pre(conversation_list)
 
     @post_forward("encode")
-    def encode_post(self, **outputs: Any) -> Dict[str, Any]:
+    def encode_post(self, **outputs: Any) -> dict[str, Any]:
         return super().encode_post(**outputs)
 
-    def _mask_epoch(self) -> "int | DiffusionGemmaCorruptionEpoch":
-        """The current epoch, so a sample redraws its corruption every time it is seen.
-
-        A shared mutable holder rather than an int, for the reason
-        `DiffusionGemmaCorruptionEpoch` documents: the dataset builders re-wrap the
-        transform with `functools.partial`, which copies the keyword dict, so only a
-        write through a shared object reaches the workers. ``OmniTrainer`` updates
-        ``state.epoch`` before the epoch's iterator is created; a launcher that wants a
-        different epoch sets `set_mask_epoch` on this module.
-        """
+    def _mask_epoch(self) -> int | DllmCorruptionEpoch:
+        """The current epoch, so a sample redraws its corruption every time it is seen."""
         holder = getattr(self, "_mask_epoch_holder", None)
         if holder is None:
-            holder = self._mask_epoch_holder = DiffusionGemmaCorruptionEpoch()
+            holder = self._mask_epoch_holder = DllmCorruptionEpoch()
         return holder
 
-    def set_mask_epoch(self, epoch: int) -> None:
-        """Advance the shared epoch counter, which changes the next pass's corruption draw."""
+    def on_epoch_begin(self, epoch: int) -> None:
+        """Advance the shared epoch counter so the next pass redraws corruption."""
         self._mask_epoch().epoch = int(epoch)
+
+    def set_mask_epoch(self, epoch: int) -> None:
+        """Alias for :meth:`on_epoch_begin`."""
+        self.on_epoch_begin(epoch)
 
     def _prepare_encode_inputs(
         self,
-        conversation_list: Optional[list[list[ConversationItem]]],
+        conversation_list: list[list[ConversationItem]] | None,
     ) -> torch.Tensor:
         input_ids: list[torch.Tensor] = []
         self._encode_batch_shape = None
@@ -113,9 +109,9 @@ class TrainingMixin(BaseTrainingMixin):
     @pre_forward("decode")
     def decode_pre(
         self,
-        conversation_list: Optional[list[list[ConversationItem]]] = None,
+        conversation_list: list[list[ConversationItem]] | None = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
         self._conversation_carrier = conversation_list
         hidden_states, labels, loss_weight = self._prepare_dllm_decode_inputs(conversation_list)
@@ -128,12 +124,12 @@ class TrainingMixin(BaseTrainingMixin):
         }
 
     @post_forward("decode")
-    def decode_post(self, loss: torch.Tensor, logits: torch.Tensor) -> Dict[str, Any]:
+    def decode_post(self, loss: torch.Tensor, logits: torch.Tensor) -> dict[str, Any]:
         return super().decode_post(loss=loss, logits=logits)
 
     def _prepare_dllm_decode_inputs(
         self,
-        conversation_list: Optional[list[list[ConversationItem]]],
+        conversation_list: list[list[ConversationItem]] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_chunks: list[torch.Tensor] = []
         label_chunks: list[torch.Tensor] = []

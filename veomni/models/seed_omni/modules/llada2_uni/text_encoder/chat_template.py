@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA2.0-Uni (GlmImage) chat template and dLLM masking helpers.
-
-Reuses the layout rules of :class:`~veomni.data.chat_template.Llada2UniTemplate`
-and the masking math of :func:`~veomni.data.data_transform.apply_dllm_masking`.
-"""
+"""LLaDA2.0-Uni (GlmImage) chat template and dLLM masking helpers."""
 
 from __future__ import annotations
 
@@ -25,13 +21,15 @@ from typing import Any
 
 import torch
 
-from veomni.data.data_transform import (
-    DiffusionGemmaCorruptionEpoch,
-    apply_dllm_masking,
-)
 from veomni.utils.constants import IGNORE_INDEX
 
 from ....utils.conversation import ConversationItem
+from ...llada.text_encoder.processing import (
+    DllmCorruptionEpoch,
+    apply_dllm_masking,
+    dllm_noise_generator,
+    dllm_sample_key,
+)
 
 
 _ROLE_MAP = {"system": "SYSTEM", "user": "HUMAN", "assistant": "ASSISTANT", "tool": "OBSERVATION"}
@@ -142,7 +140,7 @@ def prepare_llada2_uni_sample_training(
     markers: LladaUniChatMarkers,
     device: torch.device,
     mask_seed: int = 0,
-    mask_epoch: "int | DiffusionGemmaCorruptionEpoch" = 0,
+    mask_epoch: int | DllmCorruptionEpoch = 0,
 ) -> None:
     """Apply GlmImage chat template, splice VQ image spans, merge into one sequence, and apply dLLM masking."""
     parts = apply_lladauni_chat_template(sample, markers)
@@ -178,15 +176,8 @@ def prepare_llada2_uni_sample_training(
         ids = torch.cat(id_chunks, dim=0)
         labels = torch.cat(label_chunks, dim=0)
 
-    # Reuse `veomni.data.data_transform.apply_dllm_masking` on CPU with a deterministic
-    # per-sample generator so DP/SP ranks do not depend on the ambient process RNG.
-    from veomni.data.data_transform import diffusion_gemma_noise_generator, diffusion_gemma_sample_key
-
     ids_cpu = ids.cpu()
-    generator = diffusion_gemma_noise_generator(
-        diffusion_gemma_sample_key(mask_seed, mask_epoch, ids_cpu),
-        0,
-    )
+    generator = dllm_noise_generator(dllm_sample_key(mask_seed, mask_epoch, ids_cpu), 0)
     corrupted_ids, masked_labels, loss_weight = apply_dllm_masking(
         ids_cpu,
         labels.cpu(),
@@ -212,7 +203,7 @@ def prepare_llada2_uni_sample_training(
 
 __all__ = [
     "_OMNI_TOKENIZED",
-    "DiffusionGemmaCorruptionEpoch",
+    "DllmCorruptionEpoch",
     "LladaUniChatMarkers",
     "apply_lladauni_chat_template",
     "build_image_segment_ids",

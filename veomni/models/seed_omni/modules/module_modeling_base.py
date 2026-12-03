@@ -136,8 +136,7 @@ class PretrainedOmniModule(PreTrainedModel):
             asset = getattr(self, attr, None)
             if asset is not None and hasattr(asset, "save_pretrained"):
                 asset.save_pretrained(save_directory)
-        # A module that holds no parameters at all -- `llada2_uni_decoder` loads its
-        # DiT and VAE on demand from `asset_dir` -- takes the same path as
+        # A module that holds no parameters at all takes the same path as
         # `save_module_weights=False`: HF's `save_pretrained` reads `model.dtype`
         # off the first floating-point parameter and raises `StopIteration` on an
         # empty `parameters()`, so there is nothing to write and no dtype to infer.

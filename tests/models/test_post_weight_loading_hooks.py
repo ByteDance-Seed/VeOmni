@@ -23,7 +23,7 @@ from torch import nn
 from veomni.models.checkpoint.weights import post_process_after_weight_loading
 
 
-class _SharedStack(nn.Module):
+class _ValidatingModel(nn.Module):
     def __init__(self, tie_word_embeddings=False):
         super().__init__()
         self.config = SimpleNamespace(tie_word_embeddings=tie_word_embeddings)
@@ -35,11 +35,6 @@ class _SharedStack(nn.Module):
     def _validate_checkpoint_missing_parameters(cls, model, missing):
         model.missing_seen = set(missing)
 
-    @classmethod
-    def retie_shared_weights(cls, model):
-        model.encoder.weight = model.decoder.weight
-        return 1
-
     def _init_weights(self, module):
         pass
 
@@ -50,48 +45,8 @@ class _SharedStack(nn.Module):
         return None
 
 
-def test_shared_submodules_are_retied_after_loading():
-    model = _SharedStack()
-    assert model.encoder.weight is not model.decoder.weight
-
-    post_process_after_weight_loading(model, buffer_dict={})
-
-    assert model.encoder.weight is model.decoder.weight
-
-
-@pytest.mark.parametrize("should_skip_hf_weight_load", [True, False], ids=["checkpoint_resume", "random_init"])
-def test_shared_submodules_are_retied_when_no_hf_weights_are_loaded(should_skip_hf_weight_load):
-    """``to_empty`` breaks the tie on these paths too, and nothing else restores it.
-
-    A checkpoint resume skips the HF load, so without the hook the encoder trains as an
-    independent copy of the decoder with optimizer state of its own.
-    """
-    from veomni.distributed.torch_parallelize import _materialize_and_load_weights
-
-    class Initializable(_SharedStack):
-        def init_weights(self):
-            pass
-
-    with torch.device("meta"):
-        model = Initializable()
-    model.encoder.weight = model.decoder.weight
-
-    _materialize_and_load_weights(
-        model,
-        weights_path="unused" if should_skip_hf_weight_load else None,
-        materialize_device="cpu",
-        should_skip_hf_weight_load=should_skip_hf_weight_load,
-        is_peft_model=False,
-        adapter_path=None,
-        broadcast_from_rank0=False,
-    )
-
-    assert not model.decoder.weight.is_meta
-    assert model.encoder.weight is model.decoder.weight
-
-
 def test_the_missing_parameter_validator_sees_the_missing_names_before_they_are_initialized():
-    model = _SharedStack()
+    model = _ValidatingModel()
 
     post_process_after_weight_loading(model, buffer_dict={}, parameter_names_left={"encoder.bias"})
 
@@ -99,7 +54,7 @@ def test_the_missing_parameter_validator_sees_the_missing_names_before_they_are_
 
 
 def test_a_validator_can_refuse_the_checkpoint():
-    class Strict(_SharedStack):
+    class Strict(_ValidatingModel):
         @classmethod
         def _validate_checkpoint_missing_parameters(cls, model, missing):
             if missing:
@@ -122,14 +77,14 @@ def test_hooks_are_looked_up_on_the_class_not_forwarded_attributes():
             except AttributeError:
                 return getattr(self.inner, name)
 
-    inner = _SharedStack()
-    post_process_after_weight_loading(Forwarding(inner), buffer_dict={})
+    inner = _ValidatingModel()
+    post_process_after_weight_loading(Forwarding(inner), buffer_dict={}, parameter_names_left={"encoder.bias"})
 
-    assert inner.encoder.weight is not inner.decoder.weight
+    assert inner.missing_seen is None
 
 
 def test_tied_embeddings_without_an_output_projection_are_left_alone():
-    model = _SharedStack(tie_word_embeddings=True)
+    model = _ValidatingModel(tie_word_embeddings=True)
     before = model.decoder.weight
 
     post_process_after_weight_loading(model, buffer_dict={})

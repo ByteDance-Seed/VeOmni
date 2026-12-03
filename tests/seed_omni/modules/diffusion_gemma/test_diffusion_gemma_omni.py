@@ -25,7 +25,6 @@ from safetensors.torch import load_file, save_file
 from transformers import Gemma4VisionConfig
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.data.data_collator import DiffusionGemmaCollator
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.mixins.base_mixin import hook_name
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -44,6 +43,7 @@ from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated im
     DiffusionGemmaTextEncoderAccelerated,
 )
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated import accelerated as te_mod
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import DiffusionGemmaCollator
 from veomni.models.seed_omni.modules.diffusion_gemma.vision import DiffusionGemmaVision
 from veomni.models.seed_omni.modules.diffusion_gemma.vision.accelerated import DiffusionGemmaVisionAccelerated
 from veomni.models.seed_omni.utils.conversation import ConversationItem

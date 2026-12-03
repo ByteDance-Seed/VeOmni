@@ -373,7 +373,7 @@ Comments in those modules, the dLLM kernels, and their tests say "constraint N" 
 - Self-conditioning Bernoulli: one draw per canvas, from `(train.seed, global_step, micro-step)`, never a default generator after a Triton kernel (source 24). `tests/seed_omni/modules/diffusion_gemma/test_diffusion_gemma_omni.py`.
 - Last canvas is EOS-filled, not PAD (source 25).
 - `compute_all_canvas_df_loss` averages inside one example; decoder-pass count must match across ranks; `flat_seq` is the only mode that lowers attention materialisation (source 26).
-- Corruption noise from `(seed, epoch, sample)`, via `DiffusionGemmaCorruptionEpoch`, never process RNG or `partial` keywords (source 27).
+- Corruption noise from `(seed, epoch, sample)`, via `DllmCorruptionEpoch`, never process RNG or `partial` keywords (source 27).
 - `attn_ffpa` / `attn_dg_prefix` refuse rather than downgrade; FlashAttention is detected after both name rewrites (source 28).
 - `flex_attention` needs uncompiled BlockMasks, a raised Dynamo budget, contiguous q/k/v; at the 26B recipe it is slower than sdpa, which stays the default (source 30–31). See `docs/seed_omni/models/diffusion_gemma.md`.
 - Packed encoder rows need `wide_varlen_attention`; `dyn_bsz` is refused without `canvas_batching: flat_seq_pack`; a sample costs `L + K*C`; images cannot pack; bf16 packed-vs-apart equivalence is not assertable (source 32–38).
