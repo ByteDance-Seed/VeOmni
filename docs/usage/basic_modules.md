@@ -127,11 +127,10 @@ train_dataset = build_dataset(
 
 ### LeRobot datasets
 
-Export a LeRobot v3.0 dataset to frame-level Parquet for use with the
+Export a LeRobot v3.0 dataset to episode-level Parquet for use with the
 `mapping` or `iterable` builder. Run the converter in a separate Python
 environment with `lerobot==0.4.4` installed, since LeRobot and VeOmni require
-different versions of `datasets`. The converter uses LeRobot's own decoder
-to resolve frames within shared video shards.
+different versions of `datasets`.
 
 ```bash
 python scripts/multimodal/convert_data/lerobot_to_parquet.py \
@@ -144,31 +143,39 @@ python scripts/multimodal/convert_data/lerobot_to_parquet.py \
 Pass `--root` to use an existing local dataset. The `--revision` option
 selects the Hub revision for downloads. The converter creates missing output directories.
 
-Each row contains the original frame, episode and global indices, the timestamp
-in seconds, the task string, `observation.state`, `action`, and any additional
-one-dimensional `float32` features declared in LeRobot metadata. Numeric vectors
-with one component are stored as one-element lists. Each camera keeps its original
-key and is stored as PNG bytes. The converter supports three-channel RGB cameras
-and rejects datasets containing depth or grayscale streams before decoding frames.
-Exporting individual camera frames uses more disk space than the source MP4 files.
+By default, each row contains one complete episode. The `state`, `action`,
+`index`, `frame_index`, `timestamp`, and `task_index` sequences share the same
+timestep axis. Each `task_index` refers to an entry in that row's `tasks` list.
+Additional one-dimensional `float32` features are stored under `observations`.
+Single-component vectors are stored as one-element lists per timestep.
+
+For video-backed cameras, `video_keys`, `videos`, `video_from_timestamps`, and
+`video_to_timestamps` carry the camera names, absolute source MP4 paths, and
+episode boundaries in the source files. To locate a frame, add its episode
+timestamp to the matching camera's start timestamp. Keep the source MP4s
+accessible at those paths. Image-backed cameras store PNG sequences in `images`
+under their original camera names. The converter supports three-channel RGB
+camera metadata and reports unsupported depth or grayscale streams.
 
 In the VeOmni environment, read the file with the existing builder:
 
 ```python
-from io import BytesIO
-
-from PIL import Image
-
 from veomni.data import build_dataset
 
 dataset = build_dataset("mapping", train_path="episode-1.parquet")
-sample = dataset[0]
-with Image.open(BytesIO(sample["observation.images.front"])) as image:
-    front = image.convert("RGB")
+episode = dataset[0]
+task = episode["tasks"][episode["task_index"][0]]
+action_chunk = episode["action"][:8]
 ```
 
-A VLA training recipe supplies its own transform and collator for camera
-selection, observation and action windows, and policy-specific preprocessing.
+Each episode stays intact when VeOmni shuffles rows. A recipe can select
+observation windows and action chunks within that row and apply its own padding,
+masks, and preprocessing. The exporter preserves the original episode timeline.
+
+Use `--layout frame` for one row per timestep with inline PNGs and the original
+`observation.state` and `action` columns. This layout serves frame-level consumers
+and uses more disk space for video-backed cameras. Use the episode layout for
+recipes that require access to neighboring timesteps.
 
 ### Interleave Dataset
 To use interleave dataset, pass a `dataset.yaml` file path to the `data.train_path` argument. The argument management system will parse the file and build the interleave dataset based on `data.datasets_type`.

@@ -1,8 +1,8 @@
-"""Export frame-level LeRobot v3.0 samples for VeOmni's Parquet loader."""
+"""Export LeRobot v3.0 episodes for VeOmni's Parquet loader."""
 
 import argparse
 from io import BytesIO
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -38,10 +38,7 @@ def _encode_camera(key: str, frame: torch.Tensor) -> bytes:
         return buffer.getvalue()
 
 
-def export_lerobot_dataset(dataset, output_path: Path) -> None:
-    """Write one row per frame, keeping camera and action data at the same index."""
-    if output_path.suffix != ".parquet":
-        raise ValueError("Output path must end in .parquet.")
+def _export_features(dataset):
     if not len(dataset):
         raise ValueError("No frames found in the selected episodes.")
 
@@ -68,6 +65,25 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
         for key, feature in features.items()
         if key not in reserved_keys and feature["dtype"] == "float32" and len(feature["shape"]) == 1
     )
+    return scalar_fields, required_vectors, extra_vectors, camera_keys
+
+
+def _write_parquet(output_path, schema, batches):
+    if output_path.suffix != ".parquet":
+        raise ValueError("Output path must end in .parquet.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Publish only a complete file so the loader cannot pick up a partial export.
+    with TemporaryDirectory(dir=output_path.parent, prefix=".lerobot-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / output_path.name
+        with pq.ParquetWriter(tmp_path, schema) as writer:
+            for batch in batches:
+                writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+        tmp_path.replace(output_path)
+
+
+def export_lerobot_dataset(dataset, output_path: Path) -> None:
+    """Write one row per frame, keeping camera and action data at the same index."""
+    scalar_fields, required_vectors, extra_vectors, camera_keys = _export_features(dataset)
     vector_keys = (*required_vectors, *extra_vectors)
     vector_fields = [(key, pa.list_(pa.float32())) for key in vector_keys]
     camera_fields = [(key, pa.binary()) for key in camera_keys]
@@ -84,14 +100,84 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
             yield row
 
     frames = rows()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Publish only a complete file so the loader cannot pick up a partial export.
-    with TemporaryDirectory(dir=output_path.parent, prefix=".lerobot-") as tmp_dir:
-        tmp_path = Path(tmp_dir) / output_path.name
-        with pq.ParquetWriter(tmp_path, schema) as writer:
-            while batch := list(islice(frames, 64)):
-                writer.write_table(pa.Table.from_pylist(batch, schema=schema))
-        tmp_path.replace(output_path)
+    _write_parquet(output_path, schema, iter(lambda: list(islice(frames, 64)), []))
+
+
+def export_lerobot_episodes(dataset, output_path: Path) -> None:
+    """Write one row per episode with aligned sequences and references to source videos."""
+    scalar_fields, required_vectors, extra_vectors, camera_keys = _export_features(dataset)
+    video_keys = [key for key in camera_keys if dataset.meta.features[key]["dtype"] == "video"]
+    image_keys = [key for key in camera_keys if dataset.meta.features[key]["dtype"] == "image"]
+    timeline_fields = [(key, pa.list_(dtype)) for key, dtype in scalar_fields if key != "episode_index"]
+    vector_type = pa.list_(pa.list_(pa.float32()))
+    fields = [
+        ("episode_index", pa.int64()),
+        ("fps", pa.float64()),
+        ("tasks", pa.list_(pa.string())),
+        ("task_index", pa.list_(pa.int64())),
+        *timeline_fields,
+        ("state", vector_type),
+        ("action", vector_type),
+        ("video_keys", pa.list_(pa.string())),
+        ("videos", pa.list_(pa.string())),
+        ("video_from_timestamps", pa.list_(pa.float64())),
+        ("video_to_timestamps", pa.list_(pa.float64())),
+    ]
+    if extra_vectors:
+        fields.append(("observations", pa.struct([(key, vector_type) for key in extra_vectors])))
+    if image_keys:
+        fields.append(("images", pa.struct([(key, pa.list_(pa.binary())) for key in image_keys])))
+
+    # Access LeRobot's already-filtered records without decoding video frames.
+    raw_fields = [key for key, _ in scalar_fields] + ["task_index", *required_vectors, *extra_vectors, *image_keys]
+    records = dataset.hf_dataset.select_columns(raw_fields)
+
+    def episodes():
+        for episode_index, frames in groupby(records, key=lambda record: record["episode_index"].item()):
+            metadata = dataset.meta.episodes[episode_index]
+            task_indices = {}
+            row = {key: [] for key, _ in timeline_fields}
+            row.update(
+                episode_index=episode_index,
+                fps=dataset.meta.fps,
+                task_index=[],
+                state=[],
+                action=[],
+                video_keys=video_keys,
+                videos=[],
+                video_from_timestamps=[],
+                video_to_timestamps=[],
+            )
+            for key in video_keys:
+                path = dataset.root / dataset.meta.get_video_file_path(episode_index, key)
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+                row["videos"].append(str(path.resolve()))
+                row["video_from_timestamps"].append(metadata[f"videos/{key}/from_timestamp"])
+                row["video_to_timestamps"].append(metadata[f"videos/{key}/to_timestamp"])
+            if extra_vectors:
+                row["observations"] = {key: [] for key in extra_vectors}
+            if image_keys:
+                row["images"] = {key: [] for key in image_keys}
+            for frame_number, sample in enumerate(frames):
+                if sample["frame_index"].item() != frame_number:
+                    raise ValueError(f"Episode {episode_index} has missing or out-of-order frames.")
+                for key, _ in timeline_fields:
+                    row[key].append(sample[key].item())
+                task_index = sample["task_index"].item()
+                row["task_index"].append(task_indices.setdefault(task_index, len(task_indices)))
+                row["state"].append(torch.atleast_1d(sample["observation.state"]).tolist())
+                row["action"].append(torch.atleast_1d(sample["action"]).tolist())
+                for key in extra_vectors:
+                    row["observations"][key].append(torch.atleast_1d(sample[key]).tolist())
+                for key in image_keys:
+                    row["images"][key].append(_encode_camera(key, sample[key]))
+            if len(row["index"]) != metadata["length"]:
+                raise ValueError(f"Episode {episode_index} is incomplete.")
+            row["tasks"] = [dataset.meta.tasks.iloc[index].name for index in task_indices]
+            yield [row]
+
+    _write_parquet(output_path, pa.schema(fields), episodes())
 
 
 def main() -> None:
@@ -100,6 +186,9 @@ def main() -> None:
     parser.add_argument("--root", type=Path, help="Path to an existing local LeRobot dataset.")
     parser.add_argument("--revision", help="Hub tag, branch, or commit to use when downloading missing files.")
     parser.add_argument("--episodes", nargs="+", type=int, help="Episode indices to export. Defaults to all episodes.")
+    parser.add_argument(
+        "--layout", choices=("episode", "frame"), default="episode", help="Sample granularity. Defaults to episode."
+    )
     parser.add_argument("--output", required=True, type=Path, help="Destination .parquet file.")
     args = parser.parse_args()
 
@@ -108,7 +197,8 @@ def main() -> None:
     dataset = LeRobotDataset(
         args.repo_id, root=args.root, revision=args.revision, episodes=args.episodes, video_backend="pyav"
     )
-    export_lerobot_dataset(dataset, args.output)
+    export = export_lerobot_episodes if args.layout == "episode" else export_lerobot_dataset
+    export(dataset, args.output)
 
 
 if __name__ == "__main__":

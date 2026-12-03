@@ -3,11 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from datasets import Dataset
 from PIL import Image
 from torchvision.transforms.functional import pil_to_tensor
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from scripts.multimodal.convert_data.lerobot_to_parquet import export_lerobot_dataset
+from scripts.multimodal.convert_data.lerobot_to_parquet import export_lerobot_dataset, export_lerobot_episodes
 from veomni.data import build_dataset
 
 
@@ -125,3 +126,81 @@ def test_non_rgb_camera_fails_before_reading_frames(tmp_path, shape, names, info
     )
     with pytest.raises(ValueError, match=r"observation\.images\.unsupported.*only three-channel RGB"):
         export_lerobot_dataset(source, tmp_path / "episode.parquet")
+
+
+def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
+    front = "observation.images.front"
+    wrist = "observation.images.wrist"
+    video_path = tmp_path / "wrist.mp4"
+    video_path.touch()
+    raw_rows = []
+    for episode_index, start_index in enumerate((10, 12)):
+        for frame_index in range(2):
+            index = start_index + frame_index
+            raw_rows.append(
+                {
+                    "episode_index": episode_index,
+                    "index": index,
+                    "frame_index": frame_index,
+                    "timestamp": frame_index / 2,
+                    "task_index": episode_index + frame_index,
+                    "observation.state": float(index),
+                    "action": [-index, 0.25],
+                    "observation.joint_vel": [index, -index, 0.5],
+                    "observation.eef_pos": index * 0.5,
+                    front: torch.full((3, 2, 4), index / 255).tolist(),
+                }
+            )
+
+    class Source:
+        root = tmp_path
+        meta = SimpleNamespace(
+            features={**_RobotEpisode.meta.features, "observation.state": {"dtype": "float32", "shape": (1,)}},
+            camera_keys=[front, wrist],
+            episodes=[
+                {"length": 2, f"videos/{wrist}/from_timestamp": start, f"videos/{wrist}/to_timestamp": start + 1}
+                for start in (0.0, 1.0)
+            ],
+            get_video_file_path=lambda episode, camera: video_path.name,
+            tasks=SimpleNamespace(iloc=[SimpleNamespace(name=task) for task in ("Pick up", "Move", "Put down")]),
+            fps=2,
+        )
+        hf_dataset = Dataset.from_list(raw_rows).with_format("torch")
+
+        def __len__(self):
+            return len(self.hf_dataset)
+
+        def __getitem__(self, index):
+            pytest.fail("Episode export should read video references without decoding video frames")
+
+    source = Source()
+    output = tmp_path / "export.parquet"
+    export_lerobot_episodes(source, output)
+    dataset = build_dataset("mapping", train_path=str(output))
+
+    assert len(dataset) == 2
+    for episode_index in (1, 0):
+        episode = dataset[episode_index]
+        start = 10 + 2 * episode_index
+        assert episode["episode_index"] == episode_index
+        assert episode["index"] == [start, start + 1]
+        assert episode["frame_index"] == [0, 1]
+        assert episode["timestamp"] == [0.0, 0.5]
+        assert episode["task_index"] == [0, 1]
+        assert episode["tasks"] == [task.name for task in source.meta.tasks.iloc[episode_index : episode_index + 2]]
+        assert episode["state"] == [[float(start)], [float(start + 1)]]
+        assert episode["action"] == [[-start, 0.25], [-start - 1, 0.25]]
+        assert episode["observations"]["observation.joint_vel"][0] == [start, -start, 0.5]
+        assert episode["video_keys"] == [wrist]
+        assert episode["videos"] == [str(video_path.resolve())]
+        assert episode["video_from_timestamps"] == [float(episode_index)]
+        assert episode["video_to_timestamps"] == [float(episode_index + 1)]
+        with Image.open(BytesIO(episode["images"][front][1])) as image:
+            assert image.getpixel((0, 0)) == (start + 1,) * 3
+
+    # Reject partial episodes and preserve a previously published file.
+    source.hf_dataset = source.hf_dataset.select(range(3))
+    published = output.read_bytes()
+    with pytest.raises(ValueError, match="Episode 1 is incomplete"):
+        export_lerobot_episodes(source, output)
+    assert output.read_bytes() == published
