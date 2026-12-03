@@ -159,12 +159,17 @@ class LladaTextEncoder(TextEncoder):
         if items and not isinstance(items[0], (list, tuple)):
             items = [items]
         for sample in items:
+            chunks: list[torch.Tensor] = []
             for item in sample:
+                if getattr(item, "type", None) != "text":
+                    continue
                 value = getattr(item, "value", None)
                 if isinstance(value, dict) and "input_ids" in value:
-                    return value["input_ids"].to(device=self.device, dtype=torch.long).reshape(-1)
+                    chunks.append(value["input_ids"].to(device=self.device, dtype=torch.long).reshape(-1))
+            if chunks:
+                return torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
         raise ValueError(
-            "LladaTextEncoder.generate: no tokenized prompt in the carrier. The module's preprocessor must run "
+            "LladaTextEncoder.generate: no tokenized text prompt in the carrier. The module's preprocessor must run "
             "before the FSM; check that `data_type: seedomni` and `processing.py` are both wired."
         )
 

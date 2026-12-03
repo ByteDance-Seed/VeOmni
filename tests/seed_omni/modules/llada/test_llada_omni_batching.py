@@ -57,7 +57,7 @@ def test_two_samples_are_packed_into_one_row_with_a_boundary_each():
     across them."""
     mod = _module()
     pre = mod.encode_pre(conversation_list=[_sample(4, [1, 2]), _sample(3, [1])])
-    out = mod.encode_post({"inputs_embeds": torch.zeros(1, 7, 4)})
+    out = mod.encode_post(inputs_embeds=torch.zeros(1, 7, 4))
 
     assert pre["input_ids"].shape == (1, 7)
     assert out["position_ids"].tolist() == [[0, 1, 2, 3, 0, 1, 2]]
@@ -70,7 +70,7 @@ def test_a_single_sample_still_produces_varlen_boundaries():
     when there is nothing to separate."""
     mod = _module()
     pre = mod.encode_pre(conversation_list=[_sample(5, [2])])
-    out = mod.encode_post({"inputs_embeds": torch.zeros(1, 5, 4)})
+    out = mod.encode_post(inputs_embeds=torch.zeros(1, 5, 4))
 
     assert pre["input_ids"].shape == (1, 5)
     assert out["cu_seq_lens_q"].tolist() == [0, 5]
@@ -81,7 +81,7 @@ def test_the_answer_mask_does_not_reach_the_model():
     down to the decoder layers."""
     mod = _module()
     pre = mod.encode_pre(conversation_list=[_sample(4, [1])])
-    out = mod.encode_post({"inputs_embeds": torch.zeros(1, 4, 4)})
+    out = mod.encode_post(inputs_embeds=torch.zeros(1, 4, 4))
 
     assert "answer_mask" not in pre
     assert "answer_mask" not in out

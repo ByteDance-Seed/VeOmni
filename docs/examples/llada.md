@@ -4,7 +4,7 @@ The LLaDA models are **masked-diffusion** LMs: a bidirectional mask predictor tr
 to recover masked answer tokens in place. They train as **SeedOmni modules** under
 `OmniTrainer` (launched from `tasks/omni/train_omni.py`): two modules for the text-only
 models (`llada_text_encoder` + `llada_llm` / `llada_moe_llm`), three modules for
-`llada_v` (`llada_v_vision` + `llada_v_text_encoder` + `llada_v_llm`), and four modules
+`llada_v` (`llada_v_vision` + `llada_text_encoder` + `llada_v_llm`), and four modules
 for `llada2_uni`. Do not use `tasks/train_text.py`, whose collator shifts
 labels for next-token prediction.
 
@@ -119,10 +119,11 @@ python scripts/convert_lladamoe_to_veomni.py --src LLaDA-MoE-7B-A1B-Instruct --d
 ```
 
 LLaDA-V's weights already use the LLaVA names that `LLADA_V_HF_LAYOUT` routes directly
-into `llada_v_vision` (SigLIP tower, projector, `image_newline`), `llada_v_text_encoder`
-(`embed_tokens` + `lm_head` + tokenizer), and `llada_v_llm` (LLaDA-8B transformer
-blocks), so no offline conversion script is needed — point `model.model_path`
-directly at the native `LLaDA-V` checkpoint (`model_type: llava_llada`).
+into `llada_v_vision` (SigLIP tower, projector, `image_newline`, image processor),
+`llada_text_encoder` (`embed_tokens` + `lm_head` + tokenizer — the same text-only module
+used by LLaDA and LLaDA-MoE), and `llada_v_llm` (LLaDA-8B transformer blocks +
+multimodal embedding merge), so no offline conversion script is needed — point
+`model.model_path` directly at the native `LLaDA-V` checkpoint (`model_type: llava_llada`).
 
 The native checkpoint keeps only the 26 SigLIP layers up to the one LLaDA-V reads, omits
 `vision_config` and `preprocessor_config.json`, and sets `bos_token_id: 128000` (outside
@@ -160,9 +161,10 @@ step's micro-batches and logged as `aux_loss`.
 
 `LLaDAVForConditionalGeneration` combines the LLaDA backbone with a SigLIP tower, an
 `mlp2x_gelu` projector and an `image_newline` embedding. In SeedOmni, those run as
-three graph modules — `llada_v_vision` (SigLIP + projector + `image_newline`),
-`llada_v_text_encoder` (`embed_tokens` + `lm_head` + masking/loss), and `llada_v_llm`
-(the LLaDA transformer blocks) — loaded directly from an upstream `llava_llada` or
+three graph modules — `llada_v_vision` (SigLIP + projector + `image_newline` + image
+preprocessing), `llada_text_encoder` (text-only `embed_tokens` + `lm_head` +
+masking/loss), and `llada_v_llm` (the LLaDA transformer blocks + merging text and image
+embeddings) — loaded directly from an upstream `llava_llada` or
 `llada_v` checkpoint via `LLADA_V_HF_LAYOUT`. Each image
 is resized to one 384 px tile, and its 27x27 patch features go through the projector
 with a newline closing every row, which gives 756 embeddings. The upstream AnyRes

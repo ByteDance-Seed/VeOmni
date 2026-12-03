@@ -12,42 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA-V SeedOmni modules (``llada_v_vision`` + ``llada_v_text_encoder`` + ``llada_v_llm``)."""
+"""LLaDA-V SeedOmni modules (``llada_v_vision`` + ``llada_v_llm``; reuses ``llada_text_encoder``)."""
 
 from .. import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
-    OMNI_PROCESSOR_REGISTRY,
 )
-
-
-@OMNI_CONFIG_REGISTRY.register("llada_v_text_encoder")
-def _register_llada_v_text_encoder_config():
-    from .text_encoder.configuration import LladaVTextEncoderConfig
-
-    return LladaVTextEncoderConfig
-
-
-@OMNI_MODEL_REGISTRY.register("llada_v_text_encoder")
-def _register_llada_v_text_encoder_model():
-    from .text_encoder.modeling import LladaVTextEncoder
-
-    return LladaVTextEncoder
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_text_encoder")
-def _register_llada_v_text_encoder_accelerated():
-    from .text_encoder.accelerated import LladaVTextEncoderAccelerated
-
-    return LladaVTextEncoderAccelerated
-
-
-@OMNI_PROCESSOR_REGISTRY.register("llada_v_text_encoder")
-def _register_llada_v_text_encoder_processor():
-    from .text_encoder.processing import LladaVTextEncoderPreprocessor
-
-    return LladaVTextEncoderPreprocessor
 
 
 @OMNI_CONFIG_REGISTRY.register("llada_v_llm")

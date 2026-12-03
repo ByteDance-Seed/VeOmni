@@ -14,8 +14,8 @@
 """Full LLaDA-V SeedOmni parity against monolithic ``LLaDAVForConditionalGeneration``.
 
 Checks that the three-module SeedOmni graph
-(``llada_v_vision -> llada_v_text_encoder.encode -> llada_v_llm ->
-llada_v_text_encoder.decode``) under 2-rank FSDP2 matches the monolithic
+(``{llada_v_vision, llada_text_encoder.encode} -> llada_v_llm ->
+llada_text_encoder.decode``) under 2-rank FSDP2 matches the monolithic
 ``LLaDAVForConditionalGeneration`` reference on:
 
 - global per-sample mean masked-diffusion loss,
@@ -26,8 +26,9 @@ llada_v_text_encoder.decode``) under 2-rank FSDP2 matches the monolithic
 
 on CPU/Gloo (FP32) and 2-device accelerator NCCL/HCCL (BF16 with SDPA and
 FlashAttention-2 when installed), plus exact token-for-token multimodal
-denoising generation parity (verifying that image features genuinely reach
-every denoising pass).
+denoising generation parity (verifying that ``llada_v_llm`` splices image
+features from ``llada_v_vision`` into ``llada_text_encoder``'s pure-text stream
+on every denoising pass).
 """
 
 from __future__ import annotations
@@ -68,11 +69,11 @@ _CI_CPU_2 = LaunchSpec(nproc=2, device="cpu")
 _CI_ACCELERATOR_2 = LaunchSpec(nproc=2, device="accelerator")
 
 VISION = "llada_v_vision"
-TEXT_ENCODER = "llada_v_text_encoder"
+TEXT_ENCODER = "llada_text_encoder"
 LLM = "llada_v_llm"
 
 _TRAIN_GRAPH = [
-    {"from": VISION, "to": f"{TEXT_ENCODER}.encode"},
+    {"from": VISION, "to": LLM},
     {"from": f"{TEXT_ENCODER}.encode", "to": LLM},
     {"from": LLM, "to": f"{TEXT_ENCODER}.decode"},
     {"from": f"{TEXT_ENCODER}.decode", "to": "end"},
@@ -146,6 +147,8 @@ def _align_samples(image_seq_len: int) -> list[dict[str, torch.Tensor]]:
             "answer_mask": ans0,
             "pixel_values": img0,
             "image_mask": mask0,
+            "prefix_len": 1,
+            "image_seq_len": image_seq_len,
         },
         {
             "input_ids": torch.tensor([2, *[4] * image_seq_len, 8, 12, 31, 31, 31], dtype=torch.long),
@@ -155,8 +158,44 @@ def _align_samples(image_seq_len: int) -> list[dict[str, torch.Tensor]]:
             "answer_mask": ans1,
             "pixel_values": img1,
             "image_mask": mask1,
+            "prefix_len": 1,
+            "image_seq_len": image_seq_len,
         },
     ]
+
+
+def _sample_to_conversation(sample: dict[str, torch.Tensor]) -> list[ConversationItem]:
+    """Split a monolithic sample into separate ``text`` / ``image`` / ``text`` carrier items."""
+    p = int(sample["prefix_len"])
+    m = int(sample["image_seq_len"])
+    prefix_item = ConversationItem(
+        type="text",
+        value={
+            "input_ids": sample["input_ids"][:p].clone(),
+            "attention_mask": sample["attention_mask"][:p].clone(),
+            "labels": sample["labels"][:p].clone(),
+            "loss_weight": sample["loss_weight"][:p].clone(),
+            "answer_mask": sample["answer_mask"][:p].clone(),
+        },
+        role="user",
+    )
+    image_item = ConversationItem(
+        type="image",
+        value=sample["pixel_values"].squeeze(0).clone(),
+        role="user",
+    )
+    suffix_item = ConversationItem(
+        type="text",
+        value={
+            "input_ids": sample["input_ids"][p + m :].clone(),
+            "attention_mask": sample["attention_mask"][p + m :].clone(),
+            "labels": sample["labels"][p + m :].clone(),
+            "loss_weight": sample["loss_weight"][p + m :].clone(),
+            "answer_mask": sample["answer_mask"][p + m :].clone(),
+        },
+        role="assistant",
+    )
+    return [prefix_item, image_item, suffix_item]
 
 
 def _pack_ref_batch(
@@ -344,7 +383,7 @@ def _run_alignment_matrix(
             )
             omni = OmniModel(omni_cfg, {VISION: vision, TEXT_ENCODER: te, LLM: llm})
 
-            local_conv = [[ConversationItem(type="text", value={k: v.clone() for k, v in samples[rank].items()})]]
+            local_conv = [_sample_to_conversation(samples[rank])]
             te.on_micro_batches_ready([{"conversation_list": local_conv}])
             loss = omni.forward({"conversation_list": local_conv}, node_runner=TrainNodeRunner())["loss"]
             loss.backward()
@@ -531,7 +570,8 @@ def _monolithic_llada_v_denoise(
 @pytest.mark.launch_plan(provider=_CI_CPU_1)
 def test_llada_v_three_module_multimodal_generation_matches_monolithic_token_for_token():
     """3-module ``OmniModel.generate`` (``prompt_encode -> diffuse``) produces the exact same
-    token sequence as monolithic ``LLaDAVForConditionalGeneration`` and reacts to image input."""
+    token sequence as monolithic ``LLaDAVForConditionalGeneration`` while keeping
+    ``llada_text_encoder`` strictly pure-text."""
     monolithic, vision, te, llm = _build_monolithic_and_split(
         attn_implementation="eager",
         device=torch.device("cpu"),
@@ -591,14 +631,9 @@ def test_llada_v_three_module_multimodal_generation_matches_monolithic_token_for
     omni = OmniModel(omni_cfg, {VISION: vision, TEXT_ENCODER: te, LLM: llm})
     conv = [
         [
-            ConversationItem(
-                type="text",
-                value={
-                    "input_ids": prompt_ids.clone(),
-                    "pixel_values": pixel_values.clone(),
-                    "image_mask": prompt_image_mask.clone(),
-                },
-            )
+            ConversationItem(type="text", value={"input_ids": torch.tensor([2], dtype=torch.long)}, role="user"),
+            ConversationItem(type="image", value=pixel_values.squeeze(0).clone(), role="user"),
+            ConversationItem(type="text", value={"input_ids": torch.tensor([5, 6], dtype=torch.long)}, role="user"),
         ]
     ]
     with torch.no_grad():
@@ -609,6 +644,6 @@ def test_llada_v_three_module_multimodal_generation_matches_monolithic_token_for
     got_ids = artefacts[0]["meta"]["token_ids"]
     assert got_ids == ref_ids
 
-    # Also prove image embeddings actually influenced the backbone logits during diffuse.
-    assert te._infer_image_embeds is not None
-    assert te._infer_image_mask is not None
+    # `llada_v_llm` owns splicing the cached image embeddings; `llada_text_encoder` stays pure-text.
+    assert llm._infer_segments is not None and any(kind == "image" for kind, _ in llm._infer_segments)
+    assert not hasattr(te, "_infer_image_embeds")

@@ -17,9 +17,9 @@
 Splits a LLaDA-V HuggingFace checkpoint directly in place across three SeedOmni
 modules without requiring an offline rewrite:
 
-* ``llada_v_vision``       — SigLIP tower + ``mlp2x_gelu`` projector + ``image_newline``
-* ``llada_v_text_encoder`` — ``model.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer + image_processor
-* ``llada_v_llm``          — the rest of ``model.*`` (LLaDA-8B decoder layers + final norm)
+* ``llada_v_vision``     — SigLIP tower + ``mlp2x_gelu`` projector + ``image_newline`` + image processor
+* ``llada_text_encoder`` — ``model.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer (reused verbatim from ``llada``)
+* ``llada_v_llm``        — the rest of ``model.*`` (LLaDA-8B decoder layers + final norm)
 
 Native upstream checkpoints (``model_type: llava_llada``) omit ``vision_config``
 and ``preprocessor_config.json``, store only the 26 truncated SigLIP layers
@@ -42,8 +42,8 @@ from ...utils.hf_layout import (
     OmniHFModuleLayout,
     read_source_weight_files,
 )
+from ..llada.text_encoder.configuration import LladaTextEncoderConfig
 from .llm.configuration import LladaVLlmConfig
-from .text_encoder.configuration import LladaVTextEncoderConfig
 
 
 _DEFAULT_MASK_TOKEN_ID = 126336
@@ -186,8 +186,8 @@ def _load_llada_v_config(model_path: str) -> LLaDAVConfig:
     return cfg
 
 
-def _load_assets(model_path: str) -> dict[str, Any]:
-    from transformers import AutoImageProcessor, AutoTokenizer, SiglipImageProcessor
+def _load_vision_assets(model_path: str) -> dict[str, Any]:
+    from transformers import AutoImageProcessor, SiglipImageProcessor
 
     cfg = _load_llada_v_config(model_path)
     if os.path.exists(os.path.join(model_path, "preprocessor_config.json")):
@@ -203,10 +203,14 @@ def _load_assets(model_path: str) -> dict[str, Any]:
             image_mean=[0.5] * 3,
             image_std=[0.5] * 3,
         )
-    return {
-        "tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg),
-        "image_processor": image_processor,
-    }
+    return {"image_processor": image_processor}
+
+
+def _load_text_assets(model_path: str) -> dict[str, Any]:
+    from transformers import AutoTokenizer
+
+    cfg = _load_llada_v_config(model_path)
+    return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
 
 
 def _build_vision_config(hf: Any) -> Any:
@@ -225,25 +229,18 @@ def _build_vision_config(hf: Any) -> Any:
     )
 
 
-def _build_text_encoder_config(hf: Any) -> LladaVTextEncoderConfig:
+def _build_text_encoder_config(hf: Any) -> LladaTextEncoderConfig:
     dtype = getattr(hf, "dtype", None) or getattr(hf, "torch_dtype", None)
     kwargs: dict[str, Any] = {}
     if dtype is not None:
         kwargs["dtype"] = dtype
-    vision_cfg = hf.vision_config
-    if isinstance(vision_cfg, dict):
-        side = int(vision_cfg["image_size"]) // int(vision_cfg["patch_size"])
-    else:
-        side = int(vision_cfg.image_size) // int(vision_cfg.patch_size)
-    image_seq_len = side * (side + 1)
-    return LladaVTextEncoderConfig(
+    return LladaTextEncoderConfig(
         vocab_size=hf.vocab_size,
         hidden_size=hf.hidden_size,
         tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", False)),
         lm_head_bias=False,
         pad_token_id=getattr(hf, "pad_token_id", None),
         mask_token_id=getattr(hf, "mask_token_id", _DEFAULT_MASK_TOKEN_ID),
-        image_seq_len=image_seq_len,
         **kwargs,
     )
 
@@ -265,14 +262,15 @@ LLADA_V_HF_LAYOUT = OmniHFLayout(
                 ("model.image_newline", "image_newline"),
             ),
             build_config=_build_vision_config,
+            build_assets=_load_vision_assets,
         ),
-        "llada_v_text_encoder": OmniHFModuleLayout(
+        "llada_text_encoder": OmniHFModuleLayout(
             key_prefixes=(
                 ("model.embed_tokens.", "embed_tokens."),
                 ("lm_head.", "lm_head."),
             ),
             build_config=_build_text_encoder_config,
-            build_assets=_load_assets,
+            build_assets=_load_text_assets,
         ),
         "llada_v_llm": OmniHFModuleLayout(
             key_prefixes=(("model.", "language_model."),),

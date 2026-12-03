@@ -297,7 +297,7 @@ wired, in two groups:
 | Family | Algorithm | FSM shape | Budget that matters |
 |---|---|---|---|
 | `llada`, `llada_moe` | Mask predictor: start with the whole answer masked, commit the most confident positions each pass | one state (`llada_text_encoder -> llada_llm / llada_moe_llm`) looping until `text_done` | `diffusion_steps` (passes inside the text encoder) |
-| `llada_v` | Same, with `llada_v_vision` projecting the image once and `llada_v_text_encoder` + `llada_v_llm` scattering those embeddings into the prompt on **every** pass | two states: `prompt_encode` (`llada_v_vision`) then `diffuse` (`llada_v_text_encoder -> llada_v_llm` looping until `text_done`) | `diffusion_steps` (plus 1 pass for `prompt_encode`) |
+| `llada_v` | Same, with `llada_v_vision` projecting images once, `llada_text_encoder` staying purely text-only, and `llada_v_llm` splicing the cached image embeddings into text embeddings on **every** pass and stripping them before returning to `llada_text_encoder` | two states: `prompt_encode` (`llada_v_vision`) then `diffuse` (`llada_text_encoder -> llada_v_llm` looping until `text_done`) | `diffusion_steps` (plus 1 pass for `prompt_encode`) |
 | `diffusion_gemma` | Block diffusion: prefill the prompt into a KV cache, denoise a whole canvas, re-encode it back into the cache | two states: `prompt_encode` (`text_encoder -> vision -> llm`) then `diffuse` (`text_encoder -> llm` looping until `text_done`) | `num_steps` and `max_blocks` (`max_new_tokens >= num_steps * max_blocks + 2`) |
 
 Two budgets are easy to confuse. `infer.generation_kwargs.max_new_tokens` bounds

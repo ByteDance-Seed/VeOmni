@@ -30,7 +30,14 @@ from ..modeling import LladaTextEncoder
 
 
 class TrainingMixin(TrainingModuleMixin):
-    """Packing on ``encode`` and step-mean sample normalization on ``decode``."""
+    """Embed ``type == "text"`` items on ``encode`` and reduce masked CE on ``decode``.
+
+    Shared across pure-text backbones (``llada_llm``, ``llada_moe_llm``) and
+    multimodal backbones (``llada_v_llm``): ``encode_post`` writes each text
+    item's ``inputs_embeds`` back onto its ``ConversationItem`` (so multimodal
+    LLMs can interleave text and non-text embeddings in conversation order) and
+    also publishes packed text tensors for pure-text backbones.
+    """
 
     #: Samples in this optimizer step, summed over every micro-batch by
     #: :meth:`on_micro_batches_ready`.
@@ -44,11 +51,12 @@ class TrainingMixin(TrainingModuleMixin):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._packed_meta: dict[str, Any] = {}
+        self._text_item_spans: list[tuple[Any, int]] = []
         self._pending_aux: tuple[torch.Tensor | None, float] = (None, 0.0)
 
     @pre_forward("encode")
     def encode_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
-        """Pack the CPU-preprocessed carrier items into one varlen row and pass ``input_ids``."""
+        """Gather all ``type == "text"`` items' ``input_ids`` into one batched embed call."""
         del kwargs
         state = get_parallel_state()
         if state.sp_enabled:
@@ -59,21 +67,8 @@ class TrainingMixin(TrainingModuleMixin):
             )
         if conversation_list is None:
             self._packed_meta = {}
+            self._text_item_spans = []
             return {}
-
-        rows = []
-        for sample in conversation_list:
-            processed = None
-            for item in sample:
-                if isinstance(item.value, dict) and "input_ids" in item.value:
-                    processed = item.value
-                    break
-            if processed is None:
-                raise ValueError(
-                    "LladaTextEncoder: no processed item in this sample. The module's preprocessor "
-                    "must run before the forward; check that `data_type: seedomni` and `processing.py` are wired."
-                )
-            rows.append(processed)
 
         device = self.embed_tokens.weight.device
 
@@ -82,14 +77,33 @@ class TrainingMixin(TrainingModuleMixin):
         labels: list[torch.Tensor] = []
         loss_weight: list[torch.Tensor] = []
         position_ids: list[torch.Tensor] = []
-        for r in rows:
-            ids = r["input_ids"].to(device=device, dtype=torch.long).reshape(-1)
-            n = int(ids.numel())
-            input_ids.append(ids)
-            attention_mask.append(r["attention_mask"].to(device=device, dtype=torch.long).reshape(-1))
-            labels.append(r["labels"].to(device=device, dtype=torch.long).reshape(-1))
-            loss_weight.append(r["loss_weight"].to(device=device, dtype=torch.float32).reshape(-1))
-            position_ids.append(torch.arange(n, device=device, dtype=torch.long))
+        item_spans: list[tuple[Any, int]] = []
+
+        for sample in conversation_list:
+            sample_text_items = [
+                item
+                for item in sample
+                if getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "value", None), dict)
+                and "input_ids" in item.value
+            ]
+            if not sample_text_items:
+                raise ValueError(
+                    "LladaTextEncoder: no processed text item in this sample. The module's preprocessor "
+                    "must run before the forward; check that `data_type: seedomni` and `processing.py` are wired."
+                )
+            sample_len = 0
+            for item in sample_text_items:
+                r = item.value
+                ids = r["input_ids"].to(device=device, dtype=torch.long).reshape(-1)
+                n = int(ids.numel())
+                input_ids.append(ids)
+                attention_mask.append(r["attention_mask"].to(device=device, dtype=torch.long).reshape(-1))
+                labels.append(r["labels"].to(device=device, dtype=torch.long).reshape(-1))
+                loss_weight.append(r["loss_weight"].to(device=device, dtype=torch.float32).reshape(-1))
+                item_spans.append((item, n))
+                sample_len += n
+            position_ids.append(torch.arange(sample_len, device=device, dtype=torch.long))
 
         packed: dict[str, Any] = {
             "attention_mask": torch.cat(attention_mask).unsqueeze(0),
@@ -99,14 +113,23 @@ class TrainingMixin(TrainingModuleMixin):
         }
         add_flash_attention_kwargs_from_position_ids(packed)
         self._packed_meta = packed
+        self._text_item_spans = item_spans
         return {"input_ids": torch.cat(input_ids).unsqueeze(0)}
 
     @post_forward("encode")
     def encode_post(self, inputs_embeds: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
-        """Publish packed ``inputs_embeds`` plus varlen/label tensors onto the shared batch."""
+        """Write each text item's embeddings onto the carrier and publish packed text tensors."""
         del kwargs
         meta = self._packed_meta
+        spans = self._text_item_spans
         self._packed_meta = {}
+        self._text_item_spans = []
+        if spans:
+            flat = inputs_embeds.squeeze(0) if inputs_embeds.dim() == 3 else inputs_embeds
+            offset = 0
+            for item, length in spans:
+                item.value = {**item.value, "inputs_embeds": flat[offset : offset + length]}
+                offset += length
         return {"inputs_embeds": inputs_embeds, **meta}
 
     @pre_forward("decode")
@@ -152,12 +175,24 @@ class TrainingMixin(TrainingModuleMixin):
             return 0
         count = 0
         for sample in conversation_list:
-            for item in sample:
-                value = getattr(item, "value", None)
-                if not isinstance(value, dict) or "loss_weight" not in value:
-                    continue
-                count += count_supervised_samples(value)
-                break
+            text_values = [
+                item.value
+                for item in sample
+                if getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "value", None), dict)
+                and "loss_weight" in item.value
+            ]
+            if not text_values:
+                continue
+            if len(text_values) == 1:
+                count += count_supervised_samples(text_values[0])
+            else:
+                merged: dict[str, Any] = {
+                    "loss_weight": torch.cat([v["loss_weight"].reshape(-1) for v in text_values]),
+                }
+                if all("answer_mask" in v for v in text_values):
+                    merged["answer_mask"] = torch.cat([v["answer_mask"].reshape(-1) for v in text_values])
+                count += count_supervised_samples(merged)
         return count
 
 

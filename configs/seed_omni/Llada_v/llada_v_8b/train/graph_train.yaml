@@ -1,8 +1,8 @@
 # LLaDA-V training DAG:
-#   llada_v_vision              \
-#                                -> llada_v_llm -> llada_v_text_encoder.decode -> end
-#   llada_v_text_encoder.encode /
-- { from: llada_v_vision,              to: llada_v_llm }
-- { from: llada_v_text_encoder.encode, to: llada_v_llm }
-- { from: llada_v_llm,                 to: llada_v_text_encoder.decode }
-- { from: llada_v_text_encoder.decode, to: end }
+#   llada_v_vision            \
+#                              -> llada_v_llm -> llada_text_encoder.decode -> end
+#   llada_text_encoder.encode /
+- { from: llada_v_vision,            to: llada_v_llm }
+- { from: llada_text_encoder.encode, to: llada_v_llm }
+- { from: llada_v_llm,               to: llada_text_encoder.decode }
+- { from: llada_text_encoder.decode, to: end }

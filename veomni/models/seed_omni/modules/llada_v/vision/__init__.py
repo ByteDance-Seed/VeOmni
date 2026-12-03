@@ -23,6 +23,7 @@ from ... import (
     OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
+    OMNI_PROCESSOR_REGISTRY,
 )
 
 
@@ -45,6 +46,13 @@ def register_llada_v_vision_accelerated_model():
     from .accelerated import LladaVVisionAccelerated
 
     return LladaVVisionAccelerated
+
+
+@OMNI_PROCESSOR_REGISTRY.register("llada_v_vision")
+def register_llada_v_vision_processor():
+    from .processing import LladaVVisionPreprocessor
+
+    return LladaVVisionPreprocessor
 
 
 __all__ = []

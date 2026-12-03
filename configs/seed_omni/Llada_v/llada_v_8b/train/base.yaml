@@ -1,5 +1,5 @@
 # LLaDA-V (LLaDA-8B + SigLIP) masked-diffusion SFT as three SeedOmni modules
-# ({llada_v_vision, llada_v_text_encoder.encode} -> llada_v_llm -> llada_v_text_encoder.decode).
+# ({llada_v_vision, llada_text_encoder.encode} -> llada_v_llm -> llada_text_encoder.decode).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada_v/llada_v_8b/train/base.yaml \
 #     --model.model_path /path/to/LLaDA-V \
@@ -17,10 +17,9 @@ model:
   model_config:
     modules: configs/seed_omni/Llada_v/llada_v_8b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada_v/llada_v_8b/train/graph_train.yaml
-    # Fed to `LladaVTextEncoderPreprocessor.from_pretrained`. `mask_token_id` and
-    # `image_seq_len` are read from the checkpoint's config.json so the worker
-    # needs no live model; the template stays on the tokenizer even though the
-    # checkpoint ships an image processor.
+    # Fed to `LladaTextEncoderPreprocessor.from_pretrained`. `mask_token_id` is
+    # read from `llada_text_encoder/config.json`; `llada_v_vision` owns image
+    # preprocessing (`LladaVVisionPreprocessor`) independently.
     chat_template: llada
     max_seq_len: 2048
     text_keys: messages

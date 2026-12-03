@@ -40,6 +40,7 @@ from transformers.models.siglip.modeling_siglip import SiglipVisionModel
 
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaVVisionConfig
+from .processing import LladaVVisionPreprocessor
 
 
 def _siglip_config(raw: Any) -> SiglipVisionConfig:
@@ -70,6 +71,7 @@ class LladaVVision(PretrainedOmniModule):
     """
 
     config_class = LladaVVisionConfig
+    preprocessor_class = LladaVVisionPreprocessor
     base_model_prefix = "llada_v_vision"
     #: Matches `LLaDAVPreTrainedModel`'s vision unit boundary (`SiglipEncoderLayer`
     #: only, excluding `SiglipVisionEmbeddings`), so FSDP shards the tower the same
@@ -195,21 +197,20 @@ class LladaVVision(PretrainedOmniModule):
         conversation_list: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """FSM ``prompt_encode`` step: project carrier ``pixel_values`` into ``image_embeds``."""
+        """FSM ``prompt_encode`` step: project ``type == "image"`` items' pixels into embeddings."""
         del kwargs
         items = conversation_list or []
         samples = items if (items and isinstance(items[0], (list, tuple))) else ([items] if items else [])
         tower_dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
         for sample in samples:
             for item in sample:
-                value = getattr(item, "value", None)
-                if not isinstance(value, dict) or "input_ids" not in value:
+                if getattr(item, "type", None) != "image" or getattr(item, "is_dummy", False):
                     continue
-                pixels = value.get("pixel_values")
+                pixels = getattr(item, "value", None)
                 if isinstance(pixels, torch.Tensor) and pixels.numel():
-                    rows = self.encode(pixels.to(device=self.device, dtype=tower_dtype))["image_embeds"]
-                    item.value = {**value, "image_embeds": rows}
-                break
+                    batch = pixels.unsqueeze(0) if pixels.dim() == 3 else pixels
+                    rows = self.encode(batch.to(device=self.device, dtype=tower_dtype))["image_embeds"]
+                    item.value = rows
         return {"conversation_list": conversation_list}
 
 

@@ -14,17 +14,15 @@
 
 """Training hooks for :class:`LladaVVision`.
 
-The node's job in the graph is to turn each sample's pixels into the projected
-rows its backbone will scatter, and to leave them on the carrier for the next
-node. That is one hook: read ``pixel_values`` off the items, run the tower once
-over the whole micro-batch, write ``image_embeds`` back onto the items that had
-an image.
+Reads ``pixel_values`` exclusively from ``type == "image"`` items on
+``conversation_list``, runs the SigLIP tower + projector once over the whole
+micro-batch, and writes each image's ``[image_seq_len, hidden]`` embedding
+tensor back onto its ``ConversationItem``.
 
-A micro-batch where **no** sample carries an image still runs the tower, on the
-zero tile ``LladaVVision.forward`` builds, and passes a zero scalar anchor
-``_vision_dummy_anchor`` forward to ``llada_v_llm``. That keeps both FSDP
-forward all-gathers and backward reduce-scatters matched with ranks that do
-carry an image.
+A micro-batch where **no** sample carries an image still runs the tower on the
+zero tile built by :meth:`LladaVVision.forward` and passes a zero scalar anchor
+``_vision_dummy_anchor`` forward to ``llada_v_llm`` so FSDP forward all-gathers
+and backward reduce-scatters stay matched across ranks.
 """
 
 from __future__ import annotations
@@ -37,6 +35,15 @@ from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ..modeling import LladaVVision
+
+
+def _as_image_batch(pixels: torch.Tensor) -> torch.Tensor:
+    """Normalize a per-item pixel tensor (``[3, H, W]`` or ``[N, 3, H, W]``) to 4-D."""
+    if pixels.dim() == 3:
+        return pixels.unsqueeze(0)
+    if pixels.dim() == 4:
+        return pixels
+    raise ValueError(f"LladaVVision expected 3-D or 4-D pixel_values, got shape {tuple(pixels.shape)}.")
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -55,22 +62,19 @@ class TrainingMixin(TrainingModuleMixin):
 
     @pre_forward("forward")
     def forward_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
-        """``[num_images, 3, H, W]`` for the whole micro-batch, in carrier order."""
+        """Collect ``[num_images, 3, H, W]`` from ``type == "image"`` items in carrier order."""
         del kwargs
         pixel_chunks: list[torch.Tensor] = []
         self._pixel_items = []
         for sample in conversation_list or []:
             for item in sample:
-                value = getattr(item, "value", None)
-                if not isinstance(value, dict) or "input_ids" not in value:
+                if getattr(item, "type", None) != "image" or getattr(item, "is_dummy", False):
                     continue
-                pixels = value.get("pixel_values")
+                pixels = getattr(item, "value", None)
                 if isinstance(pixels, torch.Tensor) and pixels.numel():
-                    # Cast here so float32 preprocessor pixels quantise to the tower
-                    # dtype at the same boundary as the single-module path.
-                    pixel_chunks.append(pixels.to(device=self.device, dtype=self.dtype))
-                    self._pixel_items.append((item, int(pixels.shape[0])))
-                break
+                    batch = _as_image_batch(pixels).to(device=self.device, dtype=self.dtype)
+                    pixel_chunks.append(batch)
+                    self._pixel_items.append((item, int(batch.shape[0])))
         if pixel_chunks:
             return {"pixel_values": torch.cat(pixel_chunks, dim=0)}
         # No image at all: `forward` builds the zero tile that keeps FSDP
@@ -79,7 +83,7 @@ class TrainingMixin(TrainingModuleMixin):
 
     @post_forward("forward")
     def forward_post(self, image_embeds: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
-        """Write the projected rows back onto each item that supplied an image."""
+        """Write each image's projected rows back onto its ``type == "image"`` item."""
         del kwargs
         items = self._pixel_items
         self._pixel_items = []
@@ -95,8 +99,7 @@ class TrainingMixin(TrainingModuleMixin):
             offset = 0
             for item, count in items:
                 span = count * per_image
-                rows = image_embeds[offset : offset + span]
-                item.value = {**item.value, "image_embeds": rows}
+                item.value = image_embeds[offset : offset + span]
                 offset += span
             return {}
         # Image-free micro-batch: keep the dummy tower connected to the backbone's

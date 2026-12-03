@@ -7,8 +7,8 @@ llada_v_vision:
     gradient_checkpointing:
       enable: false
 
-llada_v_text_encoder:
-  model_path: llada_v_text_encoder
+llada_text_encoder:
+  model_path: llada_text_encoder
   accelerator:
     gradient_checkpointing:
       enable: false

@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA-V bidirectional transformer backbone (no vision tower, no wte, no lm_head)."""
+"""LLaDA-V bidirectional transformer backbone (no vision tower, no wte, no lm_head).
+
+Owns merging ``type == "text"`` embeddings from ``llada_text_encoder`` with
+``type == "image"`` embeddings from ``llada_v_vision`` in conversation order for
+both training (via :class:`LladaVLlmAccelerated`) and inference (via
+:meth:`LladaVLlm.generate`).
+"""
 
 from __future__ import annotations
 
@@ -30,9 +36,10 @@ class LladaVLlm(PretrainedOmniModule):
     """LLaDA-V transformer stack receiving text embeddings and projected image features.
 
     Built with ``with_vision=False`` and ``embed_tokens = nn.Identity()``:
-    ``llada_v_vision`` runs the SigLIP tower + projector, ``llada_v_text_encoder``
-    handles token embeddings + LM head + denoising FSM, and this node scatters
-    ``image_embeds`` into ``inputs_embeds`` before the bidirectional layers.
+    ``llada_v_vision`` encodes ``type == "image"`` items, ``llada_text_encoder``
+    handles ``type == "text"`` items + LM head + denoising FSM, and this node
+    merges both modalities' embeddings in conversation order before running the
+    bidirectional transformer layers.
     """
 
     config_class = LladaVLlmConfig
@@ -54,7 +61,12 @@ class LladaVLlm(PretrainedOmniModule):
             attn_implementation=self.config._attn_implementation,
         )
         self.language_model.set_input_embeddings(nn.Identity())
+        self._infer_segments: list[tuple[str, Any]] | None = None
         self.post_init()
+
+    def reset_local_inference_state(self) -> None:
+        super().reset_local_inference_state()
+        self._infer_segments = None
 
     def freeze_model(self) -> None:
         if getattr(self.config, "freeze", False):
@@ -85,29 +97,85 @@ class LladaVLlm(PretrainedOmniModule):
         )
         return {"hidden_states": outputs.last_hidden_state}
 
+    @staticmethod
+    def _extract_infer_segments(conversation_list: Any) -> list[tuple[str, Any]]:
+        """Record ordered ``("text", token_len)`` / ``("image", tensor)`` segments from the carrier."""
+        items = conversation_list or []
+        samples = items if (items and isinstance(items[0], (list, tuple))) else ([items] if items else [])
+        if not samples:
+            return []
+        segments: list[tuple[str, Any]] = []
+        has_image = False
+        for item in samples[0]:
+            item_type = getattr(item, "type", None)
+            if item_type == "text":
+                value = getattr(item, "value", None)
+                if isinstance(value, dict) and "input_ids" in value:
+                    segments.append(("text", int(value["input_ids"].numel())))
+            elif item_type == "image" and not getattr(item, "is_dummy", False):
+                value = getattr(item, "value", None)
+                if isinstance(value, torch.Tensor) and value.dim() == 2 and value.numel():
+                    segments.append(("image", value.detach()))
+                    has_image = True
+        return segments if has_image else []
+
     def generate(
         self,
         inputs_embeds: torch.FloatTensor | None = None,
-        image_embeds: torch.Tensor | None = None,
-        image_mask: torch.Tensor | None = None,
+        conversation_list: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Run one bidirectional pass with image features scattered into ``inputs_embeds``."""
+        """Splice cached image embeddings into ``inputs_embeds``, run transformer, return text+gen states."""
         del kwargs
         if inputs_embeds is None:
             return {}
         embeds = inputs_embeds.to(self.device)
         if embeds.dim() == 2:
             embeds = embeds.unsqueeze(0)
-        attention_mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=embeds.device)
+
+        if self._infer_segments is None and conversation_list is not None:
+            self._infer_segments = self._extract_infer_segments(conversation_list)
+
+        segments = self._infer_segments or []
+        if not segments:
+            attention_mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=embeds.device)
+            outputs = self.language_model(
+                inputs_embeds=embeds,
+                attention_mask=attention_mask,
+                use_cache=False,
+            )
+            return {"llada_hidden_states": outputs.last_hidden_state}
+
+        cursor = 0
+        merged_offset = 0
+        merged_parts: list[torch.Tensor] = []
+        keep_slices: list[tuple[int, int]] = []
+        for kind, payload in segments:
+            if kind == "text":
+                merged_parts.append(embeds[:, cursor : cursor + payload, :])
+                keep_slices.append((merged_offset, merged_offset + payload))
+                cursor += payload
+                merged_offset += payload
+            else:
+                img = payload.to(device=embeds.device, dtype=embeds.dtype).unsqueeze(0)
+                merged_parts.append(img)
+                merged_offset += int(img.shape[1])
+
+        if cursor < embeds.shape[1]:
+            rem = int(embeds.shape[1]) - cursor
+            merged_parts.append(embeds[:, cursor:, :])
+            keep_slices.append((merged_offset, merged_offset + rem))
+
+        merged_embeds = torch.cat(merged_parts, dim=1)
+        attention_mask = torch.ones(merged_embeds.shape[:2], dtype=torch.long, device=merged_embeds.device)
         outputs = self.language_model(
-            inputs_embeds=embeds,
+            inputs_embeds=merged_embeds,
             attention_mask=attention_mask,
-            image_embeds=image_embeds.to(embeds.device) if isinstance(image_embeds, torch.Tensor) else None,
-            image_mask=image_mask.to(embeds.device) if isinstance(image_mask, torch.Tensor) else None,
             use_cache=False,
         )
-        return {"llada_hidden_states": outputs.last_hidden_state}
+        hidden = outputs.last_hidden_state
+        text_hidden = torch.cat([hidden[:, s:e, :] for s, e in keep_slices], dim=1)
+        return {"llada_hidden_states": text_hidden}
 
 
 __all__ = ["LladaVLlm"]

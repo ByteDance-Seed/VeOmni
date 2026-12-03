@@ -4,16 +4,16 @@ A tiny ``llada_v`` checkpoint stands in for the upstream one, alongside a native
 ``llava_llada`` config/key fixture. The tests check that:
 
 * ``LLADA_V_HF_LAYOUT`` is registered for both ``llada_v`` and ``llava_llada``,
-  routes every key onto ``llada_v_vision``, ``llada_v_text_encoder``, or
+  routes every key onto ``llada_v_vision``, ``llada_text_encoder``, or
   ``llada_v_llm``, and maps keys back symmetrically;
 * ``OmniModel.from_pretrained`` reads the HF root directly, synthesizes a
-  ``SiglipImageProcessor`` matching ``vision_config.image_size`` when
-  ``preprocessor_config.json`` is absent, and matches offline
-  ``convert_checkpoint``;
+  ``SiglipImageProcessor`` on ``llada_v_vision`` (NOT on ``llada_text_encoder``)
+  matching ``vision_config.image_size`` when ``preprocessor_config.json`` is
+  absent, and matches offline ``convert_checkpoint``;
 * ``save_hf_source_checkpoint`` writes back the source's own keys;
 * three-module forward logits match monolithic ``LLaDAVForConditionalGeneration``
   and two-state ``OmniModel.generate`` (``prompt_encode -> diffuse``) runs
-  end to end.
+  end to end with cleanly separated ``image`` and ``text`` conversation items.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.llada_v.hf_layout import LLADA_V_HF_LAYOUT
+from veomni.models.seed_omni.processing_omni import OmniProcessor
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import (
@@ -44,7 +45,7 @@ from veomni.models.transformers.llada_v.modeling_llada_v import LLaDAVForConditi
 
 
 VISION = "llada_v_vision"
-TEXT_ENC = "llada_v_text_encoder"
+TEXT_ENC = "llada_text_encoder"
 LLM = "llada_v_llm"
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -195,8 +196,9 @@ def test_native_llava_llada_root_normalizes_view_configs(tmp_path: Path):
     vision_cfg = json.loads(Path(view, VISION, "config.json").read_text(encoding="utf-8"))
     assert vision_cfg["vision_config"]["num_hidden_layers"] == 26
     assert vision_cfg["mm_vision_select_layer"] == -1
-    text_cfg = json.loads(Path(view, TEXT_ENC, "config.json").read_text(encoding="utf-8"))
-    assert text_cfg["image_seq_len"] == (384 // 14) * (384 // 14 + 1)
+    assert (Path(view, VISION, "preprocessor_config.json")).is_file()
+    # `llada_text_encoder` is pure text — no image processor config on its folder.
+    assert not (Path(view, TEXT_ENC, "preprocessor_config.json")).exists()
 
 
 def test_omni_model_loads_every_weight_and_synthesizes_matching_image_processor(hf_root):
@@ -215,10 +217,14 @@ def test_omni_model_loads_every_weight_and_synthesizes_matching_image_processor(
             compared.add(source_key)
     assert compared == set(tensors)
 
+    processor = OmniProcessor.from_pretrained(str(root))
+    assert set(processor._preprocessors) == {VISION, TEXT_ENC}
+    assert processor._preprocessors[VISION]._image_processor.size == {"height": 8, "width": 8}
+    assert processor._preprocessors[VISION]._image_seq_len == (8 // 4) * (8 // 4 + 1)
+
     text_enc = model.modules_dict[TEXT_ENC]
     assert text_enc._tokenizer is not None
-    assert text_enc._image_processor is not None
-    assert text_enc._image_processor.size == {"height": 8, "width": 8}
+    assert getattr(text_enc, "_image_processor", None) is None
     assert model.modules_dict[VISION].image_seq_len == (8 // 4) * (8 // 4 + 1)
     assert "default" in model.config.generation_graphs
 
@@ -288,29 +294,21 @@ def test_three_module_logits_match_monolithic_model_and_two_state_generate_runs(
             use_cache=False,
         ).logits
         img_embeds = vision(pixel_values=pixels)["image_embeds"]
-        txt_embeds = text_enc.encode(input_ids=input_ids)["inputs_embeds"]
-        hidden = llm.forward(
-            inputs_embeds=txt_embeds,
-            attention_mask=attention_mask,
-            image_embeds=img_embeds,
-            image_mask=image_mask,
-        )["hidden_states"]
+        prefix_embeds = text_enc.encode(input_ids=torch.tensor([[4]], dtype=torch.long))["inputs_embeds"]
+        suffix_embeds = text_enc.encode(input_ids=torch.tensor([[5, 6, 7]], dtype=torch.long))["inputs_embeds"]
+        merged = torch.cat([prefix_embeds, img_embeds.unsqueeze(0), suffix_embeds], dim=1)
+        hidden = llm.forward(inputs_embeds=merged, attention_mask=attention_mask)["hidden_states"]
         split_logits = text_enc._project(hidden)
 
     torch.testing.assert_close(split_logits, mono_logits, atol=1e-5, rtol=1e-5)
 
-    # Two-state FSM: `prompt_encode` (`llada_v_vision`) -> `diffuse` (`llada_v_text_encoder -> llada_v_llm`).
-    item = ConversationItem(
-        type="text",
-        value={
-            "input_ids": input_ids.squeeze(0),
-            "pixel_values": pixels,
-            "image_mask": image_mask.squeeze(0),
-        },
-        role="user",
-        meta={},
+    # Two-state FSM: `prompt_encode` (`llada_v_vision`) -> `diffuse` (`llada_text_encoder -> llada_v_llm`).
+    prefix_item = ConversationItem(type="text", value={"input_ids": torch.tensor([4], dtype=torch.long)}, role="user")
+    image_item = ConversationItem(type="image", value=pixels.squeeze(0), role="user")
+    suffix_item = ConversationItem(
+        type="text", value={"input_ids": torch.tensor([5, 6, 7], dtype=torch.long)}, role="user"
     )
-    request = {"conversation_list": [item]}
+    request = {"conversation_list": [prefix_item, image_item, suffix_item]}
     artefacts = omni.generate(
         request=request,
         generation_kwargs={
@@ -320,7 +318,7 @@ def test_three_module_logits_match_monolithic_model_and_two_state_generate_runs(
             "diffusion_steps": 2,
         },
     )
-    assert "image_embeds" in item.value
-    assert item.value["image_embeds"].shape == (img_len, config.hidden_size)
+    assert isinstance(image_item.value, torch.Tensor)
+    assert image_item.value.shape == (img_len, config.hidden_size)
     assert artefacts and artefacts[0]["type"] == "text"
     assert isinstance(artefacts[0]["value"], str)
