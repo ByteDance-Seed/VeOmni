@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -49,6 +50,10 @@ from tests.models.tiny_configs import (
 )
 from tests.models.tiny_configs import (
     tiny_qwen3_5_moe_text_config as _tiny_text_config,
+)
+from tests.tools.gdn_reference import (
+    HF_GDN_NEEDS_ACCELERATOR,
+    HF_GDN_SKIP_REASON,
 )
 
 
@@ -137,6 +142,7 @@ def test_qwen3_5_moe_eager_matches_hf_full_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_moe_eager_matches_hf_linear_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention"])
@@ -155,6 +161,7 @@ def test_qwen3_5_moe_eager_matches_hf_linear_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_moe_eager_matches_hf_mixed_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
@@ -174,6 +181,7 @@ def test_qwen3_5_moe_eager_matches_hf_mixed_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_moe_eager_matches_hf_image_and_text():
     torch.manual_seed(0)
     config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
@@ -197,6 +205,7 @@ def test_qwen3_5_moe_eager_matches_hf_image_and_text():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_moe_eager_matches_hf_aux_loss():
     torch.manual_seed(0)
     config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention", "full_attention"])

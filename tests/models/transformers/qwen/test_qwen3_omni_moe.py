@@ -22,6 +22,7 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeConfig as HFQwen3OmniMoeConfig,
@@ -89,18 +90,54 @@ def test_qwen3_omni_moe_parallel_plans_cover_all_kernel_load_entries():
     thinker_ep_plan = thinker_cls.get_parallel_plan(None).extra_parallel_plan["ep"]
     text_ep_plan = text_cls.get_parallel_plan(None).extra_parallel_plan["ep"]
 
+    # transformers 5.23.0 inserted `*ThinkerModel`, so the text backbone now lives
+    # at `model.language_model.layers.*`. Assert against the real parameter names
+    # rather than restating the pattern, so a future rename cannot pass silently.
     assert set(top_ep_plan) == {
-        "thinker.model.layers.*.mlp.experts.gate_up_proj",
-        "thinker.model.layers.*.mlp.experts.down_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.down_proj",
     }
     assert set(thinker_ep_plan) == {
-        "model.layers.*.mlp.experts.gate_up_proj",
-        "model.layers.*.mlp.experts.down_proj",
+        "model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "model.language_model.layers.*.mlp.experts.down_proj",
     }
     assert set(text_ep_plan) == {
         "layers.*.mlp.experts.gate_up_proj",
         "layers.*.mlp.experts.down_proj",
     }
+
+
+@pytest.mark.parametrize("class_getter", ("top", "thinker"))
+def test_qwen3_omni_moe_ep_plans_match_real_parameter_names(class_getter):
+    """Every EP pattern must match at least one real parameter.
+
+    `ParallelPlan.apply()` has no "matched nothing" guard: an expert pattern that
+    no longer matches just leaves every expert `Replicate()`d while `ep_enabled`
+    still drives the all-to-all, so `EPGroupGemm` receives full-size weights
+    where it expects a per-rank shard. transformers 5.23.0 renamed the text
+    backbone to `model.language_model.*`, which is exactly how that happened here.
+    """
+    import fnmatch
+
+    from tests.models.tiny_configs import tiny_qwen3_omni_moe_config, tiny_qwen3_omni_moe_thinker_config
+
+    top_cls, thinker_cls, _ = _qwen3_omni_moe_classes()
+    if class_getter == "top":
+        cls, config = top_cls, tiny_qwen3_omni_moe_config()
+    else:
+        cls, config = thinker_cls, tiny_qwen3_omni_moe_thinker_config()
+
+    plan = cls.get_parallel_plan(None).extra_parallel_plan["ep"]
+    assert len(plan) == 2
+
+    model = cls(config)
+    param_names = [name for name, _ in model.named_parameters() if ".experts." in name]
+    assert param_names, "the tiny config produced no expert parameters"
+
+    for pattern in plan:
+        assert any(fnmatch.fnmatch(name, pattern) for name in param_names), (
+            f"EP pattern {pattern!r} matches no parameter; first expert parameter is {param_names[0]!r}"
+        )
 
 
 def test_qwen3_omni_moe_registry_wires_kernel_and_upstream_talker_entries():
@@ -148,13 +185,16 @@ def test_qwen3_omni_moe_lora_mapping_covers_all_kernel_load_entries():
         (
             register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration"),
             [
-                "thinker.model.layers.*.mlp.experts.gate_up_proj",
-                "thinker.model.layers.*.mlp.experts.down_proj",
+                "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj",
+                "thinker.model.language_model.layers.*.mlp.experts.down_proj",
             ],
         ),
         (
             register_qwen3_omni_moe_thinker_modeling(None),
-            ["model.layers.*.mlp.experts.gate_up_proj", "model.layers.*.mlp.experts.down_proj"],
+            [
+                "model.language_model.layers.*.mlp.experts.gate_up_proj",
+                "model.language_model.layers.*.mlp.experts.down_proj",
+            ],
         ),
         (
             register_qwen3_omni_moe_text_modeling(None),

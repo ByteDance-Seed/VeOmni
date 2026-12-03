@@ -46,6 +46,10 @@ from tests.models.tiny_configs import (
 from tests.models.tiny_configs import (
     tiny_qwen3_5_text_config as _tiny_text_config,
 )
+from tests.tools.gdn_reference import (
+    HF_GDN_NEEDS_ACCELERATOR,
+    HF_GDN_SKIP_REASON,
+)
 
 
 IMAGE_TOKEN_ID = 120
@@ -126,6 +130,7 @@ def test_qwen3_5_eager_matches_hf_full_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_linear_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention"])
@@ -144,6 +149,7 @@ def test_qwen3_5_eager_matches_hf_linear_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_mixed_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
@@ -163,6 +169,7 @@ def test_qwen3_5_eager_matches_hf_mixed_attention():
     )
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_image_and_text():
     torch.manual_seed(0)
     config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention", "full_attention"])

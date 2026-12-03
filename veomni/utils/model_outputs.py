@@ -35,13 +35,13 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
-from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerCausalLMOutputWithPast
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLCausalLMOutputWithPast
-from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLCausalLMOutputWithPast
-from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerCausalLMOutputWithPast
-from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
-from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeCausalLMOutputWithPast
+from transformers.modeling_outputs import (
+    CausalLMOutputWithPast,
+    MoeCausalLMOutputWithPast,
+    MoeModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
+)
 
 
 @dataclass
@@ -231,14 +231,53 @@ class MoeModelOutputWithIndexerKL(MoeModelOutputWithPast):
     mtp_markov_bias: Optional[torch.FloatTensor] = None
 
 
-# ──────────────────────────────────────────────────────────────────────────────
+# ------------------------------------------------------------------------------
 # Model-specific subclasses for multimodal/omni outputs.
 #
-# These mirror the HF base classes (preserving ``rope_deltas`` and other
-# model-specific fields) and pick up ``fused_linear_aux`` via the mixin. They
-# live here (rather than inline in each patchgen config) so the GPU and NPU
-# generated modeling files can share one definition.
-# ──────────────────────────────────────────────────────────────────────────────
+# transformers 5.23.0 deleted the per-model ``*CausalLMOutputWithPast`` classes
+# for qwen2_vl / qwen2_5_vl / qwen3_vl / qwen2_5_omni / qwen3_omni_moe and
+# replaced them with the generic ``Multimodal*OutputWithPast`` bases, none of
+# which carry ``rope_deltas``. VeOmni re-adds that field here so the modeling
+# files keep their public output surface; the subclasses below pick up
+# ``fused_linear_aux`` via the mixin on top.
+#
+# They live in this module (rather than inline in each modeling file) so the
+# GPU and NPU generated code can share one definition, and so ``model_outputs``
+# stays importable without pulling in the modeling modules (which import this
+# file in turn).
+# ------------------------------------------------------------------------------
+
+
+@dataclass
+class Qwen2VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen2_5_VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen2_5OmniThinkerCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3OmniMoeThinkerCausalLMOutputWithPast(MoeCausalLMOutputWithPast):
+    rope_deltas: Optional[torch.LongTensor] = None
+
+
+@dataclass
+class Qwen3VLMoeCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
+    # Upstream keeps a class of this name but re-parented it onto a generic
+    # multimodal base that has no ``rope_deltas``, so the field is re-added here.
+    rope_deltas: Optional[torch.LongTensor] = None
 
 
 @dataclass

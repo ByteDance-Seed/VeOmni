@@ -145,12 +145,16 @@ The `output_dir` becomes `model.model_path` in `base.yaml`.
 
 | Module | Upstream prefixes |
 |--------|-------------------|
-| `qwen3omni_audio` | `thinker.audio_tower.*` |
-| `qwen3omni_vision` | `thinker.visual.*` |
-| `qwen3omni_text_encoder` | `thinker.model.embed_tokens.*`, `thinker.lm_head.*` |
-| `qwen3omni_llm` | the rest of `thinker.model.*` |
+| `qwen3omni_audio` | `thinker.model.audio_tower.*` |
+| `qwen3omni_vision` | `thinker.model.visual.*` |
+| `qwen3omni_text_encoder` | `thinker.model.language_model.embed_tokens.*`, `thinker.lm_head.*` |
+| `qwen3omni_llm` | the rest of `thinker.model.language_model.*` |
 | `qwen3omni_talker` | `talker.*` |
 | `qwen3omni_codec` | `code2wav.*` (encoder half from Mimi) |
+
+The layout also accepts the pre-5.24 flat spelling (`thinker.audio_tower.*`,
+`thinker.visual.*`, `thinker.model.embed_tokens.*`, `thinker.model.layers.*`) so
+checkpoints written before transformers 5.23.0 still split.
 
 A source key belongs to the module whose prefix is the **longest** match, which
 is what keeps `embed_tokens` out of the backbone without an ordering rule.
@@ -468,4 +472,3 @@ Still unverified here: training and generation end to end, and the index-space
 agreement between Mimi's codes and Qwen's vocoder. Both need the full Qwen3-Omni
 checkpoint, not only the encoder half.
 ```
-

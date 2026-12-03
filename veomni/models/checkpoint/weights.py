@@ -28,7 +28,21 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Literal, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -408,6 +422,28 @@ def _convert_weight_key(key: str, model: "PreTrainedModel") -> str:
             return converted_key
 
     return key
+
+
+def rename_checkpoint_keys(
+    keys: Mapping[str, int] | Iterable[str],
+    model: Optional["nn.Module"],
+) -> dict[str, int] | list[str]:
+    """Apply ``model._checkpoint_conversion_mapping`` to many keys at once.
+
+    Load and export must agree on key spelling. Load goes through
+    :func:`_convert_weight_key`; export builds an ``fqn_to_index_mapping`` that is
+    filtered against the live ``state_dict`` afterwards, so a stale source key is
+    silently dropped rather than reported. Routing both through the same mapping
+    keeps the two directions from drifting.
+
+    Accepts either a ``{key: shard_index}`` mapping or a plain key iterable and
+    returns the same shape.
+    """
+    if model is None:
+        return dict(keys) if isinstance(keys, Mapping) else list(keys)
+    if isinstance(keys, Mapping):
+        return {_convert_weight_key(key, model): index for key, index in keys.items()}
+    return [_convert_weight_key(key, model) for key in keys]
 
 
 def _param_larger_than(shape: Tuple[int, ...], dtype: torch.dtype, max_load_broadcast_size: float = 20.0) -> bool:

@@ -46,6 +46,7 @@ from tests.ops.tol import (
     GDN_NPU_RTOL,
 )
 from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves
+from tests.tools.gdn_reference import HF_GDN_NEEDS_ACCELERATOR, HF_GDN_SKIP_REASON
 from veomni.ops import resolve_op
 from veomni.ops.registry import OpEntry
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
@@ -423,6 +424,7 @@ def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
     torch.testing.assert_close(packed_dh0, torch.cat((dh0_0, dh0_1), dim=0), rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_chunk_gated_delta_rule_eager_matches_hf():
     torch.manual_seed(2)
     batch, seq, heads, dim = 1, 32, 2, 16

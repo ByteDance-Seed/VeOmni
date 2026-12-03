@@ -646,10 +646,17 @@ def test_packed_outputs_losses_and_gradients_match_serial(task, checkpointing):
     expected = serial(base, samples)
     entries = {id(block): 0 for block in packed.dit.blocks}
 
-    def record(module, inputs):
-        entries[id(module)] += 1
+    def make_record(block):
+        def record(module, inputs):
+            entries[id(block)] += 1
 
-    handles = [block.register_forward_pre_hook(record) for block in packed.dit.blocks]
+        return record
+
+    # Hook each block's `adaln_proj` child rather than the block itself: transformers
+    # 5.23.0 moved `GradientCheckpointingLayer` checkpointing from `__call__` into a
+    # `forward` wrapper, so hooks on the checkpointed module no longer fire on the
+    # backward replay. Hooks inside it still see every recomputation.
+    handles = [block.adaln_proj.register_forward_pre_hook(make_record(block)) for block in packed.dit.blocks]
     calls = []
     handle = packed.dit.register_forward_hook(lambda *args: calls.append(1))
     actual = packed(**batch(samples))
@@ -1389,8 +1396,15 @@ def _run_h3_precision_fsdp(checkpointing, lora, weights_path, offload=False, bas
                         lambda module, args: projection_dtypes.append(module.weight.dtype)
                     )
             inner = model.get_base_model() if lora else model
-            inner.dit.blocks[0].register_forward_pre_hook(
-                lambda module, args, kwargs: time_dtypes.append(kwargs["t_emb"].dtype), with_kwargs=True
+            # Observe the block's dtype through a *child* module, not the block itself.
+            # transformers 5.23.0 moved `GradientCheckpointingLayer` checkpointing from
+            # `__call__` into a `forward` wrapper, so hooks on the checkpointed module
+            # no longer fire on the backward replay (hooks stay outside the checkpoint,
+            # which is the point of the change). A hook on a child inside the block
+            # still sees every recomputation, so `time_dtypes` keeps counting them.
+            # `adaln_proj` is the block's first child and receives `t_emb` directly.
+            inner.dit.blocks[0].adaln_proj.register_forward_pre_hook(
+                lambda module, args: time_dtypes.append(args[0].dtype)
             )
             hook = model.register_forward_pre_hook(
                 lambda module, args, kwargs: seen.append((kwargs["img_position_ids"], kwargs["unique_timesteps"])),

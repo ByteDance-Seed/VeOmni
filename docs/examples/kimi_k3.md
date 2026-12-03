@@ -37,7 +37,7 @@ addition to `ASCEND_VISIBLE_DEVICES`. A plain runc container with raw
 K3-specific operators need extra packages (inside the container):
 
 ```bash
-pip install transformers==5.16.1
+pip install transformers==5.24.1
 pip install ruff==0.13.2 pytest expecttest rich
 # KDA AscendC kernels (chunked KDA fwd/bwd): local build of fla-npu; its
 # setup.py also builds and installs the AscendC OPP custom-op pack (needs

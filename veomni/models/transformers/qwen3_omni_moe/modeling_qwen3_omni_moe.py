@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import copy
 import math
@@ -2078,6 +2078,59 @@ def load_balancing_loss_func(
 
 
 # ======================================================================
+# [NEW CLASS] Qwen3OmniMoeThinkerModel
+# ======================================================================
+@auto_docstring(
+    custom_intro="""
+    The Qwen3OmniMoe thinker's modality towers plus the text backbone.
+    """
+)
+class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGeneration):
+    """Container for the thinker's modality towers plus the MoE text backbone.
+
+    transformers 5.23.0 hoisted ``audio_tower`` / ``visual`` / ``language_model``
+    out of ``Qwen3OmniMoeThinkerForConditionalGeneration`` into this intermediate
+    module, prefixing all of their parameters with ``model.``. VeOmni mirrors that
+    layout so checkpoints round-trip with upstream; older flat checkpoints are
+    remapped by ``_checkpoint_conversion_mapping`` on the conditional-generation
+    class.
+
+    Feature extraction, 3D position ids and the MoE auxiliary loss stay on the
+    conditional-generation class, which owns VeOmni's patched implementations.
+    This class only owns the module tree and forwards to the text backbone.
+    """
+
+    config: Qwen3OmniMoeThinkerConfig
+    _keys_to_ignore_on_load_unexpected = [r"^talker", r"^code2wav"]
+    _no_split_modules = [
+        "Qwen3OmniMoeAudioEncoder",
+        "Qwen3OmniMoeVisionEncoder",
+        "Qwen3OmniMoeThinkerTextDecoderLayer",
+    ]
+
+    def __init__(self, config: Qwen3OmniMoeThinkerConfig):
+        super().__init__(config)
+        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(config.audio_config)
+        self.visual = Qwen3OmniMoeVisionEncoder._from_config(config.vision_config)
+        self.language_model = Qwen3OmniMoeThinkerTextModel._from_config(config.text_config)
+        self.spatial_merge_size = config.vision_config.spatial_merge_size
+        self.rope_deltas = None
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    def set_input_embeddings(self, value):
+        self.language_model.set_input_embeddings(value)
+
+    def get_decoder(self):
+        return self.language_model
+
+    def forward(self, *args, **kwargs):
+        return self.language_model(*args, **kwargs)
+
+
+# ======================================================================
 # [MODIFIED CLASS] Qwen3OmniMoeThinkerForConditionalGeneration
 # Methods patched: __init__, get_image_features, get_video_features, get_audio_features, get_position_id_func, forward, get_parallel_plan
 # ======================================================================
@@ -2093,7 +2146,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 ):
     config: Qwen3OmniMoeThinkerConfig
     base_model_prefix = "thinker"
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+    # transformers 5.23.0 moved the towers and text backbone under `model.` and the
+    # text backbone under `model.language_model.`. Remap pre-5.23 flat checkpoints;
+    # the first pattern that matches wins.
+    _checkpoint_conversion_mapping = {
+        r"^audio_tower\.": "model.audio_tower.",
+        r"^visual\.": "model.visual.",
+        r"^model\.layers\.": "model.language_model.layers.",
+        r"^model\.embed_tokens\.": "model.language_model.embed_tokens.",
+        r"^model\.norm\.": "model.language_model.norm.",
+    }
     _no_split_modules = [
         "Qwen3OmniMoeAudioEncoderLayer",
         "Qwen3OmniMoeVisionBlock",
@@ -2108,13 +2171,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, config):
         super().__init__(config)
-        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(config.audio_config)
-        self.visual = Qwen3OmniMoeVisionEncoder._from_config(config.vision_config)
         self.vocab_size = config.text_config.vocab_size
-        self.model = Qwen3OmniMoeThinkerTextModel._from_config(config.text_config)
+        self.model = Qwen3OmniMoeThinkerModel._from_config(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.spatial_merge_size = config.vision_config.spatial_merge_size
-        self.rope_deltas = None
         self.num_experts = config.text_config.num_experts
         self.num_experts_per_tok = config.text_config.num_experts_per_tok
         self.router_aux_loss_coef = config.text_config.router_aux_loss_coef
@@ -2137,8 +2197,26 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def get_decoder(self):
         # `base_model_prefix = "thinker"` means `self.base_model` falls back to `self`, so
-        # the default `get_decoder` can't find the LLM. The text model lives on `self.model`.
-        return self.model
+        # the default `get_decoder` can't find the LLM. The text model lives on
+        # `self.model.language_model`.
+        return self.model.language_model
+
+    @property
+    def rope_deltas(self):
+        """Proxy the rope delta cache owned by the inner thinker model (5.23.0 layout).
+
+        Tolerates being touched before ``self.model`` exists, which happens inside
+        ``nn.Module.__setattr__`` during construction.
+        """
+        model = self.__dict__.get("_modules", {}).get("model")
+        return None if model is None else model.rope_deltas
+
+    @rope_deltas.setter
+    def rope_deltas(self, value):
+        model = self.__dict__.get("_modules", {}).get("model")
+        if model is None:
+            return
+        model.rope_deltas = value
 
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
@@ -2155,8 +2233,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
             The temporal, height and width of feature shape of each video in LLM.
         """
-        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
-        return self.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
+        pixel_values_videos = pixel_values_videos.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen3OmniMoeThinkerForConditionalGeneration visual features
@@ -2178,8 +2256,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
             The temporal, height and width of feature shape of each image in LLM.
         """
-        pixel_values = pixel_values.type(self.visual.dtype)
-        return self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
+        pixel_values = pixel_values.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen3OmniMoeThinkerForConditionalGeneration.get_audio_features
@@ -2200,7 +2278,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         audio_feature_lengths (`torch.LongTensor` of shape `(num_audios)`, *optional*):
             The length of feature shape of each audio in LLM.
         """
-        audio_outputs = self.audio_tower(
+        audio_outputs = self.model.audio_tower(
             input_features,
             feature_lens=audio_feature_lengths,
         )
@@ -2434,7 +2512,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask_expanded, audio_features)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_audio = self.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
+            fake_audio = self.model.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
             fake_audio = fake_audio.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_audio
             # --- Patch.5 ---
@@ -2463,7 +2541,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_vision = self.visual.dummy_forward()
+            fake_vision = self.model.visual.dummy_forward()
             fake_embeds = fake_vision.pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
@@ -2489,7 +2567,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_vision = self.visual.dummy_forward()
+            fake_vision = self.model.visual.dummy_forward()
             fake_embeds = fake_vision.pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
@@ -2803,6 +2881,26 @@ class Qwen3OmniMoeSnakeBeta(nn.Module):
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
     config_class = Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
+
+    # transformers 5.23.0 inserted `*ThinkerModel` between the thinker and its
+    # towers/backbone, so a flat pre-5.23 checkpoint uses `thinker.audio_tower.*`,
+    # `thinker.visual.*` and `thinker.model.layers.*` where the model now expects
+    # `thinker.model.audio_tower.*`, `thinker.model.visual.*` and
+    # `thinker.model.language_model.layers.*`.
+    #
+    # This mapping lives on the *outer* class, not the thinker: the outer class is
+    # what `build_foundation_model()` instantiates and what `load_model_weights()`
+    # receives, and its keys carry the `thinker.` prefix. Mapping on the thinker
+    # class alone would never fire. `_convert_weight_key()` applies the first
+    # matching pattern, so the deeper `model.language_model.` forms are listed
+    # before the generic `model.` fallback would otherwise catch them.
+    _checkpoint_conversion_mapping = {
+        r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
+        r"^thinker\.visual\.": "thinker.model.visual.",
+        r"^thinker\.model\.layers\.": "thinker.model.language_model.layers.",
+        r"^thinker\.model\.embed_tokens\.": "thinker.model.language_model.embed_tokens.",
+        r"^thinker\.model\.norm\.": "thinker.model.language_model.norm.",
+    }
 
     # ================================================================
     # Patch: Qwen3OmniMoeForConditionalGeneration.__init__

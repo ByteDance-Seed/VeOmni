@@ -115,7 +115,11 @@ def test_minimax_h3_image_forward_backpropagates_to_image_and_text_rows(checkpoi
     if checkpointing:
         model.gradient_checkpointing_enable({})
     forward_calls = []
-    model.dit.blocks[0].register_forward_pre_hook(lambda *_: forward_calls.append(1))
+    # Hook a child of the block, not the block itself: transformers 5.23.0 moved
+    # `GradientCheckpointingLayer` checkpointing from `__call__` into a `forward`
+    # wrapper, so hooks on the checkpointed module no longer fire on the backward
+    # replay. Hooks on modules inside it still see every recomputation.
+    model.dit.blocks[0].adaln_proj.register_forward_pre_hook(lambda *_: forward_calls.append(1))
     inputs = _image_inputs()
     output = model(**inputs, pdd_step_index=0)
     output.sum().backward()

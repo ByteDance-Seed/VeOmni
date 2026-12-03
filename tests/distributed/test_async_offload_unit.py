@@ -195,6 +195,78 @@ def test_apply_async_activation_offload_auto_discovery_fails_closed(no_split_mod
         apply_async_activation_offload(model, [])
 
 
+@pytest.mark.skipif(
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
+    reason="activation offload only packs tensors that live on an active accelerator",
+)
+def test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary():
+    """The offload hook must still capture what gradient checkpointing saves.
+
+    transformers 5.23.0 moved ``GradientCheckpointingLayer``'s checkpoint from
+    ``__call__`` into an ``__init_subclass__`` wrapper around ``forward``. The
+    ordering this module relies on — ``saved_tensors_hooks`` outside the
+    checkpoint, so ``_NoopSaveInputs`` packs hidden_states through the offload
+    hook — must survive that move. Assert it directly on a checkpointed layer
+    instead of trusting the comment.
+    """
+
+    class Layer(GradientCheckpointingLayer):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+
+        def forward(self, hidden_states):
+            return self.proj(hidden_states).relu()
+
+    class Toy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Two layers: `_pack_to_cpu` returns early for the LAST layer in the
+            # offload group (`block_idx == depth - 1`), so a single-layer model would
+            # never pack anything and this assertion could not distinguish a real
+            # offload from a broken one.
+            self.layers = nn.ModuleList([Layer(), Layer()])
+
+    model = Toy()
+    apply_async_activation_offload(model, ["layers.{*}"])
+    first = model.layers[0]
+    first.gradient_checkpointing = True
+    first._gradient_checkpointing_func = partial(checkpoint, use_reentrant=False)
+    manager = first._veomni_offload_manager
+
+    # Register the replay hook before the forward: a hook added afterwards can only
+    # ever observe the backward recomputation, not the original call.
+    recompute_calls = []
+    handle = first.proj.register_forward_pre_hook(lambda *_: recompute_calls.append(1))
+
+    hidden_states = torch.randn(4, 8, requires_grad=True)
+    model.train()
+    try:
+        output = first(hidden_states)
+    finally:
+        handle.remove()
+
+    # The offload context opened by the patched `__call__` packs whatever the layer
+    # saves, including the checkpoint's own input. If the checkpoint boundary had
+    # moved outside that context, nothing would be recorded here.
+    # `manager.items` is a WeakValueDictionary, so iterate its values.
+    packed_shapes = [tuple(swap.size) for swap in manager.items.values()]
+    assert packed_shapes, (
+        "activation offload recorded nothing during a checkpointed forward; the offload "
+        "context is no longer outside the gradient-checkpoint boundary"
+    )
+    assert (4, 8) in packed_shapes, f"the checkpoint input (4, 8) was not offloaded; recorded={packed_shapes}"
+
+    forward_calls = len(recompute_calls)
+    assert forward_calls == 1, f"expected one forward call before backward, saw {forward_calls}"
+
+    output.sum().backward()
+    assert hidden_states.grad is not None
+    # Second half of the invariant: the block really is recomputed on backward.
+    assert len(recompute_calls) == 2, f"expected one recompute on backward, saw {len(recompute_calls) - 1}"
+    assert len(recompute_calls) == 2, f"expected one forward call and one recompute, saw {len(recompute_calls)}"
+
+
 def test_async_offload_patch_is_confined_to_selected_instances_and_models():
     class DecoderLayer(nn.Module):
         def forward(self, hidden_states):

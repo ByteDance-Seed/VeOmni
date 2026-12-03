@@ -42,13 +42,16 @@ config. Talker keys therefore end up unexpected: `extra_parallel_stream_load`
 skips them unread, while the whole-tensor loaders stack and then drop them.
 """
 
-from typing import Dict
+from typing import Dict, Optional
+
+import torch.nn as nn
 
 from ..._moe_per_expert_converter import PerExpertFusedCheckpointTensorConverter
 from ...checkpoint.moe_map import (
     PER_EXPERT_SPLIT_TO_FUSED_PATTERN,
     convert_per_expert_fqn_mapping_to_fused,
 )
+from ...checkpoint.weights import rename_checkpoint_keys
 
 
 class Qwen3OmniMoeCheckpointTensorConverter(PerExpertFusedCheckpointTensorConverter):
@@ -72,6 +75,24 @@ def create_qwen3_omni_moe_checkpoint_tensor_converter(model):
     return Qwen3OmniMoeCheckpointTensorConverter(num_experts=text_config.num_experts)
 
 
-def convert_qwen3_omni_moe_fqn_to_index_mapping(fqn_to_index_mapping: Dict[str, int]) -> Dict[str, int]:
-    """Align HF safetensors index keys with fused thinker expert parameter names."""
-    return convert_per_expert_fqn_mapping_to_fused(fqn_to_index_mapping, PER_EXPERT_SPLIT_TO_FUSED_PATTERN)
+def convert_qwen3_omni_moe_fqn_to_index_mapping(
+    fqn_to_index_mapping: Dict[str, int], model: Optional[nn.Module] = None
+) -> Dict[str, int]:
+    """Align HF safetensors index keys with the live parameter names.
+
+    Two independent rewrites, in order:
+
+    1. The 5.23.0 `*ThinkerModel` insertion renamed the towers and the text
+       backbone, so a released index still uses `thinker.audio_tower.*`,
+       `thinker.visual.*` and `thinker.model.layers.*`. The load path applies
+       `_checkpoint_conversion_mapping` for this; the export path must apply the
+       same rename, or `save_safetensor_utils` filters every stale key out and
+       writes a near-empty checkpoint (it only logs the drop). Reading the
+       mapping off ``model`` keeps one source of truth for both directions.
+    2. Per-expert tensors are fused into the single 3-D parameter the model holds.
+
+    Order matters: the expert-fusion patterns are anchored on `...layers.*`, so
+    the module-tree rename has to land first.
+    """
+    renamed = rename_checkpoint_keys(fqn_to_index_mapping, model)
+    return convert_per_expert_fqn_mapping_to_fused(renamed, PER_EXPERT_SPLIT_TO_FUSED_PATTERN)

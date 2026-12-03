@@ -127,9 +127,9 @@ python -c "import transformers; print(transformers.__version__)"
 uv sync --locked --extra npu --group dev
 
 # Or install using pip
-pip install transformers==5.16.1
+pip install transformers==5.24.1
 ```
 
 **Version Recommendations**:
-- VeOmni pins Transformers `5.16.1` (see `pyproject.toml`). Other v5 minor
+- VeOmni pins Transformers `5.24.1` (see `pyproject.toml`). Other v5 minor
   versions may work but are not exercised in CI.

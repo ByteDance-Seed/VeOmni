@@ -18,20 +18,45 @@ Violating any of these causes silent bugs, crashes, or incorrect training result
      only when loading the upstream HuggingFace class without VeOmni model kernels.
 
 3. **Standalone HF-derived modeling files carry upstream tracking headers**
-   - Every HuggingFace-derived model under `veomni/models/transformers/<m>/` ships a single, self-contained `modeling_<m>.py` file with `# Upstream-Module: transformers.models.<m>.modeling_<m>` and `# Base-Transformers-Version: 5.16.1` headers.
+   - Every HuggingFace-derived model under `veomni/models/transformers/<m>/` ships a single, self-contained `modeling_<m>.py` file with `# Upstream-Module: transformers.models.<m>.modeling_<m>` and `# Base-Transformers-Version: 5.24.1` headers.
    - Do not split HF-derived models into separate `_gpu` and `_npu` files. Use instance-local `VeomniOp` handles (`veomni/ops/registry.py`) for accelerator dispatch, and gate rare structural NPU-only differences explicitly with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`, which breaks ROCm and MLU).
 
-4. **Transformers version: pinned to v5.16.1**
-   - VeOmni installs `transformers==5.16.1` via the `transformers-stable`
-     default dependency group in `pyproject.toml`.
+4. **Transformers version: pinned to v5.24.1**
+   - VeOmni installs `transformers==5.24.1` via the `transformers-stable`
+     default dependency group in `pyproject.toml`, together with
+     `huggingface-hub>=1.31.0,<2.0`. The hub bound is narrower than
+     transformers' own `>=1.31.0,<3.0` as a reproducibility choice; hub 2.x
+     works (it pulls `httpx2`), it is simply not what this pin was validated
+     against.
    - The legacy v4 path and `patchgen` codegen DSL were removed; all HF-derived
      modeling under `veomni/models/transformers/<m>/` lives directly in
      `modeling_<m>.py`.
    - `is_transformers_version_greater_or_equal_to()` from
      `veomni/utils/import_utils.py` is retained only for forward-looking
      gates (for HF APIs newer than the current pin) — do **not** add new
-     version gates for versions `<= 5.16.1` (the legacy `>= 5.0.0` …
-     `>= 5.15.x` interval is dead code).
+     version gates for versions `<= 5.24.1`.
+   - **5.23.0 is the breaking release** in this range; see
+     `docs/transformers_v5/upgrade_5_16_to_5_24.md`. Three changes are easy to
+     get wrong:
+     - `GradientCheckpointingLayer` moved checkpointing from `__call__` into an
+       `__init_subclass__` wrapper around `forward`. Hooks on the checkpointed
+       module no longer fire on the backward replay (by design); hooks on its
+       children still see every recomputation. See constraint 6a.
+     - Per-model `*CausalLMOutputWithPast` classes for qwen2_vl / qwen2_5_vl /
+       qwen3_vl / qwen2_5_omni / qwen3_omni_moe were deleted in favour of the
+       generic `Multimodal*OutputWithPast` bases, none of which carry
+       `rope_deltas`. VeOmni re-adds that field in
+       `veomni/utils/model_outputs.py`; import the model-specific output classes
+       from there, never from `transformers.models.<m>`.
+     - The thinker wrappers gained an intermediate `*ThinkerModel` holding
+       `audio_tower` / `visual` / `language_model`, so parameter names are now
+       `model.<tower>.*` and `model.language_model.*`. Model classes that follow
+       the new layout carry `_checkpoint_conversion_mapping` to remap pre-5.23
+       flat checkpoints.
+   - `compute_default_rope_parameters` no longer takes a positional `device`
+     (it is swallowed by `**kwargs` and ignored). Move the returned table
+     explicitly when a caller needs it off CPU — the bagel rope override does
+     exactly this.
 
 ## Distributed Training
 
@@ -57,6 +82,8 @@ Core entry points:
 
 6a. **Async activation offload must wrap the checkpoint boundary**
    - Selected modules must own checkpointing inside their `__call__`, as `GradientCheckpointingLayer` does. Calling checkpoint outside a selected module nests the offload saved-tensor hooks inside checkpoint hooks and can suppress recomputation. Regression tests must assert that backward reruns the block, not only that forward/backward succeeds.
+   - Since transformers 5.23.0 `GradientCheckpointingLayer` installs its checkpoint in an `__init_subclass__` wrapper around `forward` rather than overriding `__call__`. `_patch_instance_call` still patches `__call__`, which remains *outside* that boundary, so the required hook order is unchanged: hidden_states still travel through `async_save_on_cpu.pack` and `tests/distributed/test_async_offload_unit.py::test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary` pins it.
+   - **Consequence for tests**: hooks registered on the checkpointed module itself no longer fire on the backward replay — that is the point of the upstream change (FSDP2 hooks must stay outside the checkpoint). Assert recomputation through a hook on a module *inside* the block (for MiniMax H3, `blocks[i].adaln_proj`), not on the block.
    - FSDP parent wrapping targets are not necessarily offload targets. A model can restrict auto-discovery with `_activation_offload_target_classes`; avoid selecting both a parent and its checkpointed children.
 
 ### Sequence Parallel (Ulysses)

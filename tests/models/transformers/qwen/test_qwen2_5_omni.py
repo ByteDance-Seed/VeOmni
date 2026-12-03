@@ -162,8 +162,10 @@ def test_qwen2_5_omni_vision_and_audio_attention_veomni_sdpa_matches_hf(availabl
     ours_vision_attn.load_state_dict(hf_vision_attn.state_dict())
 
     vision_hidden = torch.randn(7, vision_cfg_hf.hidden_size)
+    # transformers 5.23.0 switched the vision tower to the standard (cos, sin)
+    # rotary pair, already duplicated to the full head dim.
     head_dim = vision_cfg_hf.hidden_size // vision_cfg_hf.num_heads
-    pos_emb = torch.randn(7, head_dim // 2)
+    pos_emb = (torch.randn(7, head_dim), torch.randn(7, head_dim))
     torch.testing.assert_close(
         ours_vision_attn(vision_hidden, cu_seqlens=cu_seqlens, position_embeddings=pos_emb),
         hf_vision_attn(vision_hidden, cu_seqlens=cu_seqlens, position_embeddings=pos_emb),

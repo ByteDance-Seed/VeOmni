@@ -664,6 +664,15 @@ def async_offload_modules(modules, *, host_buffer_pool: PinnedBufferPool, prefet
     Intermediate activations are then handled by ``_checkpoint_hook`` (GC
     recomputation), requiring zero persistent GPU memory.
 
+    Note that transformers 5.23.0 moved ``GradientCheckpointingLayer``'s
+    checkpoint from ``__call__`` into an ``__init_subclass__`` wrapper around
+    ``forward``. Patching ``__call__`` still lands outside that boundary, so the
+    ordering above still holds and hidden_states still travel through
+    ``async_save_on_cpu.pack``. The observable difference is that hooks
+    registered on the checkpointed module itself no longer fire on the backward
+    replay (hooks now sit outside the checkpoint by design); hooks on modules
+    *inside* it still see every recomputation.
+
     **Key uniqueness across multiple forward passes**: VLM models may invoke
     the same visual-block sequence twice per training step (image forward +
     video forward / FSDP dummy_forward).  ``GetCnt`` must produce unique keys

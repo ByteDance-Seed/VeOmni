@@ -1014,7 +1014,7 @@ overridden by setting the corresponding shell environment variable.
 
 ## 7. Comparison with Transformers v5 Kernel Selection
 
-VeOmni targets Transformers 5.16.1. Transformers still exposes its own
+VeOmni targets Transformers 5.24.1. Transformers still exposes its own
 kernel-selection APIs. This section compares VeOmni op selection
 (Sections 1-6 above) with those four Transformers mechanisms, using
 `Qwen3MoE` and `Qwen3.5MoE` as reference models.

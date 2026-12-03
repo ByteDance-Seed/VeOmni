@@ -69,13 +69,19 @@ def test_qwen3omni_registers_a_layout_beside_its_converter():
 
 def test_layout_routes_each_key_to_the_longest_claiming_prefix_and_back():
     layout = QWEN3OMNI_HF_LAYOUT
+    # transformers 5.23.0 inserted the `*ThinkerModel` layer, so the canonical
+    # upstream spelling is `thinker.model.language_model.*` for the text backbone
+    # and `thinker.model.{audio_tower,visual}.*` for the towers.
     expected = {
-        "thinker.model.embed_tokens.weight": (TEXT_ENCODER, "embed_tokens.weight"),
+        "thinker.model.language_model.embed_tokens.weight": (TEXT_ENCODER, "embed_tokens.weight"),
         "thinker.lm_head.weight": (TEXT_ENCODER, "lm_head.weight"),
-        "thinker.model.layers.0.self_attn.q_proj.weight": (LLM, "language_model.layers.0.self_attn.q_proj.weight"),
-        "thinker.model.norm.weight": (LLM, "language_model.norm.weight"),
-        "thinker.audio_tower.conv2d1.weight": (AUDIO, "audio_tower.conv2d1.weight"),
-        "thinker.visual.blocks.0.attn.qkv.weight": (VISION, "visual.blocks.0.attn.qkv.weight"),
+        "thinker.model.language_model.layers.0.self_attn.q_proj.weight": (
+            LLM,
+            "language_model.layers.0.self_attn.q_proj.weight",
+        ),
+        "thinker.model.language_model.norm.weight": (LLM, "language_model.norm.weight"),
+        "thinker.model.audio_tower.conv2d1.weight": (AUDIO, "audio_tower.conv2d1.weight"),
+        "thinker.model.visual.blocks.0.attn.qkv.weight": (VISION, "visual.blocks.0.attn.qkv.weight"),
         "talker.model.layers.0.self_attn.q_proj.weight": (TALKER, "talker.model.layers.0.self_attn.q_proj.weight"),
         "code2wav.decoder.0.weight": (CODEC, "code2wav.decoder.0.weight"),
     }
@@ -83,6 +89,20 @@ def test_layout_routes_each_key_to_the_longest_claiming_prefix_and_back():
         routed = layout.route(source_key)
         assert routed == expected_route
         assert layout.source_key(*routed) == source_key
+
+
+def test_layout_still_routes_the_pre_5_23_flat_spelling():
+    """Checkpoints written before the `*ThinkerModel` layer must still split."""
+    layout = QWEN3OMNI_HF_LAYOUT
+    expected = {
+        "thinker.model.embed_tokens.weight": (TEXT_ENCODER, "embed_tokens.weight"),
+        "thinker.model.layers.0.self_attn.q_proj.weight": (LLM, "language_model.layers.0.self_attn.q_proj.weight"),
+        "thinker.model.norm.weight": (LLM, "language_model.norm.weight"),
+        "thinker.audio_tower.conv2d1.weight": (AUDIO, "audio_tower.conv2d1.weight"),
+        "thinker.visual.blocks.0.attn.qkv.weight": (VISION, "visual.blocks.0.attn.qkv.weight"),
+    }
+    for source_key, expected_route in expected.items():
+        assert layout.route(source_key) == expected_route
 
 
 def test_routed_keys_and_destination_prefixes_match_real_module_parameters():
