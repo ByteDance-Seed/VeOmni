@@ -98,12 +98,7 @@ def config_cls(model_type: str):
 
 
 def model_cls(model_type: str):
-    """Return the VeOmni-accelerated module class (training / graph hooks)."""
-    return OMNI_MODEL_REGISTRY[model_type]()
-
-
-def native_model_cls(model_type: str):
-    """Return the HF-native module class (eager inference weights)."""
+    """Return the registered module class (one class per ``model_type``)."""
     return OMNI_MODEL_REGISTRY[model_type]()
 
 

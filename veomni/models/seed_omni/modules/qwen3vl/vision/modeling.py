@@ -1,7 +1,7 @@
 """Qwen3-VL vision tower (ViT + patch merger + deepstack mergers).
 
 ``Qwen3VLVisionEncoder(InferenceMixin, PretrainedOmniModule)`` — HF
-vision stack in this file; graph hooks in ``accelerated.py``.
+vision stack in this file, together with the graph hooks.
 
 The ``forward`` returns two payloads consumed by the backbone:
 

@@ -1,7 +1,7 @@
 """BAGEL SigLIP NaViT vision encoder.
 
 The training node is ``bagel_siglip_navit.forward``. It receives local
-patchified image tensors from ``accelerated.py``, runs SigLIP/NaViT attention,
+patchified image tensors from the training hooks on this class, runs SigLIP/NaViT attention,
 projects features to the Bagel MoT hidden size, adds visual position embeddings,
 and returns ``{"image_embeds": ..., "token_lens": ...}``. The post-hook writes
 those feature spans back to the image ``ConversationItem.value`` fields.
@@ -96,9 +96,8 @@ class InferenceMixin:
     """FSM ``generate`` — HF ``GenerationMixin`` analog.
 
     Listed *before* :class:`~...module_modeling_base.PretrainedOmniModule` in
-    :class:`BagelSiglipNavit`'s bases for consistency with every other
-    module's native / accelerated split (see ``janus/llama/modeling.py`` for
-    the full MRO rationale where a competing no-op default exists).
+    :class:`BagelSiglipNavit`'s bases so its ``generate`` wins over the no-op
+    default (see ``janus/llama/modeling.py`` for the full MRO rationale).
     """
 
     def generate(

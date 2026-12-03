@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from transformers import PreTrainedTokenizerBase
 
 from veomni.utils.tensor_utils import naflatten, unflatten
 
@@ -10,6 +11,7 @@ from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....utils.conversation import ConversationItem, iter_desired_items, maybe_merge_outputs
 from ...text_encoder.modeling import TextEncoder
 from ..sources import BAGEL_FLOW_QUERY, BAGEL_PHASE_KEY
+from .chat_template import BagelChatTemplate
 from .configuration import BagelTextEncoderConfig
 from .processing import BagelTextEncoderPreprocessor, apply_image_marker
 
@@ -251,6 +253,20 @@ class BagelTextEncoder(TextEncoder):
 
         dummy = self._anchor_dummy_decode_inputs(conversation_list, self.dummy_inputs(kind="decode"))
         return dummy["hidden_states"], dummy["labels"]
+
+    @property
+    def tokenizer(self) -> PreTrainedTokenizerBase:
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer: PreTrainedTokenizerBase) -> None:
+        """Bind the tokenizer and build the BAGEL chat template it implies.
+
+        BAGEL's template knows the image-marker tokens the base template does
+        not, so this family must not inherit the default setter.
+        """
+        self._tokenizer = tokenizer
+        self._chat_template = BagelChatTemplate(tokenizer)
 
 
 __all__ = [

@@ -80,9 +80,10 @@ distributed inference) build the same type.
 **Why one class.** The earlier design kept a pure-HF `modeling.py` class plus an
 `accelerated/` subclass. In practice the modules needed VeOmni imports anyway
 (17 of 33 `modeling.py` files imported `veomni.distributed` / `veomni.ops` /
-`veomni.lora` directly), the subclass was a `pass` shell for 28 of 33 modules,
-and every module had to be kept in step across two classes and two registry
-entries. The separation bought nothing at that point.
+`veomni.lora` at module scope — 18 imported some `veomni.*`), the subclass was a
+`pass` shell for 28 of 33 modules, and every module had to be kept in step
+across two classes and two registry entries. The separation bought nothing at
+that point.
 
 **List `InferenceMixin` before `PretrainedOmniModule`.** `PretrainedOmniModule`
 provides default no-op `reset_local_inference_state` /

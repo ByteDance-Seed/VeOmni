@@ -4,7 +4,6 @@ Sub-package layout:
 
 * :mod:`.configuration` — :class:`JanusSiglipConfig`
 * :mod:`.modeling`      — :class:`JanusSiglip` (HF-native ``PreTrainedModel``)
-* :mod:`.accelerated`   — :class:`JanusSiglipAccelerated` (VeOmni training/runtime)
 * :mod:`.processing`    — :class:`JanusSiglipProcessor`
 """
 

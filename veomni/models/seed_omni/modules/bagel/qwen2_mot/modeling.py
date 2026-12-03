@@ -10,8 +10,6 @@ import torch.nn as nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.functional import scaled_dot_product_attention
-from transformers.models.qwen2.modeling_qwen2 import Qwen2MLP as Qwen2MLPBase
-from transformers.models.qwen2.modeling_qwen2 import Qwen2RMSNorm as Qwen2RMSNormBase
 from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
 from transformers.utils import ModelOutput
 
@@ -43,7 +41,7 @@ from ..sources import (
 from .checkpoint_conversion import (
     BagelQwen2MoTCheckpointTensorConverter,
     combine_qkv_state_dict_pre_hook,
-    register_accelerated_qkv_conversion_mapping,
+    register_qkv_conversion_mapping,
 )
 from .configuration import BagelQwen2MoTConfig
 from .generation_state import MotGenerationState
@@ -774,8 +772,8 @@ class InferenceMixinAccelerated(InferenceMixin):
 class BagelQwen2MoTCore(PretrainedOmniModule):
     """Shared weights, packed train/infer forward, and generation-state shell.
 
-    Public eager and accelerated classes mix their inference mixins onto this
-    core. It is not registered on ``OMNI_*_REGISTRY``.
+    The registered ``BagelQwen2MoT`` mixes its inference and training mixins
+    onto this core. It is not registered on ``OMNI_*_REGISTRY`` itself.
     """
 
     config_class = BagelQwen2MoTConfig
@@ -1247,19 +1245,35 @@ class BagelQwen2MoTAttention(nn.Module):
         packed_query_states: torch.Tensor,
         packed_key_states: torch.Tensor,
         packed_value_states: torch.Tensor,
-        attention_mask: BlockMask | MagiAttentionMask,
+        attention_mask: torch.Tensor | BlockMask | MagiAttentionMask,
     ) -> torch.Tensor:
-        attn_op = self._resolve_packed_attn_op(context="training")
-        packed_attn_output, _ = attn_op(
-            self,
-            packed_query_states.transpose(0, 1).unsqueeze(0),
-            packed_key_states.transpose(0, 1).unsqueeze(0),
-            packed_value_states.transpose(0, 1).unsqueeze(0),
-            attention_mask,
-            dropout=0.0,
-            scaling=self.head_dim**-0.5,
+        """Packed training attention.
+
+        Flex / Magi take their own packed mask objects; any other backend (what a
+        CPU or all-eager run binds) goes through packed SDPA with a dense mask.
+        """
+        if isinstance(attention_mask, (BlockMask, MagiAttentionMask)):
+            attn_op = self._resolve_packed_attn_op(context="training")
+            packed_attn_output, _ = attn_op(
+                self,
+                packed_query_states.transpose(0, 1).unsqueeze(0),
+                packed_key_states.transpose(0, 1).unsqueeze(0),
+                packed_value_states.transpose(0, 1).unsqueeze(0),
+                attention_mask,
+                dropout=0.0,
+                scaling=self.head_dim**-0.5,
+            )
+            packed_attn_output = packed_attn_output.squeeze(0)
+            return packed_attn_output.reshape(-1, self.num_heads * self.head_dim)
+
+        packed_attn_output = _sdpa_packed_attention(
+            packed_query_states,
+            packed_key_states,
+            packed_value_states,
+            attention_mask=attention_mask,
+            scale=self.head_dim**-0.5,
+            enable_gqa=self.num_heads != self.num_key_value_heads,
         )
-        packed_attn_output = packed_attn_output.squeeze(0)
         return packed_attn_output.reshape(-1, self.num_heads * self.head_dim)
 
     def project_o(
@@ -1293,7 +1307,7 @@ class BagelQwen2MoTAttention(nn.Module):
             and self._has_plain_linear_projections()
         )
         if not use_async_ulysses:
-            return super().forward_packed_train(
+            return self._forward_packed_train_eager(
                 packed_sequence,
                 attention_mask,
                 packed_position_cos,
@@ -1368,6 +1382,35 @@ class BagelQwen2MoTAttention(nn.Module):
             proj_weight_1=self.o_proj_moe_gen.weight,
             proj_bias_1=self.o_proj_moe_gen.bias,
             group=parallel_state.ulysses_group,
+        )
+
+    def _forward_packed_train_eager(
+        self,
+        packed_sequence: torch.Tensor,
+        attention_mask: torch.Tensor,
+        packed_position_cos: torch.Tensor,
+        packed_position_sin: torch.Tensor,
+        packed_und_token_indexes: torch.Tensor,
+        packed_gen_token_indexes: torch.Tensor,
+    ) -> torch.Tensor:
+        """Synchronous packed training attention (no async Ulysses all-to-all)."""
+        packed_query_states, packed_key_states, packed_value_states = self.project_qkv(
+            packed_sequence,
+            packed_und_token_indexes,
+            packed_gen_token_indexes,
+            packed_position_cos,
+            packed_position_sin,
+        )
+        packed_attn_output = self.attend(
+            packed_query_states,
+            packed_key_states,
+            packed_value_states,
+            attention_mask,
+        )
+        return self.project_o(
+            packed_attn_output,
+            packed_und_token_indexes,
+            packed_gen_token_indexes,
         )
 
     def project_qkv_inference(
@@ -2062,10 +2105,9 @@ BagelQwen2MoTCore.attention_cls = BagelQwen2MoTAttention
 # upstream classes they replace are the eager fallback.
 BagelQwen2MoTCore.mlp_cls = Qwen2MLP
 BagelQwen2MoTCore.rms_norm_cls = Qwen2RMSNorm
-BagelQwen2MoTCore.eager_mlp_cls = Qwen2MLPBase
-BagelQwen2MoTCore.eager_rms_norm_cls = Qwen2RMSNormBase
+BagelQwen2MoTCore._supports_magi_attn = True
 
-register_accelerated_qkv_conversion_mapping()
+register_qkv_conversion_mapping()
 
 
 __all__ = [

@@ -79,21 +79,26 @@ def test_text_encoder_decode_returns_single_loss_key():
 
 
 @pytest.mark.parametrize("tie_word_embeddings", [True, False])
-def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_masked_labels(
+def test_text_encoder_decode_matches_naive_cross_entropy_with_unshifted_and_masked_labels(
     monkeypatch, tie_word_embeddings
 ):
-    """Unshifted ``labels`` (including masked prompt positions) must match native ``TextEncoder.decode``."""
+    """Unshifted ``labels`` (including masked prompt positions) must match a naive CE.
+
+    The module's ``decode`` runs the ops-selected CE with an ``fsdp_group``
+    reduction; a hand-written shift + ``F.cross_entropy`` over the same logits is
+    the independent reference, so this pins the shift/ignore/label semantics
+    rather than comparing the module with itself.
+    """
     _patch_local_loss_reducer(monkeypatch)
-    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_accelerated
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_modeling
 
     monkeypatch.setattr(
-        text_encoder_accelerated,
+        text_encoder_modeling,
         "get_parallel_state",
         lambda: SimpleNamespace(fsdp_group=None),
     )
 
-    NativeTextEncoder = _model_cls("text_encoder")
-    AccTextEncoder = _accelerated_model_cls("text_encoder")
+    TextEncoderCls = _model_cls("text_encoder")
     TextEncoderCfg = _config_cls("text_encoder")
 
     cfg = TextEncoderCfg(
@@ -103,9 +108,7 @@ def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_maske
         ops_implementation={"cross_entropy_loss_implementation": "eager"},
     )
     torch.manual_seed(0)
-    native = NativeTextEncoder(cfg)
-    acc = AccTextEncoder(cfg)
-    acc.load_state_dict(native.state_dict())
+    module = TextEncoderCls(cfg)
 
     h = torch.randn(2, 5, 16)
     labels = torch.tensor(
@@ -115,9 +118,20 @@ def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_maske
         ],
         dtype=torch.long,
     )
-    native_loss = native.decode(hidden_states=h, labels=labels)["loss"]
-    acc_loss = acc.decode(hidden_states=h, labels=labels)["loss"]
-    torch.testing.assert_close(acc_loss, native_loss)
+
+    with torch.no_grad():
+        logits = module._project(h)
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_targets = labels[..., 1:].contiguous()
+        expected = torch.nn.functional.cross_entropy(
+            shift_logits.view(-1, shift_logits.size(-1)).float(),
+            shift_targets.view(-1),
+            ignore_index=IGNORE_INDEX,
+            reduction="sum",
+        ) / (shift_targets != IGNORE_INDEX).sum().clamp(min=1)
+
+    loss = module.decode(hidden_states=h, labels=labels)["loss"]
+    torch.testing.assert_close(loss, expected)
 
 
 def test_text_encoder_decode_pre_masks_sample_boundary_labels():

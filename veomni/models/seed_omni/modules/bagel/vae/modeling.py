@@ -555,7 +555,11 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
     preprocessor_class = BagelVAEPreprocessor
     base_model_prefix = "bagel_vae"
     main_input_name = "pixel_values"
-    _no_split_modules: list[str] = ["ResnetBlock", "AttnBlock"]
+    _no_split_modules: list[str] = []
+    # No block-level FSDP units: the whole VAE is one wrap target. It is a frozen
+    # conv stack in the shipped recipes (``config.freeze``), so sharding it at
+    # ``ResnetBlock`` granularity would add collectives and peak memory for a
+    # module that receives no gradient.
     supports_gradient_checkpointing = False
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):

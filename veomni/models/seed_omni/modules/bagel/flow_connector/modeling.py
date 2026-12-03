@@ -9,8 +9,9 @@ The flow-matching FSM ``generate``-family endpoints (``embed_context_latents``
 / ``prepare_denoise_query`` / ``decode_velocity_from_hidden`` / ``advance_denoise``)
 and their shared :class:`~.generation_state.FlowGenerationState` live here too —
 pure inference over an already-loaded ``BagelFlowConnector`` needs no VeOmni
-training-graph machinery. ``accelerated.py`` only carries the training-graph
-pre/forward/post hooks (carrier selection, SP token slicing, dummy alignment).
+training-graph machinery. The training-graph
+pre/forward/post hooks (carrier selection, SP token slicing, dummy alignment)
+live on this class's own ``TrainingMixin``.
 """
 
 from __future__ import annotations

@@ -22,7 +22,7 @@ from tests.seed_omni.modules.bagel.helpers import (
     config_cls,
     conversation_ce_loss,
     conversation_mse_loss,
-    native_model_cls,
+    model_cls,
     run_accelerated_mot,
     run_eager_mot,
     tiny_align_qwen2_cfg,
@@ -68,7 +68,7 @@ def _build_aligned_models(device: torch.device, dtype: torch.dtype, *, attn_impl
     cfg.pop("ops_implementation", None)
     eager_cfg = config_cls("bagel_qwen2_mot")(**cfg, attn_implementation="sdpa")
     accel_cfg = config_cls("bagel_qwen2_mot")(**cfg, attn_implementation=attn_implementation)
-    eager = native_model_cls("bagel_qwen2_mot")(eager_cfg).to(device=device, dtype=dtype).train()
+    eager = model_cls("bagel_qwen2_mot")(eager_cfg).to(device=device, dtype=dtype).train()
     accel = BagelQwen2MoT(accel_cfg).to(device=device, dtype=dtype).train()
     accel.load_state_dict(copy.deepcopy(eager.state_dict()))
     return eager, accel

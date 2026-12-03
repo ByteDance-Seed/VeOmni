@@ -1,7 +1,7 @@
 """Janus VQVAE codec + generation projection head.
 
 ``JanusVqvae(InferenceMixin, PretrainedOmniModule)`` — codec weights here;
-encode/decode graph hooks in ``accelerated.py``.
+encode/decode graph hooks on this class.
 
 Call-site split
 ---------------
@@ -20,6 +20,7 @@ Graph entry points (YAML ``module: janus_vqvae.<method>``):
   ``generate`` — inference VQ AR step (lm_head → sample → embed → merge).
 """
 
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -35,9 +36,11 @@ from transformers.models.janus.modeling_janus import (
     JanusVQVAEVectorQuantizer,
 )
 
+from veomni.distributed.parallel_state import get_parallel_state
+from veomni.models.loss_utils import ForCausalLMLoss
+from veomni.ops import VeomniOp
 from veomni.utils import helper
 
-from ......distributed.parallel_state import get_parallel_state
 from ......distributed.sequence_parallel import gather_outputs, slice_input_tensor
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.base_mixin import BaseMixin
@@ -496,6 +499,9 @@ class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretraine
         self.generation_head = JanusVQVAEHead(config.vq_config)
         self._image_processor: JanusVqvaeProcessor = None
         self._vq_buffer: List[int] = []
+        ce_impl = self.config.ops_implementation.get("cross_entropy_loss_implementation", "eager")
+        self.veomni_ce = VeomniOp("cross_entropy_loss", "standard", ce_impl)
+        self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
         self.post_init()
 
     def freeze_model(self) -> None:
@@ -553,7 +559,8 @@ class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretraine
         pixel_values: Optional[torch.Tensor] = None,
         is_dummy: bool = False,
     ) -> Dict[str, Any]:
-        del is_dummy
+        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+            return self._dummy_encode_outputs(pixel_values)
         return self._encode_pixels(pixel_values)
 
     def decode(
@@ -577,21 +584,113 @@ class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretraine
         return {"loss": self._vq_loss(hidden_states, labels_dev), "loss_tokens": loss_tokens}
 
     def _vq_loss(self, hidden_states: torch.Tensor, gt_token_ids: torch.Tensor) -> torch.Tensor:
-        # ``hidden_states`` is already teacher-forcing aligned in
-        # ``_prepare_decode_inputs`` (row i = hidden after the previous token,
-        # predicting VQ id i), so no further shift here — shifting again would
-        # mis-align by one and bleed across concatenated image spans. Labels are VQ
-        # codebook ids with -100 on dummy rows, so CE always uses ``ignore_index=-100``.
-        # ``generation_head`` runs unconditionally (FSDP gradient anchor), and the
-        # loss is a token-weighted mean over VALID rows: summing CE then dividing by
-        # the clamped valid-token count makes an all-dummy span yield 0.0 instead of
-        # NaN, on every path.
         labels = gt_token_ids.to(hidden_states.device)
-        logits = self.generation_head(hidden_states)
+        # The head is ``proj_out -> act -> vision_head``. A fused CE consumes the
+        # *last* linear's input (the projection_dim activations) plus its weight,
+        # so both the intermediate and the logits are derived from one pass.
+        pre_head = self.generation_head.activation_fn(self.generation_head.proj_out(hidden_states))
+        logits = self.generation_head.vision_head(pre_head)
         flat_labels = labels.reshape(-1)
-        ce_sum = F.cross_entropy(logits.reshape(-1, logits.size(-1)), flat_labels, ignore_index=-100, reduction="sum")
-        n_valid_local = (flat_labels != -100).sum().clamp(min=1)
-        return ce_sum / n_valid_local
+        ps = get_parallel_state()
+        n_valid_local = (flat_labels != -100).sum()
+        if n_valid_local > 0:
+            return self._vq_ce(
+                pre_head=pre_head,
+                logits=logits,
+                flat_labels=flat_labels,
+                loss_reduction_group=ps.fsdp_group,
+            )
+        # All-dummy span: no supervised token on this micro-batch, so there is
+        # nothing for a fused kernel to reduce. Unweighted eager CE on `-100`
+        # labels returns 0, which keeps the head in the graph without dividing
+        # by a zero count.
+        loss, _, _ = ForCausalLMLoss(
+            logits=logits,
+            shift_labels=flat_labels,
+            vocab_size=logits.size(-1),
+            num_items_in_batch=n_valid_local.clamp(min=1),
+            loss_reduction_group=ps.fsdp_group,
+        )
+        return loss
+
+    def _vq_ce(
+        self,
+        *,
+        pre_head: torch.Tensor,
+        logits: torch.Tensor,
+        flat_labels: torch.Tensor,
+        loss_reduction_group,
+    ) -> torch.Tensor:
+        """Cross-entropy over the generation head, on whichever backend was configured.
+
+        ``chunk_loss`` and ``liger_kernel`` are fused-linear: they need the final
+        linear's input activations and its weight, not a materialised logits
+        tensor. The eager row takes logits.
+
+        The head has a bias (``nn.Linear`` default), and it must reach the loss:
+        omitting it changes the number and leaves ``vision_head.bias`` without a
+        gradient. ``chunk_loss`` takes it directly (``logits_bias`` along the
+        token axis plus ``logits_bias_weight`` of shape ``(V, 1)`` so the bias
+        gradient is projected, not materialised per token). ``liger_kernel``'s
+        VeOmni row hardcodes ``bias=None``, so the two are scored separately
+        there — a logit-additive bias commutes with the linear term, which keeps
+        the fused weight/hidden gradients exact.
+        """
+        head = self.generation_head.vision_head
+        bias = head.bias
+        impl = getattr(self.veomni_ce, "impl", None)
+
+        if impl == "chunk_loss":
+            # ``hidden_states`` is flattened to ``[tokens, H]`` for the fused
+            # linear, so every token-axis argument has to be flattened with it.
+            # The training shape is ``[1, T, H]``, where a 3-D ``logits_bias``
+            # would fail chunk_loss' row check against the 2-D activations.
+            flat_pre_head = pre_head.reshape(-1, pre_head.size(-1))
+            if bias is None:
+                loss, _, _ = self.loss_function(
+                    hidden_states=flat_pre_head,
+                    weights=head.weight,
+                    shift_labels=flat_labels,
+                    vocab_size=logits.size(-1),
+                    loss_reduction_group=loss_reduction_group,
+                )
+                return loss
+            # ``logits_bias`` is added to each chunk's logits: rows must line up
+            # with the activations, and a ones column turns the (V, 1) bias
+            # weight into the plain bias vector.
+            ones = flat_pre_head.new_ones(flat_pre_head.shape[:-1] + (1,))
+            loss, _, _ = self.loss_function(
+                hidden_states=flat_pre_head,
+                weights=head.weight,
+                shift_labels=flat_labels,
+                vocab_size=logits.size(-1),
+                logits_bias=ones,
+                logits_bias_weight=bias.unsqueeze(-1),
+                loss_reduction_group=loss_reduction_group,
+            )
+            return loss
+
+        if impl == "liger_kernel":
+            # The VeOmni liger row hardcodes ``bias=None`` and rejects an empty
+            # weight, so it has no bias path at all. Score through the eager row
+            # over `logits` (which already carries the bias) rather than dropping
+            # it: the number and the ``vision_head.bias`` gradient are then
+            # correct, and only the fused kernel is given up.
+            loss, _, _ = ForCausalLMLoss(
+                logits=logits,
+                shift_labels=flat_labels,
+                vocab_size=logits.size(-1),
+                loss_reduction_group=loss_reduction_group,
+            )
+            return loss
+
+        loss, _, _ = ForCausalLMLoss(
+            logits=logits,
+            shift_labels=flat_labels,
+            vocab_size=logits.size(-1),
+            loss_reduction_group=loss_reduction_group,
+        )
+        return loss
 
 
 __all__ = ["InferenceMixin", "JanusVqvae"]

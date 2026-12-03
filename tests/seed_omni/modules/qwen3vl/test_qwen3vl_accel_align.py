@@ -305,12 +305,11 @@ def _graph_loss(
         from veomni.models.seed_omni.modules.base import sp_shard
         from veomni.models.seed_omni.modules.qwen3vl.llm import modeling as llm_acc
         from veomni.models.seed_omni.modules.qwen3vl.llm import packed as llm_packed
-        from veomni.models.seed_omni.modules.qwen3vl.text_encoder import packed as te_packed
         from veomni.models.seed_omni.modules.qwen3vl.vision import modeling as vision_acc
         from veomni.models.seed_omni.modules.qwen3vl.vision import packed as vision_packed
         from veomni.models.seed_omni.modules.text_encoder import modeling as base_te_acc
 
-        targets = [llm_acc, llm_packed, te_packed, vision_acc, vision_packed, base_te_acc]
+        targets = [llm_acc, llm_packed, vision_acc, vision_packed, base_te_acc]
         for module in targets:
             for attr, key in (
                 ("slice_input_tensor", "slice"),

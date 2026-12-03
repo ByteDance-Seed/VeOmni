@@ -147,7 +147,7 @@ def _qkv_weight_converters() -> list[WeightConverter]:
     return converters
 
 
-def register_accelerated_qkv_conversion_mapping() -> None:
+def register_qkv_conversion_mapping() -> None:
     """Register the fused-QKV converters for :class:`BagelQwen2MoT`.
 
     The module keeps one fused ``qkv_proj_{und,gen}`` projection per MoT branch

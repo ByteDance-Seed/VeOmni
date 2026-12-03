@@ -3,7 +3,7 @@
 ``JanusLlama(InferenceMixin, PretrainedOmniModule)`` — patched
 ``LlamaModel`` with ``embed_tokens = Identity``; ``inputs_embeds`` come from
 the text-encoder node.  The conversation carrier and FSDP dummy anchors are
-handled in ``accelerated.py``.
+handled on this class.
 
 Multi-modal embedding concatenation
 -----------------------------------
@@ -22,7 +22,7 @@ it is handed. SP is driven OUTSIDE the model (classic single-pass Ulysses): when
 the (replicated) concatenated sample to this rank's ``1/sp_size`` shard (rebuilding
 the varlen ``cu_seqlens``), ``forward`` runs once (its attention all-to-alls
 over the SP group internally), and the ``forward_post`` hook all-gathers the
-shards back to the full sequence on every rank (both in ``accelerated.py``,
+shards back to the full sequence on every rank (both on this class,
 each gated on ``sp_size > 1``). The rest of ``forward_post`` (the unpack /
 scatter) then runs SP-agnostically on the full data.
 
