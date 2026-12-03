@@ -285,6 +285,29 @@ while their full-attention counterparts remain bitwise.
   reproduce on `main` with transformers 5.16.1, so they are not upgrade damage.
   The 10 `test_qwen3_omni_offline_av` **errors** that *were* upgrade damage are
   fixed.
+- **Fifteen more pre-existing failures**, each reproduced on `main` under 5.16.1
+  rather than assumed: `tests/checkpoints/test_trainer_saveload.py` (7,
+  `init_device` set without FSDP), `tests/utils/test_model_loader.py` (2, same
+  cause), and `tests/models/diffusers/test_minimax_h3_image.py` (3, FSDP2
+  assigning a CPU gradient to a CUDA tensor). None touch code this branch
+  changes.
+
+  Per-file totals for the full tree — the granularity CI uses, since it selects
+  tests by workflow path rather than running everything in one process:
+
+  | | count |
+  |---|---|
+  | test files | 314 |
+  | passed | 6724 |
+  | failed | 21 |
+  | errors | 0 |
+  | skipped | 366 |
+
+  All 21 failures are the pre-existing ones listed above.
+- **`tests/ops/attention/` (78 cases), `test_models_patch.py` and the
+  `qwen_image_precision` / `hunyuanvideo15` suites pass individually and fail in
+  one combined invocation.** This is the pre-existing order pollution described
+  above, not upgrade damage; per-file runs are green.
 - **Muse Spark support itself is not part of this change.** The pin makes
   `muse_spark` importable and the checkpoint loadable; wiring it into SeedOmni
   as split modules is separate work.
