@@ -141,11 +141,31 @@ for `Qwen2_5OmniThinkerForConditionalGeneration`), but that lives in HF's own
 loader and never runs on VeOmni's `load_model_weights` path. VeOmni therefore
 adds `_checkpoint_conversion_mapping` to apply the same rename itself.
 
-Its last entry is deliberately a catch-all (`^thinker\.model\.(?!language_model\.)`)
-rather than one pattern per backbone child. Enumerating `layers.` /
-`embed_tokens.` / `norm.` covers today's three children and silently drops any
-child a future transformers adds, which is the same class of bug the enumerated
-form was introduced to fix.
+Its last entry is deliberately a catch-all rather than one pattern per backbone
+child. Enumerating `layers.` / `embed_tokens.` / `norm.` covers today's three
+children and silently drops any child a future transformers adds, which is the
+same class of bug the enumerated form was introduced to fix.
+
+The lookahead must exclude **all three** already-nested names, not just
+`language_model` — at the outer level:
+
+```
+r"^thinker\.model\.(?!language_model\.|audio_tower\.|visual\.)": "thinker.model.language_model."
+```
+
+and at the thinker level, where there is no `thinker.` prefix:
+
+```
+r"^model\.(?!language_model\.|audio_tower\.|visual\.)": "model.language_model."
+```
+
+`_convert_weight_key` applies the first matching pattern without checking whether
+the key is already in the new spelling, so a lookahead that forgets a tower
+rewrites it (`thinker.model.audio_tower.*` → `thinker.model.language_model.audio_tower.*`),
+which matches no parameter and is dropped with a log line. A checkpoint written by
+this very version then reloads its towers at random. Both spellings are pinned by
+tests: `..._hf_export_keeps_every_released_key` for the old one and
+`..._conversion_mapping_leaves_current_keys_alone` for the new one.
 
 **That mapping belongs on the outer `*ForConditionalGeneration`, not the thinker.**
 The outer class is what `build_foundation_model()` instantiates and what

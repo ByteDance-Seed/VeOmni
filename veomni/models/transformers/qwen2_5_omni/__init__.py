@@ -53,6 +53,18 @@ def _get_qwen2_5_omni_modeling_classes():
         Qwen2_5OmniThinkerTextModel,
     )
 
+    # transformers 5.23.0 inserted `*ThinkerModel`, renaming the towers and the
+    # text backbone. `_checkpoint_conversion_mapping` handles the load direction;
+    # the export direction needs the same rename or `save_safetensor_utils`
+    # silently drops every stale index key. Wired here, not in the registering
+    # function, so every registry entry point returns a class that has it.
+    for model_cls in (
+        Qwen2_5OmniForConditionalGeneration,
+        Qwen2_5OmniThinkerForConditionalGeneration,
+        Qwen2_5OmniThinkerTextModel,
+    ):
+        model_cls._convert_fqn_to_index_mapping = staticmethod(convert_qwen2_5_omni_fqn_to_index_mapping)
+
     return (
         Qwen2_5OmniForConditionalGeneration,
         Qwen2_5OmniThinkerForConditionalGeneration,
@@ -64,13 +76,6 @@ def _get_qwen2_5_omni_modeling_classes():
 def register_qwen2_5_omni_modeling(architecture: str | None):
     top_cls, thinker_cls, text_cls = _get_qwen2_5_omni_modeling_classes()
     architecture = architecture or ""
-
-    # transformers 5.23.0 inserted `*ThinkerModel`, renaming the towers and the
-    # text backbone. `_checkpoint_conversion_mapping` handles the load direction;
-    # the export direction needs the same rename or `save_safetensor_utils`
-    # silently drops every stale index key.
-    for model_cls in (top_cls, thinker_cls):
-        model_cls._convert_fqn_to_index_mapping = staticmethod(convert_qwen2_5_omni_fqn_to_index_mapping)
 
     if "ThinkerTextModel" in architecture:
         return text_cls

@@ -2107,6 +2107,17 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
         "Qwen3OmniMoeVisionEncoder",
         "Qwen3OmniMoeThinkerTextDecoderLayer",
     ]
+    # Copied from upstream so nothing silently changes here relative to the
+    # checkpoint this class mirrors. Neither is required by this class today —
+    # the backbone propagates `hidden_states` / `router_logits` on its own — but
+    # omitting them would drop `torch.compile` fullgraph eligibility for a
+    # container that is otherwise the same module tree as upstream's.
+    _can_compile_fullgraph = True
+    _can_record_outputs = {
+        "hidden_states": Qwen3OmniMoeThinkerTextDecoderLayer,
+        "attentions": Qwen3OmniMoeThinkerTextAttention,
+        "router_logits": OutputRecorder(Qwen3OmniMoeThinkerTextTopKRouter, index=0),
+    }
 
     def __init__(self, config: Qwen3OmniMoeThinkerConfig):
         super().__init__(config)

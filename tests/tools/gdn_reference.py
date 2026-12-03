@@ -35,8 +35,9 @@ Two consequences matter here:
 
 from __future__ import annotations
 
-import torch
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
+from veomni.utils.device import IS_CUDA_AVAILABLE
 
 
 def hf_gdn_bound_to_fla() -> bool:
@@ -99,7 +100,7 @@ HF_GDN_BOUND_TO_FLA = hf_gdn_bound_to_fla()
 # The decorator itself needs no accelerator: the torch reference runs anywhere
 # and FLA's binding is only evaluated on call. What FLA cannot do is *run*
 # without Triton, so that is the condition worth skipping on.
-HF_GDN_REFERENCE_NEEDS_ACCELERATOR = HF_GDN_BOUND_TO_FLA and not torch.cuda.is_available()
+HF_GDN_REFERENCE_NEEDS_ACCELERATOR = HF_GDN_BOUND_TO_FLA and not IS_CUDA_AVAILABLE
 
 HF_GDN_SKIP_REASON = (
     "HF GatedDeltaNet resolved to FLA, which requires Triton; "
