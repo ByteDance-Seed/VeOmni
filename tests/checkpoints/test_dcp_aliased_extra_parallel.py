@@ -166,7 +166,7 @@ def _aliased_extra_parallel_worker(ep_size: int = 2):
             expected,
             rtol=0,
             atol=0,
-            msg=lambda formatted, name=name: f"[Rank {rank}] {name} did not survive the DCP round trip\n{formatted}",
+            msg=lambda formatted, name=name: (f"[Rank {rank}] {name} did not survive the DCP round trip\n{formatted}"),
         )
 
     dist.barrier()

@@ -314,9 +314,10 @@ def _run_gated_deltanet_sp_fw_bw(rank: int, world_size: int, init_file: str) -> 
                             baseline_grad,
                             rtol=0,
                             atol=1e-5,
-                            msg=lambda msg, n=name, b=bsz, s=seq_len: (
-                                f"[bsz={b}, seq_len={s}] {msg}\nGradient mismatch for {n}"
-                            ),
+                            msg=lambda msg,
+                            n=name,
+                            b=bsz,
+                            s=seq_len: f"[bsz={b}, seq_len={s}] {msg}\nGradient mismatch for {n}",
                         )
                     torch.testing.assert_close(
                         sp_out_full,
