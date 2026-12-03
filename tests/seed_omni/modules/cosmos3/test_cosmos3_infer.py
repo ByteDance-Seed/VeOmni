@@ -88,6 +88,36 @@ def test_t2v_rejects_incompatible_vae_compression(overrides):
     assert connector._denoise_state is None
 
 
+def test_t2v_ignores_resolution_and_rejects_fractional_fps():
+    connector = Cosmos3FlowConnector(Cosmos3FlowConnectorConfig(hidden_size=8))
+    prompt = torch.zeros(2, 8)
+    conversation = [ConversationItem(type="text", value=prompt, role="user")]
+    with pytest.raises(ValueError, match="whole number"):
+        connector.prepare_denoise_query(
+            conversation_list=conversation,
+            negative_hidden=prompt,
+            generation_kwargs={"num_frames": 5, "height": 32, "width": 32, "num_inference_steps": 1, "fps": 29.97},
+        )
+    assert connector._denoise_state is None
+    connector.prepare_denoise_query(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={
+            "num_frames": 5,
+            "height": 32,
+            "width": 32,
+            "num_inference_steps": 2,
+            "resolution": "512",
+            "flow_shift": 10.0,
+        },
+    )
+    state = connector._denoise_state
+    assert state is not None
+    assert state.fps == 24
+    assert state.scheduler.config.flow_shift == pytest.approx(10.0)
+    assert not state.latents.requires_grad
+
+
 def test_cfg_mix_is_the_negative_plus_scaled_delta():
     positive = torch.tensor([1.0, 3.0])
     negative = torch.tensor([0.0, 1.0])
@@ -191,6 +221,14 @@ def _run_t2v_graph(mot_dtype, connector_dtype, mot_device="cpu"):
         return SimpleNamespace(sample=torch.zeros(z.shape[0], 3, z.shape[2], 4, 4))
 
     vae.vae.decode = _decode
+    grad_enabled: list[bool] = []
+    forward = mot.forward
+
+    def _record_grad(*args, **kwargs):
+        grad_enabled.append(torch.is_grad_enabled())
+        return forward(*args, **kwargs)
+
+    mot.forward = _record_grad
     modules = {
         "cosmos3_text_encoder": text.eval(),
         "cosmos3_mot": mot.eval(),
@@ -221,9 +259,10 @@ def _run_t2v_graph(mot_dtype, connector_dtype, mot_device="cpu"):
             "fps": 24,
             "seed": 0,
             "negative_prompt": "no",
-            "resolution": "256",
+            "resolution": "512",
         },
     )
+    assert grad_enabled and not any(grad_enabled)
     videos = [item for item in generated if item["type"] == "video"]
     assert len(videos) == 1
     frames = videos[0]["value"]

@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
+from diffusers import UniPCMultistepScheduler
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.lora.layers import is_lora_linear
@@ -38,13 +39,15 @@ from ..core import (
     patchify_latent,
     unpatchify_latent,
 )
-from .configuration import Cosmos3FlowConnectorConfig
+from .configuration import T2V_GENERATION_DEFAULTS, Cosmos3FlowConnectorConfig
 
 
 SIGNAL_VIDEO_COMPLETE = "video_complete"
 
-# The release ``scheduler/scheduler_config.json``. UniPC gives Karras sigmas
-# precedence over shifted-flow sigmas, so flow_shift does not change this schedule.
+# Fallback transcription of the release ``scheduler/scheduler_config.json``.
+# A connector loaded from that checkpoint uses ``config.scheduler_config`` instead.
+# UniPC gives Karras sigmas precedence over shifted-flow sigmas, so flow_shift
+# does not change this schedule.
 _UNIPC_CONFIG = {
     "beta_end": 0.02,
     "beta_schedule": "linear",
@@ -109,16 +112,6 @@ def video_latent_shape(
     )
 
 
-def resolution_bucket(height: int, width: int) -> str:
-    """The training shift table's bucket for a short side. 720 is not a legal pixel size."""
-    short = min(int(height), int(width))
-    if short >= 720:
-        return "720"
-    if short >= 480:
-        return "480"
-    return "256"
-
-
 def combine_cfg(positive: torch.Tensor, negative: torch.Tensor, scale: float) -> torch.Tensor:
     """``v = v_neg + scale * (v_pos - v_neg)`` in fp32."""
     positive = positive.float()
@@ -161,6 +154,7 @@ class InferenceMixin:
     def reset_global_inference_state(self) -> None:
         self._denoise_state = None
 
+    @torch.no_grad()
     def prepare_denoise_query(
         self,
         conversation_list: list[Any] | None = None,
@@ -189,6 +183,7 @@ class InferenceMixin:
             "fps": [state.fps, state.fps],
         }
 
+    @torch.no_grad()
     def advance_denoise(
         self,
         hidden_gen: torch.Tensor | None = None,
@@ -231,16 +226,22 @@ class InferenceMixin:
         if negative_hidden is None or not torch.is_tensor(negative_hidden):
             raise ValueError("cosmos3_flow_connector denoising needs negative_hidden from encode_prompt.")
         prompt = _prompt_embedding(conversation_list)
-        height = int(generation_kwargs.get("height", 256))
-        width = int(generation_kwargs.get("width", 448))
-        num_frames = int(generation_kwargs.get("num_frames", 17))
-        steps = int(generation_kwargs.get("num_inference_steps", 35))
+        height = int(generation_kwargs.get("height", T2V_GENERATION_DEFAULTS["height"]))
+        width = int(generation_kwargs.get("width", T2V_GENERATION_DEFAULTS["width"]))
+        num_frames = int(generation_kwargs.get("num_frames", T2V_GENERATION_DEFAULTS["num_frames"]))
+        steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
         if steps < 1:
             raise ValueError(f"num_inference_steps must be positive, got {steps}.")
-        fps = generation_kwargs.get("fps", 24)
-        if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps != int(fps) or fps <= 0:
+        fps = generation_kwargs.get("fps", T2V_GENERATION_DEFAULTS["fps"])
+        if (
+            isinstance(fps, bool)
+            or not isinstance(fps, (int, float))
+            or not math.isfinite(fps)
+            or fps <= 0
+            or fps != int(fps)
+        ):
             raise ValueError(f"fps must be a positive whole number, got {fps!r}.")
-        guidance = float(generation_kwargs.get("guidance_scale", 6.0))
+        guidance = float(generation_kwargs.get("guidance_scale", T2V_GENERATION_DEFAULTS["guidance_scale"]))
         spatial_scale = int(generation_kwargs.get("spatial_scale", 16))
         temporal_scale = int(generation_kwargs.get("temporal_scale", 4))
         if (spatial_scale, temporal_scale) != (16, 4):
@@ -258,14 +259,18 @@ class InferenceMixin:
             temporal_scale=temporal_scale,
             latent_patch_size=self.config.latent_patch_size,
         )
-        bucket = str(generation_kwargs.get("resolution") or resolution_bucket(height, width))
-        shift = generation_kwargs.get("flow_shift")
-        shift = float(shift) if shift is not None else self.config.shift_for_resolution(bucket)
+        # ``resolution`` is ignored. Karras sigmas take precedence over the shift
+        # table, so an unknown bucket must not fail a request the schedule does not use.
+        flow_shift = generation_kwargs.get("flow_shift", _UNIPC_CONFIG["flow_shift"])
+        if isinstance(flow_shift, bool) or not isinstance(flow_shift, (int, float)) or not math.isfinite(flow_shift):
+            raise ValueError(f"flow_shift must be a finite number, got {flow_shift!r}.")
         device = self.proj_in.weight.device
         generator = torch.Generator(device="cpu")
-        generator.manual_seed(int(generation_kwargs.get("seed", 0)))
+        generator.manual_seed(int(generation_kwargs.get("seed", T2V_GENERATION_DEFAULTS["seed"])))
         latents = torch.randn(shape, generator=generator, dtype=torch.float32).to(device)
-        scheduler = _unipc_scheduler(shift, int(self.config.num_train_timesteps))
+        scheduler = _unipc_scheduler(
+            float(flow_shift), int(self.config.num_train_timesteps), self.config.scheduler_config
+        )
         scheduler.set_timesteps(steps, device=device)
         dtype = self.proj_in.weight.dtype
         grid = build_latent_grid(shape, (1, *self.patch_size))
@@ -290,10 +295,14 @@ class InferenceMixin:
         return channels
 
 
-def _unipc_scheduler(flow_shift: float, num_train_timesteps: int):
-    from diffusers import UniPCMultistepScheduler
+def _unipc_scheduler(flow_shift: float, num_train_timesteps: int, scheduler_config: dict[str, Any] | None = None):
+    """Build UniPC from the checkpoint config, or the in-code fallback when it is absent.
 
-    config = dict(_UNIPC_CONFIG)
+    ``from_config`` ignores ``_class_name`` and ``_diffusers_version``, so the
+    release JSON can be passed through. ``flow_shift`` is overwritten either way;
+    with ``use_karras_sigmas`` it does not change the timesteps.
+    """
+    config = dict(scheduler_config or _UNIPC_CONFIG)
     config["flow_shift"] = float(flow_shift)
     config["num_train_timesteps"] = int(num_train_timesteps)
     return UniPCMultistepScheduler.from_config(config)
@@ -482,6 +491,5 @@ __all__ = [
     "SIGNAL_VIDEO_COMPLETE",
     "Cosmos3FlowConnector",
     "combine_cfg",
-    "resolution_bucket",
     "video_latent_shape",
 ]

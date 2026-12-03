@@ -231,14 +231,18 @@ way for CFG. Each denoise step reruns both towers: the generation queries and th
 reasoner keys share a softmax, and this MoT has no KV cache. The flow connector
 packs the two prompts as two samples, predicts the training velocity
 `noise - clean`, combines them with `guidance_scale`, and steps the release
-UniPC scheduler, preserving the checkpoint's Karras sigmas. `resolution` and
-`flow_shift` remain accepted for configuration compatibility, but do not change
+UniPC scheduler, preserving the checkpoint's Karras sigmas. `resolution` is not
+read. `flow_shift` is forwarded into the scheduler config and does not change
 the active Karras schedule: UniPC selects it before the shifted-flow branch.
+The generation FSM, including the MoT forward, runs under `torch.no_grad`.
 The VAE denormalizes the latent and decodes it
 to a uint8 clip at `fps` (24), preserving that rate in the video metadata.
-The shared video writer requires whole-number frame rates and rejects fractional
-rates rather than silently truncating them. RoPE inverse frequencies and sinusoidal timestep
-frequencies stay FP32 across model casts and materialization.
+The connector rejects a fractional `fps` before denoising. The shared video
+writer requires the same whole-number rate and rejects a fractional one rather
+than silently truncating it. RoPE
+inverse frequencies and sinusoidal timestep frequencies stay FP32 across model
+casts and materialization. A RoPE buffer left on another device is rebuilt and
+written back on the next forward.
 
 The CPU tests under `tests/seed_omni/modules/cosmos3/` cover the T2V FSM, CFG,
 latent shapes, VAE denormalization, direct checkpoint loading, and frequency

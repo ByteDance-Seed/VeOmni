@@ -12,13 +12,13 @@
 #   --infer.generation_kwargs.num_frames 189
 #
 # The released UniPC Karras schedule takes precedence over shifted-flow sigmas.
-# Changing resolution or flow_shift does not change that schedule.
+# `resolution` is ignored. `flow_shift` is forwarded and does not change that schedule.
 #
 # `train_graph` is unused by infer_omni; the argument builder still requires one
 # when the checkpoint is the upstream release rather than a split omni config.
 
 model:
-  model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
+  model_path: pretrained_models/Cosmos3-Nano
   model_config:
     modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
     train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
@@ -68,4 +68,3 @@ infer:
     fps: 24
     seed: 0
     negative_prompt: ""
-    resolution: "256"

@@ -114,6 +114,7 @@ def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path):
     _json(index_file, {"weight_map": {k: "transformer/" + v for k, v in weight_map.items()}})
     model = _load(root)
     connector = model.modules_dict[FLOW]
+    assert connector.config.scheduler_config == {"shift": 3}
     with torch.no_grad():
         connector.proj_in.bias.add_(1)
     expected[FLOW]["proj_in.bias"] = connector.proj_in.bias.detach().clone()

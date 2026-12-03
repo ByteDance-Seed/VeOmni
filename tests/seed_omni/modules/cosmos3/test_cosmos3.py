@@ -685,6 +685,18 @@ def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast(precision_device):
     torch.testing.assert_close(materialized.inv_freq, reference.inv_freq)
 
 
+def test_mot_rope_writes_rebuilt_inv_freq_back(precision_device):
+    rope = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
+    rope.inv_freq = torch.empty_like(rope.inv_freq, dtype=torch.bfloat16)
+    position_ids = torch.tensor([[16000.0], [0.0], [1.0]], device=precision_device)
+    rope(position_ids)
+    assert rope.inv_freq.dtype == torch.float32
+    assert rope.inv_freq.device == precision_device
+    rebuilt = rope.inv_freq
+    rope(position_ids)
+    assert rope.inv_freq is rebuilt
+
+
 @pytest.mark.parametrize("name", ["modules_train.yaml", "modules_offline_embedding.yaml"])
 def test_only_the_mot_recomputes(name):
     """The recipes turn recompute on globally; modules without decoder blocks must opt out."""

@@ -156,6 +156,7 @@ class MotRope(nn.Module):
         inv_freq = self.inv_freq
         if inv_freq.device != position_ids.device or inv_freq.dtype != torch.float32:
             inv_freq = self._build_inv_freq(position_ids.device)
+            self.inv_freq = inv_freq
         position_ids = position_ids.to(dtype=torch.float32)
         device_type = position_ids.device.type
         autocast = (

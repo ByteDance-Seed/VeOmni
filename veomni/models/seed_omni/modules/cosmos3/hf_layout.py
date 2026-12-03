@@ -25,7 +25,7 @@ from ...utils.hf_layout import (
     OmniHFModuleLayout,
     copy_source_non_weight_files,
 )
-from .flow_connector.configuration import Cosmos3FlowConnectorConfig
+from .flow_connector.configuration import T2V_GENERATION_DEFAULTS, Cosmos3FlowConnectorConfig
 from .mot.configuration import Cosmos3MotConfig
 from .text_encoder.configuration import Cosmos3TextEncoderConfig
 from .vae.configuration import Cosmos3VaeConfig
@@ -91,9 +91,11 @@ def _config(root: str):
     eos = tokenizer.eos_token_id
     if eos is None:
         eos = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    scheduler_path = Path(root) / "scheduler" / "scheduler_config.json"
     return PretrainedConfig(
         transformer=transformer,
         vae=_json(Path(root) / "vae/config.json"),
+        scheduler=_json(scheduler_path) if scheduler_path.is_file() else None,
         generation_marker_ids=[eos, tokenizer.convert_tokens_to_ids("<|vision_start|>")],
         module_dtypes=_manifest(root)[1],
     )
@@ -143,7 +145,9 @@ def _mot_config(c):
 def _flow_config(c):
     keys = ("hidden_size", "patch_latent_dim", "latent_patch_size", "timestep_scale")
     return Cosmos3FlowConnectorConfig(
-        **{k: c.transformer[k] for k in keys if k in c.transformer}, dtype=c.module_dtypes[FLOW]
+        **{k: c.transformer[k] for k in keys if k in c.transformer},
+        scheduler_config=c.scheduler,
+        dtype=c.module_dtypes[FLOW],
     )
 
 
@@ -295,17 +299,7 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
     },
     generation_graphs={"t2v": "infer/graph_t2v.yaml"},
     infer_type="t2v",
-    generation_kwargs={
-        "num_frames": 17,
-        "height": 256,
-        "width": 448,
-        "num_inference_steps": 35,
-        "guidance_scale": 6.0,
-        "fps": 24,
-        "seed": 0,
-        "negative_prompt": "",
-        "resolution": "256",
-    },
+    generation_kwargs=dict(T2V_GENERATION_DEFAULTS),
     load_hf_config=_config,
 )
 

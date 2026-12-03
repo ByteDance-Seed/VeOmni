@@ -52,6 +52,7 @@ class Cosmos3Vae(OfflineEncodingMixin, PretrainedOmniModule):
         del kwargs
         return {}
 
+    @torch.no_grad()
     def decode_generated(
         self,
         generated_latent: torch.Tensor | None = None,

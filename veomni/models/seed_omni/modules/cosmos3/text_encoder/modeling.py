@@ -32,6 +32,7 @@ class Cosmos3TextEncoder(TextEncoder):
         if self.lm_head is not None:
             self.lm_head.requires_grad_(False)
 
+    @torch.no_grad()
     def encode_prompt(
         self,
         conversation_list: list[Any] | None = None,
