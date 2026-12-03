@@ -30,28 +30,29 @@ def export_lerobot_dataset(dataset, output_path: Path) -> None:
         raise ValueError("No frames found in the selected episodes.")
 
     camera_keys = dataset.meta.camera_keys
-    required_features = {"observation.state", "action"}
-    missing_features = required_features - dataset.meta.features.keys()
+    vector_keys = ("observation.state", "action")
+    missing_features = set(vector_keys) - dataset.meta.features.keys()
     if missing_features or not camera_keys:
         raise ValueError(
             f"Expected RGB cameras, state, and actions. Missing numeric features: {sorted(missing_features)}"
         )
 
-    numeric_fields = [
+    scalar_fields = [
         ("index", pa.int64()),
         ("episode_index", pa.int64()),
         ("frame_index", pa.int64()),
         ("timestamp", pa.float32()),
-        ("observation.state", pa.list_(pa.float32())),
-        ("action", pa.list_(pa.float32())),
     ]
+    vector_fields = [(key, pa.list_(pa.float32())) for key in vector_keys]
     camera_fields = [(key, pa.binary()) for key in camera_keys]
-    schema = pa.schema([("task", pa.string()), *numeric_fields, *camera_fields])
+    schema = pa.schema([("task", pa.string()), *scalar_fields, *vector_fields, *camera_fields])
 
     def rows():
         for index in range(len(dataset)):
             sample = dataset[index]
-            row = {key: sample[key].tolist() for key, _ in numeric_fields}
+            row = {key: sample[key].tolist() for key, _ in scalar_fields}
+            # LeRobot returns shape-(1,) state and action features as scalar tensors.
+            row.update({key: torch.atleast_1d(sample[key]).tolist() for key in vector_keys})
             row["task"] = sample["task"]
             row.update({key: _encode_camera(sample[key]) for key in camera_keys})
             yield row
