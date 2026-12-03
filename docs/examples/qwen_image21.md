@@ -263,8 +263,7 @@ timesteps, and loss weights. The mean absolute per-step loss difference was
 4.01e-5 between VeOmni and DiffSynth on GPU, 3.35e-5 between the two frameworks
 on Ascend, and 9.27e-5 between VeOmni on GPU and VeOmni on Ascend.
 
-A separate Ascend offline smoke test validated 80 cached examples and completed
-five DiT updates on all 16 ranks. These experiments used earlier revisions.
+These experiments used earlier revisions.
 See the [pull request test section](https://github.com/ByteDance-Seed/VeOmni/pull/1529#test)
 for the hardware validation status of the PR revision.
 
