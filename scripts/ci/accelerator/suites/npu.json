@@ -515,5 +515,16 @@
       "-x",
       "tests/optim/test_muon_offload.py"
     ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
+    ]
   }
 ]
