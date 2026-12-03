@@ -33,7 +33,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM as H
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5ForConditionalGeneration as HFQwen3_5ForConditionalGeneration,
 )
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated, torch_chunk_gated_delta_rule
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
 
 from tests.models.compare import (
     assert_eager_matches_hf,
@@ -46,10 +46,7 @@ from tests.models.tiny_configs import (
 from tests.models.tiny_configs import (
     tiny_qwen3_5_text_config as _tiny_text_config,
 )
-from tests.tools.gdn_reference import (
-    HF_GDN_NEEDS_ACCELERATOR,
-    HF_GDN_SKIP_REASON,
-)
+from tests.tools.gdn_reference import pin_hf_gdn_module_globals
 
 
 IMAGE_TOKEN_ID = 120
@@ -89,23 +86,40 @@ def _sdpa_ops():
     return ops
 
 
-def _pin_hf_gdn_to_torch(model: torch.nn.Module) -> None:
-    """Force HF GatedDeltaNet onto the torch path our eager kernels match.
-
-    This environment has ``fla`` but not ``causal_conv1d``. HF then binds FLA
-    chunk / fused gated-norm while still using torch conv. Pin all three to
-    the torch modules so the toy compare is the HF eager math, not FLA.
-    """
+def _hf_decoder_layers(model: torch.nn.Module) -> list:
+    """Decoder layers of an HF text/VL model, across the 5.23 `language_model` split."""
     layers = model.model.layers if hasattr(model, "model") and hasattr(model.model, "layers") else []
     language = getattr(getattr(model, "model", None), "language_model", None)
     if language is not None:
-        layers = language.layers
-    for layer in layers:
+        return language.layers
+    return layers
+
+
+def _hf_qwen3_5_modeling_module():
+    """The HF module whose globals the GatedDeltaNet forward resolves."""
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+
+    return modeling_qwen3_5
+
+
+def _pin_hf_gdn_to_torch(model: torch.nn.Module) -> None:
+    """Force HF GatedDeltaNet onto the torch path our eager kernels match.
+
+    transformers 5.22+ resolves `chunk_gated_delta_rule` to FLA when `fla` is
+    installed, where 5.16 silently kept the torch implementation. FLA rounds
+    differently, so comparing against it is not a parity test of VeOmni's eager
+    math. `Qwen3_5GatedDeltaNet.forward` looks the name up in its module globals
+    on each call, so the undecorated implementation has to be written back
+    there — assigning the decorated function to the instance (as this helper
+    used to) leaves the FLA dispatch in place and pins nothing.
+    """
+    pin_hf_gdn_module_globals(_hf_qwen3_5_modeling_module())
+
+    for layer in _hf_decoder_layers(model):
         gdn = getattr(layer, "linear_attn", None)
         if gdn is None:
             continue
         gdn.causal_conv1d_fn = None
-        gdn.chunk_gated_delta_rule = torch_chunk_gated_delta_rule
         if not isinstance(gdn.norm, Qwen3_5RMSNormGated):
             device = gdn.out_proj.weight.device
             replacement = Qwen3_5RMSNormGated(gdn.head_v_dim, eps=gdn.layer_norm_epsilon).to(device)
@@ -130,7 +144,6 @@ def test_qwen3_5_eager_matches_hf_full_attention():
     )
 
 
-@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_linear_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention"])
@@ -145,11 +158,14 @@ def test_qwen3_5_eager_matches_hf_linear_attention():
         ours,
         input_ids=input_ids,
         ours_fwd_kwargs={"cu_seq_lens_q": _empty_cu_seq_lens()},
-        logits_equal=True,
+        # GDN is not bitwise: the eager chunked recurrence reassociates the
+        # same products HF's torch reference computes, so the result lands
+        # within ~1e-7 rather than exactly. Full-attention layers above are
+        # bitwise; this drops to the documented 1e-6 close bound.
+        logits_equal=False,
     )
 
 
-@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_mixed_attention():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
@@ -165,11 +181,12 @@ def test_qwen3_5_eager_matches_hf_mixed_attention():
         ours,
         input_ids=input_ids,
         ours_fwd_kwargs={"cu_seq_lens_q": _empty_cu_seq_lens()},
-        logits_equal=True,
+        # Mixed GDN + full attention: same ~1e-7 reassociation as the GDN-only
+        # case, so this is a close-bound compare, not a bitwise one.
+        logits_equal=False,
     )
 
 
-@pytest.mark.skipif(HF_GDN_NEEDS_ACCELERATOR, reason=HF_GDN_SKIP_REASON)
 def test_qwen3_5_eager_matches_hf_image_and_text():
     torch.manual_seed(0)
     config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
@@ -182,7 +199,7 @@ def test_qwen3_5_eager_matches_hf_image_and_text():
     ids = image.pop("input_ids")
     labels = image.pop("labels")
     _pin_hf_gdn_to_torch(hf)
-    # Vision masked_scatter ULP (~2e-7); text/GDN paths above are bitwise.
+    # Vision masked_scatter ULP (~2e-7), and the GDN layers are not bitwise either.
     assert_eager_matches_hf(
         hf,
         ours,

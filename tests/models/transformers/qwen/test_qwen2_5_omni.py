@@ -298,3 +298,22 @@ def test_qwen2_5_omni_processor_interleaves_video_and_audio():
     assert processor.audio_token in sample
     assert sample.count(processor.video_token) == int(grid.prod()) // (processor.video_processor.merge_size**2)
     assert sample.count(processor.audio_token) == 4
+
+
+def test_qwen2_5_omni_hf_export_keeps_every_released_key():
+    """A released (pre-5.23) index must survive a full HF export.
+
+    `save_hf_safetensor` filters the resolved index against the live
+    `state_dict` and only logs what it drops, so a missing export-side rename
+    writes a near-empty checkpoint and reports success. Count tensors on disk.
+    """
+    from tests.models.tiny_configs import tiny_qwen2_5_omni_config
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_exports_completely
+    from veomni.models.transformers.qwen2_5_omni import register_qwen2_5_omni_modeling
+
+    cls = register_qwen2_5_omni_modeling("Qwen2_5OmniForConditionalGeneration")
+    config = tiny_qwen2_5_omni_config()
+    config._set_ops_implementation(None)
+    model = cls(config).eval()
+
+    assert_released_checkpoint_exports_completely(model)

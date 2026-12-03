@@ -203,11 +203,18 @@ def test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary():
     """The offload hook must still capture what gradient checkpointing saves.
 
     transformers 5.23.0 moved ``GradientCheckpointingLayer``'s checkpoint from
-    ``__call__`` into an ``__init_subclass__`` wrapper around ``forward``. The
-    ordering this module relies on — ``saved_tensors_hooks`` outside the
-    checkpoint, so ``_NoopSaveInputs`` packs hidden_states through the offload
-    hook — must survive that move. Assert it directly on a checkpointed layer
-    instead of trusting the comment.
+    ``__call__`` into an ``__init_subclass__`` wrapper around ``forward``. Patching
+    ``__call__`` therefore still lands outside that boundary, which is what
+    ``async_offload_modules`` relies on. This test pins the two observable
+    consequences: the offload context is active around the checkpointed call (it
+    packs the layer's hidden states), and the layer really is recomputed on
+    backward.
+
+    Note what it does *not* claim: ``_NoopSaveInputs`` inside the checkpoint and
+    the leaf ``Linear`` both save the same tensor, so a packed ``(4, 8)`` alone
+    cannot tell which side of the boundary the offload context sits on. The
+    nesting itself is structural — ``__call__`` wraps ``forward``'s checkpoint
+    wrapper — and is asserted by the gradient/peak-memory test below instead.
     """
 
     class Layer(GradientCheckpointingLayer):
@@ -227,43 +234,52 @@ def test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary():
             # offload from a broken one.
             self.layers = nn.ModuleList([Layer(), Layer()])
 
-    model = Toy()
+    # The tensors must live on an accelerator: `base_check_fn` rejects CPU tensors
+    # outright, so a CPU-only model records nothing and the assertion below would
+    # fail for a reason unrelated to the checkpoint boundary.
+    device = torch.device(get_device_type())
+    model = Toy().to(device)
     apply_async_activation_offload(model, ["layers.{*}"])
     first = model.layers[0]
     first.gradient_checkpointing = True
     first._gradient_checkpointing_func = partial(checkpoint, use_reentrant=False)
     manager = first._veomni_offload_manager
 
-    # Register the replay hook before the forward: a hook added afterwards can only
-    # ever observe the backward recomputation, not the original call.
+    # Register the replay hook before the forward and keep it until *after* the
+    # backward: a hook registered later, or removed earlier, can only observe part
+    # of the sequence, and the two halves below need it alive across both.
     recompute_calls = []
     handle = first.proj.register_forward_pre_hook(lambda *_: recompute_calls.append(1))
 
-    hidden_states = torch.randn(4, 8, requires_grad=True)
+    hidden_states = torch.randn(4, 8, device=device, requires_grad=True)
     model.train()
     try:
         output = first(hidden_states)
+
+        # The offload context opened by the patched `__call__` must be live for the
+        # whole checkpointed call. A CPU-only model records nothing here regardless
+        # (`base_check_fn` rejects CPU tensors), which is why the tensors above are
+        # moved to the accelerator.
+        # `manager.items` is a WeakValueDictionary, so iterate its values.
+        packed_shapes = [tuple(swap.size) for swap in manager.items.values()]
+        assert packed_shapes, (
+            "activation offload recorded nothing during a checkpointed forward; the offload "
+            "context is no longer wrapping the checkpointed call"
+        )
+        assert (4, 8) in packed_shapes, f"the layer input (4, 8) was not offloaded; recorded={packed_shapes}"
+
+        forward_calls = len(recompute_calls)
+        assert forward_calls == 1, f"expected one forward call before backward, saw {forward_calls}"
+
+        output.sum().backward()
     finally:
         handle.remove()
 
-    # The offload context opened by the patched `__call__` packs whatever the layer
-    # saves, including the checkpoint's own input. If the checkpoint boundary had
-    # moved outside that context, nothing would be recorded here.
-    # `manager.items` is a WeakValueDictionary, so iterate its values.
-    packed_shapes = [tuple(swap.size) for swap in manager.items.values()]
-    assert packed_shapes, (
-        "activation offload recorded nothing during a checkpointed forward; the offload "
-        "context is no longer outside the gradient-checkpoint boundary"
-    )
-    assert (4, 8) in packed_shapes, f"the checkpoint input (4, 8) was not offloaded; recorded={packed_shapes}"
-
-    forward_calls = len(recompute_calls)
-    assert forward_calls == 1, f"expected one forward call before backward, saw {forward_calls}"
-
-    output.sum().backward()
     assert hidden_states.grad is not None
-    # Second half of the invariant: the block really is recomputed on backward.
-    assert len(recompute_calls) == 2, f"expected one recompute on backward, saw {len(recompute_calls) - 1}"
+    # Second half of the invariant: the block really is recomputed on backward. The
+    # hook sits on a child *inside* the checkpoint, so it sees the replay even
+    # though a hook on the checkpointed block itself would not (5.23.0 keeps module
+    # hooks outside the checkpoint on purpose).
     assert len(recompute_calls) == 2, f"expected one forward call and one recompute, saw {len(recompute_calls)}"
 
 

@@ -43,6 +43,7 @@ from tests.models.compare import (
     pin_eager_attn_implementation,
     qwen_image_inputs,
 )
+from tests.models.tiny_configs import tiny_qwen3_omni_moe_config
 from tests.models.tiny_configs import tiny_qwen3_omni_moe_thinker_config as _tiny_thinker_config
 
 
@@ -412,3 +413,46 @@ def test_qwen3_omni_moe_processor_interleaves_video_and_audio():
     assert processor.audio_token in sample
     assert sample.count(processor.video_token) == int(grid.prod()) // (processor.video_processor.merge_size**2)
     assert sample.count(processor.audio_token) == 4
+
+
+def test_qwen3_omni_moe_hf_export_keeps_every_released_key():
+    """A released (pre-5.23) index must survive a full HF export.
+
+    `save_hf_safetensor` resolves the index mapping through the model's
+    `_convert_fqn_to_index_mapping` and then filters it against the live
+    `state_dict`, logging — never raising — whatever it drops. Without the
+    export-side rename the whole flat spelling is dropped and the checkpoint is
+    written with a single tensor. This test counts tensors on disk, because the
+    failure is silent in every other signal.
+    """
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_exports_completely
+    from veomni.models.transformers.qwen3_omni_moe import register_qwen3_omni_moe_modeling
+
+    cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+    config = tiny_qwen3_omni_moe_config()
+    config._set_ops_implementation(None)
+    model = cls(config).eval()
+
+    assert_released_checkpoint_exports_completely(model)
+
+
+def test_qwen3_omni_moe_processor_prefers_top_level_video_timing_kwarg():
+    """Top-level beats the legacy `videos_kwargs` location, which beats the class default.
+
+    transformers 5.23.0 deprecated the per-modality home for these two and reads
+    them from the top level, but keeps `videos_kwargs` working until 5.29. The
+    modeling side reads `config.position_id_per_seconds`, so falling back to the
+    wrong literal (13 vs 25, depending on the family) desynchronises video
+    position ids from the RoPE without failing anything.
+    """
+    processor = _stub_qwen3_omni_moe_processor()
+    kwargs_cls = type(processor).valid_processor_kwargs
+
+    def merged(**kwargs):
+        return processor._merge_kwargs(kwargs_cls, tokenizer_init_kwargs={}, **kwargs)
+
+    assert merged()["position_id_per_seconds"] == 13.0
+    assert merged(position_id_per_seconds=20)["position_id_per_seconds"] == 20
+    legacy = merged(videos_kwargs={"position_id_per_seconds": 20})
+    assert legacy["videos_kwargs"]["position_id_per_seconds"] == 20
+    assert merged()["seconds_per_chunk"] == 2.0
