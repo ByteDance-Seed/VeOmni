@@ -46,6 +46,7 @@ from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config,
 from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
 from veomni.data import build_data_transform, build_dataloader, build_dataset
+from veomni.data.multimodal.dit.data_transform import resize_qwen_image21_training_image
 from veomni.distributed import parallel_state
 from veomni.models import build_foundation_model, save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition import modeling_qwen_image21_condition
@@ -379,10 +380,71 @@ def test_condition_rng_resume_requires_same_sp_group_size(snapshot):
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_legacy_condition_config_has_no_recipe_selector(tmp_path):
+    (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
     config = QwenImage21ConditionModelConfig.from_pretrained(tmp_path, training_recipe="diffsynth")
     assert "training_recipe" not in config.to_dict()
     with pytest.raises(ValueError, match="Remove training_recipe"):
         QwenImage21ConditionModelConfig.from_pretrained(tmp_path, training_recipe="diffusers")
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_condition_config_loader_validates_final_values(tmp_path):
+    (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
+    load = QwenImage21ConditionModelConfig.from_pretrained
+    for key, value in (
+        ("num_train_timesteps", 1),
+        ("max_sequence_length", 0),
+        ("vae_dtype", "bad"),
+        ("text_encoder_dtype", "bad"),
+    ):
+        with pytest.raises(ValueError, match=key):
+            load(tmp_path, **{key: value})
+    config_path = tmp_path / "config.json"
+    config_path.write_text('{"num_train_timesteps": 1}', encoding="utf-8")
+    assert load(tmp_path, num_train_timesteps=16).num_train_timesteps == 16
+    config_path.write_text('{"height":', encoding="utf-8")
+    with pytest.raises(OSError, match="valid JSON"):
+        load(tmp_path)
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_condition_config_loads_cached_pipeline_without_root_config(tmp_path):
+    revision = "a" * 40
+    repo = tmp_path / "models--test--qwen-image21"
+    snapshot = repo / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    (snapshot / "model_index.json").write_text("{}", encoding="utf-8")
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(revision, encoding="utf-8")
+    config = QwenImage21ConditionModelConfig.from_pretrained(
+        "test/qwen-image21", cache_dir=tmp_path, local_files_only=True
+    )
+    assert config._commit_hash == revision
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_qwen_image21_data_options_keep_the_target(tmp_path):
+    transform = build_data_transform("qwen_image21_online")
+    target = str(tmp_path / "target.png")
+    Image.new("RGBA", (32, 32), (1, 2, 3, 4)).save(target)
+    row = {"prompt": "a square", "image": target}
+    sample = transform(row, source_name="Qwen-Image-2.1", use_audio_in_video=False, max_image_nums=1)[0]
+    assert sample["images"][0].getpixel((0, 0)) == (1, 2, 3, 4)
+    with pytest.raises(NotImplementedError, match="Audio"):
+        transform(row, source_name="Qwen-Image-2.1", use_audio_in_video=True)
+    with pytest.raises(ValueError, match="max_image_nums=0"):
+        transform(row, source_name="Qwen-Image-2.1", max_image_nums=0)
+    with pytest.raises(ValueError, match="3 images"):
+        transform({**row, "edit_images": [target, target]}, source_name="Qwen-Image-2.1-Edit", max_image_nums=2)
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_fixed_crop_rejects_excessive_intermediate(monkeypatch):
+    from torchvision.transforms import functional as TF
+
+    monkeypatch.setattr(TF, "resize", lambda *args, **kwargs: pytest.fail("attempted oversized resize"))
+    with pytest.raises(ValueError, match="too large"):
+        resize_qwen_image21_training_image(Image.new("RGBA", (32000, 32)), height=1024, width=1024)
 
 
 class _Runtime:
@@ -588,9 +650,14 @@ def test_overflow_prompt_preserves_image_slots_and_assistant_suffix(snapshot, mo
     assert int(image_mask.sum()) == int(image_slots.sum()) == len(references)
     assert trimmed_mask[image_slots].all()
     assert trimmed_mask[:, : model._system_tokens].all()
-    assert trimmed_mask[:, -model._tail_tokens :].all()
+    tail_tokens = len(model.processor.tokenizer.encode(modeling_qwen_image21_condition._PROMPT_TAIL))
+    assert trimmed_mask[:, -tail_tokens:].all()
     assert int(trimmed_mask.sum()) < int(full_mask.sum())
     assert embeddings.shape[1] - int(image_mask.sum()) == 64 - 1 - sum(max(h, w) for _, h, w in shapes)
+
+    monkeypatch.setattr(modeling_qwen_image21_condition, "_MAX_TEXT_POSITIONS", 4)
+    with pytest.raises(ValueError, match="fixed prompt tokens"):
+        model._encode_prompt(prompt, references, shapes)
 
 
 def reference_schedule(steps):

@@ -63,9 +63,15 @@ def resize_qwen_image21_training_image(
             raise ValueError("Image is too small after DiffSynth's 32-pixel rounding. Set a fixed height and width.")
 
     scale = max(width / original_width, height / original_height)
+    resize_size = (round(original_height * scale), round(original_width * scale))
+    # Avoid allocating a multi-GiB RGBA intermediate just to discard it in the crop.
+    if math.prod(resize_size) > max(64 * 1024**2, height * width):
+        raise ValueError(
+            f"Qwen-Image 2.1 resize to {resize_size} is too large for the requested {(height, width)} crop."
+        )
     image = TF.resize(
         image,
-        (round(original_height * scale), round(original_width * scale)),
+        resize_size,
         interpolation=TF.InterpolationMode.BILINEAR,
     )
     return TF.center_crop(image, (height, width))
@@ -96,11 +102,15 @@ def resize_qwen_image21_reference_image(
 def process_qwen_image21_online_example(example, source_name, **kwargs):
     """Load RGBA images for resizing with the condition model's training geometry."""
     inputs, outputs, images, videos = conv_preprocess(source=source_name, conversations=example, **kwargs)
-    if kwargs.get("use_audio_in_video", False):
+    if kwargs.pop("use_audio_in_video", False):
         raise NotImplementedError("Audio in video is not supported yet for dit training.")
+    limit = kwargs.get("max_image_nums")
+    if limit is not None and len(images) > limit:
+        raise ValueError(
+            f"Qwen-Image 2.1 sample needs {len(images)} images including the target; max_image_nums={limit}."
+        )
     videos, _ = fetch_videos(videos, use_audio_in_video=False, **kwargs)
     images = [load_qwen_image21_rgba(image) for image in images]
-    images = images[: kwargs.get("max_image_nums", len(images))]
     return [{"inputs": inputs, "outputs": outputs, "images": images, "videos": videos}]
 
 

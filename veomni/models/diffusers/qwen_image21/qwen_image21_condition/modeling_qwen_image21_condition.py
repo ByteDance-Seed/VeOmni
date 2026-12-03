@@ -97,7 +97,6 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             system_tokens if not system_tokens or isinstance(system_tokens[0], int) else system_tokens[0]
         )
         self._image_token_id = self.processor.tokenizer.encode("<|image_pad|>")[0]
-        self._tail_tokens = len(self.processor.tokenizer.encode(_PROMPT_TAIL))
 
     @staticmethod
     def _as_list(value, length=None):
@@ -180,7 +179,8 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         image_slots = " ".join(
             f"<image{i}><|vision_start|><|image_pad|><|vision_end|>" for i in range(1, len(references) + 1)
         )
-        text = _PROMPT_TEMPLATE.format(references=image_slots, prompt=prompt or " ")
+        prompt = prompt or " "
+        text = _PROMPT_TEMPLATE.format(references=image_slots, prompt=prompt)
         processor_kwargs = {"text": [text], "padding": True, "return_tensors": "pt"}
         if references:
             rgb_references = []
@@ -204,10 +204,24 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         text_mask = model_inputs.attention_mask[0].bool() & model_inputs.input_ids[0].ne(self._image_token_id)
         overflow = int(text_mask.sum()) - text_budget
         if overflow > 0:
-            # Mask prompt tokens before the encoder while keeping the assistant suffix and image slots.
+            # The processor expands image-pad tokens. All other tokens keep their tokenizer order.
+            tokens = self.processor.tokenizer(text, return_offsets_mapping=True)
+            prompt_end = len(text) - len(_PROMPT_TAIL)
+            prompt_start = prompt_end - len(prompt)
+            within_prompt = [
+                prompt_start <= start < end <= prompt_end
+                for token, (start, end) in zip(tokens.input_ids, tokens.offset_mapping, strict=True)
+                if token != self._image_token_id
+            ]
             text_positions = text_mask.nonzero(as_tuple=True)[0]
-            end = text_positions.numel() - self._tail_tokens
-            model_inputs.attention_mask[0, text_positions[end - overflow : end]] = 0
+            if sum(within_prompt) < overflow:
+                raise ValueError(
+                    "Qwen-Image 2.1 reference grids and fixed prompt tokens exceed the RoPE position budget."
+                )
+            prompt_positions = text_positions[
+                torch.tensor(within_prompt, dtype=torch.bool, device=text_positions.device)
+            ]
+            model_inputs.attention_mask[0, prompt_positions[-overflow:]] = 0
 
         encoder_inputs = {"input_ids": model_inputs.input_ids, "attention_mask": model_inputs.attention_mask}
         if references:

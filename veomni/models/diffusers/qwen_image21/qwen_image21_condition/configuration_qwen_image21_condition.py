@@ -1,3 +1,8 @@
+from pathlib import Path
+
+from transformers.utils import cached_file
+from transformers.utils.hub import extract_commit_hash
+
 from veomni.models.configuration_base import VeOmniPretrainedConfig
 
 
@@ -60,17 +65,41 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
     @classmethod
     def from_dict(cls, config_dict, **kwargs):
         config_dict = dict(config_dict)
-        for key in ("training_recipe", "scheduler_subfolder", "image_resize_mode", "height", "width", "max_pixels"):
+        for key in (
+            "training_recipe",
+            "scheduler_subfolder",
+            "image_resize_mode",
+            "height",
+            "width",
+            "max_pixels",
+            "num_train_timesteps",
+            "text_encoder_dtype",
+            "vae_dtype",
+            "max_sequence_length",
+        ):
             if key in kwargs:
                 config_dict[key] = kwargs.pop(key)
         return super().from_dict(config_dict, **kwargs)
 
     @classmethod
     def get_config_dict(cls, pretrained_model_name_or_path, **kwargs):
-        # A Diffusers repository root has model_index.json instead of config.json.
-        try:
+        hub_options = {
+            k: kwargs[k] for k in ("revision", "token", "cache_dir", "local_files_only", "subfolder") if k in kwargs
+        }
+        probe = dict(
+            hub_options, _raise_exceptions_for_missing_entries=False, _raise_exceptions_for_connection_errors=False
+        )
+        if Path(pretrained_model_name_or_path).is_file() or cached_file(
+            pretrained_model_name_or_path, "config.json", **probe
+        ):
             config, kwargs = super().get_config_dict(pretrained_model_name_or_path, **kwargs)
-        except OSError:
-            config = {}
+        else:
+            # A pipeline root or a metadata-only condition snapshot can omit the root config.json.
+            marker = cached_file(pretrained_model_name_or_path, "model_index.json", **probe)
+            if marker is None:
+                marker = cached_file(
+                    pretrained_model_name_or_path, f"{kwargs.get('vae_subfolder', 'vae')}/config.json", **hub_options
+                )
+            config = {"_commit_hash": extract_commit_hash(marker, None)}
         config["base_model_path"] = str(pretrained_model_name_or_path)
         return config, kwargs

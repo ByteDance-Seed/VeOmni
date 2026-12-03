@@ -77,8 +77,11 @@ pixels (256 x 256 for a square), so small targets can have larger reference grid
 If the processor changes the reference token count after resizing, adjust the
 reference aspect ratio or target resolution so the Qwen3-VL slots match the VAE.
 The VAE receives RGBA, and Qwen3-VL receives references composited over white.
-The prompt encoder masks excess text before the forward pass, preserves the
-image slots and assistant suffix, and reads the last layer before final normalization.
+The prompt encoder masks excess user text before the forward pass and reads the
+last layer before final normalization. It keeps the system and role tokens, the
+reference labels and image slots, and the assistant suffix. A sample whose fixed
+tokens already exceed the rotary position budget raises an error. If you set
+`data.mm_configs.max_image_nums`, count every reference plus the target image.
 
 ## Online fine-tuning
 
@@ -179,7 +182,10 @@ Only load caches you produced or trust because the format serializes tensors wit
 - Fixed height and width must be positive multiples of 32. With both unset,
   each image keeps its aspect ratio up to resizing to fit `max_pixels` and
   rounding down to multiples of 32. Use fixed dimensions when an image would
-  round down to a zero-width or zero-height crop. One latent token covers 16 x 16
+  round down to a zero-width or zero-height crop. With a fixed crop, an extreme
+  aspect ratio can require a much larger intermediate image. The loader rejects
+  an intermediate larger than both 64 Mi pixels and the requested crop before
+  allocating it. One latent token covers 16 x 16
   pixels: a 512 x 512 target contributes 1,024 tokens, in addition to prompt and
   reference-image tokens. VAE latent width is 64; DiT hidden width is 4,096.
 - `max_sequence_length` in the condition config is an optional encoded-prompt
