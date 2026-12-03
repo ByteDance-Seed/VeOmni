@@ -22,9 +22,15 @@ gradient-checkpointing boundary. Read the "5.23.0" section first.
 The hub bound is narrower than transformers' own `>=1.31.0,<3.0` and is a
 reproducibility choice, not a compatibility fix: hub 2.x works, it simply pulls
 `httpx2` (the supported successor to `httpx`) and was not what this pin was
-validated against. **pip-based Docker images bypass `uv.lock`**, so each of them
-pins the hub bound explicitly; `grep -rn "huggingface-hub>=1.31.0,<2.0" docker/`
-must match the transformers pin count.
+validated against. **pip-based Docker images bypass `uv.lock`**, so each of the
+11 images that install transformers pins the hub bound explicitly. Compare the
+two by file count, not by line count — three Ascend Dockerfiles also name the pin
+in a comment:
+
+```bash
+grep -rln "transformers==5.24.1" docker/ | wc -l              # 11
+grep -rln "huggingface-hub>=1.31.0,<2.0" docker/ | wc -l      # 11
+```
 
 ## Version landmarks
 

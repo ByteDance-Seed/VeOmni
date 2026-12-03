@@ -93,7 +93,9 @@ class Qwen2_5OmniProcessor(_Qwen2_5OmniProcessor):
         # ids from the RoPE, since the modeling side reads the config value.
         videos_kwargs = output_kwargs["videos_kwargs"]
         seconds_per_chunk = videos_kwargs.pop("seconds_per_chunk", output_kwargs["seconds_per_chunk"])
-        position_id_per_seconds = videos_kwargs.pop("position_id_per_seconds", output_kwargs["position_id_per_seconds"])
+        position_id_per_seconds = videos_kwargs.pop(
+            "position_id_per_seconds", output_kwargs["position_id_per_seconds"]
+        )
         # --- Patch.2 ---
         _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video", None)
         # --- Patch.2 ---

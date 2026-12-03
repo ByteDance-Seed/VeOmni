@@ -112,7 +112,9 @@ fix. **Every pip-based image must pin it explicitly** — those images bypass
 `uv.lock`, so without the pin pip resolves hub 2.x and drifts from the lockfile:
 
 ```bash
-grep -rn "huggingface-hub>=1.31.0,<2.0" docker/   # must match the transformers pin count
+# Count files, not lines: some Dockerfiles also name the pin in a comment.
+grep -rln "transformers==5.24.1" docker/ | wc -l              # 11
+grep -rln "huggingface-hub>=1.31.0,<2.0" docker/ | wc -l      # 11
 ```
 
 ## torch Source Pinning

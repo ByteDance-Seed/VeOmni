@@ -532,9 +532,9 @@ class KimiDynamicCache(Cache):
         the given layer at `layer_idx`.
         The masks are then prepared according to the given lengths (kv_length, kv_offset) and patterns for each layer.
         """
-        # Modification (round-6 review): the 5.16.1 mask builder passes the
-        # query length as a Python int; the vendored Tensor spelling predates
-        # it and raised AttributeError on the int.
+        # The mask builder passes the query length as a Python int. A vendored
+        # re-implementation that expects a Tensor here raises AttributeError on
+        # it, so this override keeps the plain arithmetic.
         kv_offset = 0
         past_seen_tokens = self.get_seq_length(layer_idx)
         kv_length = query_length + past_seen_tokens
