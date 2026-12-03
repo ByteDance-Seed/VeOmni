@@ -102,7 +102,7 @@ def _hf_qwen3_5_modeling_module():
     return modeling_qwen3_5
 
 
-def _pin_hf_gdn_to_torch(model: torch.nn.Module) -> None:
+def _pin_hf_gdn_to_torch(model: torch.nn.Module, monkeypatch) -> None:
     """Force HF GatedDeltaNet onto the torch path our eager kernels match.
 
     transformers 5.22+ resolves `chunk_gated_delta_rule` to FLA when `fla` is
@@ -113,7 +113,7 @@ def _pin_hf_gdn_to_torch(model: torch.nn.Module) -> None:
     there — assigning the decorated function to the instance (as this helper
     used to) leaves the FLA dispatch in place and pins nothing.
     """
-    pin_hf_gdn_module_globals(_hf_qwen3_5_modeling_module())
+    pin_hf_gdn_module_globals(_hf_qwen3_5_modeling_module(), monkeypatch)
 
     for layer in _hf_decoder_layers(model):
         gdn = getattr(layer, "linear_attn", None)
@@ -144,14 +144,14 @@ def test_qwen3_5_eager_matches_hf_full_attention():
     )
 
 
-def test_qwen3_5_eager_matches_hf_linear_attention():
+def test_qwen3_5_eager_matches_hf_linear_attention(monkeypatch):
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention"])
     hf = HFQwen3_5ForCausalLM(config)
     ours = _build_causal(config)
     ours.load_state_dict(hf.state_dict())
 
-    _pin_hf_gdn_to_torch(hf)
+    _pin_hf_gdn_to_torch(hf, monkeypatch)
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
     assert_eager_matches_hf(
         hf,
@@ -166,7 +166,7 @@ def test_qwen3_5_eager_matches_hf_linear_attention():
     )
 
 
-def test_qwen3_5_eager_matches_hf_mixed_attention():
+def test_qwen3_5_eager_matches_hf_mixed_attention(monkeypatch):
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
     hf = HFQwen3_5ForCausalLM(config)
@@ -174,7 +174,7 @@ def test_qwen3_5_eager_matches_hf_mixed_attention():
     assert ours.model.layers[0].input_layernorm.veomni_rms_norm.variant == "offset"
     ours.load_state_dict(hf.state_dict())
 
-    _pin_hf_gdn_to_torch(hf)
+    _pin_hf_gdn_to_torch(hf, monkeypatch)
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
     assert_eager_matches_hf(
         hf,
@@ -187,7 +187,7 @@ def test_qwen3_5_eager_matches_hf_mixed_attention():
     )
 
 
-def test_qwen3_5_eager_matches_hf_image_and_text():
+def test_qwen3_5_eager_matches_hf_image_and_text(monkeypatch):
     torch.manual_seed(0)
     config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention", "full_attention"])
     hf = HFQwen3_5ForConditionalGeneration(config)
@@ -198,7 +198,7 @@ def test_qwen3_5_eager_matches_hf_image_and_text():
     image = qwen_image_inputs(config, input_ids)
     ids = image.pop("input_ids")
     labels = image.pop("labels")
-    _pin_hf_gdn_to_torch(hf)
+    _pin_hf_gdn_to_torch(hf, monkeypatch)
     # Vision masked_scatter ULP (~2e-7), and the GDN layers are not bitwise either.
     assert_eager_matches_hf(
         hf,

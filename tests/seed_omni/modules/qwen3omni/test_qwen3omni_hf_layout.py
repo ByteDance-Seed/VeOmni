@@ -151,3 +151,45 @@ def test_layout_config_defaults_and_codec_mimi_guard():
 
     # Thinker state collection stays off by default and is opted into by graph configs.
     assert QWEN3OMNI_HF_LAYOUT.modules[LLM].build_config(upstream).collect_thinker_states is False
+
+
+@pytest.mark.parametrize("spelling", ("current", "pre_5_23"))
+def test_layout_exports_back_to_both_source_spellings(spelling):
+    """`save_hf_source_checkpoint` must write either spelling the source used.
+
+    transformers 5.23.0 inserted the `*ThinkerModel` hop, so a checkpoint may
+    spell the towers and backbone `thinker.audio_tower.*` / `thinker.model.*`
+    (pre-5.23) or `thinker.model.audio_tower.*` / `thinker.model.language_model.*`
+    (5.23+). The layout lists both so `route` accepts either, but that means one
+    module prefix has several source spellings.
+
+    `source_key` is the reverse direction, used when exporting a trained model
+    back to the source layout. It has to pick the spelling the source file
+    actually contains; taking the first listed name made every export emit the
+    new spelling, which a pre-5.23 source does not have, and
+    `save_hf_source_checkpoint` then refused the whole module as unmappable.
+    """
+    layout = QWEN3OMNI_HF_LAYOUT
+    module_keys = {
+        AUDIO: "audio_tower.conv2d1.weight",
+        VISION: "visual.blocks.0.attn.qkv.weight",
+        TEXT_ENCODER: "embed_tokens.weight",
+        LLM: "language_model.norm.weight",
+    }
+
+    source_keys = {layout.source_key(module, key) for module, key in module_keys.items()}
+    if spelling == "pre_5_23":
+        source_keys = {
+            key.replace("thinker.model.language_model.", "thinker.model.")
+            .replace("thinker.model.audio_tower.", "thinker.audio_tower.")
+            .replace("thinker.model.visual.", "thinker.visual.")
+            for key in source_keys
+        }
+
+    for module, key in module_keys.items():
+        resolved = layout.source_key(module, key, source_keys)
+        assert resolved in source_keys, (
+            f"{module}/{key} exported to {resolved!r}, which this checkpoint does not contain; "
+            f"available: {sorted(source_keys)}"
+        )
+        assert resolved in source_keys and layout.route(resolved) == (module, key)

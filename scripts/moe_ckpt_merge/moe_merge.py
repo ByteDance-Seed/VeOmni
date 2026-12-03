@@ -41,7 +41,7 @@ class StateDictIterator:
 
 @dataclass
 class MoEGroup:
-    prefix: str  # e.g. "model.layers", "thinker.model.layers", "talker.model.layers"
+    prefix: str  # e.g. "model.layers", "thinker.model.language_model.layers", "talker.model.layers"
     num_hidden_layers: int
     num_experts: int
     moe_layer_start_idx: int = 0

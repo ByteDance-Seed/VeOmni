@@ -78,7 +78,7 @@ def torch_gdn_reference():
     return reference
 
 
-def pin_hf_gdn_module_globals(modeling_module) -> None:
+def pin_hf_gdn_module_globals(modeling_module, monkeypatch) -> None:
     """Point an HF modeling module's kernel globals at their torch implementations.
 
     The layer's ``forward`` reads these names from module globals on every call,
@@ -86,13 +86,17 @@ def pin_hf_gdn_module_globals(modeling_module) -> None:
     a *layer instance* does nothing — the call site never resolves them through
     ``self`` — which is how a "pin to torch" helper can silently keep calling
     FLA.
+
+    Restoration is done through ``monkeypatch``, not by hand: the FLA binding is an
+    import-time property of the environment, and leaving the pin in place for the
+    rest of the process would make a later test that means to exercise the FLA
+    path silently run torch instead.
     """
-    modeling_module.torch_chunk_gated_delta_rule = torch_gdn_reference()
+    monkeypatch.setattr(modeling_module, "torch_chunk_gated_delta_rule", torch_gdn_reference())
     for name in ("causal_conv1d_fn", "causal_conv1d_update"):
-        current = getattr(modeling_module, name, None)
-        torch_impl = getattr(current, "__wrapped__", None)
+        torch_impl = getattr(getattr(modeling_module, name, None), "__wrapped__", None)
         if torch_impl is not None:
-            setattr(modeling_module, name, torch_impl)
+            monkeypatch.setattr(modeling_module, name, torch_impl)
 
 
 HF_GDN_BOUND_TO_FLA = hf_gdn_bound_to_fla()

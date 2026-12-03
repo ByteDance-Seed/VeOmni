@@ -113,6 +113,7 @@ checkpointed module. Two files were affected (`test_minimax_h3_packing.py` and
 `test_minimax_h3_image.py`, four hooks in total). The fix is to hook a module
 *inside* the block — MiniMax H3 uses `blocks[i].adaln_proj` — which still sees
 the replay.
+
 ## 5.23.0: output classes and thinker module trees
 
 ### Deleted `*CausalLMOutputWithPast` classes

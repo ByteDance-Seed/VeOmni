@@ -152,9 +152,10 @@ The `output_dir` becomes `model.model_path` in `base.yaml`.
 | `qwen3omni_talker` | `talker.*` |
 | `qwen3omni_codec` | `code2wav.*` (encoder half from Mimi) |
 
-The layout also accepts the pre-5.24 flat spelling (`thinker.audio_tower.*`,
+The layout also accepts the pre-5.23 flat spelling (`thinker.audio_tower.*`,
 `thinker.visual.*`, `thinker.model.embed_tokens.*`, `thinker.model.layers.*`) so
-checkpoints written before transformers 5.23.0 still split.
+checkpoints written before transformers 5.23.0 still split, and exports pick
+whichever spelling the source checkpoint actually contains.
 
 A source key belongs to the module whose prefix is the **longest** match, which
 is what keeps `embed_tokens` out of the backbone without an ordering rule.
