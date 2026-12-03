@@ -76,6 +76,7 @@ examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
 examples/minimax_h3.md
 examples/minimax_h3_smoke_test.md
+examples/minimax_m3_vl.md
 examples/minimax_h3_image.md
 examples/hunyuanvideo15.md
 examples/wan2.1.md
@@ -95,11 +96,13 @@ examples/llada.md
 key_features/model_loader.md
 key_features/preprocessor_registry.md
 key_features/ep_fsdp2.md
+key_features/hyper_parallel.md
 key_features/extra_parallel.md
 key_features/sharded_embedding.md
 key_features/ulysses.md
 key_features/lora.md
 key_features/activation_offload.md
+key_features/torch_compile.md
 key_features/moe_router_monitor.md
 key_features/channel_loss.md
 key_features/dcp_async_save.md
@@ -121,6 +124,7 @@ seed_omni/distributed/per_module_parallelism.md
 seed_omni/distributed/sequence_parallel.md
 seed_omni/mixins/module_preprocessor.md
 seed_omni/mixins/metric_meter.md
+seed_omni/mixins/loss_tokens.md
 seed_omni/mixins/offline_encoding.md
 seed_omni/mixins/configure_optimizer.md
 seed_omni/mixins/module_rng_state.md
@@ -134,8 +138,10 @@ seed_omni/models/cosmos3.md
 seed_omni/models/janus.md
 seed_omni/models/qwen3.md
 seed_omni/models/qwen3_moe.md
+seed_omni/models/qwen3omni.md
 seed_omni/models/qwen3vl.md
 seed_omni/models/bagel.md
+seed_omni/models/deepseek_v41_flash.md
 ```
 
 ```{toctree}

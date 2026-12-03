@@ -50,6 +50,7 @@ _STANDARD_IMPLS = (
     "flash_attention_4",
     "flex_attention",
     "magi_attention",
+    "veomni_eager",
     "veomni_flash_attention_2",
     "veomni_flash_attention_2_hub",
     "veomni_flash_attention_3",
@@ -173,31 +174,44 @@ def eager_attention_forward(module, query, key, value, attention_mask, **kwargs)
 
 
 class _EagerAttentionModule(torch.nn.Module):
-    """Lookup resolves ``eager_attention_forward`` from this test module."""
+    """Module defined alongside a local ``eager_attention_forward``."""
 
 
-def test_lookup_eager_uses_module_local_forward():
+def test_lookup_eager_ignores_module_local_forward(monkeypatch):
+    """VeomniOp attention always dispatches ``eager`` to ``veomni_eager``, ignoring local functions."""
+    captured = {}
+
+    def replacement(module, query, key, value, attention_mask, **kwargs):
+        captured.update(module=module, query=query, kwargs=kwargs)
+        return query.transpose(1, 2) + 2, "veomni-eager"
+
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, "veomni_eager", replacement)
     module = _EagerAttentionModule()
     query = torch.randn(2, 4, 3, 8)
     output, metadata = lookup("eager")(module, query, query, query, None, dropout=0.0, scaling=0.5)
-    torch.testing.assert_close(output, query.transpose(1, 2))
-    assert metadata == "eager-local"
+    assert captured["module"] is module
+    assert captured["kwargs"]["skip_ulysses"] is True
+    torch.testing.assert_close(output, query.transpose(1, 2) + 2)
+    assert metadata == "veomni-eager"
 
     op = VeomniOp("attention", "standard", "eager")
     op_output, op_metadata = op(module, query, query, query, None, dropout=0.0, scaling=0.5)
-    torch.testing.assert_close(op_output, query.transpose(1, 2))
-    assert op_metadata == "eager-local"
+    torch.testing.assert_close(op_output, query.transpose(1, 2) + 2)
+    assert op_metadata == "veomni-eager"
 
 
-@pytest.mark.parametrize("impl", ("veomni_sdpa", "eager"))
-def test_lookup_dispatches_through_hf_dict(monkeypatch, impl):
+@pytest.mark.parametrize(
+    ("impl", "target_interface"),
+    (("veomni_sdpa", "veomni_sdpa"), ("veomni_eager", "veomni_eager"), ("eager", "veomni_eager")),
+)
+def test_lookup_dispatches_through_hf_dict(monkeypatch, impl, target_interface):
     captured = {}
 
     def replacement(module, query, key, value, attention_mask, **kwargs):
         captured.update(module=module, query=query, kwargs=kwargs)
         return query.transpose(1, 2) + 1, "attention-metadata"
 
-    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, "veomni_sdpa", replacement)
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, target_interface, replacement)
     module = SimpleNamespace(is_causal=True)
     query = torch.randn(2, 4, 3, 8)
     output, metadata = lookup(impl)(module, query, query, query, None, dropout=0.0, scaling=0.5)
@@ -265,6 +279,38 @@ def test_ulysses_helpers_reject_nondivisible_key_value_heads():
         ulysses_backend.prepare_ulysses_qkv(query, key, value, group=object(), ulysses_size=4)
 
 
+@pytest.mark.parametrize(("key_value_head_count", "ulysses_size"), [(1, 4), (2, 4), (4, 2), (4, 4)])
+def test_kv_head_exchange_keeps_per_kv_group_tensors_aligned_with_key(monkeypatch, key_value_head_count, ulysses_size):
+    """A per-KV-group tensor exchanged on its own lands on the same KV group as K on every rank."""
+    query_head_count = 8
+    for rank in range(ulysses_size):
+
+        def fake_gather_seq(tensor, *, seq_dim, head_dim, group, rank=rank):
+            local_heads = tensor.shape[head_dim] // ulysses_size
+            return tensor.narrow(head_dim, rank * local_heads, local_heads)
+
+        monkeypatch.setattr(ulysses_backend, "gather_seq_scatter_heads", fake_gather_seq)
+        query = torch.randn(1, 5, query_head_count, 8)
+        # Encode each head's global KV-group id so alignment is checkable after the exchange.
+        key = torch.arange(key_value_head_count, dtype=torch.float32).view(1, 1, -1, 1).expand(1, 5, -1, 8)
+        per_group = key.clone()
+
+        local_query, local_key, _, _ = ulysses_backend.prepare_ulysses_qkv(
+            query, key, key, group=object(), ulysses_size=ulysses_size
+        )
+        local_per_group = ulysses_backend.gather_seq_scatter_kv_heads(
+            per_group, group=object(), ulysses_size=ulysses_size
+        )
+
+        torch.testing.assert_close(local_per_group, local_key)
+        # The rank's contiguous query heads map onto exactly the KV groups it received.
+        local_query_heads = torch.arange(rank * local_query.shape[2], (rank + 1) * local_query.shape[2])
+        query_groups = local_query_heads // (query_head_count // key_value_head_count)
+        local_groups = local_key[0, 0, :, 0].long()
+        n_rep = local_query.shape[2] // local_key.shape[2]
+        torch.testing.assert_close(local_groups.repeat_interleave(n_rep), query_groups)
+
+
 def test_ulysses_head_auxiliary_slices_global_vector_by_rank(monkeypatch):
     monkeypatch.setattr(ulysses_backend.dist, "get_rank", lambda group: 1)
     sliced = ulysses_backend.slice_ulysses_head_auxiliary(
@@ -299,8 +345,8 @@ def test_lookup_raw_attention_rejects_active_ulysses_unless_skipped(monkeypatch,
         captured["kwargs"] = kwargs
         return q.transpose(1, 2), "ok"
 
-    if impl != "eager":
-        monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, impl, fake_forward)
+    target_interface = "veomni_eager" if impl == "eager" else impl
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, target_interface, fake_forward)
 
     output, metadata = lookup(impl)(
         module,
@@ -313,21 +359,87 @@ def test_lookup_raw_attention_rejects_active_ulysses_unless_skipped(monkeypatch,
         cu_seq_lens_k=cu_seqlens,
     )
     torch.testing.assert_close(output, query.transpose(1, 2))
-    assert metadata in ("eager-local", "ok")
-    if impl != "eager":
+    assert metadata == "ok"
+    if impl == "eager":
+        assert captured["kwargs"]["skip_ulysses"] is True
+    else:
         assert "skip_ulysses" not in captured["kwargs"]
 
-    # DeepSeek-V4's eager -> veomni_dsa_attention bridge already exchanges Q/KV before lookup("eager").
-    if impl == "eager":
-        dsa_out, dsa_meta = lookup("eager")(
-            module,
-            query,
-            query,
-            query,
-            None,
-            dsa_position_ids=torch.arange(6).unsqueeze(0),
-            cu_seq_lens_q=cu_seqlens,
-            cu_seq_lens_k=cu_seqlens,
-        )
-        torch.testing.assert_close(dsa_out, query.transpose(1, 2))
-        assert dsa_meta == "eager-local"
+
+def test_ensure_npu_host_cu_seqlens_converts_and_caches_only_for_npu(monkeypatch):
+    from veomni.ops.kernels.attention import helper as attn_helper
+
+    attn_helper._NPU_HOST_CU_SEQLENS_CACHE.clear()
+    cu = torch.tensor([0, 3, 6], dtype=torch.int32)
+    kwargs = {"cu_seq_lens_q": cu, "cu_seq_lens_k": cu}
+
+    # Non-NPU devices leave kwargs untouched.
+    attn_helper.ensure_npu_host_cu_seqlens(kwargs, "cuda")
+    assert kwargs["cu_seq_lens_q"] is cu
+    assert kwargs["cu_seq_lens_k"] is cu
+
+    # Simulate a non-CPU tensor (device.type != "cpu") on NPU to verify one-time conversion + caching.
+    class _FakeNpuTensor(torch.Tensor):
+        cpu_calls = 0
+
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+        def cpu(self) -> torch.Tensor:
+            type(self).cpu_calls += 1
+            return torch.tensor(torch.Tensor.tolist(self), dtype=self.dtype)
+
+    fake_cu = cu.clone().as_subclass(_FakeNpuTensor)
+    first_kwargs = {"cu_seq_lens_q": fake_cu, "cu_seq_lens_k": fake_cu}
+    second_kwargs = {"cu_seq_lens_q": fake_cu, "cu_seq_lens_k": fake_cu}
+
+    first_out = attn_helper.ensure_npu_host_cu_seqlens(first_kwargs, "npu")
+    second_out = attn_helper.ensure_npu_host_cu_seqlens(second_kwargs, "npu")
+
+    assert _FakeNpuTensor.cpu_calls == 1
+    assert first_kwargs["cu_seq_lens_q"] is fake_cu
+    assert isinstance(first_out["cu_seq_lens_q"], torch.Tensor)
+    assert first_out["cu_seq_lens_q"].device.type == "cpu"
+    assert second_out["cu_seq_lens_q"] is first_out["cu_seq_lens_q"]
+    torch.testing.assert_close(first_out["cu_seq_lens_q"], cu)
+
+    # In-place mutation bumps _version and invalidates the cached host copy.
+    fake_cu[1] = 4
+    third_kwargs = {"cu_seq_lens_q": fake_cu}
+    third_out = attn_helper.ensure_npu_host_cu_seqlens(third_kwargs, "npu")
+    assert _FakeNpuTensor.cpu_calls == 2
+    assert third_out["cu_seq_lens_q"].tolist() == [0, 4, 6]
+    attn_helper._NPU_HOST_CU_SEQLENS_CACHE.clear()
+
+
+def test_ensure_npu_host_cu_seqlens_copies_inference_tensors_without_version():
+    from veomni.ops.kernels.attention import helper as attn_helper
+
+    attn_helper._NPU_HOST_CU_SEQLENS_CACHE.clear()
+
+    class _FakeNpuTensor(torch.Tensor):
+        cpu_calls = 0
+
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+        def cpu(self) -> torch.Tensor:
+            type(self).cpu_calls += 1
+            return torch.tensor(torch.Tensor.tolist(self), dtype=self.dtype)
+
+    with torch.inference_mode():
+        cu = torch.tensor([0, 3, 6], dtype=torch.int32)
+    fake_cu = cu.as_subclass(_FakeNpuTensor)
+    assert fake_cu.is_inference()
+
+    # Q and K share the tensor, and the next layer sees it again.
+    first = attn_helper.ensure_npu_host_cu_seqlens({"cu_seq_lens_q": fake_cu, "cu_seq_lens_k": fake_cu}, "npu")
+    second = attn_helper.ensure_npu_host_cu_seqlens({"cu_seq_lens_q": fake_cu}, "npu")
+    assert _FakeNpuTensor.cpu_calls == 1
+    assert first["cu_seq_lens_q"].tolist() == [0, 3, 6]
+    assert first["cu_seq_lens_q"].device.type == "cpu"
+    assert first["cu_seq_lens_q"] is first["cu_seq_lens_k"]
+    assert second["cu_seq_lens_q"] is first["cu_seq_lens_q"]
+    attn_helper._NPU_HOST_CU_SEQLENS_CACHE.clear()

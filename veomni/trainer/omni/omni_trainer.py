@@ -50,8 +50,8 @@ Division of labour
 """
 
 import json
+import math
 import os
-from collections import defaultdict
 from dataclasses import asdict
 from typing import Any, Dict, List, Mapping
 
@@ -82,6 +82,7 @@ from ...utils.device import (
     is_nccl_backend,
     synchronize,
 )
+from ...utils.loss_utils import OmniLossAccumulator, scale_omni_micro_batch_loss
 from ...utils.omni_helper import OmniEnvironMeter
 from ..base import VeOmniIter, _init_process_group
 from ..callbacks import (
@@ -510,28 +511,22 @@ class OmniTrainer:
             self.LOG_SAMPLE = False
         return micro_batch
 
-    def forward_backward_step(self, micro_batch: Dict[str, Any], *, num_micro_steps: int = 1):
+    def forward_backward_step(
+        self,
+        micro_batch: Dict[str, Any],
+        *,
+        num_micro_steps: int = 1,
+        window_loss_tokens: Mapping[str, torch.Tensor] | None = None,
+    ):
         """One gradient-accumulation micro-batch over the training DAG.
 
-        ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "conversation_list"}``
-        where ``loss`` is the summed per-node ``_loss``; a single backward then
-        propagates across every FSDP2 unit. The result is dropped before the
-        backward so the item copies a root wrap's input cast made are not held through it.
-
-        Each node's loss is a mean over its own micro-batch, so the backward is
-        scaled by ``1 / num_micro_steps``: accumulated gradients are then the mean
-        over micro-batches, not a sum that grows with the accumulation count. The
-        returned loss stays unscaled for logging.
-
-        A graph whose modules already emit the step's mean -- a dLLM module
-        normalizes by the global sample count of the whole accumulation window --
-        must not be divided again, or its gradient shrinks by the accumulation
-        factor. ``TrainingModuleMixin.loss_is_step_mean`` declares that, and this
-        method honors it graph-wide: the division is skipped only when every
-        module declares it, and a graph mixing both conventions is refused rather
-        than silently mis-scaled. The per-node ``_loss`` values are summed into
-        one tensor before the backward, so there is no per-node scale left to
-        apply here.
+        ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
+        Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
+        :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`, except when every
+        loss-emitting module in the graph declares ``TrainingModuleMixin.loss_is_step_mean``
+        (e.g. dLLM modules that normalize by the global sample count of the whole
+        accumulation window), in which case the division by ``num_micro_steps`` is skipped
+        and a graph mixing both conventions raises ``RuntimeError``.
         """
         micro_batch = self.preforward(micro_batch)
 
@@ -541,15 +536,40 @@ class OmniTrainer:
 
         total_loss: torch.Tensor = result["loss"]
         loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
+        loss_tokens: Dict[str, torch.Tensor] = result.get("loss_tokens", {})
         del result
+        micro_batch.clear()
 
-        scale = 1.0 if self._graph_loss_is_step_mean() else 1.0 / num_micro_steps
+        if self._graph_loss_is_step_mean():
+            scaled_loss, token_counts = total_loss, None
+        else:
+            scaled_loss, token_counts = scale_omni_micro_batch_loss(
+                total_loss,
+                loss_dict,
+                loss_tokens,
+                loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
+                num_micro_steps=num_micro_steps,
+                window_loss_tokens=window_loss_tokens,
+            )
+
         # Backward: separate offload hook stack (may differ from forward when GC is on).
         with self.model_bwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-            (total_loss * scale).backward()
+            scaled_loss.backward()
 
         del micro_batch
-        return total_loss, loss_dict
+        return total_loss, loss_dict, token_counts
+
+    def _scale_optimizer_grads(self, scale: float) -> None:
+        """Rescale all live gradients across every module optimizer in-place."""
+        seen: set[int] = set()
+        with torch.no_grad():
+            for group in self.model.optimizer.param_groups:
+                for param in group["params"]:
+                    pid = id(param)
+                    if pid in seen or param.grad is None:
+                        continue
+                    seen.add(pid)
+                    param.grad.mul_(scale)
 
     def _graph_loss_is_step_mean(self) -> bool:
         """Whether every module in the graph already emits the step's mean loss.
@@ -642,23 +662,45 @@ class OmniTrainer:
         self._notify_modules_of_step(micro_batches)
         self.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict: Dict[str, float] = defaultdict(float)
+        loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
+        if self._graph_loss_is_step_mean() and loss_reduction == "token_mean":
+            raise ValueError(
+                "train.loss_reduction='token_mean' is incompatible with loss_is_step_mean=True modules; "
+                "use train.loss_reduction='sample_mean'."
+            )
         num_micro_steps = len(micro_batches)
+        window_loss_tokens: Dict[str, torch.Tensor] | None = None
+        if loss_reduction == "token_mean" and num_micro_steps > 1:
+            count_fn = getattr(self.model, "count_loss_tokens", None)
+            if callable(count_fn):
+                window_loss_tokens = count_fn(micro_batches)
 
+        accumulator = OmniLossAccumulator(loss_reduction=loss_reduction, num_micro_steps=num_micro_steps)
         for micro_step, micro_batch in enumerate(micro_batches):
             self.model_reshard(micro_step, num_micro_steps)
-            loss, loss_dict = self.forward_backward_step(micro_batch, num_micro_steps=num_micro_steps)
-            total_loss += loss.item() / num_micro_steps
-            for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item() / num_micro_steps
+            loss, loss_dict, token_counts = self.forward_backward_step(
+                micro_batch,
+                num_micro_steps=num_micro_steps,
+                window_loss_tokens=window_loss_tokens,
+            )
+            accumulator.update(loss, loss_dict, token_counts)
+
+        total_loss, total_loss_dict, grad_scale = accumulator.finalize()
+        if grad_scale is not None:
+            self._scale_optimizer_grads(grad_scale)
 
         grad_norm = self.model.clip_grad_norm()
-        self.model.optimizer.step()
+        if math.isfinite(float(grad_norm)):
+            self.model.optimizer.step()
+        else:
+            logger.warning_rank0(
+                f"Step {self.state.global_step}: non-finite grad_norm={grad_norm}, "
+                "skipping optimizer.step() to protect model parameters."
+            )
         self.model.lr_scheduler.step()
         self.model.optimizer.zero_grad()
 
-        self.on_step_end(loss=total_loss, loss_dict=dict(total_loss_dict), grad_norm=grad_norm)
+        self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
     def offline_cache_step(self, data_iterator: Any) -> None:
         """One encode-only step: run the training DAG without autograd and cache each conversation."""
