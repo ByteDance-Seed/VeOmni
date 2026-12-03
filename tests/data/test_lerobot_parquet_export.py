@@ -32,8 +32,9 @@ class _RobotEpisode:
                 "shape": (3, 2, 4),
                 "names": ["channel", "height", "width"],
             },
+            "observation.images.overhead": {"dtype": "image", "shape": (3, 2, 4), "names": None},
         },
-        camera_keys=["observation.images.front", "observation.images.wrist"],
+        camera_keys=["observation.images.front", "observation.images.wrist", "observation.images.overhead"],
     )
 
     def __init__(self, single_component):
@@ -54,6 +55,7 @@ class _RobotEpisode:
     def __getitem__(self, index):
         front = torch.full((3, 2, 4), index / 255, dtype=torch.float32)
         wrist = torch.full((3, 2, 4), (200 - index) / 255, dtype=torch.float32)
+        overhead = torch.full((3, 2, 4), (100 + index) / 255, dtype=torch.float32)
         state = torch.tensor([0.5, index], dtype=torch.float32)
         action = torch.tensor([-index, 0.25], dtype=torch.float32)
         if self.single_component:
@@ -72,6 +74,7 @@ class _RobotEpisode:
             "action": action,
             "observation.images.front": front,
             "observation.images.wrist": wrist,
+            "observation.images.overhead": overhead,
         }
 
 

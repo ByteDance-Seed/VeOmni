@@ -16,7 +16,8 @@ def _validate_rgb_camera(key: str, feature: dict) -> None:
     shape = feature["shape"]
     names = feature.get("names") or ()
     info = feature.get("info") or {}
-    channel_axis = 0 if names and names[0] in ("channel", "channels") else -1
+    channel_first = names[0] in ("channel", "channels") if names else len(shape) == 3 and shape[0] == 3
+    channel_axis = 0 if channel_first else -1
     is_depth = info.get("video.is_depth_map") or info.get("is_depth_map")
     if len(shape) != 3 or shape[channel_axis] != 3 or info.get("video.channels", 3) != 3 or is_depth:
         raise ValueError(
