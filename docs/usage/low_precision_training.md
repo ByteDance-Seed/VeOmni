@@ -116,9 +116,13 @@ in a row's `kwargs` for emulation. The input and output feature dimensions must
 both be multiples of 32. Token counts may be ragged or zero.
 
 Native numerical and two-GPU FSDP2 results have been verified manually on
-B200. GitHub Actions runs native tests only when a maintainer configures an
-SM100+ runner using `MXFP8_SM100_RUNNER_LABEL`. The distributed case needs
-two visible SM100+ GPUs. The regular GPU suite exercises emulated MXFP8
+B200. The GPU unit job runs on an SM89 (L20) fleet, so native MXFP8 has **no CI
+coverage** today: the native cases are selected there and skip themselves — as
+they do whenever `torchao` is absent or fewer than two SM100+ devices are
+visible — so a green run says nothing about the native path. They stay in-tree,
+next to their emulated twins, so pointing `gpu_unit_tests_v5` at an SM100+ runner
+would exercise them without a workflow change; run them by hand on such a host in
+the meantime. `pytest -rs` in that step lists each skip reason. The regular GPU suite exercises emulated MXFP8
 with ordinary FSDP2 AllGather after installing the `float8` extra.
 
 Each group of 32 elements shares an E8M0 scale. The cuBLAS MXFP8 RCEIL
