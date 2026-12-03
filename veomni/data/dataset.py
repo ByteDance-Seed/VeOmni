@@ -229,7 +229,7 @@ class ShardedIterableDataset(IterableDataset):
             pass_i = self._pass_i
             skip_in_pass = self._pass_consumed
             inner_state = resume.get("inner_state")
-            resumed_this_pass = True
+            resumed_this_pass = self._pass_consumed > 0
         else:
             index = 0
             pass_i = 0
@@ -650,8 +650,12 @@ def _clear_hf_starting_state_dict(dataset) -> None:
         seen.add(id(current))
         if isinstance(current, ShardedIterableDataset):
             current._resume_state = None
+            current._pass_i = 0
+            current._index = 0
+            current._pass_consumed = 0
             if current._active_dataset is not None:
                 _clear_hf_starting_state_dict(current._active_dataset)
+                current._active_dataset = None
         if isinstance(current, HFIterableDataset):
             if getattr(current, "_starting_state_dict", None) is not None:
                 current._starting_state_dict = None

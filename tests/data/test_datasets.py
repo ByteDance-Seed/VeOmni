@@ -1023,6 +1023,18 @@ def test_sharded_iterable_resume_hf_parquet_exact_and_cross_dir(tmp_path):
         ref_epoch1.set_epoch(1)
         assert [row["id"] for row in islice(next_epoch_stream, 5)] == [row["id"] for row in islice(ref_epoch1, 5)]
 
+        # Clearing stream state on multisource reset must drop stale active cursors before re-iterating.
+        from veomni.data.dataset import _clear_hf_starting_state_dict
+
+        _clear_hf_starting_state_dict(first_stream)
+        reset_sd = first_stream.state_dict()
+        assert reset_sd["dataset"]["pass_i"] == 0
+        assert reset_sd["dataset"]["index"] == 0
+        assert reset_sd["dataset"]["pass_consumed"] == 0
+        restarted = make_stream(dir_b, rank)
+        restarted.load_state_dict(reset_sd)
+        assert [row["id"] for row in islice(restarted, 5)] == expected[:5]
+
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_sharded_iterable_resume_plain_stream_across_repeat_tail():
@@ -1040,6 +1052,13 @@ def test_sharded_iterable_resume_plain_stream_across_repeat_tail():
         s2.load_state_dict(sd)
         suffix = list(islice(s2, 4))
         assert prefix + suffix == expected
+
+    # A zero-row checkpoint on a source shorter than dp_size must keep fresh-pass stopping rules.
+    short_fresh = ShardedIterableDataset(_ListStream([0]), dp_rank=0, dp_size=2, repeat=True)
+    zero_sd = short_fresh.state_dict()
+    short_resumed = ShardedIterableDataset(_ListStream([0]), dp_rank=0, dp_size=2, repeat=True)
+    short_resumed.load_state_dict(zero_sd)
+    assert list(short_resumed) == []
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
