@@ -294,13 +294,13 @@ class QwenImage21ResidualDownBlock(nn.Module):
             self.downsampler = None
 
     def forward(self, x):
-        x_copy = x.clone()
+        shortcut = x
         for resnet in self.resnets:
             x = resnet(x)
         if self.downsampler is not None:
             x = self.downsampler(x)
 
-        return x + self.avg_shortcut(x_copy)
+        return x + self.avg_shortcut(shortcut)
 
 
 class QwenImage21Encoder3d(nn.Module):
