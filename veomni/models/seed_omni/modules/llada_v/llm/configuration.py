@@ -12,14 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config for :class:`LladaVLlm`."""
+"""Config for :class:`LladaVLlm` and its nested :class:`LLaDAVConfig`."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .....transformers.llada_v.configuration_llada_v import LLaDAVConfig
+from huggingface_hub.dataclasses import strict
+from transformers import PreTrainedConfig, SiglipVisionConfig
+
+from ...llada.llm.configuration import LLaDAConfig
 from ...module_configuration_base import OmniModuleConfig
+
+
+_SIGLIP_SO400M_VISION = {
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "num_attention_heads": 16,
+    "num_hidden_layers": 26,
+    "image_size": 384,
+    "patch_size": 14,
+    "vision_use_head": False,
+}
+
+
+@strict
+class LLaDAVConfig(LLaDAConfig):
+    """LLaDA text config plus the SigLIP tower and ``mlp2x_gelu`` projector width."""
+
+    model_type = "llada_v"
+    sub_configs = {"vision_config": SiglipVisionConfig}
+
+    vision_config: dict | PreTrainedConfig | None = None
+    mm_hidden_size: int | None = None
+    mm_vision_select_layer: int = -1
+
+    def __post_init__(self, **kwargs):
+        if self.vision_config is None:
+            self.vision_config = SiglipVisionConfig(**_SIGLIP_SO400M_VISION)
+        elif isinstance(self.vision_config, dict):
+            self.vision_config = SiglipVisionConfig(**self.vision_config)
+        if self.mm_hidden_size is None:
+            self.mm_hidden_size = self.vision_config.hidden_size
+        super().__post_init__(**kwargs)
+
+    def validate_architecture(self):
+        super().validate_architecture()
+        if self.mm_hidden_size != self.vision_config.hidden_size:
+            raise ValueError(
+                f"`mm_hidden_size` ({self.mm_hidden_size}) must equal the vision tower width "
+                f"({self.vision_config.hidden_size}): the projector reads the tower's patch features."
+            )
+
+    @property
+    def image_seq_len(self) -> int:
+        side = self.vision_config.image_size // self.vision_config.patch_size
+        return side * (side + 1)
 
 
 class LladaVLlmConfig(OmniModuleConfig):
@@ -42,4 +90,4 @@ class LladaVLlmConfig(OmniModuleConfig):
         super().__init__(**kwargs)
 
 
-__all__ = ["LladaVLlmConfig"]
+__all__ = ["LLaDAVConfig", "LladaVLlmConfig"]

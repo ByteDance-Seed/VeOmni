@@ -29,23 +29,23 @@ from __future__ import annotations
 
 from typing import Any
 
-from ....transformers.diffusion_gemma.configuration_diffusion_gemma import DiffusionGemmaConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
-from .llm.configuration import DiffusionGemmaLlmConfig
+from .llm.configuration import DiffusionGemmaConfig, DiffusionGemmaLlmConfig
 from .text_encoder.configuration import DiffusionGemmaTextEncoderConfig
 from .vision.configuration import DiffusionGemmaVisionConfig
-
-
-def _load_tokenizer(model_path: str) -> dict[str, Any]:
-    from transformers import AutoTokenizer
-
-    return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
 
 
 def _load_diffusion_gemma_config(model_path: str) -> DiffusionGemmaConfig:
     cfg = DiffusionGemmaConfig.from_pretrained(model_path)
     cfg._name_or_path = str(model_path)
     return cfg
+
+
+def _load_tokenizer(model_path: str) -> dict[str, Any]:
+    from transformers import AutoTokenizer
+
+    cfg = _load_diffusion_gemma_config(model_path)
+    return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
 
 
 def _build_vision_config(hf: Any) -> DiffusionGemmaVisionConfig:

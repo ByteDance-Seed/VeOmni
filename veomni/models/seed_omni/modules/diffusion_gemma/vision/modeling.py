@@ -1,4 +1,5 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates
+# Copyright 2026 the HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,13 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DiffusionGemma vision tower + multimodal projector as a SeedOmni module.
-
-Owns ONLY vision encoding (``vision_tower`` + ``embed_vision``): turns
-``pixel_values`` + ``image_position_ids`` into projected ``image_embeds`` in
-language-model hidden space. Merging ``image_embeds`` into
-``encoder_inputs_embeds`` is handled downstream by ``diffusion_gemma_llm``.
-"""
+"""DiffusionGemma vision tower + multimodal projector as a SeedOmni module."""
 
 from __future__ import annotations
 
@@ -26,20 +21,34 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.nn as nn
 from transformers import AutoModel
+from transformers.configuration_utils import PreTrainedConfig
 
-from .....transformers.diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaMultimodalEmbedder
 from ...module_modeling_base import PretrainedOmniModule
+from ..llm.modeling import DiffusionGemmaRMSNorm
 from .configuration import DiffusionGemmaVisionConfig
 
 
-class DiffusionGemmaVision(PretrainedOmniModule):
-    """Owns ``vision_tower`` and ``embed_vision`` for DiffusionGemma.
+class DiffusionGemmaMultimodalEmbedder(nn.Module):
+    """Projects multimodal soft tokens into DiffusionGemma language-model hidden space."""
 
-    When ``config.vision_config is None`` (text-only checkpoints), allocates no
-    parameters and returns ``{}``. When ``pixel_values`` are present, encodes
-    and projects them into language-model space and returns ``{"image_embeds": ...}``.
-    """
+    def __init__(self, multimodal_config: PreTrainedConfig, text_config: Any):
+        super().__init__()
+        self.multimodal_hidden_size = getattr(multimodal_config, "output_proj_dims", multimodal_config.hidden_size)
+        self.eps = multimodal_config.rms_norm_eps
+        self.text_hidden_size = text_config.hidden_size
+        self.embedding_projection = nn.Linear(self.multimodal_hidden_size, self.text_hidden_size, bias=False)
+        self.embedding_pre_projection_norm = DiffusionGemmaRMSNorm(
+            self.multimodal_hidden_size, eps=self.eps, with_scale=False
+        )
+
+    def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        return self.embedding_projection(self.embedding_pre_projection_norm(inputs_embeds))
+
+
+class DiffusionGemmaVision(PretrainedOmniModule):
+    """Owns ``vision_tower`` and ``embed_vision`` for DiffusionGemma."""
 
     config_class = DiffusionGemmaVisionConfig
     base_model_prefix = "diffusion_gemma_vision"
@@ -120,4 +129,4 @@ class DiffusionGemmaVision(PretrainedOmniModule):
         }
 
 
-__all__ = ["DiffusionGemmaVision"]
+__all__ = ["DiffusionGemmaMultimodalEmbedder", "DiffusionGemmaVision"]

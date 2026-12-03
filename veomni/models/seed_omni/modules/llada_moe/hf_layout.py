@@ -36,16 +36,16 @@ from typing import Any
 
 import torch
 
-from ....transformers.llada_moe.configuration_llada_moe import LLaDAMoEConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
 from ..llada.text_encoder.configuration import LladaTextEncoderConfig
-from .llm.configuration import LladaMoeLlmConfig
+from .llm.configuration import LLaDAMoEConfig, LladaMoeLlmConfig
 
 
 def _load_tokenizer(model_path: str) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
-    return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
+    cfg = _load_llada_moe_config(model_path)
+    return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
 
 
 def _load_llada_moe_config(model_path: str) -> LLaDAMoEConfig:

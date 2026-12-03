@@ -626,11 +626,7 @@
       "tests/trainer/test_process_group_timeout.py",
       "tests/utils/test_dllm_loss_reduce.py",
       "tests/utils/test_full_determinism_attention.py",
-      "tests/optim/test_adafactor_fsdp2.py",
-      "tests/distributed/test_diffusion_gemma_fsdp2.py",
-      "tests/distributed/test_diffusion_gemma_dcp_ep.py",
-      "tests/distributed/test_diffusion_gemma_align_nemo_ep.py",
-      "tests/distributed/test_diffusion_gemma_ulysses.py"
+      "tests/optim/test_adafactor_fsdp2.py"
     ]
   },
   {

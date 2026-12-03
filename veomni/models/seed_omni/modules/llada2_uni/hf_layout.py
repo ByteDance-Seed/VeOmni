@@ -22,30 +22,29 @@ from __future__ import annotations
 
 from typing import Any
 
-from veomni.models.transformers.llada2_uni.configuration_llada2_uni import LLaDA2UniConfig
-
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
 from .decoder.configuration import LladaUniDecoderConfig
 from .image_tokenizer.configuration import LladaUniImageTokenizerConfig
 from .image_tokenizer.processing import LladaUniImageProcessor
-from .llm.configuration import LladaUniLlmConfig
+from .llm.configuration import LLaDA2UniConfig, LladaUniLlmConfig
 from .text_encoder.configuration import LladaUniTextEncoderConfig
-
-
-def _load_tokenizer(model_path: str) -> dict[str, Any]:
-    from transformers import AutoTokenizer
-
-    return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
-
-
-def _load_image_processor(model_path: str) -> dict[str, Any]:
-    return {"image_processor": LladaUniImageProcessor.from_pretrained(model_path)}
 
 
 def _load_llada2_uni_config(model_path: str) -> LLaDA2UniConfig:
     cfg = LLaDA2UniConfig.from_pretrained(model_path)
     cfg._name_or_path = str(model_path)
     return cfg
+
+
+def _load_tokenizer(model_path: str) -> dict[str, Any]:
+    from transformers import AutoTokenizer
+
+    cfg = _load_llada2_uni_config(model_path)
+    return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
+
+
+def _load_image_processor(model_path: str) -> dict[str, Any]:
+    return {"image_processor": LladaUniImageProcessor.from_pretrained(model_path)}
 
 
 LLADA2_UNI_HF_LAYOUT = OmniHFLayout(

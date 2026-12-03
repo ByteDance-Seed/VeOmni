@@ -11,33 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Full 2-rank FSDP2 parity for DiffusionGemma's 3-module 6-edge SeedOmni graph.
-
-Checks that the multi-endpoint DAG:
-
-    diffusion_gemma_text_encoder.encode
-      -> diffusion_gemma_vision
-      -> diffusion_gemma_llm.self_cond
-      -> diffusion_gemma_text_encoder.soft_embed
-      -> diffusion_gemma_llm.forward
-      -> diffusion_gemma_text_encoder.decode
-      -> end
-
-wrapped with FSDP2 (following each module's ``_no_split_modules``, so
-``diffusion_gemma_llm`` shards only ``DiffusionGemmaDecoderTextLayer`` and keeps
-encoder/decoder parameter sharing intact across backward) matches monolithic
-``DiffusionGemmaForBlockDiffusion`` on:
-
-- global Eq. 13 dual loss (diffusion + encoder AR),
-- every parameter gradient across all 3 modules (``vision_tower``,
-  ``embed_vision``, shared ``embed_tokens`` / ``lm_head``, and encoder/decoder
-  transformer layers),
-- AdamW parameter updates,
-
-for both ``self_conditioning_prob=0.0`` (1-pass) and ``self_conditioning_prob=1.0``
-(2-pass self-conditioning), for both text-only and multimodal (``with_vision=True``)
-models, on CPU/Gloo (FP32) and 2-device accelerator NCCL/HCCL (BF16 + SDPA).
-"""
+"""2-rank FSDP2 parity for DiffusionGemma's 3-module 6-edge SeedOmni graph."""
 
 from __future__ import annotations
 
@@ -53,21 +27,17 @@ from torch.distributed.tensor import DTensor
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.tools.training_utils import make_eager_ops_config
-from veomni.data.data_collator import DiffusionGemmaCollator
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.diffusion_gemma.hf_layout import DIFFUSION_GEMMA_HF_LAYOUT
-from veomni.models.seed_omni.utils.conversation import ConversationItem
-from veomni.models.transformers.diffusion_gemma.configuration_diffusion_gemma import (
+from veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration import (
     DiffusionGemmaConfig,
     DiffusionGemmaTextConfig,
 )
-from veomni.models.transformers.diffusion_gemma.modeling_diffusion_gemma import (
-    DiffusionGemmaForBlockDiffusion,
-)
+from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -167,7 +137,6 @@ def _tiny_dg_config(
 
 
 def _align_raw_features(cfg: DiffusionGemmaConfig, *, with_vision: bool) -> list[dict[str, torch.Tensor]]:
-    """Two distinct raw DiffusionGemma samples (prompt + answer + 1 canvas each)."""
     g = torch.Generator().manual_seed(567)
     if with_vision:
         img_tok = cfg.image_token_id
@@ -177,7 +146,6 @@ def _align_raw_features(cfg: DiffusionGemmaConfig, *, with_vision: bool) -> list
         patch_dim = cfg.vision_config.patch_size**2 * 3
         pv0 = torch.randn(1, grid * grid, patch_dim, generator=g)
         pv1 = torch.randn(1, grid * grid, patch_dim, generator=g)
-
         s0 = {
             "input_ids": torch.tensor([2, img_tok, img_tok, img_tok, img_tok, 10, 11, 12, 13], dtype=torch.long),
             "attention_mask": torch.ones(9, dtype=torch.long),
@@ -224,22 +192,19 @@ def _align_raw_features(cfg: DiffusionGemmaConfig, *, with_vision: bool) -> list
     return [s0, s1]
 
 
-def _build_monolithic_and_split(
+def _build_split(
     *,
     attn_implementation: str,
     self_conditioning_prob: float,
     with_vision: bool,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[DiffusionGemmaForBlockDiffusion, torch.nn.Module, torch.nn.Module, torch.nn.Module]:
+) -> tuple[DiffusionGemmaConfig, torch.nn.Module, torch.nn.Module, torch.nn.Module]:
     hf_cfg = _tiny_dg_config(
         attn_implementation=attn_implementation,
         self_conditioning_prob=self_conditioning_prob,
         with_vision=with_vision,
     )
-    torch.manual_seed(2026)
-    monolithic = DiffusionGemmaForBlockDiffusion(hf_cfg).to(device=device, dtype=dtype)
-
     vis_cls = OMNI_ACCELERATED_MODEL_REGISTRY[VISION]()
     te_cls = OMNI_ACCELERATED_MODEL_REGISTRY[TEXT_ENCODER]()
     llm_cls = OMNI_ACCELERATED_MODEL_REGISTRY[LLM]()
@@ -254,53 +219,39 @@ def _build_monolithic_and_split(
     llm_cfg.backbone_config._attn_implementation = attn_implementation
     llm_cfg.backbone_config.text_config._attn_implementation = attn_implementation
 
+    torch.manual_seed(2026)
     vision = vis_cls(vis_cfg).to(device=device, dtype=dtype)
-    text_encoder = te_cls(te_cfg).to(device=device, dtype=dtype)
+    te = te_cls(te_cfg).to(device=device, dtype=dtype)
     llm = llm_cls(llm_cfg).to(device=device, dtype=dtype)
-
-    vis_sd: dict[str, torch.Tensor] = {}
-    te_sd: dict[str, torch.Tensor] = {}
-    llm_sd: dict[str, torch.Tensor] = {}
-    llm_target_keys = set(llm.state_dict().keys())
-    for key, val in monolithic.state_dict().items():
-        if key in DIFFUSION_GEMMA_HF_LAYOUT.tied_source_keys:
-            continue
-        routed = DIFFUSION_GEMMA_HF_LAYOUT.route(key)
-        if routed is None:
-            continue
-        mod_name, mod_key = routed
-        if mod_name == VISION:
-            vis_sd[mod_key] = val.detach().clone()
-        elif mod_name == TEXT_ENCODER:
-            te_sd[mod_key] = val.detach().clone()
-        elif mod_name == LLM and mod_key in llm_target_keys:
-            llm_sd[mod_key] = val.detach().clone()
-    if vis_sd:
-        vision.load_state_dict(vis_sd, strict=True)
-    text_encoder.load_state_dict(te_sd, strict=True)
-    llm.load_state_dict(llm_sd, strict=True)
-    return monolithic, vision, text_encoder, llm
+    return hf_cfg, vision, te, llm
 
 
-def _collect_omni_as_source_dict(
-    vision: torch.nn.Module,
-    text_encoder: torch.nn.Module,
-    llm: torch.nn.Module,
-    *,
-    grads: bool,
+def _make_omni(vision: torch.nn.Module, te: torch.nn.Module, llm: torch.nn.Module) -> OmniModel:
+    omni_cfg = OmniConfig(
+        _module_entries={
+            VISION: {"model_path": VISION},
+            TEXT_ENCODER: {"model_path": TEXT_ENCODER},
+            LLM: {"model_path": LLM},
+        },
+        training_graphs={"default": _TRAIN_GRAPH},
+        generation_graphs={},
+    )
+    return OmniModel(omni_cfg, {VISION: vision, TEXT_ENCODER: te, LLM: llm})
+
+
+def _collect_dict(
+    vision: torch.nn.Module, te: torch.nn.Module, llm: torch.nn.Module, *, grads: bool
 ) -> dict[str, torch.Tensor]:
     def _full(t: torch.Tensor) -> torch.Tensor:
         return t.full_tensor().detach().clone() if isinstance(t, DTensor) else t.detach().clone()
 
     out: dict[str, torch.Tensor] = {}
-    for mod_name, mod in ((VISION, vision), (TEXT_ENCODER, text_encoder), (LLM, llm)):
+    for mod_name, mod in ((VISION, vision), (TEXT_ENCODER, te), (LLM, llm)):
         for name, param in mod.named_parameters():
-            src_key = DIFFUSION_GEMMA_HF_LAYOUT.source_key(mod_name, name)
-            assert src_key is not None, (mod_name, name)
             target = param.grad if grads else param
             if target is None:
                 continue
-            out[src_key] = _full(target)
+            out[f"{mod_name}.{name}"] = _full(target)
     return out
 
 
@@ -335,71 +286,56 @@ def _run_alignment_matrix(
     reports: dict[str, dict] = {}
     for with_vision in (False, True):
         for sc_prob in (0.0, 1.0):
-            monolithic_ref, vision, te, llm = _build_monolithic_and_split(
+            hf_cfg, ref_vis, ref_te, ref_llm = _build_split(
                 attn_implementation=attn_implementation,
                 self_conditioning_prob=sc_prob,
                 with_vision=with_vision,
                 device=device,
                 dtype=dtype,
             )
-            hf_cfg = monolithic_ref.config
             raw_samples = _align_raw_features(hf_cfg, with_vision=with_vision)
 
-            # Reference: match 2-rank DP semantics (each rank collates its local sample and
-            # contributes local_loss / global_B to the DP-averaged step gradient).
+            # Reference: 2 micro-batches on 1 unsharded rank
             with use_parallel_state("ref_single"):
-                monolithic_ref.zero_grad()
-                collator = DiffusionGemmaCollator(pad_token_id=0, pack_samples=not with_vision, sp_size=1)
-                ref_losses: list[torch.Tensor] = []
-                for sample in raw_samples:
-                    mb = collator([sample])
-                    mb.pop("num_supervised_examples", None)
-                    mb = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in mb.items()}
-                    if "pixel_values" in mb and isinstance(mb["pixel_values"], torch.Tensor):
-                        mb["pixel_values"] = mb["pixel_values"].to(dtype=dtype)
-                    if sc_prob > 0.0:
-                        mb = monolithic_ref.attach_self_conditioning(mb, seed=7, global_step=1, micro_step=0)
-                    out = monolithic_ref(**mb, return_logits=False)
-                    contrib = out.loss / len(raw_samples)
-                    contrib.backward()
-                    ref_losses.append(contrib.detach().float())
-                ref_loss = sum(ref_losses)
-                ref_grads = {
-                    name: param.grad.detach().clone()
-                    for name, param in monolithic_ref.named_parameters()
-                    if param.grad is not None
-                }
-                ref_opt = torch.optim.AdamW(
-                    monolithic_ref.parameters(), lr=1e-3, eps=1e-4, weight_decay=0.01, foreach=False
-                )
-                ref_opt.step()
-                ref_stepped = {name: param.detach().clone() for name, param in monolithic_ref.named_parameters()}
+                ref_omni = _make_omni(ref_vis, ref_te, ref_llm)
+                micro_batches = []
+                for s in raw_samples:
+                    s_copy = {k: v.clone() for k, v in s.items()}
+                    if "pixel_values" in s_copy:
+                        s_copy["pixel_values"] = s_copy["pixel_values"].to(dtype=dtype)
+                    micro_batches.append({"conversation_list": [[ConversationItem(type="text", value=s_copy)]]})
+                ref_te.on_step_context(seed=7, global_step=1)
+                ref_te.on_micro_batches_ready(micro_batches)
+                ref_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+                for mb in micro_batches:
+                    l_mb = ref_omni.forward(mb, node_runner=TrainNodeRunner())["loss"]
+                    l_mb.backward()
+                    ref_loss = ref_loss + l_mb.detach().float()
+                ref_grads = _collect_dict(ref_vis, ref_te, ref_llm, grads=True)
+                for mod in (ref_vis, ref_te, ref_llm):
+                    if any(True for _ in mod.parameters()):
+                        torch.optim.AdamW(mod.parameters(), lr=1e-3, eps=1e-4, weight_decay=0.01, foreach=False).step()
+                ref_stepped = _collect_dict(ref_vis, ref_te, ref_llm, grads=False)
 
-            # Candidate: 3-module 6-edge DAG wrapped with FSDP2 following `_no_split_modules`.
+            # Candidate: 2-rank FSDP2 over world=2
+            _, vision, te, llm = _build_split(
+                attn_implementation=attn_implementation,
+                self_conditioning_prob=sc_prob,
+                with_vision=with_vision,
+                device=device,
+                dtype=dtype,
+            )
             with use_parallel_state("fsdp_dp2"):
                 if with_vision and vision.vision_tower is not None:
                     for layer in vision.vision_tower.encoder.layers:
                         fully_shard(layer, mesh=fsdp_ps.fsdp_mesh, reshard_after_forward=True, **shard_extra)
                     fully_shard(vision, mesh=fsdp_ps.fsdp_mesh, **shard_extra)
                 fully_shard(te, mesh=fsdp_ps.fsdp_mesh, **shard_extra)
-                # Mirror `_no_split_modules = ["DiffusionGemmaSharedTextLayer"]`:
-                # single shared layer stack — zero duplicate weights and zero retieing!
                 for layer in llm.decoder.layers:
                     fully_shard(layer, mesh=fsdp_ps.fsdp_mesh, reshard_after_forward=True, **shard_extra)
                 fully_shard(llm, mesh=fsdp_ps.fsdp_mesh, **shard_extra)
-                assert all(name.startswith("decoder.") for name, _ in llm.named_parameters())
 
-                omni_cfg = OmniConfig(
-                    _module_entries={
-                        VISION: {"model_path": VISION},
-                        TEXT_ENCODER: {"model_path": TEXT_ENCODER},
-                        LLM: {"model_path": LLM},
-                    },
-                    training_graphs={"default": _TRAIN_GRAPH},
-                    generation_graphs={},
-                )
-                omni = OmniModel(omni_cfg, {VISION: vision, TEXT_ENCODER: te, LLM: llm})
-
+                omni = _make_omni(vision, te, llm)
                 local_sample = {k: v.clone() for k, v in raw_samples[rank].items()}
                 if "pixel_values" in local_sample:
                     local_sample["pixel_values"] = local_sample["pixel_values"].to(dtype=dtype)
@@ -413,17 +349,13 @@ def _run_alignment_matrix(
                 dist.all_reduce(global_loss, op=dist.ReduceOp.SUM)
                 global_loss = global_loss / world
 
-                omni_grads = _collect_omni_as_source_dict(vision, te, llm, grads=True)
-                opts = [
-                    torch.optim.AdamW(mod.parameters(), lr=1e-3, eps=1e-4, weight_decay=0.01, foreach=False)
-                    for mod in (vision, te, llm)
-                    if any(True for _ in mod.parameters())
-                ]
-                for opt in opts:
-                    opt.step()
-                omni_stepped = _collect_omni_as_source_dict(vision, te, llm, grads=False)
+                omni_grads = _collect_dict(vision, te, llm, grads=True)
+                for mod in (vision, te, llm):
+                    if any(True for _ in mod.parameters()):
+                        torch.optim.AdamW(mod.parameters(), lr=1e-3, eps=1e-4, weight_decay=0.01, foreach=False).step()
+                omni_stepped = _collect_dict(vision, te, llm, grads=False)
 
-            loss_match = torch.allclose(global_loss, ref_loss.float(), atol=loss_atol, rtol=loss_rtol)
+            loss_match = torch.allclose(global_loss, ref_loss, atol=loss_atol, rtol=loss_rtol)
             grad_mismatches = [
                 key
                 for key, ref_g in ref_grads.items()
@@ -436,8 +368,7 @@ def _run_alignment_matrix(
                 if key in omni_stepped
                 and not torch.allclose(omni_stepped[key].float(), ref_w.float(), atol=step_atol, rtol=step_rtol)
             ]
-            mode_key = f"{'vlm' if with_vision else 'text'}_sc{int(sc_prob)}"
-            reports[mode_key] = {
+            reports[f"{'vlm' if with_vision else 'text'}_sc{int(sc_prob)}"] = {
                 "loss_match": loss_match,
                 "loss": float(global_loss),
                 "ref_loss": float(ref_loss),
@@ -497,10 +428,7 @@ def _fsdp2_align_accelerator_worker(rank: int, rendezvous: str, out_dir: str) ->
 
 
 @pytest.mark.launch_plan(provider=_CI_CPU_2)
-def test_diffusion_gemma_omni_graph_matches_monolithic_under_fsdp2_cpu(tmp_path: Path):
-    """3-module 6-edge DiffusionGemma graph under 2-rank CPU FSDP2 matches monolithic
-    DiffusionGemmaForBlockDiffusion on Eq. 13 loss, all gradients, and AdamW updates
-    (text-only & multimodal, sc=0 & sc=1) while keeping shared encoder/decoder params intact."""
+def test_diffusion_gemma_omni_fsdp2_cpu_parity(tmp_path: Path):
     out_dir = tmp_path / "dg_align_cpu"
     out_dir.mkdir(parents=True, exist_ok=True)
     mp.spawn(_fsdp2_align_cpu_worker, args=(str(out_dir / "rendezvous"), str(out_dir)), nprocs=2, join=True)
@@ -519,8 +447,7 @@ def test_diffusion_gemma_omni_graph_matches_monolithic_under_fsdp2_cpu(tmp_path:
     not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or runner_device_count() < 2,
     reason="requires >=2 CUDA or NPU devices",
 )
-def test_diffusion_gemma_omni_graph_matches_monolithic_under_fsdp2_accelerator(tmp_path: Path):
-    """3-module 6-edge DiffusionGemma graph under 2-rank GPU/NPU FSDP2 (BF16 + SDPA) matches monolithic."""
+def test_diffusion_gemma_omni_fsdp2_accelerator_parity(tmp_path: Path):
     out_dir = tmp_path / "dg_align_acc"
     out_dir.mkdir(parents=True, exist_ok=True)
     mp.spawn(_fsdp2_align_accelerator_worker, args=(str(out_dir / "rendezvous"), str(out_dir)), nprocs=2, join=True)

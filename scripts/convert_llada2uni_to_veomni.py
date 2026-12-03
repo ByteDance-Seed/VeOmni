@@ -13,7 +13,7 @@
 # limitations under the License.
 """Convert an upstream LLaDA2.0-Uni checkpoint (``model_type: llada2_moe``) for VeOmni's ``llada2_uni``.
 
-The conversion itself lives in :mod:`veomni.models.transformers.llada2_uni.convert_from_raw`
+The conversion itself lives in :mod:`veomni.models.seed_omni.modules.llada2_uni.convert_model`
 so an installed wheel can run it; this CLI is a thin wrapper around it.
 
 Usage:
@@ -23,7 +23,7 @@ Usage:
 
 import argparse
 
-from veomni.models.transformers.llada2_uni.convert_from_raw import (  # noqa: F401  re-exported for importers
+from veomni.models.seed_omni.modules.llada2_uni.convert_model import (  # noqa: F401  re-exported for importers
     convert_checkpoint,
     convert_config,
     convert_preprocessor_config,

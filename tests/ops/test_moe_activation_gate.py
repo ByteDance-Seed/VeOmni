@@ -121,7 +121,7 @@ def test_a_vision_tower_alone_never_names_the_expert_activation():
 def test_the_real_diffusion_gemma_config_resolves_to_gelu():
     """The case this guard exists for, read off the shipped config class."""
     DiffusionGemmaConfig = pytest.importorskip(
-        "veomni.models.transformers.diffusion_gemma.configuration_diffusion_gemma"
+        "veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration"
     ).DiffusionGemmaConfig
 
     activation, field = moe_expert_activation(DiffusionGemmaConfig())
@@ -250,7 +250,7 @@ def test_a_missing_config_warns():
 def test_build_time_prerequisite_refuses_unsupported_activation():
     """The guard fires in ``check_model_build_prerequisites``, before ``load_model``."""
     DiffusionGemmaConfig = pytest.importorskip(
-        "veomni.models.transformers.diffusion_gemma.configuration_diffusion_gemma"
+        "veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration"
     ).DiffusionGemmaConfig
 
     config = DiffusionGemmaConfig(
@@ -265,7 +265,7 @@ def test_build_time_prerequisite_refuses_unsupported_activation():
 def test_eager_moe_keeps_serving_a_gelu_activation():
     """The eager expert loop reads ``config.hidden_activation`` and is correct."""
     DiffusionGemmaConfig = pytest.importorskip(
-        "veomni.models.transformers.diffusion_gemma.configuration_diffusion_gemma"
+        "veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration"
     ).DiffusionGemmaConfig
 
     config = DiffusionGemmaConfig(ops_implementation=_all_eager_ops_config(moe_implementation="eager"))
@@ -286,7 +286,7 @@ def test_diffusion_gemma_builds_on_fused_triton():
     fix was for. Pin that the production pairing builds.
     """
     DiffusionGemmaConfig = pytest.importorskip(
-        "veomni.models.transformers.diffusion_gemma.configuration_diffusion_gemma"
+        "veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration"
     ).DiffusionGemmaConfig
 
     config = DiffusionGemmaConfig(ops_implementation=_all_eager_ops_config(moe_implementation="fused_triton"))

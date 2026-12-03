@@ -35,7 +35,6 @@ import os
 from collections.abc import Iterable
 from typing import Any
 
-from ....transformers.llada_v.configuration_llada_v import LLaDAVConfig
 from ...utils.hf_layout import (
     OMNI_HF_LAYOUT_REGISTRY,
     OmniHFLayout,
@@ -43,7 +42,7 @@ from ...utils.hf_layout import (
     read_source_weight_files,
 )
 from ..llada.text_encoder.configuration import LladaTextEncoderConfig
-from .llm.configuration import LladaVLlmConfig
+from .llm.configuration import LLaDAVConfig, LladaVLlmConfig
 
 
 _DEFAULT_MASK_TOKEN_ID = 126336

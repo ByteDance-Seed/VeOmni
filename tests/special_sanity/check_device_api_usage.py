@@ -51,7 +51,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # DiffusionGemma and LLaDA Triton kernels query per-SM shared memory limits
     # (`shared_memory_per_block_optin`) and check CUDA tensor residence before
     # launching NVIDIA Triton kernels.
-    "veomni/models/transformers/diffusion_gemma/",
+    "veomni/models/seed_omni/modules/diffusion_gemma/llm/modeling.py",
     "veomni/ops/kernels/dllm_hole_attention/triton_kernel.py",
     "veomni/ops/kernels/wide_varlen_attention/triton_kernel.py",
     # DeepGEMM is CUDA-only: these files select the SM90/SM100 recipe and
@@ -82,11 +82,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # by name to exercise accelerator-specific code paths; the literal "cuda" is
     # a test fixture, not a production device-API call.
     "tests/distributed/test_async_activation_offload.py",
-    "tests/distributed/test_diffusion_gemma_",
-    "tests/checkpoints/test_diffusion_gemma_resume.py",
     "tests/optim/test_adafactor_fsdp2.py",
-    "tests/models/test_diffusion_gemma",
-    "tests/models/test_llada.py",
     "tests/models/test_float8_training.py",
     "tests/models/test_qwen_image_precision.py",
     "tests/precision/qwen_image.py",

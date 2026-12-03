@@ -1,4 +1,5 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates
+# Copyright 2026 the HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,56 +14,28 @@
 # limitations under the License.
 
 """DiffusionGemma vocabulary module: scaled word embeddings, chunked soft-embeddings,
-dual-path Eq. 13 chunked loss, and entropy-bounded block-diffusion generation FSM.
-
-Multi-endpoint training graph::
-
-    diffusion_gemma_text_encoder.encode
-      -> diffusion_gemma_vision
-      -> diffusion_gemma_llm.self_cond
-      -> diffusion_gemma_text_encoder.soft_embed
-      -> diffusion_gemma_llm.forward
-      -> diffusion_gemma_text_encoder.decode
-      -> end
-
-Because ``_no_split_modules = []``, under FSDP2 (both ``fsdp_scope: module`` and
-``fsdp_scope: model``) ``embed_tokens`` and optional ``lm_head`` unshard together
-whenever ``call_graph_endpoint`` trampolines ``.encode``, ``.soft_embed``, or
-``.decode`` through ``wrapped.__call__``.
-"""
+dual-path Eq. 13 chunked loss, and entropy-bounded block-diffusion generation FSM."""
 
 from __future__ import annotations
 
 import contextlib
+import os
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.func import grad_and_value, vmap
 
 from ......distributed.parallel_state import get_parallel_state
+from ......ops.batch_invariant import set_batch_invariant_mode
+from ......utils.constants import IGNORE_INDEX
 from .....loss_utils.dllm import dllm_masked_cross_entropy
-from .....transformers.diffusion_gemma import align_nemo
-from .....transformers.diffusion_gemma.dg_sequence_parallel import sharded_ar_slice, sum_over_shards
-from .....transformers.diffusion_gemma.generation import (
-    EntropyBoundedSamplerConfig,
-    _first_end_of_turn,
-    acceptance_mask,
-)
-from .....transformers.diffusion_gemma.modeling_diffusion_gemma import (
-    DiffusionGemmaTextScaledWordEmbedding,
-    _first_eos_token_id,
-    _packs_samples,
-    _segment_ids,
-    chunked_self_conditioning_embeddings,
-    chunked_weighted_causal_loss,
-    chunked_weighted_diffusion_loss,
-    encoder_ar_targets,
-    encoder_segments,
-    set_batch_invariant_mode,
-)
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ...module_modeling_base import PretrainedOmniModule
+from ..llm.modeling import _packs_samples, encoder_segments, sharded_ar_slice, sum_over_shards
 from .configuration import DiffusionGemmaTextEncoderConfig
 from .processing import DiffusionGemmaTextEncoderPreprocessor
 
@@ -71,19 +44,356 @@ SIGNAL_TEXT_DONE = "text_done"
 _END_OF_TURN_TOKENS = ("<turn|>", "<end_of_turn>")
 
 
+class DiffusionGemmaTextScaledWordEmbedding(nn.Embedding):
+    """Word embedding table scaled by ``embed_scale`` (``sqrt(hidden_size)``)."""
+
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int, embed_scale: float = 1.0):
+        super().__init__(num_embeddings, embedding_dim, padding_idx)
+        self.scalar_embed_scale = embed_scale
+        self.register_buffer("embed_scale", torch.tensor(embed_scale), persistent=False)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)
+
+
+# ── Chunked LM-head loss & soft self-conditioning helpers ─────────────────────
+
+
+def _first_eos_token_id(eos_token_id: int | list[int] | None) -> int:
+    if isinstance(eos_token_id, (list, tuple)):
+        eos_token_id = eos_token_id[0] if eos_token_id else 1
+    return int(eos_token_id) if eos_token_id is not None else 1
+
+
+def _other_tail_eos_mask(input_ids: torch.Tensor, is_real: torch.Tensor, eos_token_id: int) -> torch.Tensor:
+    trailing = ((input_ids == int(eos_token_id)) & is_real).flip(-1).cummin(dim=-1).values.flip(-1)
+    first = trailing & (trailing.to(torch.long).cumsum(dim=-1) == 1)
+    return trailing & ~first
+
+
+def _segment_ids(cu_seqlens: torch.Tensor, total: int) -> torch.Tensor:
+    starts = cu_seqlens[1:-1].to(torch.long)
+    ids = torch.zeros(total, dtype=torch.long, device=cu_seqlens.device)
+    ids[starts] = 1
+    return ids.cumsum(0)
+
+
+def _segmented_tail_eos_mask(
+    input_ids: torch.Tensor, is_real: torch.Tensor, eos_token_id: int, cu_seqlens: torch.Tensor
+) -> torch.Tensor:
+    total = input_ids.shape[1]
+    device = input_ids.device
+    segment = _segment_ids(cu_seqlens, total)
+    ends = cu_seqlens[1:].to(torch.long)[segment]
+    is_eos = (input_ids == int(eos_token_id)) & is_real
+    suffix = torch.zeros(total + 1, dtype=torch.long, device=device)
+    suffix[:total] = (~is_eos[0]).long().flip(0).cumsum(0).flip(0)
+    trailing = is_eos & (suffix[torch.arange(total, device=device)] - suffix[ends] == 0)
+    inclusive = trailing[0].long().cumsum(0)
+    before = torch.cat([torch.zeros(1, dtype=torch.long, device=device), inclusive])[cu_seqlens[:-1].to(torch.long)][
+        segment
+    ]
+    first = trailing & ((inclusive - before) == 1)
+    return trailing & ~first
+
+
+def encoder_ar_targets(
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor | dict | None = None,
+    mm_token_type_ids: torch.Tensor | None = None,
+    encoder_prompt_mask: torch.Tensor | None = None,
+    mask_prompt_ar_loss: bool = False,
+    mask_other_tail_eos: bool = True,
+    eos_token_id: int = 1,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if isinstance(attention_mask, dict):
+        raise ValueError("encoder_ar_targets requires a 2D `attention_mask`, not a mask dict.")
+    if cu_seqlens is not None and input_ids.shape[0] != 1:
+        raise ValueError(f"segmented AR targets require shape (1, T), got {tuple(input_ids.shape)}.")
+    is_real = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
+    supervised = is_real.clone()
+    supervised[:, 1:] &= is_real[:, :-1]
+    supervised[:, 0] = False
+    if cu_seqlens is not None:
+        supervised[:, cu_seqlens[:-1].to(torch.long)] = False
+    if mm_token_type_ids is not None:
+        supervised &= mm_token_type_ids == 0
+    if mask_prompt_ar_loss and encoder_prompt_mask is not None:
+        supervised &= ~encoder_prompt_mask.bool()
+    if mask_other_tail_eos:
+        if cu_seqlens is None:
+            supervised &= ~_other_tail_eos_mask(input_ids, is_real, eos_token_id)
+        else:
+            supervised &= ~_segmented_tail_eos_mask(input_ids, is_real, eos_token_id, cu_seqlens)
+
+    labels = input_ids.masked_fill(~supervised, IGNORE_INDEX)
+    if cu_seqlens is None:
+        counts = supervised.sum(dim=-1, keepdim=True)
+        weights = supervised.to(torch.float32) / counts.clamp(min=1)
+        return labels, weights
+
+    total = input_ids.shape[1]
+    segment = _segment_ids(cu_seqlens, total)
+    counts = torch.zeros(cu_seqlens.numel() - 1, dtype=torch.float32, device=input_ids.device)
+    counts.index_add_(0, segment, supervised[0].to(torch.float32))
+    weights = supervised.to(torch.float32) / counts.clamp(min=1)[segment]
+    return labels, weights
+
+
+class ChunkLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        head_weight: torch.Tensor,
+        head_bias: torch.Tensor | None,
+        loss_forward: Callable,
+        loss_kwargs_chunks: list[dict],
+        chunk_size: int,
+    ):
+        if head_bias is not None:
+            raise NotImplementedError("head_bias is not supported in ChunkLoss")
+        device = hidden_states.device
+        accumulated_loss = torch.tensor(0.0, device=device)
+        grad_inputs = torch.empty_like(hidden_states)
+        grad_weight = torch.zeros_like(head_weight)
+
+        for hidden_states_chunk, grad_inputs_chunk, loss_kwargs in zip(
+            torch.split(hidden_states, chunk_size, dim=1),
+            torch.split(grad_inputs, chunk_size, dim=1),
+            loss_kwargs_chunks,
+            strict=False,
+        ):
+            (chunk_grad_input, chunk_grad_weight), (chunk_loss, _) = ChunkLoss.compute_loss(
+                loss_forward, hidden_states_chunk, head_weight, head_bias, loss_kwargs
+            )
+            accumulated_loss.add_(chunk_loss)
+            grad_inputs_chunk.copy_(chunk_grad_input)
+            grad_weight.add_(chunk_grad_weight)
+
+        ctx.save_for_backward(grad_inputs, grad_weight)
+        return accumulated_loss
+
+    @staticmethod
+    def backward(ctx, *grad_output):
+        grad_input, grad_weight = ctx.saved_tensors
+        if torch.ne(grad_output[0], torch.tensor(1.0, device=grad_output[0].device)):
+            grad_input = grad_input * grad_output[0]
+            grad_weight = grad_weight * grad_output[0]
+        return grad_input, grad_weight, None, None, None, None
+
+    @staticmethod
+    def compute_loss(
+        loss_forward: Callable,
+        chunk_input: torch.Tensor,
+        head_weight: torch.Tensor,
+        head_bias: torch.Tensor | None,
+        chunk_loss_kwargs: dict,
+    ):
+        def _compute_single_chunk(c_input, h_weight, h_bias, kwargs):
+            return loss_forward(c_input, h_weight, h_bias, **kwargs)
+
+        with torch.enable_grad():
+            chunk_input = chunk_input.detach().requires_grad_()
+            head_weight = head_weight.detach().requires_grad_()
+            if head_bias is not None:
+                head_bias = head_bias.detach().requires_grad_()
+            grad_and_value_fn = grad_and_value(_compute_single_chunk, argnums=(0, 1), has_aux=True)
+            (grad_input, grad_weight), (chunk_loss, chunk_logits) = vmap(
+                grad_and_value_fn, in_dims=(0, None, None, 0)
+            )(chunk_input, head_weight, head_bias, chunk_loss_kwargs)
+        return (grad_input, grad_weight.sum(dim=0)), (chunk_loss.sum(dim=0), chunk_logits)
+
+
+def chunked_weighted_causal_loss(
+    hidden_states: torch.Tensor,
+    head_weight: torch.Tensor,
+    labels: torch.Tensor,
+    weights: torch.Tensor,
+    softcapping: float | None = None,
+    logit_elements_per_chunk: int = 2**26,
+) -> torch.Tensor:
+    labels = labels[:, 1:]
+    weights = weights[:, 1:]
+    hidden_states = hidden_states[:, :-1, :].contiguous()
+    if labels.shape != weights.shape or hidden_states.shape[:-1] != labels.shape:
+        raise ValueError("encoder hidden states, labels, and weights shape mismatch.")
+    labels = labels.to(device=hidden_states.device)
+    weights = weights.to(device=hidden_states.device, dtype=torch.float32).masked_fill(labels == IGNORE_INDEX, 0.0)
+
+    def loss_forward(hidden_chunk, weight, bias, labels, weights):
+        del bias
+        logits = F.linear(hidden_chunk.reshape(-1, hidden_chunk.size(-1)), weight).float()
+        if softcapping is not None:
+            logits = torch.tanh(logits / softcapping) * softcapping
+        per_token = F.cross_entropy(logits, labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="none")
+        return (per_token * weights.reshape(-1)).sum(), logits.new_empty(0)
+
+    chunk_size = max(1, logit_elements_per_chunk // (hidden_states.shape[0] * head_weight.shape[0]))
+    chunk_kwargs = [
+        {"labels": lc, "weights": wc}
+        for lc, wc in zip(
+            torch.split(labels.contiguous(), chunk_size, dim=1),
+            torch.split(weights.contiguous(), chunk_size, dim=1),
+            strict=True,
+        )
+    ]
+    return ChunkLoss.apply(hidden_states, head_weight, None, loss_forward, chunk_kwargs, chunk_size)
+
+
+def chunked_weighted_diffusion_loss(
+    hidden_states: torch.Tensor,
+    head_weight: torch.Tensor,
+    labels: torch.Tensor,
+    weights: torch.Tensor,
+    softcapping: float | None = None,
+    logit_elements_per_chunk: int = 2**26,
+) -> torch.Tensor:
+    if labels.shape != weights.shape or hidden_states.shape[:-1] != labels.shape:
+        raise ValueError("decoder hidden states, labels, and weights shape mismatch.")
+    hidden_states = hidden_states.reshape(1, -1, hidden_states.shape[-1]).contiguous()
+    labels = labels.reshape(1, -1).contiguous().to(device=hidden_states.device)
+    weights = weights.reshape(1, -1).contiguous().to(device=hidden_states.device, dtype=torch.float32)
+    weights = weights.masked_fill(labels == IGNORE_INDEX, 0.0)
+
+    def loss_forward(hidden_chunk, weight, bias, labels, weights):
+        del bias
+        logits = F.linear(hidden_chunk.reshape(-1, hidden_chunk.size(-1)), weight).float()
+        if softcapping is not None:
+            logits = torch.tanh(logits / softcapping) * softcapping
+        per_token = F.cross_entropy(logits, labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="none")
+        return (per_token * weights.reshape(-1)).sum(), logits.new_empty(0)
+
+    chunk_size = max(1, logit_elements_per_chunk // head_weight.shape[0])
+    chunk_kwargs = [
+        {"labels": lc, "weights": wc}
+        for lc, wc in zip(torch.split(labels, chunk_size, dim=1), torch.split(weights, chunk_size, dim=1), strict=True)
+    ]
+    return ChunkLoss.apply(hidden_states, head_weight, None, loss_forward, chunk_kwargs, chunk_size)
+
+
+def _probabilities(hidden: torch.Tensor, head_weight: torch.Tensor, softcapping: float | None) -> torch.Tensor:
+    logits = F.linear(hidden, head_weight).float()
+    if softcapping is not None:
+        logits = torch.tanh(logits / softcapping) * softcapping
+    return logits.softmax(dim=-1)
+
+
+class _SelfConditioningEmbeddings(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, head_weight, embedding_weight, embed_scale, softcapping, chunk_size):
+        ctx.save_for_backward(hidden, head_weight, embed_scale)
+        ctx.softcapping = softcapping
+        ctx.chunk_size = chunk_size
+        chunks = [
+            torch.matmul(_probabilities(chunk, head_weight, softcapping).to(embedding_weight.dtype), embedding_weight)
+            for chunk in torch.split(hidden, chunk_size, dim=0)
+        ]
+        embeddings = torch.cat(chunks, dim=0)
+        return embeddings * embed_scale.to(device=embeddings.device, dtype=embeddings.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        hidden, head_weight, embed_scale = ctx.saved_tensors
+        if not ctx.needs_input_grad[2]:
+            return None, None, None, None, None, None
+        grad_output = grad_output * embed_scale.to(device=grad_output.device, dtype=grad_output.dtype)
+        grad_embedding = None
+        for chunk, grad_chunk in zip(
+            torch.split(hidden, ctx.chunk_size, dim=0),
+            torch.split(grad_output, ctx.chunk_size, dim=0),
+            strict=True,
+        ):
+            probs = _probabilities(chunk, head_weight, ctx.softcapping).to(grad_chunk.dtype)
+            contrib = torch.matmul(probs.transpose(0, 1), grad_chunk)
+            grad_embedding = contrib if grad_embedding is None else grad_embedding.add_(contrib)
+        return None, None, grad_embedding, None, None, None
+
+
+def chunked_self_conditioning_embeddings(
+    hidden_states: torch.Tensor,
+    head_weight: torch.Tensor,
+    embedding_weight: torch.Tensor,
+    embed_scale: torch.Tensor,
+    softcapping: float | None = None,
+    logit_elements_per_chunk: int = 2**26,
+) -> torch.Tensor:
+    if hidden_states.shape[-1] != head_weight.shape[-1] or head_weight.shape != embedding_weight.shape:
+        raise ValueError("shape mismatch between hidden_states, head_weight, and embedding_weight.")
+    if logit_elements_per_chunk < 1:
+        raise ValueError("`logit_elements_per_chunk` must be positive.")
+    leading_shape = hidden_states.shape[:-1]
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    chunk_size = max(1, logit_elements_per_chunk // head_weight.shape[0])
+    chunks = [
+        torch.matmul(_probabilities(chunk, head_weight, softcapping).to(embedding_weight.dtype), embedding_weight)
+        for chunk in torch.split(flat_hidden, chunk_size, dim=0)
+    ]
+    embeddings = torch.cat(chunks, dim=0).reshape(*leading_shape, embedding_weight.shape[-1])
+    return embeddings * embed_scale.to(device=embeddings.device, dtype=embeddings.dtype)
+
+
+def _nemo_aligned_self_conditioning_embeddings(
+    hidden_states: torch.Tensor,
+    head_weight: torch.Tensor,
+    embedding_weight: torch.Tensor,
+    embed_scale: torch.Tensor,
+    softcapping: float | None = None,
+    logit_elements_per_chunk: int = 2**26,
+) -> torch.Tensor:
+    if hidden_states.shape[-1] != head_weight.shape[-1] or head_weight.shape != embedding_weight.shape:
+        raise ValueError("shape mismatch between hidden_states, head_weight, and embedding_weight.")
+    leading_shape = hidden_states.shape[:-1]
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).detach()
+    chunk_size = max(1, logit_elements_per_chunk // head_weight.shape[0])
+    with torch.enable_grad():
+        embeddings = _SelfConditioningEmbeddings.apply(
+            flat_hidden, head_weight.detach(), embedding_weight, embed_scale, softcapping, chunk_size
+        )
+        return embeddings.reshape(*leading_shape, embedding_weight.shape[-1])
+
+
+# ── Entropy-bounded block-diffusion sampler helpers ───────────────────────────
+
+
+@dataclass
+class EntropyBoundedSamplerConfig:
+    num_steps: int = 48
+    entropy_budget: float = 0.1
+    stop_threshold: float = 0.005
+    temperature_max: float = 0.8
+    temperature_min: float = 0.4
+
+
+def acceptance_mask(entropies: torch.Tensor, entropy_budget: float) -> torch.Tensor:
+    ordered, positions = torch.sort(entropies, dim=-1, stable=True)
+    within_budget = (ordered.cumsum(dim=-1) - ordered) <= entropy_budget
+    return torch.zeros_like(within_budget).scatter_(-1, positions, within_budget)
+
+
+def _first_end_of_turn(canvas: torch.Tensor, eos_token_ids: Sequence[int]) -> int | None:
+    if not len(eos_token_ids):
+        return None
+    is_end = torch.isin(canvas, torch.tensor(tuple(eos_token_ids), device=canvas.device, dtype=canvas.dtype))
+    hits = is_end.nonzero(as_tuple=True)[0]
+    return int(hits[0]) if hits.numel() else None
+
+
+# ── OmniModule ────────────────────────────────────────────────────────────────
+
+
 class DiffusionGemmaTextEncoder(PretrainedOmniModule):
     """Scaled embedding table, optional untied LM head, chunked Eq. 13 loss, and block-diffusion FSM."""
 
     config_class = DiffusionGemmaTextEncoderConfig
     preprocessor_class = DiffusionGemmaTextEncoderPreprocessor
     base_model_prefix = "diffusion_gemma_text_encoder"
-    # Keep embed_tokens and optional lm_head in one FSDP2 unit so `.soft_embed`
-    # and `.decode` can access both weights unsharded simultaneously.
     _no_split_modules: list[str] = []
     SIGNAL_TEXT_DONE = SIGNAL_TEXT_DONE
 
-    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        # Attention-free embedding/projection module: preserve the canonical selection.
+    def _check_and_adjust_attn_implementation(self, attn_implementation: Any, **kwargs: Any):
+        del kwargs
         return attn_implementation
 
     def __init__(self, config: DiffusionGemmaTextEncoderConfig):
@@ -144,15 +454,12 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
             logits = torch.tanh(logits / self.final_logit_softcapping) * self.final_logit_softcapping
         return logits
 
-    # ── Training endpoints ────────────────────────────────────────────────────
-
     def encode(
         self,
         input_ids: torch.LongTensor | None = None,
         decoder_input_ids: torch.LongTensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Embed encoder prompt/sequence ids (replacing image placeholders) and decoder canvas ids."""
         del kwargs
         out: dict[str, Any] = {}
         if input_ids is not None:
@@ -175,20 +482,15 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
         logit_elements_per_chunk: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Project Pass-1 decoder hidden states into chunked soft token embeddings."""
         del kwargs
         if self_cond_hidden_states is None:
             return {"self_conditioning_embeddings": None}
-
         chunk_kwargs: dict[str, Any] = {}
         if logit_elements_per_chunk is not None:
             chunk_kwargs["logit_elements_per_chunk"] = logit_elements_per_chunk
-
-        keep_embed_grad = align_nemo.self_cond_embed_grad_enabled()
+        keep_embed_grad = os.environ.get("VEOMNI_ALIGN_NEMO_SELF_COND_EMBED_GRAD", "0") == "1"
         build_embeddings = (
-            align_nemo.nemo_aligned_self_conditioning_embeddings
-            if keep_embed_grad
-            else chunked_self_conditioning_embeddings
+            _nemo_aligned_self_conditioning_embeddings if keep_embed_grad else chunked_self_conditioning_embeddings
         )
         grad_ctx = contextlib.nullcontext() if keep_embed_grad else torch.no_grad()
         with grad_ctx, set_batch_invariant_mode(bool(self_conditioning_batch_invariant)):
@@ -231,10 +533,7 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
             else:
                 segments = ar_cu_seqlens.numel() - 1
                 if scale.numel() != segments:
-                    raise ValueError(
-                        f"`encoder_ar_row_weight` scales the AR term per example, and a packed row holds "
-                        f"{segments} of them, but {scale.numel()} weights were passed."
-                    )
+                    raise ValueError(f"`encoder_ar_row_weight` has {scale.numel()} weights for {segments} segments.")
                 ar_weights = ar_weights * scale[_segment_ids(ar_cu_seqlens, input_ids.shape[1])]
 
         if get_parallel_state().sp_enabled:
@@ -265,11 +564,9 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
         logit_elements_per_chunk: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Compute Eq. 13 dual-path chunked loss (``L_diff + L_AR``) without materializing full logits."""
         del kwargs
         if hidden_states is None:
             raise ValueError("DiffusionGemmaTextEncoder.decode requires `hidden_states`.")
-
         pack_samples = _packs_samples(self.config, pack_samples)
         logits = self._project_softcapped(hidden_states) if return_logits else None
 
@@ -314,8 +611,6 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
             "logits": logits,
         }
 
-    # ── Entropy-bounded block-diffusion generation FSM ────────────────────────
-
     def _end_of_turn_ids(self) -> list[int]:
         tokenizer = self.tokenizer
         if tokenizer is None:
@@ -339,10 +634,7 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
                 value = getattr(item, "value", None)
                 if isinstance(value, dict) and "input_ids" in value:
                     return {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in value.items()}
-        raise ValueError(
-            "DiffusionGemmaTextEncoder.generate: no encoded prompt in the carrier. The module's preprocessor "
-            "must run before the FSM; check that `data_type: seedomni` and `processing.py` are wired."
-        )
+        raise ValueError("DiffusionGemmaTextEncoder.generate: no encoded prompt in carrier.")
 
     def _sample_fresh_canvas(self, batch_size: int = 1) -> torch.Tensor:
         return torch.randint(
@@ -382,23 +674,18 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
         generation_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Drive the 3-module block-diffusion FSM (``prompt_encode`` then ``diffuse``)."""
         del kwargs
         if self._dg_done:
             return {"decoder_inputs_embeds": None, "commit_canvas_embeds": None, "is_prompt_prefill": False}
 
         gk = generation_kwargs or {}
-
-        # State 1: `prompt_encode` — embed the prompt once and forward image tensors to vision/llm.
         if self._dg_phase == "prompt":
             prompt_inputs = self._extract_prompt_inputs(conversation_list)
             input_ids = prompt_inputs["input_ids"]
             if input_ids.dim() == 1:
                 input_ids = input_ids.unsqueeze(0)
             if input_ids.shape[0] != 1:
-                raise ValueError(
-                    f"DiffusionGemmaTextEncoder.generate handles one sequence at a time, got {input_ids.shape[0]}."
-                )
+                raise ValueError(f"DiffusionGemmaTextEncoder.generate handles 1 sequence, got {input_ids.shape[0]}.")
             enc = self.encode(input_ids=input_ids)
             self._dg_sampler = EntropyBoundedSamplerConfig(
                 num_steps=int(gk.get("num_steps", 48)),
@@ -414,7 +701,7 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
             elif gk.get("seed") is not None:
                 self._dg_generator = torch.Generator(device=self.device).manual_seed(int(gk["seed"]))
             self._dg_phase = "diffuse"
-            out: dict[str, Any] = {
+            return {
                 "encoder_inputs_embeds": enc["encoder_inputs_embeds"],
                 "image_mask": enc["image_mask"],
                 "attention_mask": prompt_inputs.get("attention_mask"),
@@ -423,9 +710,7 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
                 "mm_token_type_ids": prompt_inputs.get("mm_token_type_ids"),
                 "is_prompt_prefill": True,
             }
-            return out
 
-        # State 2: `diffuse` — step 0 of block 0 initializes the first uniform noise canvas.
         if self._dg_canvas is None:
             self._dg_canvas = self._sample_fresh_canvas(batch_size=1)
             self._dg_step = 0
@@ -438,9 +723,7 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
             }
 
         if dg_hidden_states is None:
-            raise RuntimeError(
-                "DiffusionGemmaTextEncoder.generate expects `dg_hidden_states` from `diffusion_gemma_llm`."
-            )
+            raise RuntimeError("DiffusionGemmaTextEncoder.generate expects `dg_hidden_states`.")
 
         sampler = self._dg_sampler or EntropyBoundedSamplerConfig()
         logits = self._project_softcapped(dg_hidden_states)
@@ -463,7 +746,6 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
         if not block_done:
             self._dg_prev_prediction = prediction
             self._dg_step += 1
-            # Untempered soft embeddings for next step's self-conditioning.
             soft_probs = logits.softmax(dim=-1, dtype=torch.float32).to(self.embed_tokens.weight.dtype)
             soft_embeds = torch.matmul(soft_probs, self.embed_tokens.weight) * self.embed_tokens.embed_scale.to(
                 self.embed_tokens.weight.dtype
@@ -483,14 +765,12 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
                 "is_prompt_prefill": False,
             }
 
-        # Block finished: check EOT / max_blocks.
         eos_ids = self._end_of_turn_ids()
         end = _first_end_of_turn(prediction[0], eos_ids)
         self._dg_generated.append(prediction[:, : end + 1] if end is not None else prediction)
         if end is not None or self._dg_block >= self._dg_max_blocks - 1:
             return self._finish_generation()
 
-        # Equation (4): commit finished canvas via causal encoder and start next block.
         commit_canvas_embeds = self.embed_tokens(prediction)
         self._dg_block += 1
         self._dg_step = 0
@@ -508,4 +788,15 @@ class DiffusionGemmaTextEncoder(PretrainedOmniModule):
         return self._finish_generation()
 
 
-__all__ = ["DiffusionGemmaTextEncoder", "SIGNAL_TEXT_DONE"]
+__all__ = [
+    "ChunkLoss",
+    "DiffusionGemmaTextEncoder",
+    "DiffusionGemmaTextScaledWordEmbedding",
+    "EntropyBoundedSamplerConfig",
+    "SIGNAL_TEXT_DONE",
+    "acceptance_mask",
+    "chunked_self_conditioning_embeddings",
+    "chunked_weighted_causal_loss",
+    "chunked_weighted_diffusion_loss",
+    "encoder_ar_targets",
+]

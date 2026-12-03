@@ -27,7 +27,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from .....transformers.llada_v.modeling_llada_v import LLaDAVModel
+from ...llada.llm.modeling import LLaDAModel
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaVLlmConfig
 
@@ -35,11 +35,11 @@ from .configuration import LladaVLlmConfig
 class LladaVLlm(PretrainedOmniModule):
     """LLaDA-V transformer stack receiving text embeddings and projected image features.
 
-    Built with ``with_vision=False`` and ``embed_tokens = nn.Identity()``:
-    ``llada_v_vision`` encodes ``type == "image"`` items, ``llada_text_encoder``
-    handles ``type == "text"`` items + LM head + denoising FSM, and this node
-    merges both modalities' embeddings in conversation order before running the
-    bidirectional transformer layers.
+    Built with ``embed_tokens = nn.Identity()``: ``llada_v_vision`` encodes
+    ``type == "image"`` items, ``llada_text_encoder`` handles ``type == "text"``
+    items + LM head + denoising FSM, and this node merges both modalities'
+    embeddings in conversation order before running the bidirectional
+    transformer layers.
     """
 
     config_class = LladaVLlmConfig
@@ -55,9 +55,8 @@ class LladaVLlm(PretrainedOmniModule):
     def __init__(self, config: LladaVLlmConfig):
         super().__init__(config)
         self.config = config
-        self.language_model = LLaDAVModel._from_config(
+        self.language_model = LLaDAModel._from_config(
             self.config.text_config,
-            with_vision=False,
             attn_implementation=self.config._attn_implementation,
         )
         self.language_model.set_input_embeddings(nn.Identity())
@@ -82,6 +81,17 @@ class LladaVLlm(PretrainedOmniModule):
         vision_dummy_anchor: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        if inputs_embeds is not None:
+            if image_embeds is not None and image_mask is not None and bool(image_mask.any()):
+                mask = image_mask.bool()
+                inputs_embeds = inputs_embeds.masked_scatter(
+                    mask.unsqueeze(-1).expand_as(inputs_embeds),
+                    image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype),
+                )
+            if vision_dummy_anchor is not None:
+                inputs_embeds = inputs_embeds + vision_dummy_anchor.to(
+                    device=inputs_embeds.device, dtype=inputs_embeds.dtype
+                )
         varlen_kwargs = {
             k: kwargs[k] for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k") if k in kwargs
         }
@@ -89,9 +99,6 @@ class LladaVLlm(PretrainedOmniModule):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            image_embeds=image_embeds,
-            image_mask=image_mask,
-            vision_dummy_anchor=vision_dummy_anchor,
             use_cache=False,
             **varlen_kwargs,
         )

@@ -15,8 +15,7 @@
 """LLaDA-V's SigLIP tower as its own SeedOmni module.
 
 Split out of the mask predictor so the tower gets its own parallel plan and its
-own attention backend. ``model_type`` is ``llada_v_vision``, disjoint from the
-vendored ``veomni.models.transformers.llada_v`` entries.
+own attention backend.
 """
 
 from ... import (

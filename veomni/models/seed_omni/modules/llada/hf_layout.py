@@ -25,16 +25,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from ....transformers.llada.configuration_llada import LLaDAConfig
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
-from .llm.configuration import LladaLlmConfig
+from .llm.configuration import LLaDAConfig, LladaLlmConfig
 from .text_encoder.configuration import LladaTextEncoderConfig
 
 
 def _load_tokenizer(model_path: str) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
-    return {"tokenizer": AutoTokenizer.from_pretrained(model_path)}
+    cfg = _load_llada_config(model_path)
+    return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
 
 
 def _load_llada_config(model_path: str) -> LLaDAConfig:
