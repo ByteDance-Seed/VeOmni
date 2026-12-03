@@ -242,8 +242,8 @@ NPU validation runs at two times:
 | moe_implementation | `Optional[str] \| OpsSelection` | host default | MoE experts forward implementation. `fused_triton` uses Triton group-gemm (GPU, SM70+ or MLU); `fused_quack` uses Quack CUTLASS/CuTe (GPU, SM90+); `qat` runs the same fused GEMM with FP8/FP4 fake-quantized operands (SM90+, TileLang); `deepgemm` runs native FP8 expert forward/dgrad/wgrad (Hopper SM90 / Blackwell SM100; see [requirements](../design/deepgemm_moe.md)); `fused_npu` uses the NPU group-gemm kernel; `fused_mlu` uses Apex grouped-GEMM on MLU; `eager` is the reference loop. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `fused_npu` on NPU, `fused_mlu` on MLU with Apex, and `fused_triton` otherwise; explicit incompatible values raise. |
 | cross_entropy_loss_implementation | `Optional[str]` | host default | Cross-entropy loss. `liger_kernel` (GPU/MLU default) fuses `lm_head` linear + CE; requires VeOmni-patched modeling files that pass `hidden_states=`/`weights=` to `self.loss_function(...)` — unpatched HF models that pass logits will RuntimeError. `chunk_loss` is the hardware-agnostic chunked F.linear+CE (CUDA + NPU). `eager` is `F.cross_entropy`. |
 | rms_norm_implementation | `Optional[str]` | host default | RMSNorm. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default for weighted variants; `unweighted` supports only `eager` on NPU and rejects explicit `torch_npu`/`npu`), `triton` (DeepSeek-V3 only; GPU only), `eager`. |
-| gated_mlp_implementation | `Optional[str] \| OpsSelection` | host default | Gated MLP (`act(gate(x)) * up(x)`). Known values: `liger_kernel` (GPU/MLU default, SiLU only), `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, SiLU/`swish` only, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. There is no NPU backend, so unset resolves to `eager` on NPU. |
-| linear_implementation | `Optional[str] \| OpsSelection` | host default | Dense projection for models that own their projections individually. Known values: `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`, `standard` variant only; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, `standard` and `grouped`, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `eager`. Independent of `gated_mlp_implementation`, which covers models that run the fused gated-MLP row. |
+| gated_mlp_implementation | `Optional[str] \| OpsSelection` | host default | Gated MLP (`act(gate(x)) * up(x)`). Known values: `liger_kernel` (GPU/MLU default, SiLU only), `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, SiLU/`swish` only, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. There is no NPU backend, so unset resolves to `eager` on NPU. |
+| linear_implementation | `Optional[str] \| OpsSelection` | host default | Dense projection for models that own their projections individually. Known values: `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` variant only; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, `standard` and `grouped`, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `eager`. Independent of `gated_mlp_implementation`, which covers models that run the fused gated-MLP row. |
 | rotary_pos_emb_implementation | `Optional[str]` | host default | Rotary pos emb. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default), `triton` (per-model: DeepSeek-V3, DeepSeek-V4, Wan; GPU only), `eager`. Variants without a default row (such as `deepseek_v4`, `wan`, `interleave`, `mrope`) resolve to `eager` when unset. |
 | rotary_pos_emb_vision_implementation | `Optional[str]` | host default | Independent implementation choice for the rank-3 vision layout of `rope/full`. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default). |
 | load_balancing_loss_implementation | `Optional[str]` | host default | MoE load-balancing loss. `triton` (GPU default) uses the fused GPU kernel; `eager` (NPU and MLU default) is the pure-PyTorch reference. |
@@ -254,7 +254,7 @@ NPU validation runs at two times:
 | situ_and_mul_implementation | `Optional[str]` | host default | Kimi K3 SituGLU activation. Known values: `eager` (fp32 core, shared by the MoE expert loops), `triton` (fused Triton-Ascend NPU; requires `triton-ascend`). Unset resolves to `triton` on NPU (falling back to `eager` when the package is missing) and to `eager` elsewhere. |
 | dsa_indexer_implementation | `Literal["eager", "cudnn", "cann", "tilelang"]` | `"eager"` | DeepSeek sparse-attention top-k indexer implementation. `tilelang` selects the DeepSeek-V4 Lightning Indexer kernel and requires an SM90+ CUDA GPU. `cann` selects the DeepSeek-V4 Ascend CANN Lightning Indexer and requires `cann_ops_transformer`; it covers unpacked and packed batches whose `position_ids` restart at 0 in every segment, plus context parallelism (a packed CP batch issues one call per intersected sample), and does not cover Ulysses parallelism or decode. The kernel does not compare `position_ids`. On the plain path the indexer tells it the query rows own the whole KV buffer, including an empty-cache prefill, and refuses decode. |
 | dsa_attention_implementation | `Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"]` | `"eager"` | DeepSeek sparse-attention implementation. `tilelang` selects the DeepSeek-V4 sparse MQA kernel and requires an SM90+ CUDA GPU. `triton` selects the same DeepSeek-V4 candidate contract on AMD ROCm; the optional indexer-loss teacher remains TileLang-only. `cann` selects the DeepSeek-V4 Ascend CANN sparse FlashMLA and requires `cann_ops_transformer`; it covers the same unpacked and packed batches as the `cann` indexer, runs any call that carries an `attention_mask` or explicit `topk_idxs` in eager (padded batches work, but those calls take the eager row), and runs layers that have no compressed rows in eager. The compressed selection must either span the local compressed table or be 512/1024 wide, the widths the kernel is built for, so an `index_topk` outside {512, 1024} must cover the whole compressed table; anything narrower is refused. |
-| mhc_implementation | `Literal["eager", "cann", "tilelang", "triton"]` | `"eager"` | DeepSeek V4 manifold-constrained Hyper-Connection implementation. `tilelang` enables the forward/backward path provided by the `tile-kernels` package and requires an SM90+ CUDA GPU. `triton` enables Triton forward/backward kernels adapted from AMD Primus and requires an AMD ROCm GPU. `cann` selects the Ascend CANN fused pre/post kernels with a PyTorch final-head collapse and requires BF16 activations and `cann_ops_transformer`. |
+| mhc_implementation | `Literal["eager", "cann", "tilelang", "triton"]` | `"eager"` | DeepSeek V4 manifold-constrained Hyper-Connection implementation. `tilelang` enables the forward/backward path provided by the `tile-kernels` package and requires an SM90+ CUDA GPU. `triton` enables Triton forward/backward kernels adapted from AMD Primus on AMD ROCm for DeepSeek-V4 only, not V4.1 staggered mHC. `cann` selects the Ascend CANN fused pre/post kernels with a PyTorch final-head collapse and requires BF16 activations and `cann_ops_transformer`. |
 | minimax_sparse_attention_implementation | `Optional[Literal["eager", "torch_npu"]]` | `None` | MiniMax sparse language attention. Defaults to fusion on Ascend and PyTorch elsewhere. Select `eager` to use PyTorch on Ascend. |
 | qsa_attention_implementation | `Literal["eager", "tilelang", "torch_npu"]` | `"eager"` | Qwen4-Exp QSA sparse attention over the indexer's compact global token selection. `eager` expands the selection to a dense mask and is the numerical reference. `tilelang` gathers the selected K/V rows without the quadratic score tensor and requires `tilelang`, BF16 inputs, and an NVIDIA CUDA GPU. `torch_npu` prunes per-query-chunk KV intervals with an int8 scatter mask and runs `torch_npu.npu_fusion_attention` on Ascend NPUs (BF16). Both fused backends raise on an attention mask, have no KV-cache path, and fall back to `eager` with a warning for nonzero attention dropout. |
 | qsa_indexer_implementation | `Literal["eager"]` | `"eager"` | Qwen4-Exp QSA block top-k. `eager` masks invisible blocks with finite `-1.0` and runs PyTorch top-k. Visible scores are ReLU outputs (`>= 0`), so `-1.0` stays below them without an `-inf` sentinel that faults Ascend TopKV2. On NPU the validity gather uses `int8`. Projections, RoPE, and the compressed-row gather stay in the model. |
@@ -469,7 +469,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | pad_to_length | `bool` | `False` | Pad packed sequences to a fixed length (requires `dyn_bsz`). |
 | bsz_warmup_ratio | `float` | `0` | Ratio of batch size warmup steps. |
 | bsz_warmup_init_mbtoken | `int` | `200` | Initial number of tokens in a batch during warmup. |
-| enable_full_determinism | `bool` | `False` | Enable full determinism (bitwise alignment). |
+| enable_full_determinism | `bool` | `False` | Seed everything and disable nondeterministic kernels. Bitwise repeatability additionally needs `VEOMNI_DETERMINISM_STRICT=1`; see [Reproducibility](#reproducibility). |
 | enable_batch_invariant_mode | `bool` | `False` | Enable batch invariant mode. |
 | sync_each_train_step | `bool` | `True` | Synchronize the accelerator before each training step's forward/backward work. Disable to allow async dataloader and H2D work to overlap with the next step. |
 | empty_cache_steps | `int` | `500` | Steps between device-cache cleanup calls. A non-positive value disables scheduled cleanup. |
@@ -483,6 +483,67 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | profile | `ProfileConfig` | — | Torch profiler settings. |
 | channel_loss | `ChannelLossConfig` | — | Detached per-channel causal-LM loss logging. |
 | checkpoint | `CheckpointConfig` | — | Checkpoint saving and loading. |
+
+### Reproducibility
+
+`enable_full_determinism: true` seeds Python, NumPy, Torch and the accelerator,
+and disables cuDNN autotuning. It does **not** change which SDPA backend runs,
+and it is **not** sufficient for a bitwise-reproducible run on its own.
+
+Determinism has two strengths, and only one of them enforces anything:
+
+| Mode | How to enable | Behaviour on an operator with no deterministic kernel |
+| --- | --- | --- |
+| Default | `enable_full_determinism: true` | prints a warning, then runs the **nondeterministic** kernel |
+| Strict | the above **plus** `VEOMNI_DETERMINISM_STRICT=1` | raises, or picks a deterministic kernel where one exists |
+
+The SDPA backwards have nondeterministic kernels, and `enable_full_determinism`
+does not narrow the SDPA backend list, so on a path that lands there the default
+mode leaves low-order bits of e.g. an attention projection's gradient varying
+between runs; the difference compounds over steps. FlashAttention is a separate
+story: `enable_full_determinism` asks for its deterministic kernel in both modes
+(see below), so it stops contributing here unless a caller overrides that.
+Strict mode is opt-in because the deterministic kernels are slower.
+
+`FLASH_ATTENTION_DETERMINISTIC` is set by `enable_full_determinism` in **both**
+modes — it is not switched on by strict mode. It selects the *kernel*: the
+adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per call and
+forwards `deterministic=` to FlashAttention. Strict mode selects the
+*enforcement* (`warn_only`), i.e. what happens elsewhere when no deterministic
+kernel exists.
+
+Both are overridable at the call site, and an explicit value always beats the
+environment:
+
+| Setting | Environment | Explicit argument |
+| --- | --- | --- |
+| Enforcement | `VEOMNI_DETERMINISM_STRICT=1` | `enable_full_determinism(seed, strict=True)` |
+| Flash kernel | `FLASH_ATTENTION_DETERMINISTIC=1` | `deterministic=` passed to the attention call |
+
+`enable_full_determinism(seed, strict=True)` and `VEOMNI_DETERMINISM_STRICT=1`
+produce the same result; the keyword exists so a launcher that cannot set
+environment variables still gets strict mode. `wan` resolves the flash flag
+itself and passes `deterministic=` explicitly, which is why that value wins over
+the variable.
+
+Two things strict mode does not do:
+
+- It does not narrow the SDPA backend list. A masked-attention path that lands
+  on a nondeterministic backend simply raises under `strict` rather than
+  silently degrading, so a configuration that needs bitwise equality there has
+  to narrow the backends itself.
+- It does not cover every custom kernel. MoE expert routing and the scatter-add
+  style reductions in `veomni/ops/` have their own atomic-accumulation kernels
+  with no deterministic variant; strict mode cannot make those bitwise.
+  `enable_batch_invariant_mode` is a different guarantee (one token's result does
+  not depend on what else shares its batch), not a substitute for this one.
+
+So running a config twice under strict mode reproduces bit for bit **only if
+every kernel the run executes has a deterministic path** — true for the
+mask-attention and dense-MLP families exercised in CI, not guaranteed for a
+configuration that routes through one of the kernels above. When it does hold,
+`loss` and `grad_norm` match exactly rather than approximately, which is what
+makes them usable as a refactoring check.
 
 ### TorchCompileConfig
 

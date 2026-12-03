@@ -781,3 +781,62 @@ def test_trim_token_axis_drops_padding_and_stays_contiguous(batch: int):
     whole = trim_token_axis(padded, aligned)
     assert whole.shape[1] == aligned
     assert whole.is_contiguous()
+
+
+def test_mhc_pre_staggered_and_collapse_eager_match_pre_and_gradients():
+    """Staggered ``mhc/pre(collapse=False)`` + ``mhc/collapse`` reproduce ``mhc/pre`` forward and backward."""
+    torch.manual_seed(1)
+    batch, seq_len, hc_mult, hidden = 2, 6, 4, 32
+    norm_eps, hc_eps, sinkhorn_iters = 1e-6, 1e-6, 4
+    mix = (2 + hc_mult) * hc_mult
+    x = torch.randn(batch, seq_len, hc_mult, hidden)
+    fn = torch.randn(mix, hc_mult * hidden) * 0.01
+    scale = torch.randn(3) * 0.01
+    base = torch.randn(mix) * 0.01
+
+    x_pre, fn_pre, scale_pre, base_pre = make_grad_leaves(x, fn, scale, base)
+    post_ref, comb_ref, collapsed_ref = resolve_op("mhc", "pre", "eager").wrapper(
+        x_pre, fn_pre, scale_pre, base_pre, norm_eps, hc_mult, sinkhorn_iters, hc_eps
+    )
+
+    x_c, fn_c, scale_c, base_c = make_grad_leaves(x, fn, scale, base)
+    pre_c, post_c, comb_c = resolve_op("mhc", "pre", "eager").wrapper(
+        x_c, fn_c, scale_c, base_c, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+    )
+    collapsed_c = resolve_op("mhc", "collapse", "eager").wrapper(x_c, pre_c)
+
+    torch.testing.assert_close(post_c, post_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(comb_c, comb_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(collapsed_c, collapsed_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+    grad_outputs = tuple(torch.randn_like(t) for t in (post_c, comb_c, collapsed_c))
+    ref_grads = torch.autograd.grad(
+        (post_ref, comb_ref, collapsed_ref), (x_pre, fn_pre, scale_pre, base_pre), grad_outputs
+    )
+    got_grads = torch.autograd.grad((post_c, comb_c, collapsed_c), (x_c, fn_c, scale_c, base_c), grad_outputs)
+    for got, ref in zip(got_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, ref, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+    # Unsupported non-CUDA input cleanly falls back to exact eager math in tilelang wrappers.
+    from veomni.ops.kernels.mhc.collapse import tilelang as collapse_tilelang
+    from veomni.ops.kernels.mhc.pre import tilelang as pre_tilelang
+
+    x_fb, fn_fb, scale_fb, base_fb = make_grad_leaves(x, fn, scale, base)
+    pre_fb, post_fb, comb_fb = pre_tilelang.wrapper(
+        x_fb, fn_fb, scale_fb, base_fb, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+    )
+    out_fb = collapse_tilelang.wrapper(x_fb, pre_fb)
+    torch.testing.assert_close(post_fb, post_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(comb_fb, comb_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(out_fb, collapsed_ref, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    fb_grads = torch.autograd.grad((post_fb, comb_fb, out_fb), (x_fb, fn_fb, scale_fb, base_fb), grad_outputs)
+    for got, ref in zip(fb_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, ref, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+    # Rank-3 [S, hc, D] inputs collapse along dim=-2 in both eager and tilelang-fallback paths.
+    x_3d, pre_3d = x[0], pre_c[0].detach()
+    c_eager_3d = resolve_op("mhc", "collapse", "eager").wrapper(x_3d, pre_3d)
+    c_tl_3d = collapse_tilelang.wrapper(x_3d, pre_3d)
+    assert c_eager_3d.shape == (seq_len, hidden)
+    torch.testing.assert_close(c_eager_3d, collapsed_c[0].detach(), atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(c_tl_3d, c_eager_3d, atol=EAGER_ATOL, rtol=EAGER_RTOL)
