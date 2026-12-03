@@ -172,10 +172,9 @@ def _run_graph(text_encoder: torch.nn.Module, moe: torch.nn.Module) -> torch.Ten
 # --------------------------------------------------------------------------- wiring
 
 
-def test_qwen3_moe_registers_config_model_and_accelerated_factories():
-    """A split-checkpoint subfolder resolves through all three registries."""
+def test_qwen3_moe_registers_config_and_model_factories():
+    """A split-checkpoint subfolder resolves through both registries."""
     assert "qwen3_moe_llm" in set(OMNI_CONFIG_REGISTRY.valid_keys())
-    assert "qwen3_moe_llm" in set(OMNI_MODEL_REGISTRY.valid_keys())
     assert "qwen3_moe_llm" in set(OMNI_MODEL_REGISTRY.valid_keys())
     # The vocabulary half is MoE-agnostic and must stay the dense module.
     assert "qwen3_text_encoder" in set(OMNI_MODEL_REGISTRY.valid_keys())

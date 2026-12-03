@@ -1461,7 +1461,12 @@ class BagelQwen2MoTAttention(nn.Module):
         max_length_q: int,
         max_length_k: int,
     ) -> torch.Tensor:
-        """Run packed inference attention using Flex/Magi for prefill and FlashAttention-2 for decode/denoise."""
+        """Run packed inference attention using Flex/Magi for prefill and FlashAttention-2 for decode/denoise.
+
+        A *dense* mask means an ``sdpa`` / ``eager`` backend: it must reach packed
+        SDPA, because FlashAttention-2 takes a varlen ``cu_seqlens`` contract and
+        ignores a dense mask. Only a maskless decode/denoise step may use FA2.
+        """
         if isinstance(attention_mask, (BlockMask, MagiAttentionMask)):
             attn_op = self._resolve_packed_attn_op(context="packed prefill")
             packed_attn_output, _ = attn_op(
@@ -1478,7 +1483,7 @@ class BagelQwen2MoTAttention(nn.Module):
             )
             return packed_attn_output.squeeze(0)
 
-        if self.veomni_denoise_attn is not None:
+        if self.veomni_denoise_attn is not None and attention_mask is None:
             packed_attn_output, _ = self.veomni_denoise_attn(
                 self,
                 packed_query_states.transpose(0, 1).unsqueeze(0),

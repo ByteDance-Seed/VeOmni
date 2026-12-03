@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 import torch
 
@@ -260,45 +260,6 @@ class MotGenerationState:
         return float(generation_kwargs.get("cfg_img_scale", 1.0)) > 1.0
 
     # ── Denoise velocity round ──────────────────────────────────
-
-    def iter_serial_denoise_inputs(
-        self,
-        query: torch.Tensor,
-        generation_kwargs: dict[str, object],
-        *,
-        timestep: object,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> Iterator[dict[str, Any]]:
-        """Yield one ``forward_inference`` input dict per active CFG branch."""
-        query = query.to(device=device, dtype=dtype)
-        query_len = int(query.shape[0])
-        if query_len < 3:
-            raise ValueError("BAGEL Qwen2-MoT denoise query must include start/end marker embeddings.")
-
-        branches = self._denoise_branches_for_timestep(generation_kwargs, timestep)
-        self._pending_denoise_branches = branches
-        self._pending_denoise_query_len = query_len
-        for branch in branches:
-            context = self._cache_for_branch(branch)
-            context.require_ready()
-            cache_len = context.cache_len()
-            packed_key_value_indexes = context.packed_key_value_indexes
-            if packed_key_value_indexes is None:
-                packed_key_value_indexes = torch.empty(0, device=device, dtype=torch.long)
-            yield {
-                "packed_query_sequence": query,
-                "query_lens": torch.tensor([query_len], device=device, dtype=torch.int32),
-                "packed_query_position_ids": context.repeated_position_ids(query_len, device=device),
-                "packed_query_indexes": torch.arange(
-                    cache_len, cache_len + query_len, device=device, dtype=torch.long
-                ),
-                "past_key_values": context.cache,
-                "key_values_lens": context.key_values_lens,
-                "packed_key_value_indexes": packed_key_value_indexes,
-                "packed_text_indexes": torch.tensor([0, query_len - 1], device=device, dtype=torch.long),
-                "packed_vae_token_indexes": torch.arange(1, query_len - 1, device=device, dtype=torch.long),
-            }
 
     def preprocess_parallel_denoise_inputs(
         self,

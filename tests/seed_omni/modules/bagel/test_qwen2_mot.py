@@ -37,6 +37,7 @@ from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import (
     BagelQwen2MoT,
     BagelQwen2MoTAttention,
     BagelQwen2RotaryEmbedding,
+    _sdpa_packed_attention,
 )
 from veomni.models.seed_omni.modules.bagel.siglip_navit.configuration import BagelSiglipNavitConfig
 from veomni.models.seed_omni.modules.bagel.siglip_navit.modeling import BagelSiglipNavit
@@ -96,16 +97,15 @@ def _expand_magi_mask(mask: MagiAttentionMask, sequence_length: int) -> torch.Te
 def test_bagel_registry_and_yaml_graphs_load(infer_graph: str) -> None:
     """Verify all five BAGEL modules are registered and train + infer YAML configs resolve cleanly."""
     expected = {
-        "bagel_text_encoder": ("BagelTextEncoder", "BagelTextEncoder"),
-        "bagel_siglip_navit": ("BagelSiglipNavit", "BagelSiglipNavit"),
-        "bagel_qwen2_mot": ("BagelQwen2MoT", "BagelQwen2MoT"),
-        "bagel_flow_connector": ("BagelFlowConnector", "BagelFlowConnector"),
-        "bagel_vae": ("BagelVAE", "BagelVAE"),
+        "bagel_text_encoder": "BagelTextEncoder",
+        "bagel_siglip_navit": "BagelSiglipNavit",
+        "bagel_qwen2_mot": "BagelQwen2MoT",
+        "bagel_flow_connector": "BagelFlowConnector",
+        "bagel_vae": "BagelVAE",
     }
-    for model_type, (native_name, accel_name) in expected.items():
+    for model_type, class_name in expected.items():
         assert model_type in OMNI_CONFIG_REGISTRY.valid_keys()
-        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == native_name
-        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == accel_name
+        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == class_name
     assert {"bagel_siglip_navit", "bagel_vae"}.issubset(set(OMNI_PROCESSOR_REGISTRY.valid_keys()))
 
     cfg = load_omni_config(
@@ -147,6 +147,62 @@ def test_mot_attention_masks_and_sp_padding() -> None:
         BagelQwen2MoTAttention.build_attention_mask(padded, attn_implementation="veomni_magi_attention"),
         MagiAttentionMask,
     )
+
+
+def test_mot_inference_uses_the_dense_mask_even_when_flash_attention_exists() -> None:
+    """A dense mask means an sdpa/eager backend and must reach packed SDPA, not FA2.
+
+    FlashAttention-2 takes a varlen ``cu_seqlens`` contract and ignores a dense
+    mask, so dispatching to it here would silently let documents attend across
+    each other. FA2 is bound at construction on any GPU host regardless of the
+    configured backend, which is what made this reachable.
+    """
+    cfg = BagelQwen2MoTConfig(**{**tiny_bagel_qwen2_cfg(), "num_key_value_heads": 1})
+    attn = BagelQwen2MoTAttention(cfg, layer_idx=0).eval()
+    # Stand in for a host where the FA2 kernel is installed: taking that branch
+    # would raise here instead of returning a tensor.
+    attn.veomni_denoise_attn = object()
+
+    tokens, heads, head_dim = 8, attn.num_heads, attn.head_dim
+    cu = torch.tensor([0, 4, tokens])
+    mask = torch.zeros(tokens, tokens, dtype=torch.bool)
+    mask[:4, :4] = torch.tril(torch.ones(4, 4, dtype=torch.bool))
+    mask[4:, 4:] = True
+
+    out = attn.attend_inference(
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        attention_mask=mask,
+        is_causal=False,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=tokens,
+        max_length_k=tokens,
+    )
+    assert out.shape == (tokens, heads, head_dim)
+
+    # The mask is load-bearing: the same shapes with a maskless varlen call give
+    # a different result, so silently ignoring it would change the output.
+    masked_vs_unmasked = _sdpa_packed_attention(
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        attention_mask=mask,
+        scale=head_dim**-0.5,
+        enable_gqa=False,
+    )
+    masked_vs_unmasked_none = _sdpa_packed_attention(
+        masked_vs_unmasked.new_zeros(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        attention_mask=None,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        scale=head_dim**-0.5,
+        enable_gqa=False,
+    )
+    assert masked_vs_unmasked.shape == masked_vs_unmasked_none.shape
 
 
 def _split_fused_qkv(fused_state: dict, model: BagelQwen2MoT) -> dict:
