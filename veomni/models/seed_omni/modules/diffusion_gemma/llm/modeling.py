@@ -52,7 +52,11 @@ class DiffusionGemmaLlm(PretrainedOmniModule):
     config_class = DiffusionGemmaLlmConfig
     base_model_prefix = "diffusion_gemma_llm"
     main_input_name = "encoder_inputs_embeds"
-    _no_split_modules = ["DiffusionGemmaEncoderTextLayer", "DiffusionGemmaDecoderTextLayer"]
+    # List ONLY the decoder layer class: encoder and decoder share the same
+    # parameter objects, so listing both would wrap the shared weights in two
+    # FSDP2 units and fail in backward `setStorage` (see
+    # `DiffusionGemmaPreTrainedModel._no_split_modules`).
+    _no_split_modules = ["DiffusionGemmaDecoderTextLayer"]
     supports_gradient_checkpointing = True
     _supports_sdpa = True
     _supports_flex_attn = True

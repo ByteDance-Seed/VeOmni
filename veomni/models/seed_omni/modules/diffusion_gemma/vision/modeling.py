@@ -40,6 +40,7 @@ class DiffusionGemmaVision(PretrainedOmniModule):
 
     config_class = DiffusionGemmaVisionConfig
     base_model_prefix = "diffusion_gemma_vision"
+    _no_split_modules = ["Gemma4VisionEncoderLayer"]
     supports_gradient_checkpointing = True
     _supports_sdpa = True
     _supports_flash_attn = True

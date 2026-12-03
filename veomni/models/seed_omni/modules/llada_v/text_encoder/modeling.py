@@ -71,8 +71,8 @@ class LladaVTextEncoder(LladaTextEncoder):
             "before the FSM; check that `data_type: seedomni` and `processing.py` are both wired."
         )
 
-    def _emit_next_embeds(self) -> dict[str, Any]:
-        out = super()._emit_next_embeds()
+    def _embed_current_row(self) -> dict[str, Any]:
+        out = super()._embed_current_row()
         if self._infer_image_embeds is not None:
             out["image_embeds"] = self._infer_image_embeds
             image_mask = self._infer_image_mask
