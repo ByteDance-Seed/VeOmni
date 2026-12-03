@@ -156,8 +156,10 @@ attention masks and reference-image layouts. Regenerate caches produced before
 the DiffSynth preprocessing and BF16 alignment. The offline trainer checks the
 cache version and reports when a new embedding run is needed. Use a fresh
 output directory for the new shards and point offline training to that directory.
-Regenerate the cache after changing the images, prompts, resolution, encoder
-weights, dtype or processor. Keep `enable_edit` consistent across both stages.
+Use the same model snapshot and conditioning settings for both stages. Regenerate
+the cache when the source examples or their order change, or when you change the
+resolution, Qwen3-VL or VAE weights, conditioning dtype, or processor. Keep
+`enable_edit` consistent across both stages.
 Only load caches you produced or trust because the format serializes tensors with pickle.
 
 ## Training semantics and limits
@@ -252,6 +254,19 @@ weight, prediction, weighted loss, and parameter gradients exactly on tiny
 text-to-image and two-reference edit cases. Both cases used the same SDPA
 backend, model weights, timestep index, and BCHW noise. The released BF16 VAE
 also matched DiffSynth on 32 x 32 and 64 x 96 RGBA inputs.
+
+### Historical GPU and Ascend results
+
+Four online runs of VeOmni and DiffSynth on GPU and Ascend each completed 130
+optimizer updates with frozen condition encoders and synchronized noise,
+timesteps, and loss weights. The mean absolute per-step loss difference was
+4.01e-5 between VeOmni and DiffSynth on GPU, 3.35e-5 between the two frameworks
+on Ascend, and 9.27e-5 between VeOmni on GPU and VeOmni on Ascend.
+
+A separate Ascend offline smoke test validated 80 cached examples and completed
+five DiT updates on all 16 ranks. These experiments used earlier revisions.
+See the [pull request test section](https://github.com/ByteDance-Seed/VeOmni/pull/1529#test)
+for the hardware validation status of the PR revision.
 
 The native 7.115B DiT matches all 297 tensor names and shapes in the released
 checkpoint. The earlier Diffusers-backed implementation also ran a 64 x 64
