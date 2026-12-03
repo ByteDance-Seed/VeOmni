@@ -125,6 +125,47 @@ train_dataset = build_dataset(
 )
 ```
 
+### LeRobot datasets
+
+Export a LeRobot v3.0 dataset to frame-level Parquet for use with the
+`mapping` or `iterable` builder. Run the converter in a separate Python
+environment with `lerobot==0.4.4` installed, since LeRobot and VeOmni require
+different versions of `datasets`. The converter uses LeRobot's own decoder
+to resolve frames within shared video shards.
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+Pass `--root` to use an existing local dataset. The `--revision` option
+selects the Hub revision for downloads. Each row contains the
+original frame, episode and global indices, the timestamp in seconds,
+the task string, `observation.state`, `action`, and one PNG byte column per
+RGB camera using the original camera key. Exporting individual camera
+frames uses more disk space than the source MP4 files.
+
+In the VeOmni environment, read the file with the existing builder:
+
+```python
+from io import BytesIO
+
+from PIL import Image
+
+from veomni.data import build_dataset
+
+dataset = build_dataset("mapping", train_path="episode-1.parquet")
+sample = dataset[0]
+with Image.open(BytesIO(sample["observation.images.front"])) as image:
+    front = image.convert("RGB")
+```
+
+A VLA training recipe supplies its own transform and collator for camera
+selection, observation and action windows, and policy-specific preprocessing.
+
 ### Interleave Dataset
 To use interleave dataset, pass a `dataset.yaml` file path to the `data.train_path` argument. The argument management system will parse the file and build the interleave dataset based on `data.datasets_type`.
 

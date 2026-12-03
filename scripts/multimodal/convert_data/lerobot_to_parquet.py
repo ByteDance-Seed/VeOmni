@@ -1,0 +1,87 @@
+"""Export frame-level LeRobot v3.0 samples for VeOmni's Parquet loader."""
+
+import argparse
+from io import BytesIO
+from itertools import islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+from torchvision.transforms.functional import to_pil_image
+
+
+def _encode_camera(frame: torch.Tensor) -> bytes:
+    if frame.ndim != 3 or frame.shape[0] != 3:
+        raise ValueError(f"Expected a single CHW RGB frame, got shape {tuple(frame.shape)}.")
+    if frame.is_floating_point():
+        frame = frame.mul(255).round().to(torch.uint8)
+    with BytesIO() as buffer:
+        to_pil_image(frame).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+def export_lerobot_dataset(dataset, output_path: Path) -> None:
+    """Write one row per frame, keeping camera and action data at the same index."""
+    if output_path.suffix != ".parquet":
+        raise ValueError("Output path must end in .parquet.")
+    if not len(dataset):
+        raise ValueError("No frames found in the selected episodes.")
+
+    camera_keys = dataset.meta.camera_keys
+    required_features = {"observation.state", "action"}
+    missing_features = required_features - dataset.meta.features.keys()
+    if missing_features or not camera_keys:
+        raise ValueError(
+            f"Expected RGB cameras, state, and actions. Missing numeric features: {sorted(missing_features)}"
+        )
+
+    numeric_fields = [
+        ("index", pa.int64()),
+        ("episode_index", pa.int64()),
+        ("frame_index", pa.int64()),
+        ("timestamp", pa.float32()),
+        ("observation.state", pa.list_(pa.float32())),
+        ("action", pa.list_(pa.float32())),
+    ]
+    camera_fields = [(key, pa.binary()) for key in camera_keys]
+    schema = pa.schema([("task", pa.string()), *numeric_fields, *camera_fields])
+
+    def rows():
+        for index in range(len(dataset)):
+            sample = dataset[index]
+            row = {key: sample[key].tolist() for key, _ in numeric_fields}
+            row["task"] = sample["task"]
+            row.update({key: _encode_camera(sample[key]) for key in camera_keys})
+            yield row
+
+    frames = rows()
+    # Publish only a complete file so the loader cannot pick up a partial export.
+    with TemporaryDirectory(dir=output_path.parent, prefix=".lerobot-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / output_path.name
+        with pq.ParquetWriter(tmp_path, schema) as writer:
+            while batch := list(islice(frames, 64)):
+                writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+        tmp_path.replace(output_path)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-id", required=True, help="LeRobot dataset ID on the Hugging Face Hub.")
+    parser.add_argument("--root", type=Path, help="Path to an existing local LeRobot dataset.")
+    parser.add_argument("--revision", help="Hub tag, branch, or commit to use when downloading missing files.")
+    parser.add_argument("--episodes", nargs="+", type=int, help="Episode indices to export. Defaults to all episodes.")
+    parser.add_argument("--output", required=True, type=Path, help="Destination .parquet file.")
+    args = parser.parse_args()
+
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    dataset = LeRobotDataset(
+        args.repo_id, root=args.root, revision=args.revision, episodes=args.episodes, video_backend="pyav"
+    )
+    export_lerobot_dataset(dataset, args.output)
+
+
+if __name__ == "__main__":
+    main()
