@@ -33,11 +33,18 @@ import torch.nn.functional as F
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.utils import SAFE_WEIGHTS_INDEX_NAME as DIFFUSERS_SAFE_WEIGHTS_INDEX_NAME
 from diffusers.utils import SAFETENSORS_WEIGHTS_NAME as DIFFUSERS_SAFE_WEIGHTS_NAME
+from diffusers.utils import _add_variant
 from torch import nn
 from transformers import initialization
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import ModelOutput
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, cached_file
+from transformers.utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
+    SAFE_WEIGHTS_NAME,
+    WEIGHTS_INDEX_NAME,
+    WEIGHTS_NAME,
+    cached_file,
+)
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import (
@@ -574,23 +581,31 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             return super().from_pretrained(path, *args, config=config, **kwargs)
 
         variant = kwargs.get("variant")
-        lookup_kwargs = {"_raise_exceptions_for_missing_entries": False, **hub_kwargs}
-        if kwargs.get("use_safetensors") is not False:
+        use_safetensors = kwargs.get("use_safetensors")
+        lookup_kwargs = {
+            "_raise_exceptions_for_missing_entries": False,
+            "_raise_exceptions_for_connection_errors": False,
+            **hub_kwargs,
+        }
+        if use_safetensors is not False:
             for filename in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME):
-                if variant is not None:
-                    stem, extension = filename.rsplit(".", 1)
-                    filename = f"{stem}.{variant}.{extension}"
-                if cached_file(path, filename, **lookup_kwargs) is not None:
+                if cached_file(path, _add_variant(filename, variant), **lookup_kwargs) is not None:
                     return super().from_pretrained(path, *args, config=config, **kwargs)
             if variant is None:
                 for filename in (DIFFUSERS_SAFE_WEIGHTS_NAME, DIFFUSERS_SAFE_WEIGHTS_INDEX_NAME):
                     if cached_file(path, filename, **lookup_kwargs) is not None:
                         config.transformers_weights = filename
                         return super().from_pretrained(path, *args, config=config, **kwargs)
+        if use_safetensors is not True:
+            for filename in (WEIGHTS_NAME, WEIGHTS_INDEX_NAME):
+                if cached_file(path, _add_variant(filename, variant), **lookup_kwargs) is not None:
+                    kwargs["use_safetensors"] = False
+                    return super().from_pretrained(path, *args, config=config, **kwargs)
 
         # Legacy Diffusers variants and binary weights use Diffusers' resolver.
         # Standard safetensors above stream directly into the native model.
         from .checkpoint import QwenImage21Transformer2DModel as Checkpoint
+        from .checkpoint import resolve_diffusers_dtype
 
         dispatch = {
             key: kwargs.pop(key)
@@ -600,7 +615,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         torch_dtype = kwargs.pop("torch_dtype", None)
         dtype = kwargs.pop("dtype", None) or torch_dtype
         if dtype == "auto":
-            dtype = None
+            dtype = config.dtype or resolve_diffusers_dtype(path, variant, use_safetensors, hub_kwargs)
         if dtype is not None:
             dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
             kwargs["torch_dtype"] = dtype

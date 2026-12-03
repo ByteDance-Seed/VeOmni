@@ -169,8 +169,10 @@ def test_ragged_batch_averages_target_losses_and_gradients():
         ({"max_shard_size": "8KB"}, {}),
         ({"variant": "ema"}, {"variant": "ema"}),
         ({"safe_serialization": False}, {"use_safetensors": False}),
+        ({"variant": "ema", "max_shard_size": "8KB"}, {"variant": "ema"}),
+        ({"safe_serialization": False, "max_shard_size": "8KB"}, {"use_safetensors": False}),
     ],
-    ids=["sharded", "variant", "legacy-bin"],
+    ids=["sharded", "variant", "legacy-bin", "sharded-variant", "sharded-bin"],
 )
 def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, save_options, load_options):
     torch.manual_seed(7)
@@ -192,6 +194,10 @@ def test_checkpoint_roundtrip_preserves_upstream_names_and_attention(tmp_path, s
     cast = QwenImage21Transformer2DModel.from_pretrained(tmp_path, dtype=torch.bfloat16, **load_options)
     for name, param in cast.named_parameters():
         torch.testing.assert_close(param, model.get_parameter(name).to(torch.bfloat16), atol=0, rtol=0)
+    bf16_dir = tmp_path / "bf16"
+    cast.save_pretrained(bf16_dir, **save_options)
+    automatic = QwenImage21Transformer2DModel.from_pretrained(bf16_dir, dtype="auto", **load_options)
+    torch.testing.assert_close(automatic.state_dict(), cast.state_dict(), atol=0, rtol=0)
 
 
 def test_all_checkpoint_config_inputs_validate_patch_size(tmp_path):
@@ -252,10 +258,17 @@ def test_masked_first_prompt_query_has_finite_native_gradients():
 
 
 @pytest.mark.parametrize("shard_size", [8_192, 5_000_000_000], ids=["sharded", "single-file"])
-def test_trainer_export_converts_to_diffusers(tmp_path, shard_size):
+@pytest.mark.parametrize("safe_serialization", [True, False], ids=["safetensors", "pytorch-bin"])
+def test_trainer_export_converts_to_diffusers(tmp_path, shard_size, safe_serialization):
     model = QwenImage21Transformer2DModel(tiny_config()).to(torch.bfloat16)
     export_dir = tmp_path / "hf_export"
-    save_model_weights(str(export_dir), model.state_dict(), shard_size=shard_size, model_assets=[model.config])
+    save_model_weights(
+        str(export_dir),
+        model.state_dict(),
+        shard_size=shard_size,
+        safe_serialization=safe_serialization,
+        model_assets=[model.config],
+    )
     loaded = QwenImage21Transformer2DModel.from_pretrained(export_dir, dtype="auto", attn_implementation="sdpa")
     component_dir = tmp_path / "transformer"
     loaded.save_pretrained(component_dir)
