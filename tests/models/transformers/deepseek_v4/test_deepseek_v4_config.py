@@ -22,10 +22,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config as UpstreamConfig
-
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
+from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config as UpstreamConfig
+
 from veomni.models.transformers.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from veomni.ops import OpsSelection, SiteOverride
 
@@ -190,6 +190,30 @@ def test_qat_recipe_allows_explicit_fp8_experts_for_fp4_checkpoint_on_rocm(monke
     config.validate_build_prerequisites()
     assert config.expert_dtype == "fp8"
     assert config.quantization_config["expert_dtype"] == "fp8"
+
+
+def test_qat_recipe_normalizes_object_backed_quantization_metadata(monkeypatch):
+    class QuantizationConfig:
+        def __init__(self):
+            self.expert_dtype = "fp4"
+            self.weight_block_size = [128, 128]
+
+        def to_dict(self):
+            return {
+                "expert_dtype": self.expert_dtype,
+                "weight_block_size": self.weight_block_size,
+            }
+
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config = _qat_config(expert_dtype="fp4")
+    config.quantization_config = QuantizationConfig()
+    config.ops_config.moe_implementation = OpsSelection(name="qat", kwargs={"dtype": "fp8"})
+
+    config.validate_build_prerequisites()
+
+    assert config.expert_dtype == "fp8"
+    assert config.quantization_config.expert_dtype == "fp8"
+    assert config.quantization_config.to_dict()["expert_dtype"] == "fp8"
 
 
 @pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])

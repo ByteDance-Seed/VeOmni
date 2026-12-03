@@ -232,7 +232,8 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
         ):
             raise ValueError(f"DeepSeek-V4 QAT block_size values must be positive powers of two, got {qat_blocks}.")
 
-        quant_config = getattr(self, "quantization_config", None) or {}
+        raw_quant_config = getattr(self, "quantization_config", None)
+        quant_config = raw_quant_config or {}
         if not isinstance(quant_config, dict):
             quant_config = quant_config.to_dict() if hasattr(quant_config, "to_dict") else vars(quant_config)
         raw_weight_block_size = quant_config.get("weight_block_size")
@@ -281,6 +282,11 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             effective_dtype = next(iter(effective_dtypes))
             self.expert_dtype = effective_dtype
             quant_config["expert_dtype"] = effective_dtype
+            if raw_quant_config is not None and not isinstance(raw_quant_config, dict):
+                try:
+                    raw_quant_config.expert_dtype = effective_dtype
+                except (AttributeError, TypeError):
+                    self.quantization_config = quant_config
 
         if "fp4" in effective_dtypes:
             import torch
