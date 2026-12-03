@@ -20,8 +20,9 @@ across three SeedOmni modules without an offline rewrite:
 * ``diffusion_gemma_vision``       — ``model.encoder.vision_tower.*`` + ``model.encoder.embed_vision.*``
   (empty no-op module on text-only checkpoints with ``vision_config=None``)
 * ``diffusion_gemma_text_encoder`` — ``model.decoder.embed_tokens.*`` (+ ``lm_head.*`` when untied) + tokenizer
-* ``diffusion_gemma_llm``          — shared encoder/decoder layers + norm + ``self_conditioning``
-  (``model.decoder.*`` + ``model.encoder.language_model.*``)
+* ``diffusion_gemma_llm``          — single shared transformer stack ``decoder.*``
+  (from ``model.decoder.*``) plus per-layer 1-float ``encoder_layers.*.layer_scalar``
+  buffers (from ``model.encoder.language_model.layers.*.layer_scalar``).
 """
 
 from __future__ import annotations
@@ -128,9 +129,8 @@ DIFFUSION_GEMMA_HF_LAYOUT = OmniHFLayout(
         ),
         "diffusion_gemma_llm": OmniHFModuleLayout(
             key_prefixes=(
-                ("model.decoder.", "model.decoder."),
-                ("model.encoder.language_model.layers.", "model.encoder.language_model.layers."),
-                ("model.encoder.language_model.norm.", "model.encoder.language_model.norm."),
+                ("model.decoder.", "decoder."),
+                ("model.encoder.language_model.layers.", "encoder_layers."),
             ),
             build_config=_build_llm_config,
         ),

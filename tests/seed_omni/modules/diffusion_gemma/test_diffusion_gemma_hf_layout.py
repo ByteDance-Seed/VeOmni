@@ -122,15 +122,15 @@ def test_diffusion_gemma_hf_layout_registered_and_routes_cleanly():
     )
     assert layout.route("model.decoder.layers.0.self_attn.q_proj.weight") == (
         "diffusion_gemma_llm",
-        "model.decoder.layers.0.self_attn.q_proj.weight",
+        "decoder.layers.0.self_attn.q_proj.weight",
     )
     assert layout.route("model.decoder.self_conditioning.weight") == (
         "diffusion_gemma_llm",
-        "model.decoder.self_conditioning.weight",
+        "decoder.self_conditioning.weight",
     )
     assert layout.route("model.encoder.language_model.layers.0.layer_scalar") == (
         "diffusion_gemma_llm",
-        "model.encoder.language_model.layers.0.layer_scalar",
+        "encoder_layers.0.layer_scalar",
     )
     # Encoder embed_tokens is a tied duplicate of decoder.embed_tokens and must NOT route into llm.
     assert layout.route("model.encoder.language_model.embed_tokens.weight") is None
@@ -181,16 +181,16 @@ def test_diffusion_gemma_direct_load_and_export_roundtrip(
         assert vision.embed_vision is None
         assert sum(p.numel() for p in vision.parameters()) == 0
 
-    # Verify loaded weights match HF source identically.
+    # Verify loaded weights match HF source identically with a single physical layer stack.
     assert torch.equal(te.embed_tokens.weight, hf_model.model.decoder.embed_tokens.weight)
     assert te.lm_head is None  # tied
-    assert torch.equal(llm.model.decoder.norm.weight, hf_model.model.decoder.norm.weight)
-    assert llm.model.encoder.language_model.norm.weight is llm.model.decoder.norm.weight
+    assert torch.equal(llm.decoder.norm.weight, hf_model.model.decoder.norm.weight)
+    assert not hasattr(llm, "retie_shared_weights")
 
     # Mutate weights, export back to HF layout, and verify round-trip fidelity.
     with torch.no_grad():
         te.embed_tokens.weight.add_(0.25)
-        llm.model.decoder.norm.weight.add_(0.5)
+        llm.decoder.norm.weight.add_(0.5)
         if vision.embed_vision is not None:
             for p in vision.embed_vision.parameters():
                 p.add_(0.125)
@@ -209,7 +209,7 @@ def test_diffusion_gemma_direct_load_and_export_roundtrip(
     orig_sd = load_file(str(ckpt / "model.safetensors"))
     assert set(exported_sd.keys()) == set(orig_sd.keys())
     assert torch.allclose(exported_sd["model.decoder.embed_tokens.weight"], te.embed_tokens.weight)
-    assert torch.allclose(exported_sd["model.decoder.norm.weight"], llm.model.decoder.norm.weight)
+    assert torch.allclose(exported_sd["model.decoder.norm.weight"], llm.decoder.norm.weight)
     if with_vision:
         for k, v in vision.embed_vision.state_dict().items():
             assert torch.allclose(exported_sd[f"model.encoder.embed_vision.{k}"], v)

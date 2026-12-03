@@ -1912,9 +1912,7 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel):
                     "implements a bidirectional block. Pack text-only samples."
                 )
 
-        image_mask = None
-        if inputs_embeds is None or pixel_values is not None:
-            image_mask = self.get_placeholder_mask(input_ids, inputs_embeds)
+        image_mask = self.get_placeholder_mask(input_ids, inputs_embeds)
 
         # Replace image id with PAD if the image token if OOV, to avoid index-errors
         llm_input_ids = None
@@ -2111,7 +2109,7 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
     @auto_docstring
     def forward(
         self,
-        decoder_input_ids: torch.LongTensor | None = None,
+        decoder_input_ids: torch.LongTensor,
         past_key_values: Cache | None = None,
         self_conditioning_logits: torch.FloatTensor | None = None,
         self_conditioning_embeddings: torch.FloatTensor | None = None,
@@ -2119,7 +2117,6 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
         decoder_attention_mask: torch.Tensor | dict | None = None,
         decoder_position_ids: torch.LongTensor | None = None,
         canvas_intervals: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
-        decoder_inputs_embeds: torch.FloatTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutput:
         r"""
@@ -2154,11 +2151,7 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 "The decoder of DiffusionGemma always uses a cache, so it doesn't accept the `use_cache` argument"
             )
 
-        if (decoder_input_ids is None) == (decoder_inputs_embeds is None):
-            raise ValueError("You must specify exactly one of `decoder_input_ids` or `decoder_inputs_embeds`.")
-        inputs_embeds = (
-            decoder_inputs_embeds if decoder_inputs_embeds is not None else self.embed_tokens(decoder_input_ids)
-        )
+        inputs_embeds = self.embed_tokens(decoder_input_ids)
 
         # No signal means the all-zero self-conditioning vector used by the released
         # model and by the training objective. It is not equivalent to softmaxing
@@ -2660,8 +2653,6 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         decoder_attention_mask: torch.Tensor | dict | None = None,
         decoder_position_ids: torch.LongTensor | None = None,
         pack_samples: bool = False,
-        inputs_embeds: torch.FloatTensor | None = None,
-        decoder_inputs_embeds: torch.FloatTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> DiffusionGemmaModelOutputWithPast:
         r"""
@@ -2712,7 +2703,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
                 "and carry visibility as a key-side mask, which cannot say that this canvas reads one "
                 "sample's context and that one reads another's."
             )
-        if pack_samples and input_ids is None and inputs_embeds is None:
+        if pack_samples and input_ids is None:
             raise ValueError(
                 "packing samples needs the encoder row it is packing: the sample boundaries are read off "
                 "`position_ids` as the encoder runs, and a decode against a prebuilt cache has no way to "
@@ -2723,10 +2714,9 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         # they are named explicitly rather than left in `**kwargs` because `kwargs` also
         # flows into the decoder below, which has no vision path and would choke on them.
         encoder_last_hidden_state = None
-        if input_ids is not None or inputs_embeds is not None:
+        if input_ids is not None:
             encoder_outputs = self.encoder(
                 input_ids=input_ids,
-                inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
                 position_ids=position_ids,
@@ -2739,19 +2729,18 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             past_key_values = encoder_outputs.past_key_values
             encoder_last_hidden_state = encoder_outputs.last_hidden_state
         elif past_key_values is None:
-            raise ValueError("Either `input_ids`, `inputs_embeds`, or `past_key_values` must be provided.")
+            raise ValueError("Either `input_ids` or `past_key_values` must be provided.")
 
         # 2: Run decoder with bidirectional self-attention in the canvas, and cross-attention to the KV cache.
         # In other words, the decoder attends to all tokens, KV cache and canvas, by default.
 
         # 2.a.: Prepare inputs for the decoder
         # If the canvas is unset, randomly sample from the vocabulary with uniform distribution
-        if decoder_input_ids is None and decoder_inputs_embeds is None:
-            ref_batch = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+        if decoder_input_ids is None:
             decoder_input_ids = torch.randint(
                 low=0,
                 high=self.config.text_config.vocab_size,
-                size=(ref_batch, self.config.canvas_length),
+                size=(input_ids.shape[0], self.config.canvas_length),
                 device=self.decoder.device,
             )
 
@@ -2762,7 +2751,6 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         # concatenating them along the sequence instead would break sliding attention.
         decoder_outputs = self._decode_canvases(
             decoder_input_ids=decoder_input_ids,
-            decoder_inputs_embeds=decoder_inputs_embeds,
             past_key_values=past_key_values,
             self_conditioning_logits=self_conditioning_logits,
             self_conditioning_embeddings=self_conditioning_embeddings,
@@ -2783,7 +2771,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
 
     def _decode_canvases(
         self,
-        decoder_input_ids: torch.LongTensor | None,
+        decoder_input_ids: torch.LongTensor,
         past_key_values: Cache | None,
         self_conditioning_logits: torch.FloatTensor | None,
         self_conditioning_embeddings: torch.FloatTensor | None,
@@ -2791,13 +2779,8 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         decoder_attention_mask: torch.Tensor | dict | None,
         decoder_position_ids: torch.LongTensor | None,
         packed_position_ids: torch.LongTensor | None = None,
-        decoder_inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ) -> BaseModelOutput:
-        is_embeds = decoder_inputs_embeds is not None
-        token_ndim = decoder_inputs_embeds.ndim - 1 if is_embeds else decoder_input_ids.ndim
-        canvas_len = decoder_inputs_embeds.shape[-2] if is_embeds else decoder_input_ids.shape[-1]
-
         if (
             decoder_position_ids is None
             and packed_position_ids is None
@@ -2806,28 +2789,26 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             if past_key_values is None:
                 raise ValueError("deriving decoder positions from its context mask requires the encoder cache")
             decoder_position_ids = _decoder_positions_from_context_mask(
-                decoder_attention_mask, _decoder_cache_span(past_key_values), canvas_len
+                decoder_attention_mask, _decoder_cache_span(past_key_values), decoder_input_ids.shape[-1]
             )
 
         # CHANGED: every canvas here reads the encoder KV cache, and under sequence
         # parallelism this rank holds a slice of it. `flat_seq` is the dispatch that
         # was built for that -- see `dg_sequence_parallel` -- and the ways in that
         # bypass it are refused where they part company below.
-        if token_ndim == 2:
+        if decoder_input_ids.ndim == 2:
             refuse_decoder_path_under_sequence_parallelism(
                 "one canvas per row",
                 "it is the generation shape, which carries no intervals over the cache.",
             )
             if packed_position_ids is not None:
-                ref_shape = tuple(decoder_inputs_embeds.shape if is_embeds else decoder_input_ids.shape)
                 raise ValueError(
                     "a packed encoder row needs its canvases stacked as `(1, num_canvases, canvas_length)`, "
-                    f"got {ref_shape}. One canvas per row is the generation shape, and "
+                    f"got {tuple(decoder_input_ids.shape)}. One canvas per row is the generation shape, and "
                     "it carries nothing to say which packed sample the canvas belongs to."
                 )
             return self.decoder(
-                decoder_input_ids=None if is_embeds else decoder_input_ids,
-                decoder_inputs_embeds=decoder_inputs_embeds,
+                decoder_input_ids=decoder_input_ids,
                 past_key_values=past_key_values,
                 self_conditioning_logits=self_conditioning_logits,
                 self_conditioning_embeddings=self_conditioning_embeddings,
@@ -2836,11 +2817,10 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
                 decoder_position_ids=decoder_position_ids,
                 **kwargs,
             )
-        if token_ndim != 3:
-            ref_shape = tuple(decoder_inputs_embeds.shape if is_embeds else decoder_input_ids.shape)
+        if decoder_input_ids.ndim != 3:
             raise ValueError(
                 "`decoder_input_ids` must be `(batch, canvas_length)` or "
-                f"`(batch, num_canvases, canvas_length)`, got {ref_shape}."
+                f"`(batch, num_canvases, canvas_length)`, got {tuple(decoder_input_ids.shape)}."
             )
         if self.config.canvas_batching == "flat_batch":
             refuse_decoder_path_under_sequence_parallelism(
@@ -2848,8 +2828,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
                 "it repeats the cache onto the canvas rows and concatenates it.",
             )
             return self._decode_canvases_flat_batch(
-                decoder_input_ids=None if is_embeds else decoder_input_ids,
-                decoder_inputs_embeds=decoder_inputs_embeds,
+                decoder_input_ids=decoder_input_ids,
                 past_key_values=past_key_values,
                 self_conditioning_logits=self_conditioning_logits,
                 self_conditioning_embeddings=self_conditioning_embeddings,
@@ -2860,8 +2839,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             )
         if _canvas_mode(self.config) == "flat_seq":
             return self._decode_canvases_flat_seq(
-                decoder_input_ids=None if is_embeds else decoder_input_ids,
-                decoder_inputs_embeds=decoder_inputs_embeds,
+                decoder_input_ids=decoder_input_ids,
                 past_key_values=past_key_values,
                 self_conditioning_logits=self_conditioning_logits,
                 self_conditioning_embeddings=self_conditioning_embeddings,
@@ -2875,7 +2853,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             "`canvas_batching: serial`",
             "each canvas is decoded on its own against the whole cache.",
         )
-        batch_size, num_canvases = decoder_inputs_embeds.shape[:2] if is_embeds else decoder_input_ids.shape[:2]
+        batch_size, num_canvases, _canvas_length = decoder_input_ids.shape
         hidden_states = []
         for index in range(num_canvases):
             mask_k = decoder_attention_mask
@@ -2902,8 +2880,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
                 pos_k = decoder_position_ids[:, index]
             hidden_states.append(
                 self.decoder(
-                    decoder_input_ids=None if is_embeds else decoder_input_ids[:, index],
-                    decoder_inputs_embeds=decoder_inputs_embeds[:, index] if is_embeds else None,
+                    decoder_input_ids=decoder_input_ids[:, index],
                     past_key_values=past_key_values,
                     self_conditioning_logits=sc_logits_k,
                     self_conditioning_embeddings=sc_embeddings_k,
@@ -2917,14 +2894,13 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
 
     def _decode_canvases_flat_batch(
         self,
-        decoder_input_ids: torch.LongTensor | None,
+        decoder_input_ids: torch.LongTensor,
         past_key_values: Cache | None,
         self_conditioning_logits: torch.FloatTensor | None,
         self_conditioning_embeddings: torch.FloatTensor | None,
         self_conditioning_mask: torch.BoolTensor | None,
         decoder_attention_mask: torch.Tensor | dict | None,
         decoder_position_ids: torch.LongTensor | None,
-        decoder_inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ) -> BaseModelOutput:
         """The serial loop's K passes as one pass over ``B * K`` rows.
@@ -2943,12 +2919,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         would make an unrelated mismatch look like a fold. DG_PREFIX then gathers each
         canvas's prefix out of the one shared copy.
         """
-        is_embeds = decoder_inputs_embeds is not None
-        if is_embeds:
-            batch_size, num_canvases, canvas_length, hidden_size = decoder_inputs_embeds.shape
-        else:
-            batch_size, num_canvases, canvas_length = decoder_input_ids.shape
-            hidden_size = None
+        batch_size, num_canvases, canvas_length = decoder_input_ids.shape
         if isinstance(decoder_attention_mask, dict):
             raise ValueError(
                 "`canvas_batching='flat_batch'` needs the unbuilt decoder mask: a mask mapping is already "
@@ -2956,14 +2927,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             )
 
         outputs = self.decoder(
-            decoder_input_ids=None
-            if is_embeds
-            else decoder_input_ids.reshape(batch_size * num_canvases, canvas_length),
-            decoder_inputs_embeds=(
-                decoder_inputs_embeds.reshape(batch_size * num_canvases, canvas_length, hidden_size)
-                if is_embeds
-                else None
-            ),
+            decoder_input_ids=decoder_input_ids.reshape(batch_size * num_canvases, canvas_length),
             past_key_values=past_key_values,
             self_conditioning_logits=_fold_canvas_axis(
                 self_conditioning_logits, batch_size, num_canvases, stacked_ndim=4
@@ -2984,7 +2948,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
 
     def _decode_canvases_flat_seq(
         self,
-        decoder_input_ids: torch.LongTensor | None,
+        decoder_input_ids: torch.LongTensor,
         past_key_values: Cache | None,
         self_conditioning_logits: torch.FloatTensor | None,
         self_conditioning_embeddings: torch.FloatTensor | None,
@@ -2992,7 +2956,6 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         decoder_attention_mask: torch.Tensor | dict | None,
         decoder_position_ids: torch.LongTensor | None,
         packed_position_ids: torch.LongTensor | None = None,
-        decoder_inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ) -> BaseModelOutput:
         """The serial loop's K passes as one pass over ``B`` rows of ``K * C`` tokens.
@@ -3013,14 +2976,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         than one sample's. The absolute interval is rebased to the start of the sample
         it belongs to, so preceding packed samples do not shift its positions.
         """
-        is_embeds = decoder_inputs_embeds is not None
-        if is_embeds:
-            batch_size, num_canvases, canvas_length, hidden_size = decoder_inputs_embeds.shape
-            device = decoder_inputs_embeds.device
-        else:
-            batch_size, num_canvases, canvas_length = decoder_input_ids.shape
-            hidden_size = None
-            device = decoder_input_ids.device
+        batch_size, num_canvases, canvas_length = decoder_input_ids.shape
         if isinstance(decoder_attention_mask, dict):
             raise ValueError(
                 "`canvas_batching='flat_seq'` needs the unbuilt decoder mask: a mask mapping is already "
@@ -3045,6 +3001,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
         # back to that length before it reads them.
         cache_length = full_cache_length(past_key_values.get_seq_length())
         tokens = num_canvases * canvas_length
+        device = decoder_input_ids.device
 
         encoder_visible = _flat_seq_encoder_visibility(
             decoder_attention_mask, batch_size, num_canvases, canvas_length, cache_length, device
@@ -3111,10 +3068,7 @@ class DiffusionGemmaModel(DiffusionGemmaPreTrainedModel):
             )
 
         outputs = self.decoder(
-            decoder_input_ids=None if is_embeds else decoder_input_ids.reshape(batch_size, tokens),
-            decoder_inputs_embeds=decoder_inputs_embeds.reshape(batch_size, tokens, hidden_size)
-            if is_embeds
-            else None,
+            decoder_input_ids=decoder_input_ids.reshape(batch_size, tokens),
             past_key_values=past_key_values,
             self_conditioning_logits=self_conditioning_logits,
             self_conditioning_embeddings=self_conditioning_embeddings,

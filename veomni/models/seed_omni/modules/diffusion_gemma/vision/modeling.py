@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DiffusionGemma vision tower + multimodal projector as a SeedOmni module."""
+"""DiffusionGemma vision tower + multimodal projector as a SeedOmni module.
+
+Owns ONLY vision encoding (``vision_tower`` + ``embed_vision``): turns
+``pixel_values`` + ``image_position_ids`` into projected ``image_embeds`` in
+language-model hidden space. Merging ``image_embeds`` into
+``encoder_inputs_embeds`` is handled downstream by ``diffusion_gemma_llm``.
+"""
 
 from __future__ import annotations
 
@@ -31,11 +37,8 @@ class DiffusionGemmaVision(PretrainedOmniModule):
     """Owns ``vision_tower`` and ``embed_vision`` for DiffusionGemma.
 
     When ``config.vision_config is None`` (text-only checkpoints), allocates no
-    parameters and passes embeddings through untouched. When ``pixel_values``
-    are present, encodes and projects them into language-model space and
-    scatters them into ``encoder_inputs_embeds`` at ``image_mask`` so both the
-    self-conditioning pass and the main pass receive the merged prompt
-    embeddings.
+    parameters and returns ``{}``. When ``pixel_values`` are present, encodes
+    and projects them into language-model space and returns ``{"image_embeds": ...}``.
     """
 
     config_class = DiffusionGemmaVisionConfig
@@ -80,71 +83,41 @@ class DiffusionGemmaVision(PretrainedOmniModule):
         projection_dtype = self.embed_vision.embedding_projection.weight.dtype
         return self.embed_vision(inputs_embeds=last_hidden_state.to(projection_dtype))
 
-    def _encode_and_scatter(
-        self,
-        encoder_inputs_embeds: torch.FloatTensor | None = None,
-        pixel_values: torch.FloatTensor | None = None,
-        image_position_ids: torch.LongTensor | None = None,
-        image_mask: torch.BoolTensor | None = None,
-    ) -> dict[str, Any]:
-        if pixel_values is None or self.vision_tower is None:
-            return {}
-        image_features = self.get_image_features(
-            pixel_values=pixel_values,
-            image_position_ids=image_position_ids,
-        )
-        if encoder_inputs_embeds is None:
-            return {"image_embeds": image_features}
-        if image_mask is None:
-            raise ValueError(
-                "DiffusionGemmaVision requires `image_mask` when scattering into `encoder_inputs_embeds`."
-            )
-        image_features = image_features.to(device=encoder_inputs_embeds.device, dtype=encoder_inputs_embeds.dtype)
-        expanded_mask = image_mask.to(encoder_inputs_embeds.device).unsqueeze(-1).expand_as(encoder_inputs_embeds)
-        if encoder_inputs_embeds[expanded_mask].numel() != image_features.numel():
-            raise ValueError(
-                f"Image features and image tokens do not match: tokens={int(image_mask.sum())}, "
-                f"features={image_features.shape}."
-            )
-        merged = encoder_inputs_embeds.masked_scatter(expanded_mask, image_features)
-        return {"encoder_inputs_embeds": merged}
-
     def forward(
         self,
-        encoder_inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
         image_position_ids: torch.LongTensor | None = None,
-        image_mask: torch.BoolTensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
-        return self._encode_and_scatter(
-            encoder_inputs_embeds=encoder_inputs_embeds,
-            pixel_values=pixel_values,
-            image_position_ids=image_position_ids,
-            image_mask=image_mask,
-        )
+        if pixel_values is None or self.vision_tower is None:
+            return {}
+        return {
+            "image_embeds": self.get_image_features(
+                pixel_values=pixel_values,
+                image_position_ids=image_position_ids,
+            )
+        }
 
+    @torch.no_grad()
     def generate(
         self,
-        encoder_inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
         image_position_ids: torch.LongTensor | None = None,
-        image_mask: torch.BoolTensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
         if pixel_values is None or self.vision_tower is None:
             return {}
         target_device = self.embed_vision.embedding_projection.weight.device
-        return self._encode_and_scatter(
-            encoder_inputs_embeds=encoder_inputs_embeds,
-            pixel_values=pixel_values.to(target_device),
-            image_position_ids=(
-                image_position_ids.to(target_device) if isinstance(image_position_ids, torch.Tensor) else None
-            ),
-            image_mask=image_mask,
-        )
+        return {
+            "image_embeds": self.get_image_features(
+                pixel_values=pixel_values.to(target_device),
+                image_position_ids=(
+                    image_position_ids.to(target_device) if isinstance(image_position_ids, torch.Tensor) else None
+                ),
+            )
+        }
 
 
 __all__ = ["DiffusionGemmaVision"]

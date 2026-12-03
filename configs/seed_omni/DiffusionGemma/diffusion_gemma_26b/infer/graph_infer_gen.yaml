@@ -1,6 +1,6 @@
 # DiffusionGemma generation FSM (3 modules: vision + text_encoder + llm):
 #
-#   prompt_encode: text_encoder embeds prompt -> vision scatters image patches -> llm prefills KV cache
+#   prompt_encode: text_encoder embeds prompt -> vision emits image_embeds -> llm merges & prefills KV cache
 #   diffuse:       text_encoder runs one entropy-bounded denoising step (and emits canvas embeds +
 #                  optional commit_canvas_embeds on block rollover) -> llm runs decoder (+ optional
 #                  encoder commit) -> loop until text_done.

@@ -68,8 +68,6 @@ class DiffusionGemmaLlmConfig(OmniModuleConfig):
         cfg_dict.update(forwarded)
         self.backbone_config = DiffusionGemmaConfig(**cfg_dict)
         self.freeze = bool(freeze)
-        # Exposed at top level so `parallel_plan.retie_encoder_to_decoder` reads the
-        # exact same sharing flag without reaching into `backbone_config`.
         self.tie_word_embeddings = bool(self.backbone_config.tie_word_embeddings)
         self.canvas_length = int(self.backbone_config.canvas_length)
         self.canvas_batching = self.backbone_config.canvas_batching

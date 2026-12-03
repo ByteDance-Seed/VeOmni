@@ -24,6 +24,7 @@ from veomni.data.data_collator import DiffusionGemmaCollator
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.mixins.base_mixin import hook_name
 from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.diffusion_gemma.hf_layout import DIFFUSION_GEMMA_HF_LAYOUT
 from veomni.models.seed_omni.modules.diffusion_gemma.llm import DiffusionGemmaLlm, DiffusionGemmaLlmConfig
 from veomni.models.seed_omni.modules.diffusion_gemma.llm.accelerated import DiffusionGemmaLlmAccelerated
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder import (
@@ -214,9 +215,12 @@ def _build_split_omni_from_reference(
             vision_mod.embed_vision.load_state_dict(ev_sd, strict=True)
 
         llm_target_keys = set(llm_mod.state_dict().keys())
-        llm_sd = {k: v for k, v in ref_sd.items() if k in llm_target_keys}
+        llm_sd = {}
+        for k, v in ref_sd.items():
+            routed = DIFFUSION_GEMMA_HF_LAYOUT.route(k)
+            if routed is not None and routed[0] == "diffusion_gemma_llm" and routed[1] in llm_target_keys:
+                llm_sd[routed[1]] = v
         llm_mod.load_state_dict(llm_sd, strict=True)
-        llm_mod.retie_shared_weights()
 
     train_edges = [
         {"from": "diffusion_gemma_text_encoder.encode", "to": "diffusion_gemma_vision"},
@@ -575,10 +579,12 @@ def test_three_module_training_dag_matches_monolithic_loss_and_grads(
     # Check decoder + self_conditioning parameter gradients match.
     ref_params = dict(ref_model.named_parameters())
     for name, param in llm.named_parameters():
-        if param.grad is None and ref_params[name].grad is None:
+        src_name = DIFFUSION_GEMMA_HF_LAYOUT.source_key("diffusion_gemma_llm", name)
+        assert src_name in ref_params, (name, src_name)
+        if param.grad is None and ref_params[src_name].grad is None:
             continue
-        assert param.grad is not None and ref_params[name].grad is not None, f"grad presence mismatch on {name}"
-        assert torch.allclose(param.grad, ref_params[name].grad, atol=1e-4, rtol=1e-4), (
+        assert param.grad is not None and ref_params[src_name].grad is not None, f"grad presence mismatch on {name}"
+        assert torch.allclose(param.grad, ref_params[src_name].grad, atol=1e-4, rtol=1e-4), (
             f"grad mismatch on {name} ({canvas_batching}, sc={self_conditioning_prob})"
         )
 
@@ -716,7 +722,7 @@ def test_three_module_generation_fsm_matches_block_autoregressive_generate():
     assert artefacts[0]["value"] == expected_text
 
 
-def test_diffusion_gemma_llm_parallel_plan_and_retie():
+def test_diffusion_gemma_llm_parallel_plan_and_single_shared_stack():
     cfg = _tiny_dg_config(canvas_batching="serial", canvas_length=4, with_vision=False)
     llm_cfg_dict = cfg.to_dict()
     llm_cfg_dict["vision_config"] = None
@@ -726,12 +732,37 @@ def test_diffusion_gemma_llm_parallel_plan_and_retie():
     llm = DiffusionGemmaLlmAccelerated(llm_cfg)
     plan = llm.get_parallel_plan()
     assert "ep" in plan.extra_parallel_plan
-    assert "model.decoder.layers.*.experts.gate_up_proj" in plan.extra_parallel_plan["ep"]
-    assert "model.decoder.layers.*.experts.down_proj" in plan.extra_parallel_plan["ep"]
+    assert "decoder.layers.*.experts.gate_up_proj" in plan.extra_parallel_plan["ep"]
+    assert "decoder.layers.*.experts.down_proj" in plan.extra_parallel_plan["ep"]
+    assert not hasattr(llm, "retie_shared_weights")
+    # Every parameter belongs to the single `decoder.*` stack; `encoder_layers` holds only scalar buffers.
+    assert all(name.startswith("decoder.") for name, _ in llm.named_parameters())
+    assert len(list(llm.encoder_layers.parameters())) == 0
 
-    # Encoder and decoder share weights; breaking one and calling retie_shared_weights restores it.
-    llm.model.encoder.language_model.norm.weight = torch.nn.Parameter(llm.model.decoder.norm.weight.clone())
-    assert llm.model.encoder.language_model.norm.weight is not llm.model.decoder.norm.weight
-    retied = llm.retie_shared_weights()
-    assert retied >= 1
-    assert llm.model.encoder.language_model.norm.weight is llm.model.decoder.norm.weight
+
+def test_diffusion_gemma_llm_meta_init_initializes_all_weights_and_buffers():
+    cfg = _tiny_dg_config(canvas_batching="serial", canvas_length=4, with_vision=False)
+    llm_cfg_dict = cfg.to_dict()
+    llm_cfg_dict["vision_config"] = None
+    llm_cfg = DiffusionGemmaLlmConfig(backbone_config=llm_cfg_dict)
+    llm_cfg._attn_implementation = "eager"
+
+    with torch.device("meta"):
+        llm = DiffusionGemmaLlm(llm_cfg)
+    llm.to_empty(device="cpu")
+    with torch.no_grad():
+        for p in llm.parameters():
+            p.fill_(float("nan"))
+        for b in llm.buffers():
+            if b.is_floating_point():
+                b.fill_(float("nan"))
+    llm.init_weights()
+
+    for name, p in llm.named_parameters():
+        assert torch.isfinite(p).all(), f"uninitialized parameter after meta init_weights: {name}"
+    for name, b in llm.named_buffers():
+        if b.is_floating_point():
+            assert torch.isfinite(b).all(), f"uninitialized buffer after meta init_weights: {name}"
+    for i, layer in enumerate(llm.decoder.layers):
+        assert float(layer.layer_scalar.item()) == 1.0
+        assert float(llm.encoder_layers[i].layer_scalar.item()) == 1.0

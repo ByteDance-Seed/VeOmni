@@ -24,7 +24,7 @@ from .....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ..modeling import DiffusionGemmaVision
 
 
-_VISION_KEYS = ("encoder_inputs_embeds", "pixel_values", "image_position_ids", "image_mask")
+_VISION_KEYS = ("pixel_values", "image_position_ids")
 
 
 class TrainingMixin(TrainingModuleMixin):

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .......models.transformers.diffusion_gemma.parallel_plan import get_parallel_plan as _dg_parallel_plan
+from torch.distributed._tensor import Shard
+
+from .......distributed.parallel_plan import ParallelPlan
 from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
@@ -28,6 +30,8 @@ from ..modeling import DiffusionGemmaLlm
 _SELF_COND_KEYS = (
     "encoder_inputs_embeds",
     "decoder_inputs_embeds",
+    "image_embeds",
+    "image_mask",
     "attention_mask",
     "position_ids",
     "mm_token_type_ids",
@@ -41,6 +45,8 @@ _SELF_COND_KEYS = (
 _FORWARD_KEYS = (
     "encoder_inputs_embeds",
     "decoder_inputs_embeds",
+    "image_embeds",
+    "image_mask",
     "attention_mask",
     "position_ids",
     "mm_token_type_ids",
@@ -65,8 +71,16 @@ class TrainingMixin(TrainingModuleMixin):
     def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _FORWARD_KEYS if k in kwargs}
 
-    def get_parallel_plan(self):
-        return _dg_parallel_plan()
+    def get_parallel_plan(self) -> ParallelPlan:
+        """Shard the single shared expert weight stack along the expert axis — no retie needed."""
+        return ParallelPlan(
+            extra_parallel_plan={
+                "ep": {
+                    "decoder.layers.*.experts.gate_up_proj": Shard(0),
+                    "decoder.layers.*.experts.down_proj": Shard(0),
+                }
+            },
+        )
 
 
 class VeOmniMixin(BaseMixin, TrainingMixin, InferenceModuleMixin):

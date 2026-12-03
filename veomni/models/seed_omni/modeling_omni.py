@@ -727,15 +727,6 @@ class OmniModel(PreTrainedModel):
             assets.extend(module.get_assets())
         return assets
 
-    def retie_shared_weights(self) -> int:
-        """Delegate ``retie_shared_weights`` to any child module that defines it (for ``fsdp_scope='model'``)."""
-        total = 0
-        for _, module in self.named_omni_modules():
-            hook = getattr(type(module), "retie_shared_weights", None)
-            if callable(hook):
-                total += int(hook(module) or 0)
-        return total
-
 
 def _sum_losses(losses: dict[str, Any]) -> Any | None:
     if not losses:
