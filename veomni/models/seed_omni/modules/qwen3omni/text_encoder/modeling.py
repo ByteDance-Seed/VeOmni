@@ -280,10 +280,6 @@ class Qwen3OmniTextEncoder(TextEncoder):
             tokenizer, add_speech_system_prompt=self.config.add_speech_system_prompt
         )
 
-    def _init_training_state(self) -> None:
-        """Training-graph caches; called from ``__init__`` after the base build."""
-        self._talker_prompt_views: Optional[list[tuple[torch.Tensor, list[PromptSegment], torch.Tensor]]] = None
-
     @pre_forward("encode")
     def encode_pre(
         self,

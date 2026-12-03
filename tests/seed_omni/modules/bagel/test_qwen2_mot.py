@@ -182,27 +182,22 @@ def test_mot_inference_uses_the_dense_mask_even_when_flash_attention_exists() ->
     )
     assert out.shape == (tokens, heads, head_dim)
 
-    # The mask is load-bearing: the same shapes with a maskless varlen call give
-    # a different result, so silently ignoring it would change the output.
-    masked_vs_unmasked = _sdpa_packed_attention(
-        torch.randn(tokens, heads, head_dim),
-        torch.randn(tokens, heads, head_dim),
-        torch.randn(tokens, heads, head_dim),
-        attention_mask=mask,
-        scale=head_dim**-0.5,
-        enable_gqa=False,
-    )
-    masked_vs_unmasked_none = _sdpa_packed_attention(
-        masked_vs_unmasked.new_zeros(tokens, heads, head_dim),
-        torch.randn(tokens, heads, head_dim),
-        torch.randn(tokens, heads, head_dim),
+    # The mask is load-bearing: the same tensors scored with the packed mask and
+    # with a maskless varlen call differ, so silently dropping it changes the
+    # output rather than just its shape.
+    q, k, v = (torch.randn(tokens, heads, head_dim) for _ in range(3))
+    with_mask = _sdpa_packed_attention(q, k, v, attention_mask=mask, scale=head_dim**-0.5, enable_gqa=False)
+    without_mask = _sdpa_packed_attention(
+        q,
+        k,
+        v,
         attention_mask=None,
         cu_seq_lens_q=cu,
         cu_seq_lens_k=cu,
         scale=head_dim**-0.5,
         enable_gqa=False,
     )
-    assert masked_vs_unmasked.shape == masked_vs_unmasked_none.shape
+    assert not torch.allclose(with_mask, without_mask, atol=1e-3)
 
 
 def _split_fused_qkv(fused_state: dict, model: BagelQwen2MoT) -> dict:
