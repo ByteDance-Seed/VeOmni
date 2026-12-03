@@ -116,6 +116,26 @@ def test_a_graph_mixing_loss_conventions_is_refused():
         trainer._graph_loss_is_step_mean()
 
 
+def test_loss_free_modules_are_excluded_from_loss_convention_check():
+    """Feature-producing modules with ``emits_loss = False`` (such as a standalone
+    vision tower) do not participate in the loss-convention agreement check."""
+    trainer = OmniTrainer.__new__(OmniTrainer)
+    trainer.model = SimpleNamespace(
+        module_runtimes={
+            "vision": SimpleNamespace(model=SimpleNamespace(emits_loss=False, loss_is_step_mean=False)),
+            "backbone": SimpleNamespace(model=SimpleNamespace(emits_loss=True, loss_is_step_mean=True)),
+        }
+    )
+    assert trainer._graph_loss_is_step_mean() is True
+
+    trainer.model = SimpleNamespace(
+        module_runtimes={
+            "vision": SimpleNamespace(model=SimpleNamespace(emits_loss=False, loss_is_step_mean=False)),
+        }
+    )
+    assert trainer._graph_loss_is_step_mean() is False
+
+
 def test_an_exhausted_iterator_does_not_count_a_step():
     """``train`` catches the ``StopIteration`` and runs ``epoch_end``, whose
     checkpoints (and a later resume) read ``global_step``."""

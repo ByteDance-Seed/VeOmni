@@ -61,4 +61,10 @@ def register_llada_v_omni_processor():
 # trainer/inferencer that go through it) can read a `LLaDA-V-VeOmni` checkpoint in
 # place. Imported last so the layout module's own imports of `.configuration`
 # resolve against an already-populated package.
-from . import hf_layout  # noqa: F401  E402
+# Side-effect only: register the split-out tower. Imported after `hf_layout` for
+# the same reason, and it has to happen at all because the training graph names
+# `llada_v_vision` as a node -- an unregistered module type fails at graph build.
+from . import (
+    hf_layout,  # noqa: F401  E402
+    vision,  # noqa: F401  E402
+)

@@ -1,6 +1,5 @@
 """LLaDA-V: image-aware template and transform, packed multimodal loss, converter."""
 
-import importlib.util
 import json
 import os
 
@@ -9,7 +8,7 @@ import torch
 from PIL import Image
 from transformers import SiglipImageProcessor
 
-from tests.models.test_llada import MASK_ID, REPO_ROOT, _CharTokenizer, _fake_ps, _toy_model
+from tests.models.test_llada import MASK_ID, _CharTokenizer, _fake_ps, _toy_model
 from veomni.data.chat_template import build_chat_template
 from veomni.data.data_collator import DataCollateInfo, MainCollator
 from veomni.data.data_transform import DATA_TRANSFORM_REGISTRY
@@ -241,39 +240,70 @@ def test_placeholder_count_must_match_the_images(monkeypatch):
         model(**batch, use_cache=False)
 
 
-def _converter():
-    spec = importlib.util.spec_from_file_location(
-        "convert_lladav_to_veomni", os.path.join(REPO_ROOT, "scripts", "convert_lladav_to_veomni.py")
+def test_llava_llada_config_normalization():
+    from veomni.models.seed_omni.modules.llada_v.hf_layout import (
+        _DEFAULT_MASK_TOKEN_ID,
+        _VISION_LAYER_PREFIX,
+        _count_vision_layers,
+        convert_llava_llada_config,
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
-
-def test_converter_self_test():
-    _converter().self_test()
+    src = {
+        "model_type": "llava_llada",
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 32,
+        "vocab_size": 126349,
+        "max_position_embeddings": 16384,
+        "rope_theta": 500000.0,
+        "eos_token_id": 126081,
+        "bos_token_id": 128000,
+        "mm_hidden_size": 1152,
+        "mm_vision_select_layer": -2,
+        "mm_projector_type": "mlp2x_gelu",
+        "mm_vision_select_feature": "patch",
+        "mm_newline_position": "grid",
+    }
+    names = [f"{_VISION_LAYER_PREFIX}{i}.mlp.fc1.weight" for i in range(26)]
+    cfg = convert_llava_llada_config(src, _count_vision_layers(names), _DEFAULT_MASK_TOKEN_ID)
+    assert cfg["vision_config"]["num_hidden_layers"] == 26 and cfg["mm_vision_select_layer"] == -1
+    assert cfg["head_dim"] == 128 and cfg["pad_token_id"] == 126081
+    assert "bos_token_id" not in cfg, "an out-of-vocabulary BOS must not be copied"
+    assert convert_llava_llada_config(src, 26, _DEFAULT_MASK_TOKEN_ID, 126080)["bos_token_id"] == 126080
+    untruncated = convert_llava_llada_config(src, 27, _DEFAULT_MASK_TOKEN_ID)
+    assert untruncated["mm_vision_select_layer"] == -2
+    for field, value in (("mm_projector_type", "linear"), ("mm_vision_select_feature", "cls_patch")):
+        with pytest.raises(ValueError):
+            convert_llava_llada_config({**src, field: value}, 26, _DEFAULT_MASK_TOKEN_ID)
 
 
 @pytest.mark.skipif(not os.path.exists(REAL_CKPT), reason="LLaDA-V checkpoint not mounted")
 def test_model_matches_the_real_checkpoint_layout():
     from safetensors import safe_open
 
+    from veomni.models.seed_omni.modules.llada_v.hf_layout import (
+        _count_vision_layers,
+        _resolve_bos_token_id,
+        _resolve_mask_token_id,
+        convert_llava_llada_config,
+    )
     from veomni.models.transformers.llada_v.configuration_llada_v import LLaDAVConfig
     from veomni.models.transformers.llada_v.modeling_llada_v import LLaDAVForConditionalGeneration
 
-    converter = _converter()
     with open(os.path.join(REAL_CKPT, "config.json")) as f:
         src_cfg = json.load(f)
     with open(os.path.join(REAL_CKPT, "model.safetensors.index.json")) as f:
         weight_map = json.load(f)["weight_map"]
-    cfg = converter.convert_config(
+    cfg = convert_llava_llada_config(
         src_cfg,
-        converter.count_vision_layers(weight_map),
-        converter.resolve_mask_token_id(REAL_CKPT),
-        converter.resolve_bos_token_id(REAL_CKPT),
+        _count_vision_layers(weight_map),
+        _resolve_mask_token_id(REAL_CKPT),
+        _resolve_bos_token_id(REAL_CKPT),
     )
     assert cfg["mask_token_id"] == MASK_ID and cfg["bos_token_id"] < cfg["vocab_size"]
-    config = LLaDAVConfig(**{k: v for k, v in cfg.items() if k not in ("model_type", "architectures", "torch_dtype")})
+    config = LLaDAVConfig(**{k: v for k, v in cfg.items() if k not in ("model_type", "architectures", "dtype")})
     assert config.image_seq_len == 756
     with torch.device("meta"):
         model = LLaDAVForConditionalGeneration(config)

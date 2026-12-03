@@ -1,18 +1,19 @@
-# LLaDA-V (LLaDA-8B + SigLIP) masked-diffusion SFT as a single SeedOmni module.
+# LLaDA-V (LLaDA-8B + SigLIP) masked-diffusion SFT as two SeedOmni modules
+# (`llada_v_vision -> llada_v_omni`).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada_v/llada_v_8b/train/base.yaml \
-#     --model.model_path /path/to/LLaDA-V-VeOmni \
+#     --model.model_path /path/to/LLaDA-V \
 #     --data.train_path /path/to/train.jsonl
 #
-# Convert first (config rewrite, symlinked shards, SigLIP preprocessor config):
-#   python scripts/convert_lladav_to_veomni.py --src LLaDA-V --dst LLaDA-V-VeOmni
+# `model.model_path` accepts a native upstream LLaDA-V checkpoint (`llava_llada`)
+# directly via `LLADA_V_HF_LAYOUT`, or a pre-split SeedOmni directory.
 #
 # Each image is one 384px tile of `image_seq_len` slots (27 * 28 = 756) that are
 # never masked; only the answer text is. The upstream AnyRes tiling is not
-# implemented -- the converter says so too -- so a sample that upstream would
-# split into up to four tiles trains on a single one here.
+# implemented, so a sample that upstream would split into up to four tiles trains
+# on a single one here.
 model:
-  model_path: LLaDA-V-VeOmni
+  model_path: LLaDA-V
   model_config:
     modules: configs/seed_omni/Llada_v/llada_v_8b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada_v/llada_v_8b/train/graph_train.yaml
@@ -51,6 +52,7 @@ model:
     lr_decay_style: cosine
     weight_decay: 0.0
     max_grad_norm: 1.0
+    grad_clip_scope: global
 
 data:
   data_type: seedomni

@@ -1,12 +1,14 @@
-# LLaDA-V generation FSM: the dense module's remasking loop over an image prompt.
-#
-# Same loop as `Llada/llada_8b/infer/graph_infer_gen.yaml`. The difference is that
-# the prompt carries image slots, which the module scatters into the embeddings on
-# its first pass (`pixel_values` / `image_mask` from the carrier); later passes
-# decode tokens against that already-embedded context.
-initial: diffuse
+# LLaDA-V generation FSM: encode prompt images once (`llada_v_vision`), then run
+# the dense module's remasking loop (`llada_v_omni`) over the projected embeddings.
+initial: prompt_encode
 
 states:
+  prompt_encode:
+    body:
+      - { from: llada_v_vision, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: diffuse }
+
   diffuse:
     body:
       - { from: llada_v_omni, to: end }

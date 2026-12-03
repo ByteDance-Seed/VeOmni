@@ -1,7 +1,7 @@
-# LLaDA-V-8B inference: image-conditioned low-confidence remasking, one module.
+# LLaDA-V-8B inference: image-conditioned low-confidence remasking (`llada_v_vision` + `llada_v_omni`).
 #
 #   bash train.sh tasks/omni/infer_omni.py configs/seed_omni/Llada_v/llada_v_8b/infer/base.yaml \
-#     --model.model_path /path/to/LLaDA-V-veomni \
+#     --model.model_path /path/to/LLaDA-V \
 #     --infer.prompt "Describe this image." \
 #     --infer.images /path/to/image.png
 #
@@ -9,7 +9,7 @@
 # inside the module; `max_new_tokens` bounds FSM passes and must be at least
 # `diffusion_steps` plus the pass that lays out the prompt.
 model:
-  model_path: LLaDA-V-veomni
+  model_path: LLaDA-V
   model_config:
     modules: configs/seed_omni/Llada_v/llada_v_8b/infer/modules_infer.yaml
     chat_template: llada

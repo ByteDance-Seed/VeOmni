@@ -281,9 +281,13 @@ Three rules make this work:
   step's global sample count, which it learns from `on_micro_batches_ready` —
   already emits the step mean from every micro-batch; that division would scale
   its gradient down by the micro-batch count. Such a module sets
-  `loss_is_step_mean = True` and the trainer skips it. The flag is graph-wide:
-  a graph mixing both conventions raises rather than mis-scaling one of them,
-  because the per-node losses are summed into one tensor before the backward.
+  `loss_is_step_mean = True` and the trainer skips it. The flag is graph-wide
+  across loss-emitting modules: a graph mixing both conventions raises rather
+  than mis-scaling one of them, because the per-node losses are summed into one
+  tensor before the backward. A feature-producing module that never emits
+  `_loss` (for example a standalone vision tower like `llada_v_vision`) sets
+  `emits_loss = False` on its `TrainingModuleMixin` so it is excluded from that
+  agreement check.
 - Read inputs in `pre_forward`, write results in `post_forward`. Conversation
   nodes return `{"conversation_list": ...}` so the carrier flows on.
 - Read `on_step_context(seed, global_step, batch_invariant)` in any module whose

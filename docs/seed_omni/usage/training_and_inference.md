@@ -297,7 +297,7 @@ wired, in two groups:
 | Family | Algorithm | FSM shape | Budget that matters |
 |---|---|---|---|
 | `llada`, `llada_moe` | Mask predictor: start with the whole answer masked, commit the most confident positions each pass | one state looping on itself until `text_done` | `diffusion_steps` (passes inside the module) |
-| `llada_v` | Same, with image slots scattered into the prompt embeddings on **every** pass | same | same |
+| `llada_v` | Same, with `llada_v_vision` projecting the image once and `llada_v_omni` scattering those embeddings into the prompt on **every** pass | two states: `prompt_encode` (`llada_v_vision`) then `diffuse` (`llada_v_omni` looping until `text_done`) | `diffusion_steps` (plus 1 pass for `prompt_encode`) |
 | `diffusion_gemma` | Block diffusion: prefill the prompt into a KV cache, denoise a whole canvas, re-encode it back into the cache | one state, one pass, then `done` | `num_steps` and `max_blocks` (the sampler's) |
 
 Two budgets are easy to confuse. `infer.generation_kwargs.max_new_tokens` bounds

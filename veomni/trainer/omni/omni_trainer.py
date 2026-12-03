@@ -563,6 +563,12 @@ class OmniTrainer:
         declared: dict[str, bool] = {}
         for name, module_runtime in self.model.module_runtimes.items():
             module = unwrap_module_chain(module_runtime.model)
+            # A module that emits no `_loss` has no convention to agree on. The
+            # vision tower is one: it feeds rows to a sibling and returns nothing
+            # the executor scores, so counting its default `False` would report a
+            # mixed graph for every two-node multimodal family.
+            if not getattr(module, "emits_loss", True):
+                continue
             flag = getattr(module, "loss_is_step_mean", None)
             if flag is not None:
                 declared[name] = bool(flag)

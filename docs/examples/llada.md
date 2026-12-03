@@ -2,8 +2,9 @@
 
 The LLaDA models are **masked-diffusion** LMs: a bidirectional mask predictor trained
 to recover masked answer tokens in place. They train as **SeedOmni modules** under
-`OmniTrainer` — one node per model, launched from
-`tasks/omni/train_omni.py`. Do not use `tasks/train_text.py`, whose collator shifts
+`OmniTrainer` (launched from `tasks/omni/train_omni.py`): one node for the text-only
+models (`llada`, `llada_moe`), two nodes for `llada_v` (`llada_v_vision -> llada_v_omni`),
+and four nodes for `llada2_uni`. Do not use `tasks/train_text.py`, whose collator shifts
 labels for next-token prediction.
 
 | Model | `model_type` | Chat template | `[MASK]` id | Config |
@@ -115,19 +116,17 @@ tensors are fused into `gate_up_proj` / `down_proj` at load time:
 python scripts/convert_lladamoe_to_veomni.py --src LLaDA-MoE-7B-A1B-Instruct --dst LLaDA-MoE-7B-A1B-Instruct-veomni
 ```
 
-LLaDA-V's weights already use the LLaVA names the model mirrors. Its conversion rewrites
-`config.json`, links the shards, and writes the SigLIP `preprocessor_config.json`
-(384 px, mean/std 0.5) that the upstream repo lacks:
+LLaDA-V's weights already use the LLaVA names that `LLADA_V_HF_LAYOUT` routes directly
+into `llada_v_vision` (SigLIP tower, projector, `image_newline`) and `llada_v_omni`
+(LLaDA-8B backbone), so no offline conversion script is needed — point `model.model_path`
+directly at the native `LLaDA-V` checkpoint (`model_type: llava_llada`).
 
-```shell
-python scripts/convert_lladav_to_veomni.py --src LLaDA-V --dst LLaDA-V-veomni
-```
-
-The checkpoint keeps only the SigLIP layers up to the one LLaDA-V reads, so the
-converted config records the 26 stored layers with `mm_vision_select_layer: -1`, which
-is the same layer the upstream `-2` selects on the full 27-layer tower. The BOS id comes
-from the tokenizer, because the upstream config's `bos_token_id: 128000` is outside the
-vocabulary.
+The native checkpoint keeps only the 26 SigLIP layers up to the one LLaDA-V reads, omits
+`vision_config` and `preprocessor_config.json`, and sets `bos_token_id: 128000` (outside
+the vocabulary). `LLADA_V_HF_LAYOUT` normalizes those fields in memory (26 stored layers
+with `mm_vision_select_layer: -1`, matching upstream's `-2` on a 27-layer tower; BOS from
+the tokenizer; and the 384 px SigLIP image processor) for both in-place loading and
+`scripts/seed_omni/convert_model.py`.
 
 LLaDA2.0-Uni's backbone already uses the keys the model mirrors (`model.word_embeddings`,
 fused-qkv attention, per-expert MoE). Conversion rewrites `config.json`
@@ -156,12 +155,15 @@ step's micro-batches and logged as `aux_loss`.
 
 ## LLaDA-V
 
-`LLaDAVForConditionalGeneration` is the LLaDA backbone plus a SigLIP tower, an
-`mlp2x_gelu` projector and an `image_newline` embedding. Each image is resized to one
-384 px tile, and its 27x27 patch features go through the projector with a newline
-closing every row, which gives 756 embeddings. The upstream AnyRes multi-tile path
-(`image_aspect_ratio: anyres_max_4`) is not implemented, as in the Open-VeOmni port, so
-high-resolution or very non-square images lose detail.
+`LLaDAVForConditionalGeneration` combines the LLaDA backbone with a SigLIP tower, an
+`mlp2x_gelu` projector and an `image_newline` embedding. In SeedOmni, those halves run
+as two graph modules — `llada_v_vision` (SigLIP + projector + `image_newline`) feeding
+`image_embeds` into `llada_v_omni` (the LLaDA mask predictor) — loaded directly from
+an upstream `llava_llada` or `llada_v` checkpoint via `LLADA_V_HF_LAYOUT`. Each image
+is resized to one 384 px tile, and its 27x27 patch features go through the projector
+with a newline closing every row, which gives 756 embeddings. The upstream AnyRes
+multi-tile path (`image_aspect_ratio: anyres_max_4`) is not implemented, as in the
+Open-VeOmni port, so high-resolution or very non-square images lose detail.
 
 The data is ShareGPT or OpenAI-style `messages` with `<image>` placeholders, or with
 typed `image` / `text` content parts, plus the `images` in order of appearance. As in

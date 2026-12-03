@@ -12,18 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LLaDA-V as a single SeedOmni module.
+"""LLaDA-V mask-predictor backbone as a SeedOmni module.
 
-Same objective and same one-node graph as the dense :mod:`..llada` module: the
-mask predictor supervises itself in place over one packed row. What this family
-adds is the SigLIP tower and the projector, which run inside the same node -- the
-image rows are scattered into the text embeddings before the backbone, so there is
-still nothing to hand to a sibling module.
-
-``_init_weights`` is inherited from ``LLaDAVPreTrainedModel`` and must stay that
-way: ``to_empty()`` on the meta random-init path discards the constructor's zeros
-for ``image_newline``, and nothing in the checkpoint restores it, so the hook
-re-applies them after materialisation.
+Same objective and packed-row batching as the dense :mod:`..llada` module: the
+mask predictor supervises itself in place over one packed row. The SigLIP tower,
+projector and ``image_newline`` run upstream as :mod:`.vision`, handing projected
+``image_embeds`` on the carrier for this module to scatter into its input
+embeddings.
 """
 
 from __future__ import annotations
@@ -55,7 +50,7 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
     config_class = LladaVOmniConfig
     preprocessor_class = LladaVOmniPreprocessor
     base_model_prefix = "llada_v_omni"
-    _no_split_modules = ["LLaDADecoderLayer", "SiglipEncoderLayer"]
+    _no_split_modules = ["LLaDADecoderLayer"]
 
     # Borrowed from the dense module: the denoising loop itself reads only
     # `config.mask_token_id`, the tokenizer and its EOS. LLaDA-V differs in one place
@@ -72,10 +67,14 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
     finalize = LladaOmni.finalize
 
     def __init__(self, config: LladaVOmniConfig):
-        super().__init__(config)
+        # `with_vision=False`: the tower runs as `llada_v_vision` and this node
+        # receives its projected rows as `image_embeds`. Owning the tower here as
+        # well would allocate 421 tensors the backbone's parallel plan never shards,
+        # and would run the projector a second time on every image.
+        super().__init__(config, with_vision=False)
         self._reset_diffusion_state()
         # Per-request image inputs, captured by `_prompt_ids` on the first pass.
-        self._infer_pixel_values: torch.Tensor | None = None
+        self._infer_image_embeds: torch.Tensor | None = None
         self._infer_image_mask: torch.Tensor | None = None
 
     def reset_local_inference_state(self) -> None:
@@ -87,16 +86,17 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
         """
         super().reset_local_inference_state()
         self._reset_diffusion_state()
-        self._infer_pixel_values = None
+        self._infer_image_embeds = None
         self._infer_image_mask = None
 
     def _prompt_ids(self, conversation_list: Any) -> torch.Tensor:
-        """The prompt tokens plus the image tensors the decoder needs.
+        """The prompt tokens plus the projected image tensors the decoder needs.
 
         The dense module reads ``input_ids`` and stops; here the same carrier also
-        holds ``pixel_values`` / ``image_mask``, which the vendored forward scatters
-        into the embeddings. They are captured into per-request state because the
-        denoising passes carry only tokens.
+        holds ``image_embeds`` (written upstream by ``llada_v_vision``) and
+        ``image_mask``, which the vendored forward scatters into the embeddings.
+        They are captured into per-request state because the denoising passes carry
+        only tokens.
         """
         items = conversation_list or []
         if items and not isinstance(items[0], (list, tuple)):
@@ -105,12 +105,12 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
             for item in sample:
                 value = getattr(item, "value", None)
                 if isinstance(value, dict) and "input_ids" in value:
-                    # The carrier's tensors were built by the CPU preprocessor and
-                    # were never moved; the vision tower runs on the module's device.
-                    pixel_values = value.get("pixel_values")
+                    # `image_mask` was built by the CPU preprocessor, and `image_embeds`
+                    # arrives from `llada_v_vision`; move both onto this module's device.
+                    image_embeds = value.get("image_embeds")
                     image_mask = value.get("image_mask")
-                    self._infer_pixel_values = (
-                        pixel_values.to(self.device) if isinstance(pixel_values, torch.Tensor) else None
+                    self._infer_image_embeds = (
+                        image_embeds.to(self.device) if isinstance(image_embeds, torch.Tensor) else None
                     )
                     self._infer_image_mask = (
                         image_mask.to(self.device) if isinstance(image_mask, torch.Tensor) else None
@@ -138,8 +138,8 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
             "attention_mask": torch.ones_like(x, dtype=torch.long).unsqueeze(0),
             "use_cache": False,
         }
-        if self._infer_pixel_values is not None:
-            kwargs["pixel_values"] = self._infer_pixel_values
+        if self._infer_image_embeds is not None:
+            kwargs["image_embeds"] = self._infer_image_embeds
             # `image_mask` covers the prompt only -- the masked answer span has no
             # image slots -- while the vendored forward requires it to line up with
             # the whole row it is about to embed. Padding with False says exactly
@@ -167,19 +167,18 @@ class LladaVOmni(LLaDAVForConditionalGeneration, PretrainedOmniModule):
         return LladaOmni._diffusion_init(self, conversation_list, generation_kwargs)
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        # LLaDA-V owns attention on the backbone and validates its backend. The
-        # vision tower is pinned to sdpa inside the vendored model, so it cannot
-        # inherit a flash kernel that would all-to-all the patch sequence.
+        # This node owns the backbone's attention only. The tower is its own module
+        # now (`llada_v_vision`) and pins itself to sdpa there, so this selection
+        # cannot reach the patch sequence any more.
         return super()._check_and_adjust_attn_implementation(attn_implementation, **kwargs)
 
     def forward(self, **kwargs: Any) -> dict[str, Any]:
         """Run the mask predictor and surface ``_loss``.
 
-        The graph passes the collated micro-batch as keyword arguments. ``pixel_values``
-        and ``image_mask`` travel with it when the batch has an image; without them the
-        vendored forward still runs the tower once (a dummy image) whenever the world
-        size is above one, so the FSDP all-gathers of ranks that do have images stay
-        matched.
+        The graph passes the collated micro-batch as keyword arguments.
+        ``image_embeds`` and ``image_mask`` travel with it when the batch has an
+        image; the tower that produced them has already run as `llada_v_vision`,
+        so this node scatters rows it was handed.
         """
         kwargs.pop("conversation_list", None)
         outputs = super().forward(use_cache=False, **kwargs)

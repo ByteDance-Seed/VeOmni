@@ -82,15 +82,22 @@ def _needs_symmetric_collectives() -> bool:
 
 
 class LLaDAVModel(LLaDAVPreTrainedModel, LLaDAModel):
-    def __init__(self, config: LLaDAVConfig):
+    def __init__(self, config: LLaDAVConfig, *, with_vision: bool = True):
         LLaDAModel.__init__(self, config)
-        self.vision_tower = LLaDAVVisionTower(config)
-        self.mm_projector = nn.Sequential(
-            nn.Linear(config.mm_hidden_size, config.hidden_size),
-            nn.GELU(),
-            nn.Linear(config.hidden_size, config.hidden_size),
-        )
-        self.image_newline = nn.Parameter(torch.zeros(config.hidden_size))
+        # `with_vision=False` builds the backbone alone. The SeedOmni graph runs the
+        # tower as its own node (`llada_v_vision`) and hands this model pre-projected
+        # `image_embeds`, so it must not also own the tower's 421 tensors: they would
+        # be unsharded by the backbone's parallel plan, and the projector would run
+        # twice. The standalone vendored model keeps the default.
+        self.with_vision = with_vision
+        if with_vision:
+            self.vision_tower = LLaDAVVisionTower(config)
+            self.mm_projector = nn.Sequential(
+                nn.Linear(config.mm_hidden_size, config.hidden_size),
+                nn.GELU(),
+                nn.Linear(config.hidden_size, config.hidden_size),
+            )
+            self.image_newline = nn.Parameter(torch.zeros(config.hidden_size))
         self.post_init()
 
     def get_image_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -115,15 +122,28 @@ class LLaDAVModel(LLaDAVPreTrainedModel, LLaDAModel):
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        vision_dummy_anchor: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        if pixel_values is not None:
+        if image_embeds is None and pixel_values is not None:
+            if not self.with_vision:
+                raise ValueError(
+                    "This LLaDAVModel was built with `with_vision=False`, so it cannot encode `pixel_values`. "
+                    "Pass `image_embeds` from the vision module, or build with `with_vision=True`."
+                )
+            # In-family fallback: a caller that still holds pixels encodes them here.
+            # The SeedOmni graph never takes this path -- `llada_v_vision` runs the
+            # tower as its own node and hands over `image_embeds` -- but the vendored
+            # model stays usable on its own, which is what its tests build.
+            image_embeds = self.get_image_features(pixel_values)
+        if image_embeds is not None:
             if image_mask is None:
-                raise ValueError("`pixel_values` needs the `image_mask` that marks where their embeddings go.")
-            image_embeds = self.get_image_features(pixel_values).to(inputs_embeds.dtype)
+                raise ValueError("`image_embeds` needs the `image_mask` that marks where they go.")
+            image_embeds = image_embeds.to(inputs_embeds.dtype)
             slots = image_mask.bool()
             if int(slots.sum()) != image_embeds.shape[0]:
                 raise ValueError(
@@ -132,15 +152,21 @@ class LLaDAVModel(LLaDAVPreTrainedModel, LLaDAModel):
                 )
             slots, image_embeds = ulysses_local_image_slots(slots, image_embeds, inputs_embeds.shape[1])
             inputs_embeds = inputs_embeds.masked_scatter(slots.unsqueeze(-1), image_embeds)
-        elif self.training or _needs_symmetric_collectives():
+        elif self.with_vision and (self.training or _needs_symmetric_collectives()):
             # A rank whose micro-batch has no image still has to run the tower, or its FSDP
             # all-gathers would not match those of ranks that did. This holds for eval as much
             # as for training: an eval forward under a distributed run with images on some
             # ranks only would hang the same way. Single-process inference skips it, since
             # there is no collective to keep in step.
+            #
+            # Only when this model owns the tower (`with_vision=True`). Under the SeedOmni
+            # split the tower is its own node (`llada_v_vision`), which runs its own zero
+            # tile and passes `vision_dummy_anchor` to keep backward collectives symmetric.
             size = self.config.vision_config.image_size
             dummy = inputs_embeds.new_zeros(1, self.config.vision_config.num_channels, size, size)
             inputs_embeds = inputs_embeds + 0.0 * self.get_image_features(dummy).sum()
+        elif vision_dummy_anchor is not None:
+            inputs_embeds = inputs_embeds + 0.0 * vision_dummy_anchor.to(inputs_embeds.dtype)
         return super().forward(
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -154,9 +180,9 @@ class LLaDAVModel(LLaDAVPreTrainedModel, LLaDAModel):
 class LLaDAVForConditionalGeneration(LLaDAVPreTrainedModel, LLaDAForCausalLM):
     _tied_weights_keys = {}
 
-    def __init__(self, config: LLaDAVConfig):
+    def __init__(self, config: LLaDAVConfig, *, with_vision: bool = True):
         LLaDAVPreTrainedModel.__init__(self, config)
-        self.model = LLaDAVModel(config)
+        self.model = LLaDAVModel(config, with_vision=with_vision)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.post_init()
@@ -166,10 +192,7 @@ class LLaDAVForConditionalGeneration(LLaDAVPreTrainedModel, LLaDAForCausalLM):
         # to its owner, which for `image_newline` is the whole `LLaDAVModel`: every
         # loaded weight would be overwritten.
         if missing:
-            raise ValueError(
-                f"The checkpoint lacks {sorted(missing)[:8]}. LLaDA-V is trained from a converted LLaDA-V "
-                "checkpoint (scripts/convert_lladav_to_veomni.py), which holds every parameter."
-            )
+            raise ValueError(f"The checkpoint lacks {sorted(missing)[:8]}. Expected a complete LLaDA-V checkpoint.")
 
     @can_return_tuple
     def forward(
@@ -181,6 +204,8 @@ class LLaDAVForConditionalGeneration(LLaDAVPreTrainedModel, LLaDAForCausalLM):
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        vision_dummy_anchor: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         loss_weight: torch.Tensor | None = None,
         use_cache: bool | None = None,
@@ -200,6 +225,8 @@ class LLaDAVForConditionalGeneration(LLaDAVPreTrainedModel, LLaDAForCausalLM):
             inputs_embeds=inputs_embeds,
             pixel_values=pixel_values,
             image_mask=image_mask,
+            image_embeds=image_embeds,
+            vision_dummy_anchor=vision_dummy_anchor,
             use_cache=use_cache,
             **kwargs,
         )

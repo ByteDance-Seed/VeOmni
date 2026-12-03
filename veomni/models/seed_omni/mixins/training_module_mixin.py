@@ -144,5 +144,14 @@ class TrainingModuleMixin:
     #: exactly what ``1 / num_micro_steps`` is for.
     loss_is_step_mean: bool = False
 
+    #: Whether this module contributes a ``_loss`` the executor scores.
+    #:
+    #: A feature-producing node -- a vision tower that hands rows to a sibling and
+    #: returns nothing to train on -- sets this to ``False``. ``OmniTrainer`` then
+    #: leaves it out of the graph-wide ``loss_is_step_mean`` agreement check:
+    #: with its inapplicable default the check would call every two-node
+    #: multimodal graph "mixed" and refuse to run it.
+    emits_loss: bool = True
+
 
 __all__ = ["TrainingModuleMixin", "post_forward", "pre_forward"]

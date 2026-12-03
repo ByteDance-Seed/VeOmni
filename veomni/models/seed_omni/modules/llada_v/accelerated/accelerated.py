@@ -19,15 +19,15 @@ one row, count the step's samples from ``on_micro_batches_ready``, divide by the
 global total, declare ``loss_is_step_mean``. This module adds only the image
 inputs, which need two things the dense path does not:
 
-* **The image tensors are concatenated, not stacked.** ``pixel_values`` is
-  ``[num_images, 3, H, W]`` for the whole micro-batch, and ``num_images`` differs
-  per sample. Concatenating keeps one leading batch axis and matches what
-  ``LLaDAVModel.get_image_features`` expects.
-* **A batch with no image sends no image keys at all.** The vendored forward then
-  runs the tower once on a dummy tile whenever the world size is above one, which
-  is what keeps FSDP's all-gathers matched across ranks whose samples differ in
-  whether they carry an image. Passing an empty tensor instead would defeat that
-  branch.
+* **The image rows are concatenated, not stacked.** ``image_embeds`` is
+  ``[rows, hidden]`` for the whole micro-batch, and ``rows`` differs per sample.
+  Concatenating keeps one leading axis and matches what ``masked_scatter`` wants.
+  The rows themselves come from ``llada_v_vision``, which ran as its own node.
+* **A batch with no image sends no image keys at all.** ``llada_v_vision`` runs
+  its tower on a zero tile and passes ``_vision_dummy_anchor`` into this hook,
+  which forwards it as ``vision_dummy_anchor`` so FSDP forward and backward
+  collectives stay matched across ranks whose samples differ in whether they
+  carry an image.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ class TrainingMixin(LladaTrainingMixin):
         if not batch:
             return batch
 
-        pixel_chunks: list[torch.Tensor] = []
+        embed_chunks: list[torch.Tensor] = []
         mask_chunks: list[torch.Tensor] = []
         device = batch["input_ids"].device
         for sample in conversation_list:
@@ -64,9 +64,9 @@ class TrainingMixin(LladaTrainingMixin):
                 value = getattr(item, "value", None)
                 if not isinstance(value, dict) or "input_ids" not in value:
                     continue
-                pixels = value.get("pixel_values")
-                if pixels is not None:
-                    pixel_chunks.append(pixels.to(device=device))
+                embs = value.get("image_embeds")
+                if embs is not None:
+                    embed_chunks.append(embs.to(device=device))
                 mask = value.get("image_mask")
                 if mask is not None:
                     mask_chunks.append(mask.to(device=device, dtype=torch.bool))
@@ -78,15 +78,15 @@ class TrainingMixin(LladaTrainingMixin):
                     mask_chunks.append(torch.zeros(span, dtype=torch.bool, device=device))
                 break
 
-        if pixel_chunks:
-            # `[n_i, 3, H, W]` each -> one `[sum(n_i), 3, H, W]` batch, which is what
-            # the tower reads. Per-sample stacking would need equal image counts.
-            batch["pixel_values"] = torch.cat(pixel_chunks, dim=0)
-            # Slots follow the same concatenation order as the text row, so the
-            # packed mask is the per-sample masks laid end to end. Emitted only
-            # together with `pixel_values`: a batch with no image at all must carry
-            # neither key, so the vendored forward takes its dummy-tile branch and
-            # keeps FSDP's all-gathers matched across ranks that do have images.
+        if embed_chunks:
+            # `[rows_i, hidden]` each -> one `[sum(rows_i), hidden]` batch. The rows
+            # were produced by `llada_v_vision` and written back onto the carrier, so
+            # they follow the same concatenation order as the text row.
+            batch["image_embeds"] = torch.cat(embed_chunks, dim=0)
+            # Slots follow that same order, so the packed mask is the per-sample
+            # masks laid end to end. Emitted only together with `image_embeds`:
+            # an image-free batch omits both keys and forwards `vision_dummy_anchor`
+            # from `llada_v_vision` instead.
             batch["image_mask"] = torch.cat(mask_chunks, dim=0).unsqueeze(0)
             if batch["image_mask"].shape != batch["input_ids"].shape:
                 raise ValueError(
@@ -94,6 +94,8 @@ class TrainingMixin(LladaTrainingMixin):
                     f"({tuple(batch['image_mask'].shape)} vs {tuple(batch['input_ids'].shape)}). "
                     "Every sample must emit an `image_mask`, including the image-free ones."
                 )
+        elif kwargs.get("_vision_dummy_anchor") is not None:
+            batch["vision_dummy_anchor"] = kwargs["_vision_dummy_anchor"].to(device=device)
         return batch
 
 

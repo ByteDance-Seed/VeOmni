@@ -1,7 +1,18 @@
-# Launcher-style training DAG for LLaDA-V: a single node.
+# Launcher-style training DAG for LLaDA-V.
 #
-# The SigLIP tower, the projector and the mask predictor all live in one module:
-# image rows are scattered into the text embeddings before the backbone, so the
-# node reads its own sequence and returns `_loss` the way the dense LLaDA module
-# does. The edge list is one entry and the executor sums a single per-node loss.
+#   llada_v_vision -> llada_v_omni -> end
+#
+# Two nodes now, where there used to be one. `llada_v_vision` owns the SigLIP
+# tower and the projector: it reads each sample's pixels and writes the projected
+# rows onto the sample's carrier. `llada_v_omni` packs the text row as the dense
+# LLaDA module does, reads those rows back off the carrier, and scatters them into
+# its embeddings before the backbone -- so it still returns `_loss` alone and the
+# executor sums a single per-node loss.
+#
+# The split is what lets the tower choose its own attention backend and its own
+# FSDP shard: while it lived inside the mask predictor, the vendored model pinned
+# it to sdpa, because a Ulysses flash kernel would all-to-all the patch sequence
+# every rank holds whole. That pin survives here; it just no longer constrains the
+# 4-billion-parameter backbone next to it.
+- { from: llada_v_vision, to: llada_v_omni }
 - { from: llada_v_omni, to: end }

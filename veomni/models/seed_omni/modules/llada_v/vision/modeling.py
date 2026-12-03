@@ -1,0 +1,216 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The LLaDA-V SigLIP tower and projector as a standalone SeedOmni module.
+
+Split out of :mod:`..modeling` so the tower gets its own parallel plan and its own
+attention backend. While it lived inside the mask predictor, the vendored model
+pinned it to ``sdpa`` because a Ulysses flash kernel would have all-to-all'd the
+patch sequence every rank already holds whole -- a real constraint, but one that
+also denied the tower flash entirely and tied its FSDP shard to the backbone's
+parameter count. As its own node it keeps that pin (SP still replicates patches)
+while the backbone is free to choose.
+
+What it emits is the *projected* row set the backbone scatters: ``[num_images *
+image_seq_len, hidden]``, with the per-image newline row already appended. The
+projector and ``image_newline`` belong here rather than on the backbone because
+they run before the rows leave the tower, and keeping them here is what lets the
+split be a pure key-prefix slice of the upstream checkpoint.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+import torch.nn as nn
+from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
+from transformers.models.siglip.modeling_siglip import SiglipVisionModel
+
+from ...module_modeling_base import PretrainedOmniModule
+from .configuration import LladaVVisionConfig
+
+
+def _siglip_config(raw: Any) -> SiglipVisionConfig:
+    """The tower's own config out of whatever the layout handed over.
+
+    ``build_config`` may pass the upstream ``vision_config`` dict, an already
+    built ``SiglipVisionConfig``, or the whole ``LLaDAVConfig``; all three carry
+    the fields, and normalising here keeps the caller from having to know which.
+    """
+    if isinstance(raw, SiglipVisionConfig):
+        return raw
+    if isinstance(raw, dict):
+        return SiglipVisionConfig(**raw)
+    inner = getattr(raw, "vision_config", None)
+    if inner is None:
+        raise ValueError("LladaVVision: no `vision_config` on the config it was built with.")
+    return _siglip_config(inner)
+
+
+class LladaVVision(PretrainedOmniModule):
+    """SigLIP encoder + the two-layer projector + the per-image newline row.
+
+    The module's own ``forward`` returns the rows the backbone will scatter, so
+    the graph edge carries features rather than pixels. Everything the upstream
+    ``LLaDAVModel.get_image_features`` does after the tower (project, square-grid
+    reshape, append newline, flatten) happens here; the backbone keeps only the
+    ``masked_scatter``.
+    """
+
+    config_class = LladaVVisionConfig
+    base_model_prefix = "llada_v_vision"
+    #: Matches `LLaDAVPreTrainedModel`'s vision unit boundary (`SiglipEncoderLayer`
+    #: only, excluding `SiglipVisionEmbeddings`), so FSDP shards the tower the same
+    #: way whether it runs standalone or inside the monolithic model.
+    _no_split_modules = ["SiglipEncoderLayer"]
+    supports_gradient_checkpointing = True
+    _supports_sdpa = True
+    _supports_flash_attn = False
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # SigLIP is pinned to SDPA (or eager when explicitly requested) so Ulysses
+        # never all-to-alls the replicated patch sequence, and overriding here
+        # prevents HF's base hook from preloading `veomni_flash_attention_2` on
+        # CPU/NPU hosts (Constraint 25).
+        del kwargs
+        if attn_implementation == "eager":
+            return "eager"
+        return "sdpa"
+
+    def __init__(self, config: LladaVVisionConfig):
+        super().__init__(config)
+        vision_config = _siglip_config(config)
+        # Pinned to sdpa (or eager when requested) for the reason the vendored
+        # tower gives: under Ulysses a flash-SP kernel would all-to-all the patch
+        # sequence every rank holds whole.
+        tower_attn = "eager" if self.config._attn_implementation == "eager" else "sdpa"
+        self.vision_model = SiglipVisionModel._from_config(vision_config, attn_implementation=tower_attn)
+        # `SiglipVisionModel` declares a wider `_no_split_modules` list including
+        # `SiglipVisionEmbeddings`; narrow it to `SiglipEncoderLayer` so FSDP unit
+        # boundaries stay consistent with `LLaDAVPreTrainedModel`.
+        self.vision_model._no_split_modules = ["SiglipEncoderLayer"]
+        out_dim = int(getattr(config, "mm_hidden_size", None) or vision_config.hidden_size)
+        hidden = int(getattr(config, "hidden_size", None) or out_dim)
+        self.mm_projector = nn.Sequential(
+            nn.Linear(out_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.image_newline = nn.Parameter(torch.zeros(hidden))
+        self.post_init()
+
+    @property
+    def image_seq_len(self) -> int:
+        """Placeholder rows one image occupies: ``side * (side + 1)``.
+
+        ``side`` is the patch grid the tower emits, and each row of it gains one
+        trailing newline row -- which is why the +1 is on the *shorter* factor.
+        """
+        cfg = _siglip_config(self.config)
+        side = cfg.image_size // cfg.patch_size
+        return side * (side + 1)
+
+    def _init_weights(self, module):
+        """Initialize ``mm_projector`` leaves and zero ``image_newline`` after meta materialisation.
+
+        ``to_empty()`` discards constructor initialization on the meta random-init
+        path. ``SiglipVisionModel`` initializes its own parameters via
+        ``SiglipPreTrainedModel._init_weights`` during ``smart_apply``; this hook
+        covers the projector ``nn.Linear`` layers and ``image_newline`` that belong
+        directly to ``LladaVVision``.
+        """
+        if isinstance(module, nn.Linear):
+            std = float(getattr(self.config, "initializer_range", 0.02))
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        newline = getattr(module, "image_newline", None)
+        if newline is not None:
+            newline.data.zero_()
+
+    def _validate_checkpoint_missing_parameters(self, missing: set[str]) -> None:
+        # `image_newline` lives directly on `LladaVVision`, so the loader's fallback
+        # cannot re-initialize it in isolation (and missing projector/tower weights
+        # would silently overwrite loaded sibling parameters). Match
+        # `LLaDAVForConditionalGeneration` by failing loudly on missing weights.
+        non_lora = sorted(k for k in missing if "lora_" not in k)
+        if non_lora:
+            raise ValueError(f"The checkpoint lacks {non_lora[:8]}. Expected a complete LLaDA-V vision checkpoint.")
+
+    def encode(self, pixel_values: torch.Tensor) -> dict[str, torch.Tensor]:
+        """``[num_images, 3, H, W]`` pixels to the backbone's ``[rows, hidden]``.
+
+        Kept separate from ``forward`` so the training hook and the FSM share one
+        definition of the geometry; ``forward`` is the graph endpoint and is what
+        the executor calls.
+        """
+        tower_dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        outputs = self.vision_model(
+            pixel_values.to(tower_dtype),
+            output_hidden_states=True,
+        )
+        features = self.mm_projector(outputs.hidden_states[self.config.mm_vision_select_layer])
+        num_images, num_patches, width = features.shape
+        side = int(num_patches**0.5)
+        if side * side != num_patches:
+            raise ValueError(f"LladaVVision expects a square patch grid, got {num_patches} patches per image.")
+        grid = features.view(num_images, side, side, width)
+        newline = self.image_newline.to(grid.dtype).view(1, 1, 1, width).expand(num_images, side, 1, width)
+        return {"image_embeds": torch.cat([grid, newline], dim=2).reshape(-1, width)}
+
+    def forward(self, pixel_values: torch.Tensor | None = None, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """Graph endpoint: ``pixel_values`` in, ``image_embeds`` out.
+
+        A batch with no image still runs the tower on a zero tile so FSDP
+        all-gathers stay matched with ranks that do carry images. The zero tile
+        contributes nothing to the loss (multiplied by 0.0 and anchored into the
+        backbone's input embeddings when the batch is image-free).
+        """
+        del kwargs
+        if pixel_values is not None:
+            return self.encode(pixel_values)
+        size = _siglip_config(self.config).image_size
+        channels = _siglip_config(self.config).num_channels
+        anchor = self.image_newline
+        dummy = anchor.new_zeros(1, channels, size, size)
+        # Zero-gradient anchor: keeps the tower's collectives in step without
+        # letting this branch affect the loss value.
+        return {"image_embeds": self.encode(dummy)["image_embeds"].to(anchor.dtype) * 0.0}
+
+    @torch.no_grad()
+    def generate(
+        self,
+        conversation_list: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """FSM ``prompt_encode`` step: project carrier ``pixel_values`` into ``image_embeds``."""
+        del kwargs
+        items = conversation_list or []
+        samples = items if (items and isinstance(items[0], (list, tuple))) else ([items] if items else [])
+        tower_dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        for sample in samples:
+            for item in sample:
+                value = getattr(item, "value", None)
+                if not isinstance(value, dict) or "input_ids" not in value:
+                    continue
+                pixels = value.get("pixel_values")
+                if isinstance(pixels, torch.Tensor) and pixels.numel():
+                    rows = self.encode(pixels.to(device=self.device, dtype=tower_dtype))["image_embeds"]
+                    item.value = {**value, "image_embeds": rows}
+                break
+        return {"conversation_list": conversation_list}
+
+
+__all__ = ["LladaVVision"]
