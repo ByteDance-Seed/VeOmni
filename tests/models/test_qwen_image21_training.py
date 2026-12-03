@@ -50,6 +50,10 @@ from veomni.data.multimodal.dit.data_transform import resize_qwen_image21_traini
 from veomni.distributed import parallel_state
 from veomni.models import build_foundation_model, save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition import modeling_qwen_image21_condition
+from veomni.models.diffusers.qwen_image21.qwen_image21_condition.cache_metadata import (
+    MANIFEST_NAME,
+    snapshot_manifest,
+)
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition.configuration_qwen_image21_condition import (
     QwenImage21ConditionModelConfig,
 )
@@ -189,6 +193,7 @@ def snapshot(tmp_path_factory, cpu_rank):
     )
     vae.register_to_config(latents_mean=[0.1] * 64, latents_std=[1.5] * 64, scale_factor_spatial=16)
     vae.save_pretrained(root / "vae")
+    (root / MANIFEST_NAME).write_text(json.dumps({"files": snapshot_manifest(root)}), encoding="utf-8")
     return root
 
 
@@ -284,7 +289,7 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     row = Dataset.from_parquet(str(cache / "rank_0_shard_0.parquet"))[0]
     restored = DiTDataCollator()(build_data_transform("dit_offline")(row))
     assert_tree_equal(restored, encoded)
-    offline = condition_model(snapshot, edit=edit, offline=True)
+    offline = condition_model(snapshot, edit=edit, offline=True, dtype=dtype)
     assert offline.vae is None and offline.text_encoder is None and offline.processor is None
     expected = online.process_condition(**encoded)
     actual = offline.process_condition(**restored)
@@ -358,15 +363,39 @@ def test_upstream_condition_encoding(snapshot, tmp_path, edit, dtype):
 def test_offline_needs_only_component_metadata(snapshot, tmp_path):
     (tmp_path / "vae").mkdir()
     shutil.copyfile(snapshot / "vae" / "config.json", tmp_path / "vae" / "config.json")
+    shutil.copyfile(snapshot / MANIFEST_NAME, tmp_path / MANIFEST_NAME)
     offline = condition_model(tmp_path, offline=True)
     assert offline.text_encoder is None and offline.vae is None
     with pytest.raises(RuntimeError, match="offline_embedding"):
         offline.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
     online = condition_model(snapshot)
-    legacy_cache = online.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
-    legacy_cache.pop("condition_version")
-    with pytest.raises(ValueError, match="Regenerate it with offline_embedding"):
-        offline.process_condition(**legacy_cache)
+    cached = online.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
+    assert_tree_equal(offline.process_condition(**cached), online.process_condition(**cached))
+    for version in (None, [1]):
+        with pytest.raises(ValueError, match="Regenerate it with offline_embedding"):
+            offline.process_condition(**{**cached, "condition_version": version})
+    with pytest.raises(ValueError, match="encoder or preprocessing mismatch"):
+        offline.process_condition(**{**cached, "condition_fingerprint": None})
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_offline_rejects_changed_weights_before_sampling(snapshot, tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    cached = condition_model(snapshot).get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
+    other = tmp_path / "other"
+    shutil.copytree(snapshot, other)
+    weights_file = next((other / "vae").glob("*.safetensors"))
+    weights = load_file(weights_file)
+    weights["quant_conv.bias"] = weights["quant_conv.bias"] + 1
+    save_file(weights, str(tmp_path / "changed.safetensors"), metadata={"format": "pt"})
+    del weights
+    (tmp_path / "changed.safetensors").replace(weights_file)
+    for reader in (condition_model(other, offline=True), condition_model(snapshot, offline=True, dtype="bfloat16")):
+        rng = reader.rng_state_dict()
+        with pytest.raises(ValueError, match="encoder or preprocessing mismatch"):
+            reader.process_condition(**cached)
+        assert_tree_equal(reader.rng_state_dict(), rng)
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)

@@ -154,15 +154,28 @@ This stage reads the VAE configuration for latent normalization and samples
 new noise and a timestep each step. The framework saves both generators in the
 checkpoint extra state for resumption.
 
-The cache stores raw VAE posterior parameters, pre-final-norm Qwen3-VL features,
-attention masks and reference-image layouts. Regenerate caches produced before
-the DiffSynth preprocessing and BF16 alignment. The offline trainer checks the
-cache version and reports when a new embedding run is needed. Use a fresh
-output directory for the new shards and point offline training to that directory.
-Use the same model snapshot and conditioning settings for both stages. Regenerate
-the cache when the source examples or their order change, or when you change the
-resolution, Qwen3-VL or VAE weights, conditioning dtype, or processor. Keep
-`enable_edit` consistent across both stages.
+Each version 2 cache row identifies the frozen encoders, processor, latent
+normalization and preprocessing settings that produced its VAE posterior, text
+features, attention masks and reference layout. Offline training checks every
+row before sampling noise or a timestep. When upgrading from version 1, or
+after changing an encoder, processor, resolution, conditioning precision or
+edit mode, rerun embedding into a fresh directory. Also regenerate the shards
+when you change the source examples or their order.
+
+Hugging Face Hub snapshots use their immutable commit. For a local model
+directory, you can compute the component file hashes once before launching
+multiple ranks. Run this command against the full model directory and rerun it
+after replacing component files:
+
+```bash
+python -m veomni.models.diffusers.qwen_image21.qwen_image21_condition.cache_metadata "$MODEL"
+```
+
+The command writes `qwen_image21_condition_manifest.json` in the model root.
+Without a manifest, a job using a complete local model hashes the component
+files at startup. To run offline with only condition metadata, copy the manifest
+and `vae/config.json` from the same snapshot to your offline condition model
+directory, preserving the paths. The DiT weights are still supplied separately.
 Only load caches you produced or trust because the format serializes tensors with pickle.
 
 ## Training semantics and limits

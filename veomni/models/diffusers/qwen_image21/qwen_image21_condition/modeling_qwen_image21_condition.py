@@ -16,12 +16,13 @@ from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.modeling_base import VeOmniPreTrainedModel
 from veomni.utils.device import get_device_type
 
+from .cache_metadata import condition_fingerprint
 from .configuration_qwen_image21_condition import QwenImage21ConditionModelConfig
 from .vae_encoder import QwenImage21VAEEncoder
 
 
 _TRAINING_TIME_SCALE = 1000
-QWEN_IMAGE21_CONDITION_VERSION = 1
+QWEN_IMAGE21_CONDITION_VERSION = 2
 _MAX_TEXT_POSITIONS = 8192
 _SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
 _PROMPT_TAIL = "<|im_end|>\n<|im_start|>assistant\n"
@@ -68,22 +69,28 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         self.timestep_generator = torch.Generator(device="cpu").manual_seed(seed)
         base = config.base_model_path
         self._sigmas, self._timesteps, self._loss_weights = _build_training_schedule(config.num_train_timesteps)
-        self.vae_config = QwenImage21VAEEncoder.load_config(base, subfolder=config.vae_subfolder)
+        self.vae_config, revision = QwenImage21VAEEncoder.load_config(
+            base, subfolder=config.vae_subfolder, revision=config._commit_hash, return_commit_hash=True
+        )
         if self.vae_config.get("scale_factor_spatial", 16) != 16 or self.vae_config["z_dim"] != 64:
             raise ValueError("Qwen-Image 2.1 requires a 64-channel VAE with spatial compression factor 16.")
-        # Offline training only needs the VAE normalization metadata.
+        self.condition_fingerprint = condition_fingerprint(config, self.vae_config, revision, metadata_only=meta_init)
         if meta_init:
             return
-        self.processor = Qwen3VLProcessor.from_pretrained(base, subfolder=config.processor_subfolder)
+        self.processor = Qwen3VLProcessor.from_pretrained(
+            base, subfolder=config.processor_subfolder, revision=revision
+        )
         self.text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
             base,
             subfolder=config.text_encoder_subfolder,
+            revision=revision,
             dtype=getattr(torch, config.text_encoder_dtype),
             attn_implementation=config.text_encoder_attn_implementation,
         ).eval()
         self.vae, loading_info = QwenImage21VAEEncoder.from_pretrained(
             base,
             subfolder=config.vae_subfolder,
+            revision=revision,
             torch_dtype=getattr(torch, config.vae_dtype),
             output_loading_info=True,
         )
@@ -260,6 +267,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             key: []
             for key in (
                 "condition_version",
+                "condition_fingerprint",
                 "latents",
                 "encoder_hidden_states",
                 "encoder_hidden_states_mask",
@@ -286,6 +294,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                 )
             target_params, target_shape = self._encode_image(target)
             condition["condition_version"].append(QWEN_IMAGE21_CONDITION_VERSION)
+            condition["condition_fingerprint"].append(self.condition_fingerprint)
             condition["latents"].append(target_params)
             condition["encoder_hidden_states"].append(embeddings)
             # Each encoder call removes padding from one sample.
@@ -338,12 +347,17 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         edit_latents=None,
         edit_img_shapes=None,
         condition_version=None,
+        condition_fingerprint=None,
         **kwargs,
     ):
         latents = self._as_list(latents)
         count = len(latents)
         if self._as_list(condition_version) != [QWEN_IMAGE21_CONDITION_VERSION] * count:
             raise ValueError("Incompatible Qwen-Image 2.1 condition cache. Regenerate it with offline_embedding.")
+        if self._as_list(condition_fingerprint) != [self.condition_fingerprint] * count:
+            raise ValueError(
+                "Qwen-Image 2.1 cache encoder or preprocessing mismatch. Regenerate it with offline_embedding."
+            )
         fields = [
             self._as_list(encoder_hidden_states),
             self._as_list(img_shapes),
