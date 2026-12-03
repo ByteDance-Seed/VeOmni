@@ -469,7 +469,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | pad_to_length | `bool` | `False` | Pad packed sequences to a fixed length (requires `dyn_bsz`). |
 | bsz_warmup_ratio | `float` | `0` | Ratio of batch size warmup steps. |
 | bsz_warmup_init_mbtoken | `int` | `200` | Initial number of tokens in a batch during warmup. |
-| enable_full_determinism | `bool` | `False` | Enable full determinism (bitwise alignment). |
+| enable_full_determinism | `bool` | `False` | Seed everything and disable nondeterministic kernels. Bitwise repeatability additionally needs `VEOMNI_DETERMINISM_STRICT=1`; see [Reproducibility](#reproducibility). |
 | enable_batch_invariant_mode | `bool` | `False` | Enable batch invariant mode. |
 | sync_each_train_step | `bool` | `True` | Synchronize the accelerator before each training step's forward/backward work. Disable to allow async dataloader and H2D work to overlap with the next step. |
 | empty_cache_steps | `int` | `500` | Steps between device-cache cleanup calls. A non-positive value disables scheduled cleanup. |
@@ -483,6 +483,67 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | profile | `ProfileConfig` | — | Torch profiler settings. |
 | channel_loss | `ChannelLossConfig` | — | Detached per-channel causal-LM loss logging. |
 | checkpoint | `CheckpointConfig` | — | Checkpoint saving and loading. |
+
+### Reproducibility
+
+`enable_full_determinism: true` seeds Python, NumPy, Torch and the accelerator,
+and disables cuDNN autotuning. It does **not** change which SDPA backend runs,
+and it is **not** sufficient for a bitwise-reproducible run on its own.
+
+Determinism has two strengths, and only one of them enforces anything:
+
+| Mode | How to enable | Behaviour on an operator with no deterministic kernel |
+| --- | --- | --- |
+| Default | `enable_full_determinism: true` | prints a warning, then runs the **nondeterministic** kernel |
+| Strict | the above **plus** `VEOMNI_DETERMINISM_STRICT=1` | raises, or picks a deterministic kernel where one exists |
+
+The SDPA backwards have nondeterministic kernels, and `enable_full_determinism`
+does not narrow the SDPA backend list, so on a path that lands there the default
+mode leaves low-order bits of e.g. an attention projection's gradient varying
+between runs; the difference compounds over steps. FlashAttention is a separate
+story: `enable_full_determinism` asks for its deterministic kernel in both modes
+(see below), so it stops contributing here unless a caller overrides that.
+Strict mode is opt-in because the deterministic kernels are slower.
+
+`FLASH_ATTENTION_DETERMINISTIC` is set by `enable_full_determinism` in **both**
+modes — it is not switched on by strict mode. It selects the *kernel*: the
+adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per call and
+forwards `deterministic=` to FlashAttention. Strict mode selects the
+*enforcement* (`warn_only`), i.e. what happens elsewhere when no deterministic
+kernel exists.
+
+Both are overridable at the call site, and an explicit value always beats the
+environment:
+
+| Setting | Environment | Explicit argument |
+| --- | --- | --- |
+| Enforcement | `VEOMNI_DETERMINISM_STRICT=1` | `enable_full_determinism(seed, strict=True)` |
+| Flash kernel | `FLASH_ATTENTION_DETERMINISTIC=1` | `deterministic=` passed to the attention call |
+
+`enable_full_determinism(seed, strict=True)` and `VEOMNI_DETERMINISM_STRICT=1`
+produce the same result; the keyword exists so a launcher that cannot set
+environment variables still gets strict mode. `wan` resolves the flash flag
+itself and passes `deterministic=` explicitly, which is why that value wins over
+the variable.
+
+Two things strict mode does not do:
+
+- It does not narrow the SDPA backend list. A masked-attention path that lands
+  on a nondeterministic backend simply raises under `strict` rather than
+  silently degrading, so a configuration that needs bitwise equality there has
+  to narrow the backends itself.
+- It does not cover every custom kernel. MoE expert routing and the scatter-add
+  style reductions in `veomni/ops/` have their own atomic-accumulation kernels
+  with no deterministic variant; strict mode cannot make those bitwise.
+  `enable_batch_invariant_mode` is a different guarantee (one token's result does
+  not depend on what else shares its batch), not a substitute for this one.
+
+So running a config twice under strict mode reproduces bit for bit **only if
+every kernel the run executes has a deterministic path** — true for the
+mask-attention and dense-MLP families exercised in CI, not guaranteed for a
+configuration that routes through one of the kernels above. When it does hold,
+`loss` and `grad_norm` match exactly rather than approximately, which is what
+makes them usable as a refactoring check.
 
 ### TorchCompileConfig
 
