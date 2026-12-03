@@ -89,9 +89,8 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
         probe = dict(
             hub_options, _raise_exceptions_for_missing_entries=False, _raise_exceptions_for_connection_errors=False
         )
-        if Path(pretrained_model_name_or_path).is_file() or cached_file(
-            pretrained_model_name_or_path, "config.json", **probe
-        ):
+        source = Path(pretrained_model_name_or_path)
+        if source.is_file() or cached_file(pretrained_model_name_or_path, "config.json", **probe):
             config, kwargs = super().get_config_dict(pretrained_model_name_or_path, **kwargs)
         else:
             # A pipeline root or a metadata-only condition snapshot can omit the root config.json.
@@ -101,5 +100,17 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
                     pretrained_model_name_or_path, f"{kwargs.get('vae_subfolder', 'vae')}/config.json", **hub_options
                 )
             config = {"_commit_hash": extract_commit_hash(marker, None)}
-        config["base_model_path"] = str(pretrained_model_name_or_path)
+        config["base_model_path"] = str(source.parent if source.is_file() else pretrained_model_name_or_path)
+        prefix = hub_options.pop("subfolder", None)
+        if prefix:
+            for component in ("processor", "text_encoder", "vae"):
+                key = f"{component}_subfolder"
+                name = kwargs.pop(key, config.get(key, component))
+                config[key] = f"{prefix.rstrip('/')}/{name}"
+        config["_component_hub_kwargs"] = hub_options
         return config, kwargs
+
+    def to_dict(self):
+        result = super().to_dict()
+        result.pop("_component_hub_kwargs", None)
+        return result

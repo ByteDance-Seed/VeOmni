@@ -366,6 +366,10 @@ def test_offline_needs_only_component_metadata(snapshot, tmp_path):
     shutil.copyfile(snapshot / MANIFEST_NAME, tmp_path / MANIFEST_NAME)
     offline = condition_model(tmp_path, offline=True)
     assert offline.text_encoder is None and offline.vae is None
+    config_file = tmp_path / "config.json"
+    config_file.write_text("{}", encoding="utf-8")
+    explicit = QwenImage21ConditionModelConfig.from_pretrained(config_file)
+    assert QwenImage21ConditionModel(explicit, meta_init=True).vae_config == offline.vae_config
     with pytest.raises(RuntimeError, match="offline_embedding"):
         offline.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
     online = condition_model(snapshot)
@@ -396,6 +400,25 @@ def test_offline_rejects_changed_weights_before_sampling(snapshot, tmp_path):
         with pytest.raises(ValueError, match="encoder or preprocessing mismatch"):
             reader.process_condition(**cached)
         assert_tree_equal(reader.rng_state_dict(), rng)
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_copied_hub_manifest_only_identifies_thin_offline_snapshots(snapshot, tmp_path):
+    manifest = {"hub_commit": "b" * 40}
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "vae").mkdir()
+    shutil.copyfile(snapshot / "vae" / "config.json", tmp_path / "vae" / "config.json")
+    assert condition_model(tmp_path, offline=True).vae is None
+
+    shutil.copytree(snapshot, tmp_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns(MANIFEST_NAME))
+    for offline in (False, True):
+        with pytest.raises(ValueError, match="Generate a local condition manifest"):
+            condition_model(tmp_path, offline=offline)
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps({"files": snapshot_manifest(tmp_path)}), encoding="utf-8")
+    assert (
+        condition_model(tmp_path, offline=True).condition_fingerprint
+        == condition_model(snapshot).condition_fingerprint
+    )
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
@@ -437,18 +460,22 @@ def test_condition_config_loader_validates_final_values(tmp_path):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_condition_config_loads_cached_pipeline_without_root_config(tmp_path):
+def test_condition_config_loads_cached_pipeline_without_root_config(tmp_path, snapshot):
     revision = "a" * 40
     repo = tmp_path / "models--test--qwen-image21"
-    snapshot = repo / "snapshots" / revision
-    snapshot.mkdir(parents=True)
-    (snapshot / "model_index.json").write_text("{}", encoding="utf-8")
+    pipeline = repo / "snapshots" / revision / "pipeline"
+    (pipeline / "vae").mkdir(parents=True)
+    shutil.copyfile(snapshot / "vae" / "config.json", pipeline / "vae" / "config.json")
+    (pipeline / "model_index.json").write_text("{}", encoding="utf-8")
     (repo / "refs").mkdir()
     (repo / "refs" / "main").write_text(revision, encoding="utf-8")
     config = QwenImage21ConditionModelConfig.from_pretrained(
-        "test/qwen-image21", cache_dir=tmp_path, local_files_only=True
+        "test/qwen-image21", subfolder="pipeline", cache_dir=tmp_path, local_files_only=True
     )
     assert config._commit_hash == revision
+    assert "_component_hub_kwargs" not in config.to_dict()
+    offline = QwenImage21ConditionModel(config, meta_init=True)
+    assert offline.vae is None and offline.text_encoder is None
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)

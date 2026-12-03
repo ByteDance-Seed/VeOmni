@@ -69,28 +69,31 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         self.timestep_generator = torch.Generator(device="cpu").manual_seed(seed)
         base = config.base_model_path
         self._sigmas, self._timesteps, self._loss_weights = _build_training_schedule(config.num_train_timesteps)
+        hub = dict(getattr(config, "_component_hub_kwargs", {}))
+        if config._commit_hash:
+            hub["revision"] = config._commit_hash
         self.vae_config, revision = QwenImage21VAEEncoder.load_config(
-            base, subfolder=config.vae_subfolder, revision=config._commit_hash, return_commit_hash=True
+            base, subfolder=config.vae_subfolder, return_commit_hash=True, **hub
         )
         if self.vae_config.get("scale_factor_spatial", 16) != 16 or self.vae_config["z_dim"] != 64:
             raise ValueError("Qwen-Image 2.1 requires a 64-channel VAE with spatial compression factor 16.")
         self.condition_fingerprint = condition_fingerprint(config, self.vae_config, revision, metadata_only=meta_init)
         if meta_init:
             return
-        self.processor = Qwen3VLProcessor.from_pretrained(
-            base, subfolder=config.processor_subfolder, revision=revision
-        )
+        if revision:
+            hub["revision"] = revision
+        self.processor = Qwen3VLProcessor.from_pretrained(base, subfolder=config.processor_subfolder, **hub)
         self.text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
             base,
             subfolder=config.text_encoder_subfolder,
-            revision=revision,
+            **hub,
             dtype=getattr(torch, config.text_encoder_dtype),
             attn_implementation=config.text_encoder_attn_implementation,
         ).eval()
         self.vae, loading_info = QwenImage21VAEEncoder.from_pretrained(
             base,
             subfolder=config.vae_subfolder,
-            revision=revision,
+            **hub,
             torch_dtype=getattr(torch, config.vae_dtype),
             output_loading_info=True,
         )

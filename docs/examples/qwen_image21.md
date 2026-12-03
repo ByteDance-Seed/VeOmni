@@ -82,6 +82,9 @@ last layer before final normalization. It keeps the system and role tokens, the
 reference labels and image slots, and the assistant suffix. A sample whose fixed
 tokens already exceed the rotary position budget raises an error. If you set
 `data.mm_configs.max_image_nums`, count every reference plus the target image.
+As in DiffSynth, the encoder receives the original token positions and the
+attention mask. Filtering the hidden states afterward preserves the reference
+position encoding, so the encoder still processes the original input length.
 
 ## Online fine-tuning
 
@@ -176,6 +179,9 @@ Without a manifest, a job using a complete local model hashes the component
 files at startup. To run offline with only condition metadata, copy the manifest
 and `vae/config.json` from the same snapshot to your offline condition model
 directory, preserving the paths. The DiT weights are still supplied separately.
+If you copy a complete Hub snapshot to a mutable local model directory, generate
+a fresh local manifest there before embedding. A commit-only manifest identifies
+the original Hub revision or its metadata-only offline copy.
 Only load caches you produced or trust because the format serializes tensors with pickle.
 
 ## Training semantics and limits
@@ -213,9 +219,10 @@ Only load caches you produced or trust because the format serializes tensors wit
 ## Load a trained transformer
 
 With `train.checkpoint.save_hf_weights` enabled, the trainer writes the DiT in
-Hugging Face layout. The export contains `config.json` and `model.safetensors`
-or `model.safetensors.index.json` with its shards. VeOmni can load that directory
-directly. To use the trained DiT with the official Diffusers pipeline, export a
+Hugging Face layout. The default export contains `config.json` and `model.safetensors`
+or `model.safetensors.index.json` with its shards. The loader also accepts
+PyTorch binary exports and Diffusers variants. Use `dtype="auto"` to retain the
+checkpoint precision. To use the trained DiT with the official Diffusers pipeline, export a
 Diffusers `transformer/` component in the VeOmni training environment first.
 
 ```python

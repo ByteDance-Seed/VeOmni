@@ -46,9 +46,19 @@ def condition_fingerprint(config, vae_config, commit, *, metadata_only):
     subfolders = (config.processor_subfolder, config.text_encoder_subfolder, config.vae_subfolder)
     manifest = root / MANIFEST_NAME
     stored = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
-    if commit or stored.get("hub_commit"):
-        source = commit or stored["hub_commit"]
-    else:
+    source = commit
+    if source is None and stored.get("hub_commit"):
+        # Only a thin offline copy can use a commit without checking local encoder files.
+        vae_metadata = root / config.vae_subfolder / "config.json"
+        if not metadata_only or any(
+            path.is_file() and path != vae_metadata for name in subfolders for path in (root / name).rglob("*")
+        ):
+            raise ValueError(
+                "A Hub commit manifest identifies a metadata-only copy. Generate a local condition manifest "
+                "with cache_metadata for this model directory before using its component files."
+            )
+        source = stored["hub_commit"]
+    if source is None:
         files = snapshot_manifest(root, subfolders, previous=stored.get("files"), metadata_only=metadata_only)
         source = {name: entry[2] for name, entry in files.items()}
     identity = {
