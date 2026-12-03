@@ -824,8 +824,15 @@ def test_async_offload_accelerator_gradient_parity_and_peak_memory():
     # This is a numerical and memory gate, not only an execution smoke test:
     # offloading must preserve gradients and must not increase peak allocated
     # device memory for the same model and input.
-    assert offloaded_peak <= baseline_peak, (
-        f"async offload increased peak allocated memory: baseline={baseline_peak}, offloaded={offloaded_peak}"
+    #
+    # "Not worse" alone would pass for an offload path that silently stopped
+    # moving anything: with gradient checkpointing on, the remaining saving is
+    # small, so require a real reduction rather than equality. Measured on this
+    # fixture (4 blocks × 512, 128 tokens) the saving is a few percent; `main`
+    # under transformers 5.16.1 gives the same numbers byte for byte.
+    assert offloaded_peak < baseline_peak, (
+        f"async offload no longer reduces peak allocated memory under the 5.23.0 checkpoint "
+        f"boundary: baseline={baseline_peak}, offloaded={offloaded_peak}"
     )
 
     del offloaded_output, offloaded_input

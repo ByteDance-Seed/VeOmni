@@ -10,18 +10,20 @@ family needs a second checkpoint for its codec). Graphs come from
 
 Modules::
 
-    qwen3omni_audio         # thinker.audio_tower.*            (+ mel feature extractor)
-    qwen3omni_vision        # thinker.visual.*                 (+ image / video processors)
-    qwen3omni_text_encoder  # thinker.model.embed_tokens + thinker.lm_head + tokenizer
-    qwen3omni_llm           # the rest of thinker.model.*      (decoder layers, no wte/head)
+    qwen3omni_audio         # thinker.model.audio_tower.*        (+ mel feature extractor)
+    qwen3omni_vision        # thinker.model.visual.*             (+ image / video processors)
+    qwen3omni_text_encoder  # thinker.model.language_model.embed_tokens + thinker.lm_head + tokenizer
+    qwen3omni_llm           # the rest of thinker.model.language_model.*  (decoder layers, no wte/head)
     qwen3omni_talker        # talker.*                         (the speech head)
     qwen3omni_codec         # code2wav.*                       (vocoder; encoder half from Mimi)
 
-The prefixes are the upstream ones, so every source tensor routes to exactly one
-module. Two orderings are load-bearing and expressed by prefix length rather than
-by list order, because a source key belongs to the module whose prefix is the
-**longest** match: ``thinker.model.embed_tokens.`` beats the backbone's shorter
-``thinker.model.``, and ``thinker.lm_head.`` is claimed by the text encoder.
+transformers 5.23.0 inserted the `*ThinkerModel` hop, so the towers and the text
+backbone hang off `thinker.model.`; a pre-5.23 checkpoint spells them
+`thinker.audio_tower.*`, `thinker.visual.*` and `thinker.model.*`. Every module
+lists both, because the layout matches by longest prefix rather than by list
+order: ``thinker.model.language_model.embed_tokens.`` beats the backbone's
+shorter ``thinker.model.language_model.``, and ``thinker.lm_head.`` is claimed
+by the text encoder.
 
 ``qwen3omni_codec`` is the one module this layout cannot complete on its own:
 Qwen3-Omni released only the decoder half of its audio codec, so the encoder

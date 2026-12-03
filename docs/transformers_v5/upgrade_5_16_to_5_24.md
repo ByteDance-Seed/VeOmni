@@ -229,11 +229,25 @@ while their full-attention counterparts remain bitwise.
 
 - **GPU verification: done on 8×H20 (driver 535, CUDA 13.0, torch 2.11.0+cu130).**
   Covered: FLA vs torch parity for GatedDeltaNet, the activation-offload
-  checkpoint-boundary test, `tests/parallel/`, `tests/distributed/`, and an HF
-  export/load round trip for both omni families on disk. Still unverified:
-  activation-offload peak-memory savings compared against a 5.16.1 baseline (the
-  invariant test asserts "no worse than off", not "as good as before"), and real
-  multi-rank FSDP2 / SP / EP training runs.
+  checkpoint-boundary test, `tests/parallel/`, `tests/distributed/`, the HF
+  export/load round trip for both omni families on disk, and the offload peak
+  memory comparison below. Still unverified: real multi-rank FSDP2 / SP / EP
+  training runs.
+
+  Activation offload peak allocated memory, 8 checkpointed blocks × hidden 512,
+  512 tokens, bf16, measured identically on `main` (transformers 5.16.1) and on
+  this branch (5.24.1):
+
+  | checkpointing | no offload | offload | saved |
+  |---|---|---|---|
+  | off | 106.0 MiB | 38.5 MiB | 63.7% |
+  | on | 38.5 MiB | 37.5 MiB | 2.6% |
+
+  The two versions agree byte for byte, so the inward move of the checkpoint
+  boundary did not change what offload holds. Note the shape of the result: once
+  gradient checkpointing is on, activations are already gone and offload's
+  remaining job is the checkpoint's own saved input, so the saving is small.
+  A regression would push the "on" row back toward the 106 MiB line.
 - **Test-order fragility (pre-existing).** Running `tests/ops/` and
   `tests/models/` in one pytest invocation can leave
   `torch.backends.cudnn` flags frozen via

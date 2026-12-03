@@ -185,3 +185,27 @@ def assert_released_checkpoint_loads_completely(model, build_model, thinker_pref
         f"{len(differing)} of {len(expected)} parameters did not load from the released checkpoint; "
         f"the load-side key mapping is missing or stale. First: {differing[:5]}"
     )
+
+
+def assert_mapping_preserves_current_spelling(model) -> None:
+    """The conversion mapping must be a no-op on a checkpoint that is already 5.23+.
+
+    `_convert_weight_key` applies the first matching pattern unconditionally, so a
+    catch-all like ``^thinker\\.model\\.`` also rewrites keys that are *already*
+    nested: ``thinker.model.audio_tower.*`` becomes
+    ``thinker.model.language_model.audio_tower.*``, which matches no parameter and
+    is dropped with a log line. A model saved by this very version then fails to
+    reload. Check both class levels, because the tower prefixes differ between
+    them and a lookahead copied from one is wrong for the other.
+    """
+    from veomni.models.checkpoint.weights import _convert_weight_key
+
+    for cls in type(model).__mro__:
+        if "_checkpoint_conversion_mapping" not in vars(cls):
+            continue
+        for name in model.state_dict():
+            converted = _convert_weight_key(name, model)
+            assert converted == name, (
+                f"{cls.__name__} rewrites an already-current key: {name!r} -> {converted!r}. "
+                "The conversion mapping must only rename pre-5.23 spellings."
+            )

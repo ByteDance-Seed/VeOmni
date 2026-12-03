@@ -2153,7 +2153,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     _checkpoint_conversion_mapping = {
         r"^audio_tower\.": "model.audio_tower.",
         r"^visual\.": "model.visual.",
-        r"^model\.(?!language_model\.)": "model.language_model.",
+        r"^model\.(?!language_model\.|audio_tower\.|visual\.)": "model.language_model.",
     }
     _no_split_modules = [
         "Qwen3OmniMoeAudioEncoderLayer",
@@ -2902,7 +2902,7 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, Generati
     _checkpoint_conversion_mapping = {
         r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
         r"^thinker\.visual\.": "thinker.model.visual.",
-        r"^thinker\.model\.(?!language_model\.)": "thinker.model.language_model.",
+        r"^thinker\.model\.(?!language_model\.|audio_tower\.|visual\.)": "thinker.model.language_model.",
     }
 
     # ================================================================
@@ -3366,7 +3366,7 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, Generati
 
     # ================================================================
     # Patch: Qwen3OmniMoeForConditionalGeneration.get_parallel_plan (NEW)
-    # Register the VeOmni EP plan for thinker.model.layers.*.mlp.experts.*
+    # Register the VeOmni EP plan for thinker.model.language_model.layers.*.mlp.experts.*
     # on the generated v5 modeling.
     # ================================================================
     def get_parallel_plan(self):

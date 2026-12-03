@@ -477,3 +477,32 @@ def test_qwen3_omni_moe_loads_a_released_flat_checkpoint():
         return cls(config).eval()
 
     assert_released_checkpoint_loads_completely(build(), build)
+
+
+@pytest.mark.parametrize("registry", ("top", "thinker"))
+def test_qwen3_omni_moe_conversion_mapping_leaves_current_keys_alone(registry):
+    """A checkpoint written by *this* version must reload unchanged.
+
+    `_convert_weight_key` applies the first matching pattern without checking
+    whether the key is already in the new spelling, and the load path logs
+    dropped keys instead of raising. A catch-all prefix rule that forgets to
+    exclude `audio_tower` / `visual` therefore mangles a fresh checkpoint:
+    `model.audio_tower.*` turns into `model.language_model.audio_tower.*` and
+    the towers reload at random.
+    """
+    from tests.tools.hf_export_roundtrip import assert_mapping_preserves_current_spelling
+
+    from veomni.models.transformers.qwen3_omni_moe import (
+        register_qwen3_omni_moe_modeling,
+        register_qwen3_omni_moe_thinker_modeling,
+    )
+
+    if registry == "top":
+        cls = register_qwen3_omni_moe_modeling("Qwen3OmniMoeForConditionalGeneration")
+        config = tiny_qwen3_omni_moe_config()
+    else:
+        cls = register_qwen3_omni_moe_thinker_modeling(None)
+        config = _tiny_thinker_config()
+    config._set_ops_implementation(None)
+
+    assert_mapping_preserves_current_spelling(cls(config).eval())

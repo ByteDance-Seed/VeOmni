@@ -20,14 +20,17 @@ fused modeling layout via `conversion_mapping.py` (the `qwen2_moe` recipe:
 `MergeModulelist(dim=0) + Concatenate(dim=1)`). VeOmni's loader reads
 safetensors directly and never invokes that recipe, so we reproduce it here.
 
-    HF on-disk layout (per-expert split):
+    HF on-disk layout (per-expert split). The `model.layers.` spelling below is
+    what a pre-5.23 release ships; a 5.23+ export spells it
+    `thinker.model.language_model.layers.`. `_convert_fqn_to_index_mapping`
+    renames the older form before this pattern runs, so both reach here:
         thinker.model.layers.{i}.mlp.experts.{j}.gate_proj.weight  [I, H]
         thinker.model.layers.{i}.mlp.experts.{j}.up_proj.weight    [I, H]
         thinker.model.layers.{i}.mlp.experts.{j}.down_proj.weight  [H, I]
 
     Target v5 modeling layout (fused):
-        thinker.model.layers.{i}.mlp.experts.gate_up_proj  [E, 2*I, H]
-        thinker.model.layers.{i}.mlp.experts.down_proj     [E, H, I]
+        thinker.model.language_model.layers.{i}.mlp.experts.gate_up_proj  [E, 2*I, H]
+        thinker.model.language_model.layers.{i}.mlp.experts.down_proj     [E, H, I]
 
 VeOmni's training save path can emit the v5 fused layout directly (e.g.
 `save_pretrained(save_original_format=False)`). Those keys do not match the

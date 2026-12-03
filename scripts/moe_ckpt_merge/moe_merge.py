@@ -76,7 +76,11 @@ def _detect_moe_groups(config) -> List[MoEGroup]:
             num_experts, moe_start = _get_moe_config(text_cfg)
             groups.append(
                 MoEGroup(
-                    prefix="thinker.model.layers",
+                    # transformers 5.23.0 inserted the `*ThinkerModel` hop, so the
+                    # backbone sits at `thinker.model.language_model.layers`. Both
+                    # spellings are accepted on the way in: `_merge_experts_for_group`
+                    # falls back when one yields no keys.
+                    prefix="thinker.model.language_model.layers",
                     num_hidden_layers=text_cfg.num_hidden_layers,
                     num_experts=num_experts,
                     moe_layer_start_idx=moe_start,
@@ -90,7 +94,7 @@ def _detect_moe_groups(config) -> List[MoEGroup]:
                 num_experts, moe_start = _get_moe_config(text_cfg)
                 groups.append(
                     MoEGroup(
-                        prefix="talker.model.layers",
+                        prefix="talker.model.language_model.layers",
                         num_hidden_layers=text_cfg.num_hidden_layers,
                         num_experts=num_experts,
                         moe_layer_start_idx=moe_start,
@@ -123,6 +127,16 @@ def _merge_experts_for_group(state_dict: dict, group: MoEGroup):
         f"Merging experts for '{prefix}': layers {group.moe_layer_start_idx}-{group.num_hidden_layers - 1}, "
         f"{group.num_experts} experts"
     )
+
+    # Accept the pre-5.23 flat spelling too: a checkpoint released before 5.23.0
+    # spells the backbone `...model.layers.*`, and the script is pointed at such
+    # checkpoints by design.
+    if not any(key.startswith(f"{prefix}.") for key in state_dict):
+        for candidate in (prefix.replace(".language_model.", "."), prefix):
+            if any(key.startswith(f"{candidate}.") for key in state_dict):
+                print(f"  '{prefix}' not found; using '{candidate}'")
+                prefix = candidate
+                break
 
     for i in range(group.moe_layer_start_idx, group.num_hidden_layers):
         for proj in ("gate_proj", "up_proj", "down_proj"):
