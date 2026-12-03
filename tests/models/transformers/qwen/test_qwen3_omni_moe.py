@@ -491,7 +491,6 @@ def test_qwen3_omni_moe_conversion_mapping_leaves_current_keys_alone(registry):
     the towers reload at random.
     """
     from tests.tools.hf_export_roundtrip import assert_mapping_preserves_current_spelling
-
     from veomni.models.transformers.qwen3_omni_moe import (
         register_qwen3_omni_moe_modeling,
         register_qwen3_omni_moe_thinker_modeling,

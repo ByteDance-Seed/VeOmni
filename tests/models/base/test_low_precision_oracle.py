@@ -729,9 +729,7 @@ def test_bf16_causal_lm_backward_matches_independent_hf(case: Case):
         # A case that already declares its logits are not bitwise cannot produce a
         # bitwise loss either: the loss is a reduction over those same logits.
         # Use the same budget as the logits comparison.
-        torch.testing.assert_close(
-            loss_ve.float(), loss_hf.float(), atol=case.atol, rtol=case.rtol, msg=case.case_id
-        )
+        torch.testing.assert_close(loss_ve.float(), loss_hf.float(), atol=case.atol, rtol=case.rtol, msg=case.case_id)
     ve_grads = {name: param.grad for name, param in model_ve.named_parameters() if param.grad is not None}
     assert hf_grads.keys() == ve_grads.keys(), (
         f"[{case.case_id}] gradient sets differ: "

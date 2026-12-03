@@ -351,7 +351,6 @@ def test_qwen2_5_omni_conversion_mapping_leaves_current_keys_alone(registry):
     """
     from tests.models.tiny_configs import tiny_qwen2_5_omni_config
     from tests.tools.hf_export_roundtrip import assert_mapping_preserves_current_spelling
-
     from veomni.models.transformers.qwen2_5_omni import (
         register_qwen2_5_omni_modeling,
         register_qwen2_5_omni_thinker_modeling,
