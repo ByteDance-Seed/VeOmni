@@ -47,6 +47,7 @@
 fold and refill the residual streams. ``hc_post_mix`` uses the DeepSeek-V4
 orientation, where ``comb[..., k, h]`` weights residual stream ``k`` in output
 stream ``h``. All arithmetic is FP32 and every row offset is 64-bit.
+Only first-order gradients are supported.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from .....utils.device import get_torch_device
 
@@ -130,6 +132,7 @@ class _UnweightedRMSNorm(torch.autograd.Function):
         return out.view(x.shape)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad: torch.Tensor):
         x2, rstd = ctx.saved_tensors
         d = x2.shape[-1]
@@ -304,6 +307,7 @@ class _MixTail(torch.autograd.Function):
         return pre, post, comb
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, d_pre, d_post, d_comb):
         mixes_c, scale_c, pre_sig, post_sig, comb_sm = ctx.saved_tensors
         k = ctx.hc_mult
@@ -486,6 +490,7 @@ class _Sinkhorn(torch.autograd.Function):
         return out
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad: torch.Tensor):
         (states,) = ctx.saved_tensors
         k = grad.shape[-1]
@@ -508,6 +513,8 @@ class _Sinkhorn(torch.autograd.Function):
 
 def sinkhorn_normalize(comb: torch.Tensor, iters: int, eps: float) -> torch.Tensor:
     """Column-normalize ``comb``, then alternate row / column normalization ``iters - 1`` times."""
+    if not torch.is_grad_enabled():
+        comb = comb.detach()
     # The reference always applies the leading column normalization, so zero
     # iterations behaves like one.
     return _Sinkhorn.apply(comb, max(int(iters), 1), eps)
@@ -604,6 +611,7 @@ class _Collapse(torch.autograd.Function):
         return out
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad: torch.Tensor):
         x_c, pre_c = ctx.saved_tensors
         k, d = x_c.shape[-2], x_c.shape[-1]
@@ -768,6 +776,7 @@ class _PostMix(torch.autograd.Function):
         return new
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad):
         x_c, out_c, post_c, comb_c = ctx.saved_tensors
         k, d = x_c.shape[-2], x_c.shape[-1]

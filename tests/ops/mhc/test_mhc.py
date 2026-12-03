@@ -490,6 +490,30 @@ def test_mhc_triton_rejects_invalid_contracts():
         post_op(output.to(torch.int32), x.to(torch.int32), post, comb)
 
 
+@pytest.mark.skipif(not _TRITON_ROCM_AVAILABLE, reason="Triton mHC requires an AMD ROCm GPU")
+def test_mhc_triton_mix_tail_rejects_double_backward():
+    from veomni.ops.kernels.mhc.vendor.triton_mhc import mhc_mix_tail
+
+    hc_mult = 4
+    channels = (2 + hc_mult) * hc_mult
+    mixes = torch.ones(3, channels, device="cuda", requires_grad=True)
+    scale = torch.full((3,), 2.0, device="cuda", requires_grad=True)
+    base = torch.zeros(channels, device="cuda")
+    _, post, _ = mhc_mix_tail(mixes, scale, base, hc_mult, 2.0, 1e-6)
+    # A differentiable upstream gradient exercises once_differentiable's explicit error.
+    upstream = torch.ones_like(post, requires_grad=True)
+    (d_scale,) = torch.autograd.grad(post, scale, grad_outputs=upstream, create_graph=True)
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        d_scale.sum().backward()
+
+
+@pytest.mark.parametrize("variant", ["pre", "post", "head"])
+def test_mhc_explicit_triton_selection_rejects_cpu(variant: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "cpu")
+    with pytest.raises(RuntimeError, match="not registered for device 'cpu'"):
+        resolve_op("mhc", variant, "triton")
+
+
 def test_mhc_triton_validates_inputs_before_importing_the_kernels(monkeypatch: pytest.MonkeyPatch):
     vendor_module = "veomni.ops.kernels.mhc.vendor.triton_mhc"
     monkeypatch.delitem(sys.modules, vendor_module, raising=False)

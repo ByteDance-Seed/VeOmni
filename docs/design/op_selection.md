@@ -589,9 +589,10 @@ the optional indexer-loss teacher still requires both TileLang selections.
 
 On AMD ROCm GPUs, `mhc_implementation: triton` runs Triton forward/backward
 kernels adapted from AMD Primus for the norm, mix tail, Sinkhorn, collapse and
-post-mix; the mix GEMM stays an FP32 `F.linear`. It supports `hc_mult` in
-1, 2, 4, 8 and 16 and keeps the mix coefficients in FP32, like the TileKernels
-path. The mHC choice is independent of the DSA indexer and attention selections.
+post-mix; the mix GEMM stays an FP32 `F.linear`. Only first-order gradients are
+supported. The Triton path supports `hc_mult` values 1, 2, 4, 8 and 16 and keeps
+the mix coefficients in FP32, like the TileKernels path. The mHC choice is
+independent of the DSA indexer and attention selections.
 
 The same three fields select `cann` on Ascend, which requires
 `cann_ops_transformer`:
