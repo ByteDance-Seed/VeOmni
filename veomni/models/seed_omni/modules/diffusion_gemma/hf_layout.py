@@ -91,7 +91,7 @@ def _build_text_encoder_config(hf: Any) -> DiffusionGemmaTextEncoderConfig:
         tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", True)),
         final_logit_softcapping=get_t("final_logit_softcapping", 30.0),
         canvas_length=int(getattr(hf, "canvas_length", 256)),
-        canvas_batching=str(getattr(hf, "canvas_batching", "serial")),
+        canvas_batching=str(getattr(hf, "canvas_batching", "flat_seq")),
         self_conditioning_prob=float(getattr(hf, "self_conditioning_prob", 0.0)),
         encoder_ar_loss=bool(getattr(hf, "encoder_ar_loss", True)),
         mask_prompt_ar_loss=bool(getattr(hf, "mask_prompt_ar_loss", False)),

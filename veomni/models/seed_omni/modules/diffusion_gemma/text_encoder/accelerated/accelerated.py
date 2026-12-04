@@ -14,8 +14,7 @@
 
 """Training hooks for :class:`DiffusionGemmaTextEncoder`.
 
-* ``encode_pre`` / ``encode_post``: runs :class:`DiffusionGemmaCollator`, aligns
-  canvas counts across ranks when not using ``flat_seq_pack``, draws the
+* ``encode_pre`` / ``encode_post``: runs :class:`DiffusionGemmaCollator`, draws the
   per-canvas Bernoulli ``self_conditioning_mask`` from PyTorch's RNG (saved and
   restored by ``GlobalStateCallback``), and attaches the collated tensors to the
   graph batch after embedding lookup.
@@ -30,17 +29,15 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
 from .......distributed.parallel_state import get_parallel_state
 from .......ops.batch_invariant.patch import is_batch_invariant_mode_enabled
-from .......utils.dist_utils import all_reduce
 from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....llada.text_encoder.loss_utils import dllm_micro_batch_mean_loss
 from ..modeling import DiffusionGemmaTextEncoder
-from ..processing import DiffusionGemmaCollator, _local_canvas_count, pad_decoder_canvases
+from ..processing import DiffusionGemmaCollator
 
 
 _DECODE_KEYS = (
@@ -102,7 +99,7 @@ class TrainingMixin(TrainingModuleMixin):
 
         state = get_parallel_state()
         mode = getattr(self.config, "canvas_batching", None)
-        pack = bool(mode in ("flat_seq", "flat_seq_pack"))
+        pack = mode == "flat_seq_pack"
         collator = DiffusionGemmaCollator(
             pad_token_id=int(getattr(self.config, "pad_token_id", 0) or 0),
             pack_samples=pack,
@@ -115,10 +112,6 @@ class TrainingMixin(TrainingModuleMixin):
         micro_batch = {
             key: value.to(device) if isinstance(value, torch.Tensor) else value for key, value in micro_batch.items()
         }
-
-        if mode != "flat_seq_pack" and dist.is_available() and dist.is_initialized():
-            target_k = int(all_reduce(_local_canvas_count(micro_batch["decoder_input_ids"]), op="max"))
-            micro_batch = pad_decoder_canvases(micro_batch, target_k)
 
         prob = float(getattr(self.config, "self_conditioning_prob", 0.0) or 0.0)
         sc_active = bool(self.training and prob > 0.0 and "decoder_input_ids" in micro_batch)

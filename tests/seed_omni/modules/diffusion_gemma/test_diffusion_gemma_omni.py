@@ -59,7 +59,7 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 def _tiny_dg_config(
     *,
-    canvas_batching: str = "serial",
+    canvas_batching: str = "flat_seq",
     canvas_length: int = 4,
     self_conditioning_prob: float = 0.0,
     encoder_ar_loss: bool = True,
@@ -255,7 +255,7 @@ def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw():
     assert module._micro_batch_num_samples == 1
 
 
-@pytest.mark.parametrize("canvas_batching", ["serial", "flat_batch", "flat_seq_pack"])
+@pytest.mark.parametrize("canvas_batching", ["flat_batch", "flat_seq", "flat_seq_pack"])
 @pytest.mark.parametrize("self_conditioning_prob", [0.0, 1.0])
 def test_diffusion_gemma_three_module_training_dag_forward_backward(
     canvas_batching: str,
@@ -325,7 +325,7 @@ def test_diffusion_gemma_generation_fsm_ep_plan_and_meta_init():
             return " ".join(str(x) for x in ids)
 
     torch.manual_seed(77)
-    cfg = _tiny_dg_config(canvas_batching="serial", canvas_length=4, with_vision=False, attn_implementation="eager")
+    cfg = _tiny_dg_config(canvas_batching="flat_seq", canvas_length=4, with_vision=False, attn_implementation="eager")
     omni = _build_omni(cfg, tokenizer=_DummyTokenizer()).eval()
     te = omni.modules_dict["diffusion_gemma_text_encoder"]
     assert 62 in te._end_of_turn_ids() and 1 not in te._end_of_turn_ids()

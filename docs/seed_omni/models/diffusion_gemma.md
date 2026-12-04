@@ -98,7 +98,7 @@ Key knobs (override on the CLI):
 - `--model.model_path` — upstream HF root or split SeedOmni root.
 - `--model.accelerator.ep_size` — Expert Parallel degree (`8` by default for 26B on 8×80 GB GPUs).
 - `--model.model_config.canvas_length` / `--model.model_config.max_canvases` — canvas block geometry (`256` / `2` by default).
-- `--model.model_config.canvas_batching` — `flat_seq_pack` (default for text-only), `flat_batch`, or `serial` (required for multimodal vision).
+- `--model.model_config.canvas_batching` — `flat_seq_pack` (default for text-only), `flat_seq` (multimodal vision), or `flat_batch`.
 - `--model.model_config.self_conditioning_prob` — probability of running the 2-pass self-conditioning branch (`0.5` by default).
 - `--model.model_config.encoder_ar_loss` — enable the auxiliary encoder autoregressive loss (`true` by default).
 - `--train.global_batch_size` / `--train.micro_batch_size` — global vs. per-step micro batch.

@@ -71,7 +71,7 @@ def _tiny_dg_config(
     with_vision: bool,
 ) -> DiffusionGemmaConfig:
     ops = make_eager_ops_config(attn_implementation=attn_implementation)
-    canvas_batching = "serial" if with_vision else "flat_seq_pack"
+    canvas_batching = "flat_seq" if with_vision else "flat_seq_pack"
     text_cfg = DiffusionGemmaTextConfig(
         vocab_size=64,
         hidden_size=32,

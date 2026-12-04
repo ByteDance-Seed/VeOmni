@@ -344,41 +344,6 @@ def _pad_canvas_stack(tensor: torch.Tensor, max_canvases: int, value: float | in
     return F.pad(tensor, (0, 0, 0, extra), value=value)
 
 
-def _local_canvas_count(decoder_input_ids: torch.Tensor) -> int:
-    """Canvas slots one sample carries: ``K`` for a ``(B, K, C)`` stack, 1 for a 2-D row."""
-    return int(decoder_input_ids.shape[1]) if decoder_input_ids.ndim == 3 else 1
-
-
-def pad_decoder_canvases(micro_batch: dict[str, torch.Tensor], target_k: int) -> dict[str, torch.Tensor]:
-    """Pad a 2-D or short 3-D canvas batch to ``target_k`` decoder slots."""
-    if target_k <= 1:
-        return micro_batch
-    decoder_input_ids = micro_batch["decoder_input_ids"]
-    if decoder_input_ids.ndim == 2:
-        micro_batch["decoder_input_ids"] = decoder_input_ids.unsqueeze(1)
-        if "labels" in micro_batch:
-            micro_batch["labels"] = micro_batch["labels"].unsqueeze(1)
-        if "loss_weight" in micro_batch:
-            micro_batch["loss_weight"] = micro_batch["loss_weight"].unsqueeze(1)
-        mask = micro_batch.get("decoder_attention_mask")
-        if mask is not None and mask.ndim == 2:
-            micro_batch["decoder_attention_mask"] = mask.unsqueeze(1)
-        decoder_input_ids = micro_batch["decoder_input_ids"]
-    current_k = int(decoder_input_ids.shape[1])
-    if current_k >= target_k:
-        return micro_batch
-    extra = target_k - current_k
-    micro_batch["decoder_input_ids"] = F.pad(decoder_input_ids, (0, 0, 0, extra), value=0)
-    if "labels" in micro_batch:
-        micro_batch["labels"] = F.pad(micro_batch["labels"], (0, 0, 0, extra), value=IGNORE_INDEX)
-    if "loss_weight" in micro_batch:
-        micro_batch["loss_weight"] = F.pad(micro_batch["loss_weight"], (0, 0, 0, extra), value=0)
-    mask = micro_batch.get("decoder_attention_mask")
-    if mask is not None and mask.ndim == 3:
-        micro_batch["decoder_attention_mask"] = F.pad(mask, (0, 0, 0, extra), value=True)
-    return micro_batch
-
-
 @dataclass
 class DiffusionGemmaCollator(DataCollator):
     """Batching collator for DiffusionGemma's encoder-prompt / decoder-canvas layout."""
@@ -663,8 +628,6 @@ __all__ = [
     "DiffusionGemmaCollator",
     "DiffusionGemmaTextEncoderPreprocessor",
     "_build_diffusion_gemma_decoder_targets",
-    "_local_canvas_count",
     "dllm_sample_key",
-    "pad_decoder_canvases",
     "process_diffusion_gemma_example",
 ]

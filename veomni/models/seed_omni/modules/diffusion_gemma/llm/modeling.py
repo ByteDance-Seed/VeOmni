@@ -1989,40 +1989,10 @@ class DiffusionGemmaLlm(PretrainedOmniModule):
                 **kwargs,
             )
 
-        refuse_decoder_path_under_sequence_parallelism("`canvas_batching: serial`", "decodes one canvas at a time.")
-        batch_size, num_canvases = decoder_inputs_embeds.shape[:2]
-        hidden_states = []
-        for index in range(num_canvases):
-            mask_k = decoder_attention_mask
-            if isinstance(decoder_attention_mask, torch.Tensor) and decoder_attention_mask.ndim == 3:
-                mask_k = decoder_attention_mask[:, index]
-            sc_embeddings_k = self_conditioning_embeddings
-            if self_conditioning_embeddings is not None and self_conditioning_embeddings.ndim == 4:
-                sc_embeddings_k = self_conditioning_embeddings[:, index]
-            sc_mask_k = self_conditioning_mask
-            if self_conditioning_mask is not None:
-                flags = self_conditioning_mask.reshape(-1)
-                if flags.numel() == batch_size * num_canvases:
-                    sc_mask_k = flags.view(batch_size, num_canvases)[:, index]
-                elif flags.numel() != batch_size:
-                    raise ValueError(
-                        f"`self_conditioning_mask` has {flags.numel()} flags for batch {batch_size} and {num_canvases} canvases."
-                    )
-            pos_k = decoder_position_ids
-            if decoder_position_ids is not None and decoder_position_ids.ndim == 3:
-                pos_k = decoder_position_ids[:, index]
-            hidden_states.append(
-                self._run_decoder(
-                    decoder_inputs_embeds[:, index],
-                    past_key_values=past_key_values,
-                    self_conditioning_embeddings=sc_embeddings_k,
-                    self_conditioning_mask=sc_mask_k,
-                    decoder_attention_mask=mask_k,
-                    decoder_position_ids=pos_k,
-                    **kwargs,
-                ).last_hidden_state
-            )
-        return BaseModelOutput(last_hidden_state=torch.stack(hidden_states, dim=1))
+        raise ValueError(
+            f"Unsupported canvas_batching={self._inner_config.canvas_batching!r}; "
+            "expected one of 'flat_batch', 'flat_seq', 'flat_seq_pack'."
+        )
 
     def _decode_canvases_flat_batch(
         self,

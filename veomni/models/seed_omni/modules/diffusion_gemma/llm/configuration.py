@@ -164,7 +164,7 @@ class DiffusionGemmaConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     mask_prompt_ar_loss: bool = False
     mask_other_tail_eos: bool = True
     compute_all_canvas_df_loss: bool = False
-    canvas_batching: Literal["serial", "flat_batch", "flat_seq", "flat_seq_pack"] = "serial"
+    canvas_batching: Literal["flat_batch", "flat_seq", "flat_seq_pack"] = "flat_seq"
 
     def __post_init__(self, **kwargs):
         if self.text_config is None:

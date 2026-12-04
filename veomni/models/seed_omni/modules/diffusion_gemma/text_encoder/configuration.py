@@ -39,7 +39,7 @@ class DiffusionGemmaTextEncoderConfig(OmniModuleConfig):
         canvas_length: int = 256,
         max_canvases: int = 8,
         canvas_start: int = 0,
-        canvas_batching: str = "serial",
+        canvas_batching: str = "flat_seq",
         compute_all_canvas_df_loss: bool = False,
         self_conditioning_prob: float = 0.0,
         encoder_ar_loss: bool = True,
