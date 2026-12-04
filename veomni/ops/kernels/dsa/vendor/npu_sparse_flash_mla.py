@@ -411,8 +411,17 @@ def npu_sparse_flash_mla(
     sinks: Optional[torch.Tensor] = None,
     cmp_residual_kv: Optional[torch.Tensor] = None,
     packed_sequence_slices=None,
+    cu_seqlens_ori_kv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Sparse shared-KV attention with BSND and packed TND dispatch."""
+    """Sparse shared-KV attention with BSND and packed TND dispatch.
+
+    ``cu_seqlens_ori_kv`` optionally states each packed segment's KV extent through
+    the boundary list the TND op itself takes, the same argument MindSpeed-LLM
+    forwards as ``cu_seqlens_kv``. Left out, a packed call keeps the original
+    contract where every segment's KV is exactly its query segment. Given, TND
+    serves a query segment that is a suffix of a longer KV segment, which is the
+    prefix a context-parallel shard still needs.
+    """
     if cmp_ratio == 0:
         cmp_ratio = 1
     batch, seq_len, _, head_dim = q.shape
@@ -447,11 +456,28 @@ def npu_sparse_flash_mla(
         cu_seqlens_q = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
         if int(cu_seqlens_q[-1].item()) != seq_len:
             raise ValueError("Packed sequence slices must span the complete attention sequence")
-        cu_seqlens_ori_kv = cu_seqlens_q
+        if cu_seqlens_ori_kv is None:
+            kv_lengths = lengths
+            cu_seqlens_ori_kv = cu_seqlens_q
+        else:
+            if cu_seqlens_ori_kv.numel() != lengths.numel() + 1:
+                raise ValueError(
+                    "cu_seqlens_ori_kv must hold one boundary per packed sequence slice; "
+                    f"got {cu_seqlens_ori_kv.numel() - 1} segments over {lengths.numel()} slices"
+                )
+            cu_seqlens_ori_kv = cu_seqlens_ori_kv.to(device=q.device, dtype=torch.int32)
+            if int(cu_seqlens_ori_kv[0].item()) != 0 or int(cu_seqlens_ori_kv[-1].item()) != ori_kv.shape[1]:
+                raise ValueError(
+                    "cu_seqlens_ori_kv must span the complete KV buffer; "
+                    f"got {int(cu_seqlens_ori_kv[-1].item())} rows over {ori_kv.shape[1]}"
+                )
+            kv_lengths = cu_seqlens_ori_kv[1:] - cu_seqlens_ori_kv[:-1]
+            if bool((kv_lengths < lengths).any()):
+                raise ValueError("Each packed KV segment must cover its query segment")
         cu_seqlens_cmp_kv, _ = get_cmp_cu_seqlens(cu_seqlens_ori_kv, cmp_ratio)
         if has_cmp and int(cu_seqlens_cmp_kv[-1].item()) != cmp_kv.shape[1]:
             raise ValueError("Packed compressed boundaries do not match compressed KV length")
-        cmp_residual_kv = lengths % cmp_ratio if has_cmp else None
+        cmp_residual_kv = kv_lengths % cmp_ratio if has_cmp else None
         q_in = q[0].contiguous()
         ori_kv_in = ori_kv[0].contiguous()
         cmp_kv_in = cmp_kv[0].contiguous() if has_cmp else None
