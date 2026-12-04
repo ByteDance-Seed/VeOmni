@@ -50,7 +50,7 @@ when the selected implementation runs.
 | `rope` | `full`, `partial`, `interleave`, `mrope`, `deepseek_v4`, `wan` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; `full` also accepts rank-3 vision layout |
 | `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. Rows take the MLP **module** (`op(self, x, activation=...)`) and pick weights or projections themselves |
 | `linear` | `standard`, `grouped` | `eager`, `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100). Rows take the projection **module** (`op(self.q_a_proj, x)`), not a weight tensor. A non-quantizing row calls the module, so adapters work; `qat`, `torchao` and `deepgemm` read `weight` and therefore **refuse** a LoRA-wrapped projection — use `eager` for adapter training |
-| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_mlu` as supported by the variant |
+| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_hyper_megamoe` (standard, Ascend), `fused_mlu` as supported by the variant |
 | `moe_experts_lora` | `independent`, `shared` | `eager`, `fused_triton`, `fused_npu` |
 | `cross_entropy_loss` | `standard` | `eager`, `chunk_loss`, `liger_kernel` |
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
@@ -65,6 +65,32 @@ when the selected implementation runs.
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
+
+### Hyper MegaMoE
+
+Install a prebuilt [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore)
+wheel that matches VeOmni's Python, CPU architecture, Torch, torch-npu, and
+CANN environment. See the [build guide](https://github.com/mindspore-ai/hyper-multicore/blob/master/docs/build.md)
+for runtime dependencies and building a wheel from source.
+
+```bash
+source /path/to/cann/set_env.sh
+python -m pip install --no-deps /path/to/hyper_multicore.whl
+source "$(command -v hyper_multicore_set_env.bash)"
+```
+
+Select MegaMoE in the training YAML and use the usual VeOmni launch command.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: fused_hyper_megamoe
+```
+
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no
+clamping on Ascend. Multi-device training requires EP > 1.
+
+### Other backend notes
 
 The MLU `liger_kernel` rows reuse the CUDA adapters and use
 `MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon

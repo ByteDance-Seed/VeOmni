@@ -36,6 +36,7 @@ from .kimi_k3 import fused_npu as kimi_k3_fused_npu
 from .shared import unpermute
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
+from .standard import hyper_megamoe as standard_hyper_megamoe
 from .standard import mlu as standard_mlu
 from .standard import npu as standard_npu
 from .standard import qat as standard_qat
@@ -163,6 +164,16 @@ register_op(
     wrapper=standard_npu.wrapper,
     requirement=NpuKernelRequirement(),
     default=True,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "fused_hyper_megamoe",
+    description="Hyper MegaMoE BF16 merged SwiGLU experts (experimental)",
+    wrapper=standard_hyper_megamoe.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("hyper_multicore",),
 )
 
 register_op(
