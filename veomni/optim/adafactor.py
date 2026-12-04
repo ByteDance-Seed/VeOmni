@@ -123,7 +123,8 @@ class DistributedAdafactor(Adafactor):
     def step(self, closure=None):
         loss = None
         if closure is not None:
-            loss = closure()
+            with torch.enable_grad():
+                loss = closure()
 
         for group in self.param_groups:
             for p in group["params"]:
@@ -152,7 +153,14 @@ class DistributedAdafactor(Adafactor):
                 row_update = _mean_over_dim(squared_update, dim=-1) if factored else None
                 col_update = _mean_over_dim(squared_update, dim=-2) if factored else None
 
-                if len(state) == 0:
+                expected_sq_keys = ("exp_avg_sq_row", "exp_avg_sq_col") if factored else ("exp_avg_sq",)
+                has_expected_state = all(key in state for key in expected_sq_keys) and (
+                    not use_first_moment or "exp_avg" in state
+                )
+                if not has_expected_state:
+                    # Also resets stale `step` and incompatible moment keys when resuming
+                    # across topologies that toggle factoring (e.g. para_size=1 <-> >1).
+                    state.clear()
                     state["step"] = 0
                     if use_first_moment:
                         state["exp_avg"] = torch.zeros_like(grad)

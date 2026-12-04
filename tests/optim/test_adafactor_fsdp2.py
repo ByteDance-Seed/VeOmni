@@ -115,6 +115,32 @@ def test_build_optimizer_and_config_validation():
     assert all(group["lr"] == 1e-3 for group in optimizer.param_groups)
 
 
+@pytest.mark.launch_plan(provider=_CI_CPU)
+def test_closure_enables_grad_and_layout_mismatch_resets_step():
+    # Closure computing loss.backward() must run with gradients enabled inside @torch.no_grad() step().
+    torch.manual_seed(0)
+    param = nn.Parameter(torch.randn(4, 6))
+    opt = _optimizer([param], DistributedAdafactor)
+
+    def _closure():
+        opt.zero_grad()
+        loss = (param**2).sum()
+        loss.backward()
+        return loss
+
+    loss = opt.step(_closure)
+    assert loss is not None and param.grad is not None and opt.state[param]["step"] == 1
+
+    # Simulate partial cross-topology resume where `step` survived without matching moment keys:
+    # stale `step` and incompatible keys must reset together to avoid bias-correction blowup.
+    opt.state[param] = {"step": 10000, "RMS": 0.0, "exp_avg_sq": torch.ones_like(param)}
+    param.grad = torch.ones_like(param)
+    opt.step()
+    assert opt.state[param]["step"] == 1
+    assert "exp_avg_sq" not in opt.state[param]
+    assert "exp_avg_sq_row" in opt.state[param] and "exp_avg_sq_col" in opt.state[param]
+
+
 class _ToyDenseModel(nn.Module):
     _no_split_modules = ["Linear"]
 
