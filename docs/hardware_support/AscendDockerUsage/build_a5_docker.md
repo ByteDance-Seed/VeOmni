@@ -52,7 +52,7 @@ The built image includes:
 - PyTorch 2.10.0 and torch-npu 2.10.0.post7
 - Triton 3.6.0 and Triton Ascend 3.6.0 (base installed before the Ascend overlay)
 - Ascend 950PR&950DT products FLA wheel built with `FLA_NPU_SOC=ascend950` from revision `a7c608f2e3f828779ceeec1fcf155a6e37ede83c`
-- Transformers 5.16.1; PyArrow 21.0.0; pandas 2.3.2
+- Transformers 5.24.1; PyArrow 21.0.0; pandas 2.3.2
 - TorchCodec built from v0.10.0; uv 0.11.16 available for separate CI environments
 - TorchCodec for efficient video processing
 - All necessary development tools and dependencies

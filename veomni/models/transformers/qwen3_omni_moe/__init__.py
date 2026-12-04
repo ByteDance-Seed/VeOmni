@@ -22,8 +22,8 @@ def _convert_qwen3_omni_moe_wrapped_lora_targets_to_parameters(_model, lora_modu
     return convert_fused_moe_lora_targets(
         lora_modules,
         target_parameter_patterns,
-        "thinker.model.layers.*.mlp.experts.gate_up_proj",
-        "thinker.model.layers.*.mlp.experts.down_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "thinker.model.language_model.layers.*.mlp.experts.down_proj",
     )
 
 
@@ -31,8 +31,8 @@ def _convert_qwen3_omni_moe_thinker_lora_targets_to_parameters(_model, lora_modu
     return convert_fused_moe_lora_targets(
         lora_modules,
         target_parameter_patterns,
-        "model.layers.*.mlp.experts.gate_up_proj",
-        "model.layers.*.mlp.experts.down_proj",
+        "model.language_model.layers.*.mlp.experts.gate_up_proj",
+        "model.language_model.layers.*.mlp.experts.down_proj",
     )
 
 

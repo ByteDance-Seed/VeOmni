@@ -4,7 +4,7 @@
 - [qwen3_vl_example.md](./qwen3_vl_example.md) — VLM + MoE (image/video, deepstack, EP)
 - [qwen3_omni_moe_example.md](./qwen3_omni_moe_example.md) — Omni-modal MoE (image/video/audio, talker)
 
-> **Scope note:** VeOmni pins `transformers==5.16.1` and ships standalone,
+> **Scope note:** VeOmni pins `transformers==5.24.1` and ships standalone,
 > multi-backend modeling files at
 > `veomni/models/transformers/<model>/modeling_<model>.py`. The runtime monkey-patch flow this
 > document was originally written for has been retired. The high-level

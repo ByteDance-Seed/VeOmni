@@ -18,7 +18,7 @@
 # or ``flash_attn`` installed: eager fallbacks for the linear-attention kernels live
 # in ``veomni.ops.kernels.kda.kimi_k3.eager``.
 # Upstream-Module: moonshotai/Kimi-K3 (modeling_kimi_k3.py, modeling_kimi_linear.py)
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import math
 import os
@@ -401,12 +401,13 @@ class KimiDynamicCache(Cache):
     is_compileable = False
 
     def __init__(self, config: KimiLinearConfig):
-        # Modification (round-6 review): inherit the 5.16.1 Cache contract so
-        # the mask builder's unconditional get_query_offset / get_mask_sizes
-        # hold on use_cache=True forwards. The base __init__ is deliberately
-        # not called: it requires the layer-registry form (layers /
-        # layer_class_to_replicate) while this cache keeps its own flat
-        # per-layer lists below.
+        # Modification (5.24.1 upgrade): the base __init__ is still not called.
+        # It requires the layer-registry form (`layers` /
+        # `layer_class_to_replicate`) while this cache keeps its own flat
+        # per-layer lists below. transformers 5.23.0 made the base class read
+        # `self.layers` from its `is_sliding` / `is_linear` / `is_dummy`
+        # properties, which `find_first_full_attention_index` calls during mask
+        # construction; those three are overridden from `layer_types` here.
         self.config = config
 
         if config.linear_attn_config is not None:
@@ -430,6 +431,46 @@ class KimiDynamicCache(Cache):
         self.recurrent_states = [None for _ in range(config.num_hidden_layers)]
         self.key_cache = [None for _ in range(config.num_hidden_layers)]
         self.value_cache = [None for _ in range(config.num_hidden_layers)]
+
+    @property
+    def is_sliding(self) -> list[bool]:
+        """No sliding-window layers in this architecture; every layer is either
+        full attention or linear attention."""
+        return [False] * len(self.layer_types)
+
+    @property
+    def is_linear(self) -> list[bool]:
+        """Per-layer linear-attention flags, derived from `layer_types`.
+
+        Overrides the base property, which reads `self.layers` and would raise
+        `AttributeError` on this registry-less cache.
+        """
+        return [layer_type == "linear_attention" for layer_type in self.layer_types]
+
+    @property
+    def is_dummy(self) -> list[bool]:
+        return [False] * len(self.layer_types)
+
+    @property
+    def is_initialized(self) -> bool:
+        """Any cached K/V means the cache is live.
+
+        The base property walks `self.layers`, which this cache does not keep.
+        """
+        return any(cache is not None for cache in self.key_cache)
+
+    @property
+    def is_croppable(self) -> bool:
+        """This cache has no `crop` support, so a rollback cannot restore it."""
+        return False
+
+    @property
+    def batch_size(self) -> int:
+        """Batch size of the first populated K cache, or -1 before any forward."""
+        for cache in self.key_cache:
+            if cache is not None:
+                return cache.shape[0]
+        return -1
 
     def __len__(self):
         return len(self.layer_types)
@@ -491,9 +532,9 @@ class KimiDynamicCache(Cache):
         the given layer at `layer_idx`.
         The masks are then prepared according to the given lengths (kv_length, kv_offset) and patterns for each layer.
         """
-        # Modification (round-6 review): the 5.16.1 mask builder passes the
-        # query length as a Python int; the vendored Tensor spelling predates
-        # it and raised AttributeError on the int.
+        # The mask builder passes the query length as a Python int. A vendored
+        # re-implementation that expects a Tensor here raises AttributeError on
+        # it, so this override keeps the plain arithmetic.
         kv_offset = 0
         past_seen_tokens = self.get_seq_length(layer_idx)
         kv_length = query_length + past_seen_tokens

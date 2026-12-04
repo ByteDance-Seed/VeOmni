@@ -702,7 +702,13 @@ class BagelQwen2RotaryEmbedding(Qwen2RotaryEmbedding):
         device = self.inv_freq.device
         if device.type == "meta":
             return module
-        inv_freq, _ = self.compute_default_rope_parameters(self.config, device)
+        # transformers 5.23.0 dropped the ``device`` parameter from
+        # ``compute_default_rope_parameters``; it now returns a CPU tensor and
+        # accepts (and silently ignores) ``device`` via ``**kwargs``. Move the
+        # result explicitly, otherwise materializing from meta leaves the table
+        # on CPU.
+        inv_freq, _ = self.compute_default_rope_parameters(self.config)
+        inv_freq = inv_freq.to(device)
         self.inv_freq = inv_freq
         self.original_inv_freq = inv_freq.clone()
         return module

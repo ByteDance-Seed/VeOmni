@@ -54,7 +54,8 @@ pyproject.toml
 │   ├── dev                  includes lint + test
 │   ├── lint                 pre-commit, ruff
 │   ├── test                 pytest, expecttest, rich
-│   └── transformers-stable  transformers==5.16.1 (default, in default-groups)
+│   └── transformers-stable  transformers==5.24.1 + huggingface-hub>=1.31.0,<2.0
+│                            (default, in default-groups)
 ├── [tool.uv]
 │   ├── required-version     Allowed uv version range
 │   ├── override-dependencies  Per-extra torch/CUDA pins (markers scoped to gpu/npu/npu_aarch64)
@@ -100,9 +101,21 @@ See `docs/key_features/hyper_parallel.md` for installation instructions.
 
 ## Transformers Version
 
-`transformers==5.16.1` is pinned by the `transformers-stable` group (in
-`default-groups`). Kept out of `[project.dependencies]` so pip users are not
-forced into a specific 5.x patch.
+`transformers==5.24.1` is pinned by the `transformers-stable` group (in
+`default-groups`), together with `huggingface-hub>=1.31.0,<2.0`. Kept out of
+`[project.dependencies]` so pip users are not forced into a specific 5.x patch.
+
+The hub bound is deliberately narrower than transformers' own
+`>=1.31.0,<3.0`. hub 2.x does work (it pulls `httpx2`, the supported successor
+to `httpx`), so this is a reproducibility choice rather than a compatibility
+fix. **Every pip-based image must pin it explicitly** — those images bypass
+`uv.lock`, so without the pin pip resolves hub 2.x and drifts from the lockfile:
+
+```bash
+# Count files, not lines: some Dockerfiles also name the pin in a comment.
+grep -rln "transformers==5.24.1" docker/ | wc -l              # 11
+grep -rln "huggingface-hub>=1.31.0,<2.0" docker/ | wc -l      # 11
+```
 
 ## torch Source Pinning
 
@@ -191,5 +204,6 @@ uv sync --locked --all-packages --extra gpu --dev  # docker / CI (no magi)
    Bumping torch / Python / cuda requires matching PyTorch/Luosuu releases.
 4. **uv bumps require Docker rebuilds**; concrete pins must stay in range.
 5. **`override-dependencies` `extra == '...'` markers are load-bearing.**
-6. **`transformers==5.16.1` is the only supported version.** New code targets
-   v5 + FSDP2 + standalone `modeling_<m>.py` modules.
+6. **`transformers==5.24.1` is the only supported version.** New code targets
+   v5 + FSDP2 + standalone `modeling_<m>.py` modules. 5.23.0 is the breaking
+   release in this range — see `docs/transformers_v5/upgrade_5_16_to_5_24.md`.
