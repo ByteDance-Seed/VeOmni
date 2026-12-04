@@ -28,8 +28,8 @@ positions restart at 0. The kernel numbers a query row from
 reconstructs as ``compressed_len * compress_ratio + cmp_residual_k``. Context
 parallelism exploits that inference instead of an offset input it does not
 have: see ``_select_context_parallel``, and ``_select_packed_context_parallel``
-for the packed shards that additionally narrow every intersecting sample to
-its own compressed rows.
+for the packed shards, which hand one TND call per-segment KV lengths longer
+than their query segments.
 """
 
 from __future__ import annotations
@@ -103,6 +103,75 @@ class _PackedPlan:
 
 
 @lru_cache(maxsize=8)
+def _packed_ranges(
+    slices: tuple[tuple[int, int], ...],
+    compress_ratio: int,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, int]:
+    """The causal range of every packed query row and the packed table width."""
+    lengths = [end - start for start, end in slices]
+    compressed = [length // compress_ratio for length in lengths]
+    seq_len = slices[-1][1]
+    repeats = torch.tensor(lengths, dtype=torch.long, device=device)
+    segment_q = torch.repeat_interleave(
+        torch.tensor([0, *accumulate(lengths)][:-1], dtype=torch.int32, device=device),
+        repeats,
+        output_size=seq_len,
+    )
+    range_starts = torch.repeat_interleave(
+        torch.tensor([0, *accumulate(compressed)][:-1], dtype=torch.int32, device=device),
+        repeats,
+        output_size=seq_len,
+    )
+    rows = torch.arange(seq_len, dtype=torch.int32, device=device)
+    return range_starts, range_starts + (rows - segment_q + 1) // compress_ratio, sum(compressed)
+
+
+@lru_cache(maxsize=8)
+def _tnd_plan(
+    q_lengths: tuple[int, ...],
+    kv_lengths: tuple[int, ...],
+    compress_ratio: int,
+    num_heads: int,
+    head_dim: int,
+    top_k: int,
+    device: torch.device,
+    needs_metadata: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    """The TND boundaries one call's segments imply, and the metadata serving them.
+
+    ``kv_lengths`` are pre-compression, so a segment may be longer than its query
+    segment: that prefix is what a context-parallel shard adds. The kernel
+    reconstructs ``kv_len = compressed_len * ratio + cmp_residual_k`` and numbers
+    the segment's first query at ``kv_len - q_len``, which lands on its row
+    inside the sample.
+    """
+    compressed = [kv_len // compress_ratio for kv_len in kv_lengths]
+    cu_seqlens_q = torch.tensor([0, *accumulate(q_lengths)], dtype=torch.int32, device=device)
+    cu_seqlens_k = torch.tensor([0, *accumulate(compressed)], dtype=torch.int32, device=device)
+    residual = torch.tensor([kv_len % compress_ratio for kv_len in kv_lengths], dtype=torch.int32, device=device)
+    metadata = None
+    if needs_metadata:
+        metadata = _ops().lightning_indexer_metadata(
+            num_heads,
+            1,
+            head_dim,
+            top_k,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            cmp_residual_k=residual,
+            batch_size=len(q_lengths),
+            max_seqlen_q=max(q_lengths),
+            max_seqlen_k=max(compressed),
+            layout_q="TND",
+            layout_k="TND",
+            mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
+            cmp_ratio=compress_ratio,
+        )
+    return residual, cu_seqlens_q, cu_seqlens_k, metadata
+
+
+@lru_cache(maxsize=8)
 def _packed_plan(
     slices: tuple[tuple[int, int], ...],
     compress_ratio: int,
@@ -114,38 +183,14 @@ def _packed_plan(
     """Build TND metadata and the ranges it implies from host-side boundaries only."""
     lengths = [end - start for start, end in slices]
     compressed = [length // compress_ratio for length in lengths]
-    seq_len = slices[-1][1]
     top_k = min(width, max(compressed))
-    cu_seqlens_q = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device=device)
-    cu_seqlens_k = torch.tensor([0, *accumulate(compressed)], dtype=torch.int32, device=device)
-    residual = torch.tensor([length % compress_ratio for length in lengths], dtype=torch.int32, device=device)
-
-    repeats = torch.tensor(lengths, dtype=torch.long, device=device)
-    segment_q = torch.repeat_interleave(cu_seqlens_q[:-1], repeats, output_size=seq_len)
-    range_starts = torch.repeat_interleave(cu_seqlens_k[:-1], repeats, output_size=seq_len)
-    rows = torch.arange(seq_len, dtype=torch.int32, device=device)
-    range_ends = range_starts + (rows - segment_q + 1) // compress_ratio
-
-    metadata = None
-    if len(slices) > 1:
-        metadata = _ops().lightning_indexer_metadata(
-            num_heads,
-            1,
-            head_dim,
-            top_k,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            cmp_residual_k=residual,
-            batch_size=len(slices),
-            max_seqlen_q=max(lengths),
-            max_seqlen_k=max(compressed),
-            layout_q="TND",
-            layout_k="TND",
-            mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
-            cmp_ratio=compress_ratio,
-        )
+    # A single packed segment runs the causal row, which needs no metadata.
+    residual, cu_seqlens_q, cu_seqlens_k, metadata = _tnd_plan(
+        tuple(lengths), tuple(lengths), compress_ratio, num_heads, head_dim, top_k, device, len(slices) > 1
+    )
+    range_starts, range_ends, compressed_len = _packed_ranges(slices, compress_ratio, device)
     return _PackedPlan(
-        compressed_len=sum(compressed),
+        compressed_len=compressed_len,
         top_k=top_k,
         range_starts=range_starts,
         range_ends=range_ends,
@@ -373,19 +418,15 @@ def _select_packed_context_parallel(
 ) -> tuple[Tensor, Tensor]:
     """Select with CANN over the replicated packed table from one CP shard.
 
-    The packed TND path segments queries and KV alike, so it cannot express the
-    prefix rows a local query still needs -- a packed sample may start before
-    the shard. Each sample that intersects the shard instead becomes its own
-    BSND call whose compressed buffer starts at that sample's first compressed
-    row, which is the origin the kernel's causal mask counts from. The kernel
-    has no offset input and numbers a query row from ``kv_len - q_len``, so the
-    call passes the sample's prefix ``(last - start) // compress_ratio``
-    compressed rows with the remainder of that prefix as ``cmp_residual_k``: it
-    reconstructs ``kv_len = last - start`` and numbers the shard's first query
-    of the sample at its row within the sample, which restores the packed
-    causal range exactly. A sample boundary may fall inside the shard; the
-    boundary sample is truncated at the shard, exactly as the prefix narrowing
-    does for an unpacked sequence.
+    A CP rank owns queries ``[query_offset, query_offset + q_len)`` while the
+    packed compressed table is all-gathered and global, so a packed sample may
+    start before the shard. The kernel numbers a query row at ``kv_len - q_len``
+    of its segment and reconstructs ``kv_len`` per segment, so every intersecting
+    sample is handed to one TND call as a query segment plus the KV prefix rows
+    its queries still see: it then numbers each segment's first local query at
+    its row inside the sample, which restores the packed causal range. The
+    samples a shard intersects own one contiguous run of the gathered table, and
+    only the two boundary samples are truncated, so nothing needs reordering.
     """
     batch, seq_len, num_heads, head_dim = q.shape
     if cu_seqlen_ks.shape != (seq_len,) or cu_seqlen_ke.shape != (seq_len,):
@@ -394,16 +435,16 @@ def _select_packed_context_parallel(
             f"{tuple(cu_seqlen_ks.shape)} and {tuple(cu_seqlen_ke.shape)}"
         )
     slices = tuple((int(start), int(end)) for start, end in packed_sequence_slices)
-    plan = _packed_plan(slices, compress_ratio, num_heads, head_dim, width, q.device)
-    if plan.compressed_len != k.shape[1]:
-        raise ValueError(f"packed_sequence_slices imply {plan.compressed_len} compressed entries, got {k.shape[1]}")
+    range_starts, range_ends, compressed_len = _packed_ranges(slices, compress_ratio, q.device)
+    if compressed_len != k.shape[1]:
+        raise ValueError(f"packed_sequence_slices imply {compressed_len} compressed entries, got {k.shape[1]}")
     # The compressed table is replicated, so the ranges stay global and must be
     # the ones the rows this shard owns imply. A rank whose ranges were built
     # for another shard would still run, and mask from the wrong origin.
     if not bool(
         (
-            (cu_seqlen_ks == plan.range_starts[query_offset : query_offset + seq_len])
-            & (cu_seqlen_ke == plan.range_ends[query_offset : query_offset + seq_len])
+            (cu_seqlen_ks == range_starts[query_offset : query_offset + seq_len])
+            & (cu_seqlen_ke == range_ends[query_offset : query_offset + seq_len])
         ).all()
     ):
         raise ValueError(
@@ -418,71 +459,62 @@ def _select_packed_context_parallel(
         compressed_starts.append(compressed_rows)
         compressed_rows += (end - start) // compress_ratio
 
-    indices_parts: list[Tensor] = []
-    values_parts: list[Tensor] = []
-    for (start, end), compressed_start in zip(slices, compressed_starts):
-        first = max(start, query_offset)
-        last = min(end, query_offset + seq_len)
-        if first >= last:
-            continue
-        rows = slice(first - query_offset, last - query_offset)
-        available = (last - start) // compress_ratio
-        if available == 0:
-            # No compressed row is causally visible in this sample (a sample
-            # narrower than the rate, or the shard's head of one): every
-            # selectable slot stays -1 / -inf, which the eager row yields too.
-            indices_parts.append(q.new_full((batch, last - first, width), -1, dtype=torch.int32))
-            values_parts.append(q.new_full((batch, last - first, width), float("-inf"), dtype=torch.float32))
-            continue
-        top_k = min(width, available)
-        residual, metadata = _causal_plan(
-            num_heads,
-            head_dim,
-            top_k,
-            batch,
-            last - first,
-            available,
-            compress_ratio,
-            first - start,
-            q.device,
-        )
-        # The kernel rejects views: a mid-table slice keeps its storage offset
-        # and a sample slice keeps the parent's row stride, which the kernel reads
-        # as addressing on the wrong axis. ``.contiguous()`` does not help -- torch
-        # ignores the strides of size-1 dimensions, so a batch of one is already
-        # "contiguous" and the offset survives -- and neither does a plain
-        # ``.clone()``, which copies the layout as-is. Every operand is materialized
-        # into a fresh canonical buffer instead; the copies cost one segment-sized
-        # buffer per call.
-        indices, values = _ops().lightning_indexer(
-            q[:, rows].to(torch.bfloat16).clone(memory_format=torch.contiguous_format),
-            k[:, compressed_start : compressed_start + available]
-            .to(torch.bfloat16)
-            .clone(memory_format=torch.contiguous_format)
-            .unsqueeze(2),
-            weights[:, rows].float().clone(memory_format=torch.contiguous_format),
-            top_k,
-            cmp_residual_k=residual,
-            metadata=metadata,
-            layout_q="BSND",
-            layout_k="BSND",
-            mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
-            cmp_ratio=compress_ratio,
-            return_value=1,
-        )
-        indices = indices.reshape(batch, last - first, top_k)
-        values = values.reshape(batch, last - first, top_k)
-        # The kernel's selection addresses the sample's own compressed rows; the
-        # contract addresses the replicated packed buffer. ``output_idx_offset``
-        # would do this on the device, but the supported Atlas products reject it.
-        indices = torch.where(indices >= 0, indices + compressed_start, indices)
-        pad = width - top_k
-        if pad:
-            indices = F.pad(indices, (0, pad), value=-1)
-            values = F.pad(values, (0, pad), value=float("-inf"))
-        indices_parts.append(indices)
-        values_parts.append(values)
-    return torch.cat(indices_parts, dim=1), torch.cat(values_parts, dim=1)
+    # Slices span the whole global sequence and this shard is a contiguous window of
+    # it, so the samples below cover every local query row and their compressed rows
+    # are gap-free.
+    intersecting = [
+        (start, max(start, query_offset), min(end, query_offset + seq_len), compressed_start)
+        for (start, end), compressed_start in zip(slices, compressed_starts)
+        if max(start, query_offset) < min(end, query_offset + seq_len)
+    ]
+    q_lengths = [last - first for _, first, last, _ in intersecting]
+    kv_lengths = [last - start for start, _, last, _ in intersecting]
+    compressed = [kv_len // compress_ratio for kv_len in kv_lengths]
+    total = sum(compressed)
+    if total == 0:
+        # No compressed row is causally visible anywhere in this shard (every
+        # intersecting sample is narrower than the rate or only its head falls
+        # here): every selectable slot stays -1 / -inf, and the wrapper's padding
+        # stays the single owner of the output width.
+        empty = (batch, seq_len, 0)
+        return q.new_empty(empty, dtype=torch.float32), q.new_empty(empty, dtype=torch.int32)
+    top_k = min(width, max(compressed))
+    residual, cu_seqlens_q, cu_seqlens_k, metadata = _tnd_plan(
+        tuple(q_lengths), tuple(kv_lengths), compress_ratio, num_heads, head_dim, top_k, q.device, True
+    )
+    indices, values = _ops().lightning_indexer(
+        q[0].to(torch.bfloat16).contiguous(),
+        # The kernel rejects views: this narrowed table keeps the gathered buffer's
+        # storage offset and row stride, which ``contiguous()`` leaves alone because
+        # torch ignores the strides of size-1 dimensions. Materialize it instead.
+        k[0, intersecting[0][3] : intersecting[0][3] + total]
+        .to(torch.bfloat16)
+        .clone(memory_format=torch.contiguous_format)
+        .unsqueeze(1),
+        weights[0].float().contiguous(),
+        top_k,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        cmp_residual_k=residual,
+        metadata=metadata,
+        layout_q="TND",
+        layout_k="TND",
+        mask_mode=_SEGMENT_CAUSAL_MASK_MODE,
+        cmp_ratio=compress_ratio,
+        return_value=1,
+    )
+    indices = indices.reshape(batch, seq_len, top_k)
+    # TND selection addresses each segment's own compressed rows; the contract
+    # addresses the packed table, so every row is lifted onto its own sample's
+    # first compressed row. ``output_idx_offset`` would do this on the device, but
+    # the supported Atlas products reject it.
+    table_starts = torch.repeat_interleave(
+        torch.tensor([item[3] for item in intersecting], dtype=torch.int32, device=q.device),
+        torch.tensor(q_lengths, dtype=torch.long, device=q.device),
+        output_size=seq_len,
+    )
+    indices = torch.where(indices >= 0, indices + table_starts.view(1, -1, 1), indices)
+    return indices, values.reshape(batch, seq_len, top_k)
 
 
 def wrapper(
@@ -544,10 +576,10 @@ def wrapper(
         indices, values = _select_causal(q, k, w, width, compress_ratio)
     else:
         # Context parallelism supplies global ranges over its local query shard.
-        # A packed CP shard also keeps global slices, which the single TND call
-        # cannot express, so it takes one call per packed sample instead;
-        # everything else with explicit ranges falls through to the packed path,
-        # which refuses the shapes it cannot express.
+        # A packed CP shard also keeps global slices: they become the segment
+        # boundaries of one TND call, whose KV segments carry the prefix rows
+        # their queries still see. Everything else with explicit ranges falls
+        # through to the packed path, which refuses the shapes it cannot express.
         query_offset = _context_parallel_offset(seq_len)
         if query_offset is not None and packed_sequence_slices is not None:
             indices, values = _select_packed_context_parallel(
