@@ -31,24 +31,51 @@ def all_gather(tensor: "torch.Tensor", world_size: int) -> "torch.Tensor":
     """
     Gathers the tensor from all ranks and concats them along the first dim.
     """
-    output_tensor = torch.empty(world_size * tensor.numel(), dtype=tensor.dtype, device=get_device_type())
+    output_tensor = torch.empty(world_size * tensor.numel(), dtype=tensor.dtype, device=tensor.device)
     dist.all_gather_into_tensor(output_tensor, tensor)
     return output_tensor.view(-1, *tensor.size()[1:])
+
+
+def _reduction_device(group: Optional["ProcessGroup"] = None) -> str:
+    """The device a collective has to allocate on for the backend that will run it.
+
+    ``get_device_type()`` names the accelerator this process *has*, not the one the
+    group reduces on, and the two disagree whenever a gloo group is used on an
+    accelerator box. A gloo group has no NCCL/HCCL counterpart for an accelerator
+    tensor and raises ``No backend type associated with device type npu`` (or its
+    CUDA equivalent), so the allocation follows the backend: CPU for CPU-only gloo
+    groups (``"gloo"`` or ``"cpu:gloo"``), the accelerator otherwise.
+    """
+    if dist.is_initialized() and dist.get_backend(group) in ("gloo", "cpu:gloo"):
+        return "cpu"
+    return get_device_type()
 
 
 def all_reduce(
     data: Union[int, float, List[Union[int, float]], "torch.Tensor"],
     op: Literal["mean", "sum", "max", "min"] = "mean",
     group: Optional["ProcessGroup"] = None,
+    dtype: Optional[torch.dtype] = None,
 ) -> Union[int, float, List[Union[int, float]]]:
     """
     Performs all reduce in the given process group.
+
+    Non-tensor inputs are converted using ``dtype`` (default ``torch.float``) on the
+    device matching ``group``'s backend so every rank agrees on tensor dtype regardless
+    of local Python ``int`` vs ``float`` values. Pass ``dtype=torch.int64`` explicitly
+    when an integer collective is required (e.g. HCCL ``max``/``min`` over counts).
     """
     if not dist.is_initialized():
         raise RuntimeError("Distributed environment is not initialized.")
 
+    target_device = _reduction_device(group)
     if not isinstance(data, torch.Tensor):
-        data = torch.tensor(data, dtype=torch.float, device=get_device_type())
+        tensor_dtype = torch.float if dtype is None else dtype
+        data = torch.tensor(data, dtype=tensor_dtype, device=target_device)
+    else:
+        tensor_device = target_device if data.device.type != target_device else data.device
+        tensor_dtype = data.dtype if dtype is None else dtype
+        data = data.detach().to(device=tensor_device, dtype=tensor_dtype, copy=True)
 
     reduce_ops = {
         "mean": dist.ReduceOp.SUM,
@@ -58,7 +85,11 @@ def all_reduce(
     }
     dist.all_reduce(data, op=reduce_ops[op], group=group)
     if op == "mean":  # ReduceOp.AVG is not supported by the NPU backend
-        data /= dist.get_world_size(group=group)
+        world_size = dist.get_world_size(group=group)
+        if data.is_floating_point():
+            data /= world_size
+        else:
+            data = data / world_size
 
     if data.numel() == 1:
         return data.item()
@@ -75,8 +106,7 @@ def any_rank_failed(failed: bool, group: Optional[Any] = None) -> bool:
     """
     if not dist.is_initialized():
         return failed
-    device = "cpu" if dist.get_backend(group) == "gloo" else get_device_type()
-    flag = torch.tensor([1 if failed else 0], dtype=torch.int32, device=device)
+    flag = torch.tensor([1 if failed else 0], dtype=torch.int32, device=_reduction_device(group))
     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
     return bool(flag.item())
 
