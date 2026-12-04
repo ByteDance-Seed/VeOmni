@@ -237,7 +237,10 @@ the active Karras schedule: UniPC selects it before the shifted-flow branch.
 The generation FSM, including the MoT forward, runs under `torch.no_grad`.
 The VAE denormalizes the latent and decodes it
 to a uint8 clip at `fps` (24), preserving that rate in the video metadata.
-The connector rejects a fractional `fps` before denoising. The shared video
+`num_inference_steps` must be from 1 through `num_train_timesteps` (1000). The
+connector pins the UniPC begin index to 0 after `set_timesteps`, so a repeated
+first timestep still finishes the last step. The connector rejects a fractional
+`fps` before denoising. The shared video
 writer requires the same whole-number rate and rejects a fractional one rather
 than silently truncating it. RoPE
 inverse frequencies and sinusoidal timestep frequencies stay FP32 across model

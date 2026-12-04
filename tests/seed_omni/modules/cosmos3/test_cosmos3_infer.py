@@ -13,7 +13,6 @@ import yaml
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
-from veomni.data.seed_omni.utils.video import save_video
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.seed_omni.accelerated.utils.executor import execute_generation_node
 from veomni.models.seed_omni.configuration_omni import OmniConfig
@@ -116,7 +115,47 @@ def test_t2v_ignores_resolution_and_rejects_fractional_fps():
     assert state is not None
     assert state.fps == 24
     assert state.scheduler.config.flow_shift == pytest.approx(10.0)
+    assert state.scheduler.begin_index == 0
     assert not state.latents.requires_grad
+
+
+def test_t2v_rejects_too_many_inference_steps():
+    connector = Cosmos3FlowConnector(Cosmos3FlowConnectorConfig(hidden_size=8))
+    prompt = torch.zeros(2, 8)
+    limit = int(connector.config.num_train_timesteps)
+    with pytest.raises(ValueError, match=f"1..{limit}"):
+        connector.prepare_denoise_query(
+            conversation_list=[ConversationItem(type="text", value=prompt, role="user")],
+            negative_hidden=prompt,
+            generation_kwargs={
+                "num_frames": 5,
+                "height": 32,
+                "width": 32,
+                "num_inference_steps": limit + 1,
+            },
+        )
+    assert connector._denoise_state is None
+
+
+def test_repeated_first_timestep_still_finishes():
+    """900 linspace steps repeat the first value. The begin index keeps the last step alive."""
+    connector = Cosmos3FlowConnector(Cosmos3FlowConnectorConfig(hidden_size=8))
+    prompt = torch.zeros(2, 8)
+    connector.prepare_denoise_query(
+        conversation_list=[ConversationItem(type="text", value=prompt, role="user")],
+        negative_hidden=prompt,
+        generation_kwargs={"num_frames": 5, "height": 32, "width": 32, "num_inference_steps": 900},
+    )
+    state = connector._denoise_state
+    assert state is not None
+    scheduler = state.scheduler
+    assert scheduler.begin_index == 0
+    assert int(scheduler.timesteps[0]) == int(scheduler.timesteps[1])
+    latents = state.latents
+    velocity = torch.zeros_like(latents)
+    for index, timestep in enumerate(scheduler.timesteps):
+        latents = scheduler.step(velocity, timestep, latents).prev_sample
+        assert scheduler.step_index == index + 1
 
 
 def test_cfg_mix_is_the_negative_plus_scaled_delta():
@@ -331,6 +370,10 @@ def test_decode_records_a_whole_number_rate_and_the_writer_rejects_a_fraction(mo
     metadata = result["generated"]["meta"][VIDEO_METADATA_KEY]
     assert metadata.fps == 24
     assert metadata.duration == pytest.approx(5 / 24)
+    # ``save_video`` imports ``av``. Skip only this check so collection still works without it.
+    pytest.importorskip("av")
+    from veomni.data.seed_omni.utils.video import save_video
+
     # ``_begin_denoise`` already rejects 29.97. A caller that reaches the writer
     # with that rate still fails here, before a file is created.
     with pytest.raises(ValueError, match="truncated to 29"):

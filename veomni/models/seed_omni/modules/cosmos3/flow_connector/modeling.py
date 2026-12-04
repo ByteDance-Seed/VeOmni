@@ -230,8 +230,9 @@ class InferenceMixin:
         width = int(generation_kwargs.get("width", T2V_GENERATION_DEFAULTS["width"]))
         num_frames = int(generation_kwargs.get("num_frames", T2V_GENERATION_DEFAULTS["num_frames"]))
         steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
-        if steps < 1:
-            raise ValueError(f"num_inference_steps must be positive, got {steps}.")
+        step_limit = int(self.config.num_train_timesteps)
+        if steps < 1 or steps > step_limit:
+            raise ValueError(f"num_inference_steps must be in 1..{step_limit}, got {steps}.")
         fps = generation_kwargs.get("fps", T2V_GENERATION_DEFAULTS["fps"])
         if (
             isinstance(fps, bool)
@@ -272,6 +273,9 @@ class InferenceMixin:
             float(flow_shift), int(self.config.num_train_timesteps), self.config.scheduler_config
         )
         scheduler.set_timesteps(steps, device=device)
+        # ``set_timesteps`` clears the begin index. A repeated first timestep otherwise
+        # starts UniPC one step ahead, and the last iteration asserts ``this_order > 0``.
+        scheduler.set_begin_index(0)
         dtype = self.proj_in.weight.dtype
         grid = build_latent_grid(shape, (1, *self.patch_size))
         return _DenoiseState(
