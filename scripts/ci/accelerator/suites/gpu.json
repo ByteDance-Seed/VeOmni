@@ -614,6 +614,18 @@
     ]
   },
   {
+    "name": "58a-dllm-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_sum_over_shards.py",
+      "tests/utils/test_full_determinism_attention.py",
+      "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
     "name": "59a-determinism-unit",
     "suite": "unit",
     "conditional": false,

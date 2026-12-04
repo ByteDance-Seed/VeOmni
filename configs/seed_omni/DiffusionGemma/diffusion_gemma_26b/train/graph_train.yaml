@@ -1,0 +1,18 @@
+# Multi-endpoint training DAG for DiffusionGemma (3 modules: vision + text_encoder + llm).
+#
+#   text_encoder.encode     — collate + align K + embed encoder & decoder canvases
+#   vision                  — encode pixel_values into image_embeds (no-op if text-only)
+#   llm.self_cond           — Pass 1 (no_grad) merging image_embeds into encoder_inputs_embeds with zero self-conditioning
+#   text_encoder.soft_embed — chunked lm_head -> softmax -> expected embedding (or skip when inactive)
+#   llm.forward             — Pass 2 (with grad) merging image_embeds, conditioned on soft_embed output
+#   text_encoder.decode     — dual-path chunked diffusion + encoder AR loss (Eq. 13)
+#
+# Every module holds its own weights cleanly (embed_tokens / lm_head only in text_encoder,
+# vision tower only in vision, ONE single shared encoder/decoder transformer stack in llm),
+# so FSDP2 and EP shard cleanly without duplicate weights or post-hoc retieing.
+- { from: diffusion_gemma_text_encoder.encode, to: diffusion_gemma_vision }
+- { from: diffusion_gemma_vision, to: diffusion_gemma_llm.self_cond }
+- { from: diffusion_gemma_llm.self_cond, to: diffusion_gemma_text_encoder.soft_embed }
+- { from: diffusion_gemma_text_encoder.soft_embed, to: diffusion_gemma_llm.forward }
+- { from: diffusion_gemma_llm.forward, to: diffusion_gemma_text_encoder.decode }
+- { from: diffusion_gemma_text_encoder.decode, to: end }

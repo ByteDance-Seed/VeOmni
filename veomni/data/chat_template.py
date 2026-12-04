@@ -280,6 +280,63 @@ class Llama2Template(ChatTemplate):
         )
 
 
+@CHAT_TEMPLATE_REGISTRY.register("tokenizer_generation_prompt")
+class GenerationPromptTokenizerTemplate(ChatTemplate):
+    """Drives the tokenizer's own chat template, supervising only what follows the generation prompt.
+
+    Unlike ``tokenizer``, which supervises every token a message appends (the assistant
+    role header included), this supervises exactly what a model produces after being
+    given ``add_generation_prompt=True``, so the label span matches inference input ids.
+
+    Labels come from a prefix diff rather than from a ``{% generation %}`` block, since
+    most published templates do not mark one: encoding through turn ``k``'s generation
+    prompt and then through turn ``k`` itself brackets exactly that turn's tokens. The
+    supervised span deliberately includes the trailing turn terminator, so the model
+    learns to end its turn. This assumes each turn only appends to the last encoding,
+    which is checked rather than trusted -- a template that rewrites earlier turns (some
+    reorder thinking blocks once a later turn arrives) would otherwise silently shift the
+    label mask off the answer.
+    """
+
+    def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, List[int]]:
+        if self.tokenizer.chat_template is None:
+            raise ValueError(
+                "The tokenizer has no chat template of its own, so "
+                "`chat_template: tokenizer_generation_prompt` cannot be used. Pick one of the templates defined in veomni/data/chat_template.py instead."
+            )
+
+        input_ids = self._encode(messages)
+        labels = [IGNORE_INDEX] * len(input_ids)
+        for index, message in enumerate(messages):
+            loss_mask = message.get("loss_mask", 1 if message["role"] == "assistant" else 0)
+            if loss_mask != 1 or index == 0:
+                continue
+            prompt = self._encode(messages[:index], add_generation_prompt=True)
+            through_turn = self._encode(messages[: index + 1])
+            if input_ids[: len(through_turn)] != through_turn or through_turn[: len(prompt)] != prompt:
+                raise ValueError(
+                    f"Encoding the conversation through turn {index} is not a prefix of the full encoding, so the "
+                    "turn's token span cannot be recovered. The tokenizer's chat template is not append-only and "
+                    "this template class cannot mask its labels."
+                )
+            labels[len(prompt) : len(through_turn)] = input_ids[len(prompt) : len(through_turn)]
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "attention_mask": [1] * len(input_ids),
+            "labels": labels,
+        }
+        return {k: v[-max_seq_len:] for k, v in model_inputs.items()}
+
+    def _encode(self, messages: Sequence[Dict[str, str]], add_generation_prompt: bool = False) -> List[int]:
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=add_generation_prompt, return_dict=True
+        )["input_ids"]
+
+    def get_jinja_template(self) -> str:
+        return self.tokenizer.chat_template
+
+
 @CHAT_TEMPLATE_REGISTRY.register("chatml")
 class ChatmlTemplate(ChatTemplate):
     def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, List[int]]:

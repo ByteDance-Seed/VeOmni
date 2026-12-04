@@ -428,6 +428,17 @@
     ]
   },
   {
+    "name": "npu-unit-39a-dllm",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_sum_over_shards.py"
+    ]
+  },
+  {
     "name": "npu-unit-40a-determinism",
     "suite": "unit",
     "conditional": false,
