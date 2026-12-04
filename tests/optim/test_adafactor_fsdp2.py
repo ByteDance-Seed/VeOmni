@@ -22,7 +22,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
+from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from transformers.optimization import Adafactor
@@ -37,6 +39,8 @@ from veomni.arguments.arguments_types import (
 )
 from veomni.checkpoint.dcp_checkpointer import (
     DistributedCheckpointer,
+    ModelState,
+    OptimizerState,
     drop_extra_parallel_dim,
     restore_extra_parallel_dim,
 )
@@ -137,6 +141,7 @@ def test_closure_enables_grad_and_layout_mismatch_resets_step(tmp_path):
     # `step`; the persisted `factored` marker must detect the layout change and reset `step` + moments
     # to match a fresh step-1 update (avoiding stale-step bias-correction blowup).
     ep_spec = SimpleNamespace(placement=Shard(0), persistent_fsdp_shard_dim=None, para_mesh=None)
+    parallel_state = SimpleNamespace(dp_mode="fsdp2")
     for src_factored, dst_factored in ((True, False), (False, True)):
         torch.manual_seed(11)
         src_model = nn.Linear(6, 4, bias=False)
@@ -161,7 +166,13 @@ def test_closure_enables_grad_and_layout_mismatch_resets_step(tmp_path):
         assert src_opt.state[src_model.weight]["factored"] is src_factored
 
         ckpt_dir = tmp_path / f"dcp_{src_factored}_to_{dst_factored}"
-        DistributedCheckpointer.save(str(ckpt_dir), {"model": src_model, "optimizer": src_opt})
+        dcp.save(
+            {
+                "model": ModelState(src_model),
+                "optimizer": OptimizerState(src_model, src_opt, parallel_state=parallel_state),
+            },
+            checkpoint_id=ckpt_dir,
+        )
 
         dst_model = nn.Linear(6, 4, bias=False)
         dst_specs = {} if dst_factored else {id(dst_model.weight): ep_spec}
@@ -178,7 +189,14 @@ def test_closure_enables_grad_and_layout_mismatch_resets_step(tmp_path):
             warmup_init=False,
             extra_parallel_specs=dst_specs,
         )
-        DistributedCheckpointer.load(str(ckpt_dir), {"model": dst_model, "optimizer": dst_opt})
+        dcp.load(
+            {
+                "model": ModelState(dst_model),
+                "optimizer": OptimizerState(dst_model, dst_opt, parallel_state=parallel_state, load=True),
+            },
+            checkpoint_id=ckpt_dir,
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
 
         # Reference fresh optimizer starting from the exact restored weights on the destination layout.
         fresh_model = nn.Linear(6, 4, bias=False)
