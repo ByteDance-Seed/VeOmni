@@ -558,8 +558,11 @@ class LLaDAMoEModel(LLaDAMoEPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        has_varlen = all(
+            kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+        )
         bidirectional_mask = bidirectional_attention_mask(
-            self.config, inputs_embeds, attention_mask, position_ids, past_key_values
+            self.config, inputs_embeds, attention_mask, position_ids, past_key_values, has_varlen=has_varlen
         )
 
         hidden_states = inputs_embeds

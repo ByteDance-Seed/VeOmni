@@ -258,3 +258,20 @@ def test_llada_denoising_schedule_eos_and_reset():
     # Reset clears state cleanly
     module.reset_local_inference_state()
     assert module._diff_x is None and module._diff_step == 0
+
+
+def test_bidirectional_attention_mask_varlen_vs_unpacked():
+    """Unpacked FA2 calls keep 2D attention_mask (varlen path); packed / cu_seq_lens calls return None."""
+    from veomni.models.seed_omni.modules.llada.llm.modeling import bidirectional_attention_mask
+
+    cfg = SimpleNamespace(_attn_implementation="veomni_flash_attention_2")
+    embeds = torch.zeros(1, 6, 4)
+    mask_2d = torch.ones(1, 6, dtype=torch.long)
+    unpacked_pos = torch.arange(6).unsqueeze(0)
+    packed_pos = torch.tensor([[0, 1, 2, 0, 1, 2]])
+
+    # Unpacked without cu_seq_lens_* preserves 2D attention_mask so FA2 routes through varlen.
+    assert bidirectional_attention_mask(cfg, embeds, mask_2d, unpacked_pos, has_varlen=False) is mask_2d
+    # Packed or explicit cu_seq_lens_* returns None so FA2 uses varlen boundaries.
+    assert bidirectional_attention_mask(cfg, embeds, mask_2d, unpacked_pos, has_varlen=True) is None
+    assert bidirectional_attention_mask(cfg, embeds, mask_2d, packed_pos, has_varlen=False) is None

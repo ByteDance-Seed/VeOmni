@@ -367,7 +367,12 @@ class LladaUniBackbone(LLaDA2UniPreTrainedModel):
             else:
                 mask = attention_mask.to(dtype=inputs_embeds.dtype, device=device)
         else:
-            mask = bidirectional_attention_mask(self.config, inputs_embeds, attention_mask, position_ids)
+            has_varlen = all(
+                kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+            )
+            mask = bidirectional_attention_mask(
+                self.config, inputs_embeds, attention_mask, position_ids, has_varlen=has_varlen
+            )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)

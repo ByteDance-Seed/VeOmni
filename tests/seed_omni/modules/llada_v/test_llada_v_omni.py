@@ -359,3 +359,29 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
         assert float(vision.mm_projector[0].weight.grad.abs().max()) > 0.0
     else:
         assert float(vision.image_newline.grad.abs().max()) == 0.0
+
+
+def test_llada_v_vision_preprocessor_normalizes_uint8_tensor():
+    """SeedOmni fetch_images produces (3, H, W) uint8 tensors; vision preprocessor must resize & normalize them."""
+    from transformers import SiglipImageProcessor
+
+    from veomni.models.seed_omni.modules.llada_v.vision.processing import LladaVVisionPreprocessor
+
+    img_proc = SiglipImageProcessor(size={"height": 28, "width": 28}, image_mean=[0.5] * 3, image_std=[0.5] * 3)
+    preproc = LladaVVisionPreprocessor(img_proc, image_seq_len=6)
+
+    raw_uint8 = torch.randint(0, 256, (3, 64, 48), dtype=torch.uint8)
+    already_float = torch.randn(3, 28, 28, dtype=torch.float32)
+    conv = [
+        [
+            ConversationItem(type="image", value=raw_uint8, role="user", meta={}),
+            ConversationItem(type="image", value=already_float, role="user", meta={}),
+        ]
+    ]
+    preproc.preprocess_conversations(conv, inference=True)
+    processed_raw, processed_float = conv[0]
+    assert processed_raw.value.dtype == torch.float32
+    assert tuple(processed_raw.value.shape) == (3, 28, 28)
+    assert processed_raw.meta[_OMNI_TOKEN_LEN] == 6
+    assert torch.equal(processed_float.value, already_float)
+    assert processed_float.meta[_OMNI_TOKEN_LEN] == 6

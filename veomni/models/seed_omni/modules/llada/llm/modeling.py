@@ -83,29 +83,45 @@ def bidirectional_attention_mask(
     attention_mask: torch.Tensor | None,
     position_ids: torch.Tensor | None,
     past_key_values: Any = None,
+    *,
+    has_varlen: bool = False,
 ) -> torch.Tensor | None:
     """Attention mask for a mask predictor, packed or not.
 
-    ``None`` on varlen flash backends (sample boundaries come from ``cu_seq_lens_*``).
+    On varlen flash backends: returns ``None`` when ``cu_seq_lens_*`` are supplied
+    (packed training) or when ``position_ids`` encode packed segments; otherwise
+    passes a 2D ``attention_mask`` through so ``_flash_attention_forward`` uses
+    ``flash_attn_varlen_func`` (which respects 2D padding masks and avoids
+    ``flash_attn_func(..., causal=False)`` NaNs on flash-attn 2.8.4 / A100 for
+    intermediate sequence lengths).
+
     Otherwise a packed row (``position_ids`` restarting at 0 mid-row) gets a 4D
     block-diagonal additive mask, and an unpacked batch falls through to
     ``create_bidirectional_mask``.
     """
-    if config._attn_implementation in VARLEN_ATTENTION_TYPES:
-        return None
     if position_ids is not None and position_ids.dim() == 3:
         position_ids = position_ids[:, 0, :]
+    is_packed = False
+    segment_ids: torch.Tensor | None = None
     if position_ids is not None and position_ids.shape == inputs_embeds.shape[:2] and _cache_is_empty(past_key_values):
         starts = position_ids == 0
         starts[:, 0] = True
         segment_ids = starts.cumsum(dim=-1)
-        if bool((segment_ids[:, -1] > 1).any()):
-            allowed = segment_ids[:, :, None] == segment_ids[:, None, :]
-            if attention_mask is not None and attention_mask.dim() == 2:
-                allowed = allowed & attention_mask[:, None, :].bool()
-            mask = torch.zeros(allowed.shape, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
-            mask.masked_fill_(~allowed, torch.finfo(inputs_embeds.dtype).min)
-            return mask[:, None, :, :]
+        is_packed = bool((segment_ids[:, -1] > 1).any())
+
+    if config._attn_implementation in VARLEN_ATTENTION_TYPES:
+        if has_varlen or is_packed:
+            return None
+        if attention_mask is not None and attention_mask.dim() == 2:
+            return attention_mask
+        return None
+    if is_packed and segment_ids is not None:
+        allowed = segment_ids[:, :, None] == segment_ids[:, None, :]
+        if attention_mask is not None and attention_mask.dim() == 2:
+            allowed = allowed & attention_mask[:, None, :].bool()
+        mask = torch.zeros(allowed.shape, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
+        mask.masked_fill_(~allowed, torch.finfo(inputs_embeds.dtype).min)
+        return mask[:, None, :, :]
     return create_bidirectional_mask(
         config=config,
         inputs_embeds=inputs_embeds,
@@ -395,8 +411,11 @@ class LLaDAModel(LLaDAPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        has_varlen = all(
+            kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+        )
         bidirectional_mask = bidirectional_attention_mask(
-            self.config, inputs_embeds, attention_mask, position_ids, past_key_values
+            self.config, inputs_embeds, attention_mask, position_ids, past_key_values, has_varlen=has_varlen
         )
 
         hidden_states = inputs_embeds

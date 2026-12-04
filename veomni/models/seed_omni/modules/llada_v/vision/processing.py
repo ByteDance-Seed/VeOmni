@@ -57,6 +57,15 @@ def _image_size_from_config(config: Any) -> int:
     return int(getattr(vision_cfg, "image_size", _DEFAULT_IMAGE_SIZE))
 
 
+def _to_pil(value: Any) -> Any:
+    """Convert a ``(C, H, W)`` uint8 tensor from ``fetch_images`` to a PIL image."""
+    from PIL import Image
+
+    if isinstance(value, torch.Tensor):
+        return Image.fromarray(value.permute(1, 2, 0).contiguous().cpu().numpy())
+    return value
+
+
 class LladaVVisionPreprocessor(ModulePreprocessorBase):
     """Worker-side SigLIP image normalization for ``type == "image"`` items."""
 
@@ -97,24 +106,20 @@ class LladaVVisionPreprocessor(ModulePreprocessorBase):
         """Normalize ``type == "image"`` items into ``[3, H, W]`` pixel tensors."""
         del inference, kwargs
         for sample in conversation_list or []:
-            raw_items = [
-                item
-                for item in sample
-                if getattr(item, "type", None) == "image"
-                and not getattr(item, "is_dummy", False)
-                and not isinstance(getattr(item, "value", None), torch.Tensor)
-            ]
+            raw_items: list[ConversationItem] = []
+            for item in sample:
+                if getattr(item, "type", None) != "image" or getattr(item, "is_dummy", False):
+                    continue
+                val = getattr(item, "value", None)
+                if isinstance(val, torch.Tensor) and val.is_floating_point():
+                    # Already normalized float pixel tensor; just ensure token span metadata is present.
+                    item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
+                else:
+                    raw_items.append(item)
             if not raw_items:
-                # Still ensure pre-tensorized image items carry `_OMNI_TOKEN_LEN`.
-                for item in sample:
-                    if (
-                        getattr(item, "type", None) == "image"
-                        and not getattr(item, "is_dummy", False)
-                        and isinstance(getattr(item, "value", None), torch.Tensor)
-                    ):
-                        item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
                 continue
-            pixels = self._image_processor(images=[it.value for it in raw_items], return_tensors="pt")["pixel_values"]
+            images = [_to_pil(it.value) for it in raw_items]
+            pixels = self._image_processor(images=images, return_tensors="pt")["pixel_values"]
             for item, px in zip(raw_items, pixels, strict=True):
                 item.value = px
                 item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
