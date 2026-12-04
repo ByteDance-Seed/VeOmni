@@ -105,12 +105,14 @@ class DiffusionGemmaVision(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretr
             raise ValueError(
                 "DiffusionGemmaVision was built with `vision_config=None` and cannot encode `pixel_values`."
             )
+        projection_dtype = self.embed_vision.embedding_projection.weight.dtype
+        if pixel_values.is_floating_point() and pixel_values.dtype != projection_dtype:
+            pixel_values = pixel_values.to(dtype=projection_dtype)
         tower_kwargs: dict[str, Any] = {"pixel_values": pixel_values}
         if image_position_ids is not None:
             tower_kwargs["pixel_position_ids"] = image_position_ids
         vision_outputs = self.vision_tower(**tower_kwargs)
         last_hidden_state = vision_outputs.last_hidden_state
-        projection_dtype = self.embed_vision.embedding_projection.weight.dtype
         return self.embed_vision(inputs_embeds=last_hidden_state.to(projection_dtype))
 
     def forward(

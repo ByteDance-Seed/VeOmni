@@ -367,3 +367,68 @@ def test_diffusion_gemma_generation_fsm_ep_plan_and_meta_init():
         assert float(layer.layer_scalar.item()) == 1.0
         assert float(meta_llm.encoder_layers[i].layer_scalar.item()) == 1.0
     assert te_modeling.SIGNAL_TEXT_DONE == "text_done"
+
+
+def test_diffusion_gemma_strip_thinking_channel_and_multimodal_processor():
+    class _ChannelTok:
+        unk_token_id = 3
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return {"<|channel>": 100, "<channel|>": 101}.get(tok, 3)
+
+    strip = DiffusionGemmaTextEncoder._strip_thinking_channel_tokens
+    # Complete thinking channel stripped (empty or non-empty)
+    assert strip([100, 45, 107, 101, 8, 9, 10], _ChannelTok()) == [8, 9, 10]
+    assert strip([100, 45, 12, 13, 101, 8, 9], _ChannelTok()) == [8, 9]
+    # Unclosed channel (truncated mid-thought) preserves trailing tokens
+    assert strip([100, 45, 12, 13], _ChannelTok()) == [45, 12, 13]
+    # Tokenizer without channel tokens leaves ids untouched
+    assert strip([100, 45, 101, 8], SimpleNamespace(unk_token_id=3, convert_tokens_to_ids=lambda _: 3)) == [
+        100,
+        45,
+        101,
+        8,
+    ]
+
+    # Preprocessor delegates inference encoding to multimodal `processor` when present
+    recorded = {}
+
+    class _FakeProcessor:
+        def apply_chat_template(self, messages, **kwargs):
+            recorded["messages"] = messages
+            recorded["kwargs"] = kwargs
+            return {
+                "input_ids": torch.tensor([[2, 258880, 10, 11]], dtype=torch.long),
+                "attention_mask": torch.ones((1, 4), dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([[0, 1, 0, 0]], dtype=torch.long),
+                "pixel_values": torch.randn(1, 9, 16),
+                "image_position_ids": torch.zeros((1, 9, 2), dtype=torch.long),
+                "token_type_ids": torch.zeros((1, 4), dtype=torch.long),
+            }
+
+    from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import (
+        DiffusionGemmaTextEncoderPreprocessor,
+    )
+
+    preproc = DiffusionGemmaTextEncoderPreprocessor(
+        chat_template=SimpleNamespace(tokenizer=None),
+        tokenizer=None,
+        canvas_length=4,
+        max_canvases=2,
+        vocab_size=64,
+        max_seq_len=32,
+        processor=_FakeProcessor(),
+    )
+    raw_img = torch.randint(0, 256, (3, 16, 16), dtype=torch.uint8)
+    conv = [
+        [
+            ConversationItem(type="image", value=raw_img, role="user", meta={}),
+            ConversationItem(type="text", value="Describe this image.", role="user", meta={}),
+        ]
+    ]
+    preproc.preprocess_conversations(conv, inference=True)
+    processed = conv[0][0].value
+    assert "pixel_values" in processed and "image_position_ids" in processed and "mm_token_type_ids" in processed
+    assert "token_type_ids" not in processed
+    assert recorded["messages"][0]["content"][0]["type"] == "image"
+    assert recorded["messages"][0]["content"][1] == {"type": "text", "text": "Describe this image."}

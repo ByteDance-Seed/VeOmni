@@ -494,9 +494,11 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
         canvas_start: int = 0,
         compute_all_canvas_df_loss: bool = False,
         corruption_seed: int = 0,
+        processor: Any = None,
     ) -> None:
         self._chat_template = chat_template
         self._tokenizer = tokenizer
+        self._processor = processor
         self._canvas_length = canvas_length
         self._max_canvases = max_canvases
         self._vocab_size = vocab_size
@@ -517,9 +519,18 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
         config_overrides: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> DiffusionGemmaTextEncoderPreprocessor:
+        import os
+
         overrides = dict(config_overrides or {})
         del kwargs
-        tokenizer = build_tokenizer(module_path)
+        processor = None
+        if os.path.isfile(os.path.join(module_path, "processor_config.json")):
+            from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(module_path)
+            tokenizer = processor.tokenizer
+        else:
+            tokenizer = build_tokenizer(module_path)
         template_name = overrides.pop("chat_template", None)
         if template_name is None:
             template_name = "tokenizer_generation_prompt"
@@ -555,6 +566,7 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
             canvas_start=int(_pick("canvas_start", 0)),
             compute_all_canvas_df_loss=bool(_pick("compute_all_canvas_df_loss", False)),
             corruption_seed=int(_pick("corruption_seed", 0)),
+            processor=processor,
         )
 
     def preprocess_conversations(
@@ -603,7 +615,8 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
                     content.append({"type": "text", "text": getattr(item, "value", "")})
             if not content:
                 continue
-            encoded = self._chat_template.tokenizer.apply_chat_template(
+            encoder = self._processor if self._processor is not None else self._chat_template.tokenizer
+            encoded = encoder.apply_chat_template(
                 [{"role": "user", "content": content}],
                 add_generation_prompt=True,
                 tokenize=True,

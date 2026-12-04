@@ -41,9 +41,14 @@ def _load_diffusion_gemma_config(model_path: str) -> DiffusionGemmaConfig:
     return cfg
 
 
-def _load_tokenizer(model_path: str) -> dict[str, Any]:
-    from transformers import AutoTokenizer
+def _load_text_encoder_assets(model_path: str) -> dict[str, Any]:
+    import os
 
+    from transformers import AutoProcessor, AutoTokenizer
+
+    if os.path.isfile(os.path.join(model_path, "processor_config.json")):
+        processor = AutoProcessor.from_pretrained(model_path)
+        return {"processor": processor, "tokenizer": processor.tokenizer}
     cfg = _load_diffusion_gemma_config(model_path)
     return {"tokenizer": AutoTokenizer.from_pretrained(model_path, config=cfg)}
 
@@ -132,7 +137,7 @@ DIFFUSION_GEMMA_HF_LAYOUT = _DiffusionGemmaOmniHFLayout(
                 ("lm_head.", "lm_head."),
             ),
             build_config=_build_text_encoder_config,
-            build_assets=_load_tokenizer,
+            build_assets=_load_text_encoder_assets,
         ),
         "diffusion_gemma_llm": OmniHFModuleLayout(
             key_prefixes=(

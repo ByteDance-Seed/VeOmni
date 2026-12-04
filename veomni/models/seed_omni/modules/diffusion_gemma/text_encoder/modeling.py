@@ -771,6 +771,35 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
             dtype=torch.long,
         )
 
+    @staticmethod
+    def _strip_thinking_channel_tokens(tokens: list[int], tokenizer: Any) -> list[int]:
+        """Remove complete ``<|channel>...<channel|>`` thinking spans before decoding."""
+        if tokenizer is None or not tokens or not hasattr(tokenizer, "convert_tokens_to_ids"):
+            return tokens
+        soc_id = tokenizer.convert_tokens_to_ids("<|channel>")
+        eoc_id = tokenizer.convert_tokens_to_ids("<channel|>")
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if not isinstance(soc_id, int) or not isinstance(eoc_id, int) or soc_id == eoc_id:
+            return tokens
+        if unk_id is not None and (soc_id == unk_id or eoc_id == unk_id):
+            return tokens
+        out: list[int] = []
+        i = 0
+        n = len(tokens)
+        while i < n:
+            if tokens[i] == soc_id:
+                try:
+                    end = tokens.index(eoc_id, i + 1)
+                except ValueError:
+                    # Unclosed channel (truncated mid-thought): keep remaining tokens.
+                    out.extend(tokens[i + 1 :])
+                    break
+                i = end + 1
+            else:
+                out.append(tokens[i])
+                i += 1
+        return out
+
     def _finish_generation(self) -> dict[str, Any]:
         if self._dg_generated:
             tokens = torch.cat(self._dg_generated, dim=-1)[0].tolist()
@@ -779,11 +808,12 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         else:
             tokens = []
         tokenizer = self.tokenizer
-        text = tokenizer.decode(tokens, skip_special_tokens=True) if tokenizer is not None else ""
+        clean_tokens = self._strip_thinking_channel_tokens(tokens, tokenizer)
+        text = tokenizer.decode(clean_tokens, skip_special_tokens=True) if tokenizer is not None else ""
         self._dg_done = True
         return {
             FSM_SIGNAL_KEY: SIGNAL_TEXT_DONE,
-            "generated": {"type": "text", "value": text, "meta": {"token_ids": tokens}},
+            "generated": {"type": "text", "value": text, "meta": {"token_ids": clean_tokens, "raw_token_ids": tokens}},
             "decoder_inputs_embeds": None,
             "self_conditioning_embeddings": None,
             "commit_canvas_embeds": None,
