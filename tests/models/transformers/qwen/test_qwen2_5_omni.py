@@ -300,6 +300,34 @@ def test_qwen2_5_omni_processor_interleaves_video_and_audio():
     assert sample.count(processor.audio_token) == 4
 
 
+def test_qwen2_5_omni_processor_resolves_video_timing_kwarg(monkeypatch):
+    """`Qwen2_5OmniProcessor.__call__` resolves video timing from either location."""
+    processor = _stub_qwen2_5_omni_processor()
+    seen: list[tuple[float, float]] = []
+
+    def _capture(text, *args, position_id_per_seconds, seconds_per_chunk, **kwargs):
+        seen.append((position_id_per_seconds, seconds_per_chunk))
+        return text
+
+    monkeypatch.setattr(processor, "replace_multimodal_special_tokens", _capture)
+
+    # No override: the Qwen2.5-Omni family default (25.0, 2.0).
+    processor(text="hello", images=[], videos=[], audios=[])
+    assert seen[-1] == (25.0, 2.0)
+    # Explicit top-level kwargs.
+    processor(text="hello", images=[], videos=[], audios=[], position_id_per_seconds=20, seconds_per_chunk=4.0)
+    assert seen[-1] == (20, 4.0)
+    # Legacy per-modality location still honoured, and it wins over the defaults.
+    processor(
+        text="hello",
+        images=[],
+        videos=[],
+        audios=[],
+        videos_kwargs={"position_id_per_seconds": 20, "seconds_per_chunk": 4.0},
+    )
+    assert seen[-1] == (20, 4.0)
+
+
 def test_qwen2_5_omni_hf_export_keeps_every_released_key():
     """A released (pre-5.23) index must survive a full HF export.
 

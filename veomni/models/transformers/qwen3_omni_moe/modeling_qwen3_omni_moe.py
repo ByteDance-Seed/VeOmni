@@ -2089,9 +2089,14 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
 
     config: Qwen3OmniMoeThinkerConfig
     _keys_to_ignore_on_load_unexpected = [r"^talker", r"^code2wav"]
+    # Use leaf block classes rather than the parent encoder containers:
+    # `PreTrainedModel.post_init()` merges children's `_no_split_modules` into
+    # `Qwen3OmniMoeThinkerForConditionalGeneration`, and selecting both a parent
+    # encoder and its checkpointed child blocks breaks FSDP2 / async-offload
+    # wrapping invariants.
     _no_split_modules = [
-        "Qwen3OmniMoeAudioEncoder",
-        "Qwen3OmniMoeVisionEncoder",
+        "Qwen3OmniMoeAudioEncoderLayer",
+        "Qwen3OmniMoeVisionBlock",
         "Qwen3OmniMoeThinkerTextDecoderLayer",
     ]
     # Copied from upstream so nothing silently changes here relative to the

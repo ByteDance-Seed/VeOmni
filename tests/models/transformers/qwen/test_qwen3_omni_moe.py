@@ -436,8 +436,8 @@ def test_qwen3_omni_moe_hf_export_keeps_every_released_key():
     assert_released_checkpoint_exports_completely(model)
 
 
-def test_qwen3_omni_moe_processor_resolves_video_timing_kwarg():
-    """The resolved value, from either location, never a hard-coded literal.
+def test_qwen3_omni_moe_processor_resolves_video_timing_kwarg(monkeypatch):
+    """`Qwen3OmniMoeProcessor.__call__` resolves video timing from either location.
 
     transformers 5.23.0 deprecated the per-modality home for these two and reads
     them from the top level, but keeps `videos_kwargs` working until 5.29. The
@@ -445,28 +445,34 @@ def test_qwen3_omni_moe_processor_resolves_video_timing_kwarg():
     wrong literal (13 vs 25, depending on the family) desynchronises video
     position ids from the RoPE without failing anything.
 
-    Assert the value the processor actually uses, not the leftover
-    `videos_kwargs` entry: the latter stays populated either way and would pass
-    even if the fallback were dead.
+    Call the real processor and capture what reaches
+    `replace_multimodal_special_tokens`, so a regression inside `__call__`
+    (such as a hard-coded fallback or forgetting to pop `videos_kwargs`) fails.
     """
     processor = _stub_qwen3_omni_moe_processor()
-    kwargs_cls = type(processor).valid_processor_kwargs
-    videos_kwargs_key = "position_id_per_seconds"
+    seen: list[tuple[float, float]] = []
 
-    def resolve(**kwargs):
-        merged = processor._merge_kwargs(kwargs_cls, tokenizer_init_kwargs={}, **kwargs)
-        # Exactly what the processor body does, in the same order.
-        return merged["videos_kwargs"].pop(videos_kwargs_key, merged[videos_kwargs_key])
+    def _capture(text, *args, position_id_per_seconds, seconds_per_chunk, **kwargs):
+        seen.append((position_id_per_seconds, seconds_per_chunk))
+        return text
 
-    # No override: the family's own class default.
-    assert resolve() == 13.0
-    # Explicit top-level kwarg.
-    assert resolve(position_id_per_seconds=20) == 20
-    # Legacy per-modality location still honoured, and it wins over the default.
-    assert resolve(videos_kwargs={videos_kwargs_key: 20}) == 20
+    monkeypatch.setattr(processor, "replace_multimodal_special_tokens", _capture)
 
-    merged = processor._merge_kwargs(kwargs_cls, tokenizer_init_kwargs={})
-    assert merged["videos_kwargs"].pop("seconds_per_chunk", merged["seconds_per_chunk"]) == 2.0
+    # No override: the family's own class defaults (13.0, 2.0).
+    processor(text="hello", images=[], videos=[], audios=[])
+    assert seen[-1] == (13.0, 2.0)
+    # Explicit top-level kwargs.
+    processor(text="hello", images=[], videos=[], audios=[], position_id_per_seconds=20, seconds_per_chunk=4.0)
+    assert seen[-1] == (20, 4.0)
+    # Legacy per-modality location still honoured, and it wins over the defaults.
+    processor(
+        text="hello",
+        images=[],
+        videos=[],
+        audios=[],
+        videos_kwargs={"position_id_per_seconds": 20, "seconds_per_chunk": 4.0},
+    )
+    assert seen[-1] == (20, 4.0)
 
 
 def test_qwen3_omni_moe_loads_a_released_flat_checkpoint():

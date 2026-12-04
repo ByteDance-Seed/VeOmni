@@ -37,29 +37,6 @@ from __future__ import annotations
 
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
 
-from veomni.utils.device import IS_CUDA_AVAILABLE
-
-
-def hf_gdn_bound_to_fla() -> bool:
-    """Whether HF's GatedDeltaNet reference resolved to FLA rather than torch.
-
-    The binding is resolved when the function is decorated, so it is only
-    readable from the closure. Identify it by the *implementation's* module:
-    the decorator also closes over the literal package name and over an
-    ``is_new_implementation`` flag, and both are present whether or not the
-    import succeeded. Matching on the package string therefore reports FLA on a
-    host without FLA, silently skipping parity tests that could have run.
-    """
-    closure = getattr(torch_chunk_gated_delta_rule, "__closure__", None) or ()
-    for cell in closure:
-        try:
-            content = cell.cell_contents
-        except ValueError:
-            continue
-        if callable(content) and getattr(content, "__module__", "").split(".", 1)[0] == "fla":
-            return True
-    return False
-
 
 def torch_gdn_reference():
     """Return HF's pure-torch chunk gated-delta-rule, regardless of the FLA binding.
@@ -97,16 +74,3 @@ def pin_hf_gdn_module_globals(modeling_module, monkeypatch) -> None:
         torch_impl = getattr(getattr(modeling_module, name, None), "__wrapped__", None)
         if torch_impl is not None:
             monkeypatch.setattr(modeling_module, name, torch_impl)
-
-
-HF_GDN_BOUND_TO_FLA = hf_gdn_bound_to_fla()
-
-# The decorator itself needs no accelerator: the torch reference runs anywhere
-# and FLA's binding is only evaluated on call. What FLA cannot do is *run*
-# without Triton, so that is the condition worth skipping on.
-HF_GDN_REFERENCE_NEEDS_ACCELERATOR = HF_GDN_BOUND_TO_FLA and not IS_CUDA_AVAILABLE
-
-HF_GDN_SKIP_REASON = (
-    "HF GatedDeltaNet resolved to FLA, which requires Triton; "
-    "FLA 0.4.1 fails on CPU with 'torch.cpu has no attribute device'"
-)

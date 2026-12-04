@@ -170,15 +170,13 @@ def assert_released_checkpoint_loads_completely(model, build_model, thinker_pref
     expected = {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
     released = released_checkpoint_tensors(model, thinker_prefix)
 
-    # `load_model_weights`' third parameter is `init_device` with a `"cuda"`
-    # default, so pass it explicitly: these tests are planned for CPU in CI, and a
-    # `device=` kwarg would be swallowed by `**kwargs` and silently ignored.
-    init_device = "cuda" if torch.cuda.is_available() else "cpu"
-
+    # `load_model_weights`' third parameter is `init_device`, which defaults to
+    # the accelerator; pass `"cpu"` explicitly so CPU-planned tests stay on CPU
+    # (a `device=` kwarg would be swallowed by `**kwargs` and silently ignored).
     with tempfile.TemporaryDirectory() as tmp:
         save_file(released, os.path.join(tmp, "model.safetensors"), metadata={"format": "pt"})
         fresh = build_model()
-        load_model_weights(fresh, tmp, init_device=init_device)
+        load_model_weights(fresh, tmp, init_device="cpu")
         actual = fresh.state_dict()
 
     missing = [name for name in expected if name not in actual]

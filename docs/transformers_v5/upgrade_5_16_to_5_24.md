@@ -237,13 +237,13 @@ This is a **behavior change, not just a test issue**: GatedDeltaNet models
 execute a different kernel after the bump. On a machine without Triton, FLA
 0.4.1 raises `AttributeError: module 'torch.cpu' has no attribute 'device'`.
 
-The affected parity tests are gated on `HF GDN bound to FLA and no CUDA`, which
-keeps them running on accelerators. Where a test wants the reference math rather
-than whatever the environment bound, `tests/tools/gdn_reference.py` exposes
-`torch_gdn_reference()` — the undecorated implementation on `__wrapped__` — and
-`pin_hf_gdn_module_globals()`, which writes it back into the modeling module's
-globals. That indirection matters: the layer's `forward` resolves the name from
-module globals on each call, so assigning it on the *instance* pins nothing.
+Parity tests compare against the pure-torch reference rather than whatever the
+environment happened to bind, so they run on CPU and accelerators alike:
+`tests/tools/gdn_reference.py` exposes `torch_gdn_reference()` — the undecorated
+implementation on `__wrapped__` — and `pin_hf_gdn_module_globals()`, which writes
+it back into the modeling module's globals via `monkeypatch`. That indirection
+matters: the layer's `forward` resolves the name from module globals on each
+call, so assigning it on the *instance* pins nothing.
 
 Verified on 8×H20 against the torch reference: the eager kernel matches to
 1.5e-8, while the FLA binding differs by ~4e-4 at float32 (above

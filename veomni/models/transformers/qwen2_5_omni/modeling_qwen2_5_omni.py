@@ -2104,7 +2104,16 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModelForConditionalGeneration
 
     config: Qwen2_5OmniThinkerConfig
     _keys_to_ignore_on_load_unexpected = [r"^talker", r"^token2wav"]
-    _no_split_modules = ["Qwen2_5OmniAudioEncoder", "Qwen2_5OmniVisionEncoder"]
+    # Use leaf block classes rather than the parent encoder containers:
+    # `PreTrainedModel.post_init()` merges children's `_no_split_modules` into
+    # `Qwen2_5OmniThinkerForConditionalGeneration`, and selecting both a parent
+    # encoder and its checkpointed child blocks breaks FSDP2 / async-offload
+    # wrapping invariants.
+    _no_split_modules = [
+        "Qwen2_5OmniAudioEncoderLayer",
+        "Qwen2_5OmniVisionBlock",
+        "Qwen2_5OmniDecoderLayer",
+    ]
     # Copied from upstream, which sets this and no `_can_record_outputs`: the
     # backbone propagates `hidden_states` on its own, so recording would be
     # redundant here. Kept for parity so `torch.compile` fullgraph eligibility
