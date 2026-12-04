@@ -26,7 +26,6 @@ from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -120,7 +119,6 @@ def test_llada2_uni_registry_hf_layout_and_image_preprocessor():
     ):
         assert model_type in OMNI_CONFIG_REGISTRY.valid_keys()
         assert model_type in OMNI_MODEL_REGISTRY.valid_keys()
-        assert model_type in OMNI_ACCELERATED_MODEL_REGISTRY.valid_keys()
     assert "llada2_uni_image_tokenizer" in OMNI_PROCESSOR_REGISTRY.valid_keys()
 
     hf_cfg = _tiny_llada2_uni_config()
@@ -156,10 +154,10 @@ def test_llada2_uni_training_dag_and_generation_fsm():
     for cfg in (it_cfg, te_cfg, llm_cfg):
         cfg._set_ops_implementation(make_eager_ops_config())
 
-    it_mod = OMNI_ACCELERATED_MODEL_REGISTRY["llada2_uni_image_tokenizer"]()(it_cfg)
-    te_mod = OMNI_ACCELERATED_MODEL_REGISTRY["llada2_uni_text_encoder"]()(te_cfg)
+    it_mod = OMNI_MODEL_REGISTRY["llada2_uni_image_tokenizer"]()(it_cfg)
+    te_mod = OMNI_MODEL_REGISTRY["llada2_uni_text_encoder"]()(te_cfg)
     te_mod.tokenizer = _DummyTokenizer()
-    llm_mod = OMNI_ACCELERATED_MODEL_REGISTRY["llada2_uni_llm"]()(llm_cfg)
+    llm_mod = OMNI_MODEL_REGISTRY["llada2_uni_llm"]()(llm_cfg)
 
     training_graphs, generation_graphs = LLADA2_UNI_HF_LAYOUT.load_graphs()
     omni_cfg = OmniConfig(

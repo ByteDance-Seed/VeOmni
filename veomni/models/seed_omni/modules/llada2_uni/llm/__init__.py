@@ -14,7 +14,7 @@
 
 """LLaDA2.0-Uni bidirectional Bailing/DeepSeek-MoE backbone OmniModule."""
 
-from ... import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from ... import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 
 
 @OMNI_CONFIG_REGISTRY.register("llada2_uni_llm")
@@ -29,10 +29,3 @@ def register_llada2_uni_llm_model():
     from .modeling import LladaUniLlm
 
     return LladaUniLlm
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada2_uni_llm")
-def register_llada2_uni_llm_accelerated_model():
-    from .accelerated import LladaUniLlmAccelerated
-
-    return LladaUniLlmAccelerated

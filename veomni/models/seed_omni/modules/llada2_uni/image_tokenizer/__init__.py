@@ -15,7 +15,6 @@
 """LLaDA2.0-Uni discrete image tokenizer OmniModule (GlmImage vision + VQ)."""
 
 from ... import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -34,13 +33,6 @@ def register_llada2_uni_image_tokenizer_model():
     from .modeling import LladaUniImageTokenizer
 
     return LladaUniImageTokenizer
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada2_uni_image_tokenizer")
-def register_llada2_uni_image_tokenizer_accelerated_model():
-    from .accelerated import LladaUniImageTokenizerAccelerated
-
-    return LladaUniImageTokenizerAccelerated
 
 
 @OMNI_PROCESSOR_REGISTRY.register("llada2_uni_image_tokenizer")

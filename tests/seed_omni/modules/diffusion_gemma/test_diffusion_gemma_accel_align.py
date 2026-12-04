@@ -28,7 +28,7 @@ from torch.distributed.tensor import DTensor
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -205,9 +205,9 @@ def _build_split(
         self_conditioning_prob=self_conditioning_prob,
         with_vision=with_vision,
     )
-    vis_cls = OMNI_ACCELERATED_MODEL_REGISTRY[VISION]()
-    te_cls = OMNI_ACCELERATED_MODEL_REGISTRY[TEXT_ENCODER]()
-    llm_cls = OMNI_ACCELERATED_MODEL_REGISTRY[LLM]()
+    vis_cls = OMNI_MODEL_REGISTRY[VISION]()
+    te_cls = OMNI_MODEL_REGISTRY[TEXT_ENCODER]()
+    llm_cls = OMNI_MODEL_REGISTRY[LLM]()
 
     vis_cfg = DIFFUSION_GEMMA_HF_LAYOUT.modules[VISION].config_for(hf_cfg)
     vis_cfg._attn_implementation = attn_implementation

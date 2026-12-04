@@ -28,7 +28,7 @@ from torch.distributed.tensor import DTensor
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -109,8 +109,8 @@ def _build_split(
     dtype: torch.dtype,
 ) -> tuple[torch.nn.Module, torch.nn.Module]:
     hf_cfg = _tiny_llada_moe_config(tied=tied, attn_implementation=attn_implementation)
-    te_cls = OMNI_ACCELERATED_MODEL_REGISTRY[TEXT_ENCODER]()
-    llm_cls = OMNI_ACCELERATED_MODEL_REGISTRY[MOE_LLM]()
+    te_cls = OMNI_MODEL_REGISTRY[TEXT_ENCODER]()
+    llm_cls = OMNI_MODEL_REGISTRY[MOE_LLM]()
     te_cfg = LLADA_MOE_HF_LAYOUT.modules[TEXT_ENCODER].config_for(hf_cfg)
     llm_cfg = LLADA_MOE_HF_LAYOUT.modules[MOE_LLM].config_for(hf_cfg)
     llm_cfg._attn_implementation = attn_implementation

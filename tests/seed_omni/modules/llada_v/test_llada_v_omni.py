@@ -30,15 +30,12 @@ from transformers import SiglipImageProcessor
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import LladaTextEncoderAccelerated
 from veomni.models.seed_omni.modules.llada.text_encoder.configuration import LladaTextEncoderConfig
 from veomni.models.seed_omni.modules.llada.text_encoder.modeling import LladaTextEncoder
 from veomni.models.seed_omni.modules.llada.text_encoder.processing import LladaTemplate, LladaTextEncoderPreprocessor
 from veomni.models.seed_omni.modules.llada_v.hf_layout import LLADA_V_HF_LAYOUT
-from veomni.models.seed_omni.modules.llada_v.llm.accelerated import LladaVLlmAccelerated
 from veomni.models.seed_omni.modules.llada_v.llm.configuration import LLaDAVConfig, LladaVLlmConfig
 from veomni.models.seed_omni.modules.llada_v.llm.modeling import LladaVLlm
-from veomni.models.seed_omni.modules.llada_v.vision.accelerated import LladaVVisionAccelerated
 from veomni.models.seed_omni.modules.llada_v.vision.configuration import LladaVVisionConfig
 from veomni.models.seed_omni.modules.llada_v.vision.modeling import LladaVVision
 from veomni.models.seed_omni.modules.llada_v.vision.processing import LladaVVisionPreprocessor
@@ -291,8 +288,8 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
     assert float(meta_vis.image_newline.detach().abs().max()) == 0.0
 
     # 3-module forward + backward (with & without images -> dummy anchor path)
-    vision = LladaVVisionAccelerated(vis_cfg)
-    text_enc = LladaTextEncoderAccelerated(
+    vision = LladaVVision(vis_cfg)
+    text_enc = LladaTextEncoder(
         LladaTextEncoderConfig(
             vocab_size=32, hidden_size=12, tie_word_embeddings=False, pad_token_id=1, mask_token_id=31
         )
@@ -316,7 +313,7 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
         },
         attn_implementation="eager",
     )
-    llm = LladaVLlmAccelerated(llm_cfg)
+    llm = LladaVLlm(llm_cfg)
 
     prefix = ConversationItem(
         type="text",

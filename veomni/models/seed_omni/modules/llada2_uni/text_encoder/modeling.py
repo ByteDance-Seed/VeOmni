@@ -22,11 +22,18 @@ from typing import Any
 import torch
 
 from veomni.utils.constants import IGNORE_INDEX
+from veomni.utils.tensor_utils import naflatten
 
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
+from ....mixins.training_module_mixin import post_forward, pre_forward
 from ....utils.conversation import ConversationItem
-from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy
+from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
 from ...text_encoder.modeling import TextEncoder
+from .chat_template import (
+    _OMNI_TOKENIZED,
+    LladaUniChatMarkers,
+    prepare_llada2_uni_sample_training,
+)
 from .configuration import LladaUniTextEncoderConfig
 from .processing import LladaUniTextEncoderPreprocessor
 
@@ -56,6 +63,8 @@ class LladaUniTextEncoder(TextEncoder):
     def __init__(self, config: LladaUniTextEncoderConfig):
         super().__init__(config)
         self._eos_token_id: int | None = None
+        self._chat_markers = LladaUniChatMarkers()
+        self._micro_batch_num_samples: int = 1
         self._reset_diffusion_state()
 
     @property
@@ -71,6 +80,94 @@ class LladaUniTextEncoder(TextEncoder):
 
     def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    @pre_forward("encode")
+    def encode_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        return super().encode_pre(conversation_list)
+
+    @post_forward("encode")
+    def encode_post(self, **outputs: Any) -> dict[str, Any]:
+        return super().encode_post(**outputs)
+
+    def _prepare_encode_inputs(
+        self,
+        conversation_list: list[list[ConversationItem]] | None,
+    ) -> torch.Tensor:
+        input_ids: list[torch.Tensor] = []
+        self._encode_batch_shape = None
+        for sample in conversation_list or []:
+            if not (sample and sample[0].meta.get(_OMNI_TOKENIZED)):
+                prepare_llada2_uni_sample_training(
+                    sample,
+                    tokenizer=self._tokenizer,
+                    config=self.config,
+                    markers=self._chat_markers,
+                    device=self.device,
+                )
+            input_ids.extend(part.value for part in sample if part.type == "text" and not part.is_dummy)
+        flat_ids, self._encode_batch_shape = naflatten(input_ids)
+        return flat_ids.to(self.device, non_blocking=True)
+
+    @pre_forward("decode")
+    def decode_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        self._conversation_carrier = conversation_list
+        hidden_states, labels, loss_weight = self._prepare_dllm_decode_inputs(conversation_list)
+        num_samples = len(conversation_list) if conversation_list else 0
+        self._micro_batch_num_samples = num_samples
+        return {
+            "hidden_states": hidden_states,
+            "labels": labels,
+            "loss_weight": loss_weight,
+            "num_samples": num_samples,
+        }
+
+    @post_forward("decode")
+    def decode_post(self, loss: torch.Tensor | None, logits: torch.Tensor | None) -> dict[str, Any]:
+        out = super().decode_post(loss=loss, logits=logits)
+        if isinstance(loss, torch.Tensor):
+            out["_loss_tokens"] = torch.tensor(
+                max(int(self._micro_batch_num_samples), 1),
+                dtype=torch.long,
+                device=loss.device,
+            )
+        return out
+
+    def _prepare_dllm_decode_inputs(
+        self,
+        conversation_list: list[list[ConversationItem]] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_chunks: list[torch.Tensor] = []
+        label_chunks: list[torch.Tensor] = []
+        weight_chunks: list[torch.Tensor] = []
+
+        for sample in conversation_list or []:
+            for part in sample:
+                if part.is_dummy or part.type != "text":
+                    continue
+                hidden_states = part.value
+                if hidden_states.dim() == 3:
+                    hidden_states = hidden_states.squeeze(0)
+                labels = part.meta["labels"]
+                loss_weight = part.meta["loss_weight"]
+                assert labels.shape[0] == hidden_states.shape[0]
+                hidden_chunks.append(hidden_states)
+                label_chunks.append(labels)
+                weight_chunks.append(loss_weight)
+
+        hidden_states = torch.cat(hidden_chunks, dim=0)
+        labels = torch.cat(label_chunks, dim=0).to(device=hidden_states.device, non_blocking=True)
+        loss_weight = torch.cat(weight_chunks, dim=0).to(device=hidden_states.device, non_blocking=True)
+        return hidden_states, labels, loss_weight
 
     def decode(
         self,
@@ -96,7 +193,11 @@ class LladaUniTextEncoder(TextEncoder):
                 )
             else:
                 weighted_sum = self._project(hidden_states[:1]).sum() * 0.0
-            loss = weighted_sum / max(int(num_samples), 1)
+            # In SeedOmni SP, `llada2_uni_llm.forward_post` already gathered the full
+            # sequence onto every rank in the SP group, so `weighted_sum` is
+            # already the whole SP group's sum and dividing by `num_samples` directly
+            # matches FSDP's 1/(dp*sp) averaging across the SP replicas.
+            loss = dllm_micro_batch_mean_loss(weighted_sum, num_samples)
         else:
             logits = self._project(hidden_states)
         return {"loss": loss, "logits": logits}

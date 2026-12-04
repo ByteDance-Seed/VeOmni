@@ -36,8 +36,22 @@ from transformers.utils.output_capturing import capture_outputs
 
 from ......ops import VeomniOp
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LLaDAConfig, LladaLlmConfig
+
+
+_BACKBONE_KEYS = (
+    "inputs_embeds",
+    "attention_mask",
+    "position_ids",
+    "cu_seq_lens_q",
+    "cu_seq_lens_k",
+    "max_length_q",
+    "max_length_k",
+)
 
 
 VARLEN_ATTENTION_TYPES = (
@@ -406,7 +420,15 @@ class LLaDAModel(LLaDAPreTrainedModel):
         )
 
 
-class LladaLlm(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Forward only the packed backbone inputs; ``llada_text_encoder.decode`` emits ``_loss``."""
+
+    @pre_forward("forward")
+    def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
+        return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
+
+
+class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Dense LLaDA transformer stack without ``embed_tokens`` or ``lm_head``.
 
     The sibling ``llada_text_encoder`` embeds packed token ids before this node

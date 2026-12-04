@@ -30,6 +30,9 @@ from torch.nn.utils.rnn import pad_sequence
 
 from ......utils.device import empty_cache
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.metric_meter_mixin import MetricMeterMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin
 from ....utils.conversation import ConversationItem
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaUniDecoderConfig
@@ -820,7 +823,15 @@ class InferenceMixin:
         return None, None
 
 
-class LladaUniDecoder(InferenceMixin, PretrainedOmniModule):
+class MeterMixin(MetricMeterMixin):
+    config: LladaUniDecoderConfig
+
+    def estimate_flops(self, seqlens: list[int]) -> float:
+        del seqlens
+        return 0.0
+
+
+class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin, PretrainedOmniModule):
     """VQ token ids -> image via SigVQ + ZImage DiT + Flux VAE (on-demand loaded)."""
 
     config_class = LladaUniDecoderConfig

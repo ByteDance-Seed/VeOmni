@@ -14,7 +14,7 @@
 
 """LLaDA2.0-Uni unified-vocab text encoder OmniModule (dLLM + GlmImage template)."""
 
-from ... import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from ... import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 
 
 @OMNI_CONFIG_REGISTRY.register("llada2_uni_text_encoder")
@@ -29,10 +29,3 @@ def register_llada2_uni_text_encoder_model():
     from .modeling import LladaUniTextEncoder
 
     return LladaUniTextEncoder
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada2_uni_text_encoder")
-def register_llada2_uni_text_encoder_accelerated_model():
-    from .accelerated import LladaUniTextEncoderAccelerated
-
-    return LladaUniTextEncoderAccelerated

@@ -30,8 +30,12 @@ from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.llada.hf_layout import LLADA_HF_LAYOUT
 from veomni.models.seed_omni.modules.llada.llm.configuration import LLaDAConfig
 from veomni.models.seed_omni.modules.llada.llm.modeling import LladaLlm
-from veomni.models.seed_omni.modules.llada.text_encoder.accelerated.accelerated import TrainingMixin
-from veomni.models.seed_omni.modules.llada.text_encoder.modeling import SIGNAL_TEXT_DONE, LladaTextEncoder
+from veomni.models.seed_omni.modules.llada.text_encoder import modeling as llada_te_modeling
+from veomni.models.seed_omni.modules.llada.text_encoder.modeling import (
+    SIGNAL_TEXT_DONE,
+    LladaTextEncoder,
+    TrainingMixin,
+)
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import (
@@ -219,9 +223,7 @@ def test_llada_batching_packing_sample_counting_and_sp_guard(monkeypatch):
     )
     assert TrainingMixin._count_conversation_samples([]) == 0
 
-    from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import accelerated
-
-    monkeypatch.setattr(accelerated, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True, sp_size=2))
+    monkeypatch.setattr(llada_te_modeling, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True, sp_size=2))
     with pytest.raises(NotImplementedError, match="does not implement sequence parallelism"):
         _mixin().encode_pre(conversation_list=[_sample(4, [1])])
 

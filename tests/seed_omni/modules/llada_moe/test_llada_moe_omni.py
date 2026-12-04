@@ -27,10 +27,8 @@ from torch.distributed._tensor import Shard
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import LladaTextEncoderAccelerated
 from veomni.models.seed_omni.modules.llada.text_encoder.modeling import LladaTextEncoder
 from veomni.models.seed_omni.modules.llada_moe.hf_layout import LLADA_MOE_HF_LAYOUT, _split_fused_experts
-from veomni.models.seed_omni.modules.llada_moe.llm.accelerated import LladaMoeLlmAccelerated
 from veomni.models.seed_omni.modules.llada_moe.llm.configuration import LLaDAMoEConfig, LladaMoeLlmConfig
 from veomni.models.seed_omni.modules.llada_moe.llm.modeling import LladaMoeLlm
 from veomni.models.seed_omni.utils.conversation import ConversationItem
@@ -108,7 +106,7 @@ def _save_tiny_llada_moe_per_expert_hf(tmp_path: Path) -> tuple[Path, LLaDAMoECo
 
 
 def test_llada_moe_ep_plan_converter_and_aux_loss_ordering():
-    plan = LladaMoeLlmAccelerated.get_parallel_plan(LladaMoeLlmAccelerated.__new__(LladaMoeLlmAccelerated))
+    plan = LladaMoeLlm.get_parallel_plan(LladaMoeLlm.__new__(LladaMoeLlm))
     assert plan.extra_parallel_plan["ep"] == {
         "language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
         "language_model.layers.*.mlp.experts.down_proj": Shard(0),
@@ -118,7 +116,7 @@ def test_llada_moe_ep_plan_converter_and_aux_loss_ordering():
     converter = LladaMoeLlm._create_checkpoint_tensor_converter(LladaMoeLlm(cfg))
     assert converter.num_experts == 4
 
-    encoder = LladaTextEncoderAccelerated.__new__(LladaTextEncoderAccelerated)
+    encoder = LladaTextEncoder.__new__(LladaTextEncoder)
     encoder._micro_batch_num_samples = 4
     encoder._pending_aux = (None, 0.0)
 

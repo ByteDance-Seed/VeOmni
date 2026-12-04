@@ -96,7 +96,7 @@ Key knobs (override on the CLI):
   global sample count **first**, and adds
   `router_aux_loss_coef * aux_loss / num_micro_batches` **afterward** so the
   per-token auxiliary term is never rescaled by the batch's sample count.
-- Under `ep_size > 1`, `LladaMoeLlmAccelerated.get_parallel_plan()` shards
+- Under `ep_size > 1`, `LladaMoeLlm.get_parallel_plan()` shards
   `language_model.layers.*.mlp.experts.{gate_up_proj,down_proj}` on `Shard(0)`.
 
 ---

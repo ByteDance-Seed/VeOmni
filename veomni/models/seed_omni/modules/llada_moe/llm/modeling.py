@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed._tensor import Shard
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
@@ -36,6 +37,7 @@ from transformers.utils import TransformersKwargs, auto_docstring
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
+from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
@@ -45,7 +47,10 @@ from .....checkpoint.moe_map import (
     convert_per_expert_fqn_mapping_to_fused,
 )
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
-from ...llada.llm.modeling import bidirectional_attention_mask, eager_attention_forward
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
+from ...llada.llm.modeling import _BACKBONE_KEYS, bidirectional_attention_mask, eager_attention_forward
 from ...llada.text_encoder.loss_utils import SumOverShards
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LLaDAMoEConfig, LladaMoeLlmConfig
@@ -578,7 +583,23 @@ class LLaDAMoEModel(LLaDAMoEPreTrainedModel):
         )
 
 
-class LladaMoeLlm(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Forward packed backbone inputs and declare the ``ep`` sharding plan."""
+
+    @pre_forward("forward")
+    def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
+        return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
+
+    def get_parallel_plan(self) -> ParallelPlan:
+        """Shard fused expert weights over the ``ep`` group."""
+        ep_plan = {
+            "language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+            "language_model.layers.*.mlp.experts.down_proj": Shard(0),
+        }
+        return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
+
+
+class LladaMoeLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Sparse LLaDA-MoE transformer stack without ``embed_tokens`` or ``lm_head``.
 
     Reuses the dense :class:`~..llada.text_encoder.modeling.LladaTextEncoder`

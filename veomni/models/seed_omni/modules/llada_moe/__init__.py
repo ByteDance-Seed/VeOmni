@@ -15,7 +15,6 @@
 """LLaDA-MoE SeedOmni module (``llada_moe_llm``; reuses ``llada_text_encoder``)."""
 
 from .. import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
 )
@@ -34,10 +33,3 @@ def _register_llada_moe_llm_model():
     from .llm.modeling import LladaMoeLlm
 
     return LladaMoeLlm
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_moe_llm")
-def _register_llada_moe_llm_accelerated():
-    from .llm.accelerated import LladaMoeLlmAccelerated
-
-    return LladaMoeLlmAccelerated

@@ -24,11 +24,15 @@ and embeds them with the shared word-embedding table.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import torch
 from transformers.models.glm_image.modeling_glm_image import GlmImageVisionModel, GlmImageVQVAE
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.metric_meter_mixin import MetricMeterMixin
+from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaUniImageTokenizerConfig
@@ -44,12 +48,12 @@ from .processing import (
 
 
 def extract_image_tokenizer_inputs(
-    conversation_list: Optional[list[list[ConversationItem]]],
+    conversation_list: list[list[ConversationItem]] | None,
     *,
-    image_processor: Optional[LladaUniImageProcessor],
+    image_processor: LladaUniImageProcessor | None,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[ConversationItem]]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None, list[ConversationItem]]:
     """Collect patchified pixels and ``image_grid_thw`` from conversation image items."""
     items = [
         it
@@ -80,8 +84,8 @@ def extract_image_tokenizer_inputs(
 
 
 def scatter_image_tokenizer_vq_ids(
-    items: List[ConversationItem],
-    vq_token_ids: List[torch.Tensor],
+    items: list[ConversationItem],
+    vq_token_ids: list[torch.Tensor],
     image_grid_thw: torch.Tensor,
 ) -> None:
     """Attach encoded VQ token ids and ``(h, w)`` grids onto image items' ``meta``."""
@@ -96,9 +100,9 @@ class InferenceMixin:
 
     def generate(
         self,
-        conversation_list: Optional[List[ConversationItem]] = None,
+        conversation_list: list[ConversationItem] | None = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
         if conversation_list is None:
             return {"conversation_list": conversation_list}
@@ -115,7 +119,113 @@ class InferenceMixin:
         return {"conversation_list": conversation_list}
 
 
-class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
+class LladaUniImageTokenizerOfflineMixin(OfflineEncodingMixin):
+    """Offline-cache support for ``LladaUniImageTokenizer``."""
+
+    def offline_encode(
+        self,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.encode(pixel_values=pixel_values, image_grid_thw=image_grid_thw, **kwargs)
+
+    def online_process(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {}
+
+    @pre_forward("online_process")
+    def online_process_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        self._conversation_carrier = conversation_list
+        return {}
+
+    @post_forward("online_process")
+    def online_process_post(self, **outputs: Any) -> dict[str, Any]:
+        del outputs
+        conversation = self._conversation_carrier
+        self._conversation_carrier = None
+        return {"conversation_list": conversation}
+
+
+class TrainingMixin(TrainingModuleMixin):
+    """Training-graph hooks for :class:`LladaUniImageTokenizer`."""
+
+    config: LladaUniImageTokenizerConfig
+    device: torch.device
+    dtype: torch.dtype
+    _image_processor: LladaUniImageProcessor | None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._conversation_carrier: Any = None
+        self._encode_items: list[ConversationItem] = []
+
+    @pre_forward("encode", "offline_encode")
+    def encode_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        self._conversation_carrier = conversation_list
+        pixel_values, image_grid_thw, items = extract_image_tokenizer_inputs(
+            conversation_list,
+            image_processor=self._image_processor,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self._encode_items = items
+        seqlens = [int(g.prod().item()) for g in image_grid_thw] if image_grid_thw is not None else []
+        self.metric_meter_set_seqlens("encode", seqlens)
+        self.metric_meter_set_seqlens("offline_encode", seqlens)
+        return {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw}
+
+    @post_forward("encode")
+    def encode_post(self, **outputs: Any) -> dict[str, Any]:
+        conversation = self._conversation_carrier
+        items = self._encode_items
+        self._conversation_carrier = None
+        self._encode_items = []
+        if outputs.get("is_dummy", False):
+            return {"conversation_list": conversation}
+        vq_token_ids: list[torch.Tensor] = outputs.get("vq_token_ids") or []
+        grid_thw = outputs.get("image_grid_thw")
+        scatter_image_tokenizer_vq_ids(items, vq_token_ids, grid_thw)
+        return {"conversation_list": conversation}
+
+    @post_forward("offline_encode")
+    def offline_encode_post(self, **outputs: Any) -> dict[str, Any]:
+        out = self.encode_post(**outputs)
+        for sample in out["conversation_list"] or []:
+            for item in sample:
+                if item.type == "image" and item.meta.get("llada2_uni_vq_ids") is not None:
+                    item.value = item.meta["llada2_uni_vq_ids"].detach().cpu()
+        return out
+
+
+class MeterMixin(MetricMeterMixin):
+    """Per-module training meter for the frozen GlmImage VQ tokenizer."""
+
+    config: LladaUniImageTokenizerConfig
+
+    def estimate_flops(self, seqlens: list[int]) -> float:
+        del seqlens
+        return 0.0
+
+
+class LladaUniImageTokenizer(
+    LladaUniImageTokenizerOfflineMixin,
+    TrainingMixin,
+    BaseMixin,
+    MeterMixin,
+    InferenceMixin,
+    PretrainedOmniModule,
+):
     """GlmImage vision + VQ codec → discrete image token ids (unified vocab)."""
 
     config_class = LladaUniImageTokenizerConfig
@@ -138,7 +248,7 @@ class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
         self.vqmodel = GlmImageVQVAE._from_config(config.vq_config)
         self.image_token_offset = int(config.image_token_offset)
         self.freeze = bool(getattr(config, "freeze", True))
-        self._image_processor: Optional[LladaUniImageProcessor] = None
+        self._image_processor: LladaUniImageProcessor | None = None
         self.post_init()
         if self.freeze:
             self.requires_grad_(False)
@@ -165,7 +275,7 @@ class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
             return
         self.visual.gradient_checkpointing_disable()
 
-    def dummy_inputs(self) -> Dict[str, Any]:
+    def dummy_inputs(self) -> dict[str, Any]:
         """Minimal 2x2-patch dummy image so an image-less rank still runs the vision tower under FSDP2."""
         vc = self.config.vision_config
         patch_dim = vc.in_channels * (vc.patch_size**2)
@@ -175,10 +285,10 @@ class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
 
     def encode(
         self,
-        pixel_values: Optional[torch.Tensor] = None,
-        image_grid_thw: Optional[torch.LongTensor] = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
         is_dummy = pixel_values is None
         if is_dummy:
@@ -196,7 +306,7 @@ class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
             split_sizes = image_grid_thw.prod(dim=-1).tolist()
             hidden_chunks = torch.split(hidden, split_sizes, dim=0)
 
-            vq_token_ids: List[torch.Tensor] = []
+            vq_token_ids: list[torch.Tensor] = []
             for i, hs in enumerate(hidden_chunks):
                 grid_t, grid_h, grid_w = image_grid_thw[i].tolist()
                 hs = hs.view(grid_t, grid_h, grid_w, hidden_size).permute(0, 3, 1, 2).contiguous()
@@ -207,7 +317,7 @@ class LladaUniImageTokenizer(InferenceMixin, PretrainedOmniModule):
             return {"vq_token_ids": [], "image_grid_thw": None, "is_dummy": True}
         return {"vq_token_ids": vq_token_ids, "image_grid_thw": image_grid_thw, "is_dummy": False}
 
-    def forward(self, **kwargs) -> Dict[str, Any]:  # type: ignore[override]
+    def forward(self, **kwargs) -> dict[str, Any]:  # type: ignore[override]
         return self.encode(**kwargs)
 
 

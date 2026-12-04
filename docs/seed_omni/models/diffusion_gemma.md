@@ -106,7 +106,7 @@ Key knobs (override on the CLI):
 ### Memory, kernels & parallelism notes
 
 - **Expert parallelism (`ep_size: 8`)**: At 26B (~49 GB in BF16), expert weights
-  must be sharded across EP ranks (`DiffusionGemmaLlmAccelerated` shards
+  must be sharded across EP ranks (`DiffusionGemmaLlm` shards
   `decoder.layers.*.experts.{gate_up_proj,down_proj}` on `Shard(0)`). On
   8×A800-80 GB, `ep_size: 8` + `max_canvases: 2` peaks around ~64 GB.
 - **GELU MoE activation (`fused_triton`)**: DiffusionGemma uses

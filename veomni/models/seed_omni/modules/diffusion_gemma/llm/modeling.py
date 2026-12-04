@@ -29,6 +29,7 @@ import torch._dynamo.config as dynamo_config
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed import ProcessGroup
+from torch.distributed._tensor import Shard
 from torch.distributed.fsdp import FSDPModule
 from transformers import masking_utils
 from transformers.activations import ACT2FN
@@ -47,12 +48,16 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_u
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.utils.generic import maybe_autocast
 
+from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......utils import logging
 from ......utils.constants import IGNORE_INDEX
 from ......utils.device import get_torch_device
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...llada.text_encoder.loss_utils import SumOverShards
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DiffusionGemmaConfig, DiffusionGemmaLlmConfig, DiffusionGemmaTextConfig
@@ -1660,7 +1665,61 @@ def _merge_image_embeds(
     return encoder_inputs_embeds.masked_scatter(expanded_mask, feats)
 
 
-class DiffusionGemmaLlm(PretrainedOmniModule):
+_SELF_COND_KEYS = (
+    "encoder_inputs_embeds",
+    "decoder_inputs_embeds",
+    "image_embeds",
+    "image_mask",
+    "attention_mask",
+    "position_ids",
+    "mm_token_type_ids",
+    "decoder_attention_mask",
+    "decoder_position_ids",
+    "pack_samples",
+    "self_conditioning_active",
+    "self_conditioning_batch_invariant",
+)
+
+_FORWARD_KEYS = (
+    "encoder_inputs_embeds",
+    "decoder_inputs_embeds",
+    "image_embeds",
+    "image_mask",
+    "attention_mask",
+    "position_ids",
+    "mm_token_type_ids",
+    "decoder_attention_mask",
+    "decoder_position_ids",
+    "self_conditioning_embeddings",
+    "self_conditioning_mask",
+    "pack_samples",
+)
+
+
+class TrainingMixin(TrainingModuleMixin):
+    """Filter inputs for ``self_cond`` and ``forward`` and declare DiffusionGemma's EP plan."""
+
+    @pre_forward("self_cond")
+    def self_cond_pre(self, **kwargs: Any) -> dict[str, Any]:
+        return {k: kwargs[k] for k in _SELF_COND_KEYS if k in kwargs}
+
+    @pre_forward("forward")
+    def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
+        return {k: kwargs[k] for k in _FORWARD_KEYS if k in kwargs}
+
+    def get_parallel_plan(self) -> ParallelPlan:
+        """Shard the single shared expert weight stack along the expert axis — no retie needed."""
+        return ParallelPlan(
+            extra_parallel_plan={
+                "ep": {
+                    "decoder.layers.*.experts.gate_up_proj": Shard(0),
+                    "decoder.layers.*.experts.down_proj": Shard(0),
+                }
+            },
+        )
+
+
+class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Single-stack shared encoder/decoder transformer backbone for DiffusionGemma."""
 
     config_class = DiffusionGemmaLlmConfig

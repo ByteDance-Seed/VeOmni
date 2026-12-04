@@ -30,7 +30,6 @@ from veomni.models.seed_omni.mixins.base_mixin import hook_name
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.diffusion_gemma.hf_layout import DIFFUSION_GEMMA_HF_LAYOUT
 from veomni.models.seed_omni.modules.diffusion_gemma.llm import DiffusionGemmaLlm
-from veomni.models.seed_omni.modules.diffusion_gemma.llm.accelerated import DiffusionGemmaLlmAccelerated
 from veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration import (
     DiffusionGemmaConfig,
     DiffusionGemmaTextConfig,
@@ -39,10 +38,6 @@ from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder import (
     DiffusionGemmaTextEncoder,
 )
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder import modeling as te_modeling
-from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated import (
-    DiffusionGemmaTextEncoderAccelerated,
-)
-from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated import accelerated as te_mod
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import DiffusionGemmaCollator
 from veomni.models.seed_omni.modules.diffusion_gemma.vision import DiffusionGemmaVision
 from veomni.models.seed_omni.utils.conversation import ConversationItem
@@ -227,12 +222,12 @@ def test_diffusion_gemma_hf_layout_direct_load_and_export_roundtrip(
 
 
 def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw():
-    assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "encode") == "encode_pre"
-    assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "soft_embed") == "soft_embed_pre"
-    assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "decode") == "decode_pre"
-    assert hook_name(DiffusionGemmaLlmAccelerated, "_omni_pre_context", "self_cond") == "self_cond_pre"
+    assert hook_name(DiffusionGemmaTextEncoder, "_omni_pre_context", "encode") == "encode_pre"
+    assert hook_name(DiffusionGemmaTextEncoder, "_omni_pre_context", "soft_embed") == "soft_embed_pre"
+    assert hook_name(DiffusionGemmaTextEncoder, "_omni_pre_context", "decode") == "decode_pre"
+    assert hook_name(DiffusionGemmaLlm, "_omni_pre_context", "self_cond") == "self_cond_pre"
 
-    module = te_mod.TrainingMixin()
+    module = te_modeling.TrainingMixin()
     module.training = True
     module.config = SimpleNamespace(
         canvas_batching="flat_seq_pack", canvas_length=4, pad_token_id=0, self_conditioning_prob=0.5
@@ -294,7 +289,7 @@ def test_diffusion_gemma_three_module_training_dag_forward_backward(
         [f0, f1]
     )
     if self_conditioning_prob > 0.0:
-        n_sc = te_mod._canvas_sample_count(batch["decoder_input_ids"], 4)
+        n_sc = te_modeling._canvas_sample_count(batch["decoder_input_ids"], 4)
         batch["self_conditioning_mask"] = torch.ones(n_sc, dtype=torch.bool)
         batch["self_conditioning_active"] = True
     else:
@@ -358,11 +353,11 @@ def test_diffusion_gemma_generation_fsm_ep_plan_and_meta_init():
 
     llm_cfg = DIFFUSION_GEMMA_HF_LAYOUT.modules["diffusion_gemma_llm"].config_for(cfg)
     llm_cfg._attn_implementation = "eager"
-    llm_acc = DiffusionGemmaLlmAccelerated(llm_cfg)
-    plan = llm_acc.get_parallel_plan()
+    llm_inst = DiffusionGemmaLlm(llm_cfg)
+    plan = llm_inst.get_parallel_plan()
     assert "decoder.layers.*.experts.gate_up_proj" in plan.extra_parallel_plan["ep"]
     assert "decoder.layers.*.experts.down_proj" in plan.extra_parallel_plan["ep"]
-    assert all(name.startswith("decoder.") for name, _ in llm_acc.named_parameters())
+    assert all(name.startswith("decoder.") for name, _ in llm_inst.named_parameters())
 
     with torch.device("meta"):
         meta_llm = DiffusionGemmaLlm(llm_cfg)

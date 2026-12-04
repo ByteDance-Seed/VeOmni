@@ -15,7 +15,6 @@
 """DiffusionGemma SeedOmni modules (``diffusion_gemma_vision`` + ``diffusion_gemma_text_encoder`` + ``diffusion_gemma_llm``)."""
 
 from .. import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -37,13 +36,6 @@ def _register_diffusion_gemma_vision_model():
     return DiffusionGemmaVision
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_vision")
-def _register_diffusion_gemma_vision_accelerated():
-    from .vision.accelerated import DiffusionGemmaVisionAccelerated
-
-    return DiffusionGemmaVisionAccelerated
-
-
 @OMNI_CONFIG_REGISTRY.register("diffusion_gemma_text_encoder")
 def _register_diffusion_gemma_text_encoder_config():
     from .text_encoder.configuration import DiffusionGemmaTextEncoderConfig
@@ -56,13 +48,6 @@ def _register_diffusion_gemma_text_encoder_model():
     from .text_encoder.modeling import DiffusionGemmaTextEncoder
 
     return DiffusionGemmaTextEncoder
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_text_encoder")
-def _register_diffusion_gemma_text_encoder_accelerated():
-    from .text_encoder.accelerated import DiffusionGemmaTextEncoderAccelerated
-
-    return DiffusionGemmaTextEncoderAccelerated
 
 
 @OMNI_PROCESSOR_REGISTRY.register("diffusion_gemma_text_encoder")
@@ -84,10 +69,3 @@ def _register_diffusion_gemma_llm_model():
     from .llm.modeling import DiffusionGemmaLlm
 
     return DiffusionGemmaLlm
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("diffusion_gemma_llm")
-def _register_diffusion_gemma_llm_accelerated():
-    from .llm.accelerated import DiffusionGemmaLlmAccelerated
-
-    return DiffusionGemmaLlmAccelerated

@@ -15,7 +15,6 @@
 """LLaDA-V SeedOmni modules (``llada_v_vision`` + ``llada_v_llm``; reuses ``llada_text_encoder``)."""
 
 from .. import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
 )
@@ -33,13 +32,6 @@ def _register_llada_v_llm_model():
     from .llm.modeling import LladaVLlm
 
     return LladaVLlm
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_llm")
-def _register_llada_v_llm_accelerated():
-    from .llm.accelerated import LladaVLlmAccelerated
-
-    return LladaVLlmAccelerated
 
 
 from . import (

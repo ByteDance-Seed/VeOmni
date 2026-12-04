@@ -38,9 +38,21 @@ import torch.nn as nn
 from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
 from transformers.models.siglip.modeling_siglip import SiglipVisionModel
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaVVisionConfig
 from .processing import LladaVVisionPreprocessor
+
+
+def _as_image_batch(pixels: torch.Tensor) -> torch.Tensor:
+    """Normalize a per-item pixel tensor (``[3, H, W]`` or ``[N, 3, H, W]``) to 4-D."""
+    if pixels.dim() == 3:
+        return pixels.unsqueeze(0)
+    if pixels.dim() == 4:
+        return pixels
+    raise ValueError(f"LladaVVision expected 3-D or 4-D pixel_values, got shape {tuple(pixels.shape)}.")
 
 
 def _siglip_config(raw: Any) -> SiglipVisionConfig:
@@ -60,7 +72,65 @@ def _siglip_config(raw: Any) -> SiglipVisionConfig:
     return _siglip_config(inner)
 
 
-class LladaVVision(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Graph hooks for the LLaDA-V vision tower."""
+
+    config: Any
+    device: torch.device
+    dtype: torch.dtype
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._pixel_items: list[tuple[Any, int]] = []
+
+    @pre_forward("forward")
+    def forward_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
+        """Collect ``[num_images, 3, H, W]`` from ``type == "image"`` items in carrier order."""
+        del kwargs
+        pixel_chunks: list[torch.Tensor] = []
+        self._pixel_items = []
+        for sample in conversation_list or []:
+            for item in sample:
+                if getattr(item, "type", None) != "image" or getattr(item, "is_dummy", False):
+                    continue
+                pixels = getattr(item, "value", None)
+                if isinstance(pixels, torch.Tensor) and pixels.numel():
+                    batch = _as_image_batch(pixels).to(device=self.device, dtype=self.dtype)
+                    pixel_chunks.append(batch)
+                    self._pixel_items.append((item, int(batch.shape[0])))
+        if pixel_chunks:
+            return {"pixel_values": torch.cat(pixel_chunks, dim=0)}
+        # No image at all: `forward` builds the zero tile that keeps FSDP
+        # collectives in step with ranks that do have one.
+        return {}
+
+    @post_forward("forward")
+    def forward_post(self, image_embeds: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+        """Write each image's projected rows back onto its ``type == "image"`` item."""
+        del kwargs
+        items = self._pixel_items
+        self._pixel_items = []
+        if items:
+            per_image = self.image_seq_len
+            total_images = sum(count for _, count in items)
+            expected = total_images * per_image
+            if int(image_embeds.shape[0]) != expected:
+                raise ValueError(
+                    f"LladaVVision produced {int(image_embeds.shape[0])} rows for {total_images} images; "
+                    f"each image takes `image_seq_len` = {per_image}."
+                )
+            offset = 0
+            for item, count in items:
+                span = count * per_image
+                item.value = image_embeds[offset : offset + span]
+                offset += span
+            return {}
+        # Image-free micro-batch: keep the dummy tower connected to the backbone's
+        # autograd graph so FSDP backward fires symmetrically across ranks.
+        return {"_vision_dummy_anchor": image_embeds.sum() * 0.0}
+
+
+class LladaVVision(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """SigLIP encoder + the two-layer projector + the per-image newline row.
 
     The module's own ``forward`` returns the rows the backbone will scatter, so

@@ -14,7 +14,7 @@
 
 """LLaDA2.0-Uni image decoder OmniModule (ZImage DiT + Flux VAE, on-demand)."""
 
-from ... import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from ... import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 
 
 @OMNI_CONFIG_REGISTRY.register("llada2_uni_decoder")
@@ -29,10 +29,3 @@ def register_llada2_uni_decoder_model():
     from .modeling import LladaUniDecoder
 
     return LladaUniDecoder
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada2_uni_decoder")
-def register_llada2_uni_decoder_accelerated_model():
-    from .accelerated import LladaUniDecoderAccelerated
-
-    return LladaUniDecoderAccelerated

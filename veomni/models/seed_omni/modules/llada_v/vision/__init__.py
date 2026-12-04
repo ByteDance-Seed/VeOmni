@@ -19,7 +19,6 @@ own attention backend.
 """
 
 from ... import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -38,13 +37,6 @@ def register_llada_v_vision_modeling():
     from .modeling import LladaVVision
 
     return LladaVVision
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_v_vision")
-def register_llada_v_vision_accelerated_model():
-    from .accelerated import LladaVVisionAccelerated
-
-    return LladaVVisionAccelerated
 
 
 @OMNI_PROCESSOR_REGISTRY.register("llada_v_vision")

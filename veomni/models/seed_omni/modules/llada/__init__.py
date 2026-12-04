@@ -15,7 +15,6 @@
 """LLaDA SeedOmni modules (``llada_text_encoder`` + ``llada_llm``)."""
 
 from .. import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -37,13 +36,6 @@ def _register_llada_text_encoder_model():
     return LladaTextEncoder
 
 
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_text_encoder")
-def _register_llada_text_encoder_accelerated():
-    from .text_encoder.accelerated import LladaTextEncoderAccelerated
-
-    return LladaTextEncoderAccelerated
-
-
 @OMNI_PROCESSOR_REGISTRY.register("llada_text_encoder")
 def _register_llada_text_encoder_processor():
     from .text_encoder.processing import LladaTextEncoderPreprocessor
@@ -63,10 +55,3 @@ def _register_llada_llm_model():
     from .llm.modeling import LladaLlm
 
     return LladaLlm
-
-
-@OMNI_ACCELERATED_MODEL_REGISTRY.register("llada_llm")
-def _register_llada_llm_accelerated():
-    from .llm.accelerated import LladaLlmAccelerated
-
-    return LladaLlmAccelerated

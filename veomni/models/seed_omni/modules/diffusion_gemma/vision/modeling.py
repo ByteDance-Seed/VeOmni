@@ -25,9 +25,15 @@ import torch.nn as nn
 from transformers import AutoModel
 from transformers.configuration_utils import PreTrainedConfig
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import DiffusionGemmaRMSNorm
 from .configuration import DiffusionGemmaVisionConfig
+
+
+_VISION_KEYS = ("pixel_values", "image_position_ids")
 
 
 class DiffusionGemmaMultimodalEmbedder(nn.Module):
@@ -47,7 +53,15 @@ class DiffusionGemmaMultimodalEmbedder(nn.Module):
         return self.embedding_projection(self.embedding_pre_projection_norm(inputs_embeds))
 
 
-class DiffusionGemmaVision(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Forward vision inputs only; this module emits no ``_loss``."""
+
+    @pre_forward("forward")
+    def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
+        return {k: kwargs[k] for k in _VISION_KEYS if k in kwargs}
+
+
+class DiffusionGemmaVision(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Owns ``vision_tower`` and ``embed_vision`` for DiffusionGemma."""
 
     config_class = DiffusionGemmaVisionConfig
