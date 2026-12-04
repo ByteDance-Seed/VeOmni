@@ -407,3 +407,30 @@ def test_text_encoder_ddp_allowed_when_ep_enabled_and_emb_disabled(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="requires fsdp_mode='fsdp2'"):
         torch_parallelize.parallelize_model_ddp(te)
+
+
+def test_text_encoder_logits_only_decode_skips_parallel_state(monkeypatch):
+    """Logits-only decode returns directly without touching ParallelState."""
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_mod
+
+    def _boom():
+        raise AssertionError("logits-only decode must not consult get_parallel_state()")
+
+    monkeypatch.setattr(text_encoder_mod, "get_parallel_state", _boom)
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=True))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16))
+    assert out["loss"] is None
+    assert out["logits"].shape == (1, 3, 32)
+
+
+def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatch):
+    """Standalone decode(hidden_states, labels=...) keeps token-aligned logits for all positions."""
+    _patch_local_loss_reducer(monkeypatch)
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=True))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16), labels=torch.tensor([[-100, 2, -100]]))
+    assert torch.isfinite(out["loss"])
+    assert out["logits"].shape == (1, 3, 32)

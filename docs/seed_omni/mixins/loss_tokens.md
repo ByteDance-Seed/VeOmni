@@ -88,7 +88,7 @@ import torch
 import torch.distributed as dist
 
 from veomni.distributed.parallel_state import get_parallel_state
-from veomni.models.seed_omni.mixins.training_module_mixin import post_forward
+from veomni.models.seed_omni.mixins.training_module_mixin import TrainingModuleMixin, post_forward
 
 
 class TrainingMixin(TrainingModuleMixin):

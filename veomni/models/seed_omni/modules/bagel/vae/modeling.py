@@ -90,6 +90,8 @@ class InferenceMixin:
         if not image_items:
             return {"conversation_list": conversation_list}
 
+        self._sp_encode_count = None
+        self._sp_latent_shapes = None
         pixel_values = [
             unpad_vae_item_pixel_values(item).to(device=self.device, dtype=self.dtype, non_blocking=True)
             for item in image_items
@@ -170,12 +172,14 @@ class BagelVAEOfflineMixin(OfflineEncodingMixin):
     def offline_encode(
         self,
         pixel_values: torch.Tensor | list[torch.Tensor],
+        *,
+        align_passes: bool = False,
         **kwargs: object,
     ) -> dict[str, Any]:
         """Encode ``pixel_values`` into ``(mean, logvar)`` posterior tensor(s) for offline caching."""
         del kwargs
         if isinstance(pixel_values, list):
-            posteriors = self._encode_posterior_list(pixel_values)
+            posteriors = self._encode_posterior_list(pixel_values, align_passes=align_passes)
             return {"encoded_cache": [torch.cat(posterior, dim=0).to(dtype=self.dtype) for posterior in posteriors]}
 
         pixel_values = pixel_values.to(device=self._encoder_device, dtype=self.dtype)
@@ -190,16 +194,28 @@ class BagelVAEOfflineMixin(OfflineEncodingMixin):
     ) -> dict[str, Any]:
         """Sample scaled latent grids from cached ``(mean, logvar)`` posteriors without running the encoder."""
         del kwargs
-        if not isinstance(encoded_cache, list):
-            encoded_cache = [encoded_cache]
+        z_channels = int(self.config.z_channels)
+        is_batched_tensor = (
+            torch.is_tensor(encoded_cache)
+            and encoded_cache.dim() == 4
+            and int(encoded_cache.shape[1]) == 2 * z_channels
+        )
+        if is_batched_tensor:
+            cache_items = [row.reshape(2, z_channels, *row.shape[-2:]) for row in encoded_cache]
+        elif isinstance(encoded_cache, list):
+            cache_items = encoded_cache
+        else:
+            cache_items = [encoded_cache]
 
         latents = []
-        for cache in encoded_cache:
-            posterior, is_item_cache = _posterior_from_cache(cache, z_channels=int(self.config.z_channels))
+        for cache in cache_items:
+            posterior, is_item_cache = _posterior_from_cache(cache, z_channels=z_channels)
             latent = self._sample_scaled_latents(posterior)
             if is_item_cache:
                 latent = latent.squeeze(0)
             latents.append(latent.to(dtype=cache.dtype))
+        if is_batched_tensor:
+            return {"latents": torch.stack(latents, dim=0)}
         return {"latents": latents}
 
     @post_forward("offline_encode")
@@ -313,7 +329,7 @@ class TrainingMixin(TrainingModuleMixin):
         if ps.sp_size == 1:
             self._sp_encode_count = None
             self._sp_latent_shapes = None
-            return {"pixel_values": pixel_values}
+            return {"pixel_values": pixel_values, "align_passes": True}
 
         if ps.cp_size != 1:
             raise ValueError(f"BAGEL VAE training supports Ulysses groups only; got cp_size={ps.cp_size}.")
@@ -328,7 +344,7 @@ class TrainingMixin(TrainingModuleMixin):
         self._sp_latent_shapes = [(int(image.shape[-2]) // ds, int(image.shape[-1]) // ds) for image in padded_pixels]
         per_rank = len(padded_pixels) // ps.sp_size
         start = ps.sp_rank * per_rank
-        return {"pixel_values": padded_pixels[start : start + per_rank]}
+        return {"pixel_values": padded_pixels[start : start + per_rank], "align_passes": True}
 
     @post_forward("encode", "online_process")
     def encode_post(self, latents: torch.Tensor | list[torch.Tensor]) -> dict[str, Any]:
@@ -588,6 +604,8 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
     def encode(
         self,
         pixel_values: torch.Tensor | list[torch.Tensor],
+        *,
+        align_passes: bool = False,
         **kwargs: object,
     ) -> dict[str, Any]:
         """Encode ``pixel_values`` into scaled VAE latent grids.
@@ -597,10 +615,14 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
         and the shards would no longer line up.
         """
         if get_parallel_state().sp_size > 1 and self._sp_encode_count is not None:
-            return {"latents": self.offline_encode(pixel_values=pixel_values, **kwargs)["encoded_cache"]}
+            return {
+                "latents": self.offline_encode(pixel_values=pixel_values, align_passes=align_passes, **kwargs)[
+                    "encoded_cache"
+                ]
+            }
         del kwargs
         if isinstance(pixel_values, list):
-            posteriors = self._encode_posterior_list(pixel_values)
+            posteriors = self._encode_posterior_list(pixel_values, align_passes=align_passes)
             latents: list[torch.Tensor] = []
             for posterior in posteriors:
                 with self._runtime_context(posterior[0]):
@@ -634,18 +656,20 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
         pixel_values: list[torch.Tensor],
         *,
         min_passes: int = 0,
+        align_passes: bool = False,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Encode a list of ``[C, H, W]`` images at their native shapes, batching equal shapes.
 
-        The pass count is aligned across ``fsdp_group`` / ``sp_group`` first: FSDP
-        unshards every rank's root unit on the first pass, so a rank whose shapes
-        group differently would issue a different number of encoder passes and
-        desync the collectives.
+        When ``align_passes=True`` (set by the training-graph ``encode_pre`` hook,
+        where every rank in the group is guaranteed to participate), align the
+        pass count across ``fsdp_group`` / ``sp_group`` first so ranks with
+        different shape groupings never desync FSDP collectives. Standalone and
+        inference calls leave ``align_passes=False`` and stay rank-local.
         """
         if not pixel_values:
             return []
 
-        if dist.is_initialized():
+        if align_passes and dist.is_initialized():
             ps = get_parallel_state()
             shard_group = ps.fsdp_group if ps.fsdp_group is not None else (ps.sp_group if ps.sp_size > 1 else None)
             if shard_group is not None:

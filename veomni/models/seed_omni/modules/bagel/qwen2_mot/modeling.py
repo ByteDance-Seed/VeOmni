@@ -774,7 +774,7 @@ class BagelQwen2MoTCore(PretrainedOmniModule):
 
 
 class BagelQwen2MoT(TrainingMixin, MeterMixin, InferenceMixin, BaseMixin, BagelQwen2MoTCore):
-    """HF-native eager Qwen2-MoT with serial CFG denoise."""
+    """Unified BAGEL Qwen2-MoT module with fused QKV, packed training hooks, and stacked CFG denoise."""
 
 
 class NaiveCache:
@@ -1100,6 +1100,11 @@ class BagelQwen2MoTAttention(nn.Module):
                 self.veomni_attn: VeomniOp | None = VeomniOp("attention", "standard", attn_impl)
             except RuntimeError:
                 self.veomni_attn = None
+                if attn_impl in _FLEX_ATTN_IMPLEMENTATIONS:
+                    # FlexAttention is unavailable (e.g. CPU-only host): record
+                    # SDPA as the effective backend so mask building and
+                    # attention agree. Explicit Magi selections are kept as-is.
+                    self.veomni_attn_impl = "sdpa"
         else:
             self.veomni_attn = None
         try:
@@ -1483,7 +1488,16 @@ class BagelQwen2MoTAttention(nn.Module):
             )
             return packed_attn_output.squeeze(0)
 
-        if self.veomni_denoise_attn is not None and attention_mask is None:
+        fa2_dtype = (
+            torch.get_autocast_dtype(packed_query_states.device.type)
+            if torch.is_autocast_enabled(packed_query_states.device.type)
+            else packed_query_states.dtype
+        )
+        if (
+            self.veomni_denoise_attn is not None
+            and attention_mask is None
+            and fa2_dtype in (torch.float16, torch.bfloat16)
+        ):
             packed_attn_output, _ = self.veomni_denoise_attn(
                 self,
                 packed_query_states.transpose(0, 1).unsqueeze(0),
@@ -1915,9 +1929,15 @@ class BagelQwen2MoTBackbone(nn.Module):
         packed_gen_token_indexes: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run packed training forward across all MoT decoder layers and final expert norms."""
+        bound_attn_impl = self._bound_attn_implementation()
+        if get_parallel_state().sp_size > 1 and bound_attn_impl not in _PACKED_FUSED_ATTN_IMPLEMENTATIONS:
+            raise ValueError(
+                "BAGEL Qwen2-MoT Ulysses sequence parallelism requires a fused packed attention backend "
+                f"({', '.join(_PACKED_FUSED_ATTN_IMPLEMENTATIONS)}), got {bound_attn_impl!r}."
+            )
         attention_mask = self.attention_cls.build_attention_mask(
             packed_attention_metadata,
-            attn_implementation=self._bound_attn_implementation(),
+            attn_implementation=bound_attn_impl,
         )
         cos, sin = self.rotary_emb(packed_sequence, packed_position_ids.unsqueeze(0))
         packed_position_cos = cos.squeeze(0)

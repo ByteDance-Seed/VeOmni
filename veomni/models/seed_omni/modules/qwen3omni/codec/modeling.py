@@ -201,12 +201,15 @@ class TrainingMixin(TrainingModuleMixin):
             # Cached including the empty result: under DDP and eager inference
             # there is no FSDPModule under self.mimi to find.
             self._unsharded_mimi_units = tuple(m for m in self.mimi.modules() if isinstance(m, FSDPModule))
+        active_units: list[FSDPModule] = []
+        self._active_unsharded_mimi_units = active_units
         for unit in self._unsharded_mimi_units:
             # Keep every unit unsharded across the whole per-clip encode loop:
             # MimiTransformerLayer is invoked via __call__ once per clip, so with
             # reshard_after_forward=True clip 2 would trigger a new all-gather and
             # deadlock when ranks hold different numbers of assistant clips.
             unit.set_reshard_after_forward(False)
+            active_units.append(unit)
             unit.unshard()
 
         sharded = next((name for name, param in self.mimi.named_parameters() if isinstance(param, DTensor)), None)
@@ -222,7 +225,11 @@ class TrainingMixin(TrainingModuleMixin):
     def _reshard_mimi_units(self) -> None:
         """Give the memory back. ``reshard()`` issues no collective, so the
         ``finally`` path is safe even when ``encode`` raises on one rank only."""
-        for unit in self._unsharded_mimi_units or ():
+        units = getattr(self, "_active_unsharded_mimi_units", None)
+        if units is None:
+            units = self._unsharded_mimi_units or ()
+        self._active_unsharded_mimi_units = []
+        for unit in units:
             unit.reshard()
             unit.set_reshard_after_forward(True)
 
@@ -421,8 +428,8 @@ class Qwen3OmniCodec(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMod
         """
         waveforms = waveforms or []
         rates = sampling_rates or []
-        self._unshard_mimi_units()
         try:
+            self._unshard_mimi_units()
             return {"codes": [self.encode_wav(w, sampling_rate=r) for w, r in zip(waveforms, rates, strict=True)]}
         finally:
             self._reshard_mimi_units()

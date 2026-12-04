@@ -23,7 +23,7 @@ from ......distributed.parallel_plan import ParallelPlan
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
-from ...base.llm_packing import item_token_len, item_value_2d
+from ...base.llm_packing import item_token_len
 from ...base.sp_shard import gather_sp_sharded_groups, pad_sp_shard, split_sp_sharded_tensor
 from ...module_modeling_base import PretrainedOmniModule
 from ..carrier import is_thinker_input, scatter_hidden_states
@@ -959,14 +959,16 @@ def _scatter_thinker_trace_slices(
 
 
 def _qwen3omni_single_modality_shard_batch(conversations: Optional[list[list[ConversationItem]]]) -> bool:
-    """Whether all thinker-input items share one modality, already sharded in carrier order."""
+    """Whether all thinker-input items share one modality, already sharded in carrier order.
+
+    Decided from replicated metadata (``item.type`` / ``item.meta``) alone so
+    every SP rank agrees on whether to enter :func:`gather_sp_sharded_groups`.
+    """
     ps = get_parallel_state()
     if ps.sp_size <= 1 or not ps.skip_sp_gather_between_modules or not conversations:
         return False
     items = [item for sample in conversations for item in sample if is_thinker_input(item)]
-    if not items or len({item.type for item in items}) != 1:
-        return False
-    return all(isinstance(value := item_value_2d(item), torch.Tensor) and value.dim() >= 2 for item in items)
+    return bool(items) and len({item.type for item in items}) == 1
 
 
 def _qwen3omni_modality_groups(

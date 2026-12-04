@@ -2136,7 +2136,7 @@ class MeterMixin(MetricMeterMixin):
         return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
 
 
-class DeepseekV41Llm(QuantizedWeightMixin, TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule):
+class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule):
     """``deepseek_v41_llm`` -- the CED backbone as an OmniModule."""
 
     config_class = DeepseekV41LlmConfig

@@ -355,7 +355,6 @@ class TrainingMixin(TrainingModuleMixin):
 
         # Image rows never carry a DSpark label, so the id they pack to is arbitrary.
         dspark_input_ids, _, _ = pack_ngram_inputs(conversation_list, self.device, pad_token_id=0)
-        self._use_factored_dspark_markov = True
         return {
             "inputs_embeds": dspark_inputs["inputs_embeds"],
             "position_ids": dspark_inputs["position_ids"],
@@ -363,6 +362,7 @@ class TrainingMixin(TrainingModuleMixin):
             "image_mask": dspark_inputs["image_mask"],
             "sequence_shard": dspark_inputs["sequence_shard"],
             "dspark_input_ids": dspark_input_ids,
+            "factored_markov": True,
         }
 
     @post_forward("forward")
@@ -525,6 +525,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         image_mask: torch.Tensor | None = None,
         sequence_shard: SequenceShard | None = None,
         dspark_input_ids: torch.Tensor | None = None,
+        factored_markov: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -534,7 +535,6 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             raise ValueError("deepseek_v41_mtp requires inputs_embeds from deepseek_v41_llm.")
         if position_ids is None:
             raise ValueError("deepseek_v41_mtp requires position_ids from deepseek_v41_llm.")
-        factored_markov = bool(getattr(self, "_use_factored_dspark_markov", False))
         draft, markov_bias = self.model.forward_train(
             inputs_embeds,
             position_ids,

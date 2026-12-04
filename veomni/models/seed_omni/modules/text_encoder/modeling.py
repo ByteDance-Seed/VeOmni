@@ -372,7 +372,7 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         # ``reduce_sequence_parallel_loss``), so each rank scoring only its OWN span
         # yields the identical global loss + gradient regardless of the DP/SP split.
         # Skipping the gather-concat keeps peak logits at this rank's own span.
-        return {"hidden_states": hidden_states, "shift_labels": shift_labels}
+        return {"hidden_states": hidden_states, "shift_labels": shift_labels, "drop_unsupervised_rows": True}
 
     @post_forward("decode")
     def decode_post(
@@ -560,6 +560,7 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         hidden_states: Optional[torch.Tensor] = None,
         labels: torch.LongTensor | None = None,
         shift_labels: torch.LongTensor | None = None,
+        drop_unsupervised_rows: bool | None = None,
         **kwargs: Any,
     ) -> dict:
         """FSDP2/SP-safe LM-head loss + optional logits.
@@ -587,14 +588,18 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         labels), so such a span is routed to the eager branch and given an explicit
         denominator instead of dividing 0 by 0.
 
-        (d) ``IGNORE_INDEX`` rows are dropped before the linear. Liger fused
-        linear+CE still GEMMs every remaining row (ignore only zeros the
-        reduction), so packed image placeholders would otherwise pay a full
-        ``lm_head`` matmul. Loss value is unchanged; GEMM volume matches the
-        conversation path that never sent those rows.
+        (d) On pre-shifted training calls (``shift_labels`` provided or
+        ``drop_unsupervised_rows=True``), ``IGNORE_INDEX`` rows are dropped
+        before the linear. Liger fused linear+CE still GEMMs every remaining row
+        (ignore only zeros the reduction), so packed image placeholders would
+        otherwise pay a full ``lm_head`` matmul. Standalone ``labels=...`` calls
+        default to keeping all rows so returned logits stay aligned with every
+        input token position.
         """
         loss: torch.Tensor | None = None
         logits: torch.Tensor | None = None
+        if drop_unsupervised_rows is None:
+            drop_unsupervised_rows = shift_labels is not None
         if shift_labels is None and labels is not None:
             # Causal shift before counting or filtering rows: position ``t``
             # predicts ``labels[t + 1]``, so filtering on unshifted ``labels``
@@ -603,17 +608,20 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
             # denominator.
             shift_labels = F.pad(labels, (0, 1), value=IGNORE_INDEX)[..., 1:].contiguous()
         target_labels = shift_labels if shift_labels is not None else labels
+        if target_labels is None:
+            # Inference / logits-only path: return before consulting ParallelState
+            # so bare-HF callers with an external process group need no VeOmni state.
+            return {"loss": None, "logits": self._project(hidden_states)}
+
         ps = get_parallel_state()
         fsdp_group = ps.fsdp_group
-        num_supervised_tokens = None if target_labels is None else (target_labels != IGNORE_INDEX).sum()
+        num_supervised_tokens = (target_labels != IGNORE_INDEX).sum()
 
-        if target_labels is None:
-            # Inference path: materialize logits because no loss is requested.
-            logits = self._project(hidden_states)
-        elif num_supervised_tokens > 0:
-            hidden_states, labels, shift_labels, target_labels = self._drop_unsupervised_decode_rows(
-                hidden_states, labels, shift_labels, target_labels
-            )
+        if num_supervised_tokens > 0:
+            if drop_unsupervised_rows:
+                hidden_states, labels, shift_labels, target_labels = self._drop_unsupervised_decode_rows(
+                    hidden_states, labels, shift_labels, target_labels
+                )
             if self.lm_head is not None and self.lm_head.bias is None:
                 loss, logits, _ = self.loss_function(
                     logits=None,
@@ -635,19 +643,30 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
                     loss_reduction_group=fsdp_group,
                 )
         else:
-            # Project a single masked anchor row so FSDP2 / ShardedEmbedding
-            # collectives still fire without materializing full [T, V] logits.
-            anchor_hidden = hidden_states.reshape(-1, hidden_states.size(-1))[:1]
-            anchor_labels = target_labels.reshape(-1)[:1]
-            logits = self._project(anchor_hidden)
-            loss, _, _ = ForCausalLMLoss(
-                logits=logits,
-                labels=anchor_labels,
-                shift_labels=anchor_labels,
-                vocab_size=self.config.vocab_size,
-                num_items_in_batch=num_supervised_tokens.clamp(min=1),
-                loss_reduction_group=fsdp_group,
-            )
+            if drop_unsupervised_rows:
+                # Project a single masked anchor row so FSDP2 / ShardedEmbedding
+                # collectives still fire without materializing full [T, V] logits.
+                anchor_hidden = hidden_states.reshape(-1, hidden_states.size(-1))[:1]
+                anchor_labels = target_labels.reshape(-1)[:1]
+                logits = self._project(anchor_hidden)
+                loss, _, _ = ForCausalLMLoss(
+                    logits=logits,
+                    labels=anchor_labels,
+                    shift_labels=anchor_labels,
+                    vocab_size=self.config.vocab_size,
+                    num_items_in_batch=num_supervised_tokens.clamp(min=1),
+                    loss_reduction_group=fsdp_group,
+                )
+            else:
+                logits = self._project(hidden_states)
+                loss, _, _ = ForCausalLMLoss(
+                    logits=logits,
+                    labels=target_labels,
+                    shift_labels=shift_labels,
+                    vocab_size=self.config.vocab_size,
+                    num_items_in_batch=num_supervised_tokens.clamp(min=1),
+                    loss_reduction_group=fsdp_group,
+                )
 
         out: dict[str, Any] = {
             "loss": loss,

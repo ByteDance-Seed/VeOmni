@@ -5,9 +5,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from transformers import PreTrainedTokenizerBase
 
+from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.sequence_parallel import gather_outputs
 from veomni.utils.tensor_utils import naflatten, unflatten
 
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
+from ....mixins.training_module_mixin import post_forward
 from ....utils.conversation import ConversationItem, iter_desired_items, maybe_merge_outputs
 from ...text_encoder.modeling import TextEncoder
 from ..sources import BAGEL_FLOW_QUERY, BAGEL_PHASE_KEY
@@ -215,6 +218,28 @@ class BagelTextEncoder(TextEncoder):
         )
         return input_ids
 
+    @post_forward("encode")
+    def encode_post(self, inputs_embeds: torch.Tensor) -> Dict[str, Any]:
+        """Gather SP shards if active and scatter embeds onto non-dummy BAGEL text items."""
+        ps = get_parallel_state()
+        conversation = self._conversation_carrier
+        self._conversation_carrier = None
+        batch_shape = self._encode_batch_shape
+        self._encode_batch_shape = None
+        if ps.sp_size > 1:
+            inputs_embeds = gather_outputs(inputs_embeds, gather_dim=0, group=ps.sp_group)
+            inputs_embeds = inputs_embeds.narrow(0, 0, self._sp_own_len)
+            self._sp_own_len = None
+        if batch_shape is None:
+            return {"conversation_list": conversation}
+        scatter_bagel_text_embeds(
+            conversation,
+            unflatten(inputs_embeds, batch_shape),
+            device=self.device,
+            dtype=inputs_embeds.dtype,
+        )
+        return {"conversation_list": conversation}
+
     def _prepare_decode_inputs(
         self,
         conversation_list: Optional[List[List[ConversationItem]]],
@@ -263,10 +288,13 @@ class BagelTextEncoder(TextEncoder):
         """Bind the tokenizer and build the BAGEL chat template it implies.
 
         BAGEL's template knows the image-marker tokens the base template does
-        not, so this family must not inherit the default setter.
+        not, so this family must not inherit the default setter. Build and
+        validate the template before updating either field so a rejected
+        tokenizer leaves existing state intact.
         """
+        chat_template = BagelChatTemplate(tokenizer)
         self._tokenizer = tokenizer
-        self._chat_template = BagelChatTemplate(tokenizer)
+        self._chat_template = chat_template
 
 
 __all__ = [

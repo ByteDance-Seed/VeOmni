@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 from torch.distributed._tensor import Shard
 
+from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.sequence_parallel import gather_outputs
 from veomni.lora.target_mapping import convert_fused_moe_lora_targets
 from veomni.models.transformers.qwen3_moe.checkpoint_tensor_converter import (
     Qwen3MoeCheckpointTensorConverter,
@@ -85,10 +87,23 @@ class MeterMixin(MetricMeterMixin):
         """
         router_logits = outputs.pop("router_logits", None)
         router_mask = outputs.pop("router_attention_mask", None)
+        ps = get_parallel_state()
+        # Capture before ``super().forward_post`` clears ``_sp_own_len``.
+        sp_own_len = getattr(self, "_sp_own_len", None)
         result = super().forward_post(**outputs)
 
         if router_logits is not None:
             cfg = self.config.text_config
+            if ps.sp_size > 1:
+                # The balancing term is a product of two batch-level means, so
+                # gather per-layer local router logits across SP ranks and strip
+                # the synthetic SP pad tail before evaluating the objective over
+                # the real full sequence (no mask needed once pad is stripped).
+                router_logits = tuple(
+                    gather_outputs(layer, gather_dim=0, group=ps.sp_group).narrow(0, 0, sp_own_len)
+                    for layer in router_logits
+                )
+                router_mask = None
             aux_loss = load_balancing_loss_func(
                 router_logits,
                 cfg.num_experts,

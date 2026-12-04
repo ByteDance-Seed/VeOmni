@@ -431,3 +431,57 @@ def test_bagel_pos_embed_two_rank_fsdp2_meta_materialization(tmp_path: Path) -> 
         nprocs=2,
         join=True,
     )
+
+
+def test_bagel_mot_positional_forward_and_default_flex_sdpa_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BagelQwen2MoT accepts positional forward args and falls back default FlexAttention to SDPA when unavailable."""
+    from types import SimpleNamespace
+
+    import veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling as mot_mod
+
+    # Default config (no explicit attn_implementation) falls back to SDPA when Flex binding fails.
+    cfg = BagelQwen2MoTConfig(**{k: v for k, v in tiny_bagel_qwen2_cfg().items() if k != "ops_implementation"})
+    orig_veomni_op = mot_mod.VeomniOp
+
+    def _fail_flex(op_name, variant, impl=None, *args, **kwargs):
+        if op_name == "attention" and impl == "veomni_flex_attention":
+            raise RuntimeError("no flex on cpu")
+        return orig_veomni_op(op_name, variant, impl, *args, **kwargs)
+
+    monkeypatch.setattr(mot_mod, "VeomniOp", _fail_flex)
+    mot = BagelQwen2MoT(cfg).train()
+    assert mot.model.layers[0].self_attn.veomni_attn_impl == "sdpa"
+
+    # Positional forward call delegates cleanly through TrainingModuleMixin.forward(*args, **kwargs).
+    seq = torch.randn(4, cfg.hidden_size)
+    pos = torch.arange(4, dtype=torch.long)
+    tok_types = torch.zeros(4, dtype=torch.long)
+    meta = torch.tensor([[0, 0, 0, 0], [-1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    out = mot(seq, pos, tok_types, meta)
+    assert out["hidden_states"].shape == (4, cfg.hidden_size)
+
+    # FP32 maskless decode stays on SDPA even if veomni_denoise_attn exists.
+    attn = mot.model.layers[0].self_attn
+    attn.veomni_denoise_attn = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("FA2 must not run on FP32"))
+    q = torch.randn(2, attn.num_heads, attn.head_dim, dtype=torch.float32)
+    k = torch.randn(4, attn.num_key_value_heads, attn.head_dim, dtype=torch.float32)
+    v = torch.randn(4, attn.num_key_value_heads, attn.head_dim, dtype=torch.float32)
+    cu_q = torch.tensor([0, 2], dtype=torch.int32)
+    cu_k = torch.tensor([0, 4], dtype=torch.int32)
+    out_attn = attn.attend_inference(
+        q,
+        k,
+        v,
+        attention_mask=None,
+        is_causal=False,
+        cu_seq_lens_q=cu_q,
+        cu_seq_lens_k=cu_k,
+        max_length_q=2,
+        max_length_k=4,
+    )
+    assert out_attn.shape == (2, attn.num_heads, attn.head_dim)
+
+    # SP + dense SDPA is rejected before building a dense mask against sharded tokens.
+    monkeypatch.setattr(mot_mod, "get_parallel_state", lambda: SimpleNamespace(sp_size=2))
+    with pytest.raises(ValueError, match="fused packed attention backend"):
+        mot(seq, pos, tok_types, meta)

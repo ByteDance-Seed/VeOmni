@@ -296,3 +296,23 @@ def test_bagel_vae_encode_and_offline_cache_roundtrip(tmp_path: Path) -> None:
     assert "flow_velocity_target" not in edit_item.meta
     assert gen_item.meta["flow_velocity_target"].shape == (8, 2)
     assert torch.all(gen_item.meta["timestep"] == gen_item.meta["timestep"][0])
+
+
+def test_bagel_vae_batched_offline_encode_roundtrip_into_online_process() -> None:
+    """Batched 4D ``offline_encode`` output round-trips directly into ``online_process``."""
+    vae = model_cls("bagel_vae")(
+        config_cls("bagel_vae")(
+            z_channels=2,
+            ch=32,
+            ch_mult=[1, 1],
+            num_res_blocks=1,
+            downsample=2,
+            in_channels=3,
+            out_ch=3,
+        )
+    ).eval()
+    pixels = torch.randn(2, 3, 8, 8)
+    cache = vae.offline_encode(pixel_values=pixels)["encoded_cache"]
+    assert cache.shape == (2, 4, 4, 4)
+    latents = vae.online_process(encoded_cache=cache)["latents"]
+    assert latents.shape == (2, 2, 4, 4)

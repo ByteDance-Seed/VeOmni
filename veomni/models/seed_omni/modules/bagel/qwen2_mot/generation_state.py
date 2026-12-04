@@ -452,7 +452,20 @@ class MotGenerationState:
         key_values_lens: torch.Tensor,
         empty_cache_factory: Callable[[], Any],
     ) -> Any:
-        """Concatenate per-branch KV caches into one packed ``NaiveCache``."""
+        """Concatenate per-branch KV caches into one packed ``NaiveCache``.
+
+        When only a single branch is active (no CFG), reuse its prompt cache
+        directly without copying per-layer K/V tensors (``denoise_branch`` runs
+        with ``update_past_key_values=False`` so the cache is never mutated).
+        """
+        if len(contexts) == 1:
+            if int(key_values_lens[0].item()) == 0:
+                return empty_cache_factory()
+            cache = contexts[0].cache
+            if cache is None:
+                raise RuntimeError(f"BAGEL {contexts[0].name} branch cache is missing.")
+            return cache
+
         # Concatenation order must match preprocess_parallel_denoise_inputs:
         # main, then cfg_text, then cfg_img when those branches are active.
         merged_cache = empty_cache_factory()
