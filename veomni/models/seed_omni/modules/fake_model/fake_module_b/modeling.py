@@ -50,7 +50,7 @@ class FakeModuleB(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmni
     config_class = FakeModuleBConfig
     base_model_prefix = "fake_module_b"
     supports_gradient_checkpointing = False
-    _no_split_modules = ["FakeModuleB"]
+    _no_split_modules: list[str] = []
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
         # This fixture module only projects hidden states and executes no attention.

@@ -75,3 +75,8 @@ def test_all_registered_classes_are_module_mixins():
         assert issubclass(module_cls, PretrainedOmniModule), f"{name} must inherit PretrainedOmniModule"
         assert issubclass(module_cls, BaseMixin), f"{name} must inherit BaseMixin"
         assert issubclass(module_cls, TrainingModuleMixin), f"{name} must inherit TrainingModuleMixin"
+        no_split = getattr(module_cls, "_no_split_modules", None) or ()
+        assert module_cls.__name__ not in no_split, (
+            f"{name} ({module_cls.__name__}) must not list itself in _no_split_modules "
+            "(parallelize_model_fsdp2 shards _no_split_modules entries and then shards the root again)"
+        )
