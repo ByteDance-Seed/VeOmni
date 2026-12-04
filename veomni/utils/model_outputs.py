@@ -36,12 +36,37 @@ from typing import Optional
 
 import torch
 from transformers.modeling_outputs import CausalLMOutputWithPast, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
-from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerCausalLMOutputWithPast
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLCausalLMOutputWithPast
-from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLCausalLMOutputWithPast
-from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerCausalLMOutputWithPast
-from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
-from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeCausalLMOutputWithPast
+
+
+try:
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerCausalLMOutputWithPast
+except ImportError:
+    Qwen2_5OmniThinkerCausalLMOutputWithPast = CausalLMOutputWithPast
+
+try:
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLCausalLMOutputWithPast
+except ImportError:
+    Qwen2_5_VLCausalLMOutputWithPast = CausalLMOutputWithPast
+
+try:
+    from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLCausalLMOutputWithPast
+except ImportError:
+    Qwen2VLCausalLMOutputWithPast = CausalLMOutputWithPast
+
+try:
+    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerCausalLMOutputWithPast
+except ImportError:
+    Qwen3OmniMoeThinkerCausalLMOutputWithPast = CausalLMOutputWithPast
+
+try:
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
+except ImportError:
+    Qwen3VLCausalLMOutputWithPast = CausalLMOutputWithPast
+
+try:
+    from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeCausalLMOutputWithPast
+except ImportError:
+    Qwen3VLMoeCausalLMOutputWithPast = CausalLMOutputWithPast
 
 
 @dataclass

@@ -35,6 +35,7 @@ try:
 except ImportError:
     AutoModelForVision2Seq = AutoModelForImageTextToText
 
+from veomni.plugins import load_plugins, resolve_modeling_config
 from veomni.utils import logging
 from veomni.utils.env import get_env
 from veomni.utils.registry import Registry
@@ -73,14 +74,20 @@ def raise_unsupported_veomni_modeling(model_name: str) -> None:
     )
 
 
-def get_model_config(config_path: str, **kwargs):
+def get_model_config(config_path: str, modeling_backend: str | None = None, **kwargs):
     """Load a config, replacing it with a registered class when one exists."""
     from .configuration_base import get_veomni_config_class
+
+    load_plugins()
+    custom_cfg = resolve_modeling_config(config_path, **kwargs)
+    if custom_cfg is not None:
+        return custom_cfg
 
     config_dict, _ = PretrainedConfig.get_config_dict(config_path, **kwargs)
     model_type = config_dict.get("model_type", config_dict.get("_class_name"))
     config_class = None
-    if get_env("MODELING_BACKEND") != "hf":
+    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    if resolved_backend != "hf":
         if model_type == "omni":
             from .seed_omni.configuration_omni import OmniConfig
 
@@ -161,7 +168,7 @@ def get_model_processor(processor_path: str, **kwargs):
         return MODEL_PROCESSOR_REGISTRY[processor_class_name]().from_pretrained(processor_path, **kwargs)
 
 
-def get_model_class(model_config: PretrainedConfig):
+def get_model_class(model_config: PretrainedConfig, modeling_backend: str | None = None):
     """Return the registered modeling class, or the HuggingFace Auto class."""
 
     def get_model_arch_from_config(model_config):
@@ -173,8 +180,8 @@ def get_model_class(model_config: PretrainedConfig):
 
     arch_name = get_model_arch_from_config(model_config)
     model_type = model_config.model_type
-    modeling_backend = get_env("MODELING_BACKEND")
-    if modeling_backend != "hf":
+    resolved_backend = modeling_backend if modeling_backend is not None else get_env("MODELING_BACKEND")
+    if resolved_backend != "hf":
         # A module built here is a graph participant, so prefer the subclass
         # that carries the graph hooks; the HF-native class is the fallback.
         _, omni_model_registry, _ = _omni_registries()

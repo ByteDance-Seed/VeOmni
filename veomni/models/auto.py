@@ -155,10 +155,12 @@ def build_processor(processor_path: str, **kwargs) -> ProcessorMixin:
     return get_model_processor(processor_path, padding_side="right", trust_remote_code=True, **kwargs)
 
 
-def build_config(config_path: str, **config_kwargs) -> PretrainedConfig:
+def build_config(config_path: str, modeling_backend: str | None = None, **config_kwargs) -> PretrainedConfig:
     """Build a model config from ``config_path``."""
     trust_remote_code = config_kwargs.pop("trust_remote_code", True)
-    return get_model_config(config_path, trust_remote_code=trust_remote_code, **config_kwargs)
+    return get_model_config(
+        config_path, modeling_backend=modeling_backend, trust_remote_code=trust_remote_code, **config_kwargs
+    )
 
 
 def _iter_configs(config: PretrainedConfig) -> list[PretrainedConfig]:
@@ -225,6 +227,7 @@ def build_foundation_model(
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
     ops_implementation: OpsImplementationConfig | None = None,
+    modeling_backend: str | None = None,
 ) -> PreTrainedModel:
     """Build a foundation model from the models registry.
 
@@ -272,7 +275,7 @@ def build_foundation_model(
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:
             load_kwargs["attn_implementation"] = attn_implementation
-        config = build_config(config_path, **load_kwargs)
+        config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
     effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
 
@@ -300,7 +303,7 @@ def build_foundation_model(
     else:
         config.encoder_data_balance = False
 
-    loader = get_loader(config)
+    loader = get_loader(config, modeling_backend=modeling_backend)
 
     init_kwargs = {
         "config": config,

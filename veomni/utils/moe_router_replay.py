@@ -101,16 +101,20 @@ in flight.
 
 from __future__ import annotations
 
-from typing import Any
+import enum
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
 
 
 __all__ = [
+    "MoERouterReplay",
+    "RouterReplayAction",
     "SUPPORTED_MOE_MODEL_TYPES",
     "get_active_replay",
     "maybe_replay_indices",
+    "register_supported_moe_model_type",
     "set_active_replay",
     "validate_model_for_replay",
 ]
@@ -119,16 +123,187 @@ __all__ = [
 # Registry of HuggingFace `model_type` strings whose VeOmni MoE top-k
 # selection has been wired to call `maybe_replay_indices` — the
 # SparseMoeBlock/MoE forward for most families, or the router forward itself
-# where upstream folded routing into it. Extend when wiring replay into a new
-# model family.
-SUPPORTED_MOE_MODEL_TYPES: frozenset[str] = frozenset(
-    {
-        "qwen3_moe",
-        "qwen3_5_moe",
-        "deepseek_v4",
-        "qwen4_exp",
-    }
-)
+# where upstream folded routing into it. Extend via `register_supported_moe_model_type`.
+_SUPPORTED_MOE_MODEL_TYPES: set[str] = {
+    "qwen3_moe",
+    "qwen3_5_moe",
+    "deepseek_v4",
+    "qwen4_exp",
+}
+SUPPORTED_MOE_MODEL_TYPES: frozenset[str] = frozenset(_SUPPORTED_MOE_MODEL_TYPES)
+
+
+def register_supported_moe_model_type(model_type: str) -> None:
+    """Register an additional ``model_type`` that calls :func:`maybe_replay_indices`."""
+    global SUPPORTED_MOE_MODEL_TYPES
+    _SUPPORTED_MOE_MODEL_TYPES.add(model_type)
+    SUPPORTED_MOE_MODEL_TYPES = frozenset(_SUPPORTED_MOE_MODEL_TYPES)
+
+
+class RouterReplayAction(str, enum.Enum):
+    """Execution mode for :class:`MoERouterReplay`."""
+
+    DISABLED = "disabled"
+    RECORD = "record"
+    REPLAY = "replay"
+
+
+class MoERouterReplay:
+    """Built-in MoE router replay manager supporting R2/R3, AC recompute,
+    ``-1`` sentinel fallback, and per-layer ``expert_mismatch`` monitoring.
+
+    Activation-checkpointing recompute safety: each router module ``id(module)``
+    is mapped to its deterministic layer slot on first encounter inside a
+    micro-batch. When gradient checkpointing re-runs the same module during
+    backward, it resolves the same slot instead of advancing the layer cursor
+    or appending duplicate records.
+    """
+
+    def __init__(self, *, monitor_mismatch: bool = False) -> None:
+        self.action: RouterReplayAction = RouterReplayAction.DISABLED
+        self.monitor_mismatch: bool = monitor_mismatch
+        self._targets: list[torch.Tensor] = []
+        self._recorded: list[torch.Tensor] = []
+        self._module_to_slot: dict[int, int] = {}
+        self._mismatch_rates: dict[int, float] = {}
+        self._num_fired: int = 0
+        self._prev_manager: Any | None = None
+
+    @property
+    def num_targets(self) -> int:
+        return len(self._targets)
+
+    @property
+    def num_fired(self) -> int:
+        return self._num_fired
+
+    def install(self, model: nn.Module | None = None, *, validate: bool = True) -> MoERouterReplay:
+        """Validate ``model`` (optional) and activate this manager as the global hook."""
+        if model is not None and validate:
+            validate_model_for_replay(model)
+        self._prev_manager = get_active_replay()
+        set_active_replay(self)
+        return self
+
+    def uninstall(self) -> None:
+        """Restore the previously installed router-replay manager (or ``None``)."""
+        self.clear()
+        if get_active_replay() is self:
+            set_active_replay(self._prev_manager)
+        self._prev_manager = None
+
+    def begin_record(self) -> None:
+        self.action = RouterReplayAction.RECORD
+        self.begin_microbatch()
+
+    def begin_replay(self, *, monitor_mismatch: bool | None = None) -> None:
+        self.action = RouterReplayAction.REPLAY
+        if monitor_mismatch is not None:
+            self.monitor_mismatch = monitor_mismatch
+        self.begin_microbatch()
+
+    def begin_microbatch(self, targets: Sequence[torch.Tensor] | None = None) -> None:
+        """Reset per-micro-batch cursors and optionally load per-layer REPLAY targets.
+
+        Each target tensor has shape ``[num_tokens, top_k]`` (int). Negative
+        entries (e.g. ``-1`` sentinels from rollout padding) are handled safely
+        by keeping the router's native index at those positions.
+        """
+        self._recorded = []
+        self._module_to_slot = {}
+        self._mismatch_rates = {}
+        self._num_fired = 0
+        self._targets = list(targets) if targets is not None else []
+
+    def clear(self) -> None:
+        """Disable replay and release all pinned tensors."""
+        self.action = RouterReplayAction.DISABLED
+        self._targets = []
+        self._recorded = []
+        self._module_to_slot = {}
+        self._mismatch_rates = {}
+        self._num_fired = 0
+
+    def on_router_forward(
+        self,
+        module: nn.Module,
+        routing_scores: torch.Tensor,
+        top_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        del routing_scores
+        if self.action is RouterReplayAction.DISABLED:
+            return top_indices
+
+        mod_id = id(module)
+        is_recompute = mod_id in self._module_to_slot
+
+        if self.action is RouterReplayAction.RECORD:
+            if not is_recompute:
+                slot = len(self._recorded)
+                self._module_to_slot[mod_id] = slot
+                self._recorded.append(top_indices.detach().to(torch.int16))
+                self._num_fired += 1
+            return top_indices
+
+        # REPLAY mode
+        if is_recompute:
+            slot = self._module_to_slot[mod_id]
+        else:
+            slot = self._num_fired
+            self._module_to_slot[mod_id] = slot
+            self._num_fired += 1
+
+        if slot >= len(self._targets):
+            if not self._targets:
+                # Shape-probe pass with no targets installed yet: fall back cleanly.
+                return top_indices
+            raise RuntimeError(
+                f"MoERouterReplay REPLAY: router slot {slot} exceeds provided targets count ({len(self._targets)})."
+            )
+
+        target = self._targets[slot]
+        if target.device != top_indices.device or target.dtype != top_indices.dtype:
+            target = target.to(device=top_indices.device, dtype=top_indices.dtype)
+
+        if target.shape != top_indices.shape:
+            raise RuntimeError(
+                f"MoERouterReplay REPLAY: target shape {tuple(target.shape)} != "
+                f"router top_indices shape {tuple(top_indices.shape)} at layer slot {slot}."
+            )
+
+        # Handle -1 (or any negative) sentinel slots by keeping native indices.
+        valid_mask = target >= 0
+        replayed = torch.where(valid_mask, target, top_indices)
+
+        if self.monitor_mismatch and not is_recompute:
+            with torch.no_grad():
+                valid_tokens = valid_mask.all(dim=-1)
+                if valid_tokens.any():
+                    native_sorted = torch.sort(top_indices[valid_tokens], dim=-1).values
+                    target_sorted = torch.sort(replayed[valid_tokens], dim=-1).values
+                    mismatch = (native_sorted != target_sorted).any(dim=-1).float().mean().item()
+                else:
+                    mismatch = 0.0
+                self._mismatch_rates[slot] = float(mismatch)
+
+        return replayed
+
+    def take_recorded(self) -> torch.Tensor:
+        """Stack recorded per-layer indices into ``[num_tokens, num_layers, top_k]`` (int16)."""
+        if not self._recorded:
+            raise RuntimeError("MoERouterReplay.take_recorded() called before any router fired.")
+        stacked = torch.stack(self._recorded, dim=1)
+        self._recorded = []
+        return stacked
+
+    def take_expert_mismatch(self) -> dict[str, float]:
+        """Return per-layer and mean mismatch rates collected during REPLAY."""
+        if not self._mismatch_rates:
+            return {"expert_mismatch_mean": 0.0}
+        values = list(self._mismatch_rates.values())
+        metrics = {f"expert_mismatch_layer_{slot}": rate for slot, rate in sorted(self._mismatch_rates.items())}
+        metrics["expert_mismatch_mean"] = float(sum(values) / len(values))
+        return metrics
 
 
 _active_manager: Any | None = None
