@@ -506,10 +506,12 @@ class PretrainedOmniModule(PreTrainedModel, VeOmniRuntimeMixin):
                 hf_source=hf_source,
             )
 
+        wrap_omni = composed_model_owns_wrap(global_accelerator)
         if for_inference:
             args.accelerator.fsdp_config.mixed_precision.enable = False
+            if wrap_omni:
+                global_accelerator.fsdp_config.mixed_precision.enable = False
 
-        wrap_omni = composed_model_owns_wrap(global_accelerator)
         mesh_acc = global_accelerator if wrap_omni else args.accelerator
 
         from veomni.distributed.parallel_state import init_parallel_state_from_config

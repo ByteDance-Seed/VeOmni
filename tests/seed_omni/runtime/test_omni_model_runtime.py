@@ -772,3 +772,64 @@ def test_composed_wrap_exposes_lora_engine_for_peft_weight_loading_and_restores_
     assert lora_wrapper.training is False
     lora_mod.train()
     assert lora_wrapper.training is True
+
+
+def test_composed_wrap_for_inference_disables_mixed_precision(monkeypatch):
+    """``_parallelize_composed_model(for_inference=True)`` disables mixed precision before wrapping."""
+    mod = _NativeModule()
+    mod.build_after_omni_model_wrap = MagicMock()
+    mod.args = SimpleNamespace(
+        model_path="llm",
+        lora_config=None,
+        basic_modules=[],
+        accelerator=SimpleNamespace(
+            gradient_checkpointing=SimpleNamespace(enable=False),
+            torch_compile=SimpleNamespace(enable=False),
+            fsdp_config=SimpleNamespace(fsdp_mode="fsdp2"),
+        ),
+    )
+    monkeypatch.setattr(type(mod), "reads_offline_cache", property(lambda self: False))
+    monkeypatch.setattr(type(mod), "skip_hf_weight_load", property(lambda self: False))
+    cfg = OmniConfig(
+        _module_entries={"llm": {"model_path": "llm"}},
+        training_graphs={},
+        generation_graphs={},
+    )
+    model = OmniModel(cfg, {"llm": mod})._bind_runtime()
+    model.omni_model_runtime_args = SimpleNamespace(
+        accelerator=SimpleNamespace(
+            init_device="meta",
+            fsdp_config=SimpleNamespace(
+                fsdp_scope="model",
+                fsdp_mode="fsdp2",
+                reshard_after_forward=True,
+                mixed_precision=SimpleNamespace(enable=True),
+                forward_prefetch=False,
+                offload=False,
+                offload_pin_memory=False,
+                max_load_broadcast_size=20.0,
+                expert_weight_fp8_all_gather=False,
+                expert_fsdp_shard_dim=None,
+            ),
+            gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),
+            torch_compile=SimpleNamespace(enable=False),
+        ),
+        optimizer=SimpleNamespace(type="adamw", muon_expert_zero_comm=False),
+        broadcast_model_weights_from_rank0=True,
+        extra_parallel_stream_load=False,
+        modules={},
+    )
+
+    observed: dict = {}
+
+    def fake_build_parallelize(m, **kw):
+        observed["mixed_precision_enable"] = kw["mixed_precision"].enable
+        return m
+
+    monkeypatch.setattr(modeling_omni, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr("veomni.distributed.torch_parallelize.build_parallelize_model", fake_build_parallelize)
+
+    model._parallelize_composed_model(for_inference=True)
+
+    assert observed["mixed_precision_enable"] is False
+    assert model.omni_model_runtime_args.accelerator.fsdp_config.mixed_precision.enable is False

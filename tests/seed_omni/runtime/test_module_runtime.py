@@ -834,3 +834,52 @@ def test_a_composed_wrap_module_leaves_the_wrap_to_the_composed_model(monkeypatc
     module._build_parallelized_model()
 
     assert calls == ["offload"], calls
+
+
+def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(monkeypatch):
+    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_acc`` disables mixed precision."""
+    from veomni.distributed import parallel_state as ps_mod
+    from veomni.models.seed_omni.modules import module_modeling_base as base_mod
+
+    observed: dict = {}
+
+    def fake_build_foundation(cls, args, *, module_name, module_config, mesh_accelerator, **kwargs):
+        observed["mesh_acc"] = mesh_accelerator
+        observed["mixed_precision_enable"] = mesh_accelerator.fsdp_config.mixed_precision.enable
+        return _unbuilt(module_name=module_name)
+
+    monkeypatch.setattr(ps_mod, "init_parallel_state_from_config", lambda acc, name: None)
+    monkeypatch.setattr(PretrainedOmniModule, "_build_foundation_module", classmethod(fake_build_foundation))
+    monkeypatch.setattr(base_mod, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr(PretrainedOmniModule, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(PretrainedOmniModule, "_setup_lora", lambda self: None)
+    monkeypatch.setattr(PretrainedOmniModule, "_build_parallelized_model", lambda self: None)
+
+    module_acc = SimpleNamespace(
+        fsdp_config=SimpleNamespace(
+            fsdp_scope="module",
+            fsdp_mode="fsdp2",
+            mixed_precision=SimpleNamespace(enable=True),
+        )
+    )
+    global_acc = SimpleNamespace(
+        fsdp_config=SimpleNamespace(
+            fsdp_scope="model",
+            fsdp_mode="fsdp2",
+            mixed_precision=SimpleNamespace(enable=True),
+        )
+    )
+    args = SimpleNamespace(accelerator=module_acc)
+
+    PretrainedOmniModule.build(
+        args,
+        module_name="llm",
+        module_config={},
+        for_inference=True,
+        global_accelerator=global_acc,
+    )
+
+    assert observed["mesh_acc"] is global_acc
+    assert observed["mixed_precision_enable"] is False
+    assert module_acc.fsdp_config.mixed_precision.enable is False
+    assert global_acc.fsdp_config.mixed_precision.enable is False

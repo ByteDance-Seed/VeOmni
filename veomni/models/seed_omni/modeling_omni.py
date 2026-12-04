@@ -686,6 +686,8 @@ class OmniModel(PreTrainedModel):
         acc = args.accelerator
         if not composed_model_owns_wrap(acc):
             return
+        if for_inference:
+            acc.fsdp_config.mixed_precision.enable = False
 
         from ...lora import VeOmniLoraModel
 
