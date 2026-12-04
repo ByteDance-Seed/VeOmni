@@ -43,10 +43,10 @@ def _reduction_device(group: Optional["ProcessGroup"] = None) -> str:
     group reduces on, and the two disagree whenever a gloo group is used on an
     accelerator box. A gloo group has no NCCL/HCCL counterpart for an accelerator
     tensor and raises ``No backend type associated with device type npu`` (or its
-    CUDA equivalent), so the allocation follows the backend: CPU for CPU-only gloo
-    groups (``"gloo"`` or ``"cpu:gloo"``), the accelerator otherwise.
+    CUDA equivalent), so the allocation follows the backend: CPU for gloo, the
+    accelerator otherwise.
     """
-    if dist.is_initialized() and dist.get_backend(group) in ("gloo", "cpu:gloo"):
+    if dist.is_initialized() and dist.get_backend(group) == "gloo":
         return "cpu"
     return get_device_type()
 
@@ -64,18 +64,17 @@ def all_reduce(
     device matching ``group``'s backend so every rank agrees on tensor dtype regardless
     of local Python ``int`` vs ``float`` values. Pass ``dtype=torch.int64`` explicitly
     when an integer collective is required (e.g. HCCL ``max``/``min`` over counts).
+    ``torch.Tensor`` inputs stay on their own device (no implicit device transfer).
     """
     if not dist.is_initialized():
         raise RuntimeError("Distributed environment is not initialized.")
 
-    target_device = _reduction_device(group)
     if not isinstance(data, torch.Tensor):
         tensor_dtype = torch.float if dtype is None else dtype
-        data = torch.tensor(data, dtype=tensor_dtype, device=target_device)
+        data = torch.tensor(data, dtype=tensor_dtype, device=_reduction_device(group))
     else:
-        tensor_device = target_device if data.device.type != target_device else data.device
         tensor_dtype = data.dtype if dtype is None else dtype
-        data = data.detach().to(device=tensor_device, dtype=tensor_dtype, copy=True)
+        data = data.detach().to(dtype=tensor_dtype, copy=True)
 
     reduce_ops = {
         "mean": dist.ReduceOp.SUM,

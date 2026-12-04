@@ -422,24 +422,22 @@ class EnvironMeter:
         sp_size = self.parallel_state.sp_size if sp_enabled else 1
         if sp_enabled:
             local_loss, complete = all_reduce(
-                torch.tensor([local_loss, complete], dtype=torch.int64, device=get_device_type()),
+                [local_loss, complete],
                 op="sum",
                 group=self.parallel_state.sp_group,
+                dtype=torch.int64,
             )
         capacity, aligned, loss_tokens, complete_ranks, source_tokens = all_reduce(
-            torch.tensor(
-                [
-                    sum(item[0] for item in stats),
-                    sum(item[1] for item in stats),
-                    local_loss,
-                    complete,
-                    sum(item[3] for item in stats),
-                ],
-                dtype=torch.int64,
-                device=get_device_type(),
-            ),
+            [
+                sum(item[0] for item in stats),
+                sum(item[1] for item in stats),
+                local_loss,
+                complete,
+                sum(item[3] for item in stats),
+            ],
             op="sum",
             group=self.parallel_state.dp_group,
+            dtype=torch.int64,
         )
         if complete_ranks and complete_ranks == sp_size * dist.get_world_size(group=self.parallel_state.dp_group):
             metrics.update(

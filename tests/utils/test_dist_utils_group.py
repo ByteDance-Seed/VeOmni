@@ -17,15 +17,15 @@ def _all_reduce_worker(rank, world_size, endpoint):
     """`all_reduce` and `all_gather` must follow the group backend and keep dtypes consistent.
 
     Checks:
-    * CPU-only Gloo groups (`"gloo"` and `"cpu:gloo"`) allocate on CPU even when the
-      host reports an accelerator via `get_device_type()`.
+    * Gloo groups allocate non-tensor inputs on CPU even when the host reports an
+      accelerator via `get_device_type()`.
     * Non-tensor inputs default to `torch.float` across all ranks so mixed `int`/`float`
       inputs across ranks never mismatch tensor byte size.
     * Explicit `dtype=torch.int64` preserves integer reductions for `sum`/`max`/`min`
       and promotes to float for `op="mean"` (as does an integer `torch.Tensor`).
     * `all_gather` allocates its output on `tensor.device` rather than `get_device_type()`.
     """
-    dist.init_process_group("cpu:gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
     try:
         subgroup = dist.new_group(ranks=list(range(world_size)), backend="gloo")
         with patch("veomni.utils.dist_utils.get_device_type", return_value="cuda"):
