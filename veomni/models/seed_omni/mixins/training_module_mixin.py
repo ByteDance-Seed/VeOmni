@@ -70,7 +70,7 @@ class TrainingModuleMixin:
             return outputs
         return getattr(self, name)(**outputs)
 
-    def forward(self, **kwargs: Any) -> dict[str, Any]:
+    def forward(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Training-graph ``forward`` endpoint.
 
         Override on the native ``modeling.py`` class when this module appears in
@@ -87,9 +87,9 @@ class TrainingModuleMixin:
             impl = base.__dict__.get("forward")
             if impl is None:
                 continue
-            return impl(self, **kwargs)
+            return impl(self, *args, **kwargs)
         raise NotImplementedError(
-            f"{type(self).__name__}.forward(**kwargs) is not implemented. "
+            f"{type(self).__name__}.forward(*args, **kwargs) is not implemented. "
             "Override it on the native modeling class if this module appears in the training graph."
         )
 

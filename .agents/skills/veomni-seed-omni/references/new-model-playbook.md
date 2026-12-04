@@ -27,12 +27,13 @@ Determine from upstream modeling code (not just `config.json`):
 
 Create `veomni/models/seed_omni/modules/<family>/<sub>/` (`module-contract.md`):
 `configuration.py` (unique `model_type`, `sub_configs` declared, `ops_implementation`
-forwarded to `super().__init__`), `modeling.py`, `accelerated/accelerated.py`,
-and optional `processing.py`. Register in `veomni/models/seed_omni/modules/__init__.py`.
+forwarded to `super().__init__`), `modeling.py`, and optional `processing.py` /
+`packed.py`. Register in the module's own `__init__.py`.
 
 Check:
-- `modeling.py` loads via plain `from_pretrained` with no VeOmni import.
-- `InferenceMixin` precedes `PretrainedOmniModule` in bases.
+- `modeling.py` holds one class: weights, `forward` / `generate`, and the
+  training hooks (a local `TrainingMixin` listed as a base).
+- `InferenceMixin` and the hook mixins precede `PretrainedOmniModule` in bases.
 - Declare attention capability flags (`_supports_sdpa`, `_supports_flash_attn`)
   on attention-owning wrappers so unset `attn_implementation` does not silently
   degrade to `eager` and explicit `"sdpa"` does not raise.

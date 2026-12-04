@@ -7,8 +7,8 @@ import torch
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import gather_outputs, sp_pad_and_slice
 
-from .....mixins.training_module_mixin import post_forward, pre_forward
-from ...packing import (
+from ....mixins.training_module_mixin import post_forward, pre_forward
+from ..packing import (
     DEEPSTACK_VISUAL_EMBEDS,
     PACKED_FEATURES,
     fold_dummy_anchor,
@@ -16,7 +16,6 @@ from ...packing import (
     visual_row_mask,
     visual_token_count,
 )
-from ..modeling import build_qwen3vl_vit_metadata
 
 
 class PackedTrainingMixin:
@@ -70,6 +69,8 @@ class PackedTrainingMixin:
         pixels = pixel_values.to(device=self.device, dtype=self.dtype, non_blocking=True)
         grid = image_grid_thw.to(device=self.device, non_blocking=True)
         merge = self.config.vision_config.spatial_merge_size
+        from .modeling import build_qwen3vl_vit_metadata
+
         vit_metadata = build_qwen3vl_vit_metadata(grid.tolist(), merge)
         if get_parallel_state().sp_size > 1:
             merge_area = merge**2

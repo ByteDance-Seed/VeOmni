@@ -27,28 +27,27 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated import DeepseekV41LlmAccelerated
 from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig, shrink_layer_schedule
 from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41Linear,
+    DeepseekV41Llm,
     DeepseekV41QuantizedExperts,
     make_grouped_linear,
     make_linear,
 )
-from veomni.models.seed_omni.modules.deepseek_v41.mtp.accelerated import DeepseekV41MtpAccelerated
 from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
-from veomni.models.seed_omni.modules.deepseek_v41.ngram.accelerated.accelerated import DeepseekV41NgramAccelerated
+from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
 from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
 from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram, pack_ngram_inputs
-from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.accelerated.accelerated import (
-    DeepseekV41TextEncoderAccelerated,
-)
 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.chat_template import DeepseekV41ChatTemplate
 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import DeepseekV41TextEncoderConfig
-from veomni.models.seed_omni.modules.deepseek_v41.vision.accelerated.accelerated import (
-    DeepseekV41VisionEncoderAccelerated,
+from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import (
+    DeepseekV41TextEncoder,
 )
 from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import DeepseekV41VisionEncoderConfig
+from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import (
+    DeepseekV41VisionEncoder,
+)
 from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import image_token_types
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.ops import VeomniOp
@@ -234,19 +233,19 @@ def build_toy_modules(
     llm_config = tiny_llm_config(**overrides) if overrides else tiny_llm_config()
     torch.manual_seed(0)
 
-    text = DeepseekV41TextEncoderAccelerated(tiny_text_config())
+    text = DeepseekV41TextEncoder(tiny_text_config())
     text._chat_template = DeepseekV41ChatTemplate
     text.loss_function = ForCausalLMLoss
 
-    llm = DeepseekV41LlmAccelerated(llm_config)
+    llm = DeepseekV41Llm(llm_config)
     llm.freeze_model()
     modules: dict = {
-        VISION: DeepseekV41VisionEncoderAccelerated(tiny_vision_config()),
+        VISION: DeepseekV41VisionEncoder(tiny_vision_config()),
         TEXT: text,
         LLM: llm,
     }
     if with_ngram:
-        ngram = DeepseekV41NgramAccelerated(tiny_ngram_config(llm_config.engram_layer_ids))
+        ngram = DeepseekV41Ngram(tiny_ngram_config(llm_config.engram_layer_ids))
         ngram.token_map.copy_(torch.arange(VOCAB) % ngram.config.compressed_vocab_size)
         ngram.freeze_model()
         modules[NGRAM] = ngram
@@ -255,7 +254,7 @@ def build_toy_modules(
             **{k: v for k, v in llm_config.to_dict().items() if k != "model_type"},
             freeze=freeze_mtp,
         )
-        mtp = DeepseekV41MtpAccelerated(mtp_cfg)
+        mtp = DeepseekV41Mtp(mtp_cfg)
         mtp.freeze_model()
         modules[MTP] = mtp
     return modules
@@ -527,7 +526,7 @@ class TestLinearFactoryAndOpsBinding:
                 "rotary_pos_emb_implementation": "eager",
             }
         )
-        llm = DeepseekV41LlmAccelerated(llm_cfg)
+        llm = DeepseekV41Llm(llm_cfg)
         layer0 = llm.model.layers[0]
         assert isinstance(llm.model.veomni_mhc_collapse, VeomniOp) and llm.model.veomni_mhc_collapse.impl == "eager"
         assert isinstance(layer0.attn_hc.veomni_mhc_pre, VeomniOp) and layer0.attn_hc.veomni_mhc_pre.impl == "eager"
@@ -548,7 +547,7 @@ class TestLinearFactoryAndOpsBinding:
         )
         assert isinstance(layer0.input_layernorm.veomni_rms_norm, VeomniOp)
 
-        vision = DeepseekV41VisionEncoderAccelerated(tiny_vision_config())
+        vision = DeepseekV41VisionEncoder(tiny_vision_config())
         v_block0 = vision.vision.blocks[0]
         assert isinstance(v_block0.attn.veomni_attn, VeomniOp) and v_block0.attn.veomni_attn.impl == "veomni_sdpa"
         assert isinstance(v_block0.attn.veomni_rope, VeomniOp)
@@ -556,7 +555,7 @@ class TestLinearFactoryAndOpsBinding:
 
         text_eager_cfg = tiny_text_config()
         text_eager_cfg.ops_implementation = {"cross_entropy_loss_implementation": "eager"}
-        text_eager = DeepseekV41TextEncoderAccelerated(text_eager_cfg)
+        text_eager = DeepseekV41TextEncoder(text_eager_cfg)
         assert text_eager.veomni_dspark_ce.impl == "eager"
 
     @pytest.mark.parametrize("attn_impl", ["eager", "veomni_eager"])
@@ -565,7 +564,7 @@ class TestLinearFactoryAndOpsBinding:
         cfg = tiny_vision_config(
             ops_implementation={"attn_implementation": attn_impl, "rms_norm_implementation": "eager"}
         )
-        vision = DeepseekV41VisionEncoderAccelerated(cfg)
+        vision = DeepseekV41VisionEncoder(cfg)
         attn = vision.vision.blocks[0].attn
         assert isinstance(attn.veomni_attn, VeomniOp)
         assert attn.veomni_attn.impl == "veomni_eager"
@@ -613,7 +612,7 @@ class TestReviewRegressions:
         cfg.freeze = False
         cfg.freeze_aligner = True
         cfg.enable_vision = True
-        vis = DeepseekV41VisionEncoderAccelerated(cfg)
+        vis = DeepseekV41VisionEncoder(cfg)
         vis.freeze_model()
         assert all(p.requires_grad for p in vis.vision.parameters())
         assert not any(p.requires_grad for p in vis.aligner.parameters())
@@ -652,7 +651,7 @@ class TestReviewRegressions:
         assert len(vis._visual_output_slots) == 1 and vis._visual_output_slots[0].item is real_item
 
     def test_reentrant_gradient_checkpointing_rejected_on_llm_and_mtp(self):
-        llm = DeepseekV41LlmAccelerated(tiny_llm_config())
+        llm = DeepseekV41Llm(tiny_llm_config())
         with pytest.raises(ValueError, match="reentrant"):
             llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -670,7 +669,7 @@ class TestReviewRegressions:
                 ).to_dict()
             )
         )
-        mtp = DeepseekV41MtpAccelerated(mtp_cfg)
+        mtp = DeepseekV41Mtp(mtp_cfg)
         with pytest.raises(ValueError, match="reentrant"):
             mtp.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         mtp.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -944,9 +943,9 @@ class TestReviewRegressions:
         vision_cfg = tiny_vision_config()
 
         with init_empty_weights():
-            llm = DeepseekV41LlmAccelerated(llm_cfg)
-            mtp = DeepseekV41MtpAccelerated(mtp_cfg)
-            vision = DeepseekV41VisionEncoderAccelerated(vision_cfg)
+            llm = DeepseekV41Llm(llm_cfg)
+            mtp = DeepseekV41Mtp(mtp_cfg)
+            vision = DeepseekV41VisionEncoder(vision_cfg)
 
         for model in (llm, mtp, vision):
             assert all(param.is_meta for param in model.parameters())

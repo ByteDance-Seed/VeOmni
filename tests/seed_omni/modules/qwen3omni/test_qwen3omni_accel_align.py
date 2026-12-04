@@ -45,7 +45,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.configuration_base import get_veomni_config_class
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -200,8 +200,8 @@ def _monolithic_and_split_qwen3omni(
     torch.manual_seed(2026)
     monolithic = Qwen3OmniMoeThinkerForConditionalGeneration(thinker_cfg).to(device=device, dtype=dtype)
 
-    TextEncoderAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3omni_text_encoder"]()
-    LlmAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3omni_llm"]()
+    TextEncoderAcc = OMNI_MODEL_REGISTRY["qwen3omni_text_encoder"]()
+    LlmAcc = OMNI_MODEL_REGISTRY["qwen3omni_llm"]()
     LlmConfig = OMNI_CONFIG_REGISTRY["qwen3omni_llm"]()
 
     te_cfg = Qwen3OmniTextEncoderConfig(
@@ -307,7 +307,7 @@ def _monolithic_reference(
     ``cu_seqlens`` are covered by their own tests, and rebuilding them here would
     compare two hand-written layouts instead of one contract.
 
-    The loss recomposes what ``Qwen3OmniLlmAccelerated.forward_post`` contributes:
+    The loss recomposes what ``Qwen3OmniLlm.forward_post`` contributes:
     the lm-head CE plus the router-balancing term, which this family computes
     inside the graph hook rather than on the head path.
     """

@@ -200,7 +200,7 @@ class XxxOfflineMixin(OfflineEncodingMixin):
         return {"latents": ...}  # reads only self.config
 
 
-class XxxAccelerated(BaseMixin, XxxOfflineMixin, TrainingModuleMixin, XxxModel):
+class XxxModel(TrainingModuleMixin, BaseMixin, XxxOfflineMixin, PretrainedOmniModule):
     # Each hook must return a dict: a pre-hook's dict becomes the endpoint's
     # kwargs, a post-hook's dict is merged into the shared batch.
     @pre_forward("offline_encode")

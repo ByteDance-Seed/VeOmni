@@ -7,8 +7,7 @@ import torch
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad
 
-from .....mixins.training_module_mixin import post_forward, pre_forward
-from ...packing import PACKED_HIDDEN, ensure_packed_batch_dim
+from ....mixins.training_module_mixin import post_forward, pre_forward
 
 
 class PackedTrainingMixin:
@@ -37,6 +36,8 @@ class PackedTrainingMixin:
             raise ValueError(
                 "Qwen3-VL LLM pack_forward: packed_features, packed_position_ids, packed_cu_seqlens are required."
             )
+        from ..packing import ensure_packed_batch_dim
+
         inputs_embeds = ensure_packed_batch_dim(packed_features).to(device=self.device, non_blocking=True)
         position_ids = packed_position_ids.to(device=self.device, non_blocking=True)
         if position_ids.dim() == 2:
@@ -110,6 +111,8 @@ class PackedTrainingMixin:
         if get_parallel_state().sp_size > 1:
             hidden_states = gather_outputs(hidden_states, gather_dim=1, group=get_parallel_state().sp_group)
             hidden_states = hidden_states.narrow(1, 0, self._pack_sp_own_len)
+        from ..packing import PACKED_HIDDEN, ensure_packed_batch_dim
+
         return {PACKED_HIDDEN: ensure_packed_batch_dim(hidden_states)}
 
 
