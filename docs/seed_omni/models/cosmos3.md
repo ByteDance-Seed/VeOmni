@@ -182,9 +182,10 @@ module, so a resumed run continues the same stream; see
 A run resumed from a checkpoint trains the same steps as an uninterrupted one,
 bit for bit, in both the online and the offline-training recipe (measured on
 4 cards, resuming at step 3 of 6). Both read a `mapping` dataset, whose sampler
-cursor is saved exactly. Keep it: with `datasets_type: iterable` on more than
-one dp rank the stream is wrapped in `ShardedIterableDataset`, which saves no
-cursor, so a resumed run starts the data over.
+cursor is saved exactly. Keep it for bit-exact resume with shuffling:
+`ShardedIterableDataset` checkpoints and restores the underlying stream cursor,
+but HuggingFace's streaming `.shuffle()` buffer contents are refilled rather
+than serialized on resume.
 
 ## 5. What is not supported
 

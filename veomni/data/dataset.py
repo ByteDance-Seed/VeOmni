@@ -18,6 +18,7 @@ import os
 import random
 import traceback
 from functools import partial
+from itertools import islice
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
 
 import numpy as np
@@ -164,9 +165,46 @@ class ShardedIterableDataset(IterableDataset):
         self._repeat = repeat
         self._seed = seed
         self._epoch = 0
+        self._pass_i = 0
+        self._index = 0
+        self._pass_consumed = 0
+        self._active_dataset = None
+        self._resume_state: Optional[dict] = None
 
     def set_epoch(self, epoch: int):
+        if epoch != self._epoch:
+            # Starting a new epoch invalidates any unconsumed resume state from an earlier epoch.
+            self._resume_state = None
+            self._pass_i = 0
+            self._index = 0
+            self._pass_consumed = 0
+            self._active_dataset = None
         self._epoch = epoch
+
+    def state_dict(self) -> dict:
+        # Preserve pending resume state if checkpointed again before __iter__ runs.
+        if self._resume_state is not None:
+            return copy.deepcopy(self._resume_state)
+        # Read from the worker-private deepcopy when iterating so we capture the live stream cursor.
+        ds = self._active_dataset if self._active_dataset is not None else self._dataset
+        inner_state = ds.state_dict() if hasattr(ds, "state_dict") else None
+        return {
+            "epoch": self._epoch,
+            "pass_i": self._pass_i,
+            "index": self._index,
+            "pass_consumed": self._pass_consumed,
+            "inner_state": inner_state,
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        if not state_dict:
+            return
+        self._epoch = int(state_dict.get("epoch", 0))
+        self._pass_i = int(state_dict.get("pass_i", 0))
+        self._index = int(state_dict.get("index", 0))
+        self._pass_consumed = int(state_dict.get("pass_consumed", 0))
+        # Defer restoring the underlying stream until __iter__ creates the worker-private copy.
+        self._resume_state = copy.deepcopy(state_dict)
 
     def __iter__(self):
         worker_info = get_worker_info()
@@ -181,31 +219,76 @@ class ShardedIterableDataset(IterableDataset):
             # HF keeps ``_epoch`` in shared memory across DataLoader workers, so the
             # per-pass ``set_epoch`` below must run on a worker-private copy.
             dataset = copy.deepcopy(dataset)
-        index = 0
+        # Keep a reference to the live iterable so state_dict() observes its advancing cursor.
+        self._active_dataset = dataset
+
+        resume = self._resume_state
+        self._resume_state = None
+        if resume is not None:
+            index = self._index
+            pass_i = self._pass_i
+            skip_in_pass = self._pass_consumed
+            inner_state = resume.get("inner_state")
+            resumed_this_pass = self._pass_consumed > 0
+        else:
+            index = 0
+            pass_i = 0
+            skip_in_pass = 0
+            inner_state = None
+            resumed_this_pass = False
+            self._index = 0
+            self._pass_i = 0
+            self._pass_consumed = 0
+
         pending: List[Any] = []
-        pass_i = 0
         while True:
             n_before = index
             if hasattr(dataset, "set_epoch"):
                 dataset.set_epoch(self._seed + self._epoch + pass_i)
-            for sample in dataset:
+            source_iter = dataset
+            if inner_state is not None and hasattr(dataset, "load_state_dict"):
+                # Seek directly to the saved shard/row cursor when the inner stream is stateful (e.g. HF IterableDataset).
+                dataset.load_state_dict(inner_state)
+                inner_state = None
+                skip_in_pass = 0
+            elif skip_in_pass > 0:
+                # Fallback for plain Python iterables without state_dict: fast-forward past rows already consumed in this pass.
+                source_iter = islice(dataset, skip_in_pass, None)
+                skip_in_pass = 0
+
+            for sample in source_iter:
                 if index % self._dp_size == self._dp_rank and (index // self._dp_size) % num_workers == worker_id:
                     pending.append(sample)
                 index += 1
+                self._index = index
+                self._pass_i = pass_i
+                self._pass_consumed += 1
                 if index % self._dp_size == 0:
                     yield from pending
                     pending = []
+
+            # Clear HF's sticky _starting_state_dict so subsequent repeat passes start from row 0 instead of the old checkpoint.
+            if getattr(dataset, "_starting_state_dict", None) is not None:
+                dataset._starting_state_dict = None
+
             produced = index - n_before
-            if produced == 0 or not self._repeat:
+            if not self._repeat:
+                return
+            # A resumed pass only consumes its remaining tail, so a short or empty tail must advance to the next pass rather than exit.
+            if not resumed_this_pass and produced == 0:
                 return
             # Drop an incomplete last DP round so it cannot leak into the next pass.
             pending = []
             remainder = index % self._dp_size
             if remainder:
                 index += self._dp_size - remainder
-            if produced < self._dp_size:
+            if not resumed_this_pass and produced < self._dp_size:
                 return
             pass_i += 1
+            self._index = index
+            self._pass_i = pass_i
+            self._pass_consumed = 0
+            resumed_this_pass = False
 
 
 class InterleavedIterableDataset(IterativeDataset):
@@ -560,11 +643,19 @@ def _detach_hf_epoch_for_worker(dataset) -> None:
 
 
 def _clear_hf_starting_state_dict(dataset) -> None:
-    """Clear stale ``_starting_state_dict`` on wrapped HF streams before a reset pass."""
+    """Clear stale resume state on wrapped streams before a reset pass."""
     seen = set()
     current = dataset
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        if isinstance(current, ShardedIterableDataset):
+            current._resume_state = None
+            current._pass_i = 0
+            current._index = 0
+            current._pass_consumed = 0
+            if current._active_dataset is not None:
+                _clear_hf_starting_state_dict(current._active_dataset)
+                current._active_dataset = None
         if isinstance(current, HFIterableDataset):
             if getattr(current, "_starting_state_dict", None) is not None:
                 current._starting_state_dict = None
