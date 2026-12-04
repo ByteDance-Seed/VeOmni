@@ -28,11 +28,9 @@ those are HuggingFace checkpoint shapes; these dataclasses are the launcher /
 runtime view, and :meth:`to_hf_config` is the one-way projection.
 """
 
-from __future__ import annotations
-
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 from .arguments_types import ModelArguments
 
@@ -40,7 +38,7 @@ from .arguments_types import ModelArguments
 LAUNCHER_CONFIG_KEYS = frozenset({"modules", "train_graph", "train_type", "infer_graph", "infer_type"})
 
 
-def hf_module_model_config(model_config: dict | None) -> dict:
+def hf_module_model_config(model_config: Optional[dict]) -> dict:
     """Drop launcher layout keys before merging or exporting per-module ``model_config``."""
     if not model_config:
         return {}
@@ -106,13 +104,13 @@ class OmniModelRuntimeArguments(ModelArguments):
     modules: dict[str, OmniModuleRuntimeArguments] = field(default_factory=dict)
     training_graphs: dict[str, Any] = field(default_factory=dict)
     generation_graphs: dict[str, Any] = field(default_factory=dict)
-    train_type: str | None = None
-    infer_type: str | None = None
+    train_type: Optional[str] = None
+    infer_type: Optional[str] = None
     generation_kwargs: dict[str, Any] = field(default_factory=dict)
     # Filled by ``build_omni_model_runtime_args``: the weight-free split view when
     # ``model_path`` is an upstream HF checkpoint, otherwise equal to ``model_path``.
     # A launcher value is overwritten; ``model_path`` itself is never rewritten.
-    seed_omni_model_path: str | None = None
+    seed_omni_model_path: Optional[str] = None
 
     def launcher_config(self, key: str, default: Any = None) -> Any:
         """Read a launcher layout key from ``model_config`` (``modules``, graphs, …)."""
