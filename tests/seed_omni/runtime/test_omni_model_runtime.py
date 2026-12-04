@@ -668,3 +668,107 @@ def test_runtime_save_pretrained_forwards_explicit_kwargs_and_allows_narrow_lora
     model_full = OmniModel(cfg_b, {"b": full_mod})._bind_runtime()
     model_full.save_pretrained(tmp_path / "full_out", variant="fp16", token="tok", save_module_weights=True)
     assert calls == [(str(tmp_path / "full_out" / "b"), {"variant": "fp16", "token": "tok"})]
+
+
+def test_composed_wrap_exposes_lora_engine_for_peft_weight_loading_and_restores_modules(monkeypatch):
+    """Under ``fsdp_scope='model'`` + LoRA, ``_materialize_and_load_weights`` must see ``VeOmniLoraModel``."""
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+    from veomni.lora.weight_loading import make_peft_key_mapper
+
+    class _LinearMod(_NativeModule):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(4, 4, bias=False)
+            self.norm = torch.nn.LayerNorm(4)
+
+    lora_mod = _LinearMod()
+    lora_wrapper = VeOmniLoraModel(lora_mod, VeOmniLoraConfig(r=2, lora_alpha=4, target_modules=["q_proj"]))
+    lora_mod.set_runtime_model(lora_wrapper)
+
+    # Sibling had global lora_config that matched nothing, so its _engine stays None.
+    unmatched_mod = _NativeModule()
+
+    cfg = OmniConfig(
+        _module_entries={"llm": {"model_path": "llm"}, "other": {"model_path": "other"}},
+        training_graphs={},
+        generation_graphs={},
+    )
+    model = OmniModel(cfg, {"llm": lora_mod, "other": unmatched_mod})._bind_runtime()
+    module_accelerator = SimpleNamespace(
+        torch_compile=SimpleNamespace(enable=False),
+        fsdp_config=SimpleNamespace(fsdp_mode="fsdp2"),
+    )
+    lora_mod.args = SimpleNamespace(
+        model_path="llm",
+        lora_config={"target_modules": ["q_proj"], "lora_adapter": "/tmp/adapter"},
+        basic_modules=[],
+        accelerator=module_accelerator,
+    )
+    unmatched_mod.args = SimpleNamespace(
+        model_path="other",
+        lora_config={"target_modules": ["q_proj"]},
+        basic_modules=[],
+        accelerator=module_accelerator,
+    )
+    for mod in (lora_mod, unmatched_mod):
+        mod.build_after_omni_model_wrap = MagicMock()
+        monkeypatch.setattr(type(mod), "reads_offline_cache", property(lambda self: False))
+        monkeypatch.setattr(type(mod), "skip_hf_weight_load", property(lambda self: False))
+
+    model.omni_model_runtime_args = SimpleNamespace(
+        accelerator=SimpleNamespace(
+            init_device="meta",
+            fsdp_config=SimpleNamespace(
+                fsdp_scope="model",
+                fsdp_mode="fsdp2",
+                reshard_after_forward=True,
+                mixed_precision=SimpleNamespace(enable=False),
+                forward_prefetch=False,
+                offload=False,
+                offload_pin_memory=False,
+                max_load_broadcast_size=20.0,
+                expert_weight_fp8_all_gather=False,
+                expert_fsdp_shard_dim=None,
+            ),
+            gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),
+            torch_compile=SimpleNamespace(enable=False),
+        ),
+        optimizer=SimpleNamespace(type="adamw", muon_expert_zero_comm=False),
+        broadcast_model_weights_from_rank0=True,
+        extra_parallel_stream_load=False,
+        modules={},
+    )
+
+    observed: dict = {}
+
+    def fake_build_parallelize(m, **kw):
+        children = dict(m.named_children())
+        observed["llm_child"] = children["llm"]
+        observed["other_child"] = children["other"]
+        observed["module_is_peft_model"] = kw["module_is_peft_model"]
+        observed["module_adapter_path"] = kw["module_adapter_path"]
+        mapper = make_peft_key_mapper(children["llm"], is_peft_model=kw["module_is_peft_model"]["llm"])
+        sd_keys = set(children["llm"].state_dict().keys())
+        observed["q_proj_mapped_exists"] = mapper("q_proj.weight") in sd_keys
+        observed["norm_mapped_exists"] = mapper("norm.weight") in sd_keys
+        return m
+
+    monkeypatch.setattr(modeling_omni, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr("veomni.distributed.torch_parallelize.build_parallelize_model", fake_build_parallelize)
+
+    model._parallelize_composed_model(for_inference=False)
+
+    assert observed["llm_child"] is lora_wrapper
+    assert observed["other_child"] is unmatched_mod
+    assert observed["module_is_peft_model"] == {"llm": True, "other": False}
+    assert observed["module_adapter_path"] == {"llm": "/tmp/adapter", "other": None}
+    assert observed["q_proj_mapped_exists"] is True
+    assert observed["norm_mapped_exists"] is True
+    # Restored to PretrainedOmniModule after wrap, while runtime_model stays VeOmniLoraModel.
+    assert model._modules["llm"] is lora_mod
+    assert lora_mod.runtime_model is lora_wrapper
+    # train()/eval() syncs child _engine too.
+    lora_mod.eval()
+    assert lora_wrapper.training is False
+    lora_mod.train()
+    assert lora_wrapper.training is True

@@ -267,6 +267,13 @@ class PretrainedOmniModule(PreTrainedModel, VeOmniRuntimeMixin):
         """Store a DDP / LoRA wrapper in ``_engine`` outside ``nn.Module._modules``."""
         object.__setattr__(self, "_engine", None if (value is None or value is self) else value)
 
+    def train(self, mode: bool = True):
+        super().train(mode)
+        engine = self._engine
+        if engine is not None and engine.training != mode:
+            engine.training = mode
+        return self
+
     @property
     def omni_module(self) -> PretrainedOmniModule:
         """The bare :class:`PretrainedOmniModule` (``self``)."""

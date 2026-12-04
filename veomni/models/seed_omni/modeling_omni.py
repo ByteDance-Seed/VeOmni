@@ -687,6 +687,8 @@ class OmniModel(PreTrainedModel):
         if not composed_model_owns_wrap(acc):
             return
 
+        from ...lora import VeOmniLoraModel
+
         modules = self.modules_dict
         # Cache readers stay on meta and must not go through the composed
         # materialisation path: ``skip_hf_weight_load`` still calls ``to_empty``.
@@ -695,15 +697,19 @@ class OmniModel(PreTrainedModel):
         wrap_units = _scoped_no_split_modules(modules_to_wrap)
         self._no_split_modules = wrap_units
 
+        is_peft_by_module = {
+            name: isinstance(mod.runtime_model, VeOmniLoraModel) for name, mod in modules_to_wrap.items()
+        }
         kwargs: dict[str, Any] = {
             "cpu_load_param_name": None,
             "module_skip_hf_weight_load": {name: mod.skip_hf_weight_load for name, mod in modules_to_wrap.items()},
-            "module_is_peft_model": {name: bool(mod.args.lora_config) for name, mod in modules_to_wrap.items()},
+            "module_is_peft_model": is_peft_by_module,
             "module_adapter_path": {
-                name: (mod.args.lora_config or {}).get("lora_adapter") for name, mod in modules_to_wrap.items()
+                name: (mod.args.lora_config or {}).get("lora_adapter") if is_peft_by_module[name] else None
+                for name, mod in modules_to_wrap.items()
             },
         }
-        if any(kwargs["module_is_peft_model"].values()):
+        if any(is_peft_by_module.values()):
             kwargs["is_peft_model"] = True
 
         from ...distributed.torch_compile import CompileConfig
@@ -723,40 +729,49 @@ class OmniModel(PreTrainedModel):
             + (f"; leaving cache reader(s) on meta: {list(cache_readers)}" if cache_readers else "")
             + "."
         )
-        # ``OmniTrainer._setup`` registered ``base`` from the same top-level accelerator.
-        with use_parallel_state("base"):
-            wrapped = build_parallelize_model(
-                self,
-                init_device=acc.init_device,
-                # A composed wrap always applies FSDP2 to the parent; the
-                # per-module plan is inside it, so `extra_parallel_only` cannot be
-                # used here (`_validate_composed_wrap` refuses that pairing).
-                extra_parallel_only=False,
-                weights_path=weights_path,
-                should_skip_hf_weight_load=False,
-                enable_reshard_after_forward=acc.fsdp_config.reshard_after_forward,
-                mixed_precision=acc.fsdp_config.mixed_precision,
-                enable_gradient_checkpointing=False,
-                basic_modules=wrap_units,
-                enable_reentrant=acc.gradient_checkpointing.enable_reentrant,
-                early_stop=acc.gradient_checkpointing.early_stop,
-                enable_forward_prefetch=acc.fsdp_config.forward_prefetch,
-                enable_fsdp_offload=acc.fsdp_config.offload,
-                fsdp_offload_pin_memory=acc.fsdp_config.offload_pin_memory,
-                broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
-                extra_parallel_stream_load=args.extra_parallel_stream_load,
-                max_load_broadcast_size=acc.fsdp_config.max_load_broadcast_size,
-                muon_expert_zero_comm=muon_expert_zero_comm,
-                expert_weight_fp8_all_gather=acc.fsdp_config.expert_weight_fp8_all_gather,
-                expert_fsdp_shard_dim=acc.fsdp_config.expert_fsdp_shard_dim,
-                compile_config=compile_config,
-                **kwargs,
-            )
-            if wrapped is not self:
-                object.__setattr__(self, "_engine", wrapped)
-
-        for name, module in cache_readers.items():
-            self.add_module(name, module)
+        # Temporarily expose any child wrapper (e.g. ``VeOmniLoraModel``) on
+        # ``self._modules`` so ``_materialize_and_load_weights`` sees its
+        # ``base_model.model.*`` key layout and ``fully_shard`` traverses it.
+        swapped_children = {name: mod for name, mod in modules_to_wrap.items() if mod._engine is not None}
+        for name, mod in swapped_children.items():
+            self._modules[name] = mod._engine
+        try:
+            # ``OmniTrainer._setup`` registered ``base`` from the same top-level accelerator.
+            with use_parallel_state("base"):
+                wrapped = build_parallelize_model(
+                    self,
+                    init_device=acc.init_device,
+                    # A composed wrap always applies FSDP2 to the parent; the
+                    # per-module plan is inside it, so `extra_parallel_only` cannot be
+                    # used here (`_validate_composed_wrap` refuses that pairing).
+                    extra_parallel_only=False,
+                    weights_path=weights_path,
+                    should_skip_hf_weight_load=False,
+                    enable_reshard_after_forward=acc.fsdp_config.reshard_after_forward,
+                    mixed_precision=acc.fsdp_config.mixed_precision,
+                    enable_gradient_checkpointing=False,
+                    basic_modules=wrap_units,
+                    enable_reentrant=acc.gradient_checkpointing.enable_reentrant,
+                    early_stop=acc.gradient_checkpointing.early_stop,
+                    enable_forward_prefetch=acc.fsdp_config.forward_prefetch,
+                    enable_fsdp_offload=acc.fsdp_config.offload,
+                    fsdp_offload_pin_memory=acc.fsdp_config.offload_pin_memory,
+                    broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
+                    extra_parallel_stream_load=args.extra_parallel_stream_load,
+                    max_load_broadcast_size=acc.fsdp_config.max_load_broadcast_size,
+                    muon_expert_zero_comm=muon_expert_zero_comm,
+                    expert_weight_fp8_all_gather=acc.fsdp_config.expert_weight_fp8_all_gather,
+                    expert_fsdp_shard_dim=acc.fsdp_config.expert_fsdp_shard_dim,
+                    compile_config=compile_config,
+                    **kwargs,
+                )
+                if wrapped is not self:
+                    object.__setattr__(self, "_engine", wrapped)
+        finally:
+            for name, mod in swapped_children.items():
+                self._modules[name] = mod
+            for name, module in cache_readers.items():
+                self.add_module(name, module)
 
         if not for_inference:
             for name, module in modules.items():
