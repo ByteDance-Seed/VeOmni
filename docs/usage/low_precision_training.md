@@ -101,9 +101,9 @@ convention for vLLM 0.34.0 next to what the training forward does, read from bot
 
 | | Training forward (`torchao` row, `dtype: fp8`) | vLLM `quantization: fp8_per_tensor` | vLLM `quantization: fp8_per_channel` |
 |---|---|---|---|
-| Weight scale | recomputed on every forward from the BF16 weight and never stored: `tensorwise` one per projection; `rowwise` one per output channel, rounded down to a power of two | one per **layer weight**, computed once at load. vLLM fuses q / k / v into one layer and gate / up into another, so a single scale spans each fused block | one per output channel, computed once at load |
+| Weight scale | recomputed on every forward from the BF16 weight and never stored: `tensorwise` one per projection; `rowwise` one per output channel, rounded down to a power of two | one per **layer weight**, computed once at load. vLLM fuses q / k / v into one layer and gate / up into another, so a single scale spans each fused block | one per output channel, computed once at load and floored at `1 / (448 · 512)` |
 | Activation scale | dynamic: per tensor (`tensorwise`) or per token (`rowwise`) | dynamic: per token where the CUTLASS FP8 kernel is available, per tensor otherwise | dynamic, per token |
-| Weight cast | `tensorwise`: `float32(W) * (448 / amax)`; `rowwise`: `float32(W) * 2^floor(log2(448 / amax))` | `W * reciprocal(amax / 448)` | `W / (amax / 448)` |
+| Weight cast | `tensorwise`: `float32(W) * (448 / amax)`; `rowwise`: `float32(W) * 2^floor(log2(448 / amax))` | `W * reciprocal(amax / 448)` | `W / max(amax / 448, 1 / (448 · 512))`, so a channel whose amax is below `1 / 512` does not reach 448 |
 | Coverage | all `q / k / v / o` and `gate / up / down`; never `lm_head` | the same projections; `lm_head` and the embedding stay BF16 | the same |
 
 For a checkpoint without a quantization config, the older vLLM name `fp8` still resolves to
@@ -125,31 +125,32 @@ How the recipes line up with the two vLLM schemes:
 The two tests `test_float8_tensorwise_weight_codes_match_rollout_per_tensor_fp8` and
 `test_float8_rowwise_weight_codes_use_power_of_two_scales` in
 [`tests/models/test_float8_training.py`](../../tests/models/test_float8_training.py) pin these
-relationships.
+relationships on the training side: each one compares the codes the training forward casts with a
+reference cast written in the test, not with vLLM itself, so a change in vLLM is not caught by them.
 
 Measured on Qwen3-0.6B and Qwen3-1.7B: pretrained weights, 64 prompts / 7,615 scored response
 tokens, one sequence per forward, BF16 KV cache, vLLM 0.34.0 (torch 2.14.0) against VeOmni on
 torch 2.11.0, on one RTX PRO 6000 Blackwell. KL is the exact full-vocabulary divergence in nats
-per token; brackets are 95% bootstrap intervals over prompts. The first table scores each path
-against the VeOmni BF16 forward (`KL(VeOmni BF16 ‖ path)`):
+per token; brackets are 95% bootstrap intervals over prompts, written with the exponent of their
+mean. The first table scores each path against the VeOmni BF16 forward (`KL(VeOmni BF16 ‖ path)`):
 
 | Path | mean KL, 0.6B | mean KL, 1.7B |
 |---|---|---|
-| VeOmni float8, `tensorwise` | 1.91e-2 [1.79, 2.05] | 2.14e-2 [1.96, 2.32] |
-| VeOmni float8, `rowwise` | 1.90e-2 [1.78, 2.01] | 1.83e-2 [1.71, 1.96] |
-| vLLM FP8, `quantization: fp8_per_tensor` | 1.76e-2 [1.65, 1.87] | 1.81e-2 [1.68, 1.97] |
-| vLLM FP8, `quantization: fp8_per_channel` | 1.72e-2 [1.62, 1.83] | 1.76e-2 [1.62, 1.91] |
-| vLLM BF16 | 1.08e-3 [1.02, 1.13] | 1.14e-3 [1.09, 1.21] |
+| VeOmni float8, `tensorwise` | 1.91e-2 [1.79e-2, 2.05e-2] | 2.14e-2 [1.96e-2, 2.32e-2] |
+| VeOmni float8, `rowwise` | 1.90e-2 [1.78e-2, 2.01e-2] | 1.83e-2 [1.71e-2, 1.96e-2] |
+| vLLM FP8, `quantization: fp8_per_tensor` | 1.76e-2 [1.65e-2, 1.87e-2] | 1.81e-2 [1.68e-2, 1.97e-2] |
+| vLLM FP8, `quantization: fp8_per_channel` | 1.72e-2 [1.62e-2, 1.83e-2] | 1.76e-2 [1.62e-2, 1.91e-2] |
+| vLLM BF16 | 1.08e-3 [1.02e-3, 1.13e-3] | 1.14e-3 [1.09e-3, 1.21e-3] |
 
 The second table pairs a training forward with a rollout forward (`KL(training ‖ rollout)`):
 
 | Training forward ‖ Rollout forward | mean KL, 0.6B | mean KL, 1.7B |
 |---|---|---|
-| VeOmni BF16 ‖ vLLM BF16 | 1.08e-3 [1.02, 1.13] | 1.14e-3 [1.09, 1.21] |
-| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 2.33e-2 [2.17, 2.50] | 2.48e-2 [2.29, 2.69] |
-| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 3.51e-2 [3.30, 3.75] | 3.87e-2 [3.56, 4.19] |
-| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 3.48e-2 [3.26, 3.74] | 3.06e-2 [2.86, 3.27] |
-| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 3.51e-2 [3.29, 3.75] | 3.42e-2 [3.20, 3.66] |
+| VeOmni BF16 ‖ vLLM BF16 | 1.08e-3 [1.02e-3, 1.13e-3] | 1.14e-3 [1.09e-3, 1.21e-3] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 2.33e-2 [2.17e-2, 2.50e-2] | 2.48e-2 [2.29e-2, 2.69e-2] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 3.51e-2 [3.30e-2, 3.75e-2] | 3.87e-2 [3.56e-2, 4.19e-2] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 3.48e-2 [3.26e-2, 3.74e-2] | 3.06e-2 [2.86e-2, 3.27e-2] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 3.51e-2 [3.29e-2, 3.75e-2] | 3.42e-2 [3.20e-2, 3.66e-2] |
 
 How many weights the two sides of a pairing cast to the same E4M3 code (layer 0, seven
 projections; the other layers use the same two casts):
@@ -182,11 +183,11 @@ scored the same way:
 
 | Training forward ‖ Rollout forward | mean \|Δlog p\| | mean KL |
 |---|---|---|
-| VeOmni BF16 ‖ vLLM BF16 | 0.030 [0.028, 0.031] | 8.52e-4 [8.17, 8.87] |
-| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 0.132 [0.126, 0.138] | 1.65e-2 [1.53, 1.77] |
-| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 0.152 [0.145, 0.160] | 2.20e-2 [2.06, 2.36] |
-| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 0.157 [0.148, 0.165] | 2.21e-2 [2.06, 2.37] |
-| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 0.158 [0.150, 0.164] | 2.29e-2 [2.13, 2.45] |
+| VeOmni BF16 ‖ vLLM BF16 | 0.030 [0.028, 0.031] | 8.52e-4 [8.17e-4, 8.87e-4] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 0.132 [0.126, 0.138] | 1.65e-2 [1.53e-2, 1.77e-2] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 0.152 [0.145, 0.160] | 2.20e-2 [2.06e-2, 2.36e-2] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 0.157 [0.148, 0.165] | 2.21e-2 [2.06e-2, 2.37e-2] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 0.158 [0.150, 0.164] | 2.29e-2 [2.13e-2, 2.45e-2] |
 
 The other three pairings stay close together at 2.2e-2 to 2.3e-2. On this checkpoint every float8
 KL is lower than on the pretrained weights (the single float8 paths score 1.09e-2 to 1.28e-2 against
