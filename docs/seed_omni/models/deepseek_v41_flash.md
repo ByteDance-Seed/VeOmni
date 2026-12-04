@@ -175,6 +175,13 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
 - **Muon optimizer**: `deepseek_v41_llm` and `deepseek_v41_mtp` default to
   `optimizer.type: muon` with `muon_expert_zero_comm: true` and per-head
   splitting on `self_attn.wq_b` / `indexer.wq_b`.
+- **DSpark gradient isolation (`detach_backbone`)**: `deepseek_v41_mtp` defaults
+  to `detach_backbone: true` (matching DeepSeek-V4.1-Flash §2.4.3 post-training),
+  which detaches `draft_hiddens`, `inputs_embeds`, and the shared `lm_head`
+  weight inside DSpark CE so `mtp_loss` trains only `deepseek_v41_mtp` without
+  propagating gradients into the backbone, vision encoder, embeddings, or
+  `lm_head`. Set `detach_backbone: false` on `deepseek_v41_mtp` to enable joint
+  gradient propagation.
 - **Training-only scope**: This SeedOmni integration covers multimodal training
   (image, video, and text SFT) and checkpoint load/export; no generation graph is
   shipped yet.
