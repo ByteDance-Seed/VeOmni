@@ -291,9 +291,6 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
     assert float(meta_vis.image_newline.detach().abs().max()) == 0.0
 
     # 3-module forward + backward (with & without images -> dummy anchor path)
-    from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import accelerated as llada_te_acc
-
-    monkeypatch.setattr(llada_te_acc, "dllm_mean_global_loss", lambda loss, n, **_kw: loss / max(n, 1))
     vision = LladaVVisionAccelerated(vis_cfg)
     text_enc = LladaTextEncoderAccelerated(
         LladaTextEncoderConfig(
@@ -350,7 +347,6 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
     )
     conv = [[prefix, img_item, suffix]] if with_image else [[prefix, suffix]]
 
-    text_enc.on_micro_batches_ready([{"conversation_list": conv}])
     vis_post = vision.forward_post(**vision(**vision.forward_pre(conversation_list=conv)))
     enc_post = text_enc.encode_post(**text_enc.encode(**text_enc.encode_pre(conversation_list=conv)))
     batch = {"conversation_list": conv, **vis_post, **enc_post}

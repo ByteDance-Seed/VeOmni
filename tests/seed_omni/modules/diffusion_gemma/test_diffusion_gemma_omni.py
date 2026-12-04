@@ -45,7 +45,6 @@ from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated im
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.accelerated import accelerated as te_mod
 from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import DiffusionGemmaCollator
 from veomni.models.seed_omni.modules.diffusion_gemma.vision import DiffusionGemmaVision
-from veomni.models.seed_omni.modules.diffusion_gemma.vision.accelerated import DiffusionGemmaVisionAccelerated
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.hf_layout import (
     OMNI_HF_LAYOUT_REGISTRY,
@@ -227,28 +226,18 @@ def test_diffusion_gemma_hf_layout_direct_load_and_export_roundtrip(
     assert torch.allclose(exported_sd["model.decoder.norm.weight"], llm.decoder.norm.weight)
 
 
-def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw(monkeypatch):
-    assert DiffusionGemmaTextEncoderAccelerated.loss_is_step_mean is True
-    assert DiffusionGemmaLlmAccelerated.emits_loss is False
-    assert DiffusionGemmaVisionAccelerated.emits_loss is False
+def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw():
     assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "encode") == "encode_pre"
     assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "soft_embed") == "soft_embed_pre"
     assert hook_name(DiffusionGemmaTextEncoderAccelerated, "_omni_pre_context", "decode") == "decode_pre"
     assert hook_name(DiffusionGemmaLlmAccelerated, "_omni_pre_context", "self_cond") == "self_cond_pre"
 
-    keys = []
     module = te_mod.TrainingMixin()
     module.training = True
     module.config = SimpleNamespace(
         canvas_batching="flat_seq_pack", canvas_length=4, pad_token_id=0, self_conditioning_prob=0.5
     )
     module.get_input_embeddings = lambda: SimpleNamespace(weight=torch.zeros(1))
-    monkeypatch.setattr(
-        te_mod,
-        "_self_conditioning_generator",
-        lambda *, seed, global_step, micro_step: keys.append((seed, global_step, micro_step))
-        or torch.Generator().manual_seed(0),
-    )
     feat = {
         "input_ids": torch.arange(3),
         "encoder_prompt_mask": torch.ones(3, dtype=torch.bool),
@@ -258,15 +247,12 @@ def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw(monkeypatch):
         "decoder_context_mask": torch.ones(1, 3, dtype=torch.bool),
     }
     item = ConversationItem(type="text", value=feat, role="assistant", meta={})
-    module.on_step_context(seed=42, global_step=7)
+    torch.manual_seed(42)
     module.encode_pre(conversation_list=[[item]])
-    assert module.encode_post()["self_conditioning_active"] is True
-    module.encode_pre(conversation_list=[[item]])
-    module.on_step_context(seed=42, global_step=8)
-    module.encode_pre(conversation_list=[[item]])
-    assert keys == [(42, 7, 0), (42, 7, 1), (42, 8, 0)]
-
-    assert te_mod.TrainingMixin._micro_batch_sample_count({"conversation_list": [[item]]}) == 1
+    out = module.encode_post()
+    assert out["self_conditioning_active"] is True
+    assert out["self_conditioning_mask"].shape == (1,)
+    assert module._micro_batch_num_samples == 1
 
 
 @pytest.mark.parametrize("canvas_batching", ["serial", "flat_batch", "flat_seq_pack"])

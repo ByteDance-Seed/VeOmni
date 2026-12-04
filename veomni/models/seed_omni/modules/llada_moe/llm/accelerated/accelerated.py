@@ -31,8 +31,6 @@ from ..modeling import LladaMoeLlm
 class TrainingMixin(TrainingModuleMixin):
     """Forward packed backbone inputs and declare the ``ep`` sharding plan."""
 
-    emits_loss: bool = False
-
     @pre_forward("forward")
     def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}

@@ -101,7 +101,6 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
 # directory or file path must contain keyword "nccl"
 NCCL_KEYWORD_CHECK_WHITELIST = [
     "veomni/utils/device.py",
-    "tests/trainer/test_process_group_timeout.py",
     "tests/optim/test_adafactor_fsdp2.py",
 ]
 

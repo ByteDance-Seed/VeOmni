@@ -38,14 +38,12 @@ veomni/
 │   │                   (build, freeze/LoRA, parallelize, optimizer,
 │   │                   lr-scheduler, grad clip, its own ParallelState)
 │   ├── checkpoint/     Weight I/O, tensor conversion, and ModelCheckpointManager
-│   ├── transformers/   Model classes/configs with instance-local VeomniOp handles.
-│   │                   `diffusion_gemma` and `llada*` are vendored modeling,
-│   │                   not patchgen `generated/` trees.
+│   ├── transformers/   Model classes/configs with instance-local VeomniOp handles
 │   ├── diffusers/      Diffusion model families
 │   ├── seed_omni/      SeedOmni V2 composed model: config/modeling/processing,
 │   │                   train/generation graphs, and per-module bases
 │   ├── utils/          Modeling-side attention helpers and non-VeomniOp MoE fallbacks
-│   └── loss_utils/     Model-facing CE, load-balancing, dLLM, and chunked-loss policy
+│   └── loss_utils/     Model-facing CE, load-balancing, and chunked-loss policy
 ├── optim/              Optimizer and LR scheduler construction
 │   ├── optimizer.py    build_optimizer() factory + MultiOptimizer wrapper.
 │   │                   For optimizer.type=="muon" splits params Muon vs AdamW

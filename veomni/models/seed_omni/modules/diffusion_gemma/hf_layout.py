@@ -110,7 +110,14 @@ def _build_llm_config(hf: Any) -> DiffusionGemmaLlmConfig:
     return DiffusionGemmaLlmConfig(backbone_config=cfg_dict, **kwargs)
 
 
-DIFFUSION_GEMMA_HF_LAYOUT = OmniHFLayout(
+class _DiffusionGemmaOmniHFLayout(OmniHFLayout):
+    def extract_module_save_state(self, module_name: str, model: Any, parallel_state: Any = None) -> Any:
+        if next(model.parameters(), None) is None and next(model.buffers(), None) is None:
+            return {}
+        return super().extract_module_save_state(module_name, model, parallel_state=parallel_state)
+
+
+DIFFUSION_GEMMA_HF_LAYOUT = _DiffusionGemmaOmniHFLayout(
     modules={
         "diffusion_gemma_vision": OmniHFModuleLayout(
             key_prefixes=(

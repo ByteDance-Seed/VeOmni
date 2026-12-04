@@ -48,13 +48,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.utils.generic import maybe_autocast
 
 from ......distributed.parallel_state import get_parallel_state
-from ......distributed.sequence_parallel.loss import SumOverShards
 from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
-from ......ops.kernels.moe_experts.standard.activation_gate import refuse_fused_moe_on_unsupported_activation
 from ......utils import logging
 from ......utils.constants import IGNORE_INDEX
 from ......utils.device import get_torch_device
+from ...llada.text_encoder.loss_utils import SumOverShards
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DiffusionGemmaConfig, DiffusionGemmaLlmConfig, DiffusionGemmaTextConfig
 
@@ -901,8 +900,6 @@ class DiffusionGemmaTextExperts(nn.Module):
         self.act_fn = ACT2FN[config.hidden_activation]
         moe_impl = getattr(getattr(config, "ops_config", None), "moe_implementation", None) or "eager"
         self.veomni_moe = VeomniOp("moe_experts", "standard", moe_impl)
-        if self.veomni_moe.impl != "eager":
-            refuse_fused_moe_on_unsupported_activation(config, self.veomni_moe.impl)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor

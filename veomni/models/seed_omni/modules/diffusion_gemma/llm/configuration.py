@@ -24,9 +24,6 @@ from transformers.configuration_utils import PreTrainedConfig
 from transformers.models.auto import CONFIG_MAPPING, AutoConfig
 from transformers.utils import logging
 
-from ......ops.kernels.moe_experts.standard.activation_gate import (
-    refuse_fused_moe_on_unsupported_activation,
-)
 from .....configuration_base import VeOmniPretrainedConfig
 from ...module_configuration_base import OmniModuleConfig
 
@@ -127,17 +124,6 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
 
     def convert_rope_params_to_dict(self, **kwargs):
         return kwargs
-
-    def _validate_build_prerequisites(self) -> None:
-        ops_config = getattr(self, "ops_config", None)
-        if ops_config is None:
-            return
-        moe_impl = getattr(ops_config, "moe_implementation", "eager")
-        if moe_impl is None or moe_impl == "eager":
-            return
-        refuse_fused_moe_on_unsupported_activation(self, moe_impl)
-
-    validate_build_prerequisites = _validate_build_prerequisites
 
     @property
     def _attn_implementation(self) -> str | None:

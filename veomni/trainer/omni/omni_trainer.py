@@ -71,20 +71,20 @@ from ...distributed.offloading import build_activation_offloading_context
 from ...distributed.parallel_state import clear_parallel_state, init_parallel_state_from_config, use_parallel_state
 from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
-from ...models.seed_omni.accelerated.utils.dispatch import unwrap_module_chain
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.offline_cache import SeedOmniOfflineCacheWriter
 from ...ops.batch_invariant import set_batch_invariant_mode
 from ...utils import helper, logging
 from ...utils.device import (
     get_device_type,
+    get_dist_comm_backend,
     get_torch_device,
     is_nccl_backend,
     synchronize,
 )
 from ...utils.loss_utils import OmniLossAccumulator, scale_omni_micro_batch_loss
 from ...utils.omni_helper import OmniEnvironMeter
-from ..base import VeOmniIter, _init_process_group
+from ..base import VeOmniIter
 from ..callbacks import (
     CheckpointCallback,
     EvaluateCallback,
@@ -228,7 +228,8 @@ class OmniTrainer:
         get_torch_device().set_device(device_str)
         device = torch.device(device_str)
 
-        _init_process_group()
+        if not dist.is_initialized():
+            dist.init_process_group(backend=get_dist_comm_backend())
 
         logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
 
@@ -481,14 +482,6 @@ class OmniTrainer:
     def on_epoch_begin(self):
         self._run_callbacks("epoch_begin")
 
-    def _notify_modules_of_epoch(self, epoch: int) -> None:
-        """Notify every live module that a new training epoch has begun."""
-        for module_runtime in self.model.module_runtimes.values():
-            module = unwrap_module_chain(module_runtime.model)
-            hook = getattr(module, "on_epoch_begin", None)
-            if callable(hook):
-                hook(epoch)
-
     def on_epoch_end(self):
         self._run_callbacks("epoch_end")
 
@@ -516,11 +509,7 @@ class OmniTrainer:
 
         ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
         Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
-        :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`, except when every
-        loss-emitting module in the graph declares ``TrainingModuleMixin.loss_is_step_mean``
-        (e.g. dLLM modules that normalize by the global sample count of the whole
-        accumulation window), in which case the division by ``num_micro_steps`` is skipped
-        and a graph mixing both conventions raises ``RuntimeError``.
+        :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`.
         """
         micro_batch = self.preforward(micro_batch)
 
@@ -534,17 +523,14 @@ class OmniTrainer:
         del result
         micro_batch.clear()
 
-        if self._graph_loss_is_step_mean():
-            scaled_loss, token_counts = total_loss, None
-        else:
-            scaled_loss, token_counts = scale_omni_micro_batch_loss(
-                total_loss,
-                loss_dict,
-                loss_tokens,
-                loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
-                num_micro_steps=num_micro_steps,
-                window_loss_tokens=window_loss_tokens,
-            )
+        scaled_loss, token_counts = scale_omni_micro_batch_loss(
+            total_loss,
+            loss_dict,
+            loss_tokens,
+            loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
+            num_micro_steps=num_micro_steps,
+            window_loss_tokens=window_loss_tokens,
+        )
 
         # Backward: separate offload hook stack (may differ from forward when GC is on).
         with self.model_bwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
@@ -565,43 +551,6 @@ class OmniTrainer:
                     seen.add(pid)
                     param.grad.mul_(scale)
 
-    def _graph_loss_is_step_mean(self) -> bool:
-        """Whether every module in the graph already emits the step's mean loss.
-
-        ``TrainingModuleMixin.loss_is_step_mean`` is a per-module claim, but the
-        backward runs once over the summed loss, so only a graph-wide answer is
-        actionable. A mixed graph gets ``RuntimeError`` instead of an arbitrary
-        choice: scaling the sum would be wrong for whichever convention did not
-        win, and the error names the modules so the fix is obvious.
-        """
-        declared: dict[str, bool] = {}
-        for name, module_runtime in self.model.module_runtimes.items():
-            module = unwrap_module_chain(module_runtime.model)
-            # A module that emits no `_loss` has no convention to agree on. The
-            # vision tower is one: it feeds rows to a sibling and returns nothing
-            # the executor scores, so counting its default `False` would report a
-            # mixed graph for every two-node multimodal family.
-            if not getattr(module, "emits_loss", True):
-                continue
-            flag = getattr(module, "loss_is_step_mean", None)
-            if flag is not None:
-                declared[name] = bool(flag)
-        if not declared:
-            return False
-        if all(declared.values()):
-            return True
-        if not any(declared.values()):
-            return False
-        step_mean = sorted(name for name, flag in declared.items() if flag)
-        per_micro = sorted(name for name, flag in declared.items() if not flag)
-        raise RuntimeError(
-            "OmniTrainer.forward_backward_step: the training graph mixes loss conventions. "
-            f"Modules already emitting the step's mean: {step_mean}; modules emitting a "
-            f"per-micro-batch mean: {per_micro}. The graph's losses are summed into one tensor "
-            "before the backward, so a single scale cannot serve both. Make every module agree on "
-            "`TrainingModuleMixin.loss_is_step_mean`."
-        )
-
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Keep every module's params gathered across the grad-accumulation window."""
         cascade_module_reshard(self.model.module_runtimes, micro_step, num_micro_steps)
@@ -616,35 +565,6 @@ class OmniTrainer:
         if self.args.train.sync_each_train_step:
             synchronize()
 
-    def _notify_modules_of_step(self, micro_batches: List[Dict[str, Any]]) -> None:
-        """Tell every live module which micro-batches make up this optimizer step.
-
-        Modules whose loss is normalized per step rather than per micro-batch need
-        the whole accumulation window: ``dllm_mean_global_loss`` divides by a sample
-        count taken over all of it, and a dLLM module in this graph reads that
-        contract through ``on_micro_batches_ready``.
-
-        Runs before the loop so ``pre_forward`` of the first micro-batch can rely
-        on the count already being set.
-        """
-        for module_runtime in self.model.module_runtimes.values():
-            # DDP / LoRA wrap the module, so the hook lives on the object below
-            # the wrapper chain rather than on `module_runtime.model` itself.
-            module = unwrap_module_chain(module_runtime.model)
-            hook = getattr(module, "on_micro_batches_ready", None)
-            if hook is not None:
-                hook(micro_batches)
-            # Where this step sits, for a module whose forward draws per micro-batch.
-            # Same object and same moment: the micro-batch counter has to reset before
-            # the first `pre_forward` that increments it.
-            step_context = getattr(module, "on_step_context", None)
-            if step_context is not None:
-                step_context(
-                    seed=int(self.args.train.seed),
-                    global_step=int(self.state.global_step),
-                    batch_invariant=bool(self.args.train.enable_batch_invariant_mode),
-                )
-
     def train_step(self, data_iterator: Any) -> None:
         # Fetch first: an iterator that runs dry before ``train_steps`` raises
         # here, and must not leave a step counted that never ran.
@@ -653,15 +573,9 @@ class OmniTrainer:
 
         self._reset_async_activation_offload_if_enabled()
         self.on_step_begin(micro_batches=micro_batches)
-        self._notify_modules_of_step(micro_batches)
         self.sync_before_train_step()
 
         loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
-        if self._graph_loss_is_step_mean() and loss_reduction == "token_mean":
-            raise ValueError(
-                "train.loss_reduction='token_mean' is incompatible with loss_is_step_mean=True modules; "
-                "use train.loss_reduction='sample_mean'."
-            )
         num_micro_steps = len(micro_batches)
         window_loss_tokens: Dict[str, torch.Tensor] | None = None
         if loss_reduction == "token_mean" and num_micro_steps > 1:
@@ -705,10 +619,6 @@ class OmniTrainer:
         self.state.global_step += 1
 
         self.on_step_begin(micro_batches=micro_batches)
-        # Same step context as a training step: an encode-only pass still runs the graph's
-        # `pre_forward`, and a module whose forward draws per micro-batch would otherwise
-        # read the previous step's key and keep counting across the whole encode.
-        self._notify_modules_of_step(micro_batches)
         self.sync_before_train_step()
 
         num_micro_steps = len(micro_batches)
@@ -743,7 +653,6 @@ class OmniTrainer:
             if hasattr(self.train_dataloader, "set_epoch"):
                 self.train_dataloader.set_epoch(epoch)
             self.state.epoch = epoch
-            self._notify_modules_of_epoch(epoch)
 
             self.on_epoch_begin()
 

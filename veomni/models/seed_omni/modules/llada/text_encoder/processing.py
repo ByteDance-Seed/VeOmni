@@ -328,7 +328,6 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             text_keys=overrides.pop("text_keys", "messages"),
             mask_eps=float(overrides.pop("mask_eps", 1e-3)),
             mask_seed=int(overrides.pop("mask_seed", 0)),
-            **overrides,
         )
         # Held directly so `bind_module_assets` can reach it via `MODULE_ASSET_ATTRS`.
         worker._tokenizer = tokenizer

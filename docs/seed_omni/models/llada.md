@@ -99,7 +99,7 @@ Key knobs (override on the CLI):
   varlen row (`cu_seq_lens_q` / `cu_seq_lens_k`) so bidirectional attention never
   leaks across packed samples.
 - `llada_text_encoder.decode_post` normalizes the summed masked-diffusion loss
-  by the step's global sample count (`loss_is_step_mean = True`), counting
+  per micro-batch by the micro-batch supervised sample count (`_loss_tokens = num_samples`), counting
   samples that drew zero masks so the estimator stays unbiased.
 - `llada_text_encoder` currently requires `ulysses_size: 1`.
 

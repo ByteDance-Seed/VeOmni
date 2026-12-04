@@ -16,29 +16,29 @@
 
 * ``encode_pre`` / ``encode_post``: runs :class:`DiffusionGemmaCollator`, aligns
   canvas counts across ranks when not using ``flat_seq_pack``, draws the
-  deterministic per-canvas Bernoulli ``self_conditioning_mask`` keyed on
-  ``(seed, global_step, micro_step)``, and attaches the collated tensors to the
+  per-canvas Bernoulli ``self_conditioning_mask`` from PyTorch's RNG (saved and
+  restored by ``GlobalStateCallback``), and attaches the collated tensors to the
   graph batch after embedding lookup.
 * ``soft_embed_pre``: forwards ``self_cond_hidden_states`` + batch-invariance flag.
 * ``decode_pre`` / ``decode_post``: computes Eq. 13 dual-path chunked loss and
-  normalizes by the global example count via ``dllm_mean_global_loss``
-  (``loss_is_step_mean = True``).
+  returns the per-micro-batch sample mean (with ``_loss_tokens`` carrying the
+  local supervised sample count for ``OmniTrainer``).
 """
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
 from .......distributed.parallel_state import get_parallel_state
+from .......ops.batch_invariant.patch import is_batch_invariant_mode_enabled
 from .......utils.dist_utils import all_reduce
-from .......utils.loss_utils import dllm_mean_global_loss
 from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....llada.text_encoder.loss_utils import dllm_micro_batch_mean_loss
 from ..modeling import DiffusionGemmaTextEncoder
 from ..processing import DiffusionGemmaCollator, _local_canvas_count, pad_decoder_canvases
 
@@ -70,42 +70,20 @@ def _canvas_sample_count(decoder_input_ids: torch.Tensor, canvas_length: int) ->
     return batch * (seq // canvas_length)
 
 
-def _self_conditioning_generator(*, seed: int, global_step: int, micro_step: int) -> torch.Generator:
-    digest = hashlib.blake2b(digest_size=8)
-    for value in (int(seed), int(global_step), int(micro_step)):
-        digest.update((value & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"))
-    generator = torch.Generator(device="cpu")
-    generator.manual_seed(int.from_bytes(digest.digest(), "little"))
-    return generator
-
-
 class TrainingMixin(TrainingModuleMixin):
-    """Canvas-aware collation, deterministic self-conditioning draw, and Eq. 13 loss reduction."""
-
-    micro_batches_num_samples: int = 1
-    _num_micro_batches: int = 1
-    loss_is_step_mean: bool = True
-
-    _self_conditioning_seed: int = 0
-    _self_conditioning_global_step: int = 0
-    _self_conditioning_micro_step: int = 0
-    _self_conditioning_batch_invariant: bool = False
+    """Canvas-aware collation, self-conditioning draw, and Eq. 13 per-micro-batch sample-mean loss."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._collated_meta: dict[str, Any] = {}
-
-    def on_step_context(self, *, seed: int, global_step: int, batch_invariant: bool = False) -> None:
-        self._self_conditioning_seed = int(seed)
-        self._self_conditioning_global_step = int(global_step)
-        self._self_conditioning_micro_step = 0
-        self._self_conditioning_batch_invariant = bool(batch_invariant)
+        self._micro_batch_num_samples: int = 1
 
     @pre_forward("encode")
     def encode_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
         """Collate carrier items, align canvas counts across ranks, and draw the self-conditioning mask."""
         if conversation_list is None:
             self._collated_meta = {}
+            self._micro_batch_num_samples = 1
             return {k: kwargs[k] for k in ("input_ids", "decoder_input_ids") if k in kwargs}
 
         features = []
@@ -131,7 +109,7 @@ class TrainingMixin(TrainingModuleMixin):
             sp_size=state.sp_size,
         )
         micro_batch = collator(features)
-        micro_batch.pop("num_supervised_examples", None)
+        self._micro_batch_num_samples = int(micro_batch.pop("num_supervised_examples", len(features)))
 
         device = self.get_input_embeddings().weight.device
         micro_batch = {
@@ -145,22 +123,11 @@ class TrainingMixin(TrainingModuleMixin):
         prob = float(getattr(self.config, "self_conditioning_prob", 0.0) or 0.0)
         sc_active = bool(self.training and prob > 0.0 and "decoder_input_ids" in micro_batch)
         micro_batch["self_conditioning_active"] = sc_active
-        micro_batch["self_conditioning_batch_invariant"] = self._self_conditioning_batch_invariant
+        micro_batch["self_conditioning_batch_invariant"] = is_batch_invariant_mode_enabled()
         if sc_active:
             n_samples = _canvas_sample_count(micro_batch["decoder_input_ids"], int(self.config.canvas_length))
-            condition = (
-                torch.rand(
-                    n_samples,
-                    generator=_self_conditioning_generator(
-                        seed=self._self_conditioning_seed,
-                        global_step=self._self_conditioning_global_step,
-                        micro_step=self._self_conditioning_micro_step,
-                    ),
-                )
-                < prob
-            )
-            micro_batch["self_conditioning_mask"] = condition.to(device=device)
-        self._self_conditioning_micro_step += 1
+            condition = torch.rand(n_samples, device=device) < prob
+            micro_batch["self_conditioning_mask"] = condition
 
         self._collated_meta = micro_batch
         return {
@@ -193,28 +160,12 @@ class TrainingMixin(TrainingModuleMixin):
         del kwargs
         if not isinstance(loss, torch.Tensor):
             return {}
-        return {"_loss": dllm_mean_global_loss(loss, self.micro_batches_num_samples)}
-
-    def on_micro_batches_ready(self, micro_batches: list[dict[str, Any]]) -> None:
-        self.micro_batches_num_samples = sum(self._micro_batch_sample_count(mb) for mb in micro_batches)
-        self._num_micro_batches = len(micro_batches)
-
-    @staticmethod
-    def _micro_batch_sample_count(micro_batch: dict[str, Any]) -> int:
-        """One per supervised example, regardless of how many canvases ``K`` it carries."""
-        conversation_list = micro_batch.get("conversation_list")
-        if conversation_list is None:
-            return 0
-        count = 0
-        for sample in conversation_list:
-            for item in sample:
-                value = getattr(item, "value", None)
-                if not isinstance(value, dict) or "loss_weight" not in value:
-                    continue
-                if float(value["loss_weight"].sum()) > 0:
-                    count += 1
-                break
-        return count
+        num_samples = self._micro_batch_num_samples
+        mean_loss = dllm_micro_batch_mean_loss(loss, num_samples)
+        return {
+            "_loss": mean_loss,
+            "_loss_tokens": torch.tensor(num_samples, dtype=torch.long, device=mean_loss.device),
+        }
 
 
 class VeOmniMixin(BaseMixin, TrainingMixin, InferenceModuleMixin):

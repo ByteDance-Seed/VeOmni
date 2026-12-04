@@ -420,8 +420,6 @@ class OmniHFLayout:
         from ....checkpoint.dcp_checkpointer import ModelState
 
         del module_name
-        if next(model.parameters(), None) is None and next(model.buffers(), None) is None:
-            return {}
         return ModelState(model, parallel_state=parallel_state).state_dict()
 
     def build_fqn_to_index_mapping(self, weight_files: Mapping[str, str]) -> dict[str, int]:
@@ -803,23 +801,12 @@ def load_module_from_hf_source(
             f"Loading '{module_name}' from a HuggingFace checkpoint cannot offload to disk: {device_map}."
         )
     if len(devices) == 1:
-        target_device = devices.pop()
-        if not source.layout.modules[module_name].key_prefixes:
-            from ....distributed.torch_parallelize import _to_empty_preserving_nonpersistent_buffers
-
-            _to_empty_preserving_nonpersistent_buffers(model, target_device)
-            return model
-        load_model_weights(model, source.weights_path, init_device=target_device)
+        load_model_weights(model, source.weights_path, init_device=devices.pop())
         return model
 
     from accelerate import dispatch_model
 
-    if not source.layout.modules[module_name].key_prefixes:
-        from ....distributed.torch_parallelize import _to_empty_preserving_nonpersistent_buffers
-
-        _to_empty_preserving_nonpersistent_buffers(model, "cpu")
-    else:
-        load_model_weights(model, source.weights_path, init_device="cpu")
+    load_model_weights(model, source.weights_path, init_device="cpu")
     dispatch_model(
         model,
         device_map=device_map,

@@ -181,7 +181,6 @@ def _run_alignment_matrix(
                 all_conv = [
                     [ConversationItem(type="text", value={k: v.clone() for k, v in s.items()})] for s in samples
                 ]
-                ref_te.on_micro_batches_ready([{"conversation_list": all_conv}])
                 ref_loss = ref_omni.forward({"conversation_list": all_conv}, node_runner=TrainNodeRunner())["loss"]
                 ref_loss.backward()
                 ref_grads = _collect_dict(ref_te, ref_llm, grads=True)
@@ -199,7 +198,6 @@ def _run_alignment_matrix(
 
                 omni = _make_omni(te, llm)
                 local_conv = [[ConversationItem(type="text", value={k: v.clone() for k, v in samples[rank].items()})]]
-                te.on_micro_batches_ready([{"conversation_list": local_conv}])
                 loss = omni.forward({"conversation_list": local_conv}, node_runner=TrainNodeRunner())["loss"]
                 loss.backward()
 

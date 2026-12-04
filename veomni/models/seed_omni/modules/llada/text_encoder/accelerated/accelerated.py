@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Training hooks for :class:`LladaTextEncoder` (packing + per-step dLLM loss reduction)."""
+"""Training hooks for :class:`LladaTextEncoder` (packing + per-micro-batch dLLM sample-mean loss)."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ import torch
 
 from .......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from .......distributed.parallel_state import get_parallel_state
-from .......utils.loss_utils import count_supervised_samples, dllm_mean_global_loss
 from .....mixins.base_mixin import BaseMixin
 from .....mixins.inference_module_mixin import InferenceModuleMixin
 from .....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ..loss_utils import count_supervised_samples, dllm_micro_batch_mean_loss
 from ..modeling import LladaTextEncoder
 
 
@@ -39,20 +39,12 @@ class TrainingMixin(TrainingModuleMixin):
     also publishes packed text tensors for pure-text backbones.
     """
 
-    #: Samples in this optimizer step, summed over every micro-batch by
-    #: :meth:`on_micro_batches_ready`.
-    micro_batches_num_samples: int = 1
-    _num_micro_batches: int = 1
-
-    #: ``dllm_mean_global_loss`` divides by the step's global sample count, so the
-    #: loss leaving ``decode`` is already the step mean.
-    loss_is_step_mean: bool = True
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._packed_meta: dict[str, Any] = {}
         self._text_item_spans: list[tuple[Any, int]] = []
         self._pending_aux: tuple[torch.Tensor | None, float] = (None, 0.0)
+        self._micro_batch_num_samples: int = 1
 
     @pre_forward("encode")
     def encode_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
@@ -68,9 +60,11 @@ class TrainingMixin(TrainingModuleMixin):
         if conversation_list is None:
             self._packed_meta = {}
             self._text_item_spans = []
+            self._micro_batch_num_samples = 1
             return {}
 
         device = self.embed_tokens.weight.device
+        self._micro_batch_num_samples = self._count_conversation_samples(conversation_list)
 
         input_ids: list[torch.Tensor] = []
         attention_mask: list[torch.Tensor] = []
@@ -153,26 +147,23 @@ class TrainingMixin(TrainingModuleMixin):
 
     @post_forward("decode")
     def decode_post(self, loss: torch.Tensor | None = None, **kwargs: Any) -> dict[str, Any]:
-        """Normalize the local masked-CE sum by the step's global sample count and add any MoE aux loss."""
+        """Return per-micro-batch sample-mean masked CE (plus any MoE aux loss)."""
         del kwargs
         aux_loss, aux_coef = self._pending_aux
         self._pending_aux = (None, 0.0)
         if not isinstance(loss, torch.Tensor):
             return {}
-        loss = dllm_mean_global_loss(loss, self.micro_batches_num_samples)
+        num_samples = self._micro_batch_num_samples
+        loss = dllm_micro_batch_mean_loss(loss, num_samples)
         if isinstance(aux_loss, torch.Tensor):
-            loss = loss + aux_coef * aux_loss.to(loss.device) / max(self._num_micro_batches, 1)
-        return {"_loss": loss}
-
-    def on_micro_batches_ready(self, micro_batches: list[dict[str, Any]]) -> None:
-        self.micro_batches_num_samples = sum(self._micro_batch_sample_count(mb) for mb in micro_batches)
-        self._num_micro_batches = len(micro_batches)
+            loss = loss + aux_coef * aux_loss.to(loss.device)
+        return {
+            "_loss": loss,
+            "_loss_tokens": torch.tensor(num_samples, dtype=torch.long, device=loss.device),
+        }
 
     @staticmethod
-    def _micro_batch_sample_count(micro_batch: dict[str, Any]) -> int:
-        conversation_list = micro_batch.get("conversation_list")
-        if conversation_list is None:
-            return 0
+    def _count_conversation_samples(conversation_list: list[Any]) -> int:
         count = 0
         for sample in conversation_list:
             text_values = [

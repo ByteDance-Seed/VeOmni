@@ -38,8 +38,6 @@ _BACKBONE_KEYS = (
 class TrainingMixin(TrainingModuleMixin):
     """Forward only the packed backbone inputs; ``llada_text_encoder.decode`` emits ``_loss``."""
 
-    emits_loss: bool = False
-
     @pre_forward("forward")
     def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}

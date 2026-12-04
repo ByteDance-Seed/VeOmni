@@ -32,8 +32,8 @@ from torch.func import grad_and_value, vmap
 from ......distributed.parallel_state import get_parallel_state
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......utils.constants import IGNORE_INDEX
-from .....loss_utils.dllm import dllm_masked_cross_entropy
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
+from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import _packs_samples, encoder_segments, sharded_ar_slice, sum_over_shards
 from .configuration import DiffusionGemmaTextEncoderConfig

@@ -35,7 +35,6 @@ from abc import ABC
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict
-from datetime import timedelta
 from typing import Any, Callable, Dict, List
 
 import torch
@@ -88,26 +87,6 @@ from .callbacks import (
 
 
 logger = logging.get_logger(__name__)
-
-
-def _init_process_group() -> None:
-    if dist.is_initialized():
-        return
-
-    backend = get_dist_comm_backend()
-    kwargs: dict[str, Any] = {"backend": backend}
-    timeout_seconds = os.getenv("NCCL_TIMEOUT")
-    if is_nccl_backend(backend) and timeout_seconds is not None:
-        try:
-            timeout_value = int(timeout_seconds)
-        except ValueError as error:
-            raise ValueError(f"NCCL_TIMEOUT must be a positive integer, got {timeout_seconds!r}") from error
-        if timeout_value <= 0:
-            raise ValueError(f"NCCL_TIMEOUT must be a positive integer, got {timeout_seconds!r}")
-        kwargs["timeout"] = timedelta(seconds=timeout_value)
-
-    logger.info(f"Process group timeout: {kwargs.get('timeout', 'backend default')}")
-    dist.init_process_group(**kwargs)
 
 
 class BackgroundPrefetcher:
@@ -371,7 +350,8 @@ class BaseTrainer(Stateful, ABC):
         device = torch.device(device_str)
 
         # Initialize distributed process group
-        _init_process_group()
+        if not dist.is_initialized():
+            dist.init_process_group(backend=get_dist_comm_backend())
 
         logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
 

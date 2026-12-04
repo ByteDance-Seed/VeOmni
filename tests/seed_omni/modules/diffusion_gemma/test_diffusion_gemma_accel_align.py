@@ -304,11 +304,9 @@ def _run_alignment_matrix(
                     if "pixel_values" in s_copy:
                         s_copy["pixel_values"] = s_copy["pixel_values"].to(dtype=dtype)
                     micro_batches.append({"conversation_list": [[ConversationItem(type="text", value=s_copy)]]})
-                ref_te.on_step_context(seed=7, global_step=1)
-                ref_te.on_micro_batches_ready(micro_batches)
                 ref_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
                 for mb in micro_batches:
-                    l_mb = ref_omni.forward(mb, node_runner=TrainNodeRunner())["loss"]
+                    l_mb = ref_omni.forward(mb, node_runner=TrainNodeRunner())["loss"] / len(micro_batches)
                     l_mb.backward()
                     ref_loss = ref_loss + l_mb.detach().float()
                 ref_grads = _collect_dict(ref_vis, ref_te, ref_llm, grads=True)
@@ -340,8 +338,6 @@ def _run_alignment_matrix(
                 if "pixel_values" in local_sample:
                     local_sample["pixel_values"] = local_sample["pixel_values"].to(dtype=dtype)
                 local_conv = [[ConversationItem(type="text", value=local_sample)]]
-                te.on_step_context(seed=7, global_step=1)
-                te.on_micro_batches_ready([{"conversation_list": local_conv}])
                 loss = omni.forward({"conversation_list": local_conv}, node_runner=TrainNodeRunner())["loss"]
                 loss.backward()
 

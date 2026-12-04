@@ -24,12 +24,7 @@ import torch
 from veomni.utils.constants import IGNORE_INDEX
 
 from ....utils.conversation import ConversationItem
-from ...llada.text_encoder.processing import (
-    DllmCorruptionEpoch,
-    apply_dllm_masking,
-    dllm_noise_generator,
-    dllm_sample_key,
-)
+from ...llada.text_encoder.processing import apply_dllm_masking
 
 
 _ROLE_MAP = {"system": "SYSTEM", "user": "HUMAN", "assistant": "ASSISTANT", "tool": "OBSERVATION"}
@@ -139,8 +134,7 @@ def prepare_llada2_uni_sample_training(
     config: Any,
     markers: LladaUniChatMarkers,
     device: torch.device,
-    mask_seed: int = 0,
-    mask_epoch: int | DllmCorruptionEpoch = 0,
+    generator: torch.Generator | None = None,
 ) -> None:
     """Apply GlmImage chat template, splice VQ image spans, merge into one sequence, and apply dLLM masking."""
     parts = apply_lladauni_chat_template(sample, markers)
@@ -177,7 +171,6 @@ def prepare_llada2_uni_sample_training(
         labels = torch.cat(label_chunks, dim=0)
 
     ids_cpu = ids.cpu()
-    generator = dllm_noise_generator(dllm_sample_key(mask_seed, mask_epoch, ids_cpu), 0)
     corrupted_ids, masked_labels, loss_weight = apply_dllm_masking(
         ids_cpu,
         labels.cpu(),
@@ -203,7 +196,6 @@ def prepare_llada2_uni_sample_training(
 
 __all__ = [
     "_OMNI_TOKENIZED",
-    "DllmCorruptionEpoch",
     "LladaUniChatMarkers",
     "apply_lladauni_chat_template",
     "build_image_segment_ids",

@@ -75,6 +75,13 @@ class DiffusionGemmaVision(PretrainedOmniModule):
         if getattr(self.config, "freeze", False):
             self.requires_grad_(False)
 
+    def save_pretrained(
+        self, save_directory: Any, *args: Any, save_module_weights: bool = True, **kwargs: Any
+    ) -> None:
+        if not any(True for _ in self.parameters()):
+            save_module_weights = False
+        super().save_pretrained(save_directory, *args, save_module_weights=save_module_weights, **kwargs)
+
     def get_image_features(
         self,
         pixel_values: torch.FloatTensor,

@@ -41,8 +41,6 @@ from ..modeling import LladaVLlm
 class TrainingMixin(TrainingModuleMixin):
     """Merge text and vision embeddings in conversation order for :class:`LladaVLlm`."""
 
-    emits_loss: bool = False
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._merged_targets: dict[str, torch.Tensor] = {}

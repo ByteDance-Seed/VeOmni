@@ -142,15 +142,6 @@ class LladaVVision(PretrainedOmniModule):
         if newline is not None:
             newline.data.zero_()
 
-    def _validate_checkpoint_missing_parameters(self, missing: set[str]) -> None:
-        # `image_newline` lives directly on `LladaVVision`, so the loader's fallback
-        # cannot re-initialize it in isolation (and missing projector/tower weights
-        # would silently overwrite loaded sibling parameters). Match
-        # `LLaDAVForConditionalGeneration` by failing loudly on missing weights.
-        non_lora = sorted(k for k in missing if "lora_" not in k)
-        if non_lora:
-            raise ValueError(f"The checkpoint lacks {non_lora[:8]}. Expected a complete LLaDA-V vision checkpoint.")
-
     def encode(self, pixel_values: torch.Tensor) -> dict[str, torch.Tensor]:
         """``[num_images, 3, H, W]`` pixels to the backbone's ``[rows, hidden]``.
 

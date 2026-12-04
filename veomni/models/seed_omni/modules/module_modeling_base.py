@@ -22,49 +22,6 @@ from typing import Any
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 
-#: HF ``from_pretrained`` load options that are *not* module config fields.
-#:
-#: ``PretrainedOmniModule.from_pretrained`` forwards its ``**kwargs`` to
-#: ``bind_module_assets`` as ``config_overrides`` so a launcher's ``model_config``
-#: reaches the CPU preprocessor. But the same ``**kwargs`` also carries what the
-#: caller told HF (``torch_dtype`` / ``device_map`` / …), and a preprocessor builds
-#: its worker by splatting those overrides into the constructor — so an unknown key
-#: is a ``TypeError``. Training swallows it as a ``warning_once`` and silently loses
-#: the module's tokenizer; inference raises. Filtering at the one place that builds
-#: ``config_overrides`` keeps both honest, and it replaces the per-family
-#: ``del kwargs`` each new preprocessor would otherwise have to remember.
-_HF_LOAD_ONLY_KWARGS = frozenset(
-    {
-        "torch_dtype",
-        "dtype",
-        "device_map",
-        "max_memory",
-        "offload_folder",
-        "offload_state_dict",
-        "low_cpu_mem_usage",
-        "use_safetensors",
-        "trust_remote_code",
-        "attn_implementation",
-        "attn_implementation_internal",
-        "experts_implementation",
-        "weights_only",
-        "force_download",
-        "local_files_only",
-        "cache_dir",
-        "revision",
-        "token",
-        "subfolder",
-        "variant",
-        "use_auth_token",
-        "ignore_mismatched_sizes",
-        "output_loading_info",
-        "_fast_init",
-        "_adapter_model_path",
-        "_is_quantized",
-    }
-)
-
-
 class PretrainedOmniModule(PreTrainedModel):
     """Base for every ``modules/<family>/<sub>/modeling.py`` class.
 
@@ -109,7 +66,7 @@ class PretrainedOmniModule(PreTrainedModel):
         # ``config_overrides`` represents. Strip the HF ``config`` key before
         # binding so it cannot collide with a preprocessor helper that also
         # takes a positional ``config``.
-        config_overrides = {k: v for k, v in kwargs.items() if k != "config" and k not in _HF_LOAD_ONLY_KWARGS}
+        config_overrides = {k: v for k, v in kwargs.items() if k != "config"}
         bind_module_assets(
             model,
             checkpoint_path=str(pretrained_model_name_or_path),
@@ -136,13 +93,7 @@ class PretrainedOmniModule(PreTrainedModel):
             asset = getattr(self, attr, None)
             if asset is not None and hasattr(asset, "save_pretrained"):
                 asset.save_pretrained(save_directory)
-        # A module that holds no parameters at all takes the same path as
-        # `save_module_weights=False`: HF's `save_pretrained` reads `model.dtype`
-        # off the first floating-point parameter and raises `StopIteration` on an
-        # empty `parameters()`, so there is nothing to write and no dtype to infer.
-        # The config and assets still land, which is everything such a module owns.
-        holds_no_weights = not any(True for _ in self.parameters())
-        if not save_module_weights or holds_no_weights:
+        if not save_module_weights:
             self.config.save_pretrained(save_directory)
             return
         super().save_pretrained(save_directory, *args, **kwargs)

@@ -238,7 +238,6 @@ def _run_alignment_matrix(
         with use_parallel_state("ref_single"):
             ref_omni = _make_omni(ref_vis, ref_te, ref_llm)
             all_conv = _clone_conv(convs)
-            ref_te.on_micro_batches_ready([{"conversation_list": all_conv}])
             ref_loss = ref_omni.forward({"conversation_list": all_conv}, node_runner=TrainNodeRunner())["loss"]
             ref_loss.backward()
             ref_grads = _collect_dict(ref_vis, ref_te, ref_llm, grads=True)
@@ -258,7 +257,6 @@ def _run_alignment_matrix(
 
             omni = _make_omni(vision, te, llm)
             local_conv = _clone_conv([convs[rank]])
-            te.on_micro_batches_ready([{"conversation_list": local_conv}])
             loss = omni.forward({"conversation_list": local_conv}, node_runner=TrainNodeRunner())["loss"]
             loss.backward()
 

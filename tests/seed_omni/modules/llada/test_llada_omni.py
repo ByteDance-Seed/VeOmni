@@ -205,22 +205,19 @@ def test_llada_batching_packing_sample_counting_and_sp_guard(monkeypatch):
     assert "answer_mask" not in pre and "answer_mask" not in out
 
     # Masked-nothing draw still counts as 1 sample; packed segments count per segment; empty counts 0
-    assert (
-        TrainingMixin._micro_batch_sample_count({"conversation_list": [_sample(5, [2], supervised_everywhere=False)]})
-        == 1
-    )
+    assert TrainingMixin._count_conversation_samples([_sample(5, [2], supervised_everywhere=False)]) == 1
     packed = {
         "labels": torch.tensor([[-100, 5, 6, -100, 7]]),
         "loss_weight": torch.tensor([[0.0, 0.5, 0.5, 0.0, 0.5]]),
         "position_ids": torch.tensor([[0, 1, 2, 0, 1]]),
     }
     assert (
-        TrainingMixin._micro_batch_sample_count(
-            {"conversation_list": [[ConversationItem(type="text", value=packed, role="assistant", meta={})]]}
+        TrainingMixin._count_conversation_samples(
+            [[ConversationItem(type="text", value=packed, role="assistant", meta={})]]
         )
         == 2
     )
-    assert TrainingMixin._micro_batch_sample_count({"conversation_list": []}) == 0
+    assert TrainingMixin._count_conversation_samples([]) == 0
 
     from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import accelerated
 

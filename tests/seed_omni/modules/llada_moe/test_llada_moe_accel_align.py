@@ -191,10 +191,9 @@ def _run_alignment_matrix(
                     }
                     for s in samples
                 ]
-                ref_te.on_micro_batches_ready(micro_batches)
                 ref_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
                 for mb in micro_batches:
-                    l_mb = ref_omni.forward(mb, node_runner=TrainNodeRunner())["loss"]
+                    l_mb = ref_omni.forward(mb, node_runner=TrainNodeRunner())["loss"] / len(micro_batches)
                     l_mb.backward()
                     ref_loss = ref_loss + l_mb.detach().float()
                 ref_grads = _collect_dict(ref_te, ref_llm, grads=True)
@@ -212,7 +211,6 @@ def _run_alignment_matrix(
 
                 omni = _make_omni(te, llm)
                 local_conv = [[ConversationItem(type="text", value={k: v.clone() for k, v in samples[rank].items()})]]
-                te.on_micro_batches_ready([{"conversation_list": local_conv}])
                 loss = omni.forward({"conversation_list": local_conv}, node_runner=TrainNodeRunner())["loss"]
                 loss.backward()
 

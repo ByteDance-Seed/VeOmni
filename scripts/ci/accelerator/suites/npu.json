@@ -435,10 +435,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/parallel/ulysses/test_sum_over_shards.py",
-      "tests/trainer/test_trace_callback.py",
-      "tests/trainer/test_process_group_timeout.py",
-      "tests/utils/test_dllm_loss_reduce.py"
+      "tests/parallel/ulysses/test_sum_over_shards.py"
     ]
   },
   {

@@ -34,10 +34,10 @@ from typing import Any
 import torch
 
 from ......utils.constants import IGNORE_INDEX
-from .....loss_utils.dllm import dllm_masked_cross_entropy
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ...text_encoder.modeling import TextEncoder
 from .configuration import LladaTextEncoderConfig
+from .loss_utils import dllm_masked_cross_entropy
 from .processing import LladaTextEncoderPreprocessor
 
 

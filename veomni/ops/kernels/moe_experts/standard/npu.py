@@ -231,7 +231,6 @@ def npu_fused_moe_forward(
     fc1_1_2_weight: torch.Tensor | None = None,
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,  # intentionally unused; see the del below
-    activation: str = "silu",
     swiglu_alpha: float | None = None,
 ):
     """NPU fused MoE entry. Branches on EP."""
@@ -242,9 +241,6 @@ def npu_fused_moe_forward(
     # launch bound in the Triton backend. The NPU group GEMM has no such launch
     # bound to tighten, so the flag is a no-op here.
     del assume_distinct_experts
-    if activation not in ("silu", "swish"):
-        raise ValueError(f"NPU fused MoE only supports SiLU, got activation={activation!r}.")
-
     # EP comm is outside the Function so all2all is not under no_grad.
     if get_parallel_state().ep_enabled:
         final_hidden_states = npu_ep_fused_moe_forward(
@@ -288,9 +284,9 @@ def wrapper(
     num_experts: int,
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,
-    activation: str = "silu",
     block_size: int = 128,
     dtype: str = "fp8",
+    activation: str = "silu",
 ) -> Tensor:
     """Call the NPU fused MoE path. Empty weights are ``None``."""
     if not is_silu(activation):
@@ -327,5 +323,4 @@ def wrapper(
         fc1_1_2_weight if fc1_1_2_weight.numel() else None,
         swiglu_limit=swiglu_limit,
         assume_distinct_experts=assume_distinct_experts,
-        activation=activation,
     )

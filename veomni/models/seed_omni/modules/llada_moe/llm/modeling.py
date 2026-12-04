@@ -37,9 +37,7 @@ from transformers.utils.generic import maybe_autocast, merge_with_config_default
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
 from ......distributed.parallel_state import get_parallel_state
-from ......distributed.sequence_parallel.loss import SumOverShards
 from ......ops import VeomniOp
-from ......ops.kernels.moe_experts.standard.activation_gate import refuse_fused_moe_on_unsupported_activation
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from .....checkpoint.convert import ConvertedCheckpointTensor
 from .....checkpoint.moe_map import (
@@ -48,6 +46,7 @@ from .....checkpoint.moe_map import (
 )
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from ...llada.llm.modeling import bidirectional_attention_mask, eager_attention_forward
+from ...llada.text_encoder.loss_utils import SumOverShards
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LLaDAMoEConfig, LladaMoeLlmConfig
 
@@ -352,8 +351,6 @@ class LLaDAMoEExperts(nn.Module):
         self.hidden_act = config.hidden_act
         moe_impl = getattr(getattr(config, "ops_config", None), "moe_implementation", None) or "eager"
         self.veomni_moe = VeomniOp("moe_experts", "standard", moe_impl)
-        if self.veomni_moe.impl != "eager":
-            refuse_fused_moe_on_unsupported_activation(config, self.veomni_moe.impl)
 
     def forward(
         self,

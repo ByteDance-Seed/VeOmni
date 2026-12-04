@@ -61,8 +61,6 @@ _FORWARD_KEYS = (
 class TrainingMixin(TrainingModuleMixin):
     """Filter inputs for ``self_cond`` and ``forward`` and declare DiffusionGemma's EP plan."""
 
-    emits_loss: bool = False
-
     @pre_forward("self_cond")
     def self_cond_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _SELF_COND_KEYS if k in kwargs}

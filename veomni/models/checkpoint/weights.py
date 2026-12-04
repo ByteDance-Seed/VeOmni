@@ -1848,10 +1848,6 @@ def post_process_after_weight_loading(
     """
     parameter_names_left = parameter_names_left or set()
 
-    validate_missing = getattr(type(model), "_validate_checkpoint_missing_parameters", None)
-    if callable(validate_missing):
-        validate_missing(model, parameter_names_left)
-
     for name, buffer in buffer_dict.items():
         _dispatch_buffer(model, name, buffer, dtensor_factory, dtensor_to_cpu=dtensor_to_cpu)
     if parameter_names_left:

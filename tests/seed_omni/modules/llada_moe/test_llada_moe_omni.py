@@ -107,26 +107,20 @@ def _save_tiny_llada_moe_per_expert_hf(tmp_path: Path) -> tuple[Path, LLaDAMoECo
     return ckpt, cfg, on_disk
 
 
-def test_llada_moe_ep_plan_converter_and_aux_loss_ordering(monkeypatch):
+def test_llada_moe_ep_plan_converter_and_aux_loss_ordering():
     plan = LladaMoeLlmAccelerated.get_parallel_plan(LladaMoeLlmAccelerated.__new__(LladaMoeLlmAccelerated))
     assert plan.extra_parallel_plan["ep"] == {
         "language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
         "language_model.layers.*.mlp.experts.down_proj": Shard(0),
     }
-    assert LladaTextEncoderAccelerated.loss_is_step_mean is True
-    assert LladaMoeLlmAccelerated.emits_loss is False
 
     cfg = LladaMoeLlmConfig(text_config=_tiny_llada_moe_config().to_dict(), attn_implementation="eager")
     converter = LladaMoeLlm._create_checkpoint_tensor_converter(LladaMoeLlm(cfg))
     assert converter.num_experts == 4
 
-    from veomni.models.seed_omni.modules.llada.text_encoder.accelerated import accelerated as mod
-
     encoder = LladaTextEncoderAccelerated.__new__(LladaTextEncoderAccelerated)
-    encoder.micro_batches_num_samples = 4
-    encoder._num_micro_batches = 2
+    encoder._micro_batch_num_samples = 4
     encoder._pending_aux = (None, 0.0)
-    monkeypatch.setattr(mod, "dllm_mean_global_loss", lambda loss, num_samples, **kw: loss / num_samples)
 
     encoder.decode_pre(
         hidden_states=torch.zeros(1, 2, 4),
@@ -136,7 +130,8 @@ def test_llada_moe_ep_plan_converter_and_aux_loss_ordering(monkeypatch):
         router_aux_loss_coef=0.5,
     )
     out = encoder.decode_post(loss=torch.tensor(8.0))
-    assert float(out["_loss"]) == 8.0 / 4 + 0.5 * 1.0 / 2
+    assert float(out["_loss"]) == 8.0 / 4 + 0.5 * 1.0
+    assert int(out["_loss_tokens"]) == 4
     assert "aux_loss" not in out
 
 

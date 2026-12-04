@@ -30,8 +30,6 @@ _VISION_KEYS = ("pixel_values", "image_position_ids")
 class TrainingMixin(TrainingModuleMixin):
     """Forward vision inputs only; this module emits no ``_loss``."""
 
-    emits_loss: bool = False
-
     @pre_forward("forward")
     def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _VISION_KEYS if k in kwargs}

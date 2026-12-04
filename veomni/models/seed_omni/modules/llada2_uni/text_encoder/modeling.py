@@ -17,15 +17,15 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import torch
 
-from veomni.models.loss_utils.dllm import dllm_masked_cross_entropy
 from veomni.utils.constants import IGNORE_INDEX
 
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....utils.conversation import ConversationItem
+from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy
 from ...text_encoder.modeling import TextEncoder
 from .configuration import LladaUniTextEncoderConfig
 from .processing import LladaUniTextEncoderPreprocessor
@@ -55,7 +55,7 @@ class LladaUniTextEncoder(TextEncoder):
 
     def __init__(self, config: LladaUniTextEncoderConfig):
         super().__init__(config)
-        self._eos_token_id: Optional[int] = None
+        self._eos_token_id: int | None = None
         self._reset_diffusion_state()
 
     @property
@@ -74,15 +74,15 @@ class LladaUniTextEncoder(TextEncoder):
 
     def decode(
         self,
-        hidden_states: Optional[torch.Tensor] = None,
-        labels: Optional[torch.LongTensor] = None,
-        loss_weight: Optional[torch.Tensor] = None,
+        hidden_states: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        loss_weight: torch.Tensor | None = None,
         num_samples: int = 1,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
-        loss: Optional[torch.Tensor] = None
-        logits: Optional[torch.Tensor] = None
+        loss: torch.Tensor | None = None
+        logits: torch.Tensor | None = None
         if labels is not None and loss_weight is not None:
             selected = labels != IGNORE_INDEX
             if bool(selected.any()):
@@ -104,7 +104,7 @@ class LladaUniTextEncoder(TextEncoder):
     # ── Block-diffusion inference state & FSM ──────────────────────────────────
 
     def _reset_diffusion_state(self) -> None:
-        self._diff_x: Optional[torch.Tensor] = None
+        self._diff_x: torch.Tensor | None = None
         self._diff_prompt_len: int = 0
         self._diff_gen_len: int = 0
         self._diff_block_length: int = 0
@@ -113,34 +113,34 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_block_idx: int = 0
         self._diff_step_in_block: int = 0
         self._diff_total_length: int = 0
-        self._diff_num_transfer: List[int] = []
-        self._diff_attn: Optional[torch.Tensor] = None
+        self._diff_num_transfer: list[int] = []
+        self._diff_attn: torch.Tensor | None = None
         self._diff_done: bool = False
         self._t2i_conv: Any = None
-        self._t2i_uncond: Optional[torch.Tensor] = None
+        self._t2i_uncond: torch.Tensor | None = None
         self._t2i_pad_len: int = 0
-        self._t2i_pos: Optional[torch.Tensor] = None
+        self._t2i_pos: torch.Tensor | None = None
         self._t2i_cfg_scale: float = 4.0
         self._t2i_cfg_rescale: float = 0.7
         self._t2i_grid: tuple = (0, 0)
         self._t2i_n: int = 0
-        self._edit_ut: Optional[torch.Tensor] = None
-        self._edit_ui: Optional[torch.Tensor] = None
+        self._edit_ut: torch.Tensor | None = None
+        self._edit_ui: torch.Tensor | None = None
         self._edit_pad_t: int = 0
         self._edit_pad_i: int = 0
         self._edit_cfg_text: float = 4.0
         self._edit_cfg_image: float = 0.0
         self._think_active: bool = False
-        self._think_prefix: Optional[torch.Tensor] = None
-        self._think_text: Optional[str] = None
-        self._think_grid: Optional[tuple] = None
+        self._think_prefix: torch.Tensor | None = None
+        self._think_text: str | None = None
+        self._think_grid: tuple | None = None
 
     def reset_local_inference_state(self) -> None:
         super().reset_local_inference_state()
         self._reset_diffusion_state()
 
     @staticmethod
-    def _make_num_transfer_schedule(gen_len: int, steps: int) -> List[int]:
+    def _make_num_transfer_schedule(gen_len: int, steps: int) -> list[int]:
         base, rem = divmod(gen_len, steps)
         return [base + 1 if i < rem else base for i in range(steps)]
 
@@ -150,14 +150,14 @@ class LladaUniTextEncoder(TextEncoder):
         allow = blk.unsqueeze(0) <= blk.unsqueeze(1)
         return allow.unsqueeze(0).unsqueeze(0)
 
-    def _i2t_emit(self) -> Dict[str, Any]:
+    def _i2t_emit(self) -> dict[str, Any]:
         bl = self._diff_block_length
         cwe = (self._diff_block_idx + 1) * bl
         embed_device = self.get_input_embeddings().weight.device
         embeds = self._embed_tokens(self._diff_x[:cwe].to(embed_device).unsqueeze(0)).squeeze(0)
         return {"llada_inputs_embeds": embeds, "llada_attention_mask": self._diff_attn[:, :, :cwe, :cwe]}
 
-    def _build_prompt_ids(self, conversation_list: Optional[List[ConversationItem]]) -> torch.Tensor:
+    def _build_prompt_ids(self, conversation_list: list[ConversationItem] | None) -> torch.Tensor:
         tok = self._tokenizer
         device = self.device
         conv = conversation_list or []
@@ -166,10 +166,10 @@ class LladaUniTextEncoder(TextEncoder):
             str(it.value) for it in conv if it.type == "text" and it.role in ("user", "human", None)
         ).strip()
 
-        def t(s: str) -> List[int]:
+        def t(s: str) -> list[int]:
             return tok(s, add_special_tokens=False)["input_ids"]
 
-        ids: List[int] = t(f"<role>SYSTEM</role> {self.UNDERSTAND_SYSTEM} <role>HUMAN</role>")
+        ids: list[int] = t(f"<role>SYSTEM</role> {self.UNDERSTAND_SYSTEM} <role>HUMAN</role>")
         if image_item is not None:
             vq = image_item.meta.get("llada2_uni_vq_ids")
             grid = image_item.meta.get("llada2_uni_grid")
@@ -189,9 +189,9 @@ class LladaUniTextEncoder(TextEncoder):
 
     def _diffusion_init(
         self,
-        conversation_list: Optional[List[ConversationItem]],
-        generation_kwargs: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
+        conversation_list: list[ConversationItem] | None,
+        generation_kwargs: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         gk = generation_kwargs or {}
         block_length = int(gk.get("block_length", 32))
         gen_length = int(gk.get("gen_length", 256))
@@ -221,9 +221,9 @@ class LladaUniTextEncoder(TextEncoder):
 
     def _diffusion_step(
         self,
-        llada_hidden: Optional[torch.Tensor],
-        generation_kwargs: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
+        llada_hidden: torch.Tensor | None,
+        generation_kwargs: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         if llada_hidden is None:
             raise RuntimeError("llada2_uni_text_encoder.generate expects `llada_hidden` from the backbone after init.")
         hidden = llada_hidden.squeeze(0) if llada_hidden.dim() == 3 else llada_hidden
@@ -285,7 +285,7 @@ class LladaUniTextEncoder(TextEncoder):
             return self._finish_diffusion()
         return self._i2t_emit()
 
-    def _finish_diffusion(self) -> Dict[str, Any]:
+    def _finish_diffusion(self) -> dict[str, Any]:
         eos_id = self._eos_token_id if self._eos_token_id is not None else 156892
         gen_ids = self._diff_x[self._diff_prompt_len :].tolist()
         if eos_id in gen_ids:
@@ -297,7 +297,7 @@ class LladaUniTextEncoder(TextEncoder):
             "generated": {"type": "text", "value": text, "meta": {"token_ids": gen_ids}},
         }
 
-    def finalize(self, *, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    def finalize(self, *, ctx: dict[str, Any]) -> dict[str, Any]:
         del ctx
         if self._diff_x is None or self._diff_done:
             return {}
@@ -315,7 +315,7 @@ class LladaUniTextEncoder(TextEncoder):
                 if it.type == "text" and it.role in ("user", "human", None)
             ).strip()
 
-        def t(s: str) -> List[int]:
+        def t(s: str) -> list[int]:
             return tok(s, add_special_tokens=False)["input_ids"]
 
         ids = (
@@ -323,7 +323,7 @@ class LladaUniTextEncoder(TextEncoder):
         )
         return torch.tensor(ids, dtype=torch.long)
 
-    def _think_init(self, conversation_list, generation_kwargs) -> Dict[str, Any]:
+    def _think_init(self, conversation_list, generation_kwargs) -> dict[str, Any]:
         gk = generation_kwargs or {}
         block_length = int(gk.get("block_length", 32))
         gen_length = int(gk.get("thinking_gen_length", 4096))
@@ -364,10 +364,10 @@ class LladaUniTextEncoder(TextEncoder):
         gw = _to_int(seq[boi_pos - 1].item())
         return (gh, gw) if (gh and gw) else None
 
-    def _think_step(self, llada_hidden, generation_kwargs) -> Dict[str, Any]:
+    def _think_step(self, llada_hidden, generation_kwargs) -> dict[str, Any]:
         return self._diffusion_step(llada_hidden, generation_kwargs)
 
-    def _think_finish(self) -> Dict[str, Any]:
+    def _think_finish(self) -> dict[str, Any]:
         boi_id = int(self.config.boi_token_id)
         seq = self._diff_x
         boi_pos_t = (seq == boi_id).nonzero(as_tuple=True)[0]
@@ -390,11 +390,11 @@ class LladaUniTextEncoder(TextEncoder):
 
     def generate(
         self,
-        conversation_list: Optional[List[ConversationItem]] = None,
-        llada_hidden: Optional[torch.Tensor] = None,
-        generation_kwargs: Optional[Dict[str, Any]] = None,
+        conversation_list: list[ConversationItem] | None = None,
+        llada_hidden: torch.Tensor | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         del kwargs
         gk = generation_kwargs or {}
         task = gk.get("task")
@@ -442,7 +442,7 @@ class LladaUniTextEncoder(TextEncoder):
         gw = (int(gk.get("image_w", 1024)) // 2) // 16
         n = gh * gw
 
-        def t(s: str) -> List[int]:
+        def t(s: str) -> list[int]:
             return tok(s, add_special_tokens=False)["input_ids"]
 
         header = t("<|image|>") + t(f"<|reserved_token_{gh}|>") + t(f"<|reserved_token_{gw}|>") + t("<boi>")
@@ -526,7 +526,7 @@ class LladaUniTextEncoder(TextEncoder):
         )
         return torch.stack([cond_pos, unc_pos])
 
-    def _t2i_emit(self) -> Dict[str, Any]:
+    def _t2i_emit(self) -> dict[str, Any]:
         bl = self._diff_block_length
         cwe = (self._diff_block_idx + 1) * bl
         embed_device = self.get_input_embeddings().weight.device
@@ -605,7 +605,7 @@ class LladaUniTextEncoder(TextEncoder):
             return self._t2i_finish()
         return self._t2i_emit()
 
-    def _t2i_finish(self) -> Dict[str, Any]:
+    def _t2i_finish(self) -> dict[str, Any]:
         img = self._diff_x[self._diff_prompt_len : self._diff_prompt_len + self._t2i_n].detach().to("cpu")
         self._diff_done = True
         conv = self._t2i_conv
@@ -645,7 +645,7 @@ class LladaUniTextEncoder(TextEncoder):
         gh, gw = int(grid[0]), int(grid[1])
         n = gh * gw
 
-        def t(s: str) -> List[int]:
+        def t(s: str) -> list[int]:
             return tok(s, add_special_tokens=False)["input_ids"]
 
         header = t("<|image|>") + t(f"<|reserved_token_{gh}|>") + t(f"<|reserved_token_{gw}|>") + t("<boi>")
@@ -735,7 +735,7 @@ class LladaUniTextEncoder(TextEncoder):
 
         return torch.stack([torch.arange(total, device=self.device), pp(pad_t), pp(pad_i)])
 
-    def _edit_emit(self) -> Dict[str, Any]:
+    def _edit_emit(self) -> dict[str, Any]:
         bl = self._diff_block_length
         cwe = (self._diff_block_idx + 1) * bl
         embed_device = self.get_input_embeddings().weight.device

@@ -33,7 +33,6 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 
 from ......ops import VeomniOp
-from ......ops.kernels.moe_experts.standard.activation_gate import refuse_fused_moe_on_unsupported_activation
 from ......utils.device import get_torch_device
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from ...llada.llm.modeling import bidirectional_attention_mask, eager_attention_forward
@@ -187,8 +186,6 @@ class LLaDA2UniExperts(nn.Module):
         self.hidden_act = config.hidden_act
         moe_impl = getattr(getattr(config, "ops_config", None), "moe_implementation", None) or "eager"
         self.veomni_moe = VeomniOp("moe_experts", "standard", moe_impl)
-        if self.veomni_moe.impl != "eager":
-            refuse_fused_moe_on_unsupported_activation(config, self.veomni_moe.impl)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor

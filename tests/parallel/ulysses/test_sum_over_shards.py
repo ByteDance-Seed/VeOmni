@@ -29,7 +29,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec
-from veomni.distributed.sequence_parallel.loss import SumOverShards, sum_over_ulysses_shards
+from veomni.models.seed_omni.modules.llada.text_encoder.loss_utils import SumOverShards, sum_over_ulysses_shards
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
 
 

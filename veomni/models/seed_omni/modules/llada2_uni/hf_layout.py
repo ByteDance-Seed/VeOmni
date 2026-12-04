@@ -47,7 +47,14 @@ def _load_image_processor(model_path: str) -> dict[str, Any]:
     return {"image_processor": LladaUniImageProcessor.from_pretrained(model_path)}
 
 
-LLADA2_UNI_HF_LAYOUT = OmniHFLayout(
+class _Llada2UniOmniHFLayout(OmniHFLayout):
+    def extract_module_save_state(self, module_name: str, model: Any, parallel_state: Any = None) -> Any:
+        if next(model.parameters(), None) is None and next(model.buffers(), None) is None:
+            return {}
+        return super().extract_module_save_state(module_name, model, parallel_state=parallel_state)
+
+
+LLADA2_UNI_HF_LAYOUT = _Llada2UniOmniHFLayout(
     modules={
         "llada2_uni_image_tokenizer": OmniHFModuleLayout(
             key_prefixes=(

@@ -368,12 +368,12 @@ Flex is a package under `veomni/ops/kernels/attention/standard/flex/`: `__init__
     - `veomni/models/seed_omni/modules/diffusion_gemma/` implements DiffusionGemma (canvas training, packing, FFPA/DG_PREFIX/hole/varlen kernels, and generation) as self-contained SeedOmni modules (one `modeling.py` per OmniModule). Do not convert it to patchgen or create a `generated/` tree for it.
     - `llada`, `llada_moe`, `llada_v`, and `llada2_uni` also live under `veomni/models/seed_omni/modules/` (one `modeling.py` per OmniModule). Bidirectional packed attention, Ulysses image-slot slicing, and MoE aux-loss helpers are inlined into `llada/llm/modeling.py` and `llada_moe/llm/modeling.py`; see source-numbered 46 below.
 
-Comments in those modules, the dLLM kernels, and their tests say "constraint N" using the **source-numbered** list from the original DiffusionGemma work (24–45), not the VeOmni-wide numbers above. Resume RNG is keyed on `global_step` because `GlobalStateCallback` persists only the default CPU and device RNGs. Accelerator, optimizer and chat template live on `model.*` in this tree. The load-bearing rules:
+Comments in those modules, the dLLM kernels, and their tests say "constraint N" using the **source-numbered** list from the original DiffusionGemma work (24–45), not the VeOmni-wide numbers above. Accelerator, optimizer and chat template live on `model.*` in this tree. The load-bearing rules:
 
-- Self-conditioning Bernoulli: one draw per canvas, from `(train.seed, global_step, micro-step)`, never a default generator after a Triton kernel (source 24). `tests/seed_omni/modules/diffusion_gemma/test_diffusion_gemma_omni.py`.
+- Self-conditioning Bernoulli: one draw per canvas via PyTorch's RNG (saved and restored by `GlobalStateCallback`) (source 24). `tests/seed_omni/modules/diffusion_gemma/test_diffusion_gemma_omni.py`.
 - Last canvas is EOS-filled, not PAD (source 25).
 - `compute_all_canvas_df_loss` averages inside one example; decoder-pass count must match across ranks; `flat_seq` is the only mode that lowers attention materialisation (source 26).
-- Corruption noise from `(seed, epoch, sample)`, via `DllmCorruptionEpoch`, never process RNG or `partial` keywords (source 27).
+- Corruption noise in offline preprocessing derives from `(seed, epoch, sample)`, via `DllmCorruptionEpoch`, never `partial` keywords (source 27).
 - `attn_ffpa` / `attn_dg_prefix` refuse rather than downgrade; FlashAttention is detected after both name rewrites (source 28).
 - `flex_attention` needs uncompiled BlockMasks, a raised Dynamo budget, contiguous q/k/v; at the 26B recipe it is slower than sdpa, which stays the default (source 30–31). See `docs/seed_omni/models/diffusion_gemma.md`.
 - Packed encoder rows need `wide_varlen_attention`; `dyn_bsz` is refused without `canvas_batching: flat_seq_pack`; a sample costs `L + K*C`; images cannot pack; bf16 packed-vs-apart equivalence is not assertable (source 32–38).

@@ -20,14 +20,12 @@ from typing import Any
 
 import torch
 
-from veomni.distributed.parallel_state import get_parallel_state
-from veomni.models.loss_utils.dllm import dllm_masked_cross_entropy
 from veomni.utils.constants import IGNORE_INDEX
-from veomni.utils.loss_utils import dllm_mean_global_loss
 from veomni.utils.tensor_utils import naflatten
 
 from .....mixins.training_module_mixin import post_forward, pre_forward
 from .....utils.conversation import ConversationItem
+from ....llada.text_encoder.loss_utils import dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
 from ....text_encoder.accelerated import (
     TrainingMixin as BaseTrainingMixin,
 )
@@ -36,7 +34,6 @@ from ....text_encoder.accelerated import (
 )
 from ..chat_template import (
     _OMNI_TOKENIZED,
-    DllmCorruptionEpoch,
     LladaUniChatMarkers,
     prepare_llada2_uni_sample_training,
 )
@@ -56,6 +53,7 @@ class TrainingMixin(BaseTrainingMixin):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._chat_markers = LladaUniChatMarkers()
+        self._micro_batch_num_samples: int = 1
 
     @pre_forward("encode")
     def encode_pre(
@@ -69,21 +67,6 @@ class TrainingMixin(BaseTrainingMixin):
     @post_forward("encode")
     def encode_post(self, **outputs: Any) -> dict[str, Any]:
         return super().encode_post(**outputs)
-
-    def _mask_epoch(self) -> int | DllmCorruptionEpoch:
-        """The current epoch, so a sample redraws its corruption every time it is seen."""
-        holder = getattr(self, "_mask_epoch_holder", None)
-        if holder is None:
-            holder = self._mask_epoch_holder = DllmCorruptionEpoch()
-        return holder
-
-    def on_epoch_begin(self, epoch: int) -> None:
-        """Advance the shared epoch counter so the next pass redraws corruption."""
-        self._mask_epoch().epoch = int(epoch)
-
-    def set_mask_epoch(self, epoch: int) -> None:
-        """Alias for :meth:`on_epoch_begin`."""
-        self.on_epoch_begin(epoch)
 
     def _prepare_encode_inputs(
         self,
@@ -99,8 +82,6 @@ class TrainingMixin(BaseTrainingMixin):
                     config=self.config,
                     markers=self._chat_markers,
                     device=self.device,
-                    mask_seed=int(getattr(self.config, "mask_seed", 0)),
-                    mask_epoch=self._mask_epoch(),
                 )
             input_ids.extend(part.value for part in sample if part.type == "text" and not part.is_dummy)
         flat_ids, self._encode_batch_shape = naflatten(input_ids)
@@ -116,6 +97,7 @@ class TrainingMixin(BaseTrainingMixin):
         self._conversation_carrier = conversation_list
         hidden_states, labels, loss_weight = self._prepare_dllm_decode_inputs(conversation_list)
         num_samples = len(conversation_list) if conversation_list else 0
+        self._micro_batch_num_samples = num_samples
         return {
             "hidden_states": hidden_states,
             "labels": labels,
@@ -124,8 +106,15 @@ class TrainingMixin(BaseTrainingMixin):
         }
 
     @post_forward("decode")
-    def decode_post(self, loss: torch.Tensor, logits: torch.Tensor) -> dict[str, Any]:
-        return super().decode_post(loss=loss, logits=logits)
+    def decode_post(self, loss: torch.Tensor | None, logits: torch.Tensor | None) -> dict[str, Any]:
+        out = super().decode_post(loss=loss, logits=logits)
+        if isinstance(loss, torch.Tensor):
+            out["_loss_tokens"] = torch.tensor(
+                max(int(self._micro_batch_num_samples), 1),
+                dtype=torch.long,
+                device=loss.device,
+            )
+        return out
 
     def _prepare_dllm_decode_inputs(
         self,
@@ -162,7 +151,7 @@ class TrainingMixin(BaseTrainingMixin):
         num_samples: int = 1,
         **kwargs: Any,
     ) -> dict:
-        """Distributed dLLM masked-CE loss normalized by the global sample count."""
+        """Per-micro-batch dLLM masked-CE sample-mean loss."""
         del kwargs
         loss: torch.Tensor | None = None
         logits: torch.Tensor | None = None
@@ -182,15 +171,9 @@ class TrainingMixin(BaseTrainingMixin):
                 local_weighted_sum = self._project(hidden_states[:1]).sum() * 0.0
             # In SeedOmni SP, `llada2_uni_llm.forward_post` already gathered the full
             # sequence onto every rank in the SP group, so `local_weighted_sum` is
-            # already the whole SP group's sum (`sum_spans_sp_group=True`).
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                loss = dllm_mean_global_loss(
-                    local_weighted_sum,
-                    num_samples,
-                    sum_spans_sp_group=get_parallel_state().sp_enabled,
-                )
-            else:
-                loss = local_weighted_sum / max(int(num_samples), 1)
+            # already the whole SP group's sum and dividing by `num_samples` directly
+            # matches FSDP's 1/(dp*sp) averaging across the SP replicas.
+            loss = dllm_micro_batch_mean_loss(local_weighted_sum, num_samples)
         else:
             logits = self._project(hidden_states)
 

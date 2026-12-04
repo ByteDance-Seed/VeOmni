@@ -50,8 +50,6 @@ class TrainingMixin(TrainingModuleMixin):
     """Graph hooks for the LLaDA-V vision tower."""
 
     #: This node hands projected rows to `llada_v_llm`; it emits no `_loss`.
-    emits_loss: bool = False
-
     config: Any
     device: torch.device
     dtype: torch.dtype
