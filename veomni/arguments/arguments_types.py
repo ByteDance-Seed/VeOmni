@@ -86,7 +86,7 @@ class OptimizerConfig:
     norms use AdamW.
     """
 
-    type: Literal["adamw", "anyprecision_adamw", "muon", "hyper_muon"] = field(
+    type: Literal["adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"] = field(
         default="adamw",
         metadata={"help": "Optimizer type. Default to adamw."},
     )
@@ -300,10 +300,10 @@ class OptimizerConfig:
     )
 
     def __post_init__(self):
-        if self.type not in ("adamw", "anyprecision_adamw", "muon", "hyper_muon"):
+        if self.type not in ("adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"):
             raise ValueError(
                 f"Unknown model.optimizer.type: {self.type!r}. "
-                "Supported values: 'adamw', 'anyprecision_adamw', 'muon', 'hyper_muon'."
+                "Supported values: 'adamw', 'adafactor', 'anyprecision_adamw', 'muon', 'hyper_muon'."
             )
         # Annotations are not enforced for YAML values (see constraints), so the
         # literal is validated explicitly; otherwise a typo would silently fall
@@ -2187,10 +2187,18 @@ class ModelArguments(BaseModelArguments):
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
 
     def __post_init__(self):
-        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type == "anyprecision_adamw":
+        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type in (
+            "anyprecision_adamw",
+            "adafactor",
+        ):
             raise ValueError(
-                "Hyper FSDP does not support optimizer.type='anyprecision_adamw'. "
+                f"Hyper FSDP does not support optimizer.type={self.optimizer.type!r}. "
                 "Use 'adamw', 'muon', or 'hyper_muon'."
+            )
+        if self.optimizer.type == "adafactor" and self.accelerator.fsdp_config.offload:
+            raise ValueError(
+                "model.optimizer.type='adafactor' does not support model.accelerator.fsdp_config.offload=True "
+                "(CPUOffloadPolicy keeps local shards on CPU, which is incompatible with DTensor reductions in DistributedAdafactor)."
             )
         super().__post_init__()
         # Both move training state to host; running them together would double

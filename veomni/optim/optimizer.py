@@ -31,6 +31,7 @@ from torch.optim.optimizer import Optimizer
 
 from ..distributed.parallel_state import get_parallel_state
 from ..utils import logging
+from .adafactor import DistributedAdafactor
 from .muon import DistributedMuon, infer_head_block_counts, split_muon_adamw_params
 
 
@@ -440,6 +441,37 @@ def _collect_muon_kwargs(optimizer_cfg: "OptimizerConfig") -> Dict[str, Any]:
     }
 
 
+def _collect_extra_parallel_specs(model: "nn.Module") -> Dict[int, Any]:
+    """Map post-wrap ``id(param)`` to its ``SpecInfo`` (``fully_shard`` strips attrs off params)."""
+    fqn2spec_info = getattr(model, "_fqn2spec_info", None)
+    if not fqn2spec_info:
+        return {}
+    return {id(p): fqn2spec_info[fqn] for fqn, p in model.named_parameters() if fqn in fqn2spec_info}
+
+
+def _build_adafactor(
+    param_groups: Sequence[Dict[str, Any]],
+    lr: float,
+    weight_decay: float,
+    *,
+    model: Optional["nn.Module"] = None,
+) -> DistributedAdafactor:
+    extra_parallel_specs = _collect_extra_parallel_specs(model) if model is not None else None
+    return DistributedAdafactor(
+        param_groups,
+        lr=lr,
+        eps=(1e-30, 1e-3),
+        clip_threshold=1.0,
+        decay_rate=-0.8,
+        beta1=None,
+        weight_decay=weight_decay,
+        scale_parameter=False,
+        relative_step=False,
+        warmup_init=False,
+        extra_parallel_specs=extra_parallel_specs,
+    )
+
+
 def _build_state_offload_optimizer(
     optimizer_type: str,
     param_groups: Sequence[Dict[str, Any]],
@@ -593,11 +625,13 @@ def build_optimizer(
         foreach = not fused
         fused = fused
         optim = AdamW(param_groups, lr, betas, eps, weight_decay, fused=fused, foreach=foreach)
+    elif optimizer_type == "adafactor":
+        optim = _build_adafactor(param_groups, lr=lr, weight_decay=weight_decay, model=model)
     elif optimizer_type == "anyprecision_adamw":
         optim = AnyPrecisionAdamW(param_groups, lr, betas, eps, weight_decay)
     else:
         raise ValueError(
-            "Only adamw, anyprecision_adamw and muon are supported as optimizers; "
+            "Only adamw, adafactor, anyprecision_adamw and muon are supported as optimizers; "
             f"got optimizer_type={optimizer_type!r}."
         )
 
@@ -1019,10 +1053,12 @@ def build_extra_parallel_fsdp2_optimizer(
             foreach = not fused
             _fused = fused
             return AdamW(groups, lr, betas, eps, weight_decay, fused=_fused, foreach=foreach)
+        elif optimizer_type == "adafactor":
+            return _build_adafactor(groups, lr=lr, weight_decay=weight_decay, model=model)
         elif optimizer_type == "anyprecision_adamw":
             return AnyPrecisionAdamW(groups, lr, betas, eps, weight_decay)
         else:
-            raise ValueError("Only adamw and anyprecision_adamw are supported as optimizers.")
+            raise ValueError("Only adamw, adafactor and anyprecision_adamw are supported as optimizers.")
 
     optimizer_dict: Dict[str, Optimizer] = {}
     for para in parallel_state.extra_parallel_names:
