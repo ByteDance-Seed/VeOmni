@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -116,7 +117,7 @@ def test_build_optimizer_and_config_validation():
 
 
 @pytest.mark.launch_plan(provider=_CI_CPU)
-def test_closure_enables_grad_and_layout_mismatch_resets_step():
+def test_closure_enables_grad_and_layout_mismatch_resets_step(tmp_path):
     # Closure computing loss.backward() must run with gradients enabled inside @torch.no_grad() step().
     torch.manual_seed(0)
     param = nn.Parameter(torch.randn(4, 6))
@@ -131,14 +132,82 @@ def test_closure_enables_grad_and_layout_mismatch_resets_step():
     loss = opt.step(_closure)
     assert loss is not None and param.grad is not None and opt.state[param]["step"] == 1
 
-    # Simulate partial cross-topology resume where `step` survived without matching moment keys:
-    # stale `step` and incompatible keys must reset together to avoid bias-correction blowup.
-    opt.state[param] = {"step": 10000, "RMS": 0.0, "exp_avg_sq": torch.ones_like(param)}
-    param.grad = torch.ones_like(param)
-    opt.step()
-    assert opt.state[param]["step"] == 1
-    assert "exp_avg_sq" not in opt.state[param]
-    assert "exp_avg_sq_row" in opt.state[param] and "exp_avg_sq_col" in opt.state[param]
+    # Real DCP save/load round-trip toggling factoring in both directions (factored <-> unfactored):
+    # DCP pre-initializes destination moment keys via `_init_optim_state` and still restores saved
+    # `step`; the persisted `factored` marker must detect the layout change and reset `step` + moments
+    # to match a fresh step-1 update (avoiding stale-step bias-correction blowup).
+    ep_spec = SimpleNamespace(placement=Shard(0), persistent_fsdp_shard_dim=None, para_mesh=None)
+    for src_factored, dst_factored in ((True, False), (False, True)):
+        torch.manual_seed(11)
+        src_model = nn.Linear(6, 4, bias=False)
+        src_specs = {} if src_factored else {id(src_model.weight): ep_spec}
+        src_opt = DistributedAdafactor(
+            src_model.parameters(),
+            lr=1e-3,
+            eps=(1e-30, 1e-3),
+            clip_threshold=1.0,
+            decay_rate=-0.8,
+            beta1=None,
+            weight_decay=1e-4,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+            extra_parallel_specs=src_specs,
+        )
+        for _ in range(5):
+            src_model.weight.grad = torch.randn_like(src_model.weight)
+            src_opt.step()
+        assert src_opt.state[src_model.weight]["step"] == 5
+        assert src_opt.state[src_model.weight]["factored"] is src_factored
+
+        ckpt_dir = tmp_path / f"dcp_{src_factored}_to_{dst_factored}"
+        DistributedCheckpointer.save(str(ckpt_dir), {"model": src_model, "optimizer": src_opt})
+
+        dst_model = nn.Linear(6, 4, bias=False)
+        dst_specs = {} if dst_factored else {id(dst_model.weight): ep_spec}
+        dst_opt = DistributedAdafactor(
+            dst_model.parameters(),
+            lr=1e-3,
+            eps=(1e-30, 1e-3),
+            clip_threshold=1.0,
+            decay_rate=-0.8,
+            beta1=None,
+            weight_decay=1e-4,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+            extra_parallel_specs=dst_specs,
+        )
+        DistributedCheckpointer.load(str(ckpt_dir), {"model": dst_model, "optimizer": dst_opt})
+
+        # Reference fresh optimizer starting from the exact restored weights on the destination layout.
+        fresh_model = nn.Linear(6, 4, bias=False)
+        with torch.no_grad():
+            fresh_model.weight.copy_(dst_model.weight)
+        fresh_specs = {} if dst_factored else {id(fresh_model.weight): ep_spec}
+        fresh_opt = DistributedAdafactor(
+            fresh_model.parameters(),
+            lr=1e-3,
+            eps=(1e-30, 1e-3),
+            clip_threshold=1.0,
+            decay_rate=-0.8,
+            beta1=None,
+            weight_decay=1e-4,
+            scale_parameter=False,
+            relative_step=False,
+            warmup_init=False,
+            extra_parallel_specs=fresh_specs,
+        )
+
+        next_grad = torch.randn_like(dst_model.weight)
+        dst_model.weight.grad = next_grad.clone()
+        fresh_model.weight.grad = next_grad.clone()
+        dst_opt.step()
+        fresh_opt.step()
+
+        assert dst_opt.state[dst_model.weight]["step"] == 1
+        assert dst_opt.state[dst_model.weight]["factored"] is dst_factored
+        torch.testing.assert_close(dst_model.weight, fresh_model.weight, rtol=0, atol=0)
 
 
 class _ToyDenseModel(nn.Module):

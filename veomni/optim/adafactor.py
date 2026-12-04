@@ -154,14 +154,18 @@ class DistributedAdafactor(Adafactor):
                 col_update = _mean_over_dim(squared_update, dim=-2) if factored else None
 
                 expected_sq_keys = ("exp_avg_sq_row", "exp_avg_sq_col") if factored else ("exp_avg_sq",)
-                has_expected_state = all(key in state for key in expected_sq_keys) and (
-                    not use_first_moment or "exp_avg" in state
+                has_expected_state = (
+                    state.get("factored", factored) == factored
+                    and all(key in state for key in expected_sq_keys)
+                    and (not use_first_moment or "exp_avg" in state)
                 )
                 if not has_expected_state:
-                    # Also resets stale `step` and incompatible moment keys when resuming
-                    # across topologies that toggle factoring (e.g. para_size=1 <-> >1).
+                    # Also resets stale `step` and incompatible/cold moment keys when DCP
+                    # resumes across topologies that toggle factoring (e.g. para_size=1 <-> >1),
+                    # where `_init_optim_state` pre-fills destination moment keys before load.
                     state.clear()
                     state["step"] = 0
+                    state["factored"] = factored
                     if use_first_moment:
                         state["exp_avg"] = torch.zeros_like(grad)
                     if factored:
@@ -171,6 +175,7 @@ class DistributedAdafactor(Adafactor):
                         state["exp_avg_sq"] = torch.zeros_like(grad)
                     state["RMS"] = 0.0
                 else:
+                    state["factored"] = factored
                     if use_first_moment:
                         state["exp_avg"] = _adafactor_state_like(state["exp_avg"], grad, "exp_avg")
                     if factored:
