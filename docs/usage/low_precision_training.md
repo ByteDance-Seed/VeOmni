@@ -93,6 +93,112 @@ model:
 - **Shapes**: Plain `nn.Linear` projections with `in_features` and `out_features` divisible by 16.
 - **Implementation**: [`veomni/ops/torchao.py`](../../veomni/ops/torchao.py), invoked by [`veomni/ops/kernels/linear/standard/torchao.py`](../../veomni/ops/kernels/linear/standard/torchao.py) and [`veomni/ops/kernels/gated_mlp/standard/torchao.py`](../../veomni/ops/kernels/gated_mlp/standard/torchao.py).
 
+### Rollout parity of float8 checkpoints
+
+A float8 checkpoint holds plain floating-point weights, so a rollout backend that serves it in FP8
+quantizes them **online**, when it loads the model, under its own convention. The table states that
+convention for vLLM 0.34.0 next to what the training forward does, read from both sources.
+
+| | Training forward (`torchao` row, `dtype: fp8`) | vLLM `quantization: fp8_per_tensor` | vLLM `quantization: fp8_per_channel` |
+|---|---|---|---|
+| Weight scale | recomputed on every forward from the BF16 weight and never stored: `tensorwise` one per projection; `rowwise` one per output channel, rounded down to a power of two | one per **layer weight**, computed once at load. vLLM fuses q / k / v into one layer and gate / up into another, so a single scale spans each fused block | one per output channel, computed once at load |
+| Activation scale | dynamic: per tensor (`tensorwise`) or per token (`rowwise`) | dynamic: per token where the CUTLASS FP8 kernel is available, per tensor otherwise | dynamic, per token |
+| Weight cast | `tensorwise`: `float32(W) * (448 / amax)`; `rowwise`: `float32(W) * 2^floor(log2(448 / amax))` | `W * reciprocal(amax / 448)` | `W / (amax / 448)` |
+| Coverage | all `q / k / v / o` and `gate / up / down`; never `lm_head` | the same projections; `lm_head` and the embedding stay BF16 | the same |
+
+For a checkpoint without a quantization config, the older vLLM name `fp8` still resolves to
+`fp8_per_tensor` in 0.34.0, with a deprecation warning.
+
+How the recipes line up with the two vLLM schemes:
+
+- `tensorwise` and `fp8_per_tensor` derive the same scale, `448 / amax`. A projection that vLLM does
+  not fuse (`o_proj`, `down_proj`) therefore gets the same weight rounding on both sides; inside a
+  fused block only the part that carries the block's amax does. The two casts are separate float32
+  roundings of the same multiplier, so they can only part ways where the exact scaled weight sits
+  on, or within a few float32 ulps of, an E4M3 midpoint.
+- `rowwise` and `fp8_per_channel` have the same granularity but not the same scale: the rowwise
+  recipes round it down to a power of two (torchao's `ROWWISE` and `ROWWISE_WITH_GW_HP` recipes set
+  `round_scales_to_power_of_2`), so their weight codes are not shared with an engine that scales by
+  `amax / 448`. The power of two makes the cast itself exact: the codes are the round-to-nearest-even
+  of `W * 2**k`.
+
+The two tests `test_float8_tensorwise_weight_codes_match_rollout_per_tensor_fp8` and
+`test_float8_rowwise_weight_codes_use_power_of_two_scales` in
+[`tests/models/test_float8_training.py`](../../tests/models/test_float8_training.py) pin these
+relationships.
+
+Measured on Qwen3-0.6B and Qwen3-1.7B: pretrained weights, 64 prompts / 7,615 scored response
+tokens, one sequence per forward, BF16 KV cache, vLLM 0.34.0 (torch 2.14.0) against VeOmni on
+torch 2.11.0, on one RTX PRO 6000 Blackwell. KL is the exact full-vocabulary divergence in nats
+per token; brackets are 95% bootstrap intervals over prompts. The first table scores each path
+against the VeOmni BF16 forward (`KL(VeOmni BF16 ‖ path)`):
+
+| Path | mean KL, 0.6B | mean KL, 1.7B |
+|---|---|---|
+| VeOmni float8, `tensorwise` | 1.91e-2 [1.79, 2.05] | 2.14e-2 [1.96, 2.32] |
+| VeOmni float8, `rowwise` | 1.90e-2 [1.78, 2.01] | 1.83e-2 [1.71, 1.96] |
+| vLLM FP8, `quantization: fp8_per_tensor` | 1.76e-2 [1.65, 1.87] | 1.81e-2 [1.68, 1.97] |
+| vLLM FP8, `quantization: fp8_per_channel` | 1.72e-2 [1.62, 1.83] | 1.76e-2 [1.62, 1.91] |
+| vLLM BF16 | 1.08e-3 [1.02, 1.13] | 1.14e-3 [1.09, 1.21] |
+
+The second table pairs a training forward with a rollout forward (`KL(training ‖ rollout)`):
+
+| Training forward ‖ Rollout forward | mean KL, 0.6B | mean KL, 1.7B |
+|---|---|---|
+| VeOmni BF16 ‖ vLLM BF16 | 1.08e-3 [1.02, 1.13] | 1.14e-3 [1.09, 1.21] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 2.33e-2 [2.17, 2.50] | 2.48e-2 [2.29, 2.69] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 3.51e-2 [3.30, 3.75] | 3.87e-2 [3.56, 4.19] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 3.48e-2 [3.26, 3.74] | 3.06e-2 [2.86, 3.27] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 3.51e-2 [3.29, 3.75] | 3.42e-2 [3.20, 3.66] |
+
+How many weights the two sides of a pairing cast to the same E4M3 code (layer 0, seven
+projections; the other layers use the same two casts):
+
+| Weight cast pair | same code, 0.6B | same code, 1.7B |
+|---|---|---|
+| `tensorwise` ‖ `fp8_per_tensor` with one scale per fused block, as vLLM computes it | 0.774 | 0.625 |
+| `tensorwise` ‖ per-tensor cast from each projection's own amax | 1.000 | 0.9996 |
+| `rowwise` ‖ per-channel cast with the multiplier rounded down to a power of two | 1.000 | 1.000 |
+| `rowwise` ‖ `fp8_per_channel` | 0.106 | 0.062 |
+
+- Float8 costs 1.7–2.1e-2 nats per token against BF16 in either engine, on both models. The BF16
+  gap between the two engines (different attention and norm kernels, different torch builds) is
+  1.1e-3, about 15–20 times smaller.
+- `tensorwise` paired with `fp8_per_tensor` is the closest pairing on both models (2.3e-2 and
+  2.5e-2). The two sides round a weight the same way wherever they share the scale: `o_proj`,
+  `down_proj`, and the projection of each fused block that carries its amax. The three other
+  pairings share at most 0.11 of their weight codes and land at 3.1e-2 to 3.9e-2, within 15% of the
+  sum of their two single-path errors.
+- Equal granularity alone does not close the gap. `rowwise` and `fp8_per_channel` both scale per
+  output channel, but the power of two sets their scales apart, and that pairing stays at 3.1e-2
+  to 3.5e-2.
+- The change is concentrated on few tokens: the median \|Δlog p\| of the float8 paths is 0.02–0.06
+  against a mean of 0.14–0.21.
+
+`tensorwise` paired with `fp8_per_tensor` stays the closest pairing after a pass through the
+trainer. Qwen3-0.6B took 30 SFT steps with the `rowwise` recipe in `tasks/train_text.py` (AdamW,
+lr 1e-4, global batch 8, ultrachat_200k `train_sft`), and the HF export written at train end was
+scored the same way:
+
+| Training forward ‖ Rollout forward | mean \|Δlog p\| | mean KL |
+|---|---|---|
+| VeOmni BF16 ‖ vLLM BF16 | 0.030 [0.028, 0.031] | 8.52e-4 [8.17, 8.87] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_tensor` | 0.132 [0.126, 0.138] | 1.65e-2 [1.53, 1.77] |
+| VeOmni float8 `tensorwise` ‖ vLLM `fp8_per_channel` | 0.152 [0.145, 0.160] | 2.20e-2 [2.06, 2.36] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_channel` | 0.157 [0.148, 0.165] | 2.21e-2 [2.06, 2.37] |
+| VeOmni float8 `rowwise` ‖ vLLM `fp8_per_tensor` | 0.158 [0.150, 0.164] | 2.29e-2 [2.13, 2.45] |
+
+The other three pairings stay close together at 2.2e-2 to 2.3e-2. On this checkpoint every float8
+KL is lower than on the pretrained weights (the single float8 paths score 1.09e-2 to 1.28e-2 against
+its BF16 forward), while that BF16 forward itself has moved: it differs from the pretrained one by
+0.94 mean \|Δlog p\| on the same prompts. The run was a standalone single-GPU job that follows the
+stock Qwen3 SFT recipe (`fsdp_mode: ddp`, `init_device: cuda`, mixed precision off), so the weights
+stayed BF16 instead of an FSDP float32 master copy.
+
+These are forward-path numbers for two small models, one prompt set and one GPU generation; the
+multi-GPU FSDP2 setup was not measured. A QAT recipe trains against its own rounding and is not
+covered by these tables.
+
 ---
 
 ## TorchAO MXFP8 (`dtype: mxfp8`)
@@ -264,7 +370,7 @@ and the complete example in
 Config round-tripping, per-site handle resolution, lazy-import guards,
 shape/recipe validation, hardware checks, and missing/mismatched-torchao errors
 run on CPU without `torchao`. GPU tests (native `aten::_scaled_mm`, FSDP2
-training, DCP resume, HF export) require the `float8` extra and skip when
+training, DCP resume, HF export, rollout weight-code parity) require the `float8` extra and skip when
 `torchao` is absent:
 
 ```bash
