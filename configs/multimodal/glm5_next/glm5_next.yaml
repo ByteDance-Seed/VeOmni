@@ -1,0 +1,67 @@
+# GLM-5.3-Flash VLM SFT (eager-first). Point model_path at a BF16 (or
+# dequantized) checkpoint; official HF releases ship FP8 and need conversion.
+#
+# Text-tower Ulysses SP is supported (KDA head-shard + DSA hybrid). Keep
+# cp_size=1 (CP refused). Vision attention already has an internal Ulysses
+# path; e2e parallel covers the CG entry with SP, but prefer validating a
+# real vision+text workload before raising ulysses_size in this YAML.
+# Use chat_template=glm5_next so <|image|>/<|video|> pads match the released
+# GLM tokenizer (not qwen3vl). Switch-style load_balancing_loss is refused
+# (sigmoid + bias router).
+#
+# Packed multi-sample dyn_bsz is NOT supported (KDA recurrent state + DSA
+# visibility ignore pack boundaries). Keep train.dyn_bsz=false; the text tower
+# raises if cu_seq_lens_q encodes >1 content sample.
+
+model:
+  # model_path: /path/to/GLM-5.3-Flash-bf16
+  ops_implementation:
+    attn_implementation: eager
+    moe_implementation: eager
+    cross_entropy_loss_implementation: chunk_loss
+    rms_norm_implementation: eager
+    gated_mlp_implementation: eager
+    rotary_pos_emb_implementation: eager
+    rotary_pos_emb_vision_implementation: eager
+    mhc_implementation: eager
+  optimizer:
+    type: adamw
+    lr: 1.0e-4
+    lr_decay_style: cosine
+    max_grad_norm: 1.0
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+    init_device: meta
+    ulysses_size: 1
+    ep_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+  chat_template: glm5_next
+
+data:
+  train_path: your_vlm_dataset
+  data_type: conversation
+  max_seq_len: 4096
+  train_size: 100000
+  text_keys: messages
+  dyn_bsz_buffer_size: 200
+
+train:
+  # See file header: packing / dyn_bsz multi-sample is unsupported for KDA+DSA.
+  dyn_bsz: false
+  global_batch_size: 8
+  micro_batch_size: 1
+  bsz_warmup_ratio: 0.007
+  num_train_epochs: 1
+  enable_full_determinism: false
+  empty_cache_steps: 500
+  checkpoint:
+    output_dir: glm5-next-flash-vlm-sft
+    manager: dcp
+    save_steps: 0
+    save_epochs: 1
+    save_hf_weights: true
+  wandb:
+    project: VeOmni
+    name: glm5-next-flash-vlm-sft

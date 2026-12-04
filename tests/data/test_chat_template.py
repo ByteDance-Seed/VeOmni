@@ -192,6 +192,7 @@ def test_qwen2_5vl_is_an_alias_of_qwen2vl():
         ("qwen2vl", True),
         ("qwen2_5vl", True),
         ("qwen3vl", True),
+        ("glm5_next", True),
     ],
 )
 def test_one_registry_holds_both_template_kinds(template_name, is_multimodal):
@@ -240,6 +241,211 @@ def test_qwen_vl_rejects_pads_that_collide_with_unk(template_name):
 
     with pytest.raises(ValueError, match=r"requires the <\|image_pad\|> and <\|video_pad\|> tokenizer tokens"):
         build_chat_template(template_name, _Processor(_PadlessTokenizer()))
+
+
+def _render_fake_glm_chat_template(messages, *, add_generation_prompt):
+    """Mirror the released GLM jinja for the simple user/assistant path under test."""
+    rendered = "[gMASK]<sop><|system|>Reasoning Effort: Max"
+    for message in messages:
+        role = message["role"]
+        content = message["content"]
+        if role == "system":
+            rendered += f"<|system|>{content}"
+        elif role == "user":
+            rendered += f"<|user|>{content}"
+        elif role == "assistant":
+            rendered += "<|assistant|><think></think>"
+            if content:
+                rendered += content
+        else:
+            raise ValueError(f"unsupported role {role!r}")
+    if add_generation_prompt:
+        rendered += "<|assistant|><think>"
+    return rendered
+
+
+class _Glm5NextSpecialTokenizer:
+    """Minimal tokenizer with GLM multimodal pads and native turn markers."""
+
+    unk_token_id = -1
+    eos_token = "<|endoftext|>"
+    eos_token_id = 40
+    _SPECIALS = {
+        "<|begin_of_image|>": 12,
+        "<|end_of_image|>": 13,
+        "<|begin_of_video|>": 14,
+        "<|end_of_video|>": 15,
+        "<|assistant|>": 22,
+        "<|system|>": 20,
+        "<|user|>": 21,
+        "<|image|>": 10,
+        "<|video|>": 11,
+        "[gMASK]": 30,
+        "<sop>": 31,
+        "<think>": 32,
+        "</think>": 33,
+        "<|endoftext|>": 40,
+        "<|im_start|>": 5,
+        "<|im_end|>": 6,
+    }
+
+    def convert_tokens_to_ids(self, token):
+        return self._SPECIALS.get(token, self.unk_token_id)
+
+    def encode(self, text, add_special_tokens=False):
+        ids, position = [], 0
+        while position < len(text):
+            for token, token_id in self._SPECIALS.items():
+                if text.startswith(token, position):
+                    ids.append(token_id)
+                    position += len(token)
+                    break
+            else:
+                ids.append(ord(text[position]) + 1000)
+                position += 1
+        return ids
+
+
+class _Glm5NextNativeProcessor:
+    """Processor stub that renders through a GLM-shaped fake chat template."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+        assert tokenize is False
+        return _render_fake_glm_chat_template(messages, add_generation_prompt=add_generation_prompt)
+
+
+def test_glm5_next_template_emits_distinct_image_and_video_masks():
+    template = build_chat_template("glm5_next", _Glm5NextNativeProcessor(_Glm5NextSpecialTokenizer()))
+    encoded = template.encode_messages(
+        [
+            ("user", ("image", None), ("text", "see"), ("video", None)),
+            ("assistant", ("text", "ok")),
+        ],
+        {"image": [2], "video": [3]},
+    )
+    input_ids = encoded["input_ids"]
+    image_slots = int((input_ids == TYPE2INDEX["input"]["image"]).sum())
+    video_slots = int((input_ids == TYPE2INDEX["input"]["video"]).sum())
+    assert image_slots == 2
+    assert video_slots == 3
+
+
+def test_glm5_next_template_matches_native_prefix_and_supervises_stop():
+    tokenizer = _Glm5NextSpecialTokenizer()
+    template = build_chat_template("glm5_next", _Glm5NextNativeProcessor(tokenizer))
+    encoded = template.encode_messages(
+        [
+            ("user", ("text", "hi")),
+            ("assistant", ("text", "yo")),
+        ],
+        {},
+    )
+    input_ids = encoded["input_ids"].tolist()
+    labels = encoded["labels"].tolist()
+    expected_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    expected_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(expected_messages, add_generation_prompt=False),
+        add_special_tokens=False,
+    ) + [tokenizer.eos_token_id]
+    prompt_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(expected_messages[:1], add_generation_prompt=True),
+        add_special_tokens=False,
+    )
+    assert input_ids == expected_ids
+    assert input_ids[:2] == [tokenizer._SPECIALS["[gMASK]"], tokenizer._SPECIALS["<sop>"]]
+    assert tokenizer._SPECIALS["<think>"] in input_ids
+    assert tokenizer._SPECIALS["</think>"] in input_ids
+    assert tokenizer._SPECIALS["<|im_start|>"] not in input_ids
+    assert labels[: len(prompt_ids)] == [IGNORE_INDEX] * len(prompt_ids)
+    assert labels[len(prompt_ids) :] == expected_ids[len(prompt_ids) :]
+    assert labels[-1] == tokenizer.eos_token_id
+    yo_id = tokenizer.encode("yo", add_special_tokens=False)[0]
+    assert yo_id in labels
+
+
+def test_glm5_next_template_appends_eos_only_after_final_assistant():
+    tokenizer = _Glm5NextSpecialTokenizer()
+    template = build_chat_template("glm5_next", _Glm5NextNativeProcessor(tokenizer))
+    encoded = template.encode_messages(
+        [
+            ("user", ("text", "hi")),
+            ("assistant", ("text", "one")),
+            ("user", ("text", "again")),
+            ("assistant", ("text", "two")),
+        ],
+        {},
+    )
+    input_ids = encoded["input_ids"].tolist()
+    labels = encoded["labels"].tolist()
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "one"},
+        {"role": "user", "content": "again"},
+        {"role": "assistant", "content": "two"},
+    ]
+    # Mid-turn native history has no eos between assistant "one" and user "again".
+    native_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(messages, add_generation_prompt=False),
+        add_special_tokens=False,
+    )
+    expected_ids = native_ids + [tokenizer.eos_token_id]
+    assert input_ids == expected_ids
+    assert input_ids.count(tokenizer.eos_token_id) == 1
+    assert input_ids[-1] == tokenizer.eos_token_id
+
+    first_assistant_end = len(
+        tokenizer.encode(
+            _render_fake_glm_chat_template(messages[:2], add_generation_prompt=False),
+            add_special_tokens=False,
+        )
+    )
+    second_user_end = len(
+        tokenizer.encode(
+            _render_fake_glm_chat_template(messages[:3], add_generation_prompt=False),
+            add_special_tokens=False,
+        )
+    )
+    second_prompt_len = len(
+        tokenizer.encode(
+            _render_fake_glm_chat_template(messages[:3], add_generation_prompt=True),
+            add_special_tokens=False,
+        )
+    )
+    # Second user span (including the <|user|> that follows the first assistant) is ignored.
+    assert labels[first_assistant_end:second_user_end] == [IGNORE_INDEX] * (second_user_end - first_assistant_end)
+    # Final assistant content + eos are supervised; generation prefix is not.
+    assert labels[second_user_end:second_prompt_len] == [IGNORE_INDEX] * (second_prompt_len - second_user_end)
+    assert labels[second_prompt_len:] == expected_ids[second_prompt_len:]
+    assert labels[-1] == tokenizer.eos_token_id
+    one_id = tokenizer.encode("one", add_special_tokens=False)[0]
+    two_id = tokenizer.encode("two", add_special_tokens=False)[0]
+    assert one_id in labels
+    assert two_id in labels
+
+
+def test_glm5_next_rejects_pads_that_collide_with_unk():
+    class _PadlessTokenizer(_Glm5NextSpecialTokenizer):
+        unk_token_id = 7
+
+        def convert_tokens_to_ids(self, token):
+            return self.unk_token_id
+
+    with pytest.raises(ValueError, match=r"requires the .*tokenizer tokens"):
+        build_chat_template("glm5_next", _Glm5NextNativeProcessor(_PadlessTokenizer()))
+
+
+def test_glm5_next_rejects_missing_media_marker():
+    class _MissingBeginVideo(_Glm5NextSpecialTokenizer):
+        def convert_tokens_to_ids(self, token):
+            if token == "<|begin_of_video|>":
+                return self.unk_token_id
+            return super().convert_tokens_to_ids(token)
+
+    with pytest.raises(ValueError, match=r"<\|begin_of_video\|>"):
+        build_chat_template("glm5_next", _Glm5NextNativeProcessor(_MissingBeginVideo()))
 
 
 @pytest.mark.parametrize("template_name", ["qwen2vl", "qwen3vl"])

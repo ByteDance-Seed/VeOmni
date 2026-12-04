@@ -45,6 +45,7 @@ from transformers import PretrainedConfig
 from tests.models.compare import qwen_image_inputs
 from tests.models.tiny_configs import (
     tiny_deepseek_v3_config,
+    tiny_glm5_next_config,
     tiny_glm_moe_dsa_config,
     tiny_gpt_oss_config,
     tiny_qwen2_5_omni_thinker_config,
@@ -212,6 +213,16 @@ _ORACLE_CASES = [
         **_SDPA_MASKED_BACKWARD,
     ),
     Case(
+        "glm5_next-sdpa",
+        "Glm5NextForConditionalGeneration",
+        "causal_lm",
+        tiny_glm5_next_config,
+        _hf("glm5_next", "Glm5NextForConditionalGeneration"),
+        attn_implementation="sdpa",
+        config_overrides=_EAGER_EXPERTS,
+        **_SDPA_MASKED_BACKWARD,
+    ),
+    Case(
         "qwen3_5-text-fa2",
         "Qwen3_5ForCausalLM",
         "qwen3_5_text",
@@ -332,6 +343,15 @@ _LOADER_CASES = [
         config_overrides=_EAGER_EXPERTS,
         **_FP32_EAGER,
     ),
+    Case(
+        "glm5_next-eager-loader",
+        "Glm5NextForConditionalGeneration",
+        "causal_lm",
+        tiny_glm5_next_config,
+        _hf("glm5_next", "Glm5NextForConditionalGeneration"),
+        config_overrides=_EAGER_EXPERTS,
+        **_FP32_EAGER,
+    ),
     Case("qwen3-fa2-loader", "Qwen3ForCausalLM", "causal_lm", tiny_qwen3_config, _hf("qwen3", "Qwen3ForCausalLM")),
     Case(
         "qwen3_moe-fa2-loader",
@@ -347,6 +367,15 @@ _LOADER_CASES = [
         "causal_lm",
         tiny_glm_moe_dsa_config,
         _hf("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
+        attn_implementation="sdpa",
+        config_overrides=_EAGER_EXPERTS,
+    ),
+    Case(
+        "glm5_next-sdpa-loader",
+        "Glm5NextForConditionalGeneration",
+        "causal_lm",
+        tiny_glm5_next_config,
+        _hf("glm5_next", "Glm5NextForConditionalGeneration"),
         attn_implementation="sdpa",
         config_overrides=_EAGER_EXPERTS,
     ),
