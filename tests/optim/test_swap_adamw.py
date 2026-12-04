@@ -23,6 +23,8 @@ device-stream path is only taken on an accelerator host.
 
 from __future__ import annotations
 
+from unittest import mock
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -30,6 +32,7 @@ import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
+import veomni.optim.host_state as host_state_module
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.optim.swap_adamw import SwapAdamW
 from veomni.utils.device import STREAM_DEVICE_TYPES, get_device_type
@@ -768,6 +771,37 @@ def test_could_not_fit_guard_raises_for_oversized_param(cpu_mesh, monkeypatch):
     real.grad = _partition(torch.randn(4, 3), cpu_mesh)
     with pytest.raises(RuntimeError, match="could not fit one parameter's state"):
         opt.step()
+
+
+def test_could_not_fit_advice_names_the_fraction_that_would_fit(cpu_mesh, monkeypatch):
+    # The budget is a fraction of *free* memory, so a parameter that does not fit
+    # at one fraction may fit at a larger one: the error has to say which, instead
+    # of a blanket "lower the fraction" that would make it worse.
+    param = _swap_param(torch.randn(4, 3), cpu_mesh)
+    opt = SwapAdamW([param], lr=1e-2, pin_memory=False)
+    monkeypatch.setattr(opt, "_batch_budget_bytes", lambda *_args: 8)
+    param.grad = _partition(torch.randn(4, 3), cpu_mesh)
+
+    # Free memory can hold the state: point at the fraction that would fit.
+    monkeypatch.setattr(opt, "_device_free_bytes", lambda: opt._param_bytes[param] * 2)
+    with pytest.raises(RuntimeError, match=r"to at least 0\.5\d?\.$"):
+        opt.step()
+
+    # Free memory cannot hold it at any fraction: say the state has to shrink.
+    monkeypatch.setattr(opt, "_device_free_bytes", lambda: opt._param_bytes[param] // 4)
+    with pytest.raises(RuntimeError, match="Even a fraction of 1.0 does not fit"):
+        opt.step()
+
+
+def test_unknown_free_memory_warns_that_the_bound_is_gone(cpu_mesh, monkeypatch):
+    param = nn.Parameter(torch.randn(4, 3))
+    opt = SwapAdamW([param], pin_memory=False)
+    # A backend whose free-memory probes all fail (no mem_get_info, no props).
+    monkeypatch.setattr(opt, "_device_type", "mock")
+    monkeypatch.setattr(host_state_module, "get_torch_device", lambda: object())
+    with mock.patch.object(host_state_module.logger, "warning_once") as warned:
+        assert opt._batch_budget_bytes([param]) == host_state_module._INFINITE_BUDGET
+    assert "unbounded" in warned.call_args.args[0]
 
 
 # ---------------------------------------------------------------------------

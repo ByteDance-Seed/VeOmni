@@ -41,17 +41,6 @@ from .host_state import HostStateMixin
 logger = logging.get_logger(__name__)
 
 
-def _to_local(tensor: Tensor) -> Tensor:
-    """Return the local shard of a DTensor, or the tensor itself otherwise.
-
-    The host momentum buffer holds a plain CPU tensor, so copying to and from it
-    has to go through the local shard rather than the DTensor wrapper.
-    """
-    if isinstance(tensor, DTensor):
-        return tensor.to_local()
-    return tensor
-
-
 try:
     # Reuse upstream's private NS constants and the LR-adjust helper so we
     # match its math without copying it.
