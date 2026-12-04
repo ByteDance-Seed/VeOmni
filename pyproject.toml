@@ -123,6 +123,11 @@ hyper = [
   "hyper-parallel==1.2.0.dev0",
 ]
 
+# Optional MegaMoE kernels; combine with npu or npu_aarch64.
+megamoe = [
+  "hyper-multicore==0.1.0.dev0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+]
+
 # Ascend NPU x86_64 — superset minus CUDA-only kernels (FA2/3/4, FlashQLA).
 npu = [
   "torch==2.10.0+cpu",
@@ -236,6 +241,13 @@ conflicts = [
 
 [tool.uv.sources]
 hyper-parallel = { git = "https://github.com/mindspore-ai/hyper-parallel.git", rev = "f570046629fa7f43428861cba0e54996e1ce6a3d" }
+# Match the HyperMulticore weekly wheel to the Python ABI and Linux architecture.
+hyper-multicore = [
+  { url = "https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/hyper_multicore-0.1.0.dev0-cp311-cp311-linux_aarch64.whl", marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'aarch64'" },
+  { url = "https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/hyper_multicore-0.1.0.dev0-cp311-cp311-linux_x86_64.whl", marker = "sys_platform == 'linux' and python_version == '3.11' and platform_machine == 'x86_64'" },
+  { url = "https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/hyper_multicore-0.1.0.dev0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'aarch64'" },
+  { url = "https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/hyper_multicore-0.1.0.dev0-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and python_version == '3.12' and platform_machine == 'x86_64'" },
+]
 magi-attention = { git = "https://github.com/SandAI-org/MagiAttention.git", rev = "d7ea8afd44c790b65fab68a04a6a0fdd5adbf182" }
 # MagiAttention upstream designates this contributor-maintained support branch
 # for its arbitrary-mask FA4 packages. Dao-AILab does

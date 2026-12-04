@@ -12,7 +12,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU) |
 | Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_hyper_megamoe`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -30,6 +30,29 @@ Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.
 Select `triton` for both DSA indexer and attention on AMD ROCm, or `tilelang`
 for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
 `ulysses_size: 1` and `cp_size: 1`.
+
+## Hyper MegaMoE
+
+Install the prebuilt HyperMulticore wheel with the `megamoe` extra on Linux.
+Use `npu_aarch64` in place of `npu` on ARM.
+
+```bash
+uv sync --frozen --extra npu --extra megamoe
+source .venv/bin/activate
+source /path/to/cann/set_env.sh
+source "$(command -v hyper_multicore_set_env.bash)"
+```
+
+The pinned wheel's Torch 2.10.0 adapter was built with torch-npu 2.10.0.post7. The NPU smoke job uses that post-release from the test image.
+For a different Torch or CANN stack, install a matching [HyperMulticore wheel](https://github.com/mindspore-ai/hyper-multicore/blob/master/docs/build.md).
+
+Set `model.ops_implementation.moe_implementation: fused_hyper_megamoe` in the
+training YAML. This backend supports BF16 SwiGLU experts with merged gate/up
+weights and no clamping. This integration requires EP > 1.
+
+Unit CI checks the adapter with a CPU mock. When MegaMoE code, tests, or pinned wheel change,
+NPU CI also runs forward and backward at EP=2 on Ascend 910B.
+
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
