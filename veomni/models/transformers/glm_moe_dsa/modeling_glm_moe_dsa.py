@@ -209,10 +209,13 @@ class GlmMoeDsaIndexer(nn.Module):
             fused=self.veomni_dsa_indexer.impl != "eager",
             what="cuDNN GLM sparse-attention indexer",
         )
+        # Keep FP32 weights on the eager backend (matching HF 5.24.1); cuDNN
+        # expects weights in `q.dtype`.
+        indexer_weights = weights if self.veomni_dsa_indexer.impl == "eager" else weights.to(q.dtype)
         return self.veomni_dsa_indexer(
             q,
             k,
-            weights.to(q.dtype),
+            indexer_weights,
             self.index_topk,
             ratio=1,
             qhead_per_kv_head=self.n_heads,
@@ -533,7 +536,7 @@ class GlmMoeDsaTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
@@ -705,7 +708,7 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
         "hidden_states": GlmMoeDsaDecoderLayer,
         "attentions": GlmMoeDsaAttention,
     }
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
     _keep_in_fp32_modules = ["indexer.weights_proj"]
 

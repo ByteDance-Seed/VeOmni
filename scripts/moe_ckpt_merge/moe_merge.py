@@ -140,10 +140,12 @@ def _merge_experts_for_group(state_dict: dict, group: MoEGroup):
             print(f"  '{prefix}' not found; using the pre-5.23 spelling '{legacy_prefix}'")
             prefix = legacy_prefix
         else:
-            raise ValueError(
-                f"no expert weights found under '{prefix}' or its pre-5.23 spelling "
-                f"'{legacy_prefix}'; nothing to merge for {group!r}"
+            tried = (
+                f"'{prefix}' or its pre-5.23 spelling '{legacy_prefix}'"
+                if legacy_prefix != prefix
+                else f"'{prefix}'"
             )
+            raise ValueError(f"no expert weights found under {tried}; nothing to merge for {group!r}")
 
     for i in range(group.moe_layer_start_idx, group.num_hidden_layers):
         for proj in ("gate_proj", "up_proj", "down_proj"):

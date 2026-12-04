@@ -210,6 +210,7 @@ documented defaults.
 | Change | VeOmni response |
 |---|---|
 | GLM-MoE-DSA `layer_types` value `deepseek_sparse_attention` → `indexed_attention` | mask mapping key updated to match the new config default |
+| `GlmMoeDsaPreTrainedModel` and `DeepseekV3PreTrainedModel` added `"gate.weight"` to `_keep_in_fp32_modules_strict` (and `dtype=torch.float32` on `TopkRouter` weights) | ported to both modeling files; `GlmMoeDsaIndexer.forward` also keeps `weights` in FP32 on the `eager` backend (preserving `q.dtype` for cuDNN), restoring bitwise parity in `test_low_precision_oracle.py` |
 | `MiniMaxM3VL3DRotaryEmbedding` split into `MiniMaxM3VLRotaryEmbedding` + `MiniMaxM3VLVisionRotaryEmbedding` | tests rebuild the vision reference from a minimal config; the VeOmni class is unchanged and was verified bit-exact against it |
 | `compute_default_rope_parameters` dropped its positional `device` | 45 references across 21 `modeling_*.py` files, but only one *calls* it positionally: bagel's rope override (`seed_omni/modules/bagel/qwen2_mot/modeling.py`), which now moves the table explicitly with `.to(device)`. The rest either define it, pass it as `rope_init_fn`, or call it by keyword |
 | `KimiDynamicCache` base now reads `self.layers` from `is_sliding` / `is_linear` / `is_dummy` | those three overridden from `layer_types`, since this cache deliberately keeps flat per-layer lists and never calls the base `__init__` |

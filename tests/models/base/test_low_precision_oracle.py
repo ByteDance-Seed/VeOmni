@@ -178,21 +178,6 @@ _QWEN3_VL_POS_EMBED = {"logits_equal": False, "atol": 2e-2}
 # differs by up to 3.9e-3 (embed_tokens) on H20.
 _SDPA_MASKED_BACKWARD = {"grads_equal": False, "grad_atol": 1e-2}
 
-# GLM-MoE-DSA's sparse attention picks its top-k key set from bf16 scores, and
-# transformers 5.24.1 changed how that indexer is computed (`layer_types`
-# values were renamed from `deepseek_sparse_attention` to `indexed_attention`,
-# and the indexer itself was reworked). Near a tie, one element flipping in the
-# selected set moves a single logit by about one bf16 ULP at |logit| ~ 1, which
-# is 2e-3 — no longer the bitwise match 5.16.1 gave.
-#
-# Evidence it is a top-k boundary artifact and not a lost mask: causality still
-# holds exactly (changing the last token leaves every earlier logit untouched),
-# the drift is sparse (135 of 2048 elements, 1.9e-3 max, not a uniform shift),
-# and forcing a materialized mask instead of the `is_causal` skip makes the
-# comparison far worse (2.3e-1), which rules out the mask as the cause. The
-# eager case stays bitwise, so this is the sdpa path only.
-_GLM_DSA_SDPA = {"logits_equal": False, "atol": 5e-3, "rtol": 1e-2, **_SDPA_MASKED_BACKWARD}
-
 _ORACLE_CASES = [
     Case(
         "qwen2-fa2",
@@ -224,7 +209,7 @@ _ORACLE_CASES = [
         _hf("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
         attn_implementation="sdpa",
         config_overrides=_EAGER_EXPERTS,
-        **_GLM_DSA_SDPA,
+        **_SDPA_MASKED_BACKWARD,
     ),
     Case(
         "qwen3_5-text-fa2",
@@ -723,13 +708,7 @@ def test_bf16_causal_lm_backward_matches_independent_hf(case: Case):
         input_ids=input_ids.clone(), labels=labels.clone(), use_cache=False, **fwd_kwargs, **ve_kwargs
     ).loss
     loss_ve.backward()
-    if case.logits_equal:
-        assert torch.equal(loss_ve, loss_hf), f"[{case.case_id}] loss {loss_ve.item()} != {loss_hf.item()}"
-    else:
-        # A case that already declares its logits are not bitwise cannot produce a
-        # bitwise loss either: the loss is a reduction over those same logits.
-        # Use the same budget as the logits comparison.
-        torch.testing.assert_close(loss_ve.float(), loss_hf.float(), atol=case.atol, rtol=case.rtol, msg=case.case_id)
+    assert torch.equal(loss_ve, loss_hf), f"[{case.case_id}] loss {loss_ve.item()} != {loss_hf.item()}"
     ve_grads = {name: param.grad for name, param in model_ve.named_parameters() if param.grad is not None}
     assert hf_grads.keys() == ve_grads.keys(), (
         f"[{case.case_id}] gradient sets differ: "

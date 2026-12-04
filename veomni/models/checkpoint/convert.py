@@ -348,16 +348,17 @@ def maybe_convert_fqn_to_index_mapping(
     if converter is None:
         return fqn_to_index_mapping
 
+    base_model = _unwrap_model_for_fqn_mapping(model)
     original_size = len(fqn_to_index_mapping)
     try:
         params = inspect.signature(converter).parameters
         accepts_model = "model" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         accepts_model = False
-    converted = converter(fqn_to_index_mapping, model=model) if accepts_model else converter(fqn_to_index_mapping)
+    converted = converter(fqn_to_index_mapping, model=base_model) if accepts_model else converter(fqn_to_index_mapping)
     if len(converted) != original_size:
         logger.info_rank0(
-            f"Converted fqn_to_index_mapping for {type(model).__name__} ({original_size} -> {len(converted)} entries)."
+            f"Converted fqn_to_index_mapping for {type(base_model).__name__} ({original_size} -> {len(converted)} entries)."
         )
     return converted
 
