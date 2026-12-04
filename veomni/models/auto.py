@@ -310,7 +310,7 @@ def build_foundation_model(
     if attn_implementation is not None:
         init_kwargs["attn_implementation"] = attn_implementation
 
-    if effective_attn not in _VEOMNI_SP_ATTN:
+    if effective_attn not in _VEOMNI_SP_ATTN and config.model_type != "MiniMaxH3DiTModel":
         logger.warning_rank0(
             f"building foundation model with attn_implementation: {effective_attn}.. "
             "you are missing sequence parallelism support. Please use a veomni_* attention implementation for SP."

@@ -169,6 +169,16 @@ class MiniMaxH3PDDHeads(nn.Sequential):
     """Gather all FP32 heads in one FSDP2 unit before rank-local selection."""
 
     def forward(self, hidden_states, step_index):
+        if not isinstance(step_index, list):
+            return self._project(hidden_states, step_index)
+        lengths = [length for _, length in step_index]
+        return torch.cat(
+            [self._project(rows, index) for (index, _), rows in zip(step_index, hidden_states.split(lengths))]
+        )
+
+    def _project(self, hidden_states, step_index):
+        if not 0 <= step_index < len(self):
+            raise IndexError(f"pdd_step_index {step_index} is outside [0, {len(self)}).")
         return self[step_index](hidden_states)
 
 
@@ -571,8 +581,6 @@ class MiniMaxH3FinalLayer(nn.Module):
         if pdd_step_index is not None:
             if self.pdd_out is None:
                 raise ValueError("pdd_step_index was provided but this model has no PDD output heads.")
-            if not 0 <= pdd_step_index < len(self.pdd_out):
-                raise IndexError(f"pdd_step_index {pdd_step_index} is outside [0, {len(self.pdd_out)}).")
             video = self.pdd_out(h, pdd_step_index)
         else:
             video = self.video_out(h)
@@ -773,12 +781,14 @@ class MiniMaxH3DiT(nn.Module):
         # inside the module; the residual / MLP / AdaLN path and the output
         # projections stay local.
         sp_group = get_ulysses_sequence_parallel_group()
-        if not self.audio_enabled and sp_group is not None:
-            raise NotImplementedError("MiniMax-H3-Image does not support sequence parallelism yet.")
         sp_world = dist.get_world_size(sp_group) if sp_group is not None else 1
         sp_rank = dist.get_rank(sp_group) if sp_group is not None else 0
-        if packed_batch and (sp_world != 1 or self._block_offload_enabled):
-            raise ValueError("H3 multi-sample packing does not support sequence parallelism or block offload.")
+        if self.num_attention_heads % sp_world:
+            raise ValueError("MiniMax-H3 requires the number of attention heads to be divisible by ulysses_size.")
+        if packed_batch and (self._block_offload_enabled or (self.audio_enabled and sp_world > 1)):
+            raise ValueError(
+                "H3 multi-sample packing does not support audio/video sequence parallelism or block offload."
+            )
         if packed_batch and (packed_seq_params is None or refiner_packed_seq_params is None):
             raise ValueError("H3 multi-sample packing requires packed_seq_params and refiner_packed_seq_params.")
 
@@ -853,9 +863,19 @@ class MiniMaxH3DiT(nn.Module):
         rope_sin = torch.sin(rope_freqs).to(decoder_input.dtype)
 
         if sp_world > 1:
-            decoder_input = decoder_input.narrow(0, unit * sp_rank, unit)
-            combined_indices = combined_indices.narrow(0, unit * sp_rank, unit)
-            inverse_indices = inverse_indices.narrow(0, unit * sp_rank, unit)
+            shard_start = unit * sp_rank
+            decoder_input = decoder_input.narrow(0, shard_start, unit)
+            combined_indices = combined_indices.narrow(0, shard_start, unit)
+            inverse_indices = inverse_indices.narrow(0, shard_start, unit)
+            if isinstance(pdd_step_index, list):
+                local_steps = []
+                shard_stop = shard_start + unit
+                segment_ends = (*cu_host[1:-1], padded_seq_len)
+                for (head, _), start, stop in zip(pdd_step_index, cu_host, segment_ends):
+                    local_length = min(stop, shard_stop) - max(start, shard_start)
+                    if local_length > 0:
+                        local_steps.append((head, local_length))
+                pdd_step_index = local_steps
 
         hidden = decoder_input
         # Host bounds were read once above and are shared by every block. Bounds stay
