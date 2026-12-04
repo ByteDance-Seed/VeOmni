@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -131,7 +132,10 @@ def test_non_rgb_camera_fails_before_reading_frames(tmp_path, shape, names, info
 def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
     front = "observation.images.front"
     wrist = "observation.images.wrist"
-    video_path = tmp_path / "wrist.mp4"
+    source_root = tmp_path / "source"
+    video_reference = Path("videos") / "wrist.mp4"
+    video_path = source_root / video_reference
+    video_path.parent.mkdir(parents=True)
     video_path.touch()
     raw_rows = []
     for episode_index, start_index in enumerate((10, 12)):
@@ -153,7 +157,7 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
             )
 
     class Source:
-        root = tmp_path
+        root = source_root
         meta = SimpleNamespace(
             features={**_RobotEpisode.meta.features, "observation.state": {"dtype": "float32", "shape": (1,)}},
             camera_keys=[front, wrist],
@@ -161,7 +165,7 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
                 {"length": 2, f"videos/{wrist}/from_timestamp": start, f"videos/{wrist}/to_timestamp": start + 1}
                 for start in (0.0, 1.0)
             ],
-            get_video_file_path=lambda episode, camera: video_path.name,
+            get_video_file_path=lambda episode, camera: video_reference,
             tasks=SimpleNamespace(iloc=[SimpleNamespace(name=task) for task in ("Pick up", "Move", "Put down")]),
             fps=2,
         )
@@ -174,7 +178,7 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
             pytest.fail("Episode export should read video references without decoding video frames")
 
     source = Source()
-    output = tmp_path / "export.parquet"
+    output = tmp_path / "export" / "episodes.parquet"
     export_lerobot_episodes(source, output)
     dataset = build_dataset("mapping", train_path=str(output))
 
@@ -192,7 +196,7 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
         assert episode["action"] == [[-start, 0.25], [-start - 1, 0.25]]
         assert episode["observations"]["observation.joint_vel"][0] == [start, -start, 0.5]
         assert episode["video_keys"] == [wrist]
-        assert episode["videos"] == [str(video_path.resolve())]
+        assert episode["videos"] == [video_reference.as_posix()]
         assert episode["video_from_timestamps"] == [float(episode_index)]
         assert episode["video_to_timestamps"] == [float(episode_index + 1)]
         with Image.open(BytesIO(episode["images"][front][1])) as image:
@@ -204,3 +208,6 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
     with pytest.raises(ValueError, match="Episode 1 is incomplete"):
         export_lerobot_episodes(source, output)
     assert output.read_bytes() == published
+
+    relocated_root = source_root.rename(tmp_path / "relocated-source")
+    assert (relocated_root / dataset[1]["videos"][0]).is_file()

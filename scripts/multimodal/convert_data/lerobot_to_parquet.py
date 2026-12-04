@@ -152,7 +152,7 @@ def export_lerobot_episodes(dataset, output_path: Path) -> None:
                 path = dataset.root / dataset.meta.get_video_file_path(episode_index, key)
                 if not path.is_file():
                     raise FileNotFoundError(path)
-                row["videos"].append(str(path.resolve()))
+                row["videos"].append(path.relative_to(dataset.root).as_posix())
                 row["video_from_timestamps"].append(metadata[f"videos/{key}/from_timestamp"])
                 row["video_to_timestamps"].append(metadata[f"videos/{key}/to_timestamp"])
             if extra_vectors:

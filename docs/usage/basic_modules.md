@@ -136,12 +136,14 @@ different versions of `datasets`.
 python scripts/multimodal/convert_data/lerobot_to_parquet.py \
     --repo-id hud-evals/datavendor-test-lerobot \
     --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
     --episodes 1 \
     --output episode-1.parquet
 ```
 
-Pass `--root` to use an existing local dataset. The `--revision` option
-selects the Hub revision for downloads. The converter creates missing output directories.
+Pass `--root` to select where LeRobot reads or downloads the source dataset.
+The `--revision` option selects the Hub revision for downloads. The converter
+creates missing output directories.
 
 By default, each row contains one complete episode. The `state`, `action`,
 `index`, `frame_index`, `timestamp`, and `task_index` sequences share the same
@@ -150,12 +152,15 @@ Additional one-dimensional `float32` features are stored under `observations`.
 Single-component vectors are stored as one-element lists per timestep.
 
 For video-backed cameras, `video_keys`, `videos`, `video_from_timestamps`, and
-`video_to_timestamps` carry the camera names, absolute source MP4 paths, and
-episode boundaries in the source files. To locate a frame, add its episode
-timestamp to the matching camera's start timestamp. Keep the source MP4s
-accessible at those paths. Image-backed cameras store PNG sequences in `images`
-under their original camera names. The converter supports three-channel RGB
-camera metadata and reports unsupported depth or grayscale streams.
+`video_to_timestamps` are parallel lists ordered by camera. Each `videos` entry
+is a path relative to the LeRobot dataset root. Resolve it against the current
+root when loading media, so the root can move with its video directory intact.
+The timestamps delimit a half-open `[from, to)` range in seconds on the shared
+MP4 timeline. Add the timestep's episode timestamp to that camera's `from`
+value to locate the frame. Use a time-range-aware decoder to read these references.
+Image-backed cameras store PNG sequences in `images` under their original camera
+names. The converter supports three-channel RGB camera metadata and reports
+unsupported depth or grayscale streams.
 
 In the VeOmni environment, read the file with the existing builder:
 
@@ -171,6 +176,32 @@ action_chunk = episode["action"][:8]
 Each episode stays intact when VeOmni shuffles rows. A recipe can select
 observation windows and action chunks within that row and apply its own padding,
 masks, and preprocessing. The exporter preserves the original episode timeline.
+
+To reproduce the video alignment check, run this in the LeRobot environment
+after exporting episode 1 with the command above. The check decodes the first
+and last referenced frames for each camera and compares them with the frames
+returned by LeRobot for the same timesteps.
+
+```python
+import pyarrow.parquet as pq
+import torch
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import decode_video_frames
+
+source = LeRobotDataset(
+    "hud-evals/datavendor-test-lerobot", root="./lerobot-source", episodes=[1], video_backend="pyav"
+)
+[episode] = pq.read_table("episode-1.parquet").to_pylist()
+first, last = source[0], source[len(source) - 1]
+for key, path, start, end in zip(
+    episode["video_keys"], episode["videos"],
+    episode["video_from_timestamps"], episode["video_to_timestamps"], strict=True,
+):
+    timestamps = [start + episode["timestamp"][i] for i in (0, -1)]
+    assert all(start <= timestamp < end for timestamp in timestamps)
+    frames = decode_video_frames(source.root / path, timestamps, source.tolerance_s, backend="pyav")
+    torch.testing.assert_close(frames, torch.stack([first[key], last[key]]))
+```
 
 Use `--layout frame` for one row per timestep with inline PNGs and the original
 `observation.state` and `action` columns. This layout serves frame-level consumers
