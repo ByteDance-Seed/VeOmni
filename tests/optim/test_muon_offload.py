@@ -186,7 +186,9 @@ class TestParity:
         swap = _offloaded([swap_p], **_MUON_KWARGS)
         assert swap.device_memory_fraction == 0.8
 
-        monkeypatch.setattr(swap, "_device_type", "cuda")
+        # Non-CPU sentinel: exercise the budgeted path without naming a real
+        # backend, which the device-api guard rejects in tests.
+        monkeypatch.setattr(swap, "_device_type", "mock")
         monkeypatch.setattr(swap, "_device_free_bytes", lambda: 1_000_000)
         assert swap._batch_budget_bytes(swap.param_groups[0]["params"]) == 800_000
 
