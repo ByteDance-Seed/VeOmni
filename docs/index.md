@@ -148,6 +148,7 @@ seed_omni/models/deepseek_v41_flash.md
 
 design/ci_case_scheduling.md
 design/op_selection.md
+design/bounded_activation_offload.md
 design/module_config.md
 design/fused_moe_ops.md
 design/deepgemm_moe.md
