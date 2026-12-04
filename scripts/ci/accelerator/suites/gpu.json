@@ -484,6 +484,26 @@
     ]
   },
   {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
+  },
+  {
+    "name": "muon-offload-device-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload_device.py"
+    ]
+  },
+  {
     "name": "45-unit",
     "suite": "unit",
     "conditional": false,

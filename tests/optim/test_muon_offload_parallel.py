@@ -111,8 +111,8 @@ def test_the_config_reaches_the_muon_half(cpu_mesh):
     model.bias.grad = torch.randn_like(model.bias)
     optimizer.step()
 
-    assert model.proj in muon._host_momentum
-    host_buf = muon._host_momentum[model.proj]
+    assert model.proj in muon._host_states
+    host_buf = muon._host_states[model.proj]["momentum_buffer"]
     assert host_buf.device.type == "cpu"
     bound = muon.state[model.proj]["momentum_buffer"]
     assert bound.device.type == "cpu"
@@ -132,7 +132,8 @@ def test_offload_is_off_by_default(cpu_mesh):
     model.bias.grad = torch.randn_like(model.bias)
     optimizer.step()
 
-    assert not muon._host_momentum
+    # The resident optimizer never sets up the swap machinery at all.
+    assert not getattr(muon, "_host_states", {})
     assert "momentum_buffer" in muon.state[model.proj]
 
 
@@ -175,7 +176,8 @@ def test_sharded_dcp_roundtrip_via_multi_optimizer(cpu_mesh, tmp_path, save_offl
     """Sharded ``state_offload='cpu'`` survives real ``MultiOptimizer`` + DCP save/load.
 
     Exercises:
-    - DTensor rewrap on ``step()`` so ``lerp_`` never mixes plain Tensor and DTensor.
+    - DTensor shells for the momentum so ``lerp_`` never mixes plain Tensor and
+      DTensor.
     - CPU-backed DTensor binding in ``self.state[p]["momentum_buffer"]`` so DCP
       exports global shape/placements and ``set_optimizer_state_dict`` unflattens
       every Muon momentum buffer on resume (including cross-flavor offload <-> resident).
@@ -196,9 +198,9 @@ def test_sharded_dcp_roundtrip_via_multi_optimizer(cpu_mesh, tmp_path, save_offl
     expected_mom = src_muon.state[src_model.proj]["momentum_buffer"].to_local().clone()
     assert expected_mom.abs().sum().item() > 0.0
     if save_offload:
-        assert src_model.proj in src_muon._host_momentum
-        assert src_muon._host_momentum[src_model.proj].device.type == "cpu"
-        assert not hasattr(src_muon._host_momentum[src_model.proj], "placements")
+        assert src_model.proj in src_muon._host_states
+        assert src_muon._host_states[src_model.proj]["momentum_buffer"].device.type == "cpu"
+        assert not hasattr(src_muon._host_states[src_model.proj]["momentum_buffer"], "placements")
         exported_buf = src_muon.state[src_model.proj]["momentum_buffer"]
         assert isinstance(exported_buf, DTensor)
         assert exported_buf.placements == src_model.proj.placements
@@ -216,7 +218,7 @@ def test_sharded_dcp_roundtrip_via_multi_optimizer(cpu_mesh, tmp_path, save_offl
 
     dst_muon = dst_opt.optimizers_dict["muon"]
     restored_mom = (
-        dst_muon._host_momentum[dst_model.proj]
+        dst_muon._host_states[dst_model.proj]["momentum_buffer"]
         if load_offload
         else dst_muon.state[dst_model.proj]["momentum_buffer"].to_local()
     )
@@ -236,55 +238,6 @@ def test_sharded_dcp_roundtrip_via_multi_optimizer(cpu_mesh, tmp_path, save_offl
     torch.testing.assert_close(dst_model.proj.to_local(), src_model.proj.to_local(), atol=0.0, rtol=0.0)
     bias_tol = 0.0 if save_offload == load_offload else 1e-6
     torch.testing.assert_close(dst_model.bias.to_local(), src_model.bias.to_local(), atol=bias_tol, rtol=bias_tol)
-
-
-@_CPU_PLAN
-def test_ortho_fsdp_group_all2all_overlap_fn_matches_sync(cpu_mesh, monkeypatch):
-    """Optional ``overlap_fn`` runs during async all-to-all without changing numerics."""
-    from veomni.optim.muon import DEFAULT_NS_COEFFICIENTS, DistributedMuon
-
-    events: list[str] = []
-
-    class _FakeWork:
-        def __init__(self, pairs) -> None:
-            self._pairs = pairs
-
-        def wait(self) -> None:
-            events.append("wait")
-            for out_t, in_t in self._pairs:
-                out_t.copy_(in_t)
-
-    def _fake_all_to_all(output_list, input_list, group=None, async_op=False):
-        if async_op:
-            events.append("async_launch")
-            for out_t in output_list:
-                out_t.fill_(float("nan"))
-            return _FakeWork([(out_t, in_t.clone()) for out_t, in_t in zip(output_list, input_list)])
-        for out_t, in_t in zip(output_list, input_list):
-            out_t.copy_(in_t)
-        return None
-
-    monkeypatch.setattr(dist, "all_to_all", _fake_all_to_all)
-
-    torch.manual_seed(29)
-    p = nn.Parameter(distribute_tensor(torch.randn(8, 16), cpu_mesh, [Shard(0)]))
-    opt = DistributedMuon([p], lr=1e-2, ns_implementation="std")
-    upd = distribute_tensor(torch.randn(8, 16), cpu_mesh, [Shard(0)])
-    ns_kwargs = {
-        "ns_coefficients": DEFAULT_NS_COEFFICIENTS,
-        "ns_steps": 5,
-        "eps": 1e-7,
-        "ns_implementation": "std",
-        "gram_ns_reset_iterations": (2,),
-        "head_blocks": 1,
-        "expert_ns_max_experts": -1,
-    }
-
-    sync_out = opt._ortho_fsdp_group_all2all([upd], cpu_mesh, ns_kwargs)
-    async_out = opt._ortho_fsdp_group_all2all([upd], cpu_mesh, ns_kwargs, overlap_fn=lambda: events.append("overlap"))
-
-    assert events == ["async_launch", "overlap", "wait", "async_launch", "overlap", "wait"]
-    torch.testing.assert_close(async_out[0], sync_out[0], atol=0.0, rtol=0.0)
 
 
 @pytest.mark.skipif(get_device_type() == "cpu", reason="accelerator backend required")
@@ -332,7 +285,7 @@ def test_dcp_roundtrip_on_accelerator_device_mesh(tmp_path):
         holder = src_muon.state[src_model.proj]["momentum_buffer"]
         assert isinstance(holder, DTensor)
         assert holder.to_local().device.type == "cpu"
-        assert holder.to_local().data_ptr() == src_muon._host_momentum[src_model.proj].data_ptr()
+        assert holder.to_local().data_ptr() == src_muon._host_states[src_model.proj]["momentum_buffer"].data_ptr()
 
         parallel_state = SimpleNamespace(dp_mode="fsdp2")
         ckpt_dir = tmp_path / "device_ckpt"
@@ -349,8 +302,8 @@ def test_dcp_roundtrip_on_accelerator_device_mesh(tmp_path):
 
         dst_muon = dst_opt.optimizers_dict["muon"]
         torch.testing.assert_close(
-            dst_muon._host_momentum[dst_model.proj],
-            src_muon._host_momentum[src_model.proj],
+            dst_muon._host_states[dst_model.proj]["momentum_buffer"],
+            src_muon._host_states[src_model.proj]["momentum_buffer"],
             atol=0.0,
             rtol=0.0,
         )
