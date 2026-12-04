@@ -481,7 +481,16 @@ def test_bagel_mot_positional_forward_and_default_flex_sdpa_fallback(monkeypatch
     )
     assert out_attn.shape == (2, attn.num_heads, attn.head_dim)
 
+    # Bare train() forward without VeOmni ParallelState must never consult get_parallel_state().
+    def _boom():
+        raise AssertionError("bare BagelQwen2MoT.train() must not call get_parallel_state() when uninitialized")
+
+    monkeypatch.setattr(mot_mod, "is_parallel_state_initialized", lambda: False)
+    monkeypatch.setattr(mot_mod, "get_parallel_state", _boom)
+    assert mot(seq, pos, tok_types, meta)["hidden_states"].shape == (4, cfg.hidden_size)
+
     # SP + dense SDPA is rejected before building a dense mask against sharded tokens.
+    monkeypatch.setattr(mot_mod, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(mot_mod, "get_parallel_state", lambda: SimpleNamespace(sp_size=2))
     with pytest.raises(ValueError, match="fused packed attention backend"):
         mot(seq, pos, tok_types, meta)

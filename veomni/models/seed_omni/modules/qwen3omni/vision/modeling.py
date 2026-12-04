@@ -21,7 +21,7 @@ import torch
 
 from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeVisionEncoder
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel import gather_outputs, sp_pad_and_slice
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
@@ -419,7 +419,7 @@ class Qwen3OmniVisionEncoder(TrainingMixin, BaseMixin, InferenceMixin, Pretraine
         vit_metadata: Optional[Dict[str, Any]] = None,
         is_dummy: bool = False,
     ) -> Dict[str, Any]:
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+        if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
             image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
         else:
             image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)

@@ -45,7 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel import (
     gather_heads_scatter_seq,
     gather_outputs,
@@ -157,7 +157,8 @@ class DeepseekV41VisionAttention(nn.Module):
         sin_full = torch.cat([sin_half, sin_half], dim=-1)
         q, k = self.veomni_rope(q, k, cos_full, sin_full)
 
-        if get_parallel_state().sp_enabled:
+        sp_enabled = is_parallel_state_initialized() and get_parallel_state().sp_enabled
+        if sp_enabled:
             sp_group = get_parallel_state().sp_group
             q = gather_seq_scatter_heads(q, seq_dim=0, head_dim=1, group=sp_group)
             k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, group=sp_group)
@@ -186,7 +187,7 @@ class DeepseekV41VisionAttention(nn.Module):
         )
         out = out.squeeze(0)
 
-        if get_parallel_state().sp_enabled:
+        if sp_enabled:
             out = gather_heads_scatter_seq(out, head_dim=1, seq_dim=0, group=sp_group)
         return self.wo(out.reshape(n, -1).to(x.dtype))
 
@@ -303,7 +304,7 @@ def build_deepseek_v41_vit_metadata(
         sin_parts.append(sin)
     cos = torch.cat(cos_parts, dim=0).to(device)
     sin = torch.cat(sin_parts, dim=0).to(device)
-    if get_parallel_state().sp_enabled:
+    if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
         pad = -cu[-1] % get_parallel_state().sp_size
         if pad:
             cu.append(cu[-1] + pad)
@@ -558,7 +559,7 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
                 vit_metadata["cu_seqlens"],
                 vit_metadata["max_seqlen"],
             )
-        if get_parallel_state().sp_enabled:
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             features = gather_outputs(features, gather_dim=0, group=get_parallel_state().sp_group)
         cu = vit_metadata["cu_seqlens"].tolist()
         ratio = self.config.downsample_ratio

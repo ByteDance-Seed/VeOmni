@@ -36,7 +36,7 @@ from transformers.models.janus.modeling_janus import (
     JanusVQVAEVectorQuantizer,
 )
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.ops import VeomniOp
 from veomni.utils import helper
@@ -559,7 +559,7 @@ class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretraine
         pixel_values: Optional[torch.Tensor] = None,
         is_dummy: bool = False,
     ) -> Dict[str, Any]:
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+        if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
             return self._dummy_encode_outputs(pixel_values)
         return self._encode_pixels(pixel_values)
 
@@ -591,8 +591,19 @@ class JanusVqvae(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretraine
         pre_head = self.generation_head.activation_fn(self.generation_head.proj_out(hidden_states))
         logits = self.generation_head.vision_head(pre_head)
         flat_labels = labels.reshape(-1)
-        ps = get_parallel_state()
         n_valid_local = (flat_labels != -100).sum()
+        if not is_parallel_state_initialized():
+            # Standalone decode without VeOmni ParallelState: compute local
+            # eager CE directly without calling get_parallel_state() or
+            # ForCausalLMLoss.
+            ce_sum = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)).float(),
+                flat_labels,
+                ignore_index=-100,
+                reduction="sum",
+            )
+            return ce_sum / n_valid_local.clamp(min=1)
+        ps = get_parallel_state()
         if n_valid_local > 0:
             return self._vq_ce(
                 pre_head=pre_head,

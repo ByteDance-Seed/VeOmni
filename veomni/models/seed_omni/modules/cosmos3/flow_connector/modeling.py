@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.lora.layers import is_lora_linear
 
 from ....mixins.base_mixin import BaseMixin
@@ -265,7 +265,8 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, PretrainedOmniModule):
     def _sampling_generator(self) -> torch.Generator:
         if self._generator is None:
             self._generator = torch.Generator(device="cpu")
-            self._generator.manual_seed(int(self.config.seed) + get_parallel_state().dp_rank)
+            dp_rank = get_parallel_state().dp_rank if is_parallel_state_initialized() else 0
+            self._generator.manual_seed(int(self.config.seed) + dp_rank)
         return self._generator
 
     def rng_state_dict(self) -> Dict[str, torch.Tensor]:

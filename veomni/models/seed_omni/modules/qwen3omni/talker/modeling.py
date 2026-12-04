@@ -32,7 +32,7 @@ import torch.nn.functional as F
 # only the decode loop.
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeTalkerForConditionalGeneration
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel import reduce_sequence_parallel_loss
 from ......utils.constants import IGNORE_INDEX
 from .....transformers.qwen3_omni_moe.checkpoint_tensor_converter import (
@@ -1036,8 +1036,8 @@ def _reduce_across_ranks(loss: torch.Tensor, num_elements: int) -> torch.Tensor:
     this a rank holding one short utterance would count as much as a rank
     holding four long ones. Same helper the text head's CE uses.
     """
-    parallel_state = get_parallel_state()
-    group = parallel_state.fsdp_group if parallel_state.is_initialized else None
+    parallel_state = get_parallel_state() if is_parallel_state_initialized() else None
+    group = parallel_state.fsdp_group if parallel_state is not None and parallel_state.is_initialized else None
     if group is None:
         # Guarded on the group and not merely on dist being up: with a meshless
         # ambient state ``fsdp_group`` is None, and passing that through would
@@ -1156,8 +1156,8 @@ def _agree_on_the_batch(local_count: int, failure: Optional[str], device: torch.
     and everyone raises — a rank-local failure would otherwise hang its peers
     for an NCCL timeout before saying anything.
     """
-    parallel_state = get_parallel_state()
-    group = parallel_state.fsdp_group if parallel_state.is_initialized else None
+    parallel_state = get_parallel_state() if is_parallel_state_initialized() else None
+    group = parallel_state.fsdp_group if parallel_state is not None and parallel_state.is_initialized else None
     if group is None:
         # Nobody to agree with, so there is nothing to defer: raise the local
         # failure directly. Without this a single-process run would swallow it

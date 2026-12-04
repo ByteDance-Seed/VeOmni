@@ -13,7 +13,7 @@ from torch.nn.functional import scaled_dot_product_attention
 from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
 from transformers.utils import ModelOutput
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad
 from veomni.models.transformers.qwen2.modeling_qwen2 import Qwen2MLP, Qwen2RMSNorm
 from veomni.ops import VeomniOp
@@ -1264,9 +1264,10 @@ class BagelQwen2MoTAttention(nn.Module):
         packed_gen_token_indexes: torch.Tensor,
     ) -> torch.Tensor:
         """Run packed training attention, using async Ulysses when enabled on the active parallel state."""
-        parallel_state = get_parallel_state()
+        parallel_state = get_parallel_state() if is_parallel_state_initialized() else None
         use_async_ulysses = (
-            parallel_state.ulysses_enabled
+            parallel_state is not None
+            and parallel_state.ulysses_enabled
             and bool(parallel_state.async_enabled)
             and self._has_plain_linear_projections()
         )
@@ -1930,7 +1931,11 @@ class BagelQwen2MoTBackbone(nn.Module):
     ) -> torch.Tensor:
         """Run packed training forward across all MoT decoder layers and final expert norms."""
         bound_attn_impl = self._bound_attn_implementation()
-        if get_parallel_state().sp_size > 1 and bound_attn_impl not in _PACKED_FUSED_ATTN_IMPLEMENTATIONS:
+        if (
+            is_parallel_state_initialized()
+            and get_parallel_state().sp_size > 1
+            and bound_attn_impl not in _PACKED_FUSED_ATTN_IMPLEMENTATIONS
+        ):
             raise ValueError(
                 "BAGEL Qwen2-MoT Ulysses sequence parallelism requires a fused packed attention backend "
                 f"({', '.join(_PACKED_FUSED_ATTN_IMPLEMENTATIONS)}), got {bound_attn_impl!r}."

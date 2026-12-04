@@ -17,7 +17,7 @@ from transformers.activations import ACT2FN
 
 from veomni.ops import VeomniOp
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel import gather_outputs
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
@@ -391,7 +391,8 @@ class BagelSiglipNavit(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pre
         different amount and the following modules diverge.
         """
         if (
-            get_parallel_state().sp_size > 1
+            is_parallel_state_initialized()
+            and get_parallel_state().sp_size > 1
             and self.training
             and float(getattr(self.config, "attention_dropout", 0.0)) > 0.0
         ):

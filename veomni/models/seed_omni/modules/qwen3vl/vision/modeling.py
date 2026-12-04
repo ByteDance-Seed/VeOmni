@@ -26,7 +26,7 @@ import torch
 from veomni.models.transformers.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
 from veomni.utils import logging
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel import gather_outputs, sp_pad_and_slice
 from ......models.checkpoint.convert import ConvertedCheckpointTensor
 from ....mixins.base_mixin import BaseMixin
@@ -631,7 +631,7 @@ class Qwen3VLVisionEncoder(
         vit_metadata: Optional[Dict[str, Any]] = None,
         is_dummy: bool = False,
     ) -> Dict[str, Any]:
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+        if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
             image_embeds, deepstack_features = self._dummy_outputs(pixel_values, image_grid_thw)
         else:
             image_embeds, deepstack_features = self._encode(pixel_values, image_grid_thw, vit_metadata)

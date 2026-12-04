@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 import torch
 from transformers.models.janus.modeling_janus import JanusVisionAlignerMLP, JanusVisionModel
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor
 
 from ....mixins.base_mixin import BaseMixin
@@ -181,7 +181,7 @@ class JanusSiglip(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretrain
         # silently corrupt both embeddings and gradients. Under SP the caller
         # all-gathers the batch back in ``forward_post``, so no Ulysses exchange
         # belongs inside the tower. Without SP the flag is a no-op.
-        skip_ulysses = get_parallel_state().sp_size > 1
+        skip_ulysses = is_parallel_state_initialized() and get_parallel_state().sp_size > 1
         vision_out = self.vision_model(pixel_values, return_dict=True, skip_ulysses=skip_ulysses)
         return self.aligner(vision_out.last_hidden_state)
 
@@ -192,7 +192,7 @@ class JanusSiglip(TrainingMixin, MeterMixin, BaseMixin, InferenceMixin, Pretrain
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        if is_dummy and not (self.training and get_parallel_state().fsdp_enabled):
+        if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
             image_embeds = self._dummy_image_embeds(pixel_values)
         else:
             image_embeds = self._encode_pixel_values(pixel_values)

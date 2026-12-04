@@ -80,6 +80,7 @@ def test_vision_dummy_forward_emits_real_shaped_zeros_without_fsdp(monkeypatch):
     layer, no ``None``), so forward_post never branches on the dummy."""
     import veomni.models.seed_omni.modules.qwen3vl.vision.modeling as vision_accelerated
 
+    monkeypatch.setattr(vision_accelerated, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(
         vision_accelerated, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=False, sp_enabled=False)
     )
@@ -125,6 +126,7 @@ def test_vision_dummy_forward_skips_vit_in_eval_even_under_fsdp(monkeypatch):
     fabricates zeros even with FSDP enabled — the real ViT must not run."""
     import veomni.models.seed_omni.modules.qwen3vl.vision.modeling as vision_accelerated
 
+    monkeypatch.setattr(vision_accelerated, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(
         vision_accelerated, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=True, sp_enabled=False)
     )
