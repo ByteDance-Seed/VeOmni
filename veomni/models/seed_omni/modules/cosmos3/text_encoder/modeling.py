@@ -12,7 +12,7 @@ through the FSM context; it is not a second row of the conversation, because the
 MoT still expects one prompt per sample.
 """
 
-from typing import Any
+from typing import Any, List
 
 import torch
 
@@ -99,6 +99,24 @@ class Cosmos3TextEncoder(TextEncoder):
         )
         self._chat_template = template
         return template
+
+    def estimate_flops(self, seqlens: List[int]) -> float:
+        # The base counts the lm_head projection; Cosmos3 only looks embeddings up.
+        del seqlens
+        return 0.0
+
+    @property
+    def tokenizer(self) -> Any:
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self._chat_template = Cosmos3ChatTemplate(
+            tokenizer,
+            generation_marker_ids=self.config.generation_marker_ids,
+            max_sequence_length=self.config.max_sequence_length,
+        )
 
 
 def _conversation_samples(conversation_list: list[Any]) -> list[list[ConversationItem]]:

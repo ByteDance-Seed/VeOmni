@@ -12,7 +12,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.core import (
@@ -111,9 +111,9 @@ TINY_MOT = {
 LATENT_CHANNELS = 2  # patch_latent_dim = 2 * 2 * 2
 
 
-def _modules(attn_implementation: str = "eager", accelerated: bool = True, **mot_overrides):
+def _modules(attn_implementation: str = "eager", **mot_overrides):
     torch.manual_seed(0)
-    registry = OMNI_ACCELERATED_MODEL_REGISTRY if accelerated else OMNI_MODEL_REGISTRY
+    registry = OMNI_MODEL_REGISTRY
     ops = {**EAGER_OPS, "attn_implementation": attn_implementation}
     text_encoder = registry["cosmos3_text_encoder"]()(
         Cosmos3TextEncoderConfig(vocab_size=128, hidden_size=64, generation_marker_ids=[1, 2])
@@ -124,8 +124,8 @@ def _modules(attn_implementation: str = "eager", accelerated: bool = True, **mot
     )
     for module in (text_encoder, mot, connector):
         module.eval()
-    if accelerated:
-        text_encoder.tokenizer = SimpleNamespace()
+    # The module builds its chat template from the tokenizer in the setter.
+    text_encoder.tokenizer = SimpleNamespace()
     return {"cosmos3_text_encoder": text_encoder, "cosmos3_mot": mot, "cosmos3_flow_connector": connector}
 
 
@@ -243,13 +243,13 @@ def _reference_loss(modules, samples) -> torch.Tensor:
 
 def test_every_module_is_registered():
     for model_type in MODULE_TYPES:
-        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY, OMNI_ACCELERATED_MODEL_REGISTRY):
+        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY):
             assert model_type in registry.valid_keys(), (registry, model_type)
 
 
 def test_parameter_names_are_the_checkpoint_keys_of_their_own_module():
     """Union equality with the release, and every name routes back to the module that holds it."""
-    modules = _modules(accelerated=False)
+    modules = _modules()
     expected = set(TOP_LEVEL_KEYS)
     for index in range(TINY_MOT["num_hidden_layers"]):
         expected |= {f"layers.{index}.{suffix}" for suffix in LAYER_KEY_SUFFIXES}
@@ -269,7 +269,7 @@ def test_dropped_and_unknown_checkpoint_keys():
 
 
 def test_freezing_the_reasoner_keeps_only_the_generation_tower_trainable():
-    modules = _modules(accelerated=False)
+    modules = _modules()
     for module in modules.values():
         if hasattr(module, "freeze_model"):
             module.freeze_model()
@@ -334,10 +334,10 @@ def test_graph_matches_the_monolithic_forward(count):
     torch.testing.assert_close(graph, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize("attn_implementation", ["eager", "veomni_eager", "sdpa"])
 def test_packed_forward_matches_per_sample_forward(attn_implementation):
     """Packing must isolate samples: each keeps its own positions, fps and attention range."""
-    mot = _modules(attn_implementation, accelerated=False)["cosmos3_mot"]
+    mot = _modules(attn_implementation)["cosmos3_mot"]
     generator = torch.Generator().manual_seed(7)
     und_lengths, grids, fps = [7, 3], [(3, 2, 3), (2, 1, 2)], [5.0, 24.0]
     und = [torch.randn(length, 64, generator=generator) for length in und_lengths]
@@ -357,9 +357,45 @@ def test_packed_forward_matches_per_sample_forward(attn_implementation):
             torch.testing.assert_close(packed[index], alone, rtol=1e-5, atol=1e-5)
 
 
+def test_packed_veomni_eager_matches_veomni_sdpa():
+    """Packed two-pass Cosmos3 MoT attention matches between ``veomni_eager`` and ``veomni_sdpa``."""
+    from veomni.models.seed_omni.modules.cosmos3.core.mot_attention import joint_attention
+
+    eager_mot = _modules("veomni_eager")["cosmos3_mot"]
+    sdpa_mot = _modules("veomni_sdpa")["cosmos3_mot"]
+    sdpa_mot.load_state_dict(eager_mot.state_dict())
+
+    generator = torch.Generator().manual_seed(11)
+    und_lengths, grids, fps = [7, 3], [(3, 2, 3), (2, 1, 2)], [5.0, 24.0]
+    gen_lengths = [t * h * w for t, h, w in grids]
+    und = torch.cat([torch.randn(length, 64, generator=generator) for length in und_lengths])
+    gen = torch.cat([torch.randn(length, 64, generator=generator) for length in gen_lengths])
+    with torch.no_grad():
+        eager_out = eager_mot(und, gen, und_lengths=und_lengths, latent_grids=grids, fps=fps)
+        sdpa_out = sdpa_mot(und, gen, und_lengths=und_lengths, latent_grids=grids, fps=fps)
+
+        layout = build_packed_layout(und_lengths, gen_lengths)
+        q_und = torch.randn(sum(und_lengths), 4, 16, generator=generator)
+        k_und = torch.randn(sum(und_lengths), 2, 16, generator=generator)
+        v_und = torch.randn(sum(und_lengths), 2, 16, generator=generator)
+        q_gen = torch.randn(sum(gen_lengths), 4, 16, generator=generator)
+        k_gen = torch.randn(sum(gen_lengths), 2, 16, generator=generator)
+        v_gen = torch.randn(sum(gen_lengths), 2, 16, generator=generator)
+        eager_und, eager_gen = joint_attention(
+            eager_mot.layers[0].self_attn, q_und, k_und, v_und, q_gen, k_gen, v_gen, layout=layout
+        )
+        sdpa_und, sdpa_gen = joint_attention(
+            sdpa_mot.layers[0].self_attn, q_und, k_und, v_und, q_gen, k_gen, v_gen, layout=layout
+        )
+
+    torch.testing.assert_close(eager_out["hidden_gen"], sdpa_out["hidden_gen"], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(eager_und, sdpa_und, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(eager_gen, sdpa_gen, rtol=1e-5, atol=1e-5)
+
+
 def test_loss_is_a_per_sample_mean():
     """The trainer divides by the micro-batch count, so a micro-batch must not sum its samples."""
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     shape = (LATENT_CHANNELS, 3, 4, 6)
     rows = torch.randn(3 * 2 * 3, 64)
     target, mask = torch.randn(shape), torch.tensor([1.0, 0.0, 0.0]).view(3, 1, 1)
@@ -369,7 +405,7 @@ def test_loss_is_a_per_sample_mean():
 
 
 def test_sampling_stream_resumes_from_its_state():
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     latents = [sample["latent"] for sample in _samples()]
     state = connector.rng_state_dict()
     first = connector.sample_flow(latents)
@@ -382,7 +418,7 @@ def test_sampling_stream_resumes_from_its_state():
 
 def _check_bf16_latents_are_noised_in_fp32(device: torch.device) -> None:
     """With the shipped bf16 VAE, noising in bf16 would round sigma (0.999 -> 1.0) away from the timestep."""
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"].to(device)
+    connector = _modules()["cosmos3_flow_connector"].to(device)
     latents = [sample["latent"].to(device) for sample in _samples()]
     state = connector.rng_state_dict()
     expected = connector.sample_flow([latent.bfloat16().float() for latent in latents])
@@ -406,7 +442,7 @@ def test_bf16_latents_are_noised_in_fp32_on_the_accelerator():
 
 def _check_latent_placement(device: torch.device) -> None:
     """`seedomni_cached` rows are CPU tensors and nothing upstream moves them (see `batch_to_device`)."""
-    connector = _modules(accelerated=True)["cosmos3_flow_connector"].to(device)
+    connector = _modules()["cosmos3_flow_connector"].to(device)
     conversation = _conversation(_samples())
     cached = [item.value for item in conversation[0] if item.type == "video"]
     assert all(latent.device.type == "cpu" for latent in cached)
@@ -431,7 +467,7 @@ def test_embed_latent_places_cached_latents_on_the_accelerator():
 def test_connector_refuses_lora_adapters():
     from veomni.lora.layers import LoraLinear
 
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     connector.proj_in = LoraLinear(connector.proj_in, "default", r=2, lora_alpha=2)
     with pytest.raises(ValueError, match="takes no LoRA adapters"):
         connector.embed_latent([sample["latent"] for sample in _samples()])
@@ -442,7 +478,7 @@ def test_gradient_checkpointing_keeps_the_gradients():
     und, gen = torch.randn(5, 64, generator=generator), torch.randn(12, 64, generator=generator)
     grads = []
     for checkpointing in (False, True):
-        mot = _modules(accelerated=False, train_joint_reasoner=True)["cosmos3_mot"]
+        mot = _modules(train_joint_reasoner=True)["cosmos3_mot"]
         mot.freeze_model()
         mot.train()
         if checkpointing:

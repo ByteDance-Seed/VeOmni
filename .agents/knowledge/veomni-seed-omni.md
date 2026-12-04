@@ -26,7 +26,7 @@ veomni/
 │   │   ├── module_configuration_base.py  OmniModuleConfig (per-module HF descriptor)
 │   │   ├── module_modeling_base.py       PretrainedOmniModule
 │   │   ├── module_processing_base.py     ModulePreprocessorBase
-│   │   └── <family>/<submodule>/         configuration.py, modeling.py, accelerated/, processing.py
+│   │   └── <family>/<submodule>/         configuration.py, modeling.py, processing.py, packed.py
 │   ├── utils/
 │   │   ├── checkpoint.py           OmniModuleCheckpointManager (per-module DCP/HF/LoRA)
 │   │   ├── conversation.py         ConversationItem and carrier helpers
