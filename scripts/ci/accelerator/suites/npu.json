@@ -493,5 +493,16 @@
       "-x",
       "tests/optim/test_swap_adamw_device.py"
     ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
+    ]
   }
 ]
