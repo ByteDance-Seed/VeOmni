@@ -192,6 +192,69 @@ class TestParity:
         monkeypatch.setattr(swap, "_device_free_bytes", lambda: 1_000_000)
         assert swap._batch_budget_bytes(swap.param_groups[0]["params"]) == 800_000
 
+    @pytest.mark.parametrize("nesterov", [True, False])
+    def test_nesterov_releases_momentum_before_cross_batch_bucket_flush(self, cpu_mesh, monkeypatch, nesterov):
+        """With ``nesterov=True``, ``update`` does not alias ``momentum_buffer``,
+        so a pending all-to-all bucket releases ``buf`` at the batch boundary
+        instead of holding 2x device state until the bucket flushes. With
+        ``nesterov=False``, ``update`` aliases ``buf``, so ``buf`` must remain
+        live across the batch boundary until the bucket flushes."""
+        import veomni.optim.muon as muon_mod
+
+        shape = (6, 4)
+        p0 = nn.Parameter(_dtensor(torch.randn(shape), cpu_mesh))
+        p1 = nn.Parameter(_dtensor(torch.randn(shape), cpu_mesh))
+        opt = _offloaded([p0, p1], **{**_MUON_KWARGS, "nesterov": nesterov})
+
+        # Force 1 param per batch so p0 and p1 land in separate batches.
+        opt._batch_budget_bytes = lambda *_args: opt._param_bytes[p0]
+
+        class _FakeSubmesh:
+            def size(self, dim: int = 0) -> int:
+                return 2
+
+        fake_mesh = _FakeSubmesh()
+        monkeypatch.setattr(muon_mod, "_fsdp_all2all_submesh", lambda _u: fake_mesh)
+
+        # Observe p0's momentum storage right when batch 2 swaps p1 in (after
+        # batch 1's _release_pending_storages has run, before p1 flushes).
+        p0_nbytes_at_batch2: list[int] = []
+        real_swap_in = opt._swap_in_batch
+
+        def _spy_swap_in(params, index):
+            if index == 1:
+                p0_nbytes_at_batch2.append(opt._device_states[p0]["momentum_buffer"].untyped_storage().nbytes())
+            return real_swap_in(params, index)
+
+        monkeypatch.setattr(opt, "_swap_in_batch", _spy_swap_in)
+        monkeypatch.setattr(
+            opt,
+            "_ortho_fsdp_group_all2all",
+            lambda updates, _mesh, _ns: [u.to_local().clone() for u in updates],
+        )
+
+        p0.grad = _dtensor(torch.randn(shape), cpu_mesh)
+        p1.grad = _dtensor(torch.randn(shape), cpu_mesh)
+        opt.step()
+
+        assert len(p0_nbytes_at_batch2) == 1
+        if nesterov:
+            assert p0_nbytes_at_batch2[0] == 0
+        else:
+            assert p0_nbytes_at_batch2[0] == opt._param_bytes[p0]
+        # After step() finishes, every device storage is released.
+        for p in (p0, p1):
+            assert opt._device_states[p]["momentum_buffer"].untyped_storage().nbytes() == 0
+
+    def test_sparse_grad_rejects_before_swapping_in(self):
+        p = nn.Parameter(torch.randn(4, 4))
+        opt = _offloaded([p], **_MUON_KWARGS)
+        p.grad = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
+        with pytest.raises(RuntimeError, match="sparse gradients"):
+            opt.step()
+        assert opt._device_states[p]["momentum_buffer"].untyped_storage().nbytes() == 0
+        assert not opt._swap_in_events
+
 
 class TestCheckpoint:
     def test_stock_state_loads_into_offloaded_and_continues_identically(self):

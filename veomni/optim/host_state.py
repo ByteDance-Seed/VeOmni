@@ -31,6 +31,7 @@ host buffers are filled directly, and a small hook consumes non-host keys.
 
 from __future__ import annotations
 
+import math
 from contextlib import nullcontext
 from typing import Any, Iterable, Sequence
 
@@ -113,6 +114,7 @@ class HostStateMixin:
         self._pending_free: list[Tensor] = []
         self._group_by_param: dict[Tensor, dict[str, Any]] = {}
         self._param_bytes: dict[Tensor, int] = {}
+        self._last_free_bytes: int | None = None
 
     def _alloc_host_buffer(self, local_shard: Tensor) -> Tensor:
         """Zero-initialized host buffer for one state shard.
@@ -267,41 +269,48 @@ class HostStateMixin:
         for group, saved_group in zip(groups, saved_groups):
             group.update(self._load_group_options(saved_group))
 
+        loaded_keys: dict[Tensor, set[str]] = {}
         loaded_params: set[Tensor] = set()
         for key, value in state_dict["state"].items():
             p = id_map.get(key)
-            if p is None:
+            if p is None or not isinstance(value, dict):
                 continue
             # A parameter absent from the checkpoint still gets an entry from the
             # flattened loader carrying only empty dicts; judge presence by values.
             if any(isinstance(v, (Tensor, int, float)) for v in value.values()):
                 loaded_params.add(p)
-            self._load_param_state(p, value)
+            loaded_keys[p] = self._load_param_state(p, value)
 
         # ``torch.optim.Optimizer.load_state_dict`` installs a fresh state mapping,
-        # so an unseen parameter carries no history there; reset ours to match.
+        # so an unseen parameter (or a host key omitted from a partial entry)
+        # carries no history there; reset ours to match.
         for p, host_state in self._host_states.items():
-            if p in loaded_params:
-                continue
-            for host_tensor in host_state.values():
-                host_tensor.zero_()
-            self._reset_param_history(p)
+            restored = loaded_keys.get(p, set())
+            for state_key, host_tensor in host_state.items():
+                if state_key not in restored:
+                    host_tensor.zero_()
+            if p not in loaded_params:
+                self._reset_param_history(p)
 
         self._bind_host_states()
 
-    def _load_param_state(self, p: Tensor, value: dict[str, Any]) -> None:
-        """Copy one parameter's checkpoint state into its host buffers."""
+    def _load_param_state(self, p: Tensor, value: dict[str, Any]) -> set[str]:
+        """Copy one parameter's checkpoint state into its host buffers.
+
+        Returns the set of host state keys copied from ``value``.
+        """
         host_state = self._host_states.get(p)
         if host_state is None:
             # An entry whose values are all empty dicts marks a parameter absent
             # from the checkpoint (the flattened loader reconstructs it that way).
-            if not any(isinstance(v, Tensor) for v in value.values()):
-                return
+            if not any(k in self._state_keys and isinstance(v, Tensor) for k, v in value.items()):
+                return set()
             # The checkpoint carries state for a parameter this optimizer was built
             # with frozen. Stock ``load_state_dict`` restores it regardless of
             # ``requires_grad``, so allocate the host buffers first.
             self._ensure_param_state(p)
             host_state = self._host_states[p]
+        restored: set[str] = set()
         for key, loaded in value.items():
             if isinstance(loaded, DTensor):
                 loaded = _to_local(loaded)
@@ -313,7 +322,9 @@ class HostStateMixin:
                         f"optimizer state {key!r} has shape {tuple(loaded.shape)} in the checkpoint but "
                         f"{tuple(host_state[key].shape)} here; DCP should reshard before this point."
                     )
-                host_state[key].copy_(loaded.to(host_state[key].device))
+                host_state[key].copy_(loaded.detach().to(host_state[key].device))
+                restored.add(key)
+        return restored
 
     def _validate_load_group(self, group: dict[str, Any], saved_group: dict[str, Any]) -> None:
         """Hook: reject a checkpoint whose structural group options differ."""
@@ -386,25 +397,31 @@ class HostStateMixin:
         if self._device_type == "cpu":
             return _INFINITE_BUDGET
         free = self._device_free_bytes()
+        self._last_free_bytes = free
         if free >= _INFINITE_BUDGET:
             # ``_device_free_bytes`` already warned that the bound is gone; a
             # fraction of an "infinite" number is still meant to be unbounded.
             return _INFINITE_BUDGET
         return max(int(free * self.device_memory_fraction), 0)
 
-    def _budget_advice(self, param_bytes: int) -> str:
+    def _budget_advice(self, param_bytes: int, free: int | None = None) -> str:
         """Remediation sentence for a parameter whose state exceeds the batch budget.
 
         The budget is a fraction of the free device memory, so the same parameter
         can be admissible at a larger fraction; only when free memory itself
         cannot hold it does the advice switch to shrinking the per-rank state.
         """
-        free = self._device_free_bytes()
-        if free == _INFINITE_BUDGET:
+        if free is None:
+            free = self._device_free_bytes()
+        if free >= _INFINITE_BUDGET:
             return ""
-        needed_fraction = param_bytes / free if free > 0 else float("inf")
-        if needed_fraction <= 1.0:
-            return f" Raise model.optimizer.state_offload_device_memory_fraction to at least {needed_fraction:.2f}."
+        if free > 0 and param_bytes <= free:
+            # Round upward to two decimals so the recommended fraction actually
+            # admits ``param_bytes`` under ``int(free * fraction)``.
+            recommended = math.ceil((param_bytes * 100) / free) / 100
+            if recommended < 1.0 and int(free * recommended) < param_bytes:
+                recommended = min(1.0, round(recommended + 0.01, 2))
+            return f" Raise model.optimizer.state_offload_device_memory_fraction to at least {recommended:.2f}."
         return (
             " Even a fraction of 1.0 does not fit it: reduce the per-rank state size "
             "(more FSDP sharding, fewer experts per rank)."
@@ -474,6 +491,7 @@ class HostStateMixin:
         self._release_pending_storages()
         stream_context = switch_to_specified_stream(self._in_stream) if self._use_streams else nullcontext()
         bytes_moved = 0
+        self._last_free_bytes = None
         budget = self._batch_budget_bytes(params[index:])
         with stream_context:
             while index < len(params):
@@ -495,7 +513,7 @@ class HostStateMixin:
                         "State offload could not fit one parameter's state on device: "
                         f"{param_bytes / 2**30:.2f} GiB needed, {budget / 2**30:.2f} GiB budgeted "
                         f"(state_offload_device_memory_fraction={self.device_memory_fraction})."
-                        + self._budget_advice(param_bytes)
+                        + self._budget_advice(param_bytes, free=self._last_free_bytes)
                     )
                 self._swap_in_param(params[index])
                 bytes_moved += param_bytes
