@@ -16,7 +16,7 @@ from .parallel_state import ParallelState, get_parallel_state
 
 
 if TYPE_CHECKING:
-    from ..models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from ..models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 
 
 @torch.no_grad()
@@ -91,10 +91,10 @@ def veomni_clip_grad_norm(
 
 
 # The two clippers below serve an OmniModel, where every module runs under its own
-# ParallelState. `ModuleRuntime.clip_grad_norm` (omni_module_runtime.py) calls
+# ParallelState. `PretrainedOmniModule.clip_grad_norm` calls
 # `veomni_omni_module_clip_grad_norm` to clip one module and return its norm;
-# `OmniModelRuntime.clip_grad_norm` (omni_model_runtime.py) calls
-# `veomni_omni_model_clip_grad_norm` to combine those per-module norms.
+# `OmniModel.clip_grad_norm` calls `veomni_omni_model_clip_grad_norm` to combine
+# those per-module norms.
 
 
 def veomni_omni_module_clip_grad_norm(
@@ -185,11 +185,11 @@ def veomni_omni_module_clip_grad_norm(
 
 
 def veomni_omni_model_clip_grad_norm(
-    module_runtimes: Mapping[str, "ModuleRuntime"],
+    modules: Mapping[str, "PretrainedOmniModule"],
     max_grad_norm: float,
     grad_clip_scope: str = "per_module",
 ) -> float:
-    """Clip grads across OmniModule runtimes according to ``grad_clip_scope``.
+    """Clip grads across OmniModules according to ``grad_clip_scope``.
 
     * ``per_module`` (default): each module clips against **its own**
       ``args.optimizer.max_grad_norm`` — every OmniModule carries its own
@@ -206,7 +206,7 @@ def veomni_omni_model_clip_grad_norm(
     Each ``clip_grad_norm`` enters the module's own ``ParallelState``; the
     ``global`` rescale re-enters it via ``_scoped()`` for the same reason.
     """
-    runtimes = list(module_runtimes.values())
+    runtimes = list(modules.values())
     if not runtimes:
         return 0.0
 
@@ -223,8 +223,9 @@ def veomni_omni_model_clip_grad_norm(
     if max_grad_norm is not None and max_grad_norm > 0 and total > float(max_grad_norm):
         coeff = float(max_grad_norm) / (total + 1e-6)
         for rt in runtimes:
+            target = getattr(rt, "runtime_model", None) or rt.model
             with rt._scoped():
-                for p in rt.model.parameters():
+                for p in target.parameters():
                     if p.grad is not None:
                         p.grad.mul_(coeff)
     return total

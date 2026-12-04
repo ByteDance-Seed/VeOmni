@@ -1,4 +1,4 @@
-"""VeOmni runtime over SeedOmni graphs: executor, OmniModelRuntime, graph profiling."""
+"""VeOmni runtime over SeedOmni graphs: executor, OmniModel runtime mode, graph profiling."""
 
 from __future__ import annotations
 
@@ -10,12 +10,6 @@ import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.omni_arguments_types import OmniGraphProfileArguments
-from veomni.models.seed_omni.accelerated import OmniModelRuntime
-from veomni.models.seed_omni.accelerated.utils.executor import (
-    TrainNodeRunner,
-    execute_generation_node,
-    execute_train_node,
-)
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.graphs.generation_graph import GenerationGraph
 from veomni.models.seed_omni.graphs.training_graph import TrainingGraph
@@ -26,6 +20,11 @@ from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.module_configuration_base import OmniModuleConfig
 from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 from veomni.models.seed_omni.utils import graph_profiler
+from veomni.models.seed_omni.utils.executor import (
+    TrainNodeRunner,
+    execute_generation_node,
+    execute_train_node,
+)
 from veomni.models.seed_omni.utils.graph_profiler import GraphProfiler
 from veomni.trainer.callbacks.omni_callbacks import GraphProfileCallback
 from veomni.trainer.omni.omni_trainer import OmniTrainer
@@ -134,7 +133,7 @@ class _DdpStyleWrapper(nn.Module):
 
 
 def test_plan_loop_flows_carrier_in_topological_order():
-    """Driving iter_nodes() + execute_train_node mirrors OmniModelRuntime.forward."""
+    """Driving iter_nodes() + execute_train_node mirrors OmniModel.forward."""
     g = TrainingGraph(_fan_in_edges())
     modules = _fake_modules(g)
     batch = {"trace": []}
@@ -152,11 +151,11 @@ def test_omni_model_runtime_forward_matches_manual_executor():
     edges = _fan_in_edges()
     g = TrainingGraph(edges)
     modules = _fake_modules(g)
-    runtime = OmniModelRuntime(_omni_model(edges, modules))
+    model = _omni_model(edges, modules)._bind_runtime()
 
     batch_runtime: dict = {"trace": []}
     batch_manual: dict = {"trace": []}
-    runtime.forward(batch_runtime, profiler=GraphProfiler())
+    model(batch_runtime, profiler=GraphProfiler())
     g.reset()
     for node in g.iter_nodes():
         execute_train_node(modules[node.module], node, batch_manual, profiler=GraphProfiler())
@@ -164,11 +163,10 @@ def test_omni_model_runtime_forward_matches_manual_executor():
     assert batch_runtime == batch_manual
 
 
-def test_omni_model_runtime_forward_enters_composed_model_call(monkeypatch: pytest.MonkeyPatch):
+def test_omni_model_call_enters_nn_module_call(monkeypatch: pytest.MonkeyPatch):
     """FSDP leftover unshard requires ``OmniModel.__call__``, not an out-of-band graph loop."""
     edges = _fan_in_edges()
-    model = _omni_model(edges, _fake_modules(TrainingGraph(edges)))
-    runtime = OmniModelRuntime(model)
+    model = _omni_model(edges, _fake_modules(TrainingGraph(edges)))._bind_runtime()
 
     called: list[int] = []
     orig_call = nn.Module.__call__
@@ -178,7 +176,7 @@ def test_omni_model_runtime_forward_enters_composed_model_call(monkeypatch: pyte
         return orig_call(self, *args, **kwargs)
 
     monkeypatch.setattr(nn.Module, "__call__", _tracking_call)
-    runtime.forward({"trace": []})
+    model({"trace": []})
 
     assert called and called[0] == id(model)
 
@@ -221,7 +219,7 @@ def _make_graph_profile_callback(output_dir, *, global_rank=0, **profile_kwargs)
             checkpoint=SimpleNamespace(output_dir=str(output_dir)),
         ),
     )
-    trainer.model = OmniModelRuntime(model, module_runtimes={})
+    trainer.model = model._bind_runtime()
     return GraphProfileCallback(trainer), trainer
 
 

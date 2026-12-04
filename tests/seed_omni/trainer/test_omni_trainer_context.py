@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for OmniTrainer step contexts and OmniModelRuntime forwarding (no GPU / distributed)."""
+"""Unit tests for OmniTrainer step contexts and bounded process-group cleanup (no GPU / distributed)."""
 
 import subprocess
 import sys
@@ -65,19 +65,6 @@ def test_build_training_context_offload_flags():
     OmniTrainer._build_training_context(trainer)
     assert isinstance(trainer.model_fwd_context, nullcontext)
     assert isinstance(trainer.model_bwd_context, nullcontext)
-
-
-def test_omni_model_runtime_forwards_composed_model_surface():
-    """The runtime is the single model handle: unknown attrs reach the OmniModel."""
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
-
-    model = SimpleNamespace(config="omni-config", modules_dict={"a": "module-a"})
-    runtime = OmniModelRuntime(model)
-
-    assert runtime.config == "omni-config"
-    assert runtime.modules_dict == {"a": "module-a"}
-    with pytest.raises(AttributeError):
-        _ = runtime.not_a_model_attribute
 
 
 def test_run_bounded_process_group_kills_sigterm_ignoring_torchrun_workers(tmp_path):

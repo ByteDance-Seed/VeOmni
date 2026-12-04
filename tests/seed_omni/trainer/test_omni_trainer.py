@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.trainer.callbacks.base import TrainerState
 from veomni.trainer.omni.omni_trainer import OmniTrainer, cascade_module_reshard
@@ -21,18 +21,28 @@ from veomni.trainer.omni.omni_trainer import OmniTrainer, cascade_module_reshard
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+class _CallableStubModel(SimpleNamespace):
+    """Lightweight callable stand-in for ``OmniModel`` (mirrors ``nn.Module.__call__``)."""
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+
 def test_the_export_stage_reaches_every_module_checkpoint_manager():
     """``train_end`` is what lets a manager drop the optimizer before the final
     export, so the stage ``CheckpointCallback`` passes must survive the fan-out."""
     managers = {name: MagicMock() for name in ("a", "b")}
-    module_runtimes = {}
+    model = OmniModel.__new__(OmniModel)
+    torch.nn.Module.__init__(model)
+    model._module_names = list(managers)
+    model.hf_source = None
     for name, manager in managers.items():
-        runtime = ModuleRuntime.__new__(ModuleRuntime)
-        runtime.checkpoint = manager
-        module_runtimes[name] = runtime
+        mod = PretrainedOmniModule.__new__(PretrainedOmniModule)
+        torch.nn.Module.__init__(mod)
+        mod.checkpoint = manager
+        model.add_module(name, mod)
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.model = OmniModelRuntime.__new__(OmniModelRuntime)
-    trainer.model.module_runtimes = module_runtimes
+    trainer.model = model
     state = TrainerState(global_step=2)
 
     trainer.save_hf_or_lora(state, stage="train_end")
@@ -65,7 +75,7 @@ def _accumulate_grads(num_micro_steps: int) -> torch.Tensor:
         return {"loss": loss, "losses": {}}
 
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.model = SimpleNamespace(forward=forward, module_runtimes={})
+    trainer.model = _CallableStubModel(forward=forward, modules_dict={})
     trainer.args = SimpleNamespace(train=SimpleNamespace(enable_batch_invariant_mode=False))
     trainer.model_fwd_context = nullcontext()
     trainer.model_bwd_context = nullcontext()
@@ -101,24 +111,24 @@ def test_async_activation_offload_is_reset_only_on_modules_that_enable_it(monkey
         offload_config = SimpleNamespace(enable_async_activation=enable_async)
         return SimpleNamespace(
             args=SimpleNamespace(accelerator=SimpleNamespace(offload_config=offload_config)),
-            model=MagicMock(),
+            runtime_model=MagicMock(),
         )
 
-    runtimes = {"offloaded": _module(True), "plain": _module(False)}
+    modules = {"offloaded": _module(True), "plain": _module(False)}
     reset = MagicMock()
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.reset_async_activation_offload", reset)
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.model = SimpleNamespace(module_runtimes=runtimes)
+    trainer.model = SimpleNamespace(modules_dict=modules)
 
     trainer._reset_async_activation_offload_if_enabled()
 
-    reset.assert_called_once_with(runtimes["offloaded"].model)
+    reset.assert_called_once_with(modules["offloaded"].runtime_model)
 
 
 def test_the_trainer_refuses_a_model_with_nothing_to_train(monkeypatch):
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime_args", MagicMock())
     monkeypatch.setattr(
-        "veomni.trainer.omni.omni_trainer.build_omni_model_runtime",
+        "veomni.trainer.omni.omni_trainer.OmniModel.build",
         MagicMock(return_value=SimpleNamespace(optimizer=None)),
     )
     trainer = OmniTrainer.__new__(OmniTrainer)
@@ -132,7 +142,7 @@ def test_an_offline_embedding_run_may_build_no_optimizer(monkeypatch):
     """Every module is frozen in ``offline_embedding``, so it trains nothing by design."""
     monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime_args", MagicMock())
     built = SimpleNamespace(optimizer=None)
-    monkeypatch.setattr("veomni.trainer.omni.omni_trainer.build_omni_model_runtime", MagicMock(return_value=built))
+    monkeypatch.setattr("veomni.trainer.omni.omni_trainer.OmniModel.build", MagicMock(return_value=built))
     trainer = OmniTrainer.__new__(OmniTrainer)
     trainer.args = SimpleNamespace(train=SimpleNamespace(training_task="offline_embedding"))
 
@@ -144,7 +154,7 @@ def test_a_trainer_saves_model_state_only_if_some_module_has_a_checkpoint_manage
     """``offline_embedding`` freezes every module, so none has a manager and a step is only the cursor."""
     trainer = OmniTrainer.__new__(OmniTrainer)
     trainer.model = SimpleNamespace(
-        module_runtimes={f"m{i}": SimpleNamespace(checkpoint=manager) for i, manager in enumerate(managers)}
+        modules_dict={f"m{i}": SimpleNamespace(checkpoint=manager) for i, manager in enumerate(managers)}
     )
 
     assert trainer.saves_model_state is saves
@@ -166,7 +176,7 @@ def test_a_step_from_the_other_kind_of_run_is_refused_before_any_module_loads(
     trainer = OmniTrainer.__new__(OmniTrainer)
     trainer.args = SimpleNamespace(train=SimpleNamespace(checkpoint=SimpleNamespace(load_path=step)))
     manager = object() if run_saves_model_state else None
-    trainer.model = MagicMock(module_runtimes={"m": SimpleNamespace(checkpoint=manager)})
+    trainer.model = MagicMock(modules_dict={"m": SimpleNamespace(checkpoint=manager)})
 
     with pytest.raises(ValueError, match=match):
         trainer.load()
@@ -222,7 +232,7 @@ def test_offline_cache_step_writes_every_micro_batch_without_autograd():
     items_before = [mb["conversation_list"][0][0] for mb in micro_batches]
 
     trainer = OmniTrainer.__new__(OmniTrainer)
-    trainer.model = SimpleNamespace(forward=forward)
+    trainer.model = _CallableStubModel(forward=forward)
     trainer.args = SimpleNamespace(train=SimpleNamespace(enable_batch_invariant_mode=False))
     trainer.model_fwd_context = nullcontext()
     trainer.state = TrainerState(global_step=0)

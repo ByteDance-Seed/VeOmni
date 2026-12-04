@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""VeOmni runtime helpers over wrapped :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` modules."""
+"""Runtime helpers over wrapped :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` modules."""
 
 from __future__ import annotations
 
@@ -33,17 +33,16 @@ def save_module_subdirectory(
     save_module_weights: bool,
     **kwargs: Any,
 ) -> None:
-    """Write one module subfolder under an omni checkpoint root (runtime path).
+    """Write one module subfolder under an omni checkpoint root.
 
     ``assets`` is the module's config + processor / tokenizer sidecars
-    (:attr:`ModuleRuntime.model_assets`), written whether or not weights are.
+    (:attr:`PretrainedOmniModule.model_assets`), written whether or not weights are.
 
-    The subfolder is the module's name, matching
-    :meth:`OmniModel._save_module_subdirectory` — an entry's ``model_path`` says
-    where a module was *loaded* from, which may be another checkpoint entirely,
-    and must not decide where this one writes.
+    The subfolder is the module's name — an entry's ``model_path`` says where a
+    module was *loaded* from, which may be another checkpoint entirely, and must
+    not decide where this one writes.
     """
-    from ....checkpoint import save_model_assets
+    from ...checkpoint import save_model_assets
 
     module_dir = os.path.join(save_directory, name)
     os.makedirs(module_dir, exist_ok=True)
@@ -55,8 +54,7 @@ def save_module_subdirectory(
     if save_module_weights:
         if not hasattr(module, "save_pretrained"):
             raise TypeError(
-                f"OmniModelRuntime.save_pretrained: sub-module '{name}' ({type(module).__name__}) "
-                "has no save_pretrained()."
+                f"OmniModel.save_pretrained: sub-module '{name}' ({type(module).__name__}) has no save_pretrained()."
             )
         module.save_pretrained(module_dir, **kwargs)
 

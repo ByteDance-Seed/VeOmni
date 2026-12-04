@@ -22,6 +22,19 @@ from veomni.utils.constants import IGNORE_INDEX
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+class _CallableModelProxy:
+    """Wrap a ``SimpleNamespace`` test model so ``trainer.model(batch)`` delegates to ``forward``."""
+
+    def __init__(self, inner: SimpleNamespace) -> None:
+        self._inner = inner
+
+    def __call__(self, *args, **kwargs):
+        return self._inner.forward(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 def _build_trainer(*, loss_reduction: str, model: SimpleNamespace) -> OmniTrainer:
     trainer = OmniTrainer.__new__(OmniTrainer)
     trainer.device = torch.device("cpu")
@@ -33,7 +46,7 @@ def _build_trainer(*, loss_reduction: str, model: SimpleNamespace) -> OmniTraine
             enable_batch_invariant_mode=False,
         )
     )
-    trainer.model = model
+    trainer.model = _CallableModelProxy(model) if not callable(model) else model
     trainer.model_fwd_context = nullcontext()
     trainer.model_bwd_context = nullcontext()
     trainer._reset_async_activation_offload_if_enabled = lambda: None
@@ -138,7 +151,7 @@ def test_token_mean_accumulated_gradient_and_logged_loss_match_single_step_refer
 
 def test_token_mean_scales_grads_through_nested_multi_optimizer():
     """``_scale_optimizer_grads`` handles ``veomni.optim.optimizer.MultiOptimizer`` (Muon / FSDP2+EP)."""
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.modeling_omni import (
         MultiOptimizer as OmniMultiOptimizer,
     )
     from veomni.optim.optimizer import MultiOptimizer as ExtraParallelMultiOptimizer

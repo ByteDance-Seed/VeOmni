@@ -19,9 +19,9 @@ A single ``base.yaml`` drives both
 :class:`~veomni.trainer.omni.omni_inferencer.OmniInferencer`.
 
 The model blocks extend :mod:`veomni.arguments.arguments_types`. Both
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_config.OmniModuleRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModuleRuntimeArguments`
 and
-:class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_config.OmniModelRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModelRuntimeArguments`
 subclass ``ModelArguments``. The model fields, the ``accelerator`` /
 ``optimizer`` pair, HDFS localization and the cached ``fqn_to_index_mapping``
 are declared once and shared with ``ModelArguments``. Only ``data`` /
@@ -37,12 +37,6 @@ Omni-specific layout:
   :attr:`OmniModelRuntimeArguments.modules` (each entry is
   :class:`OmniModuleRuntimeArguments`: same flat fields).
 * ``data`` / ``train`` / ``infer`` remain launcher-wide.
-
-The runtime *classes* live next to :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-/ :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`.
-Resolution helpers (``build_omni_model_runtime_args``, ``build_omni_module_runtime_args``, …)
-stay in this module so :class:`OmniArguments` can call them without an
-arguments ↔ accelerated import cycle.
 """
 
 import math
@@ -55,11 +49,6 @@ from typing import Any, Literal, Optional, Union, get_args
 
 import yaml
 
-from ..models.seed_omni.accelerated.omni_model.omni_model_config import OmniModelRuntimeArguments
-from ..models.seed_omni.accelerated.omni_module.omni_module_config import (
-    OmniModuleRuntimeArguments,
-    hf_module_model_config,
-)
 from ..utils import logging
 from ..utils.fs import is_non_local
 from .arguments_types import (
@@ -70,6 +59,11 @@ from .arguments_types import (
     ModelArguments,
     ProfileConfig,
     WandbConfig,
+)
+from .omni_model_arguments import (
+    OmniModelRuntimeArguments,
+    OmniModuleRuntimeArguments,
+    hf_module_model_config,
 )
 from .parser import _deep_update, _instantiate_recursive
 

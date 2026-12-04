@@ -60,7 +60,7 @@ multi-inherits it, e.g.::
 
     class XxxModel(XxxMetricMeterMixin, TrainingModuleMixin, BaseMixin, PreTrainedModel): ...
 
-:meth:`OmniModelRuntime.metric_meter_collect` decides whether a module contributes
+:meth:`OmniModel.metric_meter_collect` decides whether a module contributes
 metrics with ``isinstance(model, MetricMeterMixin)``. Modules without a metric meter contribute
 nothing.
 """

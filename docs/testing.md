@@ -481,7 +481,7 @@ CPU, and multi-rank cases spawn CPU gloo ranks with `torch.multiprocessing`;
 | `media/` | Request media loading and video metadata |
 | `data/` | SeedOmni data transform (`_img_tag`), CPU preprocessors, audio ingestion |
 | `arguments/` | Launcher parser, config deep-merge, per-module and accelerator arguments, module path resolution, offline-cache arguments |
-| `runtime/` | `ModuleRuntime` / `OmniModelRuntime`: build, frozen modules, per-module grad clipping and weight load, graph execution, LoRA composition |
+| `runtime/` | `PretrainedOmniModule` / `OmniModel` runtime build, frozen modules, per-module grad clipping and weight load, graph execution, LoRA composition |
 | `trainer/` | `OmniTrainer`, `OmniInferencer`, step contexts, step-metrics callback (identical metrics across ranks) |
 | `mixins/` | Opt-in module mixins: training-graph hooks, metric meter, offline encoding and the cache writer |
 | `modules/` | One folder per module family (`base/`, `janus/`, `qwen3/`, `qwen3vl/`, `bagel/`): chat templates, packing, module smoke tests; shared fixtures in `modules/helpers.py` |

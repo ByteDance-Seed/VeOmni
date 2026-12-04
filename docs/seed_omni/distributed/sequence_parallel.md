@@ -171,7 +171,7 @@ modeling class — for example
 [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/modeling.py#L188)
 and
 [`Qwen3VLVisionEncoder`](../../../veomni/models/seed_omni/modules/qwen3vl/vision/modeling.py#L268).
-`build_omni_model_runtime` refuses a run that enables
+`OmniModel.build` refuses a run that enables
 `skip_sp_gather_between_modules` while any participating module still leaves it
 `False`, naming those modules, so one boundary cannot quietly keep gathering
 while the rest hand their shards on.
@@ -181,7 +181,7 @@ there is no separate SP hook. Inside the module's forward and backward pass,
 local intermediate activations scale as about `1/S` of a full sample, while
 `post_forward`'s `gather_outputs` materializes the full-sequence module output
 on each SP rank before stripping padding. The node runner is
-`veomni/models/seed_omni/accelerated/utils/executor.py::execute_train_node`, and
+`veomni/models/seed_omni/utils/executor.py::execute_train_node`, and
 the primitives are in `veomni/distributed/sequence_parallel/data.py`.
 
 ## 4. Correctness invariants

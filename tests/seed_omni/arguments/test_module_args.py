@@ -562,29 +562,39 @@ def test_build_model_runtime_args_keeps_every_training_scenario_from_omni_checkp
     assert cfg.train_type == "alt"
 
 
-def test_build_omni_model_runtime_projects_onto_hf_config(tmp_path):
-    """build_omni_model_runtime builds OmniModel from ``to_hf_config()``; each ModuleRuntime
-    gets the module config that OmniConfig loaded, and OmniModel gets the bare module."""
+def test_build_omni_model_projects_onto_hf_config(tmp_path):
+    """``OmniModel.build`` projects ``to_hf_config()`` and passes each module its resolved config."""
     from unittest.mock import MagicMock, patch
 
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import build_omni_model_runtime
+    from veomni.models.seed_omni.modeling_omni import OmniModel
 
     for name, config in _with_module_configs(_model_runtime().to_hf_config())._module_configs.items():
         config.save_pretrained(tmp_path / name)
     runtime_cfg = _model_runtime(model_path=str(tmp_path))
-    with patch("veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime") as mock_rt_cls:
-        mock_rt_cls.side_effect = lambda *a, **k: MagicMock(model=MagicMock(), omni_module=MagicMock())
-        with patch("veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModel") as mock_omni_model:
-            runtime = build_omni_model_runtime(runtime_cfg)
-            omni_config, modules = mock_omni_model.call_args[0]
-            assert isinstance(omni_config, OmniConfig)
-            assert set(omni_config.module_names) == set(runtime_cfg.module_names)
+    built_modules: dict[str, MagicMock] = {}
 
-    for call in mock_rt_cls.call_args_list:
+    def _fake_build(args, module_name, *, module_config, **kwargs):
+        mod = MagicMock(weights_path=args.model_path, optimizer=None, args=args, has_trainable_parameters=True)
+        mod.omni_module = mod
+        built_modules[module_name] = mod
+        return mod
+
+    with patch(
+        "veomni.models.seed_omni.modeling_omni.PretrainedOmniModule.build", side_effect=_fake_build
+    ) as mock_bld:
+        with patch.object(OmniModel, "__init__", return_value=None) as mock_init:
+            with patch.object(OmniModel, "_parallelize_composed_model"):
+                with patch.object(OmniModel, "_build_optimizer"):
+                    OmniModel.build(runtime_cfg)
+                    omni_config, modules = mock_init.call_args[0]
+                    assert isinstance(omni_config, OmniConfig)
+                    assert set(omni_config.module_names) == set(runtime_cfg.module_names)
+
+    for call in mock_bld.call_args_list:
         name = call.kwargs["module_name"]
         assert call.kwargs["module_config"] is omni_config._module_configs[name]
-    for name, module_runtime in runtime.module_runtimes.items():
-        assert modules[name] is module_runtime.omni_module
+    for name, mod in built_modules.items():
+        assert modules[name] is mod
 
 
 def test_omni_module_config_owns_descriptor_conversion():

@@ -368,7 +368,7 @@ class Qwen3OmniCodec(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniMod
         vocoder whose output is the thing being listened to, and the Mimi half
         defines what "a code" means for this model, so training it would move
         the talker's label space out from under it mid-run. With nothing
-        trainable, ``ModuleRuntime`` also skips the optimizer and the
+        trainable, ``PretrainedOmniModule`` also skips the optimizer and the
         checkpoint for this module.
         """
         self.requires_grad_(False)

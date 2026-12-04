@@ -7,8 +7,8 @@ This is the **framework** inference path:
   and :class:`~veomni.arguments.omni_arguments_types.OmniModuleRuntimeArguments`.
 * When every module is ``fsdp_mode: eager``, :class:`~veomni.trainer.omni.omni_inferencer.OmniInferencer`
   loads a composed :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` from the split checkpoint.
-* When any module opts into FSDP2 / DDP / ExtraParallel, the handle becomes
-  :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`.
+* When any module opts into FSDP2 / DDP / ExtraParallel, it builds the same
+  :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` via :meth:`OmniModel.build`.
 
 For **native eager** inference on a split checkpoint (simple process + generate, no
 VeOmni runtime / YAML launcher), use ``tasks/omni/infer_omni_native.py`` instead.

@@ -46,12 +46,12 @@ from veomni.arguments.omni_arguments_types import build_omni_module_runtime_args
 from veomni.models.checkpoint.convert import get_checkpoint_tensor_converter
 from veomni.models.checkpoint.weights import post_process_after_weight_loading
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.qwen3.text_encoder.chat_template import Qwen3ChatTemplate
 from veomni.models.seed_omni.modules.qwen3.text_encoder.configuration import Qwen3TextEncoderConfig
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 
 
 _QWEN3_MOE_TRAIN_CONFIG_DIR = "configs/seed_omni/Qwen/moe/train"
@@ -713,15 +713,15 @@ def test_qwen3_moe_runtime_freeze_step_leaves_nothing_trainable():
     invokes the hook only when the attribute exists. This drives that path, so a
     wrapper that quietly loses the method fails here rather than in a 30B run.
     """
-    from veomni.models.model_runtime import VeOmniModelRuntime
-
     Moe = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
     moe = Moe(MoeConfig(text_config=_tiny_qwen3_moe_cfg(), freeze=True, ops_implementation=make_eager_ops_config()))
     assert any(p.requires_grad for p in moe.parameters()), "precondition: starts trainable"
 
-    # The runtime's own step, invoked unbound so no FSDP/mesh setup is needed.
-    VeOmniModelRuntime._freeze_model_module(SimpleNamespace(model=moe, _setup_lora=lambda: None))
+    # The module's own runtime freeze step, without FSDP/mesh setup.
+    moe.model_name = "llm"
+    moe._setup_lora = lambda: None
+    moe._freeze_model_module()
 
     assert not any(p.requires_grad for p in moe.language_model.parameters())
 

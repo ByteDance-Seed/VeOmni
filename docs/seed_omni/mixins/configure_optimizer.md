@@ -1,11 +1,11 @@
 # Optimizer Hook (`configure_optimizer`)
 
 `configure_optimizer(optimizer)` is an optional per-module hook that lets a
-module adjust the optimizer `ModuleRuntime` just built for it — typically to
+module adjust the optimizer `PretrainedOmniModule` just built for it — typically to
 change how weight decay applies to a parameter, or to register a step hook.
 
-- Call site: `ModuleRuntime._build_optimizer` in
-  [`omni_module_runtime.py`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py)
+- Call site: `PretrainedOmniModule._build_optimizer` in
+  [`module_modeling_base.py`](../../../veomni/models/seed_omni/modules/module_modeling_base.py)
 - Contract table: [architecture.md §2.1](../design/architecture.md)
 - Worked example: [Qwen3 §7.2](../models/qwen3.md)
 
@@ -35,7 +35,7 @@ than the orchestrator's.
 | Aspect | Rule |
 |--------|------|
 | Signature | `configure_optimizer(self, optimizer: torch.optim.Optimizer) -> None` |
-| Defined | Optional. Absent means "no adjustment"; `ModuleRuntime` checks for the attribute |
+| Defined | Optional. Absent means "no adjustment"; `PretrainedOmniModule` checks for the attribute |
 | Called | Once per module, per optimizer construction (so once per run, before resume) |
 | May mutate | `optimizer.param_groups` (including adding groups), and `optimizer` itself (e.g. `register_step_pre_hook`) |
 | Must not | Rebuild the optimizer, replace the parameters the trainer owns, or assume a specific `lr` |

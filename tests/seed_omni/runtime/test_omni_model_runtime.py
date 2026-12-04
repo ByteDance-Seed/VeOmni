@@ -1,9 +1,9 @@
-"""``OmniModelRuntime`` runs graph nodes the way the eager :class:`OmniModel` does.
+"""``OmniModel`` runtime mode runs graph nodes the way eager :class:`OmniModel` does.
 
-Training goes through ``OmniModel.forward`` with the runtime's node runner;
-inference loops the FSM itself. Either path must see the same hooks and keep the
-same artefacts as the eager model, so a module does not behave differently
-once it is served under VeOmni.
+Training and inference in runtime mode must see the same hooks and keep the same
+artefacts as the bare HF model, while supplying wrapper dispatch (DDP/LoRA via
+``_engine``), ParallelState scoping, graph profiling, composed FSDP wrapping,
+metric metering, and checkpoint fan-out.
 """
 
 from __future__ import annotations
@@ -16,19 +16,16 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
-    MultiLRScheduler,
-    OmniModelRuntime,
-)
-from veomni.models.seed_omni.accelerated.utils import executor
+from veomni.models.seed_omni import modeling_omni
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
 from veomni.models.seed_omni.mixins.inference_module_mixin import InferenceModuleMixin, post_generate, pre_generate
 from veomni.models.seed_omni.mixins.metric_meter_mixin import MetricMeterMixin
 from veomni.models.seed_omni.mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
-from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modeling_omni import MultiLRScheduler, OmniModel
 from veomni.models.seed_omni.modules.module_configuration_base import OmniModuleConfig
 from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
+from veomni.models.seed_omni.utils import executor
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -74,7 +71,7 @@ class _Module(PretrainedOmniModule, TrainingModuleMixin, InferenceModuleMixin, B
 _BODY = [{"from": "module_a", "to": "module_b"}, {"from": "module_b", "to": "end"}]
 
 
-def _model() -> OmniModel:
+def _model(*, runtime: bool = False) -> OmniModel:
     config = OmniConfig(
         _module_entries={"module_a": {"model_path": "module_a"}, "module_b": {"model_path": "module_b"}},
         training_graphs={"default": _BODY},
@@ -90,11 +87,14 @@ def _model() -> OmniModel:
             }
         },
     )
-    return OmniModel(config, {"module_a": _Module("module_a"), "module_b": _Module("module_b")})
+    model = OmniModel(config, {"module_a": _Module("module_a"), "module_b": _Module("module_b")})
+    if runtime:
+        model._bind_runtime()
+    return model
 
 
 def test_training_forward_runs_every_node_through_the_runtime_runner(monkeypatch):
-    """``OmniModel.forward`` must use the runner it is handed, not its own eager node call."""
+    """Runtime-bound ``OmniModel`` runs every node through ``execute_train_node``."""
     seen = []
     run_node = executor.execute_train_node
 
@@ -103,20 +103,20 @@ def test_training_forward_runs_every_node_through_the_runtime_runner(monkeypatch
         return run_node(wrapped, node, batch, **kwargs)
 
     monkeypatch.setattr(executor, "execute_train_node", spy)
-    runtime = OmniModelRuntime(_model())
+    model = _model(runtime=True)
 
-    runtime.forward({})
+    model({})
 
     assert seen == ["module_a", "module_b"]
 
 
 def test_runtime_generation_matches_eager_generation():
-    eager = _model()
+    eager = _model(runtime=False)
     eager.reset()
     eager_ctx: dict = {}
     eager_generated = eager.generate(eager_ctx)
 
-    runtime = OmniModelRuntime(_model())
+    runtime = _model(runtime=True)
     runtime.reset()
     runtime_ctx: dict = {}
     runtime_generated = runtime.generate(runtime_ctx)
@@ -157,17 +157,16 @@ class _NativeModule(PretrainedOmniModule):
 def test_runtime_runs_and_resets_a_module_without_graph_mixins():
     """The eager model treats ``pre_forward`` / ``post_forward`` as optional and
     resets every participant; served under VeOmni the module must behave the same."""
-    model = _model()
+    model = _model(runtime=True)
     native = _NativeModule()
     model.module_b = native
-    runtime = OmniModelRuntime(model)
     batch: dict = {}
 
-    runtime.forward(batch)
-    runtime.reset()
+    model(batch)
+    model.reset()
 
     assert torch.equal(batch["native_out"], torch.tensor([3.0]))
-    assert dict(runtime.named_omni_modules())["module_b"] is native
+    assert dict(model.named_omni_modules())["module_b"] is native
     assert native.resets == 1
 
 
@@ -197,11 +196,11 @@ class _Exportable(torch.nn.Module):
 
 
 def test_weight_export_reaches_a_ddp_wrapped_module(tmp_path):
-    """DDP does not forward ``save_pretrained``, so exporting a DDP module raised."""
+    """DDP does not forward ``save_pretrained``, so exporting a DDP module strips DDP first."""
     import torch.distributed as dist
     from torch.nn.parallel import DistributedDataParallel
 
-    from veomni.models.seed_omni.accelerated.utils.modules import save_module_subdirectory
+    from veomni.models.seed_omni.utils.modules import save_module_subdirectory
 
     dist.init_process_group(backend="gloo", init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0)
     try:
@@ -226,13 +225,12 @@ class _Asset:
 
 
 def test_save_pretrained_writes_each_modules_runtime_assets_into_its_subfolder(tmp_path):
-    model = _model()
+    model = _model(runtime=True)
     assets = {name: _Asset() for name in ("module_a", "module_b")}
-    runtimes = {
-        name: SimpleNamespace(model=model.modules_dict[name], model_assets=[asset]) for name, asset in assets.items()
-    }
+    for name, asset in assets.items():
+        model.get_module(name)._tokenizer = asset
 
-    OmniModelRuntime(model, module_runtimes=runtimes).save_pretrained(tmp_path, save_module_weights=False)
+    model.save_pretrained(tmp_path, save_module_weights=False)
 
     assert {name: asset.saved_to for name, asset in assets.items()} == {
         "module_a": [str(tmp_path / "module_a")],
@@ -240,22 +238,24 @@ def test_save_pretrained_writes_each_modules_runtime_assets_into_its_subfolder(t
     }
 
 
-def test_runtime_calls_a_wrapped_module_through_its_runtime():
-    """OmniModel holds the bare module; DDP syncs gradients only if its own forward runs."""
-    model = _model()
-    wrapped = _DdpStyleWrapper(model.modules_dict["module_a"])
-    module_runtime = SimpleNamespace(model=wrapped, _scoped=nullcontext)
-    runtime = OmniModelRuntime(model, module_runtimes={"module_a": module_runtime})
+def test_runtime_calls_a_wrapped_module_through_its_engine():
+    """OmniModel holds the bare module; DDP syncs gradients only if its ``_engine`` wrapper runs."""
+    model = _model(runtime=True)
+    bare_a = model.get_module("module_a")
+    wrapped = _DdpStyleWrapper(bare_a)
+    bare_a.set_runtime_model(wrapped)
 
-    runtime.forward({})
+    model({})
     assert wrapped.calls == 1
 
-    runtime.reset()
+    model.reset()
     ctx: dict = {}
-    runtime.generate(ctx)
+    model.generate(ctx)
     assert wrapped.calls == 2
     assert ctx["trace"][:3] == ["module_a:pre", "module_a:generate", "module_a:post"]
-    assert dict(runtime.named_omni_modules())["module_a"] is model.modules_dict["module_a"]
+    assert dict(model.named_omni_modules())["module_a"] is bare_a
+    # Wrapper stored in ``_engine`` must not pollute ``_modules`` or ``state_dict``.
+    assert "_engine" not in bare_a._modules
 
 
 def _double_every_item(conversation_list):
@@ -320,37 +320,36 @@ def test_a_node_s_item_edits_reach_the_batch_only_through_its_hooks_or_its_retur
         training_graphs={"default": [{"from": "module_a", "to": "end"}]},
         generation_graphs={},
     )
-    runtime = OmniModelRuntime(OmniModel(config, {"module_a": module}))
+    model = OmniModel(config, {"module_a": module})._bind_runtime()
 
-    out = runtime.forward({"conversation_list": [[ConversationItem(type="image", value=torch.ones(2), role="user")]]})
+    out = model({"conversation_list": [[ConversationItem(type="image", value=torch.ones(2), role="user")]]})
 
     value = out["conversation_list"][0][0].value.float()
     assert torch.equal(value, torch.full((2,), 2.0 if encoded else 1.0))
 
 
-class _ClippingRuntime:
-    def __init__(self, norm: float, max_grad_norm: float):
-        self.norm = norm
-        self.args = SimpleNamespace(optimizer=SimpleNamespace(max_grad_norm=max_grad_norm))
-        self.clipped_at: list[float] = []
-
-    def clip_grad_norm(self, max_norm: float) -> float:
-        self.clipped_at.append(max_norm)
-        return self.norm
-
-
 def test_each_module_clips_at_its_own_threshold_and_the_norms_combine():
-    runtimes = {"module_a": _ClippingRuntime(3.0, max_grad_norm=1.0), "module_b": _ClippingRuntime(4.0, 2.0)}
-    args = SimpleNamespace(optimizer=SimpleNamespace(max_grad_norm=9.0, grad_clip_scope="per_module"))
-    runtime = OmniModelRuntime(_model(), module_runtimes=runtimes, omni_model_runtime_args=args)
+    model = _model(runtime=True)
+    clipped: dict[str, list[float]] = {"module_a": [], "module_b": []}
 
-    assert runtime.clip_grad_norm() == 5.0
-    assert runtimes["module_a"].clipped_at == [1.0]
-    assert runtimes["module_b"].clipped_at == [2.0]
+    for name, norm, max_norm in (("module_a", 3.0, 1.0), ("module_b", 4.0, 2.0)):
+        mod = model.get_module(name)
+        mod.args = SimpleNamespace(optimizer=SimpleNamespace(max_grad_norm=max_norm))
+        mod.clip_grad_norm = lambda mn, _name=name, _norm=norm: (clipped[_name].append(mn), _norm)[1]
+
+    model.omni_model_runtime_args = SimpleNamespace(
+        optimizer=SimpleNamespace(max_grad_norm=9.0, grad_clip_scope="per_module")
+    )
+
+    assert model.clip_grad_norm() == 5.0
+    assert clipped == {"module_a": [1.0], "module_b": [2.0]}
 
 
 def test_a_runtime_without_modules_reports_a_zero_norm():
-    assert OmniModelRuntime(_model()).clip_grad_norm() == 0.0
+    model = OmniModel.__new__(OmniModel)
+    torch.nn.Module.__init__(model)
+    model._module_names = []
+    assert model.clip_grad_norm() == 0.0
 
 
 def test_multi_lr_scheduler_without_schedulers_reports_zero_lr():
@@ -358,96 +357,99 @@ def test_multi_lr_scheduler_without_schedulers_reports_zero_lr():
 
 
 def test_an_all_frozen_model_runtime_has_no_optimizer_or_lr_scheduler():
-    frozen = SimpleNamespace(optimizer=None, lr_scheduler=None, _build_lr_scheduler=MagicMock())
-    runtime = OmniModelRuntime(MagicMock(), module_runtimes={"frozen": frozen})
+    model = _model(runtime=True)
+    for _, mod in model.named_omni_modules():
+        mod.optimizer = None
+        mod.lr_scheduler = None
+        mod._build_lr_scheduler = MagicMock()
 
-    runtime._build_optimizer()
-    runtime._build_lr_scheduler(total_steps=10)
+    model._build_optimizer()
+    model._build_lr_scheduler(total_steps=10)
 
-    assert runtime.optimizer is None and runtime.lr_scheduler is None
+    assert model.optimizer is None and model.lr_scheduler is None
 
 
 @pytest.mark.parametrize(("global_rank", "writes"), [(0, True), (1, False)])
 def test_model_runtime_writes_root_assets_without_weights_on_rank_zero(global_rank, writes):
     train_args = SimpleNamespace(global_rank=global_rank, checkpoint=SimpleNamespace(model_assets_dir="/out/assets"))
-    runtime = OmniModelRuntime(MagicMock(), train_args=train_args)
-    runtime.save_pretrained = MagicMock()
+    model = _model(runtime=True)
+    model.train_args = train_args
+    model.save_pretrained = MagicMock()
 
-    runtime.save_model_assets()
+    model.save_model_assets()
 
     if writes:
-        runtime.save_pretrained.assert_called_once_with("/out/assets", save_module_weights=False)
+        model.save_pretrained.assert_called_once_with("/out/assets", save_module_weights=False)
     else:
-        runtime.save_pretrained.assert_not_called()
+        model.save_pretrained.assert_not_called()
 
 
 def test_model_runtime_steps_only_the_trainable_modules():
-    trainable = SimpleNamespace(optimizer=MagicMock(), lr_scheduler=None)
+    model = _model(runtime=True)
+    trainable = model.get_module("module_a")
+    trainable.optimizer = MagicMock()
+    trainable.lr_scheduler = None
     trainable._build_lr_scheduler = lambda total_steps: setattr(trainable, "lr_scheduler", MagicMock())
-    frozen = SimpleNamespace(optimizer=None, lr_scheduler=None, _build_lr_scheduler=MagicMock())
-    runtime = OmniModelRuntime(MagicMock(), module_runtimes={"trainable": trainable, "frozen": frozen})
-    assert runtime.optimizer is None and runtime.lr_scheduler is None
+    frozen = model.get_module("module_b")
+    frozen.optimizer = None
+    frozen.lr_scheduler = None
+    frozen._build_lr_scheduler = MagicMock()
 
-    runtime._build_optimizer()
-    runtime._build_lr_scheduler(total_steps=10)
+    assert model.optimizer is None and model.lr_scheduler is None
 
-    assert list(runtime.optimizer.optimizers) == ["trainable"]
-    assert list(runtime.lr_scheduler.schedulers) == ["trainable"]
+    model._build_optimizer()
+    model._build_lr_scheduler(total_steps=10)
+
+    assert list(model.optimizer.optimizers) == ["module_a"]
+    assert list(model.lr_scheduler.schedulers) == ["module_a"]
     frozen._build_lr_scheduler.assert_called_once_with(10)
 
 
 def test_metric_meter_collect_drains_only_the_metered_modules():
-    class _MeteredModule(MetricMeterMixin):
+    class _MeteredModule(PretrainedOmniModule, MetricMeterMixin):
+        config_class = _StubConfig
+
+        def __init__(self):
+            super().__init__(_StubConfig())
+
         def estimate_flops(self, seqlens):
             return float(sum(seqlens))
 
     metered = _MeteredModule()
     metered.metric_meter_set_seqlens("encode", [3, 4])
     metered.metric_meter_add("encode")
-    runtimes = {
-        "metered": SimpleNamespace(omni_module=metered),
-        "plain": SimpleNamespace(omni_module=torch.nn.Linear(1, 1)),
-    }
-    runtime = OmniModelRuntime(MagicMock(), module_runtimes=runtimes)
 
-    assert runtime.metric_meter_collect() == {"metered": (7.0, [3, 4])}
-    assert runtime.metric_meter_collect() == {"metered": (0.0, [])}
+    model = _model(runtime=True)
+    model.module_a = metered
+
+    assert model.metric_meter_collect() == {"module_a": (7.0, [3, 4])}
+    assert model.metric_meter_collect() == {"module_a": (0.0, [])}
 
 
 def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     """Under ``fsdp_scope='model'``, cache readers must not go through weight materialisation."""
-    model = _model()
-    meta_module = torch.nn.Linear(2, 2, device="meta")
+    model = _model(runtime=True)
+    meta_module = _NativeModule().to("meta")
     model.module_a = meta_module
-    runtime = OmniModelRuntime(model)
 
-    vae = MagicMock()
-    vae.reads_offline_cache = True
-    vae.model = meta_module
-    # `module_compile_config` reads each module's own resolved accelerator.
     module_accelerator = SimpleNamespace(
         torch_compile=SimpleNamespace(enable=False),
         fsdp_config=SimpleNamespace(fsdp_mode="fsdp2"),
     )
-    vae.args = SimpleNamespace(model_path="vae", lora_config=None, accelerator=module_accelerator)
-    vae.weights_path = "vae"
-    vae.build_after_omni_model_wrap = MagicMock()
+    meta_module.args = SimpleNamespace(model_path="vae", lora_config=None, accelerator=module_accelerator)
+    meta_module.build_after_omni_model_wrap = MagicMock()
+    monkeypatch.setattr(type(meta_module), "reads_offline_cache", property(lambda self: self is meta_module))
 
-    llm = MagicMock()
-    llm.reads_offline_cache = False
-    llm.model = model.module_b
+    llm = model.get_module("module_b")
     llm.args = SimpleNamespace(model_path="llm", lora_config=None, accelerator=module_accelerator)
-    llm.weights_path = "llm"
-    llm.skip_hf_weight_load = False
     llm.build_after_omni_model_wrap = MagicMock()
+    monkeypatch.setattr(type(llm), "reads_offline_cache", property(lambda self: False))
+    monkeypatch.setattr(type(llm), "skip_hf_weight_load", property(lambda self: False))
 
-    runtime.module_runtimes = {"module_a": vae, "module_b": llm}
-    runtime.omni_model_runtime_args = SimpleNamespace(
+    model.omni_model_runtime_args = SimpleNamespace(
         accelerator=SimpleNamespace(
             fsdp_config=SimpleNamespace(
                 fsdp_scope="model",
-                # The composed wrap follows the top-level fsdp_mode; `fsdp2` keeps
-                # the compile path reachable (a `ddp` wrap would select no child).
                 fsdp_mode="fsdp2",
                 reshard_after_forward=True,
                 mixed_precision=SimpleNamespace(enable=False),
@@ -476,89 +478,193 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
 
     captured = {}
 
-    def fake_parallelize(model, **kwargs):
+    def fake_parallelize(m, **kwargs):
         captured["expert_weight_fp8_all_gather"] = kwargs["expert_weight_fp8_all_gather"]
         captured["expert_fsdp_shard_dim"] = kwargs["expert_fsdp_shard_dim"]
         captured["weights_path"] = kwargs["weights_path"]
-        captured["children"] = list(dict(model.named_children()))
+        captured["children"] = list(dict(m.named_children()))
         captured["compile_config"] = kwargs.get("compile_config")
-        return model
+        return m
 
-    monkeypatch.setattr(
-        "veomni.distributed.torch_parallelize.build_parallelize_model",
-        fake_parallelize,
-    )
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.use_parallel_state",
-        lambda name: nullcontext(),
-    )
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.composed_model_owns_wrap",
-        lambda acc: True,
-    )
-    monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime._scoped_no_split_modules",
-        lambda modules: [],
-    )
+    monkeypatch.setattr("veomni.distributed.torch_parallelize.build_parallelize_model", fake_parallelize)
+    monkeypatch.setattr(modeling_omni, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr(modeling_omni, "composed_model_owns_wrap", lambda acc: True)
+    monkeypatch.setattr(modeling_omni, "_scoped_no_split_modules", lambda modules: [])
 
-    runtime._parallelize_composed_model()
+    model._parallelize_composed_model()
 
     assert captured["expert_weight_fp8_all_gather"] is True
     assert captured["expert_fsdp_shard_dim"] == 0
     assert list(captured["weights_path"]) == ["module_b"]
     assert "module_a" not in captured["children"]
-    assert runtime.model.get_module("module_a") is meta_module
+    assert model.get_module("module_a") is meta_module
     assert all(p.is_meta for p in meta_module.parameters())
-    assert vae.model is meta_module
     llm.build_after_omni_model_wrap.assert_called_once()
-    vae.build_after_omni_model_wrap.assert_not_called()
-
-    # The composed wrap must not compile: every module compiled itself before
-    # handing the wrap over (see `ModuleRuntime._build_parallelized_model`).
-    # Asserting the forwarded config here is what catches a launcher-level enable
-    # being reintroduced in this caller — the per-module helper test cannot.
+    meta_module.build_after_omni_model_wrap.assert_not_called()
     assert captured["compile_config"] is not None
     assert captured["compile_config"].enable is False
 
 
-def _exporting_runtime(checkpoint):
-    return SimpleNamespace(model=MagicMock(name="model"), checkpoint=checkpoint, save_hf_or_lora=MagicMock())
-
-
 def test_an_hf_source_run_exports_trained_modules_as_one_source_layout_checkpoint(monkeypatch):
-    from veomni.models.seed_omni.accelerated.omni_model import omni_model_runtime
     from veomni.models.seed_omni.utils.hf_layout import HFSource
 
-    full = _exporting_runtime(MagicMock(trainable_only=False))
-    full.checkpoint.step_dir.return_value = "/run/checkpoints/global_step_4"
-    lora = _exporting_runtime(MagicMock(trainable_only=True))
-    frozen = _exporting_runtime(None)
-    saved = MagicMock()
-    monkeypatch.setattr(omni_model_runtime, "save_hf_source_checkpoint", saved)
-    source = HFSource(path="/hf/Qwen3", model_type="qwen3")
-    runtime = OmniModelRuntime(
-        MagicMock(), module_runtimes={"full": full, "lora": lora, "frozen": frozen}, hf_source=source
+    config = OmniConfig(
+        _module_entries={
+            "full": {"model_path": "full"},
+            "lora": {"model_path": "lora"},
+            "frozen": {"model_path": "frozen"},
+        },
+        training_graphs={},
+        generation_graphs={},
     )
+    full = _NativeModule()
+    full.checkpoint = MagicMock(trainable_only=False)
+    full.checkpoint.step_dir.return_value = "/run/checkpoints/global_step_4"
+    full.save_hf_or_lora = MagicMock()
+
+    lora = _NativeModule()
+    lora.checkpoint = MagicMock(trainable_only=True)
+    lora.save_hf_or_lora = MagicMock()
+
+    frozen = _NativeModule()
+    frozen.checkpoint = None
+    frozen.save_hf_or_lora = MagicMock()
+
+    saved = MagicMock()
+    monkeypatch.setattr(modeling_omni, "save_hf_source_checkpoint", saved)
+    source = HFSource(path="/hf/Qwen3", model_type="qwen3")
+    model = OmniModel(config, {"full": full, "lora": lora, "frozen": frozen})._bind_runtime(hf_source=source)
     state = SimpleNamespace(global_step=4)
 
-    runtime.save_hf_or_lora(state, stage="train_end")
+    model.save_hf_or_lora(state, stage="train_end")
 
     lora.checkpoint.save_lora.assert_called_once_with(state, stage="train_end")
     full.checkpoint.prepare_export.assert_called_once_with(state, "train_end")
     full.checkpoint.save_hf_or_lora.assert_not_called()
     saved.assert_called_once_with(
-        source, {"full": (full.model, full.checkpoint.parallel_state)}, "/run/checkpoints/global_step_4/hf_ckpt"
+        source,
+        {"full": (full.runtime_model, full.checkpoint.parallel_state)},
+        "/run/checkpoints/global_step_4/hf_ckpt",
     )
-    for module in (full, lora, frozen):
-        module.save_hf_or_lora.assert_not_called()
+    for mod in (full, lora, frozen):
+        mod.save_hf_or_lora.assert_not_called()
 
 
 def test_a_split_run_exports_every_module_on_its_own():
-    modules = {name: _exporting_runtime(MagicMock()) for name in ("a", "b")}
-    runtime = OmniModelRuntime(MagicMock(), module_runtimes=modules)
+    model = _model(runtime=True)
+    for _, mod in model.named_omni_modules():
+        mod.save_hf_or_lora = MagicMock()
     state = SimpleNamespace(global_step=2)
 
-    runtime.save_hf_or_lora(state, stage="step_end")
+    model.save_hf_or_lora(state, stage="step_end")
 
-    for module in modules.values():
-        module.save_hf_or_lora.assert_called_once_with(state, stage="step_end")
+    for _, mod in model.named_omni_modules():
+        mod.save_hf_or_lora.assert_called_once_with(state, stage="step_end")
+
+
+def test_composed_wrapper_engine_is_invoked_by_trainer_and_keeps_modules_clean(monkeypatch):
+    """A non-in-place composed wrapper (e.g. DDP under ``fsdp_scope='model'``) lives in ``_engine``."""
+    from veomni.trainer.omni.omni_trainer import OmniTrainer
+
+    class _ComposedWrapper(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module):
+            super().__init__()
+            self.module = inner
+            self.calls: list[dict] = []
+
+        def forward(self, batch):
+            self.calls.append(dict(batch))
+            return {"loss": torch.tensor(1.0, requires_grad=True), "losses": {}, "loss_tokens": {}}
+
+    model = _model(runtime=True)
+    module_accelerator = SimpleNamespace(
+        torch_compile=SimpleNamespace(enable=False),
+        fsdp_config=SimpleNamespace(fsdp_mode="ddp"),
+    )
+    for mod_name, mod in model.named_omni_modules():
+        mod.args = SimpleNamespace(
+            model_path=mod_name, lora_config=None, basic_modules=[], accelerator=module_accelerator
+        )
+        mod.build_after_omni_model_wrap = MagicMock()
+        monkeypatch.setattr(type(mod), "reads_offline_cache", property(lambda self: False))
+        monkeypatch.setattr(type(mod), "skip_hf_weight_load", property(lambda self: False))
+
+    model.omni_model_runtime_args = SimpleNamespace(
+        accelerator=SimpleNamespace(
+            init_device="meta",
+            fsdp_config=SimpleNamespace(
+                fsdp_scope="model",
+                fsdp_mode="ddp",
+                reshard_after_forward=True,
+                mixed_precision=SimpleNamespace(enable=False),
+                forward_prefetch=False,
+                offload=False,
+                offload_pin_memory=False,
+                max_load_broadcast_size=20.0,
+                expert_weight_fp8_all_gather=False,
+                expert_fsdp_shard_dim=None,
+            ),
+            gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),
+            torch_compile=SimpleNamespace(enable=False),
+        ),
+        optimizer=SimpleNamespace(type="adamw", muon_expert_zero_comm=False),
+        broadcast_model_weights_from_rank0=True,
+        extra_parallel_stream_load=False,
+        modules={},
+    )
+
+    monkeypatch.setattr(modeling_omni, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr(
+        "veomni.distributed.torch_parallelize.build_parallelize_model",
+        lambda m, **kw: _ComposedWrapper(m),
+    )
+
+    model._parallelize_composed_model(for_inference=False)
+
+    assert isinstance(model.runtime_model, _ComposedWrapper)
+    assert model.runtime_model.module is model
+    assert "_engine" not in model._modules
+
+    model.eval()
+    assert model.training is False and model.runtime_model.training is False
+    model.train()
+    assert model.training is True and model.runtime_model.training is True
+
+    trainer = OmniTrainer.__new__(OmniTrainer)
+    trainer.args = SimpleNamespace(
+        train=SimpleNamespace(loss_reduction="sample_mean", enable_batch_invariant_mode=False)
+    )
+    trainer.model = model
+    trainer.model_fwd_context = nullcontext()
+    trainer.model_bwd_context = nullcontext()
+    trainer.preforward = lambda mb: mb
+
+    trainer.forward_backward_step({"conversation_list": []})
+    assert len(model.runtime_model.calls) == 1
+
+
+def test_runtime_save_pretrained_forwards_explicit_kwargs_and_allows_narrow_lora_signature(tmp_path):
+    """Runtime ``save_pretrained`` forwards explicit kwargs without breaking narrow LoRA ``save_pretrained``."""
+    calls: list[tuple[str, dict]] = []
+
+    class _NarrowLora(torch.nn.Module):
+        def save_pretrained(self, save_directory: str, safe_serialization: bool = True) -> None:
+            calls.append((save_directory, {"safe_serialization": safe_serialization}))
+
+    class _FullMod(_NativeModule):
+        def save_pretrained(self, save_directory, **kwargs):
+            calls.append((save_directory, dict(kwargs)))
+
+    lora_mod = _NativeModule()
+    lora_mod.set_runtime_model(_NarrowLora())
+    cfg_a = OmniConfig(_module_entries={"a": {"model_path": "a"}}, training_graphs={}, generation_graphs={})
+    model_lora = OmniModel(cfg_a, {"a": lora_mod})._bind_runtime()
+    model_lora.save_pretrained(tmp_path / "lora_out", save_module_weights=True)
+    assert calls == [(str(tmp_path / "lora_out" / "a"), {"safe_serialization": True})]
+
+    calls.clear()
+    full_mod = _FullMod()
+    cfg_b = OmniConfig(_module_entries={"b": {"model_path": "b"}}, training_graphs={}, generation_graphs={})
+    model_full = OmniModel(cfg_b, {"b": full_mod})._bind_runtime()
+    model_full.save_pretrained(tmp_path / "full_out", variant="fp16", token="tok", save_module_weights=True)
+    assert calls == [(str(tmp_path / "full_out" / "b"), {"variant": "fp16", "token": "tok"})]

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-module checkpoint/resume for :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`."""
+"""Per-module checkpoint/resume for :class:`~veomni.models.seed_omni.modules.module_modeling_base.PretrainedOmniModule`."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 class OmniModuleCheckpointManager(ModelCheckpointManager):
-    """Own DCP / HF / LoRA save-load for one :class:`ModuleRuntime`.
+    """Own DCP / HF / LoRA save-load for one :class:`PretrainedOmniModule`.
 
     Every module shares the job's step directory, so each artifact nests one
     level deeper under :attr:`module_name` — ``model/<module>/`` for the resume

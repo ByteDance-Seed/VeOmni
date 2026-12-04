@@ -98,8 +98,8 @@ class OmniProcessor:
         alone (see :meth:`ModulePreprocessorBase.bind_dummy_inputs`) — no disk re-read
         here: ``module_configs`` is ``{module_name: config}`` taken straight
         from the already-built live modules (e.g.
-        ``{name: module_runtime.model_config for name, module_runtime in
-        self.model.module_runtimes.items()}``), so it is already the exact
+        ``{name: mod.model_config for name, mod in
+        self.model.modules_dict.items()}``), so it is already the exact
         config the live model was built with, overrides included. Call once,
         right after the training model finishes building
         (:meth:`~veomni.trainer.omni.omni_trainer.OmniTrainer._build_data_transform`
