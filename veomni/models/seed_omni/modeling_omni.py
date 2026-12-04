@@ -731,6 +731,12 @@ class OmniModel(PreTrainedModel):
         ctx: dict[str, Any] = request
         generation_kwargs = self.resolve_generation_kwargs(generation_kwargs)
 
+        # Inference must not record a graph. A denoiser that writes each step's
+        # sample back into the next forward would otherwise retain every step.
+        with torch.no_grad():
+            return self._generate_fsm(ctx, generation_kwargs)
+
+    def _generate_fsm(self, ctx: dict[str, Any], generation_kwargs: dict[str, Any]) -> list[dict[str, Any]]:
         max_new_tokens = generation_kwargs.get("max_new_tokens", 2048)
         max_steps = max_new_tokens
         total_steps = 0
