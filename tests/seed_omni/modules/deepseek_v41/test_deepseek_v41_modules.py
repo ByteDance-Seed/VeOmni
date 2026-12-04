@@ -431,13 +431,9 @@ class TestEndToEndTrainGraph:
         trainable = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(trainable, lr=1e-3)
         sched = SimpleNamespace(step=lambda: None)
-        runtime_stub = SimpleNamespace(
-            forward=model.forward,
-            count_loss_tokens=model.count_loss_tokens,
-            clip_grad_norm=lambda: torch.tensor(1.0),
-            optimizer=opt,
-            lr_scheduler=sched,
-        )
+        model.optimizer = opt
+        model.lr_scheduler = sched
+        model.clip_grad_norm = lambda: torch.tensor(1.0)
         trainer = OmniTrainer.__new__(OmniTrainer)
         trainer.device = torch.device("cpu")
         trainer.state = SimpleNamespace(global_step=0)
@@ -448,7 +444,7 @@ class TestEndToEndTrainGraph:
                 enable_batch_invariant_mode=False,
             )
         )
-        trainer.model = runtime_stub
+        trainer.model = model
         trainer.model_fwd_context = nullcontext()
         trainer.model_bwd_context = nullcontext()
         trainer._reset_async_activation_offload_if_enabled = lambda: None

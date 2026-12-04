@@ -8,10 +8,10 @@ User-facing doc: `docs/seed_omni/distributed/per_module_parallelism.md`.
 
 - Top-level `accelerator` defines the default topology (`"base"`).
 - A module may override with its own `accelerator:` block in a modules YAML.
-- Each **distributed** `ModuleRuntime` registers its `ParallelState` under
+- Each **distributed** `PretrainedOmniModule` registers its `ParallelState` under
   `self.module_name` via `init_parallel_state_from_config(accelerator,
   self.module_name)` and enters it via `use_parallel_state(self.module_name)`
-  (`ModuleRuntime._scoped()`). Eager modules register no module-scoped
+  (`PretrainedOmniModule._scoped()`). Eager modules register no module-scoped
   `ParallelState` (`_scoped()` is a no-op; calling `use_parallel_state` for
   them raises `ValueError`), so eager code must not depend on one.
 - Identical-topology modules share the cached `ParallelState` / device mesh in

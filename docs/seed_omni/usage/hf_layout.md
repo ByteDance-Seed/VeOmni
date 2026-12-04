@@ -197,23 +197,23 @@ Training from an upstream root:
 - [`_validate_hf_view_modules`](../../../veomni/arguments/omni_arguments_types.py#L151) checks every module comes from the layout; with `save_hf_weights`,
   [`_check_hf_source_exportable`](../../../veomni/arguments/omni_arguments_types.py#L121) checks the source has safetensors
   (skipped for `train.training_task: offline_embedding`, which exports nothing).
-- [`OmniConfig.load_checkpoint_sidecars`](../../../veomni/models/seed_omni/configuration_omni.py#L426) records the `HFSource`, which each `ModuleRuntime` receives.
-- `ModuleRuntime._build_model` builds the module on meta and
-  [attaches the key converter](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L361);
-  [`weights_path`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L244) resolves through `HFSource.weights_path`.
-- The FSDP2 / DDP wrap (per module, or [composed](../../../veomni/models/seed_omni/accelerated/omni_model/omni_model_runtime.py#L267)) loads weights:
-  - [`load_model_weights`](../../../veomni/models/checkpoint/weights.py#L422) and the [rank-0 broadcast loader](../../../veomni/models/checkpoint/weights.py#L1339) skip keys the converter declares, without reading them;
-  - [`HFSourceKeyConverter`](../../../veomni/models/seed_omni/utils/hf_layout.py#L585) renames the module's own keys and hands them to the module's converter.
+- [`OmniConfig.load_checkpoint_sidecars`](../../../veomni/models/seed_omni/configuration_omni.py) records the `HFSource`, which each `PretrainedOmniModule` receives.
+- `PretrainedOmniModule._build_foundation_module` builds the module on meta and
+  attaches the key converter (`veomni/models/seed_omni/modules/module_modeling_base.py`);
+  `weights_path` resolves through `HFSource.weights_path`.
+- The FSDP2 / DDP wrap (per module, or composed in [`OmniModel._parallelize_composed_model`](../../../veomni/models/seed_omni/modeling_omni.py)) loads weights:
+  - [`load_model_weights`](../../../veomni/models/checkpoint/weights.py) and the rank-0 broadcast loader skip keys the converter declares, without reading them;
+  - [`HFSourceKeyConverter`](../../../veomni/models/seed_omni/utils/hf_layout.py) renames the module's own keys and hands them to the module's converter.
 
-HF export (`CheckpointCallback` → [`OmniModelRuntime.save_hf_or_lora`](../../../veomni/models/seed_omni/accelerated/omni_model/omni_model_runtime.py#L649)):
+HF export (`CheckpointCallback` → [`OmniModel.save_hf_or_lora`](../../../veomni/models/seed_omni/modeling_omni.py)):
 
-- [`_save_hf_source_layout`](../../../veomni/models/seed_omni/accelerated/omni_model/omni_model_runtime.py#L662) exports LoRA modules' adapters per module, skips frozen modules, and makes sure each trained module's DCP exists;
+- [`_save_hf_source_layout`](../../../veomni/models/seed_omni/modeling_omni.py) exports LoRA modules' adapters per module, skips frozen modules, and makes sure each trained module's DCP exists;
 - [`save_hf_source_checkpoint`](../../../veomni/models/seed_omni/utils/hf_layout.py#L1032) extracts each module's save state (via `layout.extract_module_save_state`), renames keys back (raising on a key with no source key or a different shape), casts to the source dtypes, fills tied duplicates, copies every other source tensor (spread over the ranks, not on rank 0 alone — see `_read_carried_tensors`), and writes `global_step_N/hf_ckpt/` with the source's shard files and non-weight files.
 
 Bare `OmniModel.from_pretrained` and eager inference:
 
-- [`OmniModel.from_pretrained`](../../../veomni/models/seed_omni/modeling_omni.py#L208) resolves the root first;
-- [`_load_module_from_hf_source`](../../../veomni/models/seed_omni/modeling_omni.py#L335) loads each module with [`load_module_from_hf_source`](../../../veomni/models/seed_omni/utils/hf_layout.py#L767) (preferring the module config's `dtype` under `torch_dtype="auto"`) and binds its assets from the view;
+- [`OmniModel.from_pretrained`](../../../veomni/models/seed_omni/modeling_omni.py) resolves the root first;
+- [`_load_module_from_hf_source`](../../../veomni/models/seed_omni/modeling_omni.py) loads each module with [`load_module_from_hf_source`](../../../veomni/models/seed_omni/utils/hf_layout.py#L767) (preferring the module config's `dtype` under `torch_dtype="auto"`) and binds its assets from the view;
 - [`resolve_hf_source_device_map`](../../../veomni/models/seed_omni/utils/hf_layout.py#L733) gives `device_map` its `from_pretrained` meaning (`"auto"` is planned by accelerate over `_no_split_modules`). A multi-device map loads on CPU, then `accelerate.dispatch_model` places the module.
 
 Offline convert: a family with a layout and no converter splits through

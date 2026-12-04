@@ -156,7 +156,7 @@ def test_train_then_resume_launch(fake_checkpoint, fake_data, tmp_path):
 @pytest.mark.launch_plan(provider=_CI_LAUNCH)
 @requires_two_cuda_devices
 def test_distributed_inference_launch(fake_checkpoint, tmp_path):
-    """Any non-eager module routes the request through ``OmniModelRuntime``, which traces the FSM."""
+    """Any non-eager module routes the request through ``OmniModel.build``, which traces the FSM."""
     _run(
         _infer_cmd(
             _torchrun("tasks/omni/infer_omni.py", nproc=_CI_LAUNCH.nproc),

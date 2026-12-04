@@ -21,12 +21,12 @@ depends on whether any module opts into a distributed build via its YAML
 overrides deep-merged into the launcher base):
 
 * all-``eager`` (the inference default) — no VeOmni infrastructure is needed, so
-  the handle is a plain composed ``PreTrainedModel`` from
+  the model is a plain composed ``PreTrainedModel`` from
   :meth:`OmniModel.from_pretrained`, with standard ``PreTrainedModel``
   sub-modules placed by ``device_map``.
-* any FSDP2 / DDP / ExtraParallel module — the handle is an
-  :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  composing one :class:`ModuleRuntime` per module.
+* any FSDP2 / DDP / ExtraParallel module — the model is built via
+  :meth:`OmniModel.build` with ``for_inference=True``, composing per-module
+  parallelized :class:`PretrainedOmniModule`s.
 """
 
 from __future__ import annotations
@@ -43,7 +43,6 @@ from ...arguments.omni_arguments_types import (
     OmniModuleRuntimeArguments,
     build_omni_model_runtime_args,
 )
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.modeling_omni import OmniModel
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.graph_profiler import GraphProfiler
@@ -84,9 +83,9 @@ class InferenceRequest:
 
 
 class OmniInferencer:
-    """SeedOmni inference driver over a single model handle."""
+    """SeedOmni inference driver over a single :class:`OmniModel`."""
 
-    model: OmniModel | OmniModelRuntime
+    model: OmniModel
     processor: OmniProcessor
 
     def __init__(self, args: OmniArguments):
@@ -124,24 +123,23 @@ class OmniInferencer:
         return self.model.modules_dict
 
     def _build_model(self) -> None:
-        """Build ``self.model`` — bare HF :class:`OmniModel` or :class:`OmniModelRuntime`.
+        """Build ``self.model`` — bare HF :meth:`OmniModel.from_pretrained` or :meth:`OmniModel.build`.
 
         With every module on ``fsdp_mode: eager`` there are no collectives and no
         per-module meta-init to orchestrate, so the graph runs on a plain
         composed ``PreTrainedModel`` loaded straight from the split checkpoint —
         the same object a non-VeOmni user gets from
-        :meth:`OmniModel.from_pretrained`.  The launcher's
+        :meth:`OmniModel.from_pretrained`. The launcher's
         :class:`OmniModelRuntimeArguments` is projected onto an :class:`OmniConfig` here
         so ``model.model_config.modules`` overrides (graphs, per-module
         ``model_config``) still apply.
 
         As soon as one module needs FSDP2 / DDP / ExtraParallel, every module is
-        built by its own :class:`ModuleRuntime` under its own
-        :class:`ParallelState` and the handle becomes the VeOmni runtime.
+        built under its own :class:`ParallelState` via :meth:`OmniModel.build`.
         """
         self.module_names = self.omni_model_runtime.module_names
         if self._distributed:
-            self.model = build_omni_model_runtime(
+            self.model = OmniModel.build(
                 self.omni_model_runtime,
                 for_inference=True,
             )
@@ -230,13 +228,13 @@ class OmniInferencer:
             logger.warning_rank0("finalize: FSM produced no reply and no media.")
 
     def _begin_graph_trace(self) -> GraphProfiler | None:
-        """Open a per-request FSM trace on the VeOmni runtime handle.
+        """Open a per-request FSM trace when running in distributed runtime mode.
 
         Inference always traces (there is no train-step window to gate on). The
-        bare-HF handle has no profiler hook — :meth:`finalize` then writes an
-        empty trace.
+        bare-HF path stays profiler-free — :meth:`finalize` then writes an empty
+        trace.
         """
-        if isinstance(self.model, OmniModelRuntime):
+        if isinstance(self.model, OmniModel) and self.model._is_runtime:
             return self.model.begin_request_trace(self.args.train.graph_profile)
         return None
 

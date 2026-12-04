@@ -270,7 +270,7 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, PretrainedOmniModule):
         return self._generator
 
     def rng_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Sampling state to checkpoint per rank; see :meth:`ModuleRuntime.extra_state`."""
+        """Sampling state to checkpoint per rank; see :meth:`PretrainedOmniModule.extra_state`."""
         return {"generator": self._sampling_generator().get_state()}
 
     def load_rng_state_dict(self, state: Dict[str, torch.Tensor]) -> None:

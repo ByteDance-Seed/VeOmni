@@ -38,7 +38,7 @@ from veomni.distributed.parallel_state import (
 )
 from veomni.distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from veomni.distributed.torch_parallelize import build_parallelize_model
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 from veomni.optim import build_optimizer
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
 
@@ -134,11 +134,14 @@ def _init_deterministic_module(cls: type[nn.Module], seed: int, device: torch.de
     return mod
 
 
-def _bind_module_runtime_handle(name: str, model: nn.Module, max_grad_norm: float, dp_mode: str) -> ModuleRuntime:
-    """Create a lightweight ModuleRuntime handle bound to ``name`` and ``model``."""
-    rt = object.__new__(ModuleRuntime)
+def _bind_module_runtime_handle(
+    name: str, model: nn.Module, max_grad_norm: float, dp_mode: str
+) -> PretrainedOmniModule:
+    """Create a lightweight PretrainedOmniModule runtime handle bound to ``name`` and ``model``."""
+    rt = object.__new__(PretrainedOmniModule)
+    nn.Module.__init__(rt)
     rt.model_name = name
-    rt.model = model
+    rt.set_runtime_model(model)
     rt.args = SimpleNamespace(
         optimizer=SimpleNamespace(max_grad_norm=max_grad_norm),
         accelerator=SimpleNamespace(fsdp_config=SimpleNamespace(fsdp_mode=dp_mode)),

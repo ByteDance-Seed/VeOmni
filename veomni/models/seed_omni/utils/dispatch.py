@@ -1,3 +1,17 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Shared graph endpoint dispatch helpers."""
 
 from __future__ import annotations
@@ -7,8 +21,8 @@ from typing import Any
 
 import torch.nn as nn
 
-from ...mixins.base_mixin import BaseMixin
-from ...modules.module_modeling_base import PretrainedOmniModule
+from ..mixins.base_mixin import BaseMixin
+from ..modules.module_modeling_base import PretrainedOmniModule
 
 
 def unwrap_module_chain(wrapped: nn.Module) -> nn.Module:
@@ -62,11 +76,6 @@ def unwrap_graph_module(wrapped: nn.Module, *, module_name: str) -> nn.Module:
     FSDP2 is composable and leaves the module itself as the
     callable object; DDP-style wrappers expose the mixin through ``.module``.
 
-    Parallel/acceleration hooks (``build_parallelize_model``,
-    ``get_parallel_plan``, …) are **not** part of :class:`BaseMixin`; they
-    live on :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`
-    or optional family mixins on the wrapped model.
-
     A LoRA-wrapped module (:class:`veomni.lora.VeOmniLoraModel`, possibly
     FSDP2-composed in place so it is still that instance, or DDP-wrapped on
     ``.module``) exposes the raw base model through ``get_base_model()``
@@ -75,10 +84,9 @@ def unwrap_graph_module(wrapped: nn.Module, *, module_name: str) -> nn.Module:
     trampoline (which swaps that module's ``forward``) keeps working — we only
     need to return the inner :class:`BaseMixin` here.
 
-    A ``fsdp_mode: eager`` module (``ModuleRuntime._init_eager_inference`` in
-    ``omni_module_runtime.py``) is a bare native :class:`PretrainedOmniModule` from
-    plain ``from_pretrained`` — no FSDP/DDP wrap, no ``BaseMixin``. It is only
-    reachable from generation nodes (training always builds the wrapped
+    A ``fsdp_mode: eager`` module is a bare native :class:`PretrainedOmniModule`
+    from plain ``from_pretrained`` — no FSDP/DDP wrap, no ``BaseMixin``. It is
+    only reachable from generation nodes (training always builds the wrapped
     ``BaseMixin`` path — eager is gated behind ``for_inference``), which need
     no ``pre_forward``/``post_forward``, so it dispatches straight through.
     """

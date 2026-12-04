@@ -62,12 +62,489 @@ def _has_trainable_lora_parameters(module: Optional[torch.nn.Module]) -> bool:
     )
 
 
-class VeOmniModelRuntime:
+class VeOmniRuntimeMixin:
+    """Shared training lifecycle mixin: mesh setup → freeze/LoRA → parallelize → optimizer → clip → checkpoint.
+
+    Kept free of ``__init__``, ``__getattr__``, ``__call__``, ``train()``, and
+    ``TYPE_CHECKING``-only class annotations so it can be inherited both by:
+
+    * :class:`VeOmniModelRuntime` — the standalone model handle used by
+      ``BaseTrainer`` / ``TextTrainer`` / ``VLMTrainer`` / ``DiTTrainer`` /
+      ``TextDPOTrainer``, where :attr:`runtime_model` forwards to ``self.model``.
+    * :class:`~veomni.models.seed_omni.modules.module_modeling_base.PretrainedOmniModule`
+      — where each ``PreTrainedModel`` sub-module *is* its own runtime and
+      stores any DDP/LoRA wrapper in a private ``_engine`` slot outside
+      ``nn.Module._modules``.
+    """
+
+    @property
+    def runtime_model(self) -> Optional[torch.nn.Module]:
+        """The live :class:`torch.nn.Module` managed by this runtime (wrapped when DDP/LoRA)."""
+        return self.model
+
+    def set_runtime_model(self, value: Optional[torch.nn.Module]) -> None:
+        """Store the live (possibly wrapped) :class:`torch.nn.Module` for this runtime.
+
+        A method rather than a property setter because ``nn.Module.__setattr__``
+        intercepts ``isinstance(value, nn.Module)`` before consulting data
+        descriptors, which would register the wrapper into ``_modules`` on a
+        merged ``nn.Module`` runtime.
+        """
+        self.model = value
+
+    @property
+    def mesh_accelerator(self) -> "AcceleratorConfig":
+        """The accelerator config that decides mesh, init device and wrap.
+
+        Its own by default. A composed runtime whose wrap happens one level up
+        overrides this so mesh and init follow the owner of the wrap rather than
+        the model's local overlay (see
+        :class:`~veomni.models.seed_omni.modules.module_modeling_base.PretrainedOmniModule`).
+        """
+        return self.args.accelerator
+
+    def setup(self) -> None:
+        """Build this model's device mesh and register it under :attr:`model_name`.
+
+        The process group itself is job-bound and must already be initialised by
+        :meth:`BaseTrainer._setup`; this only derives the model's own
+        mesh from :attr:`mesh_accelerator`, which is why sibling models in one job
+        can hold different ones.
+        """
+        from ..distributed.parallel_state import init_parallel_state_from_config
+
+        init_parallel_state_from_config(self.mesh_accelerator, self.model_name)
+
+    @property
+    def parallel_state(self):
+        """This model's :class:`ParallelState`, looked up by name on every access.
+
+        A read-only lookup rather than a stored handle: the registry stays the
+        single source of truth, so a state re-registered mid-job is picked up
+        instead of silently serving a stale mesh.
+        """
+        return get_parallel_state_by_name(self.model_name)
+
+    @property
+    def unwrapped_module(self) -> torch.nn.Module:
+        """The :class:`~torch.nn.Module`, peeling ``DistributedDataParallel`` if present.
+
+        FSDP2 shards in place, so this is :attr:`runtime_model` itself. DDP
+        wraps, and capability hooks (``get_position_id_func``, collate metadata,
+        fused ``loss_function``) live on the inner module.
+        """
+        model = self.runtime_model
+        if model is None:
+            raise AttributeError(f"{type(self).__name__}.runtime_model is not built yet.")
+        inner = getattr(model, "module", None)
+        if isinstance(inner, torch.nn.Module):
+            return inner
+        return model
+
+    @property
+    def skip_hf_weight_load(self) -> bool:
+        """Whether the initial HF weight materialization can be skipped.
+
+        A full non-LoRA resume already carries model weights, so materializing
+        the HF checkpoint only to overwrite it costs a second memory peak that
+        can OOM large MoE jobs. LoRA resumes still need the HF base.
+        """
+        from ..utils.checkpoint_utils import should_skip_hf_weight_load
+
+        return should_skip_hf_weight_load(self.train_args.checkpoint.load_path, self.args.lora_config)
+
+    @property
+    def weights_path(self) -> Optional[str]:
+        """Checkpoint the initial weights are read from."""
+        return self.args.model_path
+
+    def _apply_async_activation_offload(self) -> None:
+        """Patch this model's offload targets for async activation offload, if enabled.
+
+        Must run BEFORE FSDP2 sharding. Uses per-instance __call__ patching so
+        that async_save_on_cpu is OUTER to the checkpoint boundary pushed by
+        GradientCheckpointingLayer, matching MindSpeed-MM's GC+async offload
+        behavior: hidden_states inputs are offloaded to CPU (via
+        _NoopSaveInputs), while intermediate activations are handled by GC
+        recomputation (via _checkpoint_hook).
+        """
+        offload_config = self.args.accelerator.offload_config
+        if offload_config.enable_async_activation:
+            from ..distributed.async_offload import apply_async_activation_offload
+
+            apply_async_activation_offload(
+                self.runtime_model,
+                offload_config.activation_offload_modules,
+                host_cache_limit_bytes=int(offload_config.activation_offload_host_cache_limit_gb * 1024**3),
+            )
+
+    def _recompute_context(self):
+        """The context every recomputation runs in; subclasses may override.
+
+        SeedOmni brings its module's ``ParallelState`` back for the recompute half
+        of a checkpointed block. Handing it to the policy (rather than arming
+        gradient checkpointing a second time) is what keeps the per-block
+        decisions applied by :func:`recompute_utils.apply_recompute_policy`.
+        """
+        return None
+
+    def _build_recompute_policy(self) -> "recompute_utils.RecomputePolicy":
+        """This run's recompute policy, from the accelerator config.
+
+        A runtime that requires a recompute context cannot run reentrant
+        checkpointing — torch takes no ``context_fn`` there — so the run would
+        recompute with the wrong parallel state current instead of failing. It is
+        rejected here rather than left to the first checkpointed block. With
+        checkpointing off there is no such call and ``enable_reentrant`` says
+        nothing, so the combination is only rejected while it can take effect.
+        """
+        gc_cfg = self.args.accelerator.gradient_checkpointing
+        if gc_cfg.enable and self._recompute_context() is not None and gc_cfg.enable_reentrant:
+            raise ValueError(
+                f"{type(self).__name__} recomputes inside its own context, which "
+                "model.accelerator.gradient_checkpointing.enable_reentrant=True cannot express: "
+                "reentrant checkpointing takes no context_fn. Set enable_reentrant=False."
+            )
+        return recompute_utils.build_policy(
+            enabled=gc_cfg.enable,
+            enable_reentrant=gc_cfg.enable_reentrant,
+            early_stop=gc_cfg.early_stop,
+            recompute_layers=gc_cfg.recompute_layers,
+            selective_recompute_layers=gc_cfg.selective_recompute_layers,
+            save_ops=gc_cfg.save_ops,
+            recompute_context=self._recompute_context(),
+            offload_active=self.args.accelerator.offload_config.enable_activation
+            or self.args.accelerator.offload_config.enable_async_activation,
+            # The resolved config, not the raw switch: a SeedOmni module under DDP
+            # has ``torch_compile.enable`` set on the launcher but resolves to a
+            # disabled config, and its policy has to follow what actually compiles.
+            compile_enabled=self._compile_config().enable,
+        )
+
+    def _compile_config(self):
+        """``CompileConfig`` for this model's wrap, taken from its ``accelerator``.
+
+        SeedOmni's :class:`PretrainedOmniModule` overrides this to read its own
+        module's ``accelerator`` and to honour the composed-wrap split.
+        """
+        from ..distributed.torch_compile import CompileConfig
+
+        return CompileConfig(
+            **{field.name: getattr(self.args.accelerator.torch_compile, field.name) for field in fields(CompileConfig)}
+        )
+
+    def _build_parallelized_model(self) -> None:
+        """FSDP2/DDP-wrap the model and load its weights.
+
+        The wrap preserves ``requires_grad`` (the shard inherits it) and the
+        loader writes weights in place, so a freeze applied in
+        :meth:`_freeze_model_module` survives and is not re-asserted here.
+        """
+        args = self.args
+        if args.accelerator.fsdp_config.fsdp_mode == "eager":
+            # ``build_parallelize_model`` has no unwrapped branch, so an eager
+            # mode reaching it would be handed to DDP instead.
+            raise ValueError(
+                "model.accelerator.fsdp_config.fsdp_mode='eager' is only supported by SeedOmni "
+                "module inference (PretrainedOmniModule._build_eager_inference)."
+            )
+
+        self._apply_async_activation_offload()
+
+        target = self.runtime_model
+        # Customized parallelize model.
+        customized_parallelize_model_function = getattr(target, "build_parallelize_model", None)
+        if callable(customized_parallelize_model_function):
+            parallelized_model = customized_parallelize_model_function(weights_path=self.weights_path, args=self.args)
+            if parallelized_model is not None:
+                self.set_runtime_model(parallelized_model)
+                self.runtime_model.train()
+                logger.info_rank0("Built customized parallelized model.")
+                return
+
+        # Default parallelize model.
+        kwargs: Dict[str, Any] = {}
+        cpu_load_param_name = None
+        if hasattr(target, "get_parallel_plan"):
+            cpu_load_param_name = getattr(target.get_parallel_plan(), "cpu_load_param_name", None)
+        kwargs["cpu_load_param_name"] = cpu_load_param_name
+        if bool(args.lora_config):
+            kwargs["adapter_path"] = args.lora_config.get("lora_adapter", None)
+            kwargs["is_peft_model"] = True
+
+        muon_expert_zero_comm = args.optimizer.type in ("muon", "hyper_muon") and args.optimizer.muon_expert_zero_comm
+
+        if args.fqn_to_index_mapping is not None:
+            kwargs["fqn_to_index_mapping"] = args.fqn_to_index_mapping
+
+        skip_hf_weight_load = self.skip_hf_weight_load
+        if skip_hf_weight_load:
+            logger.info_rank0(
+                f"Checkpoint resume enabled (load_path={self.train_args.checkpoint.load_path}); "
+                "skipping HF weight materialization before checkpoint restore."
+            )
+
+        # Recomputation strategy for this run: which blocks at the end of the stack
+        # recompute, and how many of those run SAC.
+        gc_cfg = args.accelerator.gradient_checkpointing
+        recompute_policy = self._build_recompute_policy()
+
+        from ..distributed import torch_parallelize
+
+        compile_config = self._compile_config()
+        self.set_runtime_model(
+            torch_parallelize.build_parallelize_model(
+                target,
+                init_device=args.accelerator.init_device,
+                # The plan can be the module's only parallelism: with
+                # ``extra_parallel_only`` nothing wraps it, so the builder has to be
+                # told or it applies the FSDP2 wrap the module asked to skip (and a
+                # mixed-dtype quantized layer then refuses to load).
+                extra_parallel_only=args.accelerator.fsdp_config.extra_parallel_only,
+                weights_path=self.weights_path,
+                should_skip_hf_weight_load=skip_hf_weight_load,
+                enable_reshard_after_forward=args.accelerator.fsdp_config.reshard_after_forward,
+                mixed_precision=args.accelerator.fsdp_config.mixed_precision,
+                enable_gradient_checkpointing=gc_cfg.enable,
+                # Configured classes only, in configuration order: parallelize reads
+                # the model's own ``_no_split_modules`` itself, and recompute needs
+                # this list unmerged and ordered so it can rank the block stacks.
+                basic_modules=list(args.basic_modules or []),
+                recompute_policy=recompute_policy,
+                enable_reentrant=gc_cfg.enable_reentrant,
+                early_stop=gc_cfg.early_stop,
+                enable_forward_prefetch=args.accelerator.fsdp_config.forward_prefetch,
+                enable_fsdp_offload=args.accelerator.fsdp_config.offload,
+                fsdp_offload_pin_memory=args.accelerator.fsdp_config.offload_pin_memory,
+                broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
+                extra_parallel_stream_load=args.extra_parallel_stream_load,
+                max_load_broadcast_size=args.accelerator.fsdp_config.max_load_broadcast_size,
+                muon_expert_zero_comm=muon_expert_zero_comm,
+                expert_weight_fp8_all_gather=args.accelerator.fsdp_config.expert_weight_fp8_all_gather,
+                expert_fsdp_shard_dim=args.accelerator.fsdp_config.expert_fsdp_shard_dim,
+                low_precision_reduce_scatter_comm=args.accelerator.fsdp_config.low_precision_reduce_scatter_comm,
+                compile_config=compile_config,
+                **kwargs,
+            )
+        )
+        self.runtime_model.train()
+
+    def _setup_lora(self) -> None:
+        """Wrap :attr:`runtime_model` with the PEFT-free :class:`veomni.lora.VeOmniLoraModel`.
+
+        A single native path handles both dense ``nn.Linear`` LoRA
+        (``lora_modules`` / ``target_modules``) and MoE expert LoRA
+        (``target_parameters``, wrapper flavour selected by
+        ``share_expert_lora``). On resume (``lora_config['lora_adapter']`` set)
+        the wrappers are rebuilt from the on-disk ``adapter_config.json`` (MoE
+        mode lives in its ``veomni_lora`` block); otherwise a fresh adapter is
+        initialised from the yaml config. Either way the actual adapter
+        *weights* are streamed in later during parallelization
+        (``build_parallelize_model`` with ``adapter_path``).
+
+        Recognised ``lora_config`` keys (in addition to ``rank`` / ``alpha`` /
+        ``lora_adapter`` / ``is_trainable``): ``lora_modules`` (aka
+        ``target_modules``), ``target_parameters``, ``share_expert_lora``,
+        ``use_rslora``, ``lora_dropout``, ``bias``, ``exclude_modules``,
+        ``rank_pattern``, ``alpha_pattern``, ``modules_to_save`` — see
+        :class:`veomni.lora.VeOmniLoraConfig`.
+
+        Fused-MoE models (Qwen3-MoE family) may list the semantic expert module
+        names ``gate_proj`` / ``up_proj`` / ``down_proj`` in ``lora_modules``;
+        these are auto-mapped to the model's fused expert ``target_parameters``
+        (see :func:`veomni.lora.resolve_fused_moe_lora_targets`). Dense models
+        keep those names as ordinary ``nn.Linear`` LoRA targets.
+        """
+        lora_config = self.args.lora_config
+        if not bool(lora_config):
+            return
+
+        target = self.runtime_model
+        # Customized LoRA model setup.
+        customized_setup_lora_function = getattr(target, "setup_lora", None)
+        if callable(customized_setup_lora_function):
+            customized_lora_model = customized_setup_lora_function(lora_config)
+            if customized_lora_model is not None:
+                self.set_runtime_model(customized_lora_model)
+                logger.info_rank0("Setup customized LoRA model.")
+                return
+
+        # Default LoRA model setup.
+        from ..lora import VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
+
+        lora_adapter_path = lora_config.get("lora_adapter", None)
+        if lora_adapter_path is not None:
+            logger.info_rank0(f"Wrapping model with VeOmniLoraModel from {lora_adapter_path}.")
+            self.set_runtime_model(
+                VeOmniLoraModel.from_pretrained(
+                    target,
+                    lora_adapter_path,
+                    is_trainable=lora_config.get("is_trainable", True),
+                )
+            )
+        else:
+            # Rewrite semantic MoE module names onto fused expert parameters
+            # before building the config (no-op for dense models / plain configs).
+            resolved_config = resolve_fused_moe_lora_targets(target, lora_config)
+            cfg = VeOmniLoraConfig.from_yaml(resolved_config)
+            logger.info_rank0(f"Initialising VeOmni LoRA adapter from scratch: {cfg}.")
+            self.set_runtime_model(VeOmniLoraModel(target, cfg))
+
+        if not _has_trainable_lora_parameters(self.runtime_model):
+            self.on_lora_matched_nothing()
+
+    def on_lora_matched_nothing(self) -> None:
+        """React to a LoRA config that selected none of this model's parameters.
+
+        For a single-model job that is always a misconfiguration — the run would
+        train nothing — so it fails here rather than after the first
+        zero-gradient step. A runtime that is one model *among several* overrides
+        this, because there "no targets in this one" is how a config says which
+        model to adapt.
+        """
+        raise ValueError(
+            "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
+        )
+
+    def _freeze_model_module(self) -> None:
+        """Let the model freeze itself, apply LoRA, and report what is left trainable.
+
+        Order matters: LoRA runs second because it is authoritative — it freezes
+        every parameter it did not target, so a model-level policy applied
+        afterwards would be fighting it.
+        """
+        # Customized freeze model.
+        freeze_model_function = getattr(self.runtime_model, "freeze_model", None)
+        if callable(freeze_model_function):
+            freeze_model_function()
+
+        self._setup_lora()
+
+        from ..utils.model_utils import pretty_print_trainable_parameters
+
+        pretty_print_trainable_parameters(self.runtime_model)
+        helper.print_device_mem_info("VRAM usage after building model")
+
+    def _build_optimizer(self, param_groups: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Build the optimizer over this model's still-trainable params.
+
+        A distributed optimizer (Muon) reads ``get_parallel_state()`` at build
+        time, so it must resolve to *this* model's mesh.
+
+        Args:
+            param_groups: Split the parameters across groups with their own
+                hyperparameters — a VLM giving its vision tower a separate lr,
+                say. Which parameters belong together is knowledge the model's
+                trainer has, so it is passed in rather than derived here.
+        """
+        opt = self.args.optimizer
+        from ..optim import build_optimizer
+
+        self.optimizer = build_optimizer(
+            self.runtime_model,
+            lr=opt.lr,
+            betas=opt.betas,
+            weight_decay=opt.weight_decay,
+            fused=True,
+            optimizer_type=opt.type,
+            param_groups=param_groups,
+            no_decay_modules=opt.no_decay_modules,
+            no_decay_params=opt.no_decay_params,
+            optimizer_config=opt,
+        )
+
+    def _build_lr_scheduler(self, total_steps: int) -> None:
+        """Build the lr-scheduler over ``total_steps``.
+
+        Takes the step count rather than reading it off a training config: it
+        is only known once the dataset has been sized, which is job-bound.
+        """
+        opt = self.args.optimizer
+        from ..optim import build_lr_scheduler
+
+        self.lr_scheduler = build_lr_scheduler(
+            self.optimizer,
+            train_steps=total_steps,
+            lr=opt.lr,
+            lr_min=opt.lr_min,
+            lr_decay_style=opt.lr_decay_style,
+            lr_decay_ratio=opt.lr_decay_ratio,
+            lr_warmup_ratio=opt.lr_warmup_ratio,
+            lr_start=opt.lr_start,
+        )
+
+    def clip_grad_norm(self, max_norm: Optional[float] = None):
+        """Clip this model's gradients under its own parallelism and return the norm."""
+        if max_norm is None:
+            max_norm = self.args.optimizer.max_grad_norm
+        with use_parallel_state(self.model_name):
+            return veomni_clip_grad_norm(self.runtime_model, max_norm)
+
+    def build_checkpoint(self) -> None:
+        """Attach the component that checkpoints this model.
+
+        Part of the build like every other step: a model that came back from
+        construction unable to save itself would be half-built.
+        """
+        from .checkpoint import ModelCheckpointManager
+
+        self.checkpoint = ModelCheckpointManager(self)
+
+    def load(self) -> None:
+        """Restore this model and its optimizer from the configured load path.
+
+        A composed model overrides this to fan out over its modules; the caller
+        above only ever asks the model to load itself.
+        """
+        self.checkpoint.load()
+
+    def save_dcp(self, state: "TrainerState") -> None:
+        """Write this model's resumable checkpoint for ``state.global_step``."""
+        self.checkpoint.save_dcp(state)
+
+    def extra_state(self) -> Dict[str, Any]:
+        """Model-bound state to persist beside the weights.
+
+        Models with extra state (e.g. the DiT condition model's noise/timestep
+        generator) contribute it here. The checkpoint manager merges the result
+        into the model's extra_state blob. Default: nothing.
+        """
+        return {}
+
+    def load_extra_state(self, extra_state: Dict[str, Any]) -> None:
+        """Restore what :meth:`extra_state` produced. Default: nothing."""
+        return
+
+    def save_hf_or_lora(self, state: "TrainerState", stage: str = "step_end") -> None:
+        """Export this model in whichever format it was trained in.
+
+        An in-flight async DCP must be on disk before conversion reads it, so
+        this drains first. ``prepare_export`` waits again if it has to write
+        a DCP of its own.
+        """
+        self.checkpoint.wait_for_pending_save()
+        self.checkpoint.save_hf_or_lora(state, stage=stage)
+
+    def wait_for_pending_save(self) -> None:
+        """Block until this model's in-flight async save is on disk, if any."""
+        self.checkpoint.wait_for_pending_save()
+
+    def save_model_assets(self) -> None:
+        """Write the tokenizer/processor/config sidecars that an export needs."""
+        import torch.distributed as dist
+
+        from .checkpoint.weights import save_model_assets as write_model_assets
+
+        if self.train_args.global_rank == 0:
+            write_model_assets(self.checkpoint.assets_dir(), self.model_assets)
+        dist.barrier()
+
+
+class VeOmniModelRuntime(VeOmniRuntimeMixin):
     """One model's training unit: build → freeze/LoRA → parallelize → optimizer → clip.
 
     This is a *model handle*, not a trainer base class. A trainer holds one
-    (``trainer.model``) the way :class:`~veomni.trainer.omni.omni_trainer.OmniTrainer`
-    holds an ``OmniModelRuntime``, and drives it as ``self.model._build_model()``,
+    (``trainer.model``) and drives it as ``self.model._build_model()``,
     ``self.model.save_dcp(...)``. The wrapped :class:`torch.nn.Module`
     lives at :attr:`model`; every other module API is forwarded by
     :meth:`__getattr__`, so ``trainer.model.parameters()`` and
@@ -175,80 +652,12 @@ class VeOmniModelRuntime:
         """
         return self.model(*args, **kwargs)
 
-    @property
-    def mesh_accelerator(self) -> "AcceleratorConfig":
-        """The accelerator config that decides mesh, init device and wrap.
-
-        Its own by default. A composed runtime whose wrap happens one level up
-        overrides this so mesh and init follow the owner of the wrap rather than
-        the model's local overlay (see
-        :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`).
-        """
-        return self.args.accelerator
-
     def train(self, mode: bool = True):
         """Forward ``nn.Module.train()``. Job-wide knobs live on :attr:`train_args`."""
         model = self.model
         if model is None:
             raise AttributeError(f"{type(self).__name__}.model is not built yet.")
         return model.train(mode)
-
-    def setup(self) -> None:
-        """Build this model's device mesh and register it under :attr:`model_name`.
-
-        The process group itself is job-bound and must already be initialised by
-        :meth:`BaseTrainer._setup`; this only derives the model's own
-        mesh from :attr:`mesh_accelerator`, which is why sibling models in one job
-        can hold different ones.
-        """
-        from ..distributed.parallel_state import init_parallel_state_from_config
-
-        init_parallel_state_from_config(self.mesh_accelerator, self.model_name)
-
-    @property
-    def parallel_state(self):
-        """This model's :class:`ParallelState`, looked up by name on every access.
-
-        A read-only lookup rather than a stored handle: the registry stays the
-        single source of truth, so a state re-registered mid-job is picked up
-        instead of silently serving a stale mesh.
-        """
-        return get_parallel_state_by_name(self.model_name)
-
-    @property
-    def unwrapped_module(self) -> torch.nn.Module:
-        """The :class:`~torch.nn.Module`, peeling ``DistributedDataParallel`` if present.
-
-        FSDP2 shards in place, so this is :attr:`model` itself. DDP wraps, and
-        capability hooks (``get_position_id_func``, collate metadata, fused
-        ``loss_function``) live on the inner module — :meth:`__getattr__` does
-        not find them on the wrapper, and a write through the handle would land
-        on the handle, not the module.
-        """
-        model = self.model
-        if model is None:
-            raise AttributeError(f"{type(self).__name__}.model is not built yet.")
-        inner = getattr(model, "module", None)
-        if isinstance(inner, torch.nn.Module):
-            return inner
-        return model
-
-    @property
-    def skip_hf_weight_load(self) -> bool:
-        """Whether the initial HF weight materialization can be skipped.
-
-        A full non-LoRA resume already carries model weights, so materializing
-        the HF checkpoint only to overwrite it costs a second memory peak that
-        can OOM large MoE jobs. LoRA resumes still need the HF base.
-        """
-        from ..utils.checkpoint_utils import should_skip_hf_weight_load
-
-        return should_skip_hf_weight_load(self.train_args.checkpoint.load_path, self.args.lora_config)
-
-    @property
-    def weights_path(self) -> Optional[str]:
-        """Checkpoint the initial weights are read from."""
-        return self.args.model_path
 
     def _build_model(self) -> None:
         """Meta-init the model from its config via the registry-aware loader."""
@@ -350,378 +759,3 @@ class VeOmniModelRuntime:
         from ..data.chat_template import build_chat_template
 
         self.chat_template = build_chat_template(self.args.chat_template, preprocessor)
-
-    def _apply_async_activation_offload(self) -> None:
-        """Patch this model's offload targets for async activation offload, if enabled.
-
-        Must run BEFORE FSDP2 sharding. Uses per-instance __call__ patching so
-        that async_save_on_cpu is OUTER to the checkpoint boundary pushed by
-        GradientCheckpointingLayer, matching MindSpeed-MM's GC+async offload
-        behavior: hidden_states inputs are offloaded to CPU (via
-        _NoopSaveInputs), while intermediate activations are handled by GC
-        recomputation (via _checkpoint_hook).
-        """
-        offload_config = self.args.accelerator.offload_config
-        if offload_config.enable_async_activation:
-            from ..distributed.async_offload import apply_async_activation_offload
-
-            apply_async_activation_offload(
-                self.model,
-                offload_config.activation_offload_modules,
-                host_cache_limit_bytes=int(offload_config.activation_offload_host_cache_limit_gb * 1024**3),
-            )
-
-    def _recompute_context(self):
-        """The context every recomputation runs in; subclasses may override.
-
-        SeedOmni brings its module's ``ParallelState`` back for the recompute half
-        of a checkpointed block. Handing it to the policy (rather than arming
-        gradient checkpointing a second time) is what keeps the per-block
-        decisions applied by :func:`recompute_utils.apply_recompute_policy`.
-        """
-        return None
-
-    def _build_recompute_policy(self) -> "recompute_utils.RecomputePolicy":
-        """This run's recompute policy, from the accelerator config.
-
-        A runtime that requires a recompute context cannot run reentrant
-        checkpointing — torch takes no ``context_fn`` there — so the run would
-        recompute with the wrong parallel state current instead of failing. It is
-        rejected here rather than left to the first checkpointed block. With
-        checkpointing off there is no such call and ``enable_reentrant`` says
-        nothing, so the combination is only rejected while it can take effect.
-        """
-        gc_cfg = self.args.accelerator.gradient_checkpointing
-        if gc_cfg.enable and self._recompute_context() is not None and gc_cfg.enable_reentrant:
-            raise ValueError(
-                f"{type(self).__name__} recomputes inside its own context, which "
-                "model.accelerator.gradient_checkpointing.enable_reentrant=True cannot express: "
-                "reentrant checkpointing takes no context_fn. Set enable_reentrant=False."
-            )
-        return recompute_utils.build_policy(
-            enabled=gc_cfg.enable,
-            enable_reentrant=gc_cfg.enable_reentrant,
-            early_stop=gc_cfg.early_stop,
-            recompute_layers=gc_cfg.recompute_layers,
-            selective_recompute_layers=gc_cfg.selective_recompute_layers,
-            save_ops=gc_cfg.save_ops,
-            recompute_context=self._recompute_context(),
-            offload_active=self.args.accelerator.offload_config.enable_activation
-            or self.args.accelerator.offload_config.enable_async_activation,
-            # The resolved config, not the raw switch: a SeedOmni module under DDP
-            # has ``torch_compile.enable`` set on the launcher but resolves to a
-            # disabled config, and its policy has to follow what actually compiles.
-            compile_enabled=self._compile_config().enable,
-        )
-
-    def _compile_config(self):
-        """``CompileConfig`` for this model's wrap, taken from its ``accelerator``.
-
-        SeedOmni's :class:`ModuleRuntime` overrides this to read its own module's
-        ``accelerator`` and to honour the composed-wrap split.
-        """
-        from ..distributed.torch_compile import CompileConfig
-
-        return CompileConfig(
-            **{field.name: getattr(self.args.accelerator.torch_compile, field.name) for field in fields(CompileConfig)}
-        )
-
-    def _build_parallelized_model(self) -> None:
-        """FSDP2/DDP-wrap the model and load its weights.
-
-        The wrap preserves ``requires_grad`` (the shard inherits it) and the
-        loader writes weights in place, so a freeze applied in
-        :meth:`_freeze_model_module` survives and is not re-asserted here.
-        """
-        args = self.args
-        if args.accelerator.fsdp_config.fsdp_mode == "eager":
-            # ``build_parallelize_model`` has no unwrapped branch, so an eager
-            # mode reaching it would be handed to DDP instead.
-            raise ValueError(
-                "model.accelerator.fsdp_config.fsdp_mode='eager' is only supported by SeedOmni "
-                "module inference (ModuleRuntime._init_eager_inference)."
-            )
-
-        self._apply_async_activation_offload()
-
-        # Customized parallelize model.
-        customized_parallelize_model_function = getattr(self.model, "build_parallelize_model", None)
-        if callable(customized_parallelize_model_function):
-            parallelized_model = customized_parallelize_model_function(weights_path=self.weights_path, args=self.args)
-            if parallelized_model is not None:
-                self.model = parallelized_model
-                self.model.train()
-                logger.info_rank0("Built customized parallelized model.")
-                return
-
-        # Default parallelize model.
-        kwargs: Dict[str, Any] = {}
-        cpu_load_param_name = None
-        if hasattr(self.model, "get_parallel_plan"):
-            cpu_load_param_name = getattr(self.model.get_parallel_plan(), "cpu_load_param_name", None)
-        kwargs["cpu_load_param_name"] = cpu_load_param_name
-        if bool(args.lora_config):
-            kwargs["adapter_path"] = args.lora_config.get("lora_adapter", None)
-            kwargs["is_peft_model"] = True
-
-        muon_expert_zero_comm = args.optimizer.type in ("muon", "hyper_muon") and args.optimizer.muon_expert_zero_comm
-
-        if args.fqn_to_index_mapping is not None:
-            kwargs["fqn_to_index_mapping"] = args.fqn_to_index_mapping
-
-        skip_hf_weight_load = self.skip_hf_weight_load
-        if skip_hf_weight_load:
-            logger.info_rank0(
-                f"Checkpoint resume enabled (load_path={self.train_args.checkpoint.load_path}); "
-                "skipping HF weight materialization before checkpoint restore."
-            )
-
-        # Recomputation strategy for this run: which blocks at the end of the stack
-        # recompute, and how many of those run SAC.
-        gc_cfg = args.accelerator.gradient_checkpointing
-        recompute_policy = self._build_recompute_policy()
-
-        from ..distributed import torch_parallelize
-
-        compile_config = self._compile_config()
-        self.model = torch_parallelize.build_parallelize_model(
-            self.model,
-            init_device=args.accelerator.init_device,
-            # The plan can be the module's only parallelism: with
-            # ``extra_parallel_only`` nothing wraps it, so the builder has to be
-            # told or it applies the FSDP2 wrap the module asked to skip (and a
-            # mixed-dtype quantized layer then refuses to load).
-            extra_parallel_only=args.accelerator.fsdp_config.extra_parallel_only,
-            weights_path=self.weights_path,
-            should_skip_hf_weight_load=skip_hf_weight_load,
-            enable_reshard_after_forward=args.accelerator.fsdp_config.reshard_after_forward,
-            mixed_precision=args.accelerator.fsdp_config.mixed_precision,
-            enable_gradient_checkpointing=gc_cfg.enable,
-            # Configured classes only, in configuration order: parallelize reads
-            # the model's own ``_no_split_modules`` itself, and recompute needs
-            # this list unmerged and ordered so it can rank the block stacks.
-            basic_modules=list(args.basic_modules or []),
-            recompute_policy=recompute_policy,
-            enable_reentrant=gc_cfg.enable_reentrant,
-            early_stop=gc_cfg.early_stop,
-            enable_forward_prefetch=args.accelerator.fsdp_config.forward_prefetch,
-            enable_fsdp_offload=args.accelerator.fsdp_config.offload,
-            fsdp_offload_pin_memory=args.accelerator.fsdp_config.offload_pin_memory,
-            broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
-            extra_parallel_stream_load=args.extra_parallel_stream_load,
-            max_load_broadcast_size=args.accelerator.fsdp_config.max_load_broadcast_size,
-            muon_expert_zero_comm=muon_expert_zero_comm,
-            expert_weight_fp8_all_gather=args.accelerator.fsdp_config.expert_weight_fp8_all_gather,
-            expert_fsdp_shard_dim=args.accelerator.fsdp_config.expert_fsdp_shard_dim,
-            low_precision_reduce_scatter_comm=args.accelerator.fsdp_config.low_precision_reduce_scatter_comm,
-            compile_config=compile_config,
-            **kwargs,
-        )
-        self.model.train()
-
-    def _setup_lora(self) -> None:
-        """Wrap :attr:`model` with the PEFT-free :class:`veomni.lora.VeOmniLoraModel`.
-
-        A single native path handles both dense ``nn.Linear`` LoRA
-        (``lora_modules`` / ``target_modules``) and MoE expert LoRA
-        (``target_parameters``, wrapper flavour selected by
-        ``share_expert_lora``). On resume (``lora_config['lora_adapter']`` set)
-        the wrappers are rebuilt from the on-disk ``adapter_config.json`` (MoE
-        mode lives in its ``veomni_lora`` block); otherwise a fresh adapter is
-        initialised from the yaml config. Either way the actual adapter
-        *weights* are streamed in later during parallelization
-        (``build_parallelize_model`` with ``adapter_path``).
-
-        Recognised ``lora_config`` keys (in addition to ``rank`` / ``alpha`` /
-        ``lora_adapter`` / ``is_trainable``): ``lora_modules`` (aka
-        ``target_modules``), ``target_parameters``, ``share_expert_lora``,
-        ``use_rslora``, ``lora_dropout``, ``bias``, ``exclude_modules``,
-        ``rank_pattern``, ``alpha_pattern``, ``modules_to_save`` — see
-        :class:`veomni.lora.VeOmniLoraConfig`.
-
-        Fused-MoE models (Qwen3-MoE family) may list the semantic expert module
-        names ``gate_proj`` / ``up_proj`` / ``down_proj`` in ``lora_modules``;
-        these are auto-mapped to the model's fused expert ``target_parameters``
-        (see :func:`veomni.lora.resolve_fused_moe_lora_targets`). Dense models
-        keep those names as ordinary ``nn.Linear`` LoRA targets.
-        """
-        lora_config = self.args.lora_config
-        if not bool(lora_config):
-            return
-
-        # Customized LoRA model setup.
-        customized_setup_lora_function = getattr(self.model, "setup_lora", None)
-        if callable(customized_setup_lora_function):
-            customized_lora_model = customized_setup_lora_function(lora_config)
-            if customized_lora_model is not None:
-                self.model = customized_lora_model
-                logger.info_rank0("Setup customized LoRA model.")
-                return
-
-        # Default LoRA model setup.
-        from ..lora import VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
-
-        lora_adapter_path = lora_config.get("lora_adapter", None)
-        if lora_adapter_path is not None:
-            logger.info_rank0(f"Wrapping model with VeOmniLoraModel from {lora_adapter_path}.")
-            self.model = VeOmniLoraModel.from_pretrained(
-                self.model,
-                lora_adapter_path,
-                is_trainable=lora_config.get("is_trainable", True),
-            )
-        else:
-            # Rewrite semantic MoE module names onto fused expert parameters
-            # before building the config (no-op for dense models / plain configs).
-            resolved_config = resolve_fused_moe_lora_targets(self.model, lora_config)
-            cfg = VeOmniLoraConfig.from_yaml(resolved_config)
-            logger.info_rank0(f"Initialising VeOmni LoRA adapter from scratch: {cfg}.")
-            self.model = VeOmniLoraModel(self.model, cfg)
-
-        if not _has_trainable_lora_parameters(self.model):
-            self.on_lora_matched_nothing()
-
-    def on_lora_matched_nothing(self) -> None:
-        """React to a LoRA config that selected none of this model's parameters.
-
-        For a single-model job that is always a misconfiguration — the run would
-        train nothing — so it fails here rather than after the first
-        zero-gradient step. A runtime that is one model *among several* overrides
-        this, because there "no targets in this one" is how a config says which
-        model to adapt.
-        """
-        raise ValueError(
-            "LoRA configuration produced no trainable adapters. Select at least one Linear or MoE target."
-        )
-
-    def _freeze_model_module(self) -> None:
-        """Let the model freeze itself, apply LoRA, and report what is left trainable.
-
-        Order matters: LoRA runs second because it is authoritative — it freezes
-        every parameter it did not target, so a model-level policy applied
-        afterwards would be fighting it.
-        """
-        # Customized freeze model.
-        freeze_model_function = getattr(self.model, "freeze_model", None)
-        if callable(freeze_model_function):
-            freeze_model_function()
-
-        self._setup_lora()
-
-        from ..utils.model_utils import pretty_print_trainable_parameters
-
-        pretty_print_trainable_parameters(self.model)
-        helper.print_device_mem_info("VRAM usage after building model")
-
-    def _build_optimizer(self, param_groups: Optional[List[Dict[str, Any]]] = None) -> None:
-        """Build the optimizer over this model's still-trainable params.
-
-        A distributed optimizer (Muon) reads ``get_parallel_state()`` at build
-        time, so it must resolve to *this* model's mesh.
-
-        Args:
-            param_groups: Split the parameters across groups with their own
-                hyperparameters — a VLM giving its vision tower a separate lr,
-                say. Which parameters belong together is knowledge the model's
-                trainer has, so it is passed in rather than derived here.
-        """
-        opt = self.args.optimizer
-        from ..optim import build_optimizer
-
-        self.optimizer = build_optimizer(
-            self.model,
-            lr=opt.lr,
-            betas=opt.betas,
-            weight_decay=opt.weight_decay,
-            fused=True,
-            optimizer_type=opt.type,
-            param_groups=param_groups,
-            no_decay_modules=opt.no_decay_modules,
-            no_decay_params=opt.no_decay_params,
-            optimizer_config=opt,
-        )
-
-    def _build_lr_scheduler(self, total_steps: int) -> None:
-        """Build the lr-scheduler over ``total_steps``.
-
-        Takes the step count rather than reading it off a training config: it
-        is only known once the dataset has been sized, which is job-bound.
-        """
-        opt = self.args.optimizer
-        from ..optim import build_lr_scheduler
-
-        self.lr_scheduler = build_lr_scheduler(
-            self.optimizer,
-            train_steps=total_steps,
-            lr=opt.lr,
-            lr_min=opt.lr_min,
-            lr_decay_style=opt.lr_decay_style,
-            lr_decay_ratio=opt.lr_decay_ratio,
-            lr_warmup_ratio=opt.lr_warmup_ratio,
-            lr_start=opt.lr_start,
-        )
-
-    def clip_grad_norm(self, max_norm: Optional[float] = None):
-        """Clip this model's gradients under its own parallelism and return the norm."""
-        if max_norm is None:
-            max_norm = self.args.optimizer.max_grad_norm
-        with use_parallel_state(self.model_name):
-            return veomni_clip_grad_norm(self.model, max_norm)
-
-    def build_checkpoint(self) -> None:
-        """Attach the component that checkpoints this model.
-
-        Part of the build like every other step: a model that came back from
-        construction unable to save itself would be half-built.
-        """
-        from .checkpoint import ModelCheckpointManager
-
-        self.checkpoint = ModelCheckpointManager(self)
-
-    def load(self) -> None:
-        """Restore this model and its optimizer from the configured load path.
-
-        A composed model overrides this to fan out over its modules; the caller
-        above only ever asks the model to load itself.
-        """
-        self.checkpoint.load()
-
-    def save_dcp(self, state: "TrainerState") -> None:
-        """Write this model's resumable checkpoint for ``state.global_step``."""
-        self.checkpoint.save_dcp(state)
-
-    def extra_state(self) -> Dict[str, Any]:
-        """Model-bound state to persist beside the weights.
-
-        Models with extra state (e.g. the DiT condition model's noise/timestep
-        generator) contribute it here. The checkpoint manager merges the result
-        into the model's extra_state blob. Default: nothing.
-        """
-        return {}
-
-    def load_extra_state(self, extra_state: Dict[str, Any]) -> None:
-        """Restore what :meth:`extra_state` produced. Default: nothing."""
-        return
-
-    def save_hf_or_lora(self, state: "TrainerState", stage: str = "step_end") -> None:
-        """Export this model in whichever format it was trained in.
-
-        An in-flight async DCP must be on disk before conversion reads it, so
-        this drains first. ``prepare_export`` waits again if it has to write
-        a DCP of its own.
-        """
-        self.checkpoint.wait_for_pending_save()
-        self.checkpoint.save_hf_or_lora(state, stage=stage)
-
-    def wait_for_pending_save(self) -> None:
-        """Block until this model's in-flight async save is on disk, if any."""
-        self.checkpoint.wait_for_pending_save()
-
-    def save_model_assets(self) -> None:
-        """Write the tokenizer/processor/config sidecars that an export needs."""
-        import torch.distributed as dist
-
-        from .checkpoint.weights import save_model_assets as write_model_assets
-
-        if self.train_args.global_rank == 0:
-            write_model_assets(self.checkpoint.assets_dir(), self.model_assets)
-        dist.barrier()

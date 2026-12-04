@@ -459,7 +459,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         OmniInferArguments,
         OmniModelRuntimeArguments,
     )
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
     from veomni.trainer.omni.omni_inferencer import OmniInferencer
 
     monkeypatch.setattr(accelerate.utils, "get_max_memory", lambda max_memory=None: {"cpu": 10**10})
@@ -495,7 +495,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         omni_cfg = inferencer.omni_model_runtime.to_hf_config()
         omni_cfg.load_checkpoint_sidecars(inferencer.checkpoint_root)
         for name in (VAE, TEXT_ENCODER):
-            rt = ModuleRuntime(
+            mod = PretrainedOmniModule.build(
                 inferencer.omni_model_runtime.modules[name],
                 name,
                 module_config=omni_cfg._module_configs[name],
@@ -504,7 +504,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
                 hf_source=omni_cfg._hf_source,
             )
             expected_dtype = torch.float32 if name == VAE else torch.bfloat16
-            assert {p.dtype for p in rt.model.parameters()} == {expected_dtype}
+            assert {p.dtype for p in mod.parameters()} == {expected_dtype}
 
 
 def test_hf_view_modules_must_all_come_from_the_layout(hf_root):

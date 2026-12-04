@@ -16,37 +16,37 @@
 
 Unlike single-model trainers (BaseTrainer / VLMTrainer), OmniModel is a
 *composition* of several independent OmniModule sub-models (Janus: siglip /
-vqvae / text_encoder / llama).  Each sub-model is backed by its **own**
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime` — a
-:class:`~veomni.models.model_runtime.VeOmniModelRuntime` subclass, so it inherits
-the per-model build sequence and gives that module its own FSDP2 unit,
-optimizer, lr-scheduler and on-disk checkpoint subfolder.
+vqvae / text_encoder / llama). Each sub-model is a
+:class:`~veomni.models.seed_omni.modules.module_modeling_base.PretrainedOmniModule`
+inheriting :class:`~veomni.models.model_runtime.VeOmniRuntimeMixin`, giving
+that module its own FSDP2 unit, optimizer, lr-scheduler and on-disk checkpoint
+subfolder.
 
 :class:`OmniTrainer` owns the *global* concerns once (distributed setup, the
 shared data pipeline, step metrics, the train loop) and drives the graph through
-its single model handle ``self.model`` — an :class:`OmniModelRuntime` composing
-the sub-models — running the DAG forward, a single ``loss.backward()`` (the
+its single model ``self.model`` — an :class:`OmniModel` composing the
+sub-models — running the DAG forward, a single ``loss.backward()`` (the
 autograd graph connects every FSDP2 unit), and the per-module optimizer step.
 
 Division of labour
 ------------------
-* :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime` (per
-  module): ``_build_model`` → ``_build_model_assets`` → ``_freeze_model_module``
-  (freeze + LoRA) → ``_build_parallelized_model`` (FSDP2 wrap + weight load) →
-  ``_build_optimizer`` → ``build_checkpoint`` (its own per-module DCP manager).
-  The lr-scheduler is built by :meth:`OmniModelRuntime._build_lr_scheduler`
-  once ``train_steps`` is known from the dataset.
-* :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  (``self.model``): composes the module runtimes into one :class:`OmniModel`,
-  owns the graph loops, ParallelState scoping and graph tracing, aggregates the
-  per-module optimizers / schedulers behind ``MultiOptimizer`` /
-  ``MultiLRScheduler``, and fans clipping and checkpoint load / save out to
-  every module runtime.
+* :class:`~veomni.models.seed_omni.modules.module_modeling_base.PretrainedOmniModule`
+  (per module): ``_build_foundation_module`` → ``_build_model_assets`` →
+  ``_freeze_model_module`` (freeze + LoRA) → ``_build_parallelized_model``
+  (FSDP2 wrap + weight load) → ``_build_optimizer`` → ``build_checkpoint``
+  (its own per-module DCP manager). The lr-scheduler is built by
+  :meth:`OmniModel._build_lr_scheduler` once ``train_steps`` is known from the
+  dataset.
+* :class:`~veomni.models.seed_omni.modeling_omni.OmniModel` (``self.model``):
+  composes the modules, owns the graph loops, ParallelState scoping and graph
+  tracing, aggregates the per-module optimizers / schedulers behind
+  ``MultiOptimizer`` / ``MultiLRScheduler``, and fans clipping and checkpoint
+  load / save out to every module.
 * :class:`OmniTrainer` (orchestrator): distributed setup + data pipeline +
-  callbacks + train loop; builds the model handle and owns the
-  forward/backward + the optimizer step.
-  Checkpoint *cadence* lives in the shared :class:`CheckpointCallback` and
-  :class:`GlobalStateCallback` (step, dataloader cursor, RNG).
+  callbacks + train loop; builds the model and owns the forward/backward + the
+  optimizer step. Checkpoint *cadence* lives in the shared
+  :class:`CheckpointCallback` and :class:`GlobalStateCallback` (step,
+  dataloader cursor, RNG).
 """
 
 import json
@@ -69,8 +69,8 @@ from ...data.seed_omni.collator import SeedOmniCollator
 from ...distributed.async_offload import reset_async_activation_offload
 from ...distributed.offloading import build_activation_offloading_context
 from ...distributed.parallel_state import clear_parallel_state, init_parallel_state_from_config, use_parallel_state
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
-from ...models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from ...models.seed_omni.modeling_omni import OmniModel
+from ...models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.offline_cache import SeedOmniOfflineCacheWriter
 from ...ops.batch_invariant import set_batch_invariant_mode
@@ -122,11 +122,11 @@ def batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[str, An
 
 
 def cascade_module_reshard(
-    module_runtimes: Mapping[str, ModuleRuntime],
+    modules: Mapping[str, PretrainedOmniModule],
     micro_step: int,
     num_micro_steps: int,
 ) -> None:
-    """Cascade grad-accum FSDP2 reshard intent into every :class:`ModuleRuntime`.
+    """Cascade grad-accum FSDP2 reshard intent into every :class:`PretrainedOmniModule`.
 
     First micro-step keeps params gathered (``reshard=False``); last micro-step
     reshards (``reshard=True``); middle steps are no-ops. Matches
@@ -140,35 +140,28 @@ def cascade_module_reshard(
         reshard = True
     else:
         return
-    for module_runtime in module_runtimes.values():
-        module_runtime._model_reshard(reshard)
+    for module in modules.values():
+        module._model_reshard(reshard)
 
 
 class OmniTrainer:
-    """Orchestrator for OmniModel — one :class:`ModuleRuntime` per module.
+    """Orchestrator for :class:`OmniModel` — one :class:`PretrainedOmniModule` runtime per module.
 
     Not a :class:`BaseTrainer` subclass: ``BaseTrainer`` assumes one model, one
     optimizer and one checkpoint, while every OmniModule here carries its own.
     The shared pieces (dataset / dataloader builders, trace callbacks,
     :class:`VeOmniIter`) are reused directly.
 
-    There is exactly **one** model handle: ``self.model``, an
-    :class:`OmniModelRuntime`.  It composes one :class:`ModuleRuntime` per
-    OmniModule (``self.model.module_runtimes``) into a clean :class:`OmniModel`
-    and adds the graph loops, ParallelState scoping and graph tracing; the bare
-    :class:`OmniModel` surface (``config`` / ``modules_dict`` / ``save_pretrained``)
-    is forwarded, so shared callbacks read ``self.model``
-    unchanged.  Training requires the runtime — only it exposes the graph loops.
+    There is exactly **one** model: ``self.model``, an :class:`OmniModel` built
+    via :meth:`OmniModel.build`. Each child module owns its own parallelism,
+    optimizer, lr-scheduler and DCP manager, while :class:`OmniModel` owns the
+    graph loops, ParallelState scoping, graph tracing, and fans ``load`` /
+    ``save_dcp`` / ``save_hf_or_lora`` out to its children.
 
     Job state (``model`` / ``state`` / dataloaders / per-step trace metrics)
     lives on ``self``; the optimizer and lr-scheduler live on ``self.model``,
-    as they do on a :class:`BaseTrainer`'s runtime.  A
-    future student+teacher trainer holds two handles by calling
-    :func:`build_omni_model_runtime` twice.
-
-    Checkpoint I/O is **not** owned here: each :class:`ModuleRuntime` owns its
-    DCP manager and :class:`OmniModelRuntime` fans ``load`` / ``save_dcp`` /
-    ``save_hf_or_lora`` out to them; :class:`CheckpointCallback` only schedules those calls.
+    as they do on a :class:`BaseTrainer`'s runtime. A future student+teacher
+    trainer holds two models by calling :meth:`OmniModel.build` twice.
     """
 
     args: OmniArguments
@@ -177,7 +170,7 @@ class OmniTrainer:
     start_epoch: int = 0
 
     device: torch.device
-    model: OmniModelRuntime
+    model: OmniModel
     data_transform: Any
     train_dataset: Any
     collate_fn: Any
@@ -267,13 +260,13 @@ class OmniTrainer:
         dist.destroy_process_group()
         clear_parallel_state()
 
-    def _build_model_runtime(self) -> OmniModelRuntime:
+    def _build_model_runtime(self) -> OmniModel:
         """Build the composed model — every module built, wrapped and given its optimizer.
 
         ``train.training_task='offline_embedding'`` trains nothing by design, so
         only it may build no optimizer.
         """
-        model = build_omni_model_runtime(build_omni_model_runtime_args(self.args), train_args=self.args.train)
+        model = OmniModel.build(build_omni_model_runtime_args(self.args), train_args=self.args.train)
         if model.optimizer is None and self.args.train.training_task != "offline_embedding":
             raise ValueError("OmniTrainer has nothing to train: every module is frozen.")
         return model
@@ -290,14 +283,11 @@ class OmniTrainer:
         args: OmniArguments = self.args
         processor = OmniProcessor.from_config(self.model.config, checkpoint_root=args.model.resolved_model_path)
         # FSDP-anchor dummy tensors are only exercised by the training (inference=False)
-        # branch. The model runtime is already built, so every module's own
-        # resolved `ModuleRuntime.model_config` is sitting in memory — hand that
-        # straight to the processor instead of re-reading each module's config.json
-        # from disk. Mirrors the per-module load dtype resolved in
-        # ModuleRuntime.build_model; a single dtype is fine since these dummies
-        # get re-cast to each module's live self.dtype before reaching its forward.
+        # branch. The model is already built, so every module's resolved
+        # ``model_config`` is sitting in memory — hand that straight to the
+        # processor instead of re-reading each module's config.json from disk.
         dummy_dtype = torch.float32 if args.model.accelerator.fsdp_config.mixed_precision.enable else torch.bfloat16
-        module_configs = {name: rt.model_config for name, rt in self.model.module_runtimes.items()}
+        module_configs = {name: mod.model_config for name, mod in self.model.modules_dict.items()}
         processor.bind_dummy_inputs(module_configs, dtype=dummy_dtype)
         logger.info_rank0(f"SeedOmni data_transform with {len(processor)} worker-side CPU preprocessor(s).")
         self.data_transform = build_data_transform(
@@ -431,7 +421,7 @@ class OmniTrainer:
         and ``GlobalStateCallback`` marks its manifest so ``load_path: auto``
         still finds it.
         """
-        return any(runtime.checkpoint is not None for runtime in self.model.module_runtimes.values())
+        return any(mod.checkpoint is not None for mod in self.model.modules_dict.values())
 
     def save_dcp(self, state: TrainerState) -> None:
         """Write every composed model's distributed checkpoint (train resume).
@@ -450,11 +440,11 @@ class OmniTrainer:
         self.model.wait_for_pending_save()
 
     def init_graph_profile(self) -> None:
-        """Open a graph profiler on every composed model handle for this step.
+        """Open a graph profiler on every composed model for this step.
 
         Scheduling (enabled flags / rank / step window) is owned by
-        :class:`GraphProfileCallback`.  Each handle keeps its own
-        :attr:`~OmniModelRuntime.step_profiler` so student/teacher do not share one.
+        :class:`GraphProfileCallback`. Each model keeps its own
+        :attr:`~OmniModel.step_profiler` so student/teacher do not share one.
         """
         profile = self.args.train.graph_profile
         self.model.begin_step_trace(profile)
@@ -507,15 +497,20 @@ class OmniTrainer:
     ):
         """One gradient-accumulation micro-batch over the training DAG.
 
-        ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
+        ``OmniModel.__call__`` fires FSDP2 root pre-forward hooks before
+        ``OmniModel.forward`` returns
+        ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
         Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
         :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`.
         """
         micro_batch = self.preforward(micro_batch)
 
-        # Forward: spill activations to CPU (if enabled) + batch-invariant ops.
+        # Forward: enter via ``runtime_model(micro_batch)`` so both composed
+        # non-in-place wrappers (DDP under ``fsdp_scope='model'``) and FSDP2
+        # root pre-forward hooks run before ``OmniModel.forward``.
+        model_callable = getattr(self.model, "runtime_model", self.model)
         with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-            result: Dict[str, Any] = self.model.forward(micro_batch)
+            result: Dict[str, Any] = model_callable(micro_batch)
 
         total_loss: torch.Tensor = result["loss"]
         loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
@@ -553,13 +548,13 @@ class OmniTrainer:
 
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Keep every module's params gathered across the grad-accumulation window."""
-        cascade_module_reshard(self.model.module_runtimes, micro_step, num_micro_steps)
+        cascade_module_reshard(self.model.modules_dict, micro_step, num_micro_steps)
 
     def _reset_async_activation_offload_if_enabled(self) -> None:
         """Reset each module's async-offload managers; its own accelerator decides whether it has any."""
-        for module_runtime in self.model.module_runtimes.values():
-            if module_runtime.args.accelerator.offload_config.enable_async_activation:
-                reset_async_activation_offload(module_runtime.model)
+        for module in self.model.modules_dict.values():
+            if module.args is not None and module.args.accelerator.offload_config.enable_async_activation:
+                reset_async_activation_offload(module.runtime_model)
 
     def sync_before_train_step(self):
         if self.args.train.sync_each_train_step:
@@ -621,6 +616,7 @@ class OmniTrainer:
         self.on_step_begin(micro_batches=micro_batches)
         self.sync_before_train_step()
 
+        model_callable = getattr(self.model, "runtime_model", self.model)
         num_micro_steps = len(micro_batches)
         for micro_step, micro_batch in enumerate(micro_batches):
             self.model_reshard(micro_step, num_micro_steps)
@@ -630,7 +626,7 @@ class OmniTrainer:
                 self.model_fwd_context,
                 set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
             ):
-                result: Dict[str, Any] = self.model.forward(micro_batch)
+                result: Dict[str, Any] = model_callable(micro_batch)
             self.offline_cache_writer.save_conversation_list(result["conversation_list"])
 
         self.on_step_end(loss=0.0, loss_dict={}, grad_norm=0.0)

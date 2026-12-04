@@ -32,8 +32,8 @@ class OmniStepMetricsCallback(Callback):
     The single-model :class:`EnvironMeterCallback` cannot run here: an
     ``OmniModel`` has no single ``model_type`` to estimate FLOPs on, and its
     batch carries only ``conversation_list`` (no ``input_ids`` to count tokens
-    from). Instead each metered module reports its own tokens and FLOPs
-    (:meth:`~veomni.models.seed_omni.accelerated.OmniModelRuntime.metric_meter_collect`)
+    from.) Instead each metered module reports its own tokens and FLOPs
+    (:meth:`~veomni.models.seed_omni.modeling_omni.OmniModel.metric_meter_collect`)
     and :class:`~veomni.utils.omni_helper.OmniEnvironMeter` rolls them up over
     the whole-step wall-clock. On top of that it publishes total loss and grad
     norm averaged over the FSDP group, and each node's loss averaged over the

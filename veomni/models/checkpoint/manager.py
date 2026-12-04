@@ -98,11 +98,23 @@ class ModelCheckpointManager:
             if should_use_distributed_hf_safetensor_save(getattr(self.config, "manager", None)):
                 from .convert import get_checkpoint_tensor_converter
 
-                model = getattr(runtime, "model", None)
+                model = self._target_model
                 converter = get_checkpoint_tensor_converter(model) if model is not None else None
                 validate_export = getattr(converter, "validate_export_support", None)
                 if callable(validate_export):
                     validate_export(model, fqn_to_index_mapping=getattr(runtime.args, "fqn_to_index_mapping", None))
+
+    @property
+    def _target_model(self):
+        """The live :class:`torch.nn.Module` managed by ``self.runtime``.
+
+        Reads ``runtime_model`` first so a merged ``PretrainedOmniModule`` (whose
+        own ``.model`` attribute may be its transformer backbone submodule)
+        exposes its execution wrapper (DDP/LoRA) or itself, while falling back
+        to ``.model`` for standalone handles and lightweight test mocks.
+        """
+        model = getattr(self.runtime, "runtime_model", None)
+        return model if model is not None else getattr(self.runtime, "model", None)
 
     @property
     def parallel_state(self):
@@ -204,7 +216,7 @@ class ModelCheckpointManager:
 
         self.wait_for_pending_save()
         state: Dict[str, Any] = {
-            "model": self.runtime.model,
+            "model": self._target_model,
             "optimizer": self.runtime.optimizer,
             "extra_state": {},
         }
@@ -228,7 +240,7 @@ class ModelCheckpointManager:
         self.checkpointer.save(
             self.config.save_path,
             {
-                "model": self.runtime.model,
+                "model": self._target_model,
                 "optimizer": self.runtime.optimizer,
                 "extra_state": extra_state,
             },
@@ -278,7 +290,7 @@ class ModelCheckpointManager:
             ckpt_manager=self.config.manager,
             output_dir=self.config.output_dir,
             save_checkpoint_path=weights_path,
-            model=self.runtime.model,
+            model=self._target_model,
             fqn_to_index_mapping=self.runtime.args.fqn_to_index_mapping,
             is_rank_0=self.parallel_state.global_rank == 0,
             parallel_state=self.parallel_state,
@@ -291,7 +303,7 @@ class ModelCheckpointManager:
 
         self.prepare_export(state, stage)
         save_lora_adapter_with_dcp(
-            model=self.runtime.model,
+            model=self._target_model,
             save_path=self.lora_export_dir(state),
             adapter_name=adapter_name,
         )

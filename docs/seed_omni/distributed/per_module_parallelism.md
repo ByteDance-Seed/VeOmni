@@ -96,14 +96,14 @@ module is wrapped and saved:
 
 ## 3. How the runtime keeps modules apart
 
-**One `ParallelState` per module.** `ModuleRuntime.setup()` calls
+**One `ParallelState` per module.** `PretrainedOmniModule.setup()` calls
 `init_parallel_state_from_config(mesh_accelerator, module_name)`, which builds
 the module's device mesh and process groups and registers them under the module
 name. States are cached by topology, so modules whose resolved accelerator
 matches share one object, and the job's own state is registered as `base`.
 
 **Scoped execution.** Each module's forward runs inside
-`OmniModelRuntime.module_context(name)`, and the module's optimizer build,
+`OmniModel.module_context(name)`, and the module's optimizer build,
 gradient clipping and gradient-checkpoint recompute enter
 `use_parallel_state(name)` themselves. SP, DP and extra parallel process groups
 are resolved from the current `ParallelState` rather than from globals, so

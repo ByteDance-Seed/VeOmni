@@ -15,7 +15,7 @@
 """Who decides that a LoRA config was a mistake.
 
 A composed ``lora_config`` reaches every module, so a module it did not target
-just stays frozen (``ModuleRuntime.on_lora_matched_nothing``). A sibling doing
+just stays frozen (``PretrainedOmniModule.on_lora_matched_nothing``). A sibling doing
 full-parameter SFT still trains. Only the composer can see that LoRA was
 requested and *nothing anywhere* is trainable.
 """
@@ -25,14 +25,14 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import _reject_lora_that_matched_nothing
+from veomni.models.seed_omni.modeling_omni import _reject_lora_that_matched_nothing
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _runtime(*, lora: bool, trainable: bool) -> SimpleNamespace:
-    """A built ModuleRuntime as the composer sees it: a request and an outcome."""
+    """A built PretrainedOmniModule as the composer sees it: a request and an outcome."""
     return SimpleNamespace(
         args=SimpleNamespace(lora_config={"r": 8} if lora else None),
         has_trainable_parameters=trainable,

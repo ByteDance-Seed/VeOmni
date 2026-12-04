@@ -74,7 +74,7 @@ model:
 
   optimizer:
     # Over the thinker and the talker. The codec has no trainable parameter, so
-    # `ModuleRuntime` gives it no optimizer at all.
+    # `PretrainedOmniModule` gives it no optimizer at all.
     type: adamw
     lr: 1.0e-5
     lr_min: 1.0e-6

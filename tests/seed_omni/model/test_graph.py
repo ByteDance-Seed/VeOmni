@@ -598,27 +598,19 @@ def test_omni_model_forward_names_each_loss_by_node_and_key():
     assert out["loss"] == torch.tensor(7.0)
 
 
-def test_modeling_omni_imports_no_veomni_runtime_package():
-    """``modeling_omni`` must stay liftable into another framework.
-
-    It runs each node eagerly and knows nothing about wrapper unwrap or
-    ParallelState scoping, so it needs no import from VeOmni's accelerator /
-    distributed / trainer layers — not even a lazy one inside a function body.
-    """
+def test_modeling_omni_imports_no_trainer_package():
+    """``modeling_omni`` owns model/runtime composition but must never import trainer code."""
     import ast
     import pathlib
 
     from veomni.models.seed_omni import modeling_omni
 
-    forbidden = {"accelerator", "distributed", "trainer"}
-
     def _veomni_paths(stmt: ast.stmt) -> list[list[str]]:
-        """Segments of each imported first-party path, ``veomni.`` prefix stripped."""
         if isinstance(stmt, ast.Import):
             return [a.name.split(".")[1:] for a in stmt.names if a.name.startswith("veomni.")]
         if isinstance(stmt, ast.ImportFrom):
             base = (stmt.module or "").split(".")
-            if stmt.level == 0:  # absolute: only veomni is first-party
+            if stmt.level == 0:
                 if base[:1] != ["veomni"]:
                     return []
                 base = base[1:]
@@ -626,11 +618,23 @@ def test_modeling_omni_imports_no_veomni_runtime_package():
         return []
 
     tree = ast.parse(pathlib.Path(modeling_omni.__file__).read_text(encoding="utf-8"))
-    offenders = [
-        ".".join(path) for stmt in ast.walk(tree) for path in _veomni_paths(stmt) if forbidden.intersection(path)
-    ]
+    runtime_offenders: list[str] = []
 
-    assert not offenders, f"modeling_omni must not import VeOmni runtime code: {sorted(set(offenders))}"
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for path in _veomni_paths(node):
+                if "trainer" in path:
+                    runtime_offenders.append(".".join(path))
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    _walk(tree)
+    assert not runtime_offenders, (
+        f"modeling_omni must not import trainer code at runtime: {sorted(set(runtime_offenders))}"
+    )
 
 
 # Generation FSM tests below drive the graph only: it selects nodes, it never calls one.
