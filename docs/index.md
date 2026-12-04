@@ -72,6 +72,7 @@ examples/qwen4_exp_frozen_ple.md
 examples/qwen3_moe.md
 examples/qwen3_vl.md
 examples/qwen_image_edit.md
+examples/qwen_image21.md
 examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
 examples/minimax_h3.md

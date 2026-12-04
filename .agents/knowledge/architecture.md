@@ -103,6 +103,20 @@ veomni/
 └── utils/              Shared utilities (logging, device, constants, helpers)
 ```
 
+### Qwen-Image 2.1 diffusion training
+
+`models/diffusers/qwen_image21/` implements the DiffSynth-Studio single-stream
+DiT with official checkpoint keys, model-local block-causal attention, and
+real-valued NPU rotary embeddings. Its `qwen_image21_condition/` package directly
+encodes inputs with Qwen3-VL and the RGBA VAE and prepares Flow Matching inputs
+for both online and cached offline training. `qwen_image21_online` preserves
+image alpha. The standard `DiTTrainer` handles all three stages. Training uses
+FSDP2 and optionally shards the DiT joint sequence with synchronous Ulysses SP,
+selected by the existing `ulysses_size`. Model-local slicing, attention
+all-to-all, and output gathering follow the Qwen-Image design while preserving
+the DiffSynth single interleaved image/text stream. CP is unsupported. See
+`docs/examples/qwen_image21.md`.
+
 ### FlexAttention package
 
 Flex is a package under `veomni/ops/kernels/attention/standard/flex/`: `__init__.py` owns dispatch/Ulysses, `_inputs.py` owns input handling, `_fa4.py` owns compiled execution, and `_fa4_sm90_compat.py` owns the pinned bounds shim. The mask builder remains in `attention/mask/flex.py`.
