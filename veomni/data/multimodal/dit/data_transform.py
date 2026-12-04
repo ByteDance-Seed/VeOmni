@@ -45,8 +45,8 @@ def process_minimax_h3_image_i2i_example(example, data_dir="", **kwargs):
     references = example.get("reference_images")
     if isinstance(references, str):
         references = json.loads(references)
-    if not isinstance(references, list) or not references:
-        raise ValueError("MiniMax-H3-Image editing requires a non-empty 'reference_images' list.")
+    if not isinstance(references, list):
+        raise ValueError("MiniMax-H3-Image editing requires a 'reference_images' list.")
     images = []
     for reference in references:
         if not isinstance(reference, (str, bytes)) or not reference:

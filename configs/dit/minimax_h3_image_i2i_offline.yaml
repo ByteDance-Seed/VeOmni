@@ -46,8 +46,8 @@ data:
 
 train:
   training_task: offline_training
-  global_batch_size: 8
-  micro_batch_size: 1
+  global_batch_size: 16
+  micro_batch_size: 2
   dyn_bsz: false
   seed: 42
   num_train_epochs: 1

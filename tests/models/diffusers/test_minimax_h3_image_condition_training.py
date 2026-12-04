@@ -165,7 +165,47 @@ def test_i2i_transform_requires_references(tmp_path):
     Image.new("RGB", (32, 32)).save(tmp_path / "target.png")
     transform = build_data_transform("minimax_h3_image_i2i", data_dir=str(tmp_path))
     with pytest.raises(ValueError, match="reference_images"):
-        transform({"image": "target.png", "prompt": "Edit it", "reference_images": "[]"}, source_name="example")
+        transform({"image": "target.png", "prompt": "Edit it"}, source_name="example")
+
+
+@pytest.mark.parametrize("edit_first", [False, True])
+def test_mixed_raw_conditions_round_trip_through_one_cache_shard(tmp_path, monkeypatch, edit_first):
+    import veomni.distributed.parallel_state as parallel_state
+
+    model = _condition_model()
+    model._vae = SimpleNamespace(
+        device=torch.device("cpu"),
+        config=SimpleNamespace(latents_mean=(0, 0), latents_std=(1, 1)),
+        encode=lambda pixels, return_dict: (SimpleNamespace(mode=lambda: torch.ones(1, 2, 2, 4)),),
+    )
+    monkeypatch.setattr(
+        model, "encode_text", lambda prompt, reference_images=None: (torch.ones(1, 3, 8), torch.ones(3))
+    )
+    monkeypatch.setattr(modeling_minimax_h3_image_condition, "resize_reference", lambda image, *args: image)
+    monkeypatch.setattr(model, "encode_reference_images", lambda images, sample_posterior: [torch.ones(1, 2, 2, 4)])
+    target = Image.new("RGB", (64, 32))
+    target.save(tmp_path / "target.png")
+    transform_raw = build_data_transform("minimax_h3_image_i2i", data_dir=str(tmp_path))
+    raw_rows = [
+        transform_raw(
+            {"prompt": prompt, "image": "target.png", "reference_images": references}, source_name="example"
+        )[0]
+        for prompt, references in (("plain", "[]"), ("edit", '["target.png"]'))
+    ]
+    if edit_first:
+        raw_rows.reverse()
+    batched = model.get_condition(**DiTDataCollator()(raw_rows))
+    assert [len(references) for references in batched["reference_latents"]] == ([1, 0] if edit_first else [0, 1])
+    monkeypatch.setattr(parallel_state, "get_parallel_state", lambda: SimpleNamespace(dp_rank=0, dp_size=1))
+    saver = OfflineEmbeddingSaver(str(tmp_path), dataset_length=2, shard_num=1)
+    for row in raw_rows:
+        condition = model.get_condition(**DiTDataCollator()([row]))
+        saver.save(DiTTrainer._unpack_dict_of_list(condition)[0])
+    dataset = load_dataset("parquet", data_files=str(tmp_path / "rank_0_shard_0.parquet"), split="train")
+    transform = build_data_transform("dit_offline")
+    decoded = [DiTDataCollator()(transform(row)) for row in dataset]
+    assert [len(batch["reference_latents"][0]) for batch in decoded] == ([1, 0] if edit_first else [0, 1])
+    assert [model.process_condition(**batch)["cond_rows"] for batch in decoded] == ([2, 0] if edit_first else [0, 2])
 
 
 @pytest.mark.parametrize(

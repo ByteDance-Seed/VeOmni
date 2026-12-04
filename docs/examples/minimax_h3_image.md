@@ -141,7 +141,7 @@ Both training configs use `dataset_repeat: true` and can run more updates by inc
 
 Reuse the prepared transformer and its paired `config.json` and `condition.json` from the T2I recipe. The input CSV has `image,prompt,reference_images` columns. The `image` is the target, and `reference_images` is a JSON array of one or more paths. Paths are relative to `data.mm_configs.data_dir`.
 
-The pinned DiffSynth editing sample below has one target and two references. For an eight-rank smoke test, write eight copies of its data row **before** generating the cache. For your own dataset, provide at least one row per data-parallel rank. If you already cached fewer rows, rerun the embedding stage into a fresh `data.offline_embedding_save_dir` and update the offline YAML's `data.train_path`.
+The pinned DiffSynth editing sample below has one target and two references. The offline config uses packed microbatches of two, so write 16 copies of its data row **before** generating the cache for the eight-rank smoke test. For your own dataset, provide at least two rows per data-parallel rank. If you already cached fewer rows, rerun the embedding stage into a fresh `data.offline_embedding_save_dir` and update the offline YAML's `data.train_path`.
 
 ```shell
 dataset_url=https://modelscope.cn/datasets/DiffSynth-Studio/diffsynth_example_dataset/resolve/e1b8bcbb91db4097e6b595179238cb76556c8233/minimax_h3_image/MiniMax-H3-Image-Edit
@@ -161,7 +161,7 @@ data_dir = Path(sys.argv[1])
 with (data_dir / "metadata.csv").open("w", encoding="utf-8", newline="") as handle:
     writer = csv.writer(handle)
     writer.writerow(["image", "prompt", "reference_images"])
-    writer.writerows([[sample["image"], sample["prompt"], json.dumps(sample["edit_image"])]] * 8)
+    writer.writerows([[sample["image"], sample["prompt"], json.dumps(sample["edit_image"])]] * 16)
 PY
 ```
 
@@ -197,7 +197,9 @@ The global batch must be divisible by `micro_batch_size * dp_size`. On eight dat
 
 The model concatenates samples without padding between them and supplies separate attention boundaries to the shared DiT and text refiner. Positions remain sample-local; timestep indices are offset into the combined timestep table. Each sample keeps its own PDD head and loss weight. The returned loss averages the per-sample weighted MSE over target rows only, and predictions remain separate per sample. Condition processing consumes noise and timesteps in sample order.
 
-Offline caches may mix target sizes, aspect ratios, text lengths, and reference counts. Existing homogeneous caches need no conversion. To mix T2I and editing shards, give the shards the same columns, and serialize an empty list in `reference_latents` for each T2I row instead of using a missing column or an Arrow null. The online path still crops targets to `condition_model_cfg.height` and `width`; the frozen encoder and VAE process each sample independently. Only the DiT is packed.
+Offline caches may mix target sizes, aspect ratios, text lengths, and reference counts. For mixed raw data, use the `minimax_h3_image_i2i` transform with `reference_images: []` on T2I rows. New caches serialize an empty `reference_latents` list for T2I rows, so T2I and editing rows share a schema. Existing homogeneous caches need no conversion. Rebuild older mixed caches with the current embedding path: depending on row order, an old mixed shard can silently lose editing references. Likewise, rebuild older T2I and editing caches before combining them, so T2I rows have an empty list rather than a missing column or Arrow null. The online path still crops targets to `condition_model_cfg.height` and `width`; the frozen encoder and VAE process each sample independently. Only the DiT is packed.
+
+Packing keeps the activations of all samples in the microbatch live together and can use more memory than processing them separately with gradient accumulation. Start editing with `micro_batch_size: 2` and measure memory and throughput before increasing it to 3 or 4. In a single-910B3 released-weight block sweep, editing at 8 samples increased peak allocation from 13.38 to 25.82 GiB for a 1.015× speedup; T2I reached 1.253× at 8 with shorter sequences. These are block measurements, not full-model or multi-device throughput guarantees. Sequence parallelism may be useful for long editing inputs, but packed image microbatches currently require `ulysses_size: 1`.
 
 Keep `cast_forward_inputs: false`, `dyn_bsz: false`, and `ulysses_size: 1`. FlashAttention 2/3 backends use variable-length attention; eager/SDPA keeps attention within each sample. Multi-sample packing does not support sequence parallelism or block offload.
 

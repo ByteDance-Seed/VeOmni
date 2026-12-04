@@ -310,8 +310,9 @@ class MiniMaxH3ImageConditionModel(PreTrainedModel):
             "prompt_embeds": [prompt_embeds],
             "text_token_tags": [text_token_tags],
             "clean_latents": [(latents - latents_mean) / latents_std],
+            "reference_latents": [[]],
         }
-        if reference_images is not None:
+        if references:
             vae_references = [resize_reference(reference, 1024, 2048) for reference in references]
             condition["reference_latents"] = [self.encode_reference_images(vae_references, sample_posterior=False)]
         return condition

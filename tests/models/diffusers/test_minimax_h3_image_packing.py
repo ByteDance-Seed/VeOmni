@@ -193,6 +193,36 @@ def test_image_packing_rejects_active_update_masks():
         _model()(**_batch(samples))
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "audio_x",
+        "audio_pos_info",
+        "audio_latent_shape",
+        "training_target_audio",
+        "video_latent_shape",
+        "scheduler_audio",
+        "scheduler_video",
+        "unconditional_inputs",
+        "unknown_column",
+    ],
+)
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_image_training_rejects_unsupported_columns(key, batch_size):
+    samples = _samples()[:batch_size]
+    samples[-1][key] = {"value": 1}
+    with pytest.raises(ValueError, match="Audio-free H3 expects"):
+        _model()(**_batch(samples))
+
+
+@pytest.mark.parametrize("key", ["timestep_indices", "position_ids", "image_indices", "text_indices"])
+def test_image_packing_rejects_inference_columns(key):
+    samples = _samples()
+    samples[-1][key] = torch.tensor([0])
+    with pytest.raises(ValueError, match="Audio-free H3 expects"):
+        _model()(**_batch(samples))
+
+
 @pytest.mark.parametrize("key", ["img_position_ids", "unique_timesteps"])
 def test_image_packing_rejects_lower_precision_metadata(key):
     samples = _samples()
