@@ -2098,6 +2098,10 @@ class BaseModelArguments:
         default_factory=dict,
         metadata={"help": "Config for lora."},
     )
+    modeling_backend: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional modeling backend override (e.g. 'hf' or 'veomni')."},
+    )
     ops_implementation: OpsImplementationConfig = field(default_factory=OpsImplementationConfig)
 
     _fqn_to_index_mapping_cache: ClassVar[Dict[str, Optional[Dict[str, int]]]] = {}

@@ -1,0 +1,17 @@
+rl:
+  role: actor
+  router_replay_mode: disabled
+  monitor_expert_mismatch: false
+  use_fused_policy_head: true
+  chunk_logprobs_size: 1024
+  temperature: 1.0
+  compute_entropy: true
+  reuse_sampling_mask: false
+  enforce_moe_rl_invariants: true
+  freeze_moe_gating: true
+  skip_mtp: true
+  enable_fp8_padding: false
+  fp8_alignment: 16
+  param_offload: false
+  optimizer_offload: false
+  grad_offload: false
