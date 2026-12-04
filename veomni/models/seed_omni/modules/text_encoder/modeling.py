@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from transformers import PreTrainedTokenizerBase
 
 from veomni.distributed.emb_parallel import ShardedEmbedding
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.ops import VeomniOp
@@ -604,9 +604,30 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
             # so bare-HF callers with an external process group need no VeOmni state.
             return {"loss": None, "logits": self._project(hidden_states)}
 
+        num_supervised_tokens = (target_labels != IGNORE_INDEX).sum()
+
+        if return_logits and not is_parallel_state_initialized():
+            # Standalone labeled path without VeOmni ParallelState: compute local
+            # eager CE directly without calling get_parallel_state() or
+            # ForCausalLMLoss (which queries get_parallel_state().sp_enabled), so
+            # bare-HF callers under an external multi-rank process group work
+            # without VeOmni initialization.
+            logits = self._project(hidden_states)
+            ce_sum = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)).float(),
+                target_labels.reshape(-1).to(logits.device),
+                ignore_index=IGNORE_INDEX,
+                reduction="sum",
+            )
+            loss = ce_sum / num_supervised_tokens.to(logits.device).clamp(min=1)
+            return {
+                "loss": loss,
+                "logits": logits,
+                "loss_tokens": num_supervised_tokens.detach().to(dtype=torch.int64),
+            }
+
         ps = get_parallel_state()
         fsdp_group = ps.fsdp_group
-        num_supervised_tokens = (target_labels != IGNORE_INDEX).sum()
 
         if return_logits:
             logits = self._project(hidden_states)

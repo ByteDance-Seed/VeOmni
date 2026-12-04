@@ -428,8 +428,17 @@ def test_text_encoder_logits_only_decode_skips_parallel_state(monkeypatch):
 @pytest.mark.parametrize("tie_word_embeddings", [True, False])
 @pytest.mark.parametrize("label_key", ["labels", "shift_labels"])
 def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatch, tie_word_embeddings, label_key):
-    """Standalone labeled decode preserves token-aligned logits for both tied and untied heads."""
-    _patch_local_loss_reducer(monkeypatch)
+    """Standalone labeled decode preserves token-aligned logits without VeOmni ParallelState."""
+    import veomni.models.loss_utils.cross_entropy_loss as ce_mod
+    import veomni.models.seed_omni.modules.text_encoder.modeling as te_mod
+
+    def _boom():
+        raise AssertionError("standalone labeled decode must not call get_parallel_state() when uninitialized")
+
+    monkeypatch.setattr(te_mod, "is_parallel_state_initialized", lambda: False)
+    monkeypatch.setattr(te_mod, "get_parallel_state", _boom)
+    monkeypatch.setattr(ce_mod, "get_parallel_state", _boom)
+
     TextEncoder = _model_cls("text_encoder")
     TextEncoderCfg = _config_cls("text_encoder")
     te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=tie_word_embeddings))
@@ -437,3 +446,29 @@ def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatc
     assert torch.isfinite(out["loss"])
     assert out["logits"] is not None
     assert out["logits"].shape == (1, 3, 32)
+    assert int(out["loss_tokens"].item()) == 1
+
+
+def test_text_encoder_labeled_decode_uses_fsdp_group_when_parallel_state_initialized(monkeypatch):
+    """When VeOmni ParallelState is initialized, labeled decode preserves DP-reduced loss."""
+    import veomni.models.seed_omni.modules.text_encoder.modeling as te_mod
+
+    reduction_group = object()
+    captured = {}
+    monkeypatch.setattr(te_mod, "is_parallel_state_initialized", lambda: True)
+    monkeypatch.setattr(
+        te_mod, "get_parallel_state", lambda: SimpleNamespace(fsdp_group=reduction_group, sp_enabled=False)
+    )
+
+    def fake_causal_loss(**kwargs):
+        captured.update(kwargs)
+        return kwargs["logits"].sum() * 0, kwargs["logits"], None
+
+    monkeypatch.setattr(te_mod, "ForCausalLMLoss", fake_causal_loss)
+
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=False))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16), labels=torch.tensor([[-100, 2, -100]]))
+    assert out["logits"].shape == (1, 3, 32)
+    assert captured["loss_reduction_group"] is reduction_group

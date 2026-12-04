@@ -39,6 +39,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.arguments.arguments_types import AcceleratorConfig, ModelArguments
 from veomni.arguments.omni_arguments_types import build_omni_module_runtime_args
@@ -765,6 +766,7 @@ def _qwen3_moe_sp2_router_loss_worker(rank: int, rendezvous: str, out_file: str)
         dist.destroy_process_group()
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
 def test_qwen3_moe_router_aux_loss_sp2_matches_sp1_with_uneven_tokens(tmp_path):
     """SP=2 router auxiliary loss and averaged parameter gradients match SP=1 on uneven token counts."""
     import torch.multiprocessing as mp
