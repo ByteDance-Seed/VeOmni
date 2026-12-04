@@ -318,9 +318,20 @@ def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, 
 def _unwrap_model_for_fqn_mapping(
     model: Union["nn.Module", "PreTrainedModel"],
 ) -> Union["nn.Module", "PreTrainedModel"]:
-    """Unwrap PEFT wrappers so class-level converters registered on the base model are found."""
-    if hasattr(model, "get_base_model"):
-        return model.get_base_model()
+    """Unwrap DDP/module and PEFT wrappers so class-level converters on the base model are found."""
+    seen: set[int] = set()
+    while id(model) not in seen:
+        seen.add(id(model))
+        inner = getattr(model, "module", None)
+        if isinstance(inner, nn.Module):
+            model = inner
+            continue
+        if hasattr(model, "get_base_model"):
+            base = model.get_base_model()
+            if base is not model:
+                model = base
+                continue
+        break
     return model
 
 
@@ -380,10 +391,15 @@ def resolve_fqn_to_index_mapping_for_save(
     fqn_to_index_mapping: Optional[Dict[str, int]],
 ) -> Optional[Dict[str, int]]:
     """Resolve mapping for HF safetensor save: use cache from load, else convert now."""
-    if model is not None:
-        cached = getattr(model, "_veomni_prepared_fqn_to_index_mapping", None)
+    cur = model
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cached = getattr(cur, "_veomni_prepared_fqn_to_index_mapping", None)
         if cached is not None:
             return cached
+        inner = getattr(cur, "module", None)
+        cur = inner if isinstance(inner, nn.Module) else None
     return maybe_convert_fqn_to_index_mapping(fqn_to_index_mapping, model)
 
 

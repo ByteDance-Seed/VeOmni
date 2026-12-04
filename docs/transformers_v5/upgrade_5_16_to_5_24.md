@@ -213,7 +213,7 @@ documented defaults.
 | `GlmMoeDsaPreTrainedModel` and `DeepseekV3PreTrainedModel` added `"gate.weight"` to `_keep_in_fp32_modules_strict` (and `dtype=torch.float32` on `TopkRouter` weights) | ported to both modeling files; `GlmMoeDsaIndexer.forward` also keeps `weights` in FP32 on the `eager` backend (preserving `q.dtype` for cuDNN), restoring bitwise parity in `test_low_precision_oracle.py` |
 | `MiniMaxM3VL3DRotaryEmbedding` split into `MiniMaxM3VLRotaryEmbedding` + `MiniMaxM3VLVisionRotaryEmbedding` | tests rebuild the vision reference from a minimal config; the VeOmni class is unchanged and was verified bit-exact against it |
 | `compute_default_rope_parameters` dropped its positional `device` | 45 references across 21 `modeling_*.py` files, but only one *calls* it positionally: bagel's rope override (`seed_omni/modules/bagel/qwen2_mot/modeling.py`), which now moves the table explicitly with `.to(device)`. The rest either define it, pass it as `rope_init_fn`, or call it by keyword |
-| `KimiDynamicCache` base now reads `self.layers` from `is_sliding` / `is_linear` / `is_dummy` | those three overridden from `layer_types`, since this cache deliberately keeps flat per-layer lists and never calls the base `__init__` |
+| `KimiDynamicCache` base now reads `self.layers` from `Cache` properties | six properties (`is_sliding`, `is_linear`, `is_dummy`, `is_initialized`, `is_croppable`, `batch_size`) overridden from `layer_types` / flat lists, since this cache deliberately keeps flat per-layer lists and never calls the base `__init__` |
 | `apply_multimodal_rotary_pos_emb` deleted | rope test rebuilds the reference from `Qwen2VLRotaryEmbedding`'s remix (`cat([m[i % 3] ...])`) + the generic `apply_rotary_pos_emb`, so it stays a parity check rather than a copied implementation |
 | `ALL_ATTENTION_FUNCTIONS` dropped the `paged\|sdpa` entries | no VeOmni code path referenced them; `flash_attention_2/3/4`, `flex_attention`, `sdpa` and `paged\|eager` all remain in 5.24.1 |
 
@@ -293,12 +293,12 @@ while their full-attention counterparts remain bitwise.
   reproduce on `main` with transformers 5.16.1, so they are not upgrade damage.
   The 10 `test_qwen3_omni_offline_av` **errors** that *were* upgrade damage are
   fixed.
-- **Fifteen more pre-existing failures**, each reproduced on `main` under 5.16.1
+- **Thirteen more pre-existing failures**, each reproduced on `main` under 5.16.1
   rather than assumed: `tests/checkpoints/test_trainer_saveload.py` (7,
   `init_device` set without FSDP), `tests/utils/test_model_loader.py` (2, same
-  cause), and `tests/models/diffusers/test_minimax_h3_image.py` (3, FSDP2
-  assigning a CPU gradient to a CUDA tensor). None touch code this branch
-  changes.
+  cause), `tests/models/diffusers/test_minimax_h3_image.py` (3, FSDP2 assigning
+  a CPU gradient to a CUDA tensor), and `tests/ops/kv_round/test_kv_round.py`
+  (1, pre-existing tolerance drift on H20). None touch code this branch changes.
 
   Per-file totals for the full tree — the granularity CI uses, since it selects
   tests by workflow path rather than running everything in one process:

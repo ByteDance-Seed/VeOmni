@@ -249,17 +249,17 @@ class MoeModelOutputWithIndexerKL(MoeModelOutputWithPast):
 
 
 @dataclass
-class Qwen2VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Qwen2VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     rope_deltas: Optional[torch.LongTensor] = None
 
 
 @dataclass
-class Qwen2_5_VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Qwen2_5_VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     rope_deltas: Optional[torch.LongTensor] = None
 
 
 @dataclass
-class Qwen3VLCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Qwen3VLCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     rope_deltas: Optional[torch.LongTensor] = None
 
 
@@ -269,7 +269,7 @@ class Qwen2_5OmniThinkerCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast)
 
 
 @dataclass
-class Qwen3OmniMoeThinkerCausalLMOutputWithPast(MoeCausalLMOutputWithPast):
+class Qwen3OmniMoeThinkerCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     rope_deltas: Optional[torch.LongTensor] = None
 
 
