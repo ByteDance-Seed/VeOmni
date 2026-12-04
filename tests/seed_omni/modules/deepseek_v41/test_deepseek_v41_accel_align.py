@@ -36,12 +36,12 @@ from veomni.arguments.omni_arguments_types import (
 )
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
 from veomni.distributed.sequence_parallel import sp_pad_and_slice
-from veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated import (
-    DeepseekV41LlmAccelerated,
+from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
+from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
+    DeepseekV41Llm,
     build_packed_image_mask,
     fold_indexer_kl_loss,
 )
-from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
 from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import DeepseekV41VisionEncoderConfig
 from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import (
     DeepseekV41VisionEncoder,
@@ -128,10 +128,10 @@ class TestAcceleratedHooks:
         assert fold_indexer_kl_loss({"indexer_kl_total": loss, "indexer_query_tokens": 2}, coef=0.0) is None
 
     def test_dummy_image_gets_zero_gradient_in_training(self, monkeypatch):
-        import veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated as mod
+        import veomni.models.seed_omni.modules.deepseek_v41.llm.modeling as mod
 
         monkeypatch.setattr(mod, "get_parallel_state", lambda: type("PS", (), {"cp_size": 1})())
-        model = DeepseekV41LlmAccelerated(make_llm_config()).train()
+        model = DeepseekV41Llm(make_llm_config()).train()
 
         anchor = torch.randn(9, HIDDEN, requires_grad=True)
         conv = [

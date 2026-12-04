@@ -22,20 +22,20 @@ from tests.seed_omni.modules.bagel.helpers import (
     config_cls,
     conversation_ce_loss,
     conversation_mse_loss,
-    native_model_cls,
+    model_cls,
     run_accelerated_mot,
     run_eager_mot,
     tiny_align_qwen2_cfg,
 )
 from tests.tools.launch_utils import torchrun
 from veomni.distributed.parallel_state import _init_parallel_state, use_parallel_state
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated import accelerated
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot import modeling as accelerated
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.configuration import BagelQwen2MoTConfig
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_attention_metadata,
     pad_mot_attention_metadata,
 )
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT
 from veomni.ops.kernels.attention.standard import flex as flex_backend
 from veomni.ops.kernels.attention.standard.magi import _kernel as magi_kernel
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
@@ -68,14 +68,14 @@ def _build_aligned_models(device: torch.device, dtype: torch.dtype, *, attn_impl
     cfg.pop("ops_implementation", None)
     eager_cfg = config_cls("bagel_qwen2_mot")(**cfg, attn_implementation="sdpa")
     accel_cfg = config_cls("bagel_qwen2_mot")(**cfg, attn_implementation=attn_implementation)
-    eager = native_model_cls("bagel_qwen2_mot")(eager_cfg).to(device=device, dtype=dtype).train()
-    accel = BagelQwen2MoTAccelerated(accel_cfg).to(device=device, dtype=dtype).train()
+    eager = model_cls("bagel_qwen2_mot")(eager_cfg).to(device=device, dtype=dtype).train()
+    accel = BagelQwen2MoT(accel_cfg).to(device=device, dtype=dtype).train()
     accel.load_state_dict(copy.deepcopy(eager.state_dict()))
     return eager, accel
 
 
 def _assert_accelerated_matches_eager(attn_implementation: str) -> None:
-    """Verify ``BagelQwen2MoTAccelerated`` matches eager SDPA outputs, CE/MSE losses, and gradients on mixed data."""
+    """Verify ``BagelQwen2MoT`` matches eager SDPA outputs, CE/MSE losses, and gradients on mixed data."""
     device = torch.device(get_device_type())
     dtype = torch.bfloat16
     eager, accel = _build_aligned_models(device, dtype, attn_implementation=attn_implementation)
@@ -143,7 +143,7 @@ def test_magi_ce_mse_matches_eager_on_toy_data() -> None:
 
 
 def _bagel_fa4_async_worker() -> None:
-    """Compare synchronous and asynchronous Ulysses in ``BagelQwen2MoTAccelerated`` under FSDP2 + Flex-FA4 over 2 steps."""
+    """Compare synchronous and asynchronous Ulysses in ``BagelQwen2MoT`` under FSDP2 + Flex-FA4 over 2 steps."""
     rank = dist.get_rank()
     device = torch.device(f"{get_device_type()}:{rank}")
     dtype = torch.bfloat16
@@ -171,7 +171,7 @@ def _bagel_fa4_async_worker() -> None:
             "gated_mlp_implementation": "eager",
         },
     )
-    reference = accelerated.BagelQwen2MoTAccelerated(config).to(device=device, dtype=dtype).train()
+    reference = accelerated.BagelQwen2MoT(config).to(device=device, dtype=dtype).train()
     candidate = copy.deepcopy(reference)
     for model in (reference, candidate):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})

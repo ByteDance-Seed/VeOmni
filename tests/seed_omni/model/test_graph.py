@@ -323,7 +323,11 @@ def test_omni_model_forward_runs_fake_module_chain():
 
     # Each Linear is ones-initialized, so a row of ones becomes 8, then 64.
     assert torch.allclose(batch["hidden"], torch.full((2, hidden_size), 64.0))
-    assert out == {"loss": None, "losses": {}, "loss_tokens": {}, "conversation_list": None}
+    # The chain's last module reports its loss: a module now carries its own
+    # hooks, so the eager walk runs them exactly like the VeOmni runtime does.
+    assert set(out["losses"]) == {"fake_module_b.forward"}
+    assert torch.allclose(out["loss"], torch.full((), 64.0**2))
+    assert out["conversation_list"] is None
 
 
 class _ItemEncodingModule(PretrainedOmniModule):
