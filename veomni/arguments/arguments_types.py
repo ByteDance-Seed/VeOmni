@@ -165,8 +165,10 @@ class OptimizerConfig:
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
                 "used to size one streamed batch of optimizer states (both leaves under type='muon'). "
-                "It is recomputed every batch; a parameter whose states exceed it cannot be swapped in "
-                "and step() raises. Lower this value if an offloaded step still runs out of memory."
+                "It is recomputed every batch. A single parameter whose state exceeds the budget cannot "
+                "be swapped in and step() raises: raise this value if the free memory is there. If a step "
+                "runs out of memory for another reason, lower it: the fraction is the headroom for the "
+                "step's own temporaries."
             )
         },
     )

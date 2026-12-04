@@ -234,7 +234,9 @@ class HostStateMixin:
         saved_groups = state_dict["param_groups"]
         if len(groups) != len(saved_groups):
             raise ValueError("loaded state dict has a different number of parameter groups")
-        id_map: dict[Tensor, Tensor] = {}
+        # Checkpoint ids are the integer keys ``Optimizer.state_dict`` assigns;
+        # they map onto this run's parameter objects by group position.
+        id_map: dict[int, Tensor] = {}
         for group, saved_group in zip(groups, saved_groups):
             if len(group["params"]) != len(saved_group["params"]):
                 raise ValueError(
@@ -367,7 +369,10 @@ class HostStateMixin:
                 return total - int(device.memory_allocated())
             except (AttributeError, RuntimeError, NotImplementedError):
                 pass
-        logger.warning_once("Host-state optimizer could not determine free device memory; swapping in one batch.")
+        logger.warning_once(
+            "Host-state optimizer could not determine free device memory; swapping every state in at once. "
+            "Peak device memory is then unbounded by state_offload_device_memory_fraction."
+        )
         return _INFINITE_BUDGET  # pragma: no cover
 
     def _batch_budget_bytes(self, params: Sequence[Tensor] | None = None) -> int:
@@ -380,7 +385,30 @@ class HostStateMixin:
         """
         if self._device_type == "cpu":
             return _INFINITE_BUDGET
-        return max(int(self._device_free_bytes() * self.device_memory_fraction), 0)
+        free = self._device_free_bytes()
+        if free >= _INFINITE_BUDGET:
+            # ``_device_free_bytes`` already warned that the bound is gone; a
+            # fraction of an "infinite" number is still meant to be unbounded.
+            return _INFINITE_BUDGET
+        return max(int(free * self.device_memory_fraction), 0)
+
+    def _budget_advice(self, param_bytes: int) -> str:
+        """Remediation sentence for a parameter whose state exceeds the batch budget.
+
+        The budget is a fraction of the free device memory, so the same parameter
+        can be admissible at a larger fraction; only when free memory itself
+        cannot hold it does the advice switch to shrinking the per-rank state.
+        """
+        free = self._device_free_bytes()
+        if free == _INFINITE_BUDGET:
+            return ""
+        needed_fraction = param_bytes / free if free > 0 else float("inf")
+        if needed_fraction <= 1.0:
+            return f" Raise model.optimizer.state_offload_device_memory_fraction to at least {needed_fraction:.2f}."
+        return (
+            " Even a fraction of 1.0 does not fit it: reduce the per-rank state size "
+            "(more FSDP sharding, fewer experts per rank)."
+        )
 
     def _release_pending_storages(self) -> None:
         """Release device storages whose host copies have finished."""
@@ -457,12 +485,17 @@ class HostStateMixin:
                 # shards (uneven EP/FSDP sharding) move zero bytes and leave
                 # this check armed for the next real parameter.
                 if bytes_moved == 0 and param_bytes > budget:
+                    # Hard failure, no silent over-budget swap: the budget is the
+                    # only thing bounding peak device state, and exceeding it just
+                    # moves the OOM into the update math where it is harder to
+                    # attribute. The budget is a fraction of *free* memory, so the
+                    # same parameter can be admissible at a larger fraction; say
+                    # which one, when the free memory can actually hold it.
                     raise RuntimeError(
                         "State offload could not fit one parameter's state on device: "
-                        f"{param_bytes / 2**30:.2f} GiB needed, {budget / 2**30:.2f} GiB budgeted. "
-                        "Raise model.optimizer.state_offload_device_memory_fraction (currently "
-                        f"{self.device_memory_fraction}) or reduce the per-rank state size (more FSDP "
-                        "sharding, fewer experts per rank)."
+                        f"{param_bytes / 2**30:.2f} GiB needed, {budget / 2**30:.2f} GiB budgeted "
+                        f"(state_offload_device_memory_fraction={self.device_memory_fraction})."
+                        + self._budget_advice(param_bytes)
                     )
                 self._swap_in_param(params[index])
                 bytes_moved += param_bytes
