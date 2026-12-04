@@ -48,7 +48,7 @@ from .media_metadata import AUDIO_METADATA_KEY, VIDEO_METADATA_KEY, AudioMetadat
 
 logger = logging.get_logger(__name__)
 
-VideoInput = Union[List["Image.Image"], List[bytes], bytes, str]
+VideoInput = Union[List["Image.Image"], List[bytes], bytes, str, Mapping[str, Any]]
 
 
 @dataclass
@@ -147,6 +147,32 @@ def _frames_from_list(video: list) -> torch.Tensor:
     return torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
 
 
+def _clip_window(video: VideoInput) -> tuple[VideoInput, float | None, float | None]:
+    """A path, or a ``{"path", "start", "end"}`` window into a shared file.
+
+    ``start`` and ``end`` are seconds on that file's clock. The end is excluded.
+    """
+    if isinstance(video, Mapping) and "path" in video:
+        start = float(video["start"])
+        end = float(video["end"])
+        if end <= start:
+            raise ValueError(f"load_video: clip window end {end} must be after start {start}.")
+        return video["path"], start, end
+    return video, None, None
+
+
+def _window_bounds(start: float, end: float, source_fps: float, source_num_frames: int) -> tuple[int, int]:
+    """Frame indices ``[start, end)`` for a half-open timestamp window."""
+    start_index = max(0, int(round(start * source_fps)))
+    end_index = min(source_num_frames, int(round(end * source_fps)))
+    if end_index <= start_index:
+        raise ValueError(
+            f"load_video: window [{start}, {end}) contains no frames at {source_fps} fps "
+            f"in a {source_num_frames}-frame container."
+        )
+    return start_index, end_index
+
+
 def load_video(
     video: VideoInput,
     fps: float = 2.0,
@@ -167,9 +193,18 @@ def load_video(
     ``frames_fps`` is the rate a pre-decoded frame list was taken at, and only a
     list reads it; a container states its own. It is the list's *source* rate,
     so ``fps`` still picks which of those frames are kept.
+
+    A container may also be a window ``{"path", "start", "end"}``. ``start`` and
+    ``end`` are seconds on that file and the end is excluded. The decoder reads
+    those frames directly. Metadata indices are relative to the window, so a
+    later frame's timestamp is measured from the window, not from the shared
+    file. In-video audio cannot be taken from a window.
     """
     del kwargs
     audio, audio_metadata = None, None
+    video, window_start, window_end = _clip_window(video)
+    if window_start is not None and use_audio_in_video:
+        raise ValueError("load_video: in-video audio cannot be taken from a time-windowed clip.")
 
     if isinstance(video, list):
         # Frames decoded upstream carry no timing of their own, so the caller
@@ -209,8 +244,18 @@ def load_video(
                 "clip with timing metadata, or decode it to frames and declare `frames_fps`."
             )
         source_num_frames = max(1, source_meta.num_frames)
-        indices = _sample_frame_indices(source_num_frames, source_fps, fps, max_frames)
-        frames = decoder.get_frames_at(indices).data  # (T, C, H, W) uint8
+        if window_start is None:
+            indices = _sample_frame_indices(source_num_frames, source_fps, fps, max_frames)
+            file_indices = indices
+        else:
+            assert window_end is not None
+            start_index, end_index = _window_bounds(window_start, window_end, source_fps, source_num_frames)
+            # Indices are relative to the episode window, so a later frame's
+            # timestamp is measured from the episode, not from the shared file.
+            source_num_frames = end_index - start_index
+            indices = _sample_frame_indices(source_num_frames, source_fps, fps, max_frames)
+            file_indices = [start_index + index for index in indices]
+        frames = decoder.get_frames_at(file_indices).data  # (T, C, H, W) uint8
         if use_audio_in_video:
             # The cap is an OOM bound, so it has to sit above the clip's real
             # length or it silently shortens the sound track while every video
@@ -260,8 +305,14 @@ def fetch_videos(
     cache: dict = {}
     out: list[tuple[VideoInputs, dict[str, Any]]] = []
     for v in videos:
-        # Hashable refs (str / bytes) key by value; other refs key by identity.
-        key = v if isinstance(v, (str, bytes)) else id(v)
+        # A windowed ref names one episode inside a shared file, so the window
+        # is part of the key. Two episodes of the same mp4 must not share frames.
+        if isinstance(v, Mapping) and "path" in v:
+            key = (v["path"], float(v["start"]), float(v["end"]))
+        elif isinstance(v, (str, bytes)):
+            key = v
+        else:
+            key = id(v)
         if key in cache:
             out.append(copy.deepcopy(cache[key]))
         else:
