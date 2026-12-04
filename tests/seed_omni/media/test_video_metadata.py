@@ -53,6 +53,7 @@ from veomni.data.seed_omni.utils.video import (
     VideoInputs,
     VideoMetadata,
     _sample_frame_indices,
+    _window_bounds,
     fetch_videos,
     load_video,
 )
@@ -241,7 +242,14 @@ def test_load_video_reads_a_time_window_from_the_shared_file():
 
         def get_frames_at(self, indices):
             seen["indices"].append(list(indices))
-            return type("F", (), {"data": torch.zeros(len(indices), 3, 2, 2, dtype=torch.uint8)})()
+            return type(
+                "F",
+                (),
+                {
+                    "data": torch.zeros(len(indices), 3, 2, 2, dtype=torch.uint8),
+                    "pts_seconds": [index / 10.0 for index in indices],
+                },
+            )()
 
     decoders = ModuleType("torchcodec.decoders")
     decoders.VideoDecoder = _Decoder
@@ -284,6 +292,52 @@ def test_load_video_reads_a_time_window_from_the_shared_file():
     assert fetched[0][0].video.shape == fetched[2][0].video.shape
     assert fetched[0][1][VIDEO_METADATA_KEY].frames_indices == [0, 5]
     assert fetched[1][1][VIDEO_METADATA_KEY].frames_indices == [0, 5]
+
+
+def test_window_bounds_keep_frames_whose_start_falls_inside():
+    """Frame ``i`` starts at ``i / fps``. ``round`` would tie 2.5 to 2 and keep a frame from before the window."""
+    assert _window_bounds(0.25, 0.45, 10.0, 100) == (3, 5)
+    assert _window_bounds(0.29, 0.31, 10.0, 100) == (3, 4)
+    assert _window_bounds(1.0, 2.0, 10.0, 100) == (10, 20)
+    # ``3 / 10 * 10`` is not a clean 3 in binary. The boundary still stays on frame 3.
+    assert _window_bounds(3 / 10, 0.4, 10.0, 100) == (3, 4)
+    with pytest.raises(ValueError, match="contains no frames"):
+        _window_bounds(0.01, 0.04, 10.0, 100)
+
+
+def test_window_refuses_timestamps_that_are_not_on_the_constant_clock():
+    """Average fps can describe a variable-rate file. Those indices are the wrong span."""
+
+    class _Decoder:
+        def __init__(self, source, **kwargs):
+            del source, kwargs
+            self.metadata = type(
+                "M",
+                (),
+                {"average_fps": 10.0, "num_frames": 100, "duration_seconds": 10.0},
+            )()
+
+        def get_frames_at(self, indices):
+            # The constant-rate clock puts frame 10 at 1.0s. This file plays it at 0.5s.
+            return type(
+                "F",
+                (),
+                {
+                    "data": torch.zeros(len(indices), 3, 2, 2, dtype=torch.uint8),
+                    "pts_seconds": [index / 20.0 for index in indices],
+                },
+            )()
+
+    decoders = ModuleType("torchcodec.decoders")
+    decoders.VideoDecoder = _Decoder
+    torchcodec = ModuleType("torchcodec")
+    torchcodec.decoders = decoders
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "torchcodec", torchcodec)
+        patch.setitem(sys.modules, "torchcodec.decoders", decoders)
+        patch.setattr(_video_module, "is_ffmpeg_available", lambda: True)
+        with pytest.raises(ValueError, match="constant frame rate"):
+            load_video({"path": "variable.mp4", "start": 1.0, "end": 2.0}, fps=2.0)
 
 
 def test_the_timeline_outlives_the_payload_the_encoder_overwrites():
