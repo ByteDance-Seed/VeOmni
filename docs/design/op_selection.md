@@ -1234,11 +1234,10 @@ CPU tests do not establish native throughput or numerical acceptance.
 ### EP-weighted token combine
 
 The shared EP dispatcher uses `moe_unpermute/standard/triton` on NVIDIA GPUs
-and `moe_unpermute/standard/eager` elsewhere. Both implementations group routed
-rows by destination token with a stable sort and accumulate in FP32 without
-atomics, so `triton` runs under deterministic mode as well. This internal device
-selection applies to BF16 and FP8 MoE backends and has no separate YAML switch.
-The fused implementation requires Triton and does not silently fall back if it is
+and `moe_unpermute/standard/eager` elsewhere or when deterministic algorithms
+are enabled. This internal device selection
+applies to BF16 and FP8 MoE backends and has no separate YAML switch. The fused
+implementation requires Triton and does not silently fall back if it is
 unavailable. It preserves promoted-dtype multiplication followed by FP32
-accumulation; the EP dispatcher casts the combined result back to the
+scatter accumulation; the EP dispatcher casts the combined result back to the
 original token dtype. See [FP8 MoE](deepgemm_moe.md#whole-expert-fsdp-sharding-and-ep-combine).

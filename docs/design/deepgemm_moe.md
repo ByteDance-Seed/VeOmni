@@ -297,15 +297,14 @@ FP32 reduce-scatter buffers can still dominate
 peak memory, so FP8 parameter transport alone need not lower the step peak.
 
 The common EP combine path selects `moe_unpermute/standard/triton` on NVIDIA
-GPUs and `eager` on other devices. Both paths group routed rows per token with
-a stable sort and accumulate deterministically in FP32 without atomics, so
-`triton` also runs when deterministic algorithms are enabled. The Triton kernel
-fuses route weighting into the per-token gather-sum and computes gradients
-directly, avoiding expanded weighted-token and FP32 token copies in forward and
-backward. Both BF16 and FP8 expert backends use it. Multiplication retains the
-promoted input/weight dtype's rounding before FP32 accumulation; the EP
-dispatcher restores the original token dtype after the combine. The router
+GPUs and `eager` on other devices or when deterministic algorithms are enabled. It fuses route weighting into FP32 scatter
+accumulation and gathers gradients directly, avoiding expanded weighted-token
+and FP32 token copies in forward and backward. Both BF16 and FP8 expert
+backends use it. Multiplication retains the promoted input/weight dtype's
+rounding before FP32 accumulation; the EP dispatcher restores the original
+token dtype after the combine. The router
 weight gradient similarly rounds each product before its channel reduction.
+Floating-point atomic summation order may differ from the eager scatter.
 The operator supports first-order autograd and requires valid token indices.
 
 The implementation is in
