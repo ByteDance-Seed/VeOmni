@@ -87,6 +87,13 @@ class Cosmos3Mot(PretrainedOmniModule):
         )
         self.post_init()
 
+    def _init_weights(self, module: nn.Module) -> None:
+        """Rebuild ``MotRope.inv_freq`` after HF replaces the non-persistent buffer."""
+        if isinstance(module, MotRope):
+            module._rebuild_inv_freq()
+            return
+        super()._init_weights(module)
+
     def freeze_model(self) -> None:
         """Called by the module runtime before the parallel wrap."""
         train_joint = self.config.train_joint_reasoner

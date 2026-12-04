@@ -332,6 +332,7 @@ class Cosmos3FlowConnector(InferenceMixin, PretrainedOmniModule):
         """The reference's truncated-normal init; only matters without a checkpoint."""
         if module is self.time_embedder:
             module.reset_parameters()
+            module._rebuild_frequencies()
         elif module is self.proj_in or module is self.proj_out:
             std = 1.0 / math.sqrt(module.in_features)
             nn.init.trunc_normal_(module.weight, std=std, a=-3 * std, b=3 * std)

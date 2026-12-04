@@ -18,6 +18,8 @@ from pathlib import Path
 from safetensors import safe_open
 from transformers import PretrainedConfig
 
+from veomni.utils import logging
+
 from ...utils.hf_layout import (
     OMNI_HF_LAYOUT_DETECTORS,
     OMNI_HF_LAYOUT_REGISTRY,
@@ -30,6 +32,8 @@ from .mot.configuration import Cosmos3MotConfig
 from .text_encoder.configuration import Cosmos3TextEncoderConfig
 from .vae.configuration import Cosmos3VaeConfig
 
+
+logger = logging.get_logger(__name__)
 
 TEXT = "cosmos3_text_encoder"
 VAE = "cosmos3_vae"
@@ -92,10 +96,19 @@ def _config(root: str):
     if eos is None:
         eos = tokenizer.convert_tokens_to_ids("<|im_end|>")
     scheduler_path = Path(root) / "scheduler" / "scheduler_config.json"
+    if scheduler_path.is_file():
+        scheduler = _json(scheduler_path)
+    else:
+        logger.warning_once(
+            "Cosmos3 checkpoint %s has no scheduler/scheduler_config.json; "
+            "T2V denoising falls back to the in-code UniPC transcription.",
+            root,
+        )
+        scheduler = None
     return PretrainedConfig(
         transformer=transformer,
         vae=_json(Path(root) / "vae/config.json"),
-        scheduler=_json(scheduler_path) if scheduler_path.is_file() else None,
+        scheduler=scheduler,
         generation_marker_ids=[eos, tokenizer.convert_tokens_to_ids("<|vision_start|>")],
         module_dtypes=_manifest(root)[1],
     )

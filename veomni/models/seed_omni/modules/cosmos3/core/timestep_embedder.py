@@ -45,13 +45,19 @@ class TimestepEmbedder(nn.Module):
             "_timestep_frequencies", _build_frequencies(frequency_embedding_size, 10000), persistent=False
         )
 
+    def _rebuild_frequencies(self) -> None:
+        """Replace the fp32 table. ``from_pretrained`` installs an uninitialized copy and skips ``_apply``."""
+        frequencies = self._timestep_frequencies
+        if frequencies.device.type == "meta":
+            return
+        self._timestep_frequencies = _build_frequencies(
+            self.frequency_embedding_size, 10000, device=frequencies.device
+        )
+
     def _apply(self, fn, recurse: bool = True) -> nn.Module:
         """Rebuild fp32 frequencies instead of widening rounded or uninitialized values."""
         module = super()._apply(fn, recurse=recurse)
-        if self._timestep_frequencies.device.type != "meta":
-            self._timestep_frequencies = _build_frequencies(
-                self.frequency_embedding_size, 10000, device=self._timestep_frequencies.device
-            )
+        self._rebuild_frequencies()
         return module
 
     def reset_parameters(self) -> None:

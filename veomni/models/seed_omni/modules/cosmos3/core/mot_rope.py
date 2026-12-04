@@ -144,12 +144,17 @@ class MotRope(nn.Module):
         steps = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim
         return 1.0 / (self.rope_theta**steps)
 
+    def _rebuild_inv_freq(self) -> None:
+        """Replace the fp32 table. ``from_pretrained`` installs an uninitialized copy and skips ``_apply``."""
+        inv_freq = self.inv_freq
+        if inv_freq.device.type == "meta":
+            return
+        self.inv_freq = self._build_inv_freq(inv_freq.device)
+
     def _apply(self, fn, recurse: bool = True) -> nn.Module:
         """Rebuild the fp32 table after a dtype or device cast, including ``to_empty``."""
         module = super()._apply(fn, recurse=recurse)
-        if self.inv_freq.device.type == "meta":
-            return module
-        self.inv_freq = self._build_inv_freq(self.inv_freq.device)
+        self._rebuild_inv_freq()
         return module
 
     def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:

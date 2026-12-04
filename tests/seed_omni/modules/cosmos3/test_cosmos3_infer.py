@@ -12,7 +12,8 @@ import yaml
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.launch_utils import spawn_with_rendezvous
-from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
+from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
+from veomni.data.seed_omni.utils.video import save_video
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.seed_omni.accelerated.utils.executor import execute_generation_node
 from veomni.models.seed_omni.configuration_omni import OmniConfig
@@ -322,11 +323,20 @@ def test_t2v_generation_refuses_sequence_parallelism():
     spawn_with_rendezvous(_generation_sp_worker, nprocs=2)
 
 
-def test_decode_generated_preserves_frame_rate(monkeypatch):
+def test_decode_records_a_whole_number_rate_and_the_writer_rejects_a_fraction(monkeypatch, tmp_path):
     vae = Cosmos3Vae.__new__(Cosmos3Vae)
     frames = torch.zeros(5, 3, 4, 4, dtype=torch.uint8)
     monkeypatch.setattr(vae, "_pixels_from_latent", lambda latent: frames)
-    result = vae.decode_generated(generated_latent=torch.zeros(1), video_fps=29.97)
+    result = vae.decode_generated(generated_latent=torch.zeros(1), video_fps=24)
     metadata = result["generated"]["meta"][VIDEO_METADATA_KEY]
-    assert metadata.fps == pytest.approx(29.97)
-    assert metadata.duration == pytest.approx(5 / 29.97)
+    assert metadata.fps == 24
+    assert metadata.duration == pytest.approx(5 / 24)
+    # ``_begin_denoise`` already rejects 29.97. A caller that reaches the writer
+    # with that rate still fails here, before a file is created.
+    with pytest.raises(ValueError, match="truncated to 29"):
+        save_video(
+            str(tmp_path / "generated_video_0.mp4"),
+            frames,
+            {VIDEO_METADATA_KEY: VideoMetadata(total_num_frames=5, fps=29.97)},
+        )
+    assert not list(tmp_path.iterdir())

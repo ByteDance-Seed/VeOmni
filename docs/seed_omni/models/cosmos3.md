@@ -241,8 +241,10 @@ The connector rejects a fractional `fps` before denoising. The shared video
 writer requires the same whole-number rate and rejects a fractional one rather
 than silently truncating it. RoPE
 inverse frequencies and sinusoidal timestep frequencies stay FP32 across model
-casts and materialization. A RoPE buffer left on another device is rebuilt and
-written back on the next forward.
+casts and materialization. Split-checkpoint loading rebuilds both tables in
+`_init_weights`, because Transformers replaces non-persistent buffers without
+calling `_apply`. A RoPE buffer left on another device is rebuilt and written
+back on the next forward.
 
 The CPU tests under `tests/seed_omni/modules/cosmos3/` cover the T2V FSM, CFG,
 latent shapes, VAE denormalization, direct checkpoint loading, and frequency
