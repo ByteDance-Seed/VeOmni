@@ -349,7 +349,7 @@ class TrainingMixin(TrainingModuleMixin):
     @post_forward("encode", "online_process")
     def encode_post(self, latents: torch.Tensor | list[torch.Tensor]) -> dict[str, Any]:
         """Gather SP posterior shards, sample scaled latents after gather, and write latents onto conversation items."""
-        if get_parallel_state().sp_size > 1 and self._sp_encode_count is not None:
+        if self._sp_encode_count is not None and get_parallel_state().sp_size > 1:
             if isinstance(latents, list):
                 gathered_cache = self._gather_encode_output_list(latents)
                 latents = self._sample_posteriors_list(gathered_cache)
@@ -614,7 +614,7 @@ class BagelVAE(BagelVAEOfflineMixin, TrainingMixin, MeterMixin, BaseMixin, Infer
         every rank's shard: sampling per rank would draw different noise on each
         and the shards would no longer line up.
         """
-        if get_parallel_state().sp_size > 1 and self._sp_encode_count is not None:
+        if self._sp_encode_count is not None and get_parallel_state().sp_size > 1:
             return {
                 "latents": self.offline_encode(pixel_values=pixel_values, align_passes=align_passes, **kwargs)[
                     "encoded_cache"

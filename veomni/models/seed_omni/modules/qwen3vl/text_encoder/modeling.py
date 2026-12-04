@@ -152,7 +152,7 @@ class Qwen3VLTextEncoder(TextEncoder):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        return self.decode(hidden_states=hidden_states, shift_labels=shift_labels)
+        return self.decode(hidden_states=hidden_states, shift_labels=shift_labels, return_logits=False)
 
     @post_forward("pack_decode")
     def pack_decode_post(

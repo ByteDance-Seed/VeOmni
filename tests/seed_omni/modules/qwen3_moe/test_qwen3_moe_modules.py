@@ -723,3 +723,83 @@ def test_qwen3_moe_runtime_freeze_step_leaves_nothing_trainable():
     VeOmniModelRuntime._freeze_model_module(SimpleNamespace(model=moe, _setup_lora=lambda: None))
 
     assert not any(p.requires_grad for p in moe.language_model.parameters())
+
+
+def _qwen3_moe_sp2_router_loss_worker(rank: int, rendezvous: str, out_file: str) -> None:
+    import torch.distributed as dist
+
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", world_size=2, rank=rank)
+    try:
+        _init_parallel_state(dp_size=1, dp_shard_size=1, ulysses_size=2, dp_mode="ddp", device_type="cpu")
+
+        torch.manual_seed(1234)
+        text_cfg = {**_tiny_qwen3_moe_cfg(), "output_router_logits": True, "router_aux_loss_coef": 0.1}
+        Moe = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
+        MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
+        moe = Moe(MoeConfig(text_config=text_cfg, ops_implementation=make_eager_ops_config())).train()
+
+        # Uneven token count (5 tokens) with sp_size=2 forces SP padding to 6.
+        torch.manual_seed(5678)
+        embeds = torch.randn(5, text_cfg["hidden_size"], requires_grad=True)
+        conv = [[ConversationItem(type="text", value=embeds, role="user")]]
+
+        inputs = moe.pre_forward("forward", conversation_list=conv)
+        outputs = moe(**inputs)
+        post = moe.post_forward("forward", **outputs)
+        aux_loss = post["_loss"]
+        aux_loss.backward()
+
+        # Simulate DDP/FSDP2 gradient averaging over the 2 SP ranks.
+        avg_grads: dict[str, torch.Tensor] = {}
+        for name, param in moe.named_parameters():
+            grad = param.grad.detach().clone() if param.grad is not None else torch.zeros_like(param)
+            dist.all_reduce(grad, op=dist.ReduceOp.AVG)
+            avg_grads[name] = grad
+
+        if rank == 0:
+            torch.save({"loss": aux_loss.detach().clone(), "grads": avg_grads}, out_file)
+    finally:
+        clear_parallel_state()
+        dist.destroy_process_group()
+
+
+def test_qwen3_moe_router_aux_loss_sp2_matches_sp1_with_uneven_tokens(tmp_path):
+    """SP=2 router auxiliary loss and averaged parameter gradients match SP=1 on uneven token counts."""
+    import torch.multiprocessing as mp
+
+    # SP=1 reference
+    torch.manual_seed(1234)
+    text_cfg = {**_tiny_qwen3_moe_cfg(), "output_router_logits": True, "router_aux_loss_coef": 0.1}
+    Moe = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
+    ref_moe = Moe(MoeConfig(text_config=text_cfg, ops_implementation=make_eager_ops_config())).train()
+
+    torch.manual_seed(5678)
+    ref_embeds = torch.randn(5, text_cfg["hidden_size"], requires_grad=True)
+    ref_conv = [[ConversationItem(type="text", value=ref_embeds, role="user")]]
+    ref_inputs = ref_moe.pre_forward("forward", conversation_list=ref_conv)
+    ref_outputs = ref_moe(**ref_inputs)
+    ref_post = ref_moe.post_forward("forward", **ref_outputs)
+    ref_loss = ref_post["_loss"]
+    ref_loss.backward()
+
+    out_file = str(tmp_path / "sp2_router_out.pt")
+    mp.spawn(
+        _qwen3_moe_sp2_router_loss_worker,
+        args=(str(tmp_path / "rendezvous"), out_file),
+        nprocs=2,
+        join=True,
+    )
+    sp2 = torch.load(out_file, weights_only=True)
+
+    torch.testing.assert_close(sp2["loss"], ref_loss.detach(), rtol=1e-5, atol=1e-5)
+    gate_checked = 0
+    for name, param in ref_moe.named_parameters():
+        ref_grad = param.grad.detach() if param.grad is not None else torch.zeros_like(param)
+        torch.testing.assert_close(sp2["grads"][name], ref_grad, rtol=1e-5, atol=1e-5, msg=f"grad mismatch on {name}")
+        if "mlp.gate" in name:
+            assert ref_grad.abs().sum().item() > 0.0
+            gate_checked += 1
+    assert gate_checked > 0

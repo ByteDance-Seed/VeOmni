@@ -372,7 +372,7 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         # ``reduce_sequence_parallel_loss``), so each rank scoring only its OWN span
         # yields the identical global loss + gradient regardless of the DP/SP split.
         # Skipping the gather-concat keeps peak logits at this rank's own span.
-        return {"hidden_states": hidden_states, "shift_labels": shift_labels, "drop_unsupervised_rows": True}
+        return {"hidden_states": hidden_states, "shift_labels": shift_labels, "return_logits": False}
 
     @post_forward("decode")
     def decode_post(
@@ -560,19 +560,20 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         hidden_states: Optional[torch.Tensor] = None,
         labels: torch.LongTensor | None = None,
         shift_labels: torch.LongTensor | None = None,
-        drop_unsupervised_rows: bool | None = None,
+        return_logits: bool = True,
         **kwargs: Any,
     ) -> dict:
         """FSDP2/SP-safe LM-head loss + optional logits.
 
-        (a) The loss goes through the ops-selected cross-entropy backend rather
-        than a bare ``F.cross_entropy``, so an untied bias-free head gets the
-        fused linear+CE kernel (Liger / chunk_loss) and never materializes the
-        ``[T, V]`` logits. Passing ``logits=None`` + ``hidden_states`` + ``weights``
-        is what opts into that contract; a tied or biased head cannot (the fused
-        kernels take a weight tensor only, no bias, and the tied weight is only
-        reachable through ``embed_tokens.project``), so it keeps an explicit
-        projection and eager CE.
+        (a) When ``return_logits=False`` (set by training-graph hooks such as
+        :meth:`decode_pre`, whose post-hook discards logits), an untied
+        bias-free head delegates to the ops-selected cross-entropy backend
+        (``logits=None`` + ``hidden_states`` + ``weights``) so fused kernels
+        (Liger / chunk_loss) never materialize ``[T, V]`` logits, and
+        ``IGNORE_INDEX`` rows are dropped before the linear so packed image
+        placeholders do not pay an ``lm_head`` matmul. Standalone callers keep
+        the default ``return_logits=True`` and always receive full
+        token-aligned logits for both tied and untied heads.
 
         (b) ``loss_reduction_group=fsdp_group`` token-weights the loss mean across
         the whole ``dp_sp`` mesh — required once SP is enabled, since each rank only
@@ -587,19 +588,9 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         to clamp it (Liger divides by ``n_non_ignore``, chunk_loss recounts the
         labels), so such a span is routed to the eager branch and given an explicit
         denominator instead of dividing 0 by 0.
-
-        (d) On pre-shifted training calls (``shift_labels`` provided or
-        ``drop_unsupervised_rows=True``), ``IGNORE_INDEX`` rows are dropped
-        before the linear. Liger fused linear+CE still GEMMs every remaining row
-        (ignore only zeros the reduction), so packed image placeholders would
-        otherwise pay a full ``lm_head`` matmul. Standalone ``labels=...`` calls
-        default to keeping all rows so returned logits stay aligned with every
-        input token position.
         """
         loss: torch.Tensor | None = None
         logits: torch.Tensor | None = None
-        if drop_unsupervised_rows is None:
-            drop_unsupervised_rows = shift_labels is not None
         if shift_labels is None and labels is not None:
             # Causal shift before counting or filtering rows: position ``t``
             # predicts ``labels[t + 1]``, so filtering on unshifted ``labels``
@@ -617,11 +608,20 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
         fsdp_group = ps.fsdp_group
         num_supervised_tokens = (target_labels != IGNORE_INDEX).sum()
 
-        if num_supervised_tokens > 0:
-            if drop_unsupervised_rows:
-                hidden_states, labels, shift_labels, target_labels = self._drop_unsupervised_decode_rows(
-                    hidden_states, labels, shift_labels, target_labels
-                )
+        if return_logits:
+            logits = self._project(hidden_states)
+            loss, _, _ = ForCausalLMLoss(
+                logits=logits,
+                labels=target_labels,
+                shift_labels=shift_labels,
+                vocab_size=self.config.vocab_size,
+                num_items_in_batch=num_supervised_tokens.clamp(min=1),
+                loss_reduction_group=fsdp_group,
+            )
+        elif num_supervised_tokens > 0:
+            hidden_states, labels, shift_labels, target_labels = self._drop_unsupervised_decode_rows(
+                hidden_states, labels, shift_labels, target_labels
+            )
             if self.lm_head is not None and self.lm_head.bias is None:
                 loss, logits, _ = self.loss_function(
                     logits=None,
@@ -643,30 +643,19 @@ class TextEncoder(InferenceMixin, BaseMixin, TrainingModuleMixin, MetricMeterMix
                     loss_reduction_group=fsdp_group,
                 )
         else:
-            if drop_unsupervised_rows:
-                # Project a single masked anchor row so FSDP2 / ShardedEmbedding
-                # collectives still fire without materializing full [T, V] logits.
-                anchor_hidden = hidden_states.reshape(-1, hidden_states.size(-1))[:1]
-                anchor_labels = target_labels.reshape(-1)[:1]
-                logits = self._project(anchor_hidden)
-                loss, _, _ = ForCausalLMLoss(
-                    logits=logits,
-                    labels=anchor_labels,
-                    shift_labels=anchor_labels,
-                    vocab_size=self.config.vocab_size,
-                    num_items_in_batch=num_supervised_tokens.clamp(min=1),
-                    loss_reduction_group=fsdp_group,
-                )
-            else:
-                logits = self._project(hidden_states)
-                loss, _, _ = ForCausalLMLoss(
-                    logits=logits,
-                    labels=target_labels,
-                    shift_labels=shift_labels,
-                    vocab_size=self.config.vocab_size,
-                    num_items_in_batch=num_supervised_tokens.clamp(min=1),
-                    loss_reduction_group=fsdp_group,
-                )
+            # Project a single masked anchor row so FSDP2 / ShardedEmbedding
+            # collectives still fire without materializing full [T, V] logits.
+            anchor_hidden = hidden_states.reshape(-1, hidden_states.size(-1))[:1]
+            anchor_labels = target_labels.reshape(-1)[:1]
+            logits = self._project(anchor_hidden)
+            loss, _, _ = ForCausalLMLoss(
+                logits=logits,
+                labels=anchor_labels,
+                shift_labels=anchor_labels,
+                vocab_size=self.config.vocab_size,
+                num_items_in_batch=num_supervised_tokens.clamp(min=1),
+                loss_reduction_group=fsdp_group,
+            )
 
         out: dict[str, Any] = {
             "loss": loss,

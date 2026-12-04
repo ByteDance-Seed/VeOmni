@@ -243,7 +243,7 @@ def test_text_encoder_decode_dispatches_pre_shifted_loss(monkeypatch):
     te.loss_function = fake_loss_function
     hidden_states = torch.randn(5, 16)
     shift_labels = torch.tensor([1, 2, -100, 3, -100])
-    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels)
+    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels, return_logits=False)
 
     assert out["loss"].dim() == 0
     assert out["logits"] is None
@@ -268,7 +268,7 @@ def test_text_encoder_tied_head_uses_explicit_eager_loss(monkeypatch):
     te.loss_function = unexpected_loss_function
     hidden_states = torch.randn(5, 16)
     shift_labels = torch.tensor([1, 2, -100, 3, -100])
-    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels)
+    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels, return_logits=False)
 
     assert torch.isfinite(out["loss"])
     assert out["logits"].shape == (3, 64)
@@ -285,7 +285,7 @@ def test_text_encoder_decode_all_masked_span_scores_zero(monkeypatch):
         raise AssertionError("an all-masked span must not enter the fused loss (0/0)")
 
     te.loss_function = unexpected_loss_function
-    out = te.decode(hidden_states=torch.randn(5, 16), shift_labels=torch.full((5,), -100))
+    out = te.decode(hidden_states=torch.randn(5, 16), shift_labels=torch.full((5,), -100), return_logits=False)
 
     assert float(out["loss"].detach()) == 0.0
     assert out["loss"].requires_grad
@@ -425,12 +425,15 @@ def test_text_encoder_logits_only_decode_skips_parallel_state(monkeypatch):
     assert out["logits"].shape == (1, 3, 32)
 
 
-def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatch):
-    """Standalone decode(hidden_states, labels=...) keeps token-aligned logits for all positions."""
+@pytest.mark.parametrize("tie_word_embeddings", [True, False])
+@pytest.mark.parametrize("label_key", ["labels", "shift_labels"])
+def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatch, tie_word_embeddings, label_key):
+    """Standalone labeled decode preserves token-aligned logits for both tied and untied heads."""
     _patch_local_loss_reducer(monkeypatch)
     TextEncoder = _model_cls("text_encoder")
     TextEncoderCfg = _config_cls("text_encoder")
-    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=True))
-    out = te.decode(hidden_states=torch.randn(1, 3, 16), labels=torch.tensor([[-100, 2, -100]]))
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=tie_word_embeddings))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16), **{label_key: torch.tensor([[-100, 2, -100]])})
     assert torch.isfinite(out["loss"])
+    assert out["logits"] is not None
     assert out["logits"].shape == (1, 3, 32)

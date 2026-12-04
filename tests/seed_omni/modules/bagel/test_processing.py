@@ -316,3 +316,29 @@ def test_bagel_vae_batched_offline_encode_roundtrip_into_online_process() -> Non
     assert cache.shape == (2, 4, 4, 4)
     latents = vae.online_process(encoded_cache=cache)["latents"]
     assert latents.shape == (2, 2, 4, 4)
+
+
+def test_bagel_vae_standalone_encode_skips_parallel_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone ``BagelVAE.encode`` does not call ``get_parallel_state()`` when graph SP state is absent."""
+    import veomni.models.seed_omni.modules.bagel.vae.modeling as vae_mod
+
+    vae = model_cls("bagel_vae")(
+        config_cls("bagel_vae")(
+            z_channels=2,
+            ch=32,
+            ch_mult=[1, 1],
+            num_res_blocks=1,
+            downsample=2,
+            in_channels=3,
+            out_ch=3,
+        )
+    ).eval()
+
+    def _boom():
+        raise AssertionError("standalone BagelVAE.encode must not consult get_parallel_state()")
+
+    monkeypatch.setattr(vae_mod, "get_parallel_state", _boom)
+    out_tensor = vae.encode(pixel_values=torch.randn(1, 3, 8, 8))["latents"]
+    assert out_tensor.shape == (1, 2, 4, 4)
+    out_list = vae.encode(pixel_values=[torch.randn(3, 8, 8)])["latents"]
+    assert len(out_list) == 1 and out_list[0].shape == (2, 4, 4)
