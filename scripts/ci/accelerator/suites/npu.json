@@ -515,5 +515,16 @@
       "-x",
       "tests/optim/test_muon_offload.py"
     ]
+  },
+  {
+    "name": "muon-offload-device-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload_device.py"
+    ]
   }
 ]

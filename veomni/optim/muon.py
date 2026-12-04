@@ -1088,14 +1088,17 @@ class DistributedMuon(HostStateMixin, Optimizer):
         lr: float,
         weight_decay: float,
         adjust_lr_fn: Optional[str],
+        release_state: bool,
     ) -> None:
-        """Flush one all-to-all bucket, then release its parameters' state.
+        """Flush one all-to-all bucket, then release its parameters' state when held.
 
         The local flush clears ``entries``, so the parameters are captured
-        first. Releasing after the collective matters: with ``nesterov=False`` the
-        bucketed ``update`` is the momentum buffer itself.
+        first. Only ``nesterov=False`` holds the momentum buffer until flush
+        (its bucketed ``update`` aliases the momentum buffer itself); with
+        ``nesterov=True`` the buffer was already queued for swap-out right
+        after ``grad.lerp(buf, momentum)``.
         """
-        params = [p for p, _update in entries] if self.state_offload else ()
+        params = [p for p, _update in entries] if release_state else ()
         self._flush_fsdp_all2all_chunk(
             entries,
             mesh,
@@ -1145,6 +1148,12 @@ class DistributedMuon(HostStateMixin, Optimizer):
             a2a_buckets: Dict[Tuple[Any, torch.dtype], List[Tuple[Tensor, Tensor]]] = {}
 
             active = [p for p in group["params"] if p.grad is not None]
+            for p in active:
+                if torch.is_complex(p):
+                    raise RuntimeError("DistributedMuon does not support complex parameters")
+                if p.grad.is_sparse:
+                    raise RuntimeError("DistributedMuon does not support sparse gradients")
+
             batches: Iterable[List[Tensor]]
             if self.state_offload:
                 # A parameter frozen at construction has no host state yet
@@ -1158,19 +1167,23 @@ class DistributedMuon(HostStateMixin, Optimizer):
             else:
                 batches = (active,)
 
+            release_on_flush = self.state_offload and not nesterov
             for batch in batches:
                 for p in batch:
-                    if torch.is_complex(p):
-                        raise RuntimeError("DistributedMuon does not support complex parameters")
-                    if p.grad.is_sparse:
-                        raise RuntimeError("DistributedMuon does not support sparse gradients")
-
                     grad = p.grad
 
                     if self.state_offload:
                         buf = self._acquire_momentum(p)
                         buf.lerp_(grad, 1 - momentum)
-                        update = grad.lerp(buf, momentum) if nesterov else buf
+                        if nesterov:
+                            update = grad.lerp(buf, momentum)
+                            # ``grad.lerp`` produces a fresh tensor, so ``buf`` is
+                            # never read again in this step: queue D2H now so it
+                            # overlaps orthogonalization / all-to-all and frees at
+                            # the batch boundary even for pending buckets.
+                            self._release_momentum(p)
+                        else:
+                            update = buf
                     else:
                         state = self.state[p]
                         if "momentum_buffer" not in state:
@@ -1197,6 +1210,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                                 lr=lr,
                                 weight_decay=weight_decay,
                                 adjust_lr_fn=adjust_lr_fn,
+                                release_state=release_on_flush,
                             )
                     else:
                         ortho = self._compute_ortho(update, kind, **ns_kwargs)
@@ -1211,9 +1225,9 @@ class DistributedMuon(HostStateMixin, Optimizer):
                             head_blocks=head_blocks,
                         )
                         del ortho
-                        if self.state_offload:
-                            # Only this path's state is free here: a bucketed param
-                            # keeps ``update`` alive until the bucket flushes.
+                        if release_on_flush:
+                            # ``nesterov=False`` aliases ``buf`` as ``update``, so
+                            # its state can only be released after orthogonalization.
                             self._release_momentum(p)
                 if self.state_offload:
                     self._release_pending_storages()
@@ -1226,6 +1240,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                     lr=lr,
                     weight_decay=weight_decay,
                     adjust_lr_fn=adjust_lr_fn,
+                    release_state=release_on_flush,
                 )
             if self.state_offload:
                 # Every bucket has flushed by now, so the group's state can be

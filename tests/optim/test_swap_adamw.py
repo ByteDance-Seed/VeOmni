@@ -784,13 +784,42 @@ def test_could_not_fit_advice_names_the_fraction_that_would_fit(cpu_mesh, monkey
 
     # Free memory can hold the state: point at the fraction that would fit.
     monkeypatch.setattr(opt, "_device_free_bytes", lambda: opt._param_bytes[param] * 2)
-    with pytest.raises(RuntimeError, match=r"to at least 0\.5\d?\.$"):
+    with pytest.raises(RuntimeError, match=r"to at least 0\.50\.$"):
         opt.step()
+
+    # Rounding upward matters: 192 / 382 = 0.5026..., where 0.50 would budget
+    # only 191 and reject the parameter a second time, so recommend 0.51.
+    free = (opt._param_bytes[param] * 382) // 192
+    monkeypatch.setattr(opt, "_device_free_bytes", lambda: free)
+    with pytest.raises(RuntimeError, match=r"to at least 0\.51\.$"):
+        opt.step()
+    assert int(free * 0.51) >= opt._param_bytes[param]
 
     # Free memory cannot hold it at any fraction: say the state has to shrink.
     monkeypatch.setattr(opt, "_device_free_bytes", lambda: opt._param_bytes[param] // 4)
     with pytest.raises(RuntimeError, match="Even a fraction of 1.0 does not fit"):
         opt.step()
+
+
+def test_load_state_dict_resets_omitted_host_keys_and_detaches(cpu_mesh):
+    # A partial state entry (missing one moment key) must zero the omitted key
+    # instead of keeping stale pre-load history, and tensors with requires_grad
+    # must copy cleanly.
+    param = _swap_param(torch.randn(4, 3), cpu_mesh)
+    opt = SwapAdamW([param], lr=1e-2, pin_memory=False)
+    param.grad = _partition(torch.randn(4, 3), cpu_mesh)
+    opt.step()
+    assert opt._host_states[param]["exp_avg_sq"].abs().sum().item() > 0.0
+
+    partial = opt.state_dict()
+    partial["state"][0] = {
+        "step": torch.tensor(5.0),
+        "exp_avg": torch.ones(4, 3, requires_grad=True),
+    }
+    opt.load_state_dict(partial)
+    torch.testing.assert_close(opt._host_states[param]["exp_avg"], torch.ones(4, 3))
+    torch.testing.assert_close(opt._host_states[param]["exp_avg_sq"], torch.zeros(4, 3))
+    assert int(opt.state[param]["step"]) == 5
 
 
 def test_unknown_free_memory_warns_that_the_bound_is_gone(cpu_mesh, monkeypatch):
