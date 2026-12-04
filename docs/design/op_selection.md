@@ -923,6 +923,7 @@ raise during config validation or op binding.
 | `qat` | TileLang blockwise FP8/FP4 fake quantization over the Triton group-gemm | GPU, SM90+ (needs `tilelang`) | Yes |
 | `deepgemm` | DeepGEMM FP8 forward/dgrad/wgrad | NVIDIA Hopper SM90 / Blackwell SM100 | Yes |
 | `fused_npu` | NPU group-gemm | Ascend NPU | Yes |
+| `fused_hyper_megamoe` | Hyper MegaMoE | Ascend NPU | Required for multi-device training |
 | `fused_mlu` | Apex grouped-GEMM | Cambricon MLU | Yes |
 
 The table above lists the **`standard`** variant's rows, which serve every MoE model in
@@ -983,6 +984,25 @@ without the Ascend Triton backend uses the eager clamp, SiLU, and multiply train
 path instead. VeOmni's product-based Ascend images install and verify
 `triton-ascend`; other environments can install a release compatible with their
 CANN and `torch_npu` stack to enable the fused activation.
+
+#### Hyper MegaMoE
+
+Install a prebuilt [HyperMulticore wheel](https://github.com/mindspore-ai/hyper-multicore/blob/master/docs/build.md)
+that matches Python, CPU architecture, Torch, torch-npu, and CANN. After preparing
+the runtime dependencies, run these commands in the training environment.
+
+```bash
+source /path/to/cann/set_env.sh
+python -m pip install --no-deps /path/to/hyper_multicore.whl
+source "$(command -v hyper_multicore_set_env.bash)"
+```
+
+Set `model.ops_implementation.moe_implementation: fused_hyper_megamoe` in the
+training YAML. This backend supports BF16 SwiGLU experts with merged gate/up
+weights and no clamping. Multi-device training requires EP > 1.
+
+CI covers the adapter with a mocked executor on CPU. Native NPU kernels and
+distributed EP numerics are outside this CI coverage.
 
 ### Key files
 
