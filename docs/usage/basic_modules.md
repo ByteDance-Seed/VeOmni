@@ -425,11 +425,12 @@ model = build_parallelize_model(
 
 ### Optimizer and LR Scheduler
 
-`build_optimizer` supports three optimizer types via `model.optimizer.type`:
+`build_optimizer` supports four optimizer types via `model.optimizer.type`:
 
 | Type | Description |
 |------|-------------|
 | `adamw` (default) | Standard `torch.optim.AdamW`. |
+| `adafactor` | `DistributedAdafactor`: Hugging Face Adafactor whose factored row/column statistics keep their FSDP2 DTensor placement. Fixed `lr` (no relative step), `beta1=None`, `decay_rate=-0.8`, `clip_threshold=1.0`; `betas` and `eps` are ignored. Works with FSDP2 and FSDP2 + ExtraParallel (incompatible with `fsdp_mode: hyper_fsdp2`, `fsdp_config.offload: true`, and `state_offload: cpu`). For 2D non-persistent ExtraParallel parameters whose stripped ExtraParallel shard dimension is in the last two dims, Adafactor falls back to unfactored `exp_avg_sq` to preserve EP/DCP placement consistency (resuming between `para_size=1` and `para_size>1` resets state on those 2D parameters). |
 | `anyprecision_adamw` | Mixed-precision AdamW (Llama-recipes' AnyPrecisionAdamW). |
 | `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases, norms, and 2D matrices that route, mix or gate rather than transform features (MoE router gates, mHC stream mixing, the DSA indexer's `weights_proj`, compressor `gate_proj`) — see `_DEFAULT_ADAMW_NAME_PATTERNS` in `veomni/optim/muon.py`. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
 
