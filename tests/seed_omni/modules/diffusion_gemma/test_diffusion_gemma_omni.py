@@ -190,7 +190,7 @@ def test_diffusion_gemma_hf_layout_direct_load_and_export_roundtrip(
 
     ckpt, orig_sd = _save_tiny_dg_hf(tmp_path, with_vision=with_vision)
     monkeypatch.setattr(
-        "veomni.models.seed_omni.modules.diffusion_gemma.hf_layout._load_tokenizer",
+        "veomni.models.seed_omni.modules.diffusion_gemma.hf_layout._load_text_encoder_assets",
         lambda model_path: {},
     )
 
