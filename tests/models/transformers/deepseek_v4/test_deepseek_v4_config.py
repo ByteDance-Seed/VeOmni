@@ -22,10 +22,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from scripts.ci.accelerator.launch_plan import LaunchSpec
-from tests.models.compare import eager_ops_config
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config as UpstreamConfig
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.models.compare import eager_ops_config
 from veomni.models.transformers.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from veomni.ops import OpsSelection, SiteOverride
 
