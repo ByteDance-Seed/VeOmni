@@ -89,6 +89,50 @@ Known limitations:
   semantics are validated without materializing the 95 GiB table. A real
   multi-node load-and-train smoke run remains the final deployment gate.
 
+## Serving-matched K/V rounding
+
+vLLM's [Qwen4-35B-A3B recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+describes the released checkpoint as quantization-aware trained for a native
+NVFP4 KV cache, and serves it with `--kv-cache-dtype nvfp4` and
+`--attention-config.indexer_kv_dtype fp8`. Setting
+`ops_implementation.kv_round_implementation` to `eager` or `triton` makes
+training see the same stored values:
+
+- QSA keys and values, after RoPE, round through `kv_round/fp4` with 16-wide
+  groups and E4M3 scales. For BF16 inputs this is bit-identical to vLLM's QSA
+  NVFP4 store, including its tie handling
+  (`tests/models/test_qwen4_exp_kv_round.py`).
+- The indexer's query (after RoPE) and its pooled compressed keys round through
+  `kv_round/plain_e4m3`, a scale-free E4M3 cast that matches the FP8 indexer
+  cache.
+
+Both use a straight-through backward. The default `none` keeps BF16 K/V.
+
+Checked so far: `fp4` on CPU against a torch restatement of vLLM's store, and
+its eager and Triton rows on an HGX B300 and an RTX PRO 6000D against vLLM's
+`qsa_store_nvfp4_cache` kernel (41,943,040 random BF16 values, no mismatch).
+`plain_e4m3` has not been compared with vLLM's indexer cache on a GPU.
+
+Serving preconditions:
+
+- NVFP4 QSA K/V needs vLLM main from commit `937ab383` (#71659) or later.
+  v0.34.0 accepts only a BF16 or FP8-e4m3 QSA K/V cache.
+- On NVIDIA GPUs, that code requires `head_dim=256` and compute capability 8.9,
+  9.x or 10.x for QSA NVFP4.
+- vLLM's indexer cache defaults to BF16, while `kv_round_implementation` rounds
+  both sites. Either serve with `--attention-config.indexer_kv_dtype fp8`, or
+  turn the indexer rounding off:
+
+  ```yaml
+  model:
+    ops_implementation:
+      kv_round_implementation:
+        name: triton
+        overrides:
+          - site: '.*\.qsa_indexer'
+            name: none
+  ```
+
 ## Compact QSA indexing on Ascend
 
 The indexer uses INT8 for NPU visibility gathers (the resulting mask is still

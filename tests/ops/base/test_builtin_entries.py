@@ -210,6 +210,10 @@ _BUILTIN_ENTRIES = (
     # NVIDIA-only: ``triton_fp4_roundtrip`` hands every ROCm input to the eager row,
     # so advertising ROCm would select a backend that never runs.
     ("kv_round", "fp4", "triton", "cuda", _GPU_NVIDIA_SM89, ("triton",)),
+    ("kv_round", "plain_e4m3", "none", "any", _ANY, ()),
+    ("kv_round", "plain_e4m3", "eager", "any", _ANY, ()),
+    # The GPU row is the eager cast: torch's ``.to(float8_e4m3fn)`` is already one fused kernel.
+    ("kv_round", "plain_e4m3", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ()),
     ("layer_norm", "standard", "eager", "any", _ANY, ()),
     ("layer_norm", "standard", "apex", "cuda", _GPU, ("fused_layer_norm_cuda",)),
     ("linear", "standard", "eager", "any", _ANY, ()),
@@ -346,6 +350,7 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("kv_round", "standard", "triton", "cuda"),
     ("kv_round", "deepseek_v4", "triton", "cuda"),
     ("kv_round", "fp4", "triton", "cuda"),
+    ("kv_round", "plain_e4m3", "triton", "cuda"),
 }
 
 
