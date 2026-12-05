@@ -329,6 +329,30 @@ def test_lora_rejection_leaves_no_hooks_on_the_model():
 
 
 @pytest.mark.launch_plan(provider=_CI_CPU)
+def test_callback_disables_cleanly_when_runtime_has_no_model():
+    """Composed runtimes without a wrapped model (e.g. DiT offline_embedding) disable the updater cleanly."""
+    from veomni.models.model_runtime import VeOmniModelRuntime
+    from veomni.trainer.callbacks.trace_callback import ExpertBiasCallback
+
+    runtime = object.__new__(VeOmniModelRuntime)
+    runtime.model = None
+    args = SimpleNamespace(
+        train=SimpleNamespace(moe_router_bias_update_rate=0.1),
+        model=SimpleNamespace(lora_config=None),
+    )
+    callback = ExpertBiasCallback(SimpleNamespace(args=args, model=runtime))
+    assert callback.updater is not None
+
+    callback.on_train_begin(None)
+    assert callback.updater is None
+
+    # Also verify None trainer.model disables cleanly.
+    callback_none = ExpertBiasCallback(SimpleNamespace(args=args, model=None))
+    callback_none.on_train_begin(None)
+    assert callback_none.updater is None
+
+
+@pytest.mark.launch_plan(provider=_CI_CPU)
 @pytest.mark.parametrize(
     "torch_dtype, accepted",
     [("float32", True), ("bfloat16", False), ("float16", False)],

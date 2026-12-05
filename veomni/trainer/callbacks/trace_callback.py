@@ -63,9 +63,19 @@ class ExpertBiasCallback(Callback):
         if self.updater is None:
             return
 
+        target_model = self.trainer.model
+        if target_model is None or not hasattr(target_model, "modules"):
+            logger.warning_rank0(
+                "moe_router_bias_update_rate > 0 but the trainer runtime has no model; "
+                "disabling the auxiliary-loss-free router bias update."
+            )
+            self.updater.disable()
+            self.updater = None
+            return
+
         from ...utils.expert_bias import ensure_lora_can_carry_the_bias, find_bias_routers
 
-        routers = find_bias_routers(self.trainer.model)
+        routers = find_bias_routers(target_model)
         if not routers:
             logger.warning_rank0(
                 "moe_router_bias_update_rate > 0 but no router carrying "
@@ -81,7 +91,7 @@ class ExpertBiasCallback(Callback):
         # the pair is rejected here rather than at config time, where a dense
         # model would be rejected for a knob that does not apply to it.
         ensure_lora_can_carry_the_bias(self.trainer.args.model.lora_config, len(routers))
-        attached = self.updater.attach(self.trainer.model)
+        attached = self.updater.attach(target_model)
         logger.info_rank0(f"Expert bias update: attached to {attached} router module(s).")
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
