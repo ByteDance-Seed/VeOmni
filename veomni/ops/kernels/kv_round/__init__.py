@@ -20,6 +20,8 @@ implementation is the backend that performs it.
 
 * ``standard`` is model-agnostic: the caller passes ``block_size`` and, if it
   wants to stop partway through the last dimension, ``quant_features``.
+* ``plain_e4m3`` is a bare cast to E4M3 with no scale, the layout vLLM's Qwen4-Exp
+  QSA indexer stores its RMSNormed query and compressed key in.
 * ``deepseek_v4`` fixes DeepSeek-V4's two geometries in one place: 64-wide FP8
   groups over the NoPE channels of a KV entry, and 128-wide groups over a whole
   indexer head. A caller selects which by passing ``rope_features``.
@@ -43,8 +45,9 @@ therefore selects the variant its checkpoint uses, exactly as it selects
 
 These are *storage* round trips, not GEMM operand quantization: the point is to
 show training the values an inference cache would hold. Backward is a
-straight-through estimator, which is sound for FP8 because every scale derives
-from its own group's amax and rounds up, so no element saturates. FP4 saturates by
+straight-through estimator, which is sound for FP8: a scaled row derives every
+scale from its own group's amax and rounds up, and ``plain_e4m3``, which has no
+scale, only takes RMS-normalized operands, so no element saturates. FP4 saturates by
 construction (E2M1 tops out at 6 and an E4M3 scale is not always a power of two),
 so its backward is the same approximation a deployment kernel makes when it reads
 back the rounded values.
@@ -58,6 +61,8 @@ from .deepseek_v4 import triton as dsv4_triton
 from .fp4 import eager as fp4_eager
 from .fp4 import none as fp4_none
 from .fp4 import triton as fp4_triton
+from .plain_e4m3 import eager as plain_e4m3_eager
+from .plain_e4m3 import none as plain_e4m3_none
 from .standard import eager as standard_eager
 from .standard import none as standard_none
 from .standard import triton as standard_triton
@@ -172,5 +177,37 @@ register_op(
     ),
     requirement=_GPU_FP4_TRITON,
     requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "kv_round",
+    "plain_e4m3",
+    "none",
+    plain_e4m3_none.forward,
+    plain_e4m3_none.backward,
+    description="Leave stored tensors unchanged; the off state for this family",
+)
+
+register_op(
+    "kv_round",
+    "plain_e4m3",
+    "eager",
+    plain_e4m3_eager.forward,
+    plain_e4m3_eager.backward,
+    description="PyTorch unscaled E4M3 cast round-trip with straight-through backward",
+)
+
+# A model that selects ``triton`` for its FP4 K/V also asks this variant for ``triton``.
+# The round trip is one elementwise cast, which PyTorch already runs as a single kernel,
+# so the row reuses the eager functions rather than adding a Triton kernel of its own.
+register_op(
+    "kv_round",
+    "plain_e4m3",
+    "triton",
+    plain_e4m3_eager.forward,
+    plain_e4m3_eager.backward,
+    description="Unscaled E4M3 cast round-trip (the eager cast; one elementwise kernel), straight-through backward",
+    requirement=_GPU_FP8,
     default=True,
 )

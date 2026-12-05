@@ -30,7 +30,7 @@ If a field is not in this table, it is not an op-selection knob.
 | RMSNorm | `rms_norm_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat` (`dtype=fp8`, SM90+ or ROCm gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"liger_kernel"` (GPU, MLU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp`. The activation is a **call argument** (`activation=config.hidden_act`), so a `gelu` model quantizes like a `silu` one; `liger_kernel` computes SiLU only on the `standard` variant and is skipped for anything else (the `geglu` variant is not selectable here; Gemma3 binds it in code, and there `liger_kernel` computes GELU-tanh) |
 | Dense projection | `linear_implementation` | `eager`, `qat` (`dtype=fp8`, SM90+ or ROCm gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"eager"` | Model `__init__` via an instance-local `VeomniOp` (`standard` and `grouped` variants). Consumers: DeepSeek-V4 (`standard` + `grouped`), Qwen3 (`standard`), and Llama (`standard`) |
-| KV / indexer storage round | `kv_round_implementation` | `none`, `eager`, `triton` (NVIDIA SM89+; `fp4` is NVIDIA-only, `standard` / `deepseek_v4` also cover ROCm) | `"none"`; there is no host default | Model `__init__` via an instance-local `VeomniOp` on the variant that owns its geometry *and* element format: `deepseek_v4` fixes the model's two FP8 geometries, `fp4` stores E2M1, and `standard` is model-agnostic and takes them as call arguments. **DeepSeek-V4 is the only consumer** |
+| KV / indexer storage round | `kv_round_implementation` | `none`, `eager`, `triton` (NVIDIA SM89+; `fp4` is NVIDIA-only, `standard` / `deepseek_v4` / `plain_e4m3` also cover ROCm) | `"none"`; there is no host default | Model `__init__` via an instance-local `VeomniOp` on the variant that owns its geometry *and* element format: `deepseek_v4` fixes DeepSeek-V4's two FP8 geometries, `fp4` stores E2M1, `plain_e4m3` casts to E4M3 with no scale, and `standard` is model-agnostic and takes them as call arguments. Consumers: DeepSeek-V4 (`deepseek_v4`) and Qwen4-Exp (`fp4` for QSA K/V, `plain_e4m3` for the QSA indexer) |
 | Rotary embedding | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3, DeepSeek-V4, Wan) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Vision-layout full rotary embedding | `rotary_pos_emb_vision_implementation` | `eager`, `torch_npu` | `"eager"` | Same `rope/full` op with an independent model-side implementation choice |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
@@ -124,8 +124,8 @@ Leaving any of them at its reference row trains that family in the model dtype.
 its reference row rounds: every other family spells "off" as `eager`, which there
 already does nothing. Registering `none` as a row rather than asking callers to skip
 a missing handle keeps the field shaped like the rest — the model always builds its
-handle and the row decides. The variant is `deepseek_v4` whenever a model selects
-this row: the model names its own variant, and the config only chooses the
+handle and the row decides. The model names its own variant (`deepseek_v4` for
+DeepSeek-V4; `fp4` and `plain_e4m3` for Qwen4-Exp), and the config only chooses the
 implementation.
 
 One thing is rejected rather than run: a row's hardware and package `requires` are
@@ -356,6 +356,13 @@ mtp.0.main_proj        the first DSpark stage's main-state projection
 `layers.<i>` includes both backbone layers and DSpark stages; DSpark indices
 continue after `num_hidden_layers`.
 
+Qwen4-Exp publishes:
+
+```
+layers.<i>.qsa_kv       a QSA layer's stored K/V
+layers.<i>.qsa_indexer  its indexer's query and compressed keys
+```
+
 Projections that do not go through a site-tagged `VeomniOp` (such as plain
 `nn.Linear` router/compressor layers, or models that publish no sites) are
 unaffected by `overrides`, and regexes that match no published site are simply
@@ -365,7 +372,7 @@ unused.
 than GEMM operands, so it has no format/dtype argument — `none` / `eager` /
 `triton` is the whole space — and per-site overrides let a model enable or
 disable rounding selectively across `window_kv`, `hca_kv`, `csa_kv`, and
-`indexer`.
+`indexer` (DeepSeek-V4), or `qsa_kv` and `qsa_indexer` (Qwen4-Exp).
 
 ---
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the ``kv_round`` operation family (``standard``, ``deepseek_v4`` and ``fp4``)."""
+"""Tests for the ``kv_round`` operation family (``standard``, ``deepseek_v4``, ``fp4`` and ``plain_e4m3``)."""
 
 from __future__ import annotations
 
@@ -668,3 +668,38 @@ def test_fp4_triton_rounds_midpoints_to_the_even_code(device: str, scale_fmt: st
     for row, (m, even) in enumerate(midpoints.items()):
         stored = got[row, 1].to(torch.float32).item()
         assert stored == even * scale_power, f"midpoint {m} stored as {stored}, expected {even * scale_power}"
+
+
+def test_plain_e4m3_registry_entries():
+    assert OP_REGISTRY.list_registered("kv_round", "plain_e4m3") == ["none", "eager", "triton"]
+    assert OP_REGISTRY.default_impl("kv_round", "plain_e4m3", device="cpu") == "eager"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (1.0625, 1.0),  # tie between 1.0 and 1.125
+        (1.1875, 1.25),  # tie between 1.125 and 1.25
+        (-1.0625, -1.0),
+        (2.0**-10, 0.0),  # tie below the smallest subnormal
+        (3 * 2.0**-10, 2.0**-8),
+        (448.0, 448.0),  # largest finite E4M3 value
+        (-448.0, -448.0),
+    ],
+)
+def test_plain_e4m3_rounds_to_nearest_even_without_a_scale(value: float, expected: float):
+    op = VeomniOp("kv_round", "plain_e4m3", "eager")
+    assert op(torch.tensor([value])).item() == expected
+
+
+def test_plain_e4m3_backward_is_straight_through():
+    op = VeomniOp("kv_round", "plain_e4m3", "eager")
+    x = torch.randn(2, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+    y = op(x)
+
+    assert y.dtype == x.dtype
+    assert not torch.equal(y, x)
+
+    grad_out = torch.randn_like(y)
+    (grad_x,) = torch.autograd.grad(y, x, grad_out)
+    torch.testing.assert_close(grad_x, grad_out)
