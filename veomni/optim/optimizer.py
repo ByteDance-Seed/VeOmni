@@ -502,8 +502,11 @@ def build_optimizer(
     are read here rather than unpacked by every trainer. It does *not* supply
     ``lr``, ``weight_decay`` or the ``no_decay_*`` lists — those stay explicit
     arguments, because callers such as the VLM trainer drive the AdamW side from
-    their own param groups. ``muon_kwargs`` overrides the config key by key, for
-    callers that build Muon without an ``OptimizerConfig`` at all.
+    their own param groups. Each caller group keeps its ``lr`` and ``weight_decay``
+    and is split into decay and no-decay subgroups by ``no_decay_*``, as the
+    default groups are.
+    ``muon_kwargs`` overrides the config key by key, for callers that build Muon
+    without an ``OptimizerConfig`` at all.
 
     ``fused`` drives the stock ``AdamW`` path only: the state-offload optimizer
     selects the fused kernel from the backend (``FUSED_ADAMW_DEVICE_TYPES``) and
@@ -568,6 +571,22 @@ def build_optimizer(
         if len(no_decay_parameters) > 0:
             logger.info_rank0(f"Parameters without weight decay: {no_decay_parameter_names}")
             param_groups.append({"params": no_decay_parameters, "weight_decay": 0.0})
+    else:
+        # Split each caller group by no_decay_* as the ExtraParallel+FSDP2 path does,
+        # keeping the group's lr, weight_decay and other custom settings.
+        split_param_groups: List[Dict[str, Any]] = []
+        for group_config in param_groups:
+            group_weight_decay = group_config.get("weight_decay", weight_decay)
+            group_subgroups = _make_param_groups_for_subset(
+                model, group_config["params"], group_weight_decay, no_decay_modules, no_decay_params
+            )
+            for subgroup in group_subgroups:
+                subgroup["lr"] = group_config.get("lr", lr)
+                for key, value in group_config.items():
+                    if key not in ["params", "lr", "weight_decay"]:
+                        subgroup[key] = value
+            split_param_groups.extend(group_subgroups)
+        param_groups = split_param_groups
 
     # Filter again to cover the auto-built groups above: if the model has no
     # decayed params requiring grad, the decay group is empty and would carry
