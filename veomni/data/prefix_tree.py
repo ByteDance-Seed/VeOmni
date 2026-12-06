@@ -159,7 +159,9 @@ class PrefixTreePlan:
 
     def flex_attention_mask(self, device: torch.device | str | None = None):
         """Build a FlexAttention ``BlockMask`` for the ancestor predicate."""
-        from torch.nn.attention.flex_attention import create_block_mask
+        # Reuse VeOmni's cached torch.compile(create_block_mask) path so the
+        # token-square visibility matrix is never materialized.
+        from veomni.ops.kernels.attention.mask.flex import _create_block_mask
 
         target_device = self.tin.device if device is None else device
         tin = self.tin.to(target_device)
@@ -171,7 +173,7 @@ class PrefixTreePlan:
             k_entry = tin[kv_idx]
             return (k_entry <= q_entry) & (q_entry < tout[kv_idx])
 
-        return create_block_mask(
+        return _create_block_mask(
             mask_mod,
             B=1,
             H=1,

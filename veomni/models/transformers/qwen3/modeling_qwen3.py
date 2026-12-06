@@ -473,12 +473,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
             elif logits_to_keep is not None:
                 raise ValueError("Prefix-tree training does not support logits_to_keep.")
 
-            if inputs_embeds is None:
-                if input_ids is None:
-                    raise ValueError("Prefix-tree training requires input_ids or inputs_embeds.")
-                if input_ids.shape[-1] != plan.total_length:
-                    input_ids = input_ids[..., : plan.total_length]
-                inputs_embeds = self.model.embed_tokens(input_ids)
+            if inputs_embeds is not None:
+                raise NotImplementedError(
+                    "Prefix-tree training does not support caller-supplied inputs_embeds; pass input_ids instead."
+                )
+            if input_ids is None:
+                raise ValueError("Prefix-tree training requires input_ids.")
+            if input_ids.shape[-1] != plan.total_length:
+                input_ids = input_ids[..., : plan.total_length]
+            inputs_embeds = self.model.embed_tokens(input_ids)
             plan = plan.to(inputs_embeds.device)
             inputs_embeds = plan.compact(inputs_embeds, dim=1)
             if position_ids is None:
@@ -536,7 +539,9 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                 if shift_labels is None:
                     shift_labels = torch.nn.functional.pad(labels, (0, 1), value=IGNORE_INDEX)[..., 1:].contiguous()
                 lm_rows, lm_labels, lm_inverse = plan.lm_rows(shift_labels)
-                num_valid_tokens = (shift_labels != IGNORE_INDEX).sum()
+                num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+                if num_items_in_batch is None:
+                    num_items_in_batch = (shift_labels != IGNORE_INDEX).sum()
                 loss, logits, fused_linear_aux = self.loss_function(
                     logits=None,
                     labels=None,
@@ -544,7 +549,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                     hidden_states=hidden_states.index_select(1, lm_rows),
                     weights=self.lm_head.weight,
                     shift_labels=lm_labels[None],
-                    num_items_in_batch=num_valid_tokens,
+                    num_items_in_batch=num_items_in_batch,
                     **kwargs,
                 )
                 if fused_linear_aux is not None:

@@ -91,5 +91,6 @@ Current limits:
 - FlexAttention is the production backend. Eager/SDPA accept a dense ancestor
   mask for small tests only.
 - Ulysses / sequence parallelism, sliding-window layers, KV cache, generation,
-  and `logits_to_keep` are not supported on this path.
+  `logits_to_keep`, and caller-supplied `inputs_embeds` are not supported on
+  this path.
 - The tree never merges tokens whose position ids differ.
