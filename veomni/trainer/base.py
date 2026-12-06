@@ -463,9 +463,13 @@ class BaseTrainer(Stateful, ABC):
     def _build_collate_fn(self):
         seq_classification = self.args.data.data_type == "classification"
         pad_to_length = self.args.train.pad_to_length
+        prefix_tree = getattr(self.args.data, "prefix_tree", None)
         self.collate_fn = MainCollator(
             pad_to_length=pad_to_length,
             seq_classification=seq_classification,
+            prefix_tree_enabled=getattr(prefix_tree, "enabled", False),
+            prefix_tree_min_saved_tokens=getattr(prefix_tree, "min_saved_tokens", 1),
+            prefix_tree_max_nodes=getattr(prefix_tree, "max_nodes", 262_144),
         )
 
     def _build_dataloader(self):
@@ -691,6 +695,13 @@ class BaseTrainer(Stateful, ABC):
         )
         with micro_step_context:
             micro_batch = self.preforward(micro_batch)
+            if micro_batch.get("prefix_tree") is not None and not getattr(
+                self.model.model, "supports_prefix_tree", False
+            ):
+                raise ValueError(
+                    "data.prefix_tree is enabled, but the selected model does not support prefix-tree training. "
+                    "Use a supported full-attention model such as Qwen3 dense."
+                )
             if channel_loss_callback is not None:
                 channel_loss_callback.strip_model_inputs(micro_batch)
 

@@ -27,6 +27,7 @@ from .arguments_types import (
     OffloadConfig,
     OpsImplementationConfig,
     OptimizerConfig,
+    PrefixTreeConfig,
     ProfileConfig,
     TorchCompileConfig,
     TrainingArguments,

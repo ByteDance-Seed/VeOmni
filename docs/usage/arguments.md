@@ -431,8 +431,19 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | dyn_bsz_buffer_size | `int` | `200` | Buffer size for dynamic batch size. |
 | text_keys | `str` | `None` | Key to retrieve text from data. Auto-resolved: `"content_split"` for plaintext, `"messages"` for conversation, `"text"` for classification, `"chosen"` for DPO. |
 | max_seq_len | `int` | `2048` | Maximum sequence length. |
+| prefix_tree | `PrefixTreeConfig` | — | Generic token-prefix tree packing parameters. |
 | silent_exception | `bool` | `False` | Whether to ignore exceptions when loading data. |
 | dataloader | `DataloaderConfig` | — | DataLoader construction parameters. |
+
+### PrefixTreeConfig
+
+`data.prefix_tree.*` — Generic token-prefix tree packing for supported full-attention models.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| enabled | `bool` | `false` | Build a token-prefix tree after packing and before SP slicing. Currently supported by Qwen3 dense with FlexAttention. |
+| min_saved_tokens | `int` | `1` | Skip the plan when fewer than this many packed tokens would be saved. Must be at least 1. |
+| max_nodes | `int` | `262144` | Skip the plan when the compact tree exceeds this many nodes. Must be at least 1. |
 
 ### DataloaderConfig
 

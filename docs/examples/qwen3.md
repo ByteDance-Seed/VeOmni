@@ -62,3 +62,34 @@ bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
     --model.accelerator.init_device meta \
     --train.global_batch_size 16
 ```
+
+## Generic prefix-tree packing
+
+Generic prefix-tree packing reuses shared token prefixes inside each packed
+micro-batch. It is intended for GRPO/agent rollouts where several sequences
+share a prompt, and it supports nested branches rather than only the two-level
+prompt-response shape.
+
+Enable it with FlexAttention on a full-attention Qwen3 dense model:
+
+```shell
+bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
+    --model.model_path ./Qwen3-8B \
+    --model.ops_implementation.attn_implementation flex_attention \
+    --data.train_path ./tulu-first2000.parquet \
+    --data.prefix_tree.enabled true
+```
+
+The plan is built after packing and before any sequence-parallel split. Keep a
+whole rollout group in one micro-batch; a group split across micro-batches is
+still correct but saves less.
+
+Current limits:
+
+- Qwen3 dense full-attention models only; hybrid linear-attention / GDN models
+  keep their existing two-level shared-prefix fast path.
+- FlexAttention is the production backend. Eager/SDPA accept a dense ancestor
+  mask for small tests only.
+- Ulysses / sequence parallelism, sliding-window layers, KV cache, generation,
+  and `logits_to_keep` are not supported on this path.
+- The tree never merges tokens whose position ids differ.
