@@ -695,8 +695,11 @@ class BaseTrainer(Stateful, ABC):
         )
         with micro_step_context:
             micro_batch = self.preforward(micro_batch)
+            unwrapped_model = getattr(self.model, "unwrapped_module", None)
+            if unwrapped_model is None:
+                unwrapped_model = self.model.model
             if micro_batch.get("prefix_tree") is not None and not getattr(
-                self.model.model, "supports_prefix_tree", False
+                unwrapped_model, "supports_prefix_tree", False
             ):
                 raise ValueError(
                     "data.prefix_tree is enabled, but the selected model does not support prefix-tree training. "
