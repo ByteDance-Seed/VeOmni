@@ -22,6 +22,7 @@ from .data_loader import DistributedDataloader, build_dataloader
 from .data_transform import DATA_TRANSFORM_REGISTRY, build_data_transform
 from .dataset import build_dataset
 from .dummy_dataset import build_dummy_dataset
+from .prefix_tree import PrefixTreeCollator, PrefixTreePlan, build_prefix_tree_plan
 
 
 __all__ = [
@@ -33,6 +34,9 @@ __all__ = [
     "MainCollator",
     "MakeMicroBatchCollator",
     "UnpackDataCollator",
+    "PrefixTreeCollator",
+    "PrefixTreePlan",
     "build_dataset",
+    "build_prefix_tree_plan",
     "DistributedDataloader",
 ]
