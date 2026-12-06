@@ -65,6 +65,15 @@ def test_multi_batch_position_ids_are_rejected():
         build_prefix_tree_plan(ids, cu, position_ids=positions)
 
 
+def test_leading_singleton_batch_position_ids_are_accepted():
+    ids, cu = _pack([[1, 2, 3], [1, 2, 4]])
+    per_sequence = torch.tensor([0, 1, 2, 0, 1, 2])
+    positions = torch.stack([per_sequence, per_sequence, per_sequence]).unsqueeze(0)
+    plan = build_prefix_tree_plan(ids, cu, position_ids=positions)
+    assert plan is not None
+    assert plan.position_ids.shape[0] == 3
+
+
 def test_ancestor_mask_does_not_see_siblings():
     ids, cu = _pack(_nested_sequences())
     plan = build_prefix_tree_plan(ids, cu)

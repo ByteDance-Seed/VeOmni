@@ -56,12 +56,15 @@ def _normalize_position_ids(
     if position_ids.ndim == 1:
         position_ids = position_ids.unsqueeze(0)
     elif position_ids.ndim == 3:
-        if position_ids.shape[1] != 1:
+        if position_ids.shape[0] == 1:
+            position_ids = position_ids[0]
+        elif position_ids.shape[1] == 1:
+            position_ids = position_ids[:, 0, :]
+        else:
             raise ValueError(
                 "position_ids batch dimension must be 1 for packed prefix-tree inputs, "
                 f"got shape {tuple(position_ids.shape)}"
             )
-        position_ids = position_ids[:, 0, :]
     if position_ids.shape[-1] != total_length:
         raise ValueError(f"position_ids last dimension must be {total_length}, got {position_ids.shape[-1]}")
     return position_ids.to(device=device, dtype=torch.long)

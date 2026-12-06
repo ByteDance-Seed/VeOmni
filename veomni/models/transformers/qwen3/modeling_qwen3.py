@@ -455,11 +455,21 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         """
         plan = resolve_prefix_tree_plan(prefix_tree)
         prefix_shift_labels = None
+        original_length = None
         if plan is not None:
             if past_key_values is not None or use_cache:
                 raise ValueError("Prefix-tree training does not support KV cache / past_key_values.")
-            # The collator's 2D padding mask is redundant: the plan already
-            # excludes tail padding and supplies the tree mask.
+            if attention_mask is not None:
+                if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+                    raise ValueError(
+                        "Prefix-tree training accepts only an all-ones 2D padding mask; "
+                        f"got {type(attention_mask).__name__}."
+                    )
+                if not bool(attention_mask[..., : plan.total_length].all()):
+                    raise ValueError(
+                        "Prefix-tree training cannot merge tokens hidden by an in-sequence attention mask."
+                    )
+            # The plan excludes padding and supplies the tree mask.
             attention_mask = None
             if kwargs.get("teacher_topk_ids") is not None:
                 raise NotImplementedError("Prefix-tree training does not support top-k distillation yet.")
@@ -479,6 +489,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                 )
             if input_ids is None:
                 raise ValueError("Prefix-tree training requires input_ids.")
+            original_length = input_ids.shape[-1]
             if input_ids.shape[-1] != plan.total_length:
                 input_ids = input_ids[..., : plan.total_length]
             inputs_embeds = self.model.embed_tokens(input_ids)
@@ -556,16 +567,22 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                     log_probs = getattr(fused_linear_aux, "log_probs", None)
                     if log_probs is not None:
                         fused_linear_aux.log_probs = log_probs.reshape(-1).index_select(0, lm_inverse)[None]
+                        pad = original_length - fused_linear_aux.log_probs.shape[-1]
+                        if pad > 0:
+                            fused_linear_aux.log_probs = torch.nn.functional.pad(fused_linear_aux.log_probs, (0, pad))
                     entropy = getattr(fused_linear_aux, "entropy", None)
                     if entropy is not None:
                         fused_linear_aux.entropy = entropy.reshape(-1).index_select(0, lm_inverse)[None]
+                        pad = original_length - fused_linear_aux.entropy.shape[-1]
+                        if pad > 0:
+                            fused_linear_aux.entropy = torch.nn.functional.pad(fused_linear_aux.entropy, (0, pad))
                     if loss is None and log_probs is not None:
                         valid = shift_labels.reshape(-1) != IGNORE_INDEX
                         flat_log_probs = fused_linear_aux.log_probs.reshape(-1)
                         if valid.any():
                             loss = -flat_log_probs[valid].sum() / valid.sum().clamp_min(1)
                         else:
-                            loss = flat_log_probs.new_tensor(0.0)
+                            loss = flat_log_probs.sum() * 0.0
             else:
                 # Duplicate (node, label) rows must count once per original
                 # position. Expand for the ordinary CE path; the log-prob path
@@ -582,6 +599,9 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         else:
             if plan is not None:
                 hidden_states = plan.expand(hidden_states)
+                pad = original_length - hidden_states.shape[1]
+                if pad > 0:
+                    hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad))
             logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         return CausalLMOutputWithLogProbs(
