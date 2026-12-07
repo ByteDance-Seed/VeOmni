@@ -213,13 +213,19 @@ def test_recipe_resolves_direct_checkpoint(task, tmp_path):
     _release(root)
     recipe_dir = Path(__file__).resolve().parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
     vae_only = task == "offline_embedding"
-    graph = "online" if task == "online_training" else task
+    if vae_only:
+        modules = recipe_dir / "modules_offline_embedding.yaml"
+        graph = recipe_dir / "graph_offline_embedding.yaml"
+    else:
+        modules = recipe_dir / "t2v/modules_train.yaml"
+        graph_name = "graph_online.yaml" if task == "online_training" else "graph_offline_training.yaml"
+        graph = recipe_dir / "t2v" / graph_name
     args = OmniArguments(
         model=OmniModelRuntimeArguments(
             model_path=str(root),
             model_config={
-                "modules": str(recipe_dir / ("modules_offline_embedding.yaml" if vae_only else "modules_train.yaml")),
-                "train_graph": str(recipe_dir / f"graph_{graph}.yaml"),
+                "modules": str(modules),
+                "train_graph": str(graph),
             },
         ),
         data=OmniDataArguments(train_path=""),

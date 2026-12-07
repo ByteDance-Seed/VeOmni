@@ -18,3 +18,13 @@ FPS_KEY = "cosmos3_fps"
 # ``(C, T, H, W)`` of the clean latent, written by the flow connector when it turns
 # the latent into generation-tower rows; the MoT reads the patch grid from it.
 LATENT_SHAPE_KEY = "cosmos3_latent_shape"
+
+# How many generation-tower rows this item holds. The MoT writes it before the
+# forward replaces ``value``, then splits the packed output by it.
+GEN_LENGTH_KEY = "cosmos3_gen_length"
+
+# Sample facts the preprocessor writes on the action item. The preprocessor
+# defines the same strings itself and does not import this module.
+DOMAIN_ID_KEY = "cosmos3_domain_id"
+RAW_ACTION_DIM_KEY = "cosmos3_raw_action_dim"
+ACTION_FPS_KEY = "cosmos3_action_fps"

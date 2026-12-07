@@ -14,7 +14,7 @@ The checkpoint is split into four OmniModules:
 | `cosmos3_text_encoder` | `embed_tokens`, `lm_head` (never trained), tokenizer | Tokenizes and embeds prompts; inference also embeds the negative prompt for CFG |
 | `cosmos3_vae` | Wan2.2 `AutoencoderKLWan` | Encodes training clips to normalized latents and decodes generated latents to video. Frozen, cacheable |
 | `cosmos3_mot` | the 36 decoder blocks of both towers, the final norms, the 3-D mRoPE | Runs the prompt and the noised latent through the joint two-pass attention |
-| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder` | Computes the training loss or prepares denoising inputs, combines CFG velocities and steps UniPC |
+| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder`, `action_proj_in`, `action_proj_out`, `action_modality_embed` | Computes the training loss or prepares denoising inputs, combines CFG velocities and steps UniPC. The action projection is frozen for t2v |
 
 Both towers stay in `cosmos3_mot` because each block's two passes share one
 attention softmax: the generation queries read the reasoner's keys of the same
@@ -24,12 +24,17 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 
 | File | Role |
 |------|------|
-| `train/online.yaml` | Online recipe: the VAE encodes inside the step. |
-| `train/offline_embedding.yaml` | Stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
-| `train/offline_training.yaml` | Stage 2 of 2: train on that cache. |
-| `train/modules_train.yaml` | Per-module settings shared by the two training recipes, including the freeze switch. |
-| `train/modules_offline_embedding.yaml` | The VAE alone, for stage 1. |
-| `train/graph_*.yaml` | One training DAG per recipe. |
+| `train/t2v/online.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
+| `train/t2v/offline_embedding.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
+| `train/t2v/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
+| `train/action/online.yaml` | Online LIBERO action recipe. `data.train_path` is the shared `seedomni` directory. |
+| `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
+| `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
+| `train/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
+| `train/t2v/graph_online.yaml` | T2V online DAG. |
+| `train/action/graph_online.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |
+| `train/t2v/graph_offline_training.yaml` | T2V stage 2 DAG. |
+| `train/graph_offline_embedding.yaml` | Shared cache DAG. |
 | `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
 | `infer/modules_infer.yaml` | Per-module eager loading and disabled gradient checkpointing. |
 | `infer/t2v.yaml` | Single-process eager launcher for that FSM. |
@@ -64,12 +69,13 @@ checks cannot detect corrupted tensor values.
 
 By default only the generation tower trains: the MoT parameters whose names
 contain `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` (the recipe's
-`keys_to_select`), plus the whole flow connector. The text encoder and the VAE
-train nothing.
+`keys_to_select`), plus the flow connector. The t2v recipe sets
+`freeze_action: true`, so the action projection stays out of that update. The
+text encoder and the VAE train nothing.
 
 `train_joint_reasoner: true` releases the reasoner too. Set it on both
 `cosmos3_mot` (the reasoner blocks) and `cosmos3_text_encoder` (`embed_tokens`)
-in `modules_train.yaml`. `lm_head` stays frozen either way: there is no
+in `t2v/modules_train.yaml`. `lm_head` stays frozen either way: there is no
 autoregressive loss. So do the reasoner parameters that never reach the loss,
 because only the generation tower's output is decoded: the reasoner's final
 `norm`, and in the last block `to_q`, `norm_q`, `to_out`,
@@ -146,20 +152,20 @@ preprocessor.
 ## 4. Training
 
 ```bash
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/online.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/online.yaml
 ```
 
 Point `data.train_path` at your JSONL and `mm_configs.data_dir` at the clip root
-in `online.yaml` / `offline_embedding.yaml`; the recipes ship
+in `t2v/online.yaml` / `t2v/offline_embedding.yaml`; the recipes ship
 `dataset/cosmos3-demo/...`.
 
 Two-stage training runs the VAE once instead of every step:
 
 ```bash
 # Stage 1: builds the VAE only and writes prompt text + latent per sample.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_embedding.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_embedding.yaml
 # Stage 2: the VAE stays on meta; prompts are tokenized as the cache is read.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_training.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_training.yaml
 ```
 
 The cache holds each sample's prompt after CFG dropout. Whether a row is dropped
@@ -263,10 +269,11 @@ pytest tests/seed_omni/modules/cosmos3/ -q
 
 ## 6. What is not supported
 
-- **Image-to-video, video-to-video, audio, and action.** Training can mask a
-  clean latent prefix; the inference graph does not.
+- **Image-to-video, video-to-video, and audio.** Training can mask a clean
+  latent prefix; the inference graph does not. Action training is
+  `train/action/graph_online.yaml`. Inference does not generate actions.
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.
-- **Several clips, or windows, per sample.** One prompt and one clip per sample.
+- **Several clips per sample.** One prompt, one clip, and at most one action.
 - **Sparse-MoE feed-forwards and the autoregressive text loss.**

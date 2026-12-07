@@ -1,7 +1,7 @@
 # Cosmos3-Nano stage 1 of 2: encode every clip once into the latent cache that
 # offline_training.yaml reads. Trains nothing; the step count comes from the data.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_embedding.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_embedding.yaml
 
 model:
   model_path: pretrained_models/Cosmos3-Nano

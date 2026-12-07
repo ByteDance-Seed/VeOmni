@@ -1,13 +1,16 @@
-# Cosmos3-Nano stage 2 of 2: train on the latent cache written by
-# offline_embedding.yaml. The VAE stays on meta; prompts and latents come from the cache.
+# Cosmos3-Nano LIBERO action recipe, online: the Wan2.2 VAE encodes inside the step.
+# Relative mp4 paths in the shards are joined to data.train_path.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_training.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml
+#
+# Action modules leave the action projection trainable. The graph denoises the
+# action; the video term is scaled to 0 in action/modules_train.yaml.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/modules_train.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_offline_training.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_train.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
@@ -48,10 +51,13 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: outputs/cosmos3_nano_latent_cache
+  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
   train_size: 1000000000000
+  # mapping, not iterable: its sampler cursor resumes exactly. A plain iterable dataset sharded
+  # over more than one dp rank saves no cursor, so a resumed run would restart the stream.
   datasets_type: mapping
-  data_type: seedomni_cached
+  data_type: seedomni
+  source_name: cosmos3_libero_lerobot_v3
   # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
   # which the accelerator block turns on.
   max_seq_len: 45056
@@ -60,9 +66,14 @@ data:
     type: native
     num_workers: 1
     drop_last: true
+  mm_configs:
+    # The preprocessor already cut a 17-frame window. fps null keeps every one of
+    # those frames. A set fps would subsample them and the 16 action steps would
+    # no longer line up.
+    fps: null
 
 train:
-  training_task: offline_training
+  training_task: online_training
   global_batch_size: 16
   micro_batch_size: 1
   dyn_bsz: true
@@ -71,11 +82,11 @@ train:
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_sft_offline
+    output_dir: outputs/cosmos3_nano_action
     save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_sft_offline
+    name: cosmos3_nano_action

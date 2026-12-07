@@ -78,6 +78,47 @@ def build_latent_position_ids(grid_t: int, grid_h: int, grid_w: int, *, device=N
     )
 
 
+def build_action_position_ids(
+    num_actions: int,
+    *,
+    fps: float | None,
+    base_fps: float,
+    base_temporal_compression_factor: int,
+    start_frame_offset: int = 1,
+    temporal_offset: float = 0.0,
+    device=None,
+) -> Tensor:
+    """``(3, num_actions)`` ids, one token per action step on a ``1x1`` grid.
+
+    This is the official action layout: ``temporal_compression_factor=1`` and
+    ``start_frame_offset`` (1 for a policy with no history), while the base
+    compression stays the video VAE's. A step therefore lands on a source frame,
+    four times finer than a latent frame, and action 0 lines up with source
+    frame 1 rather than latent frame 1.
+    """
+    if num_actions < 1:
+        raise ValueError(f"num_actions must be positive, got {num_actions}.")
+    if base_temporal_compression_factor < 1:
+        raise ValueError(f"base_temporal_compression_factor must be positive, got {base_temporal_compression_factor}.")
+    index = torch.arange(num_actions, dtype=torch.float32, device=device)
+    if fps is None:
+        temporal = index + float(int(temporal_offset) + int(start_frame_offset))
+    else:
+        if fps <= 0 or not math.isfinite(float(fps)):
+            raise ValueError(f"action fps must be positive and finite, got {fps!r}.")
+        # tps = fps / 1. base_tps = base_fps / video_compression.
+        base_tps = float(base_fps) / float(base_temporal_compression_factor)
+        temporal = (index + float(start_frame_offset)) / float(fps) * base_tps + float(temporal_offset)
+    return torch.stack(
+        [
+            temporal,
+            torch.zeros(num_actions, dtype=torch.float32, device=device),
+            torch.zeros(num_actions, dtype=torch.float32, device=device),
+        ],
+        dim=0,
+    )
+
+
 def build_segmented_text_position_ids(num_tokens_per_segment: Sequence[int], *, device=None) -> Tensor:
     """Text ids restarting at zero for every sample of a pack."""
     return torch.cat([build_text_position_ids(int(length), device=device) for length in num_tokens_per_segment], dim=1)

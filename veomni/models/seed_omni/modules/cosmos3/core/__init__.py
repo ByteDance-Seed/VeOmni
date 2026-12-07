@@ -11,6 +11,7 @@ from .mot_attention import MotAttention, MotRMSNorm
 from .mot_decoder_layer import MoTDecoderLayer
 from .mot_rope import (
     MotRope,
+    build_action_position_ids,
     build_latent_grid,
     build_latent_position_ids,
     build_segmented_latent_position_ids,
@@ -31,6 +32,7 @@ __all__ = [
     "TimestepEmbedder",
     "TrainTimeSampler",
     "add_time_conditioning",
+    "build_action_position_ids",
     "build_latent_grid",
     "build_latent_position_ids",
     "build_packed_layout",

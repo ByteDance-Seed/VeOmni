@@ -21,7 +21,7 @@ model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
     modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/graph_online.yaml
     infer_graph:
       t2v: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml
     infer_type: t2v

@@ -1,0 +1,7 @@
+# Cosmos3-Nano online action training. The prompt still enters the MoT.
+# Video goes through embed_policy (latent frame 0 clean); the action is noised.
+- { from: cosmos3_text_encoder.encode,              to: cosmos3_mot }
+- { from: cosmos3_vae.encode,                       to: cosmos3_flow_connector.embed_policy }
+- { from: cosmos3_flow_connector.embed_policy,      to: cosmos3_mot }
+- { from: cosmos3_mot,                              to: cosmos3_flow_connector.decode_policy }
+- { from: cosmos3_flow_connector.decode_policy,     to: end }
