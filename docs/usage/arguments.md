@@ -238,12 +238,12 @@ NPU validation runs at two times:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| attn_implementation | `Optional[Literal[...]]` | `"flash_attention_2"` | Attention implementation. Supported public values include `eager`, `sdpa`, `flash_attention_2/3/4`, `flash_attention_2_hub`, `flash_attention_3_hub`, `flex_attention`, `aiter`, `magi_attention`, `sage_attention`, and `native-sparse`. Under the VeOmni modeling backend, Flash, Flex, AITER, Magi, Sage, and SDPA values rewrite to the matching `veomni_*` registry names. The opt-in Hub backends require `MODELING_BACKEND=veomni`, `kernels==0.16.0`, and a compatible version-1 artifact from `kernels-community/flash-attn2` or `kernels-community/flash-attn3`. Both short and normalized Hub names are rejected on Ascend NPU before HF preloading; dependency/download errors do not fall back to local kernels. AITER is an AMD ROCm-only row that requires the `aiter` package; both `aiter` and `veomni_flash_attention_aiter` are rejected on Ascend before HF preloading. Local FA2/FA3 remain the defaults. FlexAttention requires NVIDIA CUDA and a model-provided native `BlockMask`; Ulysses currently requires it to be head-broadcast. SM90+ selects FA4 when supported, with Triton fallback for unsupported inputs; the registered mask builder uses 256×128 blocks on SM100+ and 128×128 elsewhere. MagiAttention requires the optional `--extra magi` install (`uv sync --extra gpu --extra magi`), a model-provided `MagiAttentionMask`, physical batch size 1, `cp_size == 1`, and zero attention dropout; it does not support KV-cache offsets. It requires NVIDIA SM100+ and uses CUTE DSL/JIT. SageAttention is inference-only and does not take a dense mask. |
-| moe_implementation | `Optional[str] \| OpsSelection` | host default | MoE experts forward implementation. `fused_triton` uses Triton group-gemm (GPU, SM70+ or MLU); `fused_quack` uses Quack CUTLASS/CuTe (GPU, SM90+); `qat` runs the same fused GEMM with FP8/FP4 fake-quantized operands (SM90+, TileLang); `deepgemm` runs native FP8 expert forward/dgrad/wgrad (Hopper SM90 / Blackwell SM100; see [requirements](../design/deepgemm_moe.md)); `fused_npu` uses the NPU group-gemm kernel; `fused_mlu` uses Apex grouped-GEMM on MLU; `eager` is the reference loop. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `fused_npu` on NPU, `fused_mlu` on MLU with Apex, and `fused_triton` otherwise; explicit incompatible values raise. |
+| attn_implementation | `Optional[Literal[...]]` | `"flash_attention_2"` | Attention implementation. Supported public values include `eager`, `sdpa`, `flash_attention_2/3/4`, `flash_attention_2_hub`, `flash_attention_3_hub`, `flex_attention`, `aiter`, `magi_attention`, `sage_attention`, and `native-sparse`. Under the VeOmni modeling backend, Eager, Flash, Flex, AITER, Magi, Sage, and SDPA values rewrite to the matching `veomni_*` registry names. The opt-in Hub backends require `MODELING_BACKEND=veomni`, `kernels==0.16.0`, and a compatible version-1 artifact from `kernels-community/flash-attn2` or `kernels-community/flash-attn3`. Both short and normalized Hub names are rejected on Ascend NPU before HF preloading; dependency/download errors do not fall back to local kernels. AITER is an AMD ROCm-only row that requires the `aiter` package; both `aiter` and `veomni_flash_attention_aiter` are rejected on Ascend before HF preloading. Local FA2/FA3 remain the defaults. FlexAttention requires NVIDIA CUDA and a model-provided native `BlockMask`; Ulysses currently requires it to be head-broadcast. SM90+ selects FA4 when supported, with Triton fallback for unsupported inputs; the registered mask builder uses 256×128 blocks on SM100+ and 128×128 elsewhere. MagiAttention requires the optional `--extra magi` install (`uv sync --extra gpu --extra magi`), a model-provided `MagiAttentionMask`, physical batch size 1, `cp_size == 1`, and zero attention dropout; it does not support KV-cache offsets. It requires NVIDIA SM100+ and uses CUTE DSL/JIT. SageAttention is inference-only and does not take a dense mask. |
+| moe_implementation | `Optional[str] \| OpsSelection` | host default | MoE experts forward implementation. `fused_triton` uses Triton group-gemm (GPU, SM70+ or MLU); `fused_quack` uses Quack CUTLASS/CuTe (GPU, SM90+); `qat` runs the same fused GEMM with fake-quantized operands (`dtype=fp8` on SM90+ or AMD gfx942/gfx950; `dtype=fp4` remains SM90+ TileLang only); `deepgemm` runs native FP8 expert forward/dgrad/wgrad (Hopper SM90 / Blackwell SM100; see [requirements](../design/deepgemm_moe.md)); `fused_npu` uses the NPU group-gemm kernel; `fused_mlu` uses Apex grouped-GEMM on MLU; `eager` is the reference loop. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `fused_npu` on NPU, `fused_mlu` on MLU with Apex, and `fused_triton` otherwise; explicit incompatible values raise. |
 | cross_entropy_loss_implementation | `Optional[str]` | host default | Cross-entropy loss. `liger_kernel` (GPU/MLU default) fuses `lm_head` linear + CE; requires VeOmni-patched modeling files that pass `hidden_states=`/`weights=` to `self.loss_function(...)` — unpatched HF models that pass logits will RuntimeError. `chunk_loss` is the hardware-agnostic chunked F.linear+CE (CUDA + NPU). `eager` is `F.cross_entropy`. |
 | rms_norm_implementation | `Optional[str]` | host default | RMSNorm. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default for weighted variants; `unweighted` supports only `eager` on NPU and rejects explicit `torch_npu`/`npu`), `triton` (DeepSeek-V3 only; GPU only), `eager`. |
-| gated_mlp_implementation | `Optional[str] \| OpsSelection` | host default | Gated MLP (`act(gate(x)) * up(x)`). Known values: `liger_kernel` (GPU/MLU default, SiLU only), `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, SiLU/`swish` only, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. There is no NPU backend, so unset resolves to `eager` on NPU. |
-| linear_implementation | `Optional[str] \| OpsSelection` | host default | Dense projection for models that own their projections individually. Known values: `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`, `standard` variant only; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, `standard` and `grouped`, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `eager`. Independent of `gated_mlp_implementation`, which covers models that run the fused gated-MLP row. |
+| gated_mlp_implementation | `Optional[str] \| OpsSelection` | host default | Gated MLP (`act(gate(x)) * up(x)`). Known values: `liger_kernel` (GPU/MLU default, SiLU only), `qat` (`dtype=fp8`, SM90+ or AMD gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, SiLU/`swish` only, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. There is no NPU backend, so unset resolves to `eager` on NPU. |
+| linear_implementation | `Optional[str] \| OpsSelection` | host default | Dense projection for models that own their projections individually. Known values: `qat` (`dtype=fp8`, SM90+ or AMD gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` variant only; requires the optional `torchao` package, see [Low-Precision Training](low_precision_training.md)), `deepgemm` (real FP8 tensor-core forward/dgrad/wgrad; `dtype=fp8` only, `standard` and `grouped`, SM90/SM100), `eager`. Accepts a bare row name or a per-site `OpsSelection` mapping. Unset resolves to `eager`. Independent of `gated_mlp_implementation`, which covers models that run the fused gated-MLP row. |
 | rotary_pos_emb_implementation | `Optional[str]` | host default | Rotary pos emb. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default), `triton` (per-model: DeepSeek-V3, DeepSeek-V4, Wan; GPU only), `eager`. Variants without a default row (such as `deepseek_v4`, `wan`, `interleave`, `mrope`) resolve to `eager` when unset. |
 | rotary_pos_emb_vision_implementation | `Optional[str]` | host default | Independent implementation choice for the rank-3 vision layout of `rope/full`. Known values: `liger_kernel` (GPU/MLU default), `torch_npu` (NPU default). |
 | load_balancing_loss_implementation | `Optional[str]` | host default | MoE load-balancing loss. `triton` (GPU default) uses the fused GPU kernel; `eager` (NPU and MLU default) is the pure-PyTorch reference. |
@@ -252,10 +252,12 @@ NPU validation runs at two times:
 | chunk_gated_delta_rule_implementation | `str` | `"fla"` | Chunk gated delta-rule kernel for Qwen3.5 linear attention. Known values: `eager`, `fla` (GPU, MLU, NPU), `flash_qla` (NVIDIA SM90-SM100), `triton` (vendored Triton-Ascend; requires `triton-ascend`), `fla_npu` (AscendC fused; requires `fla_npu` + `triton-ascend`), `fla_npu_reuse` (Ascend 910C, retains extra activation state; see [operation selection](../design/op_selection.md)). `eager` does not support varlen training. |
 | chunk_kda_implementation | `Optional[str]` | host default | Kimi K3 chunked KDA linear attention. Known values: `eager` (the `chunk_kda_naive` pure-PyTorch reference), `ascendc` (fused AscendC NPU with guarded routing, SHA-pinned chunk indices and version assertions; requires the out-of-tree `fla_npu` + `triton-ascend-kernels` builds), `fla` (CUDA `flash-linear-attention`; version-asserted against the K3 gating contract — refuses builds that carry the gating parameters only through `**kwargs`). Unset resolves to `ascendc` on NPU (falling back to `eager` when the packages are missing) and to `eager` elsewhere. |
 | situ_and_mul_implementation | `Optional[str]` | host default | Kimi K3 SituGLU activation. Known values: `eager` (fp32 core, shared by the MoE expert loops), `triton` (fused Triton-Ascend NPU; requires `triton-ascend`). Unset resolves to `triton` on NPU (falling back to `eager` when the package is missing) and to `eager` elsewhere. |
-| dsa_indexer_implementation | `Literal["eager", "cudnn", "cann", "tilelang"]` | `"eager"` | DeepSeek sparse-attention top-k indexer implementation. `tilelang` selects the DeepSeek-V4 Lightning Indexer kernel and requires an SM90+ CUDA GPU. `cann` selects the DeepSeek-V4 Ascend CANN Lightning Indexer and requires `cann_ops_transformer`; it covers unpacked and packed batches whose `position_ids` restart at 0 in every segment, plus context parallelism (a packed CP batch issues one call per intersected sample), and does not cover Ulysses parallelism or decode. |
-| dsa_attention_implementation | `Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"]` | `"eager"` | DeepSeek sparse-attention implementation. `tilelang` selects the DeepSeek-V4 sparse MQA kernel and requires an SM90+ CUDA GPU. `triton` selects the same DeepSeek-V4 candidate contract on AMD ROCm; the optional indexer-loss teacher remains TileLang-only. `cann` selects the DeepSeek-V4 Ascend CANN sparse FlashMLA and requires `cann_ops_transformer`; it covers the same unpacked and packed batches as the `cann` indexer, runs any call that carries an `attention_mask` in eager (padded batches work, but those calls take the eager row), and runs layers that have no compressed rows in eager. The compressed selection must either span the local compressed table or be 512/1024 wide, the widths the kernel is built for, so an `index_topk` outside {512, 1024} must cover the whole compressed table; anything narrower is refused. |
+| dsa_indexer_implementation | `Literal["eager", "cudnn", "cann", "tilelang"]` | `"eager"` | DeepSeek sparse-attention top-k indexer implementation. `tilelang` selects the DeepSeek-V4 Lightning Indexer kernel and requires an SM90+ CUDA GPU. `cann` selects the DeepSeek-V4 Ascend CANN Lightning Indexer and requires `cann_ops_transformer`; it covers unpacked and packed batches whose `position_ids` restart at 0 in every segment, plus context parallelism (a packed CP batch issues one call per intersected sample), and does not cover Ulysses parallelism or decode. The kernel does not compare `position_ids`. On the plain path the indexer tells it the query rows own the whole KV buffer, including an empty-cache prefill, and refuses decode. |
+| dsa_attention_implementation | `Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"]` | `"eager"` | DeepSeek sparse-attention implementation. `tilelang` selects the DeepSeek-V4 sparse MQA kernel and requires an SM90+ CUDA GPU. `triton` selects the same DeepSeek-V4 candidate contract on AMD ROCm; the optional indexer-loss teacher remains TileLang-only. `cann` selects the DeepSeek-V4 Ascend CANN sparse FlashMLA and requires `cann_ops_transformer`; it covers the same unpacked and packed batches as the `cann` indexer, runs any call that carries an `attention_mask` or explicit `topk_idxs` in eager (padded batches work, but those calls take the eager row), and runs layers that have no compressed rows in eager. The compressed selection must either span the local compressed table or be 512/1024 wide, the widths the kernel is built for, so an `index_topk` outside {512, 1024} must cover the whole compressed table; anything narrower is refused. |
 | mhc_implementation | `Literal["eager", "cann", "tilelang"]` | `"eager"` | DeepSeek V4 manifold-constrained Hyper-Connection implementation. `tilelang` enables the forward/backward path provided by the `tile-kernels` package and requires an SM90+ CUDA GPU. `cann` selects the Ascend CANN fused pre/post kernels with a PyTorch final-head collapse and requires BF16 activations and `cann_ops_transformer`. |
+| minimax_sparse_attention_implementation | `Optional[Literal["eager", "torch_npu"]]` | `None` | MiniMax sparse language attention. Defaults to fusion on Ascend and PyTorch elsewhere. Select `eager` to use PyTorch on Ascend. |
 | qsa_attention_implementation | `Literal["eager", "tilelang", "torch_npu"]` | `"eager"` | Qwen4-Exp QSA sparse attention over the indexer's compact global token selection. `eager` expands the selection to a dense mask and is the numerical reference. `tilelang` gathers the selected K/V rows without the quadratic score tensor and requires `tilelang`, BF16 inputs, and an NVIDIA CUDA GPU. `torch_npu` prunes per-query-chunk KV intervals with an int8 scatter mask and runs `torch_npu.npu_fusion_attention` on Ascend NPUs (BF16). Both fused backends raise on an attention mask, have no KV-cache path, and fall back to `eager` with a warning for nonzero attention dropout. |
+| qsa_indexer_implementation | `Literal["eager"]` | `"eager"` | Qwen4-Exp QSA block top-k. `eager` masks invisible blocks with finite `-1.0` and runs PyTorch top-k. Visible scores are ReLU outputs (`>= 0`), so `-1.0` stays below them without an `-inf` sentinel that faults Ascend TopKV2. On NPU the validity gather uses `int8`. Projections, RoPE, and the compressed-row gather stay in the model. |
 | kv_round_implementation | `Optional[str] \| OpsSelection` | `"none"` | KV-cache and indexer-activation **storage** rounding. `none` leaves stored tensors unchanged and is the default; `eager` and `triton` round them to the inference storage dtype on every forward, which is what quantization-aware training needs to see. Accepts a bare row name or a per-site `OpsSelection` mapping. **`eager` here is not "off"** — unlike every other field, this family has no reference row that rounds nothing, which is why `none` exists. There is no host default. The model selects the `deepseek_v4` variant, which owns that model's two geometries (64-wide over the NoPE channels of a KV entry, 128-wide over a whole indexer head); `rope_features` at the call site picks between them. The `standard` variant is model-agnostic and takes the geometry as call arguments. |
 
 #### Deprecated values
@@ -417,13 +419,13 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| train_path | `str` | **Required** | Path of the training dataset. Use comma to separate multiple datasets. |
+| train_path | `str` | **Required** | Path of the training dataset. Use comma to separate multiple datasets. Directories are scanned for `parquet` / `jsonl` / `json` / `csv` / `arrow` files; shards under one `train_path` must share a single format. Unsupported files and HuggingFace metadata files (`dataset_info*.json`, `state.json`, `metadata.jsonl`) are skipped with a rank-0 warning, and an explicitly listed unsupported file raises. Point `train_path` at the directory that holds the shards, not at a parent that also holds other layouts. |
 | eval_path | `Optional[str]` | `None` | Path of the evaluation dataset. |
 | train_size | `int` | `10_000_000` | Number of tokens for training (used to compute steps under dynamic batch). |
 | train_sample | `int` | `10_000` | Number of samples for training (used to compute steps under non-dynamic batch). |
 | data_type | `Literal["plaintext", "conversation", "diffusion", "classification", "dpo"]` | `"conversation"` | Type of the training data. |
 | datasets_type | `str` | `"mapping"` | Single-source builder for a non-YAML `train_path`. Built-in values: `"mapping"`, `"iterable"`. |
-| dataset_repeat | `bool` | `false` | Iterable-only. If true, replay the stream so one epoch can reach `train.max_steps` when the dump is shorter than that cap. If false, one pass ends the epoch. Each pass drops the last incomplete DP round. Mapping ignores this. |
+| dataset_repeat | `bool` | `false` | Iterable-only. If true, replay the stream so one epoch can reach `train.max_steps` when the dump is shorter than that cap. If false, one pass ends the epoch. Each pass drops the last incomplete DP round. Mapping ignores this; `veomni_weighted_multisource` uses `stopping_strategy` instead. |
 | multisource_datasets_type | `str` | `"interleave"` | Dataset builder when `train_path` is a YAML. Built-in value: `"interleave"`. |
 | source_name | `str` | `None` | Dataset name. Loaded from multisource YAML if multisource is enabled. |
 | dyn_bsz_buffer_size | `int` | `200` | Buffer size for dynamic batch size. |
@@ -462,11 +464,12 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | dyn_bsz_physical_overflow_ratio | `float` | `1.5` | Physical-token cap multiplier used with `dyn_bsz_count_mode="effective"`: `ceil(micro_batch_size * max_seq_len * ratio)`. Values above `1.0` allow controlled physical overflow so effective-token batching does not degenerate into total-token batching. |
 | micro_batch_size | `int` | `1` | Number of samples per iteration on each device. |
 | global_batch_size | `Optional[int]` | `None` | Global batch size. If `None`, uses `micro_batch_size × dp_size`. |
+| loss_reduction | `Literal["sample_mean", "token_mean"]` | `"sample_mean"` | *SeedOmni (`OmniTrainingArguments`) only.* How a gradient-accumulation window is averaged: `"sample_mean"` weights every micro-batch equally; `"token_mean"` weights each micro-batch by the loss node's reported `_loss_tokens` count and normalizes gradients by the window total. |
 | num_train_epochs | `int` | `1` | Number of training epochs. |
 | pad_to_length | `bool` | `False` | Pad packed sequences to a fixed length (requires `dyn_bsz`). |
 | bsz_warmup_ratio | `float` | `0` | Ratio of batch size warmup steps. |
 | bsz_warmup_init_mbtoken | `int` | `200` | Initial number of tokens in a batch during warmup. |
-| enable_full_determinism | `bool` | `False` | Enable full determinism (bitwise alignment). |
+| enable_full_determinism | `bool` | `False` | Seed everything and disable nondeterministic kernels. Bitwise repeatability additionally needs `VEOMNI_DETERMINISM_STRICT=1`; see [Reproducibility](#reproducibility). |
 | enable_batch_invariant_mode | `bool` | `False` | Enable batch invariant mode. |
 | sync_each_train_step | `bool` | `True` | Synchronize the accelerator before each training step's forward/backward work. Disable to allow async dataloader and H2D work to overlap with the next step. |
 | empty_cache_steps | `int` | `500` | Steps between device-cache cleanup calls. A non-positive value disables scheduled cleanup. |
@@ -480,6 +483,67 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | profile | `ProfileConfig` | — | Torch profiler settings. |
 | channel_loss | `ChannelLossConfig` | — | Detached per-channel causal-LM loss logging. |
 | checkpoint | `CheckpointConfig` | — | Checkpoint saving and loading. |
+
+### Reproducibility
+
+`enable_full_determinism: true` seeds Python, NumPy, Torch and the accelerator,
+and disables cuDNN autotuning. It does **not** change which SDPA backend runs,
+and it is **not** sufficient for a bitwise-reproducible run on its own.
+
+Determinism has two strengths, and only one of them enforces anything:
+
+| Mode | How to enable | Behaviour on an operator with no deterministic kernel |
+| --- | --- | --- |
+| Default | `enable_full_determinism: true` | prints a warning, then runs the **nondeterministic** kernel |
+| Strict | the above **plus** `VEOMNI_DETERMINISM_STRICT=1` | raises, or picks a deterministic kernel where one exists |
+
+The SDPA backwards have nondeterministic kernels, and `enable_full_determinism`
+does not narrow the SDPA backend list, so on a path that lands there the default
+mode leaves low-order bits of e.g. an attention projection's gradient varying
+between runs; the difference compounds over steps. FlashAttention is a separate
+story: `enable_full_determinism` asks for its deterministic kernel in both modes
+(see below), so it stops contributing here unless a caller overrides that.
+Strict mode is opt-in because the deterministic kernels are slower.
+
+`FLASH_ATTENTION_DETERMINISTIC` is set by `enable_full_determinism` in **both**
+modes — it is not switched on by strict mode. It selects the *kernel*: the
+adapter in `veomni/ops/kernels/attention/standard/flash.py` reads it per call and
+forwards `deterministic=` to FlashAttention. Strict mode selects the
+*enforcement* (`warn_only`), i.e. what happens elsewhere when no deterministic
+kernel exists.
+
+Both are overridable at the call site, and an explicit value always beats the
+environment:
+
+| Setting | Environment | Explicit argument |
+| --- | --- | --- |
+| Enforcement | `VEOMNI_DETERMINISM_STRICT=1` | `enable_full_determinism(seed, strict=True)` |
+| Flash kernel | `FLASH_ATTENTION_DETERMINISTIC=1` | `deterministic=` passed to the attention call |
+
+`enable_full_determinism(seed, strict=True)` and `VEOMNI_DETERMINISM_STRICT=1`
+produce the same result; the keyword exists so a launcher that cannot set
+environment variables still gets strict mode. `wan` resolves the flash flag
+itself and passes `deterministic=` explicitly, which is why that value wins over
+the variable.
+
+Two things strict mode does not do:
+
+- It does not narrow the SDPA backend list. A masked-attention path that lands
+  on a nondeterministic backend simply raises under `strict` rather than
+  silently degrading, so a configuration that needs bitwise equality there has
+  to narrow the backends itself.
+- It does not cover every custom kernel. MoE expert routing and the scatter-add
+  style reductions in `veomni/ops/` have their own atomic-accumulation kernels
+  with no deterministic variant; strict mode cannot make those bitwise.
+  `enable_batch_invariant_mode` is a different guarantee (one token's result does
+  not depend on what else shares its batch), not a substitute for this one.
+
+So running a config twice under strict mode reproduces bit for bit **only if
+every kernel the run executes has a deterministic path** — true for the
+mask-attention and dense-MLP families exercised in CI, not guaranteed for a
+configuration that routes through one of the kernels above. When it does hold,
+`loss` and `grad_norm` match exactly rather than approximately, which is what
+makes them usable as a refactoring check.
 
 ### TorchCompileConfig
 
@@ -503,7 +567,7 @@ compile, the difference between the two trainers, and the measured payoff.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| type | `Literal["adamw", "anyprecision_adamw", "muon", "hyper_muon"]` | `"adamw"` | Optimizer type. `muon` and `hyper_muon` build Muon and AdamW parameter groups using VeOmni and HyperParallel respectively. Hyper FSDP does not support `anyprecision_adamw`. |
+| type | `Literal["adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"]` | `"adamw"` | Optimizer type. `muon` and `hyper_muon` build Muon and AdamW parameter groups using VeOmni and HyperParallel respectively; `adafactor` builds `DistributedAdafactor`. Hyper FSDP does not support `anyprecision_adamw` or `adafactor`. |
 | lr | `float` | `5e-5` | Maximum / default learning rate. |
 | lr_min | `float` | `1e-7` | Minimum learning rate. |
 | lr_start | `float` | `0.0` | Starting learning rate for warmup. |
@@ -530,8 +594,8 @@ compile, the difference between the two trainers, and the measured payoff.
 | muon_expert_ns_max_experts | `int` | `-1` | Chunked Newton–Schulz for a local-expert stack on device (the `muon_expert_zero_comm` path). `-1` (default) **disables** chunking: the whole stack is orthogonalized in one call, which is fastest and needs the most NS workspace. A positive value bounds the workspace at `max_experts × min(M, K)²` instead of `local_experts × min(M, K)²`, using balanced slices of at most that many experts. Costs a few percent of step time; enable it only when the unchunked workspace would OOM. This is a constructor-level switch, not resumable state: it is not written to the optimizer checkpoint, so a resume always uses the value the current run configured. |
 | muon_ns_implementation | `Literal["std", "gram", "gram_quack"]` | `"gram_quack"` | Newton–Schulz backend: standard, pure-PyTorch Gram-NS, or Gram-NS with quack kernels (default; falls back to `gram` if unavailable). |
 | muon_gram_ns_reset_iterations | `List[int]` | `[2]` | Restart indices for Gram Newton–Schulz (ignored by `std`). |
-| state_offload | `Literal["none", "cpu"]` | `"none"` | Optimizer-managed state offload. `none` disables it (training state may still be offloaded by `model.accelerator.fsdp_config.offload`); `cpu` keeps the moment states in host buffers and streams them to the device in batches, lowering peak device memory (only with `type="adamw"`). |
-| state_offload_device_memory_fraction | `float` | `0.8` | With `state_offload="cpu"`, fraction of currently free device memory used to size one streamed batch of optimizer states. It is recomputed every step; a single parameter whose states exceed it cannot be swapped in and `step()` raises. |
+| state_offload | `Literal["none", "cpu"]` | `"none"` | Optimizer-managed state offload. `none` disables it (training state may still be offloaded by `model.accelerator.fsdp_config.offload`); `cpu` keeps the moment states in host buffers, lowering peak device memory (supported for `type="adamw"` and `type="muon"`: `adamw` swaps its two moments in batches, and `muon` streams its single momentum buffer one parameter at a time while its AdamW leaf swaps in batches). |
+| state_offload_device_memory_fraction | `float` | `0.8` | With `state_offload="cpu"`, fraction of currently free device memory used to size one streamed batch of `SwapAdamW` optimizer states (for `type="adamw"`, and for the AdamW sibling leaf under `type="muon"`). It is recomputed every step; an AdamW parameter whose states exceed it cannot be swapped in and `step()` raises. Muon's own momentum streaming is not capped by this setting. |
 | state_offload_pin_memory | `bool` | `True` | With `state_offload="cpu"`, pin the host-side optimizer state buffers. Disable if page-locked memory is scarce. A failed pinned allocation degrades to pageable buffers (rank-0 warning) instead of failing the run. |
 
 ### WandbConfig

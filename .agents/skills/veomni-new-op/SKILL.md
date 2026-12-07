@@ -39,6 +39,8 @@ Use these separate mechanisms only when their semantics require them:
 
 - `veomni/ops/batch_invariant/` for the opt-in ATen patch controlled by
   `set_batch_invariant_mode(...)`;
+- `veomni/ops/layout/` for tensor layout helpers that follow the tensor
+  device and are not selected through `VeomniOp`;
 - `veomni/ops/install.py` for idempotent process-wide integrations such as
   registration with a third-party framework;
 - `veomni/distributed/hccl_premul_sum.py` for the NPU collective compatibility
@@ -165,6 +167,7 @@ selection is known; do not bypass its dataclass constructor or introduce an
 ambient validation context. Caches stay out of saved config dictionaries.
 
 Pass selections directly to the owning variant. On NPU, unweighted RMSNorm
-supports only `eager`; explicit `torch_npu`/`npu` must raise. The attention
-`eager` row preserves model-local eager math when present and otherwise
-forwards to `veomni_sdpa`; consumers do not remap eager themselves.
+supports only `eager`; explicit `torch_npu`/`npu` must raise. Under
+`MODELING_BACKEND=veomni`, `OpsImplementationConfig` normalizes `eager` to
+`veomni_eager`, and the registered `eager` and `veomni_eager` rows execute the
+pure-PyTorch implementation in `veomni/ops/kernels/attention/standard/eager.py`.

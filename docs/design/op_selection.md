@@ -24,10 +24,12 @@ If a field is not in this table, it is not an op-selection knob.
 | DSA attention | `dsa_attention_implementation` | `eager`, `flashmla_cudnn` (GLM-DSA), `tilelang` (DeepSeek-V4), `triton` (DeepSeek-V4), `cann` (DeepSeek-V4) | `"eager"` | Model `__init__` via an instance-local `VeomniOp` |
 | mHC | `mhc_implementation` | `eager`, `tilelang` (DeepSeek-V4, SM90+), `cann` (DeepSeek-V4, Ascend) | `"eager"` | Model `__init__` via three instance-local `VeomniOp`s (`pre`, `post`, `head`) |
 | QSA attention | `qsa_attention_implementation` | `eager`, `tilelang` (Qwen4-Exp, NVIDIA CUDA), `torch_npu` (Qwen4-Exp, Ascend NPU) | `"eager"` | Model `__init__` via an instance-local `VeomniOp` |
+| QSA indexer | `qsa_indexer_implementation` | `eager` | `"eager"` | Model `__init__` via an instance-local `VeomniOp` on the QSA indexer |
+| MiniMax sparse attention | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | NPU: `torch_npu`; otherwise: `eager` | Sparse layers bind `minimax_sparse_indexer/standard` for block selection and `minimax_sparse_attention/standard` for attention. Explicit `eager` uses PyTorch on every device. |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `"liger_kernel"` (GPU, MLU), `"chunk_loss"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | RMSNorm | `rms_norm_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
-| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"liger_kernel"` (GPU, MLU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp`. The activation is a **call argument** (`activation=config.hidden_act`), so a `gelu` model quantizes like a `silu` one; `liger_kernel` computes SiLU only on the `standard` variant and is skipped for anything else (the `geglu` variant is not selectable here; Gemma3 binds it in code, and there `liger_kernel` computes GELU-tanh) |
-| Dense projection | `linear_implementation` | `eager`, `qat` (SM90+, `dtype=fp8`), `torchao` (`dtype=fp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"eager"` | Model `__init__` via an instance-local `VeomniOp` (`standard` and `grouped` variants). Consumers: DeepSeek-V4 (`standard` + `grouped`), Qwen3 (`standard`), and Llama (`standard`) |
+| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat` (`dtype=fp8`, SM90+ or ROCm gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"liger_kernel"` (GPU, MLU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp`. The activation is a **call argument** (`activation=config.hidden_act`), so a `gelu` model quantizes like a `silu` one; `liger_kernel` computes SiLU only on the `standard` variant and is skipped for anything else (the `geglu` variant is not selectable here; Gemma3 binds it in code, and there `liger_kernel` computes GELU-tanh) |
+| Dense projection | `linear_implementation` | `eager`, `qat` (`dtype=fp8`, SM90+ or ROCm gfx942/gfx950), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) | `"eager"` | Model `__init__` via an instance-local `VeomniOp` (`standard` and `grouped` variants). Consumers: DeepSeek-V4 (`standard` + `grouped`), Qwen3 (`standard`), and Llama (`standard`) |
 | KV / indexer storage round | `kv_round_implementation` | `none`, `eager`, `triton` (NVIDIA SM89+; `fp4` is NVIDIA-only, `standard` / `deepseek_v4` also cover ROCm) | `"none"`; there is no host default | Model `__init__` via an instance-local `VeomniOp` on the variant that owns its geometry *and* element format: `deepseek_v4` fixes the model's two FP8 geometries, `fp4` stores E2M1, and `standard` is model-agnostic and takes them as call arguments. **DeepSeek-V4 is the only consumer** |
 | Rotary embedding | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3, DeepSeek-V4, Wan) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Vision-layout full rotary embedding | `rotary_pos_emb_vision_implementation` | `eager`, `torch_npu` | `"eager"` | Same `rope/full` op with an independent model-side implementation choice |
@@ -37,7 +39,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Kimi K3 chunked KDA | `chunk_kda_implementation` | `eager`, `ascendc` (Ascend NPU), `fla` (CUDA) | `"ascendc"` (NPU), `"eager"` (GPU) | Kimi K3 model `__init__` via an instance-local `VeomniOp`; `eager` is the `chunk_kda_naive` reference, `ascendc` runs guarded routing (SHA-pinned chunk indices, version assertions), `fla` refuses builds without the K3 gating contract |
 | Kimi K3 SituGLU | `situ_and_mul_implementation` | `eager`, `triton` (Triton-Ascend) | `"triton"` (NPU), `"eager"` (GPU) | Kimi K3 model `__init__` via an instance-local `VeomniOp`; the `eager` fp32 core is shared by the MoE expert loops |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `qat` (`dtype=fp8, fp4`, SM90+), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100), `fused_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `qat` (`dtype=fp8` on SM90+/ROCm; `dtype=fp4` on SM90+), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100), `fused_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
 
 ### Quantization is chosen per op, not as a recipe
 
@@ -296,19 +298,17 @@ See [`configs/text/deepseek_v4_mixed_precision.yaml`](../../configs/text/deepsee
 for a complete standalone override example. A bare string stays valid and means
 one row everywhere, which is what every existing config and checkpoint records.
 
-**The row name names the kernel; the format is an argument.** `qat` is TileLang's
-fake quantization, `torchao` is torchao's, `deepgemm` is the vendor's real GEMM --
-that much is what the name says. *Which* format it rounds to is `dtype`
-(`fp8`/`fp4` for `qat`, `fp8`/`nvfp4`/`mxfp4` for `torchao`, `fp8` for `deepgemm`), because
-one row serves several checkpoints and naming it after one format would either
-multiply rows or lie about the rest. There is no separate `enable` flag to keep in
-sync with it: turning quantization off for a site means naming a reference row such
-as `eager` or `liger_kernel` in that rule.
+**The row selects the kernel and `dtype` selects the format.** The `qat` rows use
+TileLang on NVIDIA and Triton on supported AMD GPUs; they fake-quantize dense
+projections to `fp8` and routed experts to `fp8` or `fp4` (FP4 remains NVIDIA-only).
+For dense projections, `torchao` provides `fp8` and `mxfp8` GEMMs
+and `nvfp4` and `mxfp4` fake quantization. The `deepgemm` row runs native
+`fp8` GEMMs. To keep a site in the model dtype, select a reference row such
+as `eager` in its override.
 
-**Emulated vs. native is also a call argument (`emulated`)**, because the same
-`torchao` row serves both native dynamic FP8 GEMMs (`dtype: fp8`, defaulting to
-`emulated: false`) and fake-quantized FP4/FP8 training (`emulated: true`, the
-default for `nvfp4` and `mxfp4`).
+**The `emulated` argument selects the execution mode.** On the `torchao` row,
+`fp8` and `mxfp8` default to native GEMMs. Set `emulated: true` to run their
+emulated arithmetic. The FP4 formats (`nvfp4` and `mxfp4`) default to fake quantization.
 
 ```yaml
 linear_implementation:
@@ -350,7 +350,11 @@ layers.<i>.hca_kv      the heavily-compressed attention's stored KV
 layers.<i>.csa_kv      the compressed-sparse attention's stored KV
 layers.<i>.indexer     the indexer's stored activations
 layers.<i>.indexer_q_b_proj
+mtp.0.main_proj        the first DSpark stage's main-state projection
 ```
+
+`layers.<i>` includes both backbone layers and DSpark stages; DSpark indices
+continue after `num_hidden_layers`.
 
 Projections that do not go through a site-tagged `VeomniOp` (such as plain
 `nn.Linear` router/compressor layers, or models that publish no sites) are
@@ -462,7 +466,7 @@ model:
 
 | Public value | Implementation | Sequence Parallel | Requirements |
 |-------|--------|:-:|---|
-| `eager` | Model-local PyTorch eager; otherwise `veomni_sdpa` | Yes for the SDPA path | — |
+| `eager` | Pure-PyTorch `veomni_eager` (`standard/eager.py`) | Yes after rewrite to `veomni_eager` | — |
 | `sdpa` | `F.scaled_dot_product_attention` | Yes after rewrite to `veomni_sdpa` | — |
 | `flash_attention_2` | Flash Attention v2 | Yes after rewrite | `flash-attn` |
 | `flash_attention_3` | Flash Attention v3 | Yes after rewrite | `flash-attn-interface` |
@@ -486,6 +490,7 @@ public values to VeOmni adapters:
 | `magi_attention` | `veomni_magi_attention` |
 | `sage_attention` | `veomni_sage_attention` |
 | `sdpa` | `veomni_sdpa` |
+| `eager` | `veomni_eager` |
 
 `apply_veomni_attention_patch()` registers those names and matching mask
 builders on Transformers' `ALL_ATTENTION_FUNCTIONS` /
@@ -500,12 +505,15 @@ ROCm-only GPU requirement and does not resolve on NVIDIA, Ascend, or MLU. Both
 `veomni_flash_attention_aiter` name are rejected on Ascend before Transformers
 can select its NPU attention path.
 
-The registered `eager` row uses the modeling file's `eager_attention_forward`
-when present, preserving model-specific math such as softcap and attention
-sinks. For modules without one (Flux, Qwen-Image, LTX-2.3, MiniMax-H3), that row
-forwards to `veomni_sdpa`, including its mask, packed-sequence, and Ulysses
-handling. Modeling reads `config.ops_config.attn_implementation` directly.
-Masked calls with a mask-less backend still use a separate `veomni_sdpa` handle.
+The `veomni_eager` row implements pure-PyTorch scaled dot-product attention
+(including GQA, softcap, sliding window, attention sinks `s_aux`, additive
+`position_bias`, packed-sequence splitting, and Ulysses SP exchanges) in
+`veomni/ops/kernels/attention/standard/eager.py`. Under
+`MODELING_BACKEND=veomni`, `eager` normalizes to `veomni_eager` on
+`OpsImplementationConfig`, while direct `eager` lookup runs the same
+pure-PyTorch kernel locally with `skip_ulysses=True`. Modeling reads
+`config.ops_config.attn_implementation` directly. Masked calls with a mask-less
+backend use a separate `veomni_sdpa` handle.
 
 FlexAttention requires a model-provided native `BlockMask`; VeOmni does not
 construct model-specific visibility. With Ulysses enabled, the mask must be
@@ -520,6 +528,10 @@ not rebased for head-specific masks. See
 - Plumbing: `veomni/models/auto.py` — `build_foundation_model(ops_implementation=...)`
 
 ### Qwen4-Exp QSA
+
+`qsa_indexer_implementation` is `eager`. It selects visible compressed blocks
+from ReLU scores. The model still owns the projections, RoPE, packed metadata,
+and compressed-row gather.
 
 `qsa_attention_implementation` accepts `eager`, `tilelang`, and `torch_npu`.
 `eager` expands the compact token selection into the dense reference path and
@@ -761,8 +773,8 @@ named `qwen3_5` in the former `OpSlot` registry. Kernel registrations must use
 | Value | Implementation | Requirements |
 |-------|---------------|---|
 | `liger_kernel` | Registered Liger SwiGLU row (SiLU only) | `liger-kernel` package |
-| `qat` | Registered TileLang blockwise FP8 fake-quant row | `tilelang`, NVIDIA SM90+ |
-| `torchao` | Registered dynamic FP8 GEMM and FP4 fake-quant row, `dtype=fp8`, `nvfp4`, or `mxfp4` ([Low-Precision Training](../usage/low_precision_training.md)) | `torchao` package |
+| `qat` | Registered blockwise FP8 fake-quant row | TileLang on NVIDIA SM90+; Triton on AMD gfx942/gfx950 |
+| `torchao` | Registered FP8 and MXFP8 GEMMs and FP4 fake quantization, `dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4` ([Low-Precision Training](../usage/low_precision_training.md)) | `torchao` package |
 | `deepgemm` | Real FP8 tensor-core forward, dgrad and wgrad through DeepGEMM (`dtype=fp8` only) | `deep_gemm` + `triton`, NVIDIA SM90 or SM100 |
 | `eager` | Registered PyTorch reference row | — |
 
@@ -771,8 +783,8 @@ named `qwen3_5` in the former `OpSlot` registry. Kernel registrations must use
 | Value | Implementation | Requirements |
 |-------|---------------|---|
 | `eager` | Registered row that calls the projection module | — |
-| `qat` | Registered TileLang blockwise FP8 fake-quant row | `tilelang`, NVIDIA SM90+ |
-| `torchao` | Registered dynamic FP8 GEMM and FP4 fake-quant row (`standard` only, `dtype=fp8`, `nvfp4`, or `mxfp4`; [Low-Precision Training](../usage/low_precision_training.md)) | `torchao` package |
+| `qat` | Registered blockwise FP8 fake-quant row | TileLang on NVIDIA SM90+; Triton on AMD gfx942/gfx950 |
+| `torchao` | Registered FP8 and MXFP8 GEMMs and FP4 fake quantization (`standard` only, `dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`; [Low-Precision Training](../usage/low_precision_training.md)) | `torchao` package |
 | `deepgemm` | Real FP8 tensor-core forward, dgrad and wgrad through DeepGEMM (`dtype=fp8` only; `standard` and `grouped`) | `deep_gemm` + `triton`, NVIDIA SM90 or SM100 |
 
 The quantizing rows refuse to run on a projection substituted after
@@ -929,7 +941,7 @@ raise during config validation or op binding.
 | `eager` | PyTorch expert loop | Any | Yes |
 | `fused_triton` | Triton group-gemm | GPU, SM70+ or MLU | Yes |
 | `fused_quack` | Quack CUTLASS/CuTe | GPU, SM90+ (H100+) | Yes |
-| `qat` | TileLang blockwise FP8/FP4 fake quantization over the Triton group-gemm | GPU, SM90+ (needs `tilelang`) | Yes |
+| `qat` | Blockwise FP8/FP4 fake quantization over the Triton group-gemm | FP8: NVIDIA SM90+ with TileLang or AMD gfx942/gfx950 with Triton; FP4: NVIDIA only | Yes |
 | `deepgemm` | DeepGEMM FP8 forward/dgrad/wgrad | NVIDIA Hopper SM90 / Blackwell SM100 | Yes |
 | `fused_npu` | NPU group-gemm | Ascend NPU | Yes |
 | `fused_mlu` | Apex grouped-GEMM | Cambricon MLU | Yes |
@@ -967,6 +979,15 @@ row matches the device. All three of its rows support EP through the same
 GEMMs). Every `moe_experts_lora` row hard-codes SwiGLU regardless of `hidden_act`. See
 [MoE-LoRA](../key_features/lora.md#5-moe-lora) for the per-row table and for how the
 two adapter layouts shard under EP.
+
+MiniMax M3 experts use the `swiglu_oai` variant, which registers `eager`,
+`fused_triton` and `fused_npu` only. It shares the standard merged-fc1 Triton
+and NPU paths (including EP) with `swiglu_alpha` and `swiglu_limit` arguments
+that replace SiLU with MiniMax's clamped activation: `gate` is clamped to
+`max=swiglu_limit` and `up` to `[-swiglu_limit, swiglu_limit]`, then the output
+is `(up + 1) * gate * sigmoid(swiglu_alpha * gate)` on the clamped values.
+Selecting an implementation without a row, such as `fused_quack`, fails at
+model build.
 
 DeepSeek-V4 keeps eager DSA indexer and attention as its defaults, with optional
 SM90+ `tilelang` and Ascend `cann` indexer and attention implementations, plus

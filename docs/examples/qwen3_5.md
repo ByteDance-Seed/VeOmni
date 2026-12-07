@@ -128,7 +128,8 @@ copies before the kernel. Other backends (`fla`, `eager`, NPU `triton`) and recu
 paths keep the expanded Q/K layout; Qwen3.5 and Qwen3.5-MoE still expand for `fla_npu` too.
 Qwen4-Exp also passes grouped Q/K to `fla_npu` for `Hv/Hk in {1, 2, 3, 4}`, with `g`/`beta`
 staying in value-head space. Larger ratios use expanded Q/K. Grouped value heads require a
-v26.9.1+ build that ships both AscendC GDN entries; the A2/A3 installs below pin the v26.10 line.
+v26.9.1+ build that ships both AscendC GDN entries. The installs below for Atlas A2 training
+products and Atlas A3 training products pin the v26.10 line.
 
 ## Start training on NPU
 
@@ -441,7 +442,7 @@ Qwen3.5 is a hybrid model alternating between softmax and linear attention layer
 
 For detailed implementation notes, see the
 [Ulysses documentation](../key_features/ulysses.md#-linear-attention-ulysses-gateddeltanet).
-For Ascend 910B4 Triton code generation, export TRITON_ASCEND_ARCH=Ascend910B4
+For Atlas A2 training products Triton code generation, export `TRITON_ASCEND_ARCH=Ascend910B4`
 before the first Triton import. The NPU CI regression step sets this variable
-explicitly; on a non-910B4 runner the regression test skips after checking the
-runtime device name.
+explicitly; on a non-Atlas A2 training products runner the regression test
+skips after checking the runtime device name.
