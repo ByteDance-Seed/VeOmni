@@ -292,7 +292,10 @@ class Glm5NextTextRMSNorm(nn.Module):
 
 
 class Glm5NextTextMLP(nn.Module):
-    # ── Dense MLP (text + shared experts) with swiglu_limit ──────────────────
+    # ── Dense MLP and shared experts. Clamp + act stay in the model dtype. ──
+    # ``gated_mlp`` upcasts a set ``swiglu_limit`` to fp32 for DeepSeek-V4 shared
+    # experts. Hugging Face GLM-5 clamps in the projection dtype, so this module
+    # does not call that op. Routed experts stay on ``moe_experts``.
     def __init__(self, config, intermediate_size=None):
         nn.Module.__init__(self)
         self.config = config
@@ -303,10 +306,13 @@ class Glm5NextTextMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
         self.limit = config.swiglu_limit
-        self.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", config.ops_config.gated_mlp_implementation)
 
     def forward(self, x):
-        return self.veomni_gated_mlp(self, x, swiglu_limit=self.limit, activation=self.config.hidden_act)
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        gate = gate.clamp(max=self.limit)
+        up = up.clamp(min=-self.limit, max=self.limit)
+        return self.down_proj(self.act_fn(gate) * up)
 
 
 # ======================================================================

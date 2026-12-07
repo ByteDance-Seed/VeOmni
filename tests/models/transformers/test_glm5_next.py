@@ -19,6 +19,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import torch
+from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMLP as HFGlm5NextTextMLP
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel as HFGlm5NextTextModel
 
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
@@ -29,6 +30,7 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+    Glm5NextTextMLP,
     Glm5NextTextModel,
 )
 
@@ -56,12 +58,36 @@ def _freeze_dsa_indexers(model: torch.nn.Module) -> None:
                 param.requires_grad_(False)
 
 
+def test_glm5_next_text_mlp_bf16_matches_hf():
+    """Dense and shared MLPs clamp and activate in bf16, matching Hugging Face."""
+    torch.manual_seed(0)
+    config = _tiny_config()
+    config._set_ops_implementation(eager_ops_config())
+    widths = (None, config.moe_intermediate_size * config.n_shared_experts)
+    for intermediate_size in widths:
+        hf = HFGlm5NextTextMLP(config, intermediate_size=intermediate_size).to(dtype=torch.bfloat16)
+        ours = Glm5NextTextMLP(config, intermediate_size=intermediate_size).to(dtype=torch.bfloat16)
+        ours.load_state_dict(hf.state_dict())
+        x = torch.randn(2, 4, config.hidden_size, dtype=torch.bfloat16)
+        x_hf = x.detach().clone().requires_grad_(True)
+        x_ours = x.detach().clone().requires_grad_(True)
+        out_hf = hf(x_hf)
+        out_ours = ours(x_ours)
+        assert torch.equal(out_hf, out_ours)
+        out_hf.sum().backward()
+        out_ours.sum().backward()
+        assert torch.equal(x_hf.grad, x_ours.grad)
+        for hf_param, our_param in zip(hf.parameters(), ours.parameters(), strict=True):
+            assert torch.equal(hf_param.grad, our_param.grad)
+
+
 def test_glm5_next_text_eager_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config()
     hf = HFGlm5NextTextModel(config)
     ours = _build_ours(config)
-    assert hasattr(ours.layers[0].mlp, "veomni_gated_mlp")
+    assert not hasattr(ours.layers[0].mlp, "veomni_gated_mlp")
+    assert not hasattr(ours.layers[2].mlp.shared_experts, "veomni_gated_mlp")
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
