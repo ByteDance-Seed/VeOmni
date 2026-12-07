@@ -60,14 +60,23 @@ def test_default_forward_without_a_native_forward_is_not_implemented():
 
 
 def test_all_registered_classes_are_module_mixins():
-    from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_MODEL_REGISTRY, BaseMixin
+    """Every registered module carries its own graph hooks.
+
+    A module is one class: the ``BaseMixin`` hook registry and the training
+    hooks the graph dispatches to live on the class the registry returns, so a
+    registered module is always ready to take part in a training graph.
+    """
+    from veomni.models.seed_omni import OMNI_MODEL_REGISTRY, BaseMixin
+    from veomni.models.seed_omni.mixins.training_module_mixin import TrainingModuleMixin
     from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
 
-    accelerated_keys = set(OMNI_ACCELERATED_MODEL_REGISTRY.valid_keys())
     for name in OMNI_MODEL_REGISTRY.valid_keys():
-        native_cls = OMNI_MODEL_REGISTRY[name]()
-        assert name in accelerated_keys, f"{name} must register OMNI_ACCELERATED_MODEL_REGISTRY"
-        assert issubclass(native_cls, PretrainedOmniModule), f"{name} native must inherit PretrainedOmniModule"
-        assert not issubclass(native_cls, BaseMixin), f"{name} native must not inherit BaseMixin"
-        accelerated_cls = OMNI_ACCELERATED_MODEL_REGISTRY[name]()
-        assert issubclass(accelerated_cls, BaseMixin), f"{name} accelerated must inherit BaseMixin"
+        module_cls = OMNI_MODEL_REGISTRY[name]()
+        assert issubclass(module_cls, PretrainedOmniModule), f"{name} must inherit PretrainedOmniModule"
+        assert issubclass(module_cls, BaseMixin), f"{name} must inherit BaseMixin"
+        assert issubclass(module_cls, TrainingModuleMixin), f"{name} must inherit TrainingModuleMixin"
+        no_split = getattr(module_cls, "_no_split_modules", None) or ()
+        assert module_cls.__name__ not in no_split, (
+            f"{name} ({module_cls.__name__}) must not list itself in _no_split_modules "
+            "(parallelize_model_fsdp2 shards _no_split_modules entries and then shards the root again)"
+        )
