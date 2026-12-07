@@ -210,9 +210,11 @@ class OmniModelRuntime:
     :meth:`OmniModel.named_omni_modules`, …).
     :meth:`forward` enters the (possibly FSDP-wrapped) :class:`OmniModel` so
     root leftover params unshard, then :meth:`OmniModel.forward` runs the
-    training graph. :meth:`get_module`, :meth:`clip_grad_norm`, :meth:`generate` and
-    :meth:`save_pretrained` stay on this wrapper, and so do
-    :attr:`optimizer` / :attr:`lr_scheduler`, which step every module's own.
+    training graph; :meth:`generate` likewise delegates the generation FSM loop
+    to :meth:`OmniModel.generate` with a runtime-aware ``node_runner``.
+    :meth:`get_module`, :meth:`clip_grad_norm` and :meth:`save_pretrained` stay
+    on this wrapper, and so do :attr:`optimizer` / :attr:`lr_scheduler`, which
+    step every module's own.
 
     :attr:`hf_source` is set when the modules were read from an upstream HF
     checkpoint; exports then write that checkpoint's layout.

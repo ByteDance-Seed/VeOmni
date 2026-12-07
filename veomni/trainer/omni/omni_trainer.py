@@ -37,8 +37,9 @@ Division of labour
   The lr-scheduler is built by :meth:`OmniModelRuntime._build_lr_scheduler`
   once ``train_steps`` is known from the dataset.
 * :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
-  (``self.model``): composes the module runtimes into one :class:`OmniModel`,
-  owns the graph loops, ParallelState scoping and graph tracing, aggregates the
+  (``self.model``): composes the module runtimes into one :class:`OmniModel`
+  (which owns the training DAG and generation FSM loops), supplies per-node
+  execution, ParallelState scoping and graph tracing, aggregates the
   per-module optimizers / schedulers behind ``MultiOptimizer`` /
   ``MultiLRScheduler``, and fans clipping and checkpoint load / save out to
   every module runtime.
