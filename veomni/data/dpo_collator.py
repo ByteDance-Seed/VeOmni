@@ -106,13 +106,12 @@ class DPOProvenanceCollator:
         sp_size, sp_rank = self.sp_size, self.sp_rank
         metadata = [feature.get(DPO_FEATURE_KEY) for feature in features]
         known = [isinstance(item, DPOFeatureSegments) for item in metadata]
-        # Never remove a same-named field belonging to an external producer.
-        clean = []
-        for feature, is_known in zip(features, known):
-            sample = {k: v for k, v in feature.items() if not (is_known and k == DPO_FEATURE_KEY)}
-            if isinstance(sample.get("labels"), torch.Tensor):
-                sample["labels"] = sample["labels"].clone()
-            clean.append(sample)
+        native_packing = type(self.collator) is MainCollator and self.collator.metadata_collate_func is None
+        clean = [{key: value for key, value in feature.items() if key != DPO_FEATURE_KEY} for feature in features]
+        if not native_packing:
+            for sample in clean:
+                if isinstance(sample.get("labels"), torch.Tensor):
+                    sample["labels"] = sample["labels"].clone()
         if not any(known):
             batch = self.collator(clean)
             batch[DPO_PROOF_KEY] = DPOInvalidProof("DPO feature provenance is missing")

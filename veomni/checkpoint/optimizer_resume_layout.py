@@ -141,6 +141,7 @@ def _scheduler_layout(leaf):
 def _local_layout(
     model, optimizer, scheduler_snapshot, scheduler_object, extra_digest, *, writing, frozen_digest=None, capture=False
 ):
+    from ..optim.adafactor import DistributedAdafactor
     from ..optim.checkpoint_adapter import rank_local_adamw_adapter
     from ..optim.muon import DistributedMuon
     from ..optim.optimizer import AnyPrecisionAdamW, MultiOptimizer
@@ -265,6 +266,7 @@ def _local_layout(
         if rank_local_adamw_adapter(leaf) is None and type(leaf) not in (
             torch.optim.AdamW,
             AnyPrecisionAdamW,
+            DistributedAdafactor,
             DistributedMuon,
             SwapAdamW,
         ):

@@ -615,11 +615,37 @@ def enable_high_precision_for_bf16():
         torch.backends.mlu.matmul.allow_bf16_reduced_precision_reduction = False
 
 
-def enable_full_determinism(seed: int):
+def enable_full_determinism(seed: int, *, strict: bool | None = None):
     """
     Helper function for reproducibility in distributed training.
     See https://pytorch.org/docs/stable/notes/randomness.html for details.
+
+    ``strict`` picks ``torch.use_deterministic_algorithms``'s ``warn_only``:
+
+    * ``None`` (the default) reads ``VEOMNI_DETERMINISM_STRICT`` from the
+      environment, so a launcher can opt in without a config field.
+    * ``True`` / ``False`` forces the value.
+
+    The two modes are not two strengths of one guarantee; only one of them is a
+    guarantee at all. ``warn_only=True`` prints a warning for an operator that has
+    no deterministic kernel and then runs the nondeterministic one anyway.
+    SDPA's and FlashAttention's backwards both take that path, so on
+    ``llada_v`` two runs of the same eight fixed steps still disagreed in the low
+    bits of the SigLIP ``q_proj`` gradient (29 of 419 parameters, ~1e-12), and
+    the divergence grew until the losses differed in the second decimal by step
+    6. ``warn_only=False`` makes those calls raise, or pick a deterministic
+    kernel where one exists, which is what a bitwise-reproducible run needs. It
+    costs throughput, so it stays opt-in.
+
+    Note what ``warn_only=False`` does *not* do: a masked SDPA call still has to
+    land on a backend that can run deterministically, and narrowing
+    ``torch.backends.cuda``'s SDPA backends is a separate concern this function
+    does not touch. On a path that has not narrowed them, strict mode raises
+    where the warning used to be.
     """
+    if strict is None:
+        raw = os.environ.get("VEOMNI_DETERMINISM_STRICT")
+        strict = raw is not None and raw.strip().lower() not in ("", "0", "false", "no")
 
     os.environ["PYTHONHASHSEED"] = str(seed)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
@@ -635,7 +661,7 @@ def enable_full_determinism(seed: int):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(True, warn_only=not strict)
     # Enable CUDNN deterministic mode
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
@@ -833,36 +859,68 @@ def make_list(item):
 
 
 class ProfilerWithMem:
-    """Thin wrapper that toggles CUDA-allocator tracing around profiler.step()"""
+    """Thin wrapper that records the CUDA-allocator history for the profiled steps.
+
+    The history captures a stack trace on every allocation, so it follows the
+    schedule rather than ``start()``: recorded from the first step, it costs
+    every step before ``start_step`` and fills the snapshot with them.
+    """
 
     def __init__(self, inner):
         self._p = inner
+        self._recording = False
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
 
     # delegate ctx-manager behaviour
     def __enter__(self):
-        return self._p.__enter__()
+        self._p.__enter__()
+        self._follow_schedule()
+        return self
 
     def __exit__(self, *a):
-        return self._p.__exit__(*a)
+        try:
+            return self._p.__exit__(*a)
+        finally:
+            self._set_recording(False)
+
+    def _set_recording(self, enabled: bool) -> None:
+        if enabled == self._recording:
+            return
+        memory = get_torch_device().memory
+        if enabled and get_device_type() == "cuda":
+            try:
+                # Keep stacks for live allocations; recording every free traceback
+                # can crash profiler-enabled training during activation recomputation.
+                memory._record_memory_history(enabled="all", context="state")
+            except TypeError:
+                memory._record_memory_history(enabled="all")
+        else:
+            memory._record_memory_history(enabled="all" if enabled else None)
+        self._recording = enabled
+
+    def _follow_schedule(self) -> None:
+        # The trace handler dumps the snapshot inside the step that ends the
+        # window, before this runs, so stopping here keeps the dumped history.
+        action = getattr(self._p, "current_action", None)
+        self._set_recording(action is None or action.name != "NONE")
 
     def start(self):
         out = self._p.start()
-        memory = get_torch_device().memory
-        if get_device_type() == "cuda":
-            # Keep stacks for live allocations; recording every free traceback
-            # can crash profiler-enabled training during activation recomputation.
-            memory._record_memory_history(context="state")
-        else:
-            memory._record_memory_history()
+        self._follow_schedule()
         return out
 
     def stop(self):
-        out = self._p.stop()
-        get_torch_device().memory._record_memory_history(enabled=None)  # step recording memory snapshot
-        return out
+        try:
+            return self._p.stop()
+        finally:
+            self._set_recording(False)
 
     def step(self, *a, **kw):
-        return self._p.step(*a, **kw)
+        out = self._p.step(*a, **kw)
+        self._follow_schedule()
+        return out
 
 
 def create_profiler(
@@ -914,8 +972,9 @@ def create_profiler(
             p.export_chrome_trace(trace_file)
         logger.info(f"Profiling result saved at {trace_file}.")
 
-        get_torch_device().memory._dump_snapshot(gpu_memory_file)
-        logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
+        if profile_memory:
+            get_torch_device().memory._dump_snapshot(gpu_memory_file)
+            logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
 
         if trace_dir.startswith("hdfs://"):
             copy(trace_file, trace_dir)
