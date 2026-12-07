@@ -474,16 +474,6 @@
     ]
   },
   {
-    "name": "muon-offload-parallel-unit",
-    "suite": "unit",
-    "conditional": false,
-    "args": [
-      "-s",
-      "-x",
-      "tests/optim/test_muon_offload_parallel.py"
-    ]
-  },
-  {
     "name": "muon-offload-unit",
     "suite": "unit",
     "conditional": false,
@@ -491,16 +481,6 @@
       "-s",
       "-x",
       "tests/optim/test_muon_offload.py"
-    ]
-  },
-  {
-    "name": "muon-offload-device-unit",
-    "suite": "unit",
-    "conditional": false,
-    "args": [
-      "-s",
-      "-x",
-      "tests/optim/test_muon_offload_device.py"
     ]
   },
   {

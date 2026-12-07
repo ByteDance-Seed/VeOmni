@@ -396,8 +396,14 @@ def _build_qwen3_moe(device: torch.device) -> nn.Module:
     )
 
 
-def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict, *, nesterov: bool = True) -> dict:
-    """Single-process golden Muon step on the full Qwen3-MoE toy."""
+def _qwen3_moe_golden_state(
+    device: torch.device,
+    full_shapes: dict,
+    *,
+    nesterov: bool = True,
+    steps: int = 1,
+) -> dict:
+    """Single-process golden Muon step(s) on the full Qwen3-MoE toy."""
     model = _build_qwen3_moe(device)
     _force_reinit(model, SEED, device)
 
@@ -413,11 +419,12 @@ def _qwen3_moe_golden_state(device: torch.device, full_shapes: dict, *, nesterov
         adjust_lr_fn="match_rms_adamw",
     )
     name_to_param = dict(zip(muon_names, muon_params))
-    for fqn, p in name_to_param.items():
-        full = _full_grad(fqn, full_shapes[fqn], step=0)
-        p.grad = full.to(device)
-    opt.step()
-    opt.zero_grad()
+    for step_idx in range(steps):
+        for fqn, p in name_to_param.items():
+            full = _full_grad(fqn, full_shapes[fqn], step=step_idx)
+            p.grad = full.to(device)
+        opt.step()
+        opt.zero_grad()
 
     out: dict[str, torch.Tensor] = {}
     name_set = set(muon_names)
@@ -464,6 +471,7 @@ def _run_qwen3_moe(
     init_dist: bool = True,
     offload: bool = False,
     nesterov: bool = True,
+    steps: int = 1,
 ) -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     device_type = get_device_type()
@@ -547,22 +555,23 @@ def _run_qwen3_moe(
             opt = DistributedMuon(muon_params, **muon_kwargs)
         name_to_param = dict(zip(muon_names, muon_params))
         ep_rank = ps.extra_parallel_rank("ep")
-        for fqn, p in name_to_param.items():
-            full = _full_grad(fqn, full_shapes[fqn], step=0)
-            if isinstance(p, DTensor):
-                ep_factor = full.shape[0] // p.shape[0]
-                local_full = _ep_local_slice(full, ep_factor, ep_rank) if ep_factor > 1 else full
-                full_dt = DTensor.from_local(
-                    local_full.to(device),
-                    device_mesh=p.device_mesh,
-                    placements=[Replicate()] * p.device_mesh.ndim,
-                    run_check=False,
-                )
-                p.grad = full_dt.redistribute(device_mesh=p.device_mesh, placements=p.placements)
-            else:
-                p.grad = full.to(device)
-        opt.step()
-        opt.zero_grad()
+        for step_idx in range(steps):
+            for fqn, p in name_to_param.items():
+                full = _full_grad(fqn, full_shapes[fqn], step=step_idx)
+                if isinstance(p, DTensor):
+                    ep_factor = full.shape[0] // p.shape[0]
+                    local_full = _ep_local_slice(full, ep_factor, ep_rank) if ep_factor > 1 else full
+                    full_dt = DTensor.from_local(
+                        local_full.to(device),
+                        device_mesh=p.device_mesh,
+                        placements=[Replicate()] * p.device_mesh.ndim,
+                        run_check=False,
+                    )
+                    p.grad = full_dt.redistribute(device_mesh=p.device_mesh, placements=p.placements)
+                else:
+                    p.grad = full.to(device)
+            opt.step()
+            opt.zero_grad()
 
         ep_group = ep_mesh.get_group()
         fsdp_state: dict[str, torch.Tensor] = {}
@@ -586,7 +595,7 @@ def _run_qwen3_moe(
             device_backend.empty_cache()
 
         if rank == 0:
-            golden = _qwen3_moe_golden_state(device, full_shapes, nesterov=nesterov)
+            golden = _qwen3_moe_golden_state(device, full_shapes, nesterov=nesterov, steps=steps)
             common = set(fsdp_state.keys()) & set(golden.keys())
             assert common, (
                 f"no common keys between fsdp ({list(fsdp_state)[:4]}...) and golden ({list(golden)[:4]}...)"
@@ -798,9 +807,11 @@ def _run_moe_all() -> None:
     scenarios = [
         lambda: _run_qwen3_moe(use_zero_comm=False, init_dist=False),
         lambda: _run_qwen3_moe(use_zero_comm=True, init_dist=False),
-        # Offloaded Muon with a one-parameter budget: a bucket spans swap batches, and
-        # ``nesterov=False`` makes ``update`` alias the buffer being swapped out.
-        lambda: _run_qwen3_moe(use_zero_comm=False, init_dist=False, offload=True, nesterov=False),
+        # Offloaded Muon with a one-parameter budget over two steps: a bucket
+        # spans swap batches, ``nesterov=False`` aliases the momentum buffer
+        # being swapped out, and step 2 verifies the momentum written back to
+        # host memory on step 1 matches the resident reference.
+        lambda: _run_qwen3_moe(use_zero_comm=False, init_dist=False, offload=True, nesterov=False, steps=2),
         lambda: _run_qwen3_moe_smoke(use_zero_comm=False, init_dist=False),
         lambda: _run_qwen3_moe_smoke(use_zero_comm=True, init_dist=False),
     ]
@@ -899,7 +910,7 @@ if __name__ == "__main__":
         # up is [64, 32] and down is [32, 64], so 4 blocks divide both evenly.
         _run_dense(head_blocks=4)
     elif args.mode == "moe_offload":
-        _run_qwen3_moe(use_zero_comm=False, offload=True, nesterov=False)
+        _run_qwen3_moe(use_zero_comm=False, offload=True, nesterov=False, steps=2)
     elif args.mode == "smoke":
         _run_qwen3_moe_smoke(use_zero_comm=bool(args.zero_comm))
     else:
