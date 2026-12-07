@@ -145,6 +145,27 @@ def _ulysses_head_shard_meta(num_heads: int, *, what: str) -> tuple[int, int, in
     return sp_size, int(parallel_state.ulysses_rank), num_heads // sp_size
 
 
+def _host_tail_padding_length(kwargs: dict) -> int:
+    """Return the known SP/pad tail length without touching accelerator tensors.
+
+    Prefer ``tail_padding_length_host`` (Python int from the collator). A CPU
+    ``tail_padding_length`` tensor is accepted for direct callers. An
+    accelerator tensor is ignored rather than synchronized: host slices must
+    then already be content-only, or the pad segment will count as a sample.
+    """
+    host = kwargs.get("tail_padding_length_host")
+    if host is not None:
+        return int(host)
+    value = kwargs.get("tail_padding_length", 0)
+    if value is None:
+        return 0
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu":
+            return 0
+        return int(value.item())
+    return int(value)
+
+
 def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
     """Fail fast when multiple samples share one packed row.
 
@@ -153,8 +174,7 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
     Prefer the collator's host-side ``packed_sequence_slices`` (no device sync);
     fall back to ``cu_seq_lens_q`` for direct callers. Ignore a known SP/pad tail.
     """
-    tail_pads = kwargs.get("tail_padding_length", 0)
-    tail_pads = 0 if tail_pads is None else int(tail_pads)
+    tail_pads = _host_tail_padding_length(kwargs)
 
     slices = kwargs.get("packed_sequence_slices")
     if slices is not None:
@@ -168,10 +188,14 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
             return
         if not isinstance(cu, torch.Tensor):
             cu = torch.as_tensor(cu, dtype=torch.long)
+        elif cu.device.type != "cpu":
+            # Avoid synchronizing just to classify packing; collated batches
+            # should hit the host-slices path above.
+            return
         seg_lens = torch.diff(cu)
-        if tail_pads > 0 and seg_lens.numel() > 0 and int(seg_lens[-1]) == tail_pads:
+        if tail_pads > 0 and seg_lens.numel() > 0 and int(seg_lens[-1].item()) == tail_pads:
             seg_lens = seg_lens[:-1]
-        num_samples = int((seg_lens > 0).sum())
+        num_samples = int((seg_lens > 0).sum().item())
 
     if num_samples > 1:
         raise ValueError(
@@ -2391,16 +2415,19 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
         precomputed_max_seqlen = vit_metadata.get("max_seqlen")
         # --- Patch.1 ---
 
-        # Prefer host grid list from vit_metadata (no device→host sync). Unflattened
-        # video [t,h,w] expands with the same .repeat(t, 1) order as the HF helper /
-        # flattened [[1,h,w]] * t path from get_video_features.
-        if precomputed_grid_thw_list is not None:
+        # Match Transformers 5.16.1 ``get_vision_position_ids``: an explicit
+        # ``kwargs["position_ids"]`` override wins even when host vit_metadata is
+        # present. Only then fall back to host-list RoPE (no device sync) or the
+        # runtime helper. Unflattened video [t,h,w] expands with the same
+        # .repeat(t, 1) order as the HF helper / flattened [[1,h,w]] * t path.
+        position_ids = kwargs.pop("position_ids", None)
+        if position_ids is None and precomputed_grid_thw_list is not None:
             position_ids = _vision_position_ids_from_grid_list(
                 precomputed_grid_thw_list,
                 self.spatial_merge_size,
                 device=hidden_states.device,
             )
-        else:
+        elif position_ids is None:
             position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
 
         if precomputed_cu_seqlens is not None:

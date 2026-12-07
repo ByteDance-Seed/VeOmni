@@ -268,6 +268,52 @@ def test_vision_position_ids_from_host_grid_match_fallback():
     assert torch.equal(host, fallback)
 
 
+def test_glm5_next_vision_honors_explicit_position_ids_over_host_grid(monkeypatch):
+    """Explicit kwargs position_ids must win even when vit_metadata supplies a host grid."""
+    from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
+
+    host_calls = {"n": 0}
+    real_host = gen._vision_position_ids_from_grid_list
+
+    def counting_host(*args, **kwargs):
+        host_calls["n"] += 1
+        return real_host(*args, **kwargs)
+
+    monkeypatch.setattr(gen, "_vision_position_ids_from_grid_list", counting_host)
+
+    config = _tiny_mm_config()
+    ours = _build_ours(config, architecture="Glm5NextForConditionalGeneration")
+    visual = ours.model.visual.eval()
+    merge = visual.spatial_merge_size
+    h = w = merge * 2
+    grid = torch.tensor([[1, h, w]], dtype=torch.long)
+    n_tokens = int(grid.prod(dim=-1).sum().item())
+    feat = visual.config.in_channels * visual.config.temporal_patch_size * visual.config.patch_size**2
+    pixels = torch.randn(n_tokens, feat)
+    explicit = torch.full((n_tokens, 2), 7, dtype=torch.long)
+
+    captured = {}
+    orig_rotary = visual.rotary_pos_emb.forward
+
+    def capture_rotary(position_ids):
+        captured["ids"] = position_ids.detach().clone()
+        return orig_rotary(position_ids)
+
+    monkeypatch.setattr(visual.rotary_pos_emb, "forward", capture_rotary)
+
+    with torch.no_grad():
+        visual(
+            pixels,
+            grid_thw=grid,
+            vit_metadata={"grid_thw_list": grid.tolist()},
+            position_ids=explicit,
+        )
+
+    assert "ids" in captured
+    assert torch.equal(captured["ids"], explicit)
+    assert host_calls["n"] == 0
+
+
 def test_glm5_next_rejects_switch_style_router_aux():
     config = _tiny_config()
     ours = _build_ours(config, architecture="Glm5NextForCausalLM")
@@ -401,8 +447,56 @@ def test_glm5_next_rejects_packed_via_host_slices():
     else:
         raise AssertionError("expected packed multi-sample rejection from host slices")
 
-    # Known pad tail is ignored so a single content sample passes.
+    # Prefer host int so a known pad tail does not require reading device tensors.
+    _reject_packed_multi_sample_batch(
+        {
+            "packed_sequence_slices": ((0, 3), (3, 8)),
+            "tail_padding_length_host": 5,
+            "tail_padding_length": torch.tensor(5, dtype=torch.int32),
+        }
+    )
+
+    # CPU int / CPU tensor still work for direct callers without the host field.
     _reject_packed_multi_sample_batch({"packed_sequence_slices": ((0, 3), (3, 8)), "tail_padding_length": 5})
+    _reject_packed_multi_sample_batch(
+        {"packed_sequence_slices": ((0, 3), (3, 8)), "tail_padding_length": torch.tensor(5, dtype=torch.int32)}
+    )
+
+
+def test_glm5_next_packing_guard_ignores_accelerator_tail_without_sync():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_packed_multi_sample_batch
+
+    class _AccelTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, torch.as_tensor(data, dtype=torch.int32), require_grad=False)
+
+        @property
+        def device(self):
+            return torch.device("meta")
+
+        def item(self):
+            raise AssertionError("packing guard must not synchronize via .item() on accelerator tensors")
+
+        def __int__(self):
+            raise AssertionError("packing guard must not synchronize via int() on accelerator tensors")
+
+    accel = _AccelTensor(5)
+    # Without a host pad length, the pad segment still counts — and must not sync.
+    try:
+        _reject_packed_multi_sample_batch({"packed_sequence_slices": ((0, 3), (3, 8)), "tail_padding_length": accel})
+    except ValueError as exc:
+        assert "packed multi-sample" in str(exc)
+    else:
+        raise AssertionError("expected rejection when accelerator pad length is ignored")
+
+    _reject_packed_multi_sample_batch(
+        {
+            "packed_sequence_slices": ((0, 3), (3, 8)),
+            "tail_padding_length": accel,
+            "tail_padding_length_host": 5,
+        }
+    )
 
 
 def test_eager_dsa_zeros_empty_query_rows():

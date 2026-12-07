@@ -193,6 +193,7 @@ def test_qwen2_5vl_is_an_alias_of_qwen2vl():
         ("qwen2_5vl", True),
         ("qwen3vl", True),
         ("glm5_next", True),
+        ("glm5_next_text", False),
     ],
 )
 def test_one_registry_holds_both_template_kinds(template_name, is_multimodal):
@@ -270,6 +271,7 @@ class _Glm5NextSpecialTokenizer:
     unk_token_id = -1
     eos_token = "<|endoftext|>"
     eos_token_id = 40
+    chat_template = "{{ glm5_next native }}"
     _SPECIALS = {
         "<|begin_of_image|>": 12,
         "<|end_of_image|>": 13,
@@ -304,6 +306,10 @@ class _Glm5NextSpecialTokenizer:
                 ids.append(ord(text[position]) + 1000)
                 position += 1
         return ids
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+        assert tokenize is False
+        return _render_fake_glm_chat_template(messages, add_generation_prompt=add_generation_prompt)
 
 
 class _Glm5NextNativeProcessor:
@@ -364,6 +370,44 @@ def test_glm5_next_template_matches_native_prefix_and_supervises_stop():
     assert labels[-1] == tokenizer.eos_token_id
     yo_id = tokenizer.encode("yo", add_special_tokens=False)[0]
     assert yo_id in labels
+
+
+def test_glm5_next_text_template_matches_native_prefix_and_supervises_stop():
+    tokenizer = _Glm5NextSpecialTokenizer()
+    template = build_chat_template("glm5_next_text", tokenizer)
+    assert not isinstance(template, MultimodalChatTemplate)
+    encoded = template.encode_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "yo"},
+        ],
+        max_seq_len=8192,
+    )
+    input_ids = encoded["input_ids"].tolist()
+    labels = encoded["labels"].tolist()
+    expected_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    expected_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(expected_messages, add_generation_prompt=False),
+        add_special_tokens=False,
+    ) + [tokenizer.eos_token_id]
+    prompt_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(expected_messages[:1], add_generation_prompt=True),
+        add_special_tokens=False,
+    )
+    assert input_ids == expected_ids
+    assert input_ids[:2] == [tokenizer._SPECIALS["[gMASK]"], tokenizer._SPECIALS["<sop>"]]
+    assert tokenizer._SPECIALS["<|im_start|>"] not in input_ids
+    assert labels[: len(prompt_ids)] == [IGNORE_INDEX] * len(prompt_ids)
+    assert labels[len(prompt_ids) :] == expected_ids[len(prompt_ids) :]
+    assert labels[-1] == tokenizer.eos_token_id
+
+
+def test_glm5_next_text_template_built_from_processor_uses_tokenizer():
+    tokenizer = _Glm5NextSpecialTokenizer()
+    template = build_chat_template("glm5_next_text", _Glm5NextNativeProcessor(tokenizer))
+    assert template.tokenizer is tokenizer
+    encoded = template.encode_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
+    assert encoded["input_ids"][0].item() == tokenizer._SPECIALS["[gMASK]"]
 
 
 def test_glm5_next_template_appends_eos_only_after_final_assistant():

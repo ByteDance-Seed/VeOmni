@@ -2,7 +2,8 @@
 # checkpoint; official HF releases ship FP8 and need conversion first.
 #
 # For VLM SFT see configs/multimodal/glm5_next/glm5_next.yaml (requires
-# chat_template: glm5_next).
+# chat_template: glm5_next). Text SFT must use glm5_next_text (native
+# [gMASK]<sop> / <|user|> jinja), not chatml.
 #
 # Prefer a text-tower checkpoint (`model_type: glm5_next_text`,
 # `architectures: [Glm5NextForCausalLM]`) so training does not load the ViT.
@@ -59,7 +60,7 @@ model:
     ep_size: 1
     fsdp_config:
       fsdp_mode: fsdp2
-  chat_template: chatml
+  chat_template: glm5_next_text
 
 data:
   train_path: tulu-3-sft-mixture

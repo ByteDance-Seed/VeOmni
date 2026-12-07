@@ -153,6 +153,7 @@ def test_data_collator_pad_to_length_sp_disabled(monkeypatch, features_two_sampl
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))
@@ -193,6 +194,7 @@ def test_seqcls_collator_pad_to_length_sp_enabled(monkeypatch, features_two_samp
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))
@@ -217,6 +219,7 @@ def test_seqcls_collator_pad_to_length_sp_enabled(monkeypatch, features_two_samp
     assert torch.equal(out["cu_seq_lens_k"], exp_cu_seq_lens)
     assert torch.equal(out["linear_attn_cu_seq_lens_q"], exp_cu_seq_lens)
     assert int(out["tail_padding_length"]) == 3
+    assert out["tail_padding_length_host"] == 3
     assert out["max_length_q"] == exp_max_length
     assert out["max_length_k"] == exp_max_length
     _assert_host_packed_metadata(out, ((0, 3), (3, 5), (5, 8)))

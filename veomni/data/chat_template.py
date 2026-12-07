@@ -491,72 +491,43 @@ class Qwen2VLChatTemplate(Qwen2VLTemplate):
 CHAT_TEMPLATE_REGISTRY.register("qwen2_5vl", Qwen2VLChatTemplate)
 
 
-@CHAT_TEMPLATE_REGISTRY.register("glm5_next")
-class Glm5NextChatTemplate(MultimodalChatTemplate):
-    """GLM-5.3-Flash media expansion with the processor's native chat template.
+class _Glm5NextNativeEncodeMixin:
+    """Shared GLM native jinja encode + assistant-only labels (text and VLM)."""
 
-    Media placeholders are expanded from Qwen-VL-style ``num_tokens`` so
-    ``process_sample_qwen_vl`` can still derive ``image_mask`` / ``video_mask``
-    via TYPE2INDEX remapping. Conversation text is rendered with the
-    checkpoint's own jinja (``apply_chat_template``) so training matches
-    native inference (``[gMASK]<sop>``, Reasoning Effort system, ``<think>``).
-    Assistant-only labels use turn-by-turn prefix diffs like MiniMax M3 VL.
-    A supervised ``eos_token`` is appended only after the **final** assistant
-    turn: mid-conversation native history is ``…answer<|user|>…`` (no
-    ``<|endoftext|>``), while a last-turn stop still needs an explicit target
-    because the released GLM jinja omits eos.
-
-    Do not point VLM jobs at ``qwen3vl``: the released GLM tokenizer has
-    neither Qwen pad token.
-    """
-
-    _MEDIA_MARKERS = (
-        "<|image|>",
-        "<|video|>",
-        "<|begin_of_image|>",
-        "<|end_of_image|>",
-        "<|begin_of_video|>",
-        "<|end_of_video|>",
-    )
     _ROLE_MARKERS = ("<|system|>", "<|user|>", "<|assistant|>")
     _PREFIX_TOKENS = ("[gMASK]", "<sop>")
     _THINK_TOKENS = ("<think>", "</think>")
+    _template_name = "glm5_next"
 
-    def __init__(self, processor: "ProcessorMixin") -> None:
-        super().__init__(processor)
-        self.image_pad = "<|image|>"
-        self.video_pad = "<|video|>"
-        self.image_token_id = self.tokenizer.convert_tokens_to_ids(self.image_pad)
-        self.video_token_id = self.tokenizer.convert_tokens_to_ids(self.video_pad)
+    def _require_glm_native_tokens(self, required: Sequence[str]) -> None:
         unk_token_id = getattr(self.tokenizer, "unk_token_id", None)
-        required = self._MEDIA_MARKERS + self._ROLE_MARKERS + self._PREFIX_TOKENS + self._THINK_TOKENS
         missing = []
         for token in required:
             token_id = self.tokenizer.convert_tokens_to_ids(token)
             if token_id is None or (unk_token_id is not None and token_id == unk_token_id):
                 missing.append(token)
         if missing:
-            raise ValueError(f"The glm5_next chat template requires the {' and '.join(missing)} tokenizer tokens.")
+            raise ValueError(
+                f"The {self._template_name} chat template requires the {' and '.join(missing)} tokenizer tokens."
+            )
         if getattr(self.tokenizer, "eos_token_id", None) is None:
-            raise ValueError("The glm5_next chat template requires tokenizer.eos_token_id for supervised stop tokens.")
+            raise ValueError(
+                f"The {self._template_name} chat template requires tokenizer.eos_token_id for supervised stop tokens."
+            )
+
+    def _require_apply_chat_template(self, apply_owner: Any) -> None:
         if (
-            getattr(self.processor, "apply_chat_template", None) is None
+            getattr(apply_owner, "apply_chat_template", None) is None
             and getattr(self.tokenizer, "apply_chat_template", None) is None
         ):
             raise ValueError(
-                "The glm5_next chat template requires processor.apply_chat_template "
-                "or tokenizer.apply_chat_template (checkpoint native jinja)."
+                f"The {self._template_name} chat template requires apply_chat_template "
+                "(checkpoint native jinja) on the processor or tokenizer."
             )
-        logger.info_rank0("Glm5NextChatTemplate will not truncate sequence when longer than [max_seq_lens].")
-
-    def image_pattern(self, token_num: int) -> str:
-        return f"<|begin_of_image|>{self.image_pad * token_num}<|end_of_image|>"
-
-    def video_pattern(self, token_num: int) -> str:
-        return f"<|begin_of_video|>{self.video_pad * token_num}<|end_of_video|>"
+        self._apply_owner = apply_owner
 
     def _apply_chat_template(self, messages: List[Dict[str, str]], *, add_generation_prompt: bool) -> str:
-        apply = getattr(self.processor, "apply_chat_template", None)
+        apply = getattr(self._apply_owner, "apply_chat_template", None)
         if apply is None:
             apply = self.tokenizer.apply_chat_template
         return apply(messages, tokenize=False, add_generation_prompt=add_generation_prompt)
@@ -607,6 +578,81 @@ class Glm5NextChatTemplate(MultimodalChatTemplate):
             "attention_mask": torch.ones(len(input_ids), dtype=torch.long),
             "labels": torch.tensor(labels),
         }
+
+
+@CHAT_TEMPLATE_REGISTRY.register("glm5_next_text")
+class Glm5NextTextChatTemplate(_Glm5NextNativeEncodeMixin, ChatTemplate):
+    """Text-only GLM-5.3-Flash native chat template (``[gMASK]<sop>``, ``<think>``).
+
+    Use this for text SFT instead of ``chatml``: ChatML's ``<|im_start|>`` markers
+    do not match the released GLM tokenizer / inference jinja. Labels follow the
+    same assistant-only + final-eos policy as the multimodal ``glm5_next`` template.
+    """
+
+    _template_name = "glm5_next_text"
+
+    def __init__(self, tokenizer_or_processor: Union["PreTrainedTokenizer", "ProcessorMixin"]) -> None:
+        super().__init__(tokenizer_or_processor)
+        required = self._ROLE_MARKERS + self._PREFIX_TOKENS + self._THINK_TOKENS
+        self._require_glm_native_tokens(required)
+        self._require_apply_chat_template(tokenizer_or_processor)
+
+    def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, torch.Tensor]:
+        normalized = [{"role": message["role"], "content": message["content"]} for message in messages]
+        tokenized = self._tokenize_and_label(normalized)
+        return {key: value[-max_seq_len:] for key, value in tokenized.items()}
+
+    def get_jinja_template(self) -> str:
+        if not getattr(self.tokenizer, "chat_template", None):
+            raise ValueError("The tokenizer does not define a native chat template.")
+        return self.tokenizer.chat_template
+
+
+@CHAT_TEMPLATE_REGISTRY.register("glm5_next")
+class Glm5NextChatTemplate(_Glm5NextNativeEncodeMixin, MultimodalChatTemplate):
+    """GLM-5.3-Flash media expansion with the processor's native chat template.
+
+    Media placeholders are expanded from Qwen-VL-style ``num_tokens`` so
+    ``process_sample_qwen_vl`` can still derive ``image_mask`` / ``video_mask``
+    via TYPE2INDEX remapping. Conversation text is rendered with the
+    checkpoint's own jinja (``apply_chat_template``) so training matches
+    native inference (``[gMASK]<sop>``, Reasoning Effort system, ``<think>``).
+    Assistant-only labels use turn-by-turn prefix diffs like MiniMax M3 VL.
+    A supervised ``eos_token`` is appended only after the **final** assistant
+    turn: mid-conversation native history is ``…answer<|user|>…`` (no
+    ``<|endoftext|>``), while a last-turn stop still needs an explicit target
+    because the released GLM jinja omits eos.
+
+    Do not point VLM jobs at ``qwen3vl``: the released GLM tokenizer has
+    neither Qwen pad token. Text-only jobs should use ``glm5_next_text``.
+    """
+
+    _MEDIA_MARKERS = (
+        "<|image|>",
+        "<|video|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+    _template_name = "glm5_next"
+
+    def __init__(self, processor: "ProcessorMixin") -> None:
+        super().__init__(processor)
+        self.image_pad = "<|image|>"
+        self.video_pad = "<|video|>"
+        self.image_token_id = self.tokenizer.convert_tokens_to_ids(self.image_pad)
+        self.video_token_id = self.tokenizer.convert_tokens_to_ids(self.video_pad)
+        required = self._MEDIA_MARKERS + self._ROLE_MARKERS + self._PREFIX_TOKENS + self._THINK_TOKENS
+        self._require_glm_native_tokens(required)
+        self._require_apply_chat_template(processor)
+        logger.info_rank0("Glm5NextChatTemplate will not truncate sequence when longer than [max_seq_lens].")
+
+    def image_pattern(self, token_num: int) -> str:
+        return f"<|begin_of_image|>{self.image_pad * token_num}<|end_of_image|>"
+
+    def video_pattern(self, token_num: int) -> str:
+        return f"<|begin_of_video|>{self.video_pad * token_num}<|end_of_video|>"
 
     def encode_messages(
         self, conversations: Sequence[Any], num_tokens: Dict[str, List[int]] = None, **kwargs
