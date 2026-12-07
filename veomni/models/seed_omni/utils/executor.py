@@ -25,14 +25,9 @@ from contextlib import nullcontext
 from typing import Any, Callable, ContextManager, Dict, Optional
 
 from ..graphs.base import NodeDef
+from ..modeling_omni import LOSS_KEY
 from .dispatch import call_graph_endpoint, unwrap_graph_module
 from .graph_profiler import GraphProfiler
-
-
-# Matches ``veomni.models.seed_omni.modeling_omni.LOSS_KEY`` without importing
-# ``modeling_omni`` at module load (which would cycle once ``OmniModel`` calls
-# into this executor).
-_LOSS_KEY = "_loss"
 
 
 def execute_train_node(
@@ -83,10 +78,13 @@ def execute_train_node(
 
 
 class TrainNodeRunner:
-    """The ``node_runner`` VeOmni uses inside :meth:`OmniModel.forward`.
+    """The ``node_runner`` VeOmni injects into :meth:`OmniModel.forward`.
 
-    State is per-forward (``_prev_node`` only exists to label node transitions),
-    so the model builds one per step rather than reusing it.
+    :meth:`OmniModel.forward` owns the graph walk and knows nothing about this
+    package; everything VeOmni-specific about running a node — wrapper unwrap,
+    ``ParallelState`` scoping, metering, graph profiling — lives here. State is
+    per-forward (``_prev_node`` only exists to label node transitions), so the
+    runtime builds one per step rather than reusing it.
     """
 
     def __init__(
@@ -108,7 +106,7 @@ class TrainNodeRunner:
 
         # ``OmniModel.forward`` pops the loss right after this returns, so the
         # per-node loss marker has to be recorded while the key is still here.
-        if profiler is not None and _LOSS_KEY in batch:
+        if profiler is not None and LOSS_KEY in batch:
             profiler.record(f"loss:{node.name}")
         self._prev_node = node
 
