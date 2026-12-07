@@ -458,6 +458,10 @@ def get_length_fn(sample: Any) -> int:
         return _sum_sequence_like(sample["attention_mask"])
     if "input_ids" in sample:
         return _numel_sequence_like(sample["input_ids"])
+    if "packed_input_ids" in sample:
+        # A packed sample has no carrier and no dense ids: its one sequence is
+        # already joined, so that tensor *is* the length.
+        return _numel_sequence_like(sample["packed_input_ids"])
     if "conversation_list" in sample:
         return _conversation_total_length(sample["conversation_list"])
     return 1
@@ -495,6 +499,13 @@ def get_length_by_labels_fn(sample: Any) -> int:
         if counted is not None:
             return counted
 
+    if "packed_labels" in sample:
+        # The packed path names its labels `packed_labels`, so the generic
+        # `labels` branch above never sees them.
+        counted = _count_supervised_labels(sample["packed_labels"])
+        if counted is not None:
+            return counted
+
     if "conversation_list" in sample:
         return _conversation_effective_length(sample["conversation_list"])
 
@@ -519,6 +530,52 @@ def get_length_fn_by_count_mode(count_mode: str):
 
 def _supports_output_index_for_resume(dataset: Any) -> bool:
     return callable(getattr(dataset, "get_item", None)) and hasattr(dataset, "output_index_for_resume")
+
+
+def _detach_hf_epoch_for_worker(dataset) -> None:
+    """Replace shared-memory ``HFIterableDataset._epoch`` with a worker-local int.
+
+    Hugging Face ``IterableDataset`` stores ``_epoch`` in a shared-memory tensor
+    across DataLoader workers so ``set_epoch`` updates it in-place across
+    processes. Inside a worker process, rebinding ``_epoch`` to a plain ``int``
+    isolates per-worker reset epochs without deepcopying transforms or
+    allocating extra ``/dev/shm`` tensors.
+    """
+    seen = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ShardedIterableDataset):
+            return
+        if isinstance(current, HFIterableDataset):
+            current._epoch = int(current._epoch)
+            return
+        for attr in ("_data", "_dataset"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None:
+                current = nxt
+                break
+        else:
+            return
+
+
+def _clear_hf_starting_state_dict(dataset) -> None:
+    """Clear stale ``_starting_state_dict`` on wrapped HF streams before a reset pass."""
+    seen = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, HFIterableDataset):
+            if getattr(current, "_starting_state_dict", None) is not None:
+                current._starting_state_dict = None
+            return
+        for attr in ("_data", "_dataset"):
+            nxt = getattr(current, attr, None)
+            if nxt is not None:
+                current = nxt
+                break
+        else:
+            return
 
 
 class WeightedMultiSourceDataset(IterableDataset):
@@ -611,6 +668,8 @@ class WeightedMultiSourceDataset(IterableDataset):
         self._random_state = np.random.RandomState(seed=self._seed)
         self._iters: List[Any] = []
         self._epoch = 0
+        self._shared_epoch = torch.tensor(0, dtype=torch.int64, device="cpu").share_memory_()
+        self._reset_counts = [0 for _ in range(self._ds_num)]
         self._exhausted = [False for _ in range(self._ds_num)]
         if self._weights.shape[0] != self._ds_num:
             raise ValueError("weights length must match datasets length")
@@ -635,6 +694,7 @@ class WeightedMultiSourceDataset(IterableDataset):
         self._sampling_initialized = False
         self._resume_epoch_unknown = False
         self._pending_epoch = None
+        self._restored_epoch_pending = False
 
     @property
     def output_index_for_resume(self) -> bool:
@@ -707,11 +767,15 @@ class WeightedMultiSourceDataset(IterableDataset):
         elif epoch != self._epoch:
             self._sampling_initialized = False
             self._just_resumed = False
+            self._restored_epoch_pending = False
         self._epoch = epoch
-        for dataset in self._datasets:
+        if get_worker_info() is None:
+            self._shared_epoch.fill_(epoch)
+        for index, dataset in enumerate(self._datasets):
             set_epoch_fn = getattr(dataset, "set_epoch", None)
             if callable(set_epoch_fn):
-                set_epoch_fn(epoch)
+                source_epoch = epoch + self._reset_counts[index] if self._just_resumed else epoch
+                set_epoch_fn(source_epoch)
         # StatefulDataLoader may restore the dataset only when its iterator is
         # constructed, after the trainer has supplied the current epoch.
         self._pending_epoch = epoch
@@ -731,17 +795,36 @@ class WeightedMultiSourceDataset(IterableDataset):
         self._pending_epoch = None
         worker_info = get_worker_info()
         worker_id = worker_info.id if worker_info is not None else 0
+        if worker_info is not None:
+            if not self._restored_epoch_pending:
+                self._epoch = int(self._shared_epoch.item())
+            for ds in self._datasets:
+                _detach_hf_epoch_for_worker(ds)
+        self._restored_epoch_pending = False
         if not self._just_resumed:
             seed_seq = np.random.SeedSequence([self._seed, self._epoch, self.dp_rank, worker_id])
             current_seed = int(seed_seq.generate_state(1, dtype=np.uint32)[0])
             self._random_state = np.random.RandomState(current_seed)
+            for idx, ds in enumerate(self._datasets):
+                _clear_hf_starting_state_dict(ds)
+                if worker_info is not None or self._reset_counts[idx] > 0:
+                    set_epoch_fn = getattr(ds, "set_epoch", None)
+                    if callable(set_epoch_fn):
+                        set_epoch_fn(self._epoch)
             self._exhausted = [False for _ in range(self._ds_num)]
+            self._reset_counts = [0 for _ in range(self._ds_num)]
             self._avg_len_sum = [0.0 for _ in range(self._ds_num)]
             self._avg_len_count = [0 for _ in range(self._ds_num)]
             self._global_sample_idx = 0
             self._sampling_initialized = True
         else:
             self._just_resumed = False
+            for idx, ds in enumerate(self._datasets):
+                if worker_info is not None or self._reset_counts[idx] > 0:
+                    set_epoch_fn = getattr(ds, "set_epoch", None)
+                    if callable(set_epoch_fn):
+                        set_epoch_fn(self._epoch + self._reset_counts[idx])
+
         self._iters = [iter(ds) for ds in self._datasets]
         while True:
             ds_idx = self._random_state.choice(self._ds_num, p=self._runtime_weights())
@@ -825,6 +908,11 @@ class WeightedMultiSourceDataset(IterableDataset):
                 logger.warning(
                     f"Data source #{ds_idx} (source_name: {self._source_names[ds_idx]}) is exhausted, reset and continue"
                 )
+                self._reset_counts[ds_idx] += 1
+                _clear_hf_starting_state_dict(self._datasets[ds_idx])
+                set_epoch_fn = getattr(self._datasets[ds_idx], "set_epoch", None)
+                if callable(set_epoch_fn):
+                    set_epoch_fn(self._epoch + self._reset_counts[ds_idx])
                 self._iters[ds_idx] = iter(self._datasets[ds_idx])
                 try:
                     return next(self._iters[ds_idx])
@@ -888,8 +976,9 @@ class WeightedMultiSourceDataset(IterableDataset):
             dataset_states_by_id[source_id] = ds_state
         avg_len_sum_by_id = {source_id: self._avg_len_sum[idx] for idx, source_id in enumerate(self._source_ids)}
         avg_len_count_by_id = {source_id: self._avg_len_count[idx] for idx, source_id in enumerate(self._source_ids)}
-        # save _exhausted state
+        # save _exhausted and _reset_counts state
         exhausted_by_id = {source_id: self._exhausted[idx] for idx, source_id in enumerate(self._source_ids)}
+        reset_counts_by_id = {source_id: self._reset_counts[idx] for idx, source_id in enumerate(self._source_ids)}
         return {
             "version": 0,
             "topology": {
@@ -906,6 +995,7 @@ class WeightedMultiSourceDataset(IterableDataset):
                 "avg_len_sum": avg_len_sum_by_id,
                 "avg_len_count": avg_len_count_by_id,
                 "exhausted": exhausted_by_id,
+                "reset_counts": reset_counts_by_id,
                 "global_sample_idx": self._global_sample_idx,
                 "dataset_states": dataset_states_by_id,
             },
@@ -979,19 +1069,25 @@ class WeightedMultiSourceDataset(IterableDataset):
             if callable(load_state_fn):
                 load_state_fn(ds_state)
 
-        # Ensure _exhausted is re-initialized for the current source count
+        # Ensure _exhausted and _reset_counts are re-initialized for the current source count
         # This is important when sources are added/removed during checkpoint resume
         if "exhausted" in runtime and isinstance(runtime["exhausted"], dict):
             exhausted_dict = runtime["exhausted"]
             self._exhausted = [bool(exhausted_dict.get(source_id, False)) for source_id in self._source_ids]
         else:
             self._exhausted = [False for _ in range(self._ds_num)]
+        if "reset_counts" in runtime and isinstance(runtime["reset_counts"], dict):
+            reset_counts_dict = runtime["reset_counts"]
+            self._reset_counts = [int(reset_counts_dict.get(source_id, 0)) for source_id in self._source_ids]
+        else:
+            self._reset_counts = [0 for _ in range(self._ds_num)]
 
         epoch_supplied = self._pending_epoch is not None
         fallback_epoch = self._pending_epoch if epoch_supplied else self._epoch
         self._epoch = runtime.get("epoch", fallback_epoch)
         self._sampling_initialized = initialized
         self._just_resumed = initialized
+        self._restored_epoch_pending = True
         self._resume_epoch_unknown = "epoch" not in runtime and not epoch_supplied
         self._pending_epoch = None
 
@@ -1588,7 +1684,7 @@ class DynamicBatchingSizeDataset(IterableDataset):
 
 
 # HuggingFace `load_dataset` loader names. `jsonl` is loaded as `json`.
-_DATA_FILE_EXTENSIONS = ("parquet", "jsonl", "json", "csv", "arrow")
+# Single source of truth: the supported-extension set derives from the loader map.
 _HF_LOADER_BY_EXT = {
     "parquet": "parquet",
     "jsonl": "json",
@@ -1596,56 +1692,113 @@ _HF_LOADER_BY_EXT = {
     "csv": "csv",
     "arrow": "arrow",
 }
+_DATA_FILE_EXTENSIONS = tuple(_HF_LOADER_BY_EXT)
+
+# HuggingFace `datasets` metadata files that can sit next to the data shards. They carry a
+# supported extension (json), so a scan would otherwise collect them as data and trip the
+# mixed-types check. `metadata.jsonl` is the imagefolder-style manifest: its rows describe
+# the other files in the folder, so it is not a shard either -- list it in `train_path`
+# explicitly to train on it. `dataset_dict.json` stays out, because skipping it would load
+# every split's shards at once; the mixed-types check keeps rejecting such roots instead.
+_AUXILIARY_DATA_FILES = frozenset({"dataset_infos.json", "dataset_info.json", "state.json", "metadata.jsonl"})
+_AUXILIARY_DATA_SUFFIX = ", ".join(sorted(_AUXILIARY_DATA_FILES))
 
 
 def _local_data_extension(path: str) -> str:
     return os.path.splitext(path)[-1][1:].lower()
 
 
-def _collect_local_data_files(root: str) -> list[str]:
-    collected = []
+def _scan_data_files(names: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split sorted directory entry names into data files, auxiliary metadata, and ignored.
+
+    A "data" name carries a supported extension and is not one of the HuggingFace
+    metadata names, so the caller decides how to open it (local path or HDFS download).
+    """
+    data, auxiliary, ignored = [], [], []
+    for filename in names:
+        if filename in _AUXILIARY_DATA_FILES:
+            auxiliary.append(filename)
+        elif _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
+            ignored.append(filename)
+        else:
+            data.append(filename)
+    return data, auxiliary, ignored
+
+
+def _warn_skipped_files(root: str, ignored: list[str], auxiliary: list[str]) -> None:
+    """Warn once per rank about the files a scan skipped.
+
+    ``get_data_files`` runs on every rank before ``main_process_first()``, so these use
+    ``warning_rank0``: one line per category, at most 10 names shown.
+    """
+    if ignored:
+        shown = ", ".join(ignored[:10]) + (", ..." if len(ignored) > 10 else "")
+        logger.warning_rank0(
+            f"Ignored {len(ignored)} unsupported file(s) under {root} "
+            f"(supported: {', '.join(_DATA_FILE_EXTENSIONS)}): {shown}"
+        )
+    if auxiliary:
+        shown = ", ".join(sorted(auxiliary)[:10]) + (", ..." if len(auxiliary) > 10 else "")
+        logger.warning_rank0(f"Ignored {len(auxiliary)} HuggingFace metadata file(s) under {root}: {shown}")
+
+
+def _collect_local_data_files(root: str) -> tuple[list[str], list[str], list[str]]:
+    """Recursively collect data paths under ``root`` plus the skipped and auxiliary names."""
+    collected, ignored, auxiliary = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
-        for filename in sorted(filenames):
-            if filename.startswith("."):
-                continue
-            if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
-                continue
-            collected.append(os.path.join(dirpath, filename))
-    return collected
+        data, found_auxiliary, found_ignored = _scan_data_files(
+            [filename for filename in sorted(filenames) if not filename.startswith(".")]
+        )
+        collected.extend(os.path.join(dirpath, filename) for filename in data)
+        auxiliary.extend(found_auxiliary)
+        ignored.extend(found_ignored)
+    return collected, ignored, auxiliary
 
 
 def get_data_files(train_path):
     data_files = []
+    ignored_files, auxiliary_files = [], []
     data_paths = train_path.split(",")
     for data_path in data_paths:
         if data_path.startswith("hdfs://"):
             if not isdir(data_path):
                 raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
-            for filename in sorted(listdir(data_path)):
-                if _local_data_extension(filename) not in _DATA_FILE_EXTENSIONS:
-                    continue
-                from ..utils.helper import get_cache_dir
+            data, auxiliary, ignored = _scan_data_files(sorted(listdir(data_path)))
+            auxiliary_files.extend(auxiliary)
+            ignored_files.extend(ignored)
+            from ..utils.helper import get_cache_dir
 
-                data_files.append(hf_hub_download(data_path, os.path.split(filename)[-1], cache_dir=get_cache_dir()))
+            data_files.extend(hf_hub_download(data_path, filename, cache_dir=get_cache_dir()) for filename in data)
 
         elif os.path.isdir(data_path):
-            data_files.extend(_collect_local_data_files(data_path))
+            collected, ignored, auxiliary = _collect_local_data_files(data_path)
+            data_files.extend(collected)
+            ignored_files.extend(ignored)
+            auxiliary_files.extend(auxiliary)
         elif os.path.isfile(data_path):
+            if _local_data_extension(data_path) not in _DATA_FILE_EXTENSIONS:
+                # An explicitly listed path is a user assertion (usually a typo): fail
+                # loudly, naming the extension, instead of degrading to a warning.
+                raise ValueError(f"{_local_data_extension(data_path)} files are not supported.")
             data_files.append(data_path)
         else:
             raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
+    _warn_skipped_files(train_path, ignored_files, auxiliary_files)
     if not data_files:
         raise FileNotFoundError(
             f"No supported data files ({', '.join(_DATA_FILE_EXTENSIONS)}) found under {train_path}."
+            + (
+                f" Only HuggingFace metadata files were found ({_AUXILIARY_DATA_SUFFIX}); point train_path "
+                "at the directory that holds the shards."
+                if auxiliary_files
+                else ""
+            )
         )
 
     loader_names = {_HF_LOADER_BY_EXT.get(_local_data_extension(path)) for path in data_files}
-    if None in loader_names:
-        bad = [path for path in data_files if _local_data_extension(path) not in _DATA_FILE_EXTENSIONS]
-        raise ValueError(f"{_local_data_extension(bad[0])} files are not supported.")
     if len(loader_names) != 1:
         raise ValueError(f"Mixed data file types under {train_path}: {sorted(loader_names)}")
 
@@ -1731,6 +1884,31 @@ def build_iterable_dataset(
     return IterativeDataset(dataset, transform=transform)
 
 
+def _interleave_multisource(
+    datasets: List["Dataset"],
+    weights: List[float],
+    seed: int,
+    source_names: List[str],
+):
+    """Interleave per-source datasets, enriching schema-mismatch errors with the source names and a hint."""
+    try:
+        return interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
+    except ValueError as e:
+        # "can't be aligned" is the private datasets 2.20-2.21 message from
+        # features._check_if_features_can_be_aligned (the version pyproject pins);
+        # a future bump would silently degrade this to the bare upstream error.
+        if "can't be aligned" not in str(e):
+            raise
+        raise ValueError(
+            f"Failed to interleave multisource datasets ({', '.join(map(str, source_names))}): {e}\n"
+            "Hint: `datasets.interleave_datasets` requires aligned schemas across sources. "
+            "Normalize every source to the same schema (e.g. make `images`/`videos`/`audios` columns "
+            "the same type -- path strings, embedded image entries, or binary columns, not a mix), or set "
+            "`data.multisource_datasets_type: veomni_weighted_multisource` with "
+            "`data.datasets_type: iterable`, which interleaves sources without schema alignment."
+        ) from e
+
+
 @DATASET_REGISTRY.register("interleave")
 def build_interleave_dataset(
     train_path: str,
@@ -1785,7 +1963,7 @@ def build_interleave_dataset(
             ds = add_ds_idx_to_iterable(ds, idx, source_names[idx])
             datasets.append(ds)
 
-        interleave_dataset = interleave_datasets(datasets=datasets, probabilities=weights, seed=seed)
+        interleave_dataset = _interleave_multisource(datasets, weights, seed, source_names)
         interleave_dataset = _shard_iterable(
             interleave_dataset, bool(kwargs.get("dataset_repeat", False)), seed, split_by_node=True
         )
@@ -1804,7 +1982,7 @@ def build_interleave_dataset(
             ds = ds.add_column("source_name", [source_names[idx]] * len(ds))
             datasets.append(ds)
         interleave_dataset = InterleavedMappingDataset(
-            interleave_datasets(datasets=datasets, probabilities=weights, seed=seed),
+            _interleave_multisource(datasets, weights, seed, source_names),
             transform=transform,
             seed=seed,
         )
@@ -1934,6 +2112,11 @@ def build_weighted_multisource_dataset(
     level = multisource_config.get("level", "sample")
     stopping_strategy = multisource_config.get("stopping_strategy", "first_exhausted")
     split_by_node = multisource_config.get("upstream_sharded", True)
+    if kwargs.get("dataset_repeat"):
+        logger.warning_rank0(
+            "`dataset_repeat=True` is ignored by `veomni_weighted_multisource`; "
+            "set `stopping_strategy: never_exhausted` in the multisource YAML instead."
+        )
 
     datasets = [
         build_iterable_dataset(
@@ -1943,7 +2126,6 @@ def build_weighted_multisource_dataset(
             source_name=source_names[idx] if source_names is not None else None,
             split_by_node=split_by_node,
             shuffle=shuffle,
-            dataset_repeat=bool(kwargs.get("dataset_repeat", False)),
         )
         for idx, source in enumerate(sources)
     ]

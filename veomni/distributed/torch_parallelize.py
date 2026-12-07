@@ -16,7 +16,7 @@
 import types
 from collections.abc import Collection, Mapping
 from functools import partial
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -28,8 +28,12 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.checkpoint import noop_context_fn
 
 from ..arguments import MixedPrecisionConfig
-from ..arguments.arguments_types import validate_low_precision_reduce_scatter_comm
+from ..arguments.arguments_types import (
+    validate_expert_fsdp_shard_dim,
+    validate_low_precision_reduce_scatter_comm,
+)
 from ..models import load_model_weights, load_model_weights_ep_sharded, rank0_load_and_broadcast_weights
+from ..ops.qat._hardware import reject_qat_without_native_bf16
 from ..utils import logging, recompute_utils
 from ..utils.device import IS_NPU_AVAILABLE, get_device_type
 from .checkpoint import CheckpointFunction
@@ -51,6 +55,19 @@ def _reset_hf_initialized_flag(module: nn.Module) -> None:
         module._is_hf_initialized = False
     for child in module.children():
         _reset_hf_initialized_flag(child)
+
+
+def to_empty_preserving_spec_info(model: nn.Module, device: str | torch.device) -> None:
+    """``model.to_empty(device)`` preserving ``param.spec_info`` set by ``ParallelPlan``."""
+    spec_infos = {
+        name: spec_info for name, param in model.named_parameters() if (spec_info := getattr(param, "spec_info", None))
+    }
+    model.to_empty(device=device)
+    if not spec_infos:
+        return
+    for name, param in model.named_parameters():
+        if name in spec_infos:
+            param.spec_info = spec_infos[name]
 
 
 def _to_empty_preserving_nonpersistent_buffers(
@@ -90,7 +107,9 @@ def _to_empty_preserving_nonpersistent_buffers(
                 continue
             buffers.append((module, name, buffer.detach().clone()))
 
-    model.to_empty(device=device)
+    # Buffers first, then materialize through the spec_info-preserving helper:
+    # the plan runs before this load, so its metadata has to survive it.
+    to_empty_preserving_spec_info(model, device)
 
     for module, name, buffer in buffers:
         materialized_buffer = module._buffers[name]
@@ -138,7 +157,7 @@ def _materialize_and_load_weights(
     cpu_load_param_name: Optional[List[str]] = None,
     max_load_broadcast_size: float = 20.0,
     fqn_to_index_mapping: Optional[dict] = None,
-    ep_sharded_stream_load: bool = False,
+    extra_parallel_stream_load: bool = False,
     module_skip_hf_weight_load: Optional[Mapping[str, bool]] = None,
     module_is_peft_model: Optional[Mapping[str, bool]] = None,
     module_adapter_path: Optional[Mapping[str, Optional[str]]] = None,
@@ -177,7 +196,7 @@ def _materialize_and_load_weights(
                 cpu_load_param_name=cpu_load_param_name,
                 max_load_broadcast_size=max_load_broadcast_size,
                 fqn_to_index_mapping=fqn_to_index_mapping,
-                ep_sharded_stream_load=ep_sharded_stream_load,
+                extra_parallel_stream_load=extra_parallel_stream_load,
             )
         leftover_meta = [
             name
@@ -245,7 +264,7 @@ def _materialize_and_load_weights(
         )
     else:
         _dt_local_split = partial(distribute_tensor, src_data_rank=None)
-        if ep_sharded_stream_load and _has_extra_parallel_plan(model):
+        if extra_parallel_stream_load and _has_extra_parallel_plan(model):
             # Opt-in fast/low-memory path for large MoE checkpoints: each rank
             # reads only its ExtraParallel dim-0 slice of the expert tensors
             # straight from the checkpoint (see ``load_model_weights_ep_sharded``).
@@ -254,7 +273,7 @@ def _materialize_and_load_weights(
             # we surface directly rather than silently falling back -- an opt-in
             # flag that quietly degrades is hard to reason about.
             logger.info_rank0(
-                "Loading model weights via per-rank ExtraParallel-slice streaming (ep_sharded_stream_load)..."
+                "Loading model weights via per-rank ExtraParallel-slice streaming (extra_parallel_stream_load)..."
             )
             load_model_weights_ep_sharded(
                 model,
@@ -266,7 +285,7 @@ def _materialize_and_load_weights(
                 fqn_to_index_mapping=fqn_to_index_mapping,
             )
         else:
-            if ep_sharded_stream_load:
+            if extra_parallel_stream_load:
                 # The flag is set once for a whole run, but this helper runs once
                 # per model -- once per OmniModule under SeedOmni V2 -- and a model
                 # with no ExtraParallel plan (vision encoder, VAE, connector) has
@@ -274,7 +293,9 @@ def _materialize_and_load_weights(
                 # there was never a fast path to take here, and refusing instead
                 # would make the flag unusable for any heterogeneous model whose
                 # MoE backbone wants it.
-                logger.info_rank0("Ignoring ep_sharded_stream_load for a model with no ExtraParallel parallel_plan.")
+                logger.info_rank0(
+                    "Ignoring extra_parallel_stream_load for a model with no ExtraParallel parallel_plan."
+                )
             logger.info_rank0("Every rank would read weights from disk and expect this to be slow!")
             load_model_weights(
                 model,
@@ -325,23 +346,15 @@ def _can_shard_extra_parallel_dim0(
     para_name: str,
     para_fsdp_size: int,
 ) -> bool:
-    """Return whether ``para_name``'s weights may take FSDP ``Shard(0)`` for Muon.
+    """Return whether the extra-parallel group supports whole-expert FSDP shards.
 
-    Zero communication is only reachable for a 3D expert stack that
-    ``ParallelPlan`` already slices on dim 0, since that is the sole layout
-    ``DistributedMuon`` classifies as ``moe_local_3d``. So the group needs at
-    least one such stack; a group of only 2D weights (an ``emb`` plan) would
-    gain nothing and must keep the default hidden-dim split. Plans that slice a
-    dim other than 0 are rejected outright — dim-0 FSDP sharding would not line
-    up with them.
+    Require at least one 3D expert stack and a dim-0 parallel plan. This is
+    also the layout DistributedMuon recognizes as ``moe_local_3d``. Every
+    matched parameter, including 2D biases, must divide the FSDP mesh on dim
+    0 because the placement applies to the entire wrapped module.
 
-    Every matched param, 2D biases included, still has to divide the FSDP mesh
-    on dim 0, because ``shard_placement_fn`` applies one dim to the whole
-    wrapped module.
-
-    Plan keys are glob patterns such as ``model.layers.*.mlp.experts.gate_up_proj``,
-    so they only resolve through ``check_fqn_match``. The plan must be the runtime
-    one (``get_runtime_parallel_plan``) for PEFT-prefixed FQNs to match.
+    Plan keys are glob patterns resolved by ``check_fqn_match``. Use the
+    runtime plan so PEFT-prefixed parameter names match as well.
     """
     if parallel_plan is None or not parallel_plan.extra_parallel_plan:
         return False
@@ -358,14 +371,14 @@ def _can_shard_extra_parallel_dim0(
             matched += 1
             if shard.dim != 0:
                 logger.warning_rank0(
-                    f"[muon_expert_zero_comm] {para_name}: {fqn!r} is sliced on dim {shard.dim}; "
+                    f"[expert FSDP Shard(0)] {para_name}: {fqn!r} is sliced on dim {shard.dim}; "
                     "Shard(0) only lines up with a dim-0 plan."
                 )
                 return False
             # ParallelPlan.apply already cut dim 0 down to the local expert count.
             if param.shape[0] % para_fsdp_size != 0:
                 logger.warning_rank0(
-                    f"[muon_expert_zero_comm] {para_name}: {fqn!r} dim-0 ({param.shape[0]}) is not "
+                    f"[expert FSDP Shard(0)] {para_name}: {fqn!r} dim-0 ({param.shape[0]}) is not "
                     f"divisible by {para_name}_fsdp size {para_fsdp_size}."
                 )
                 return False
@@ -375,13 +388,13 @@ def _can_shard_extra_parallel_dim0(
 
     if matched == 0:
         logger.warning_rank0(
-            f"[muon_expert_zero_comm] {para_name}: no parameter matched the plan patterns {sorted(para_plan)}."
+            f"[expert FSDP Shard(0)] {para_name}: no parameter matched the plan patterns {sorted(para_plan)}."
         )
         return False
     if expert_stacks == 0:
         logger.warning_rank0(
-            f"[muon_expert_zero_comm] {para_name}: the plan holds no 3D expert stack, "
-            "so there is no zero-communication path to enable."
+            f"[expert FSDP Shard(0)] {para_name}: the plan holds no 3D expert stack, "
+            "so whole-expert sharding is not applicable."
         )
         return False
     return True
@@ -415,28 +428,188 @@ def _is_fsdp_wrap_target(fqn: str, class_name: str, targets: Collection[str]) ->
     return False
 
 
+def _finish_without_fsdp_wrap(
+    model: "nn.Module",
+    weights_path: Optional[str | Mapping[str, str]],
+    parallel_state,
+    fqn2spec_info,
+    should_skip_hf_weight_load: bool,
+    kwargs: Dict[str, Any],
+) -> "nn.Module":
+    """Materialize and load a model whose only parallelism is its ExtraParallel plan.
+
+    The plan and the wrap shard different things: the plan splits a dimension
+    for *compute* (tokens are routed to the rank holding their expert or table
+    rows), while FSDP splits for *storage* and all-gathers the parameter back.
+    Only the second shards away gradients and optimizer state, which is why it
+    can be dropped when there are none.
+
+    Two consequences bound where this mode applies. Dropping the wrap leaves the
+    ``<para>_fsdp`` axis unsharded, so ``<para>_size`` must already span the shard
+    axis (``<para>_fsdp_size == 1``). And because FSDP2's ``MixedPrecisionPolicy``
+    is skipped along with the wrap, ``mixed_precision.enable`` must be ``False``
+    (otherwise ``model.float()`` would leave parameters in FP32 with no cast back
+    to the compute dtype).
+    """
+    if not parallel_state.extra_parallel_only:
+        raise ValueError(
+            "extra_parallel_only=True requires the active ParallelState to be initialized with "
+            "extra_parallel_only=True (via AcceleratorConfig.fsdp_config.extra_parallel_only)."
+        )
+    for para in parallel_state.extra_parallel_names:
+        if not parallel_state.extra_parallel_enabled(para):
+            continue
+        para_fsdp_size = parallel_state.extra_parallel_fsdp_size(para)
+        if para_fsdp_size != 1:
+            raise ValueError(
+                f"fsdp_config.extra_parallel_only requires {para}_fsdp_size=1, got {para_fsdp_size}. "
+                f"Set {para}_size to the dp_shard size."
+            )
+
+    sharded_bytes = replicated_bytes = 0
+    for fqn, param in model.named_parameters():
+        spec_info = (fqn2spec_info or {}).get(fqn)
+        size = param.numel() * param.element_size()
+        if spec_info is not None and isinstance(spec_info.placement, Shard):
+            sharded_bytes += size
+        else:
+            replicated_bytes += size
+    logger.info_rank0(
+        "ExtraParallel only: skipping the FSDP2 wrap. "
+        f"{sharded_bytes / 1024**3:.2f} GiB/rank sharded by plan; "
+        f"{replicated_bytes / 1024**3:.2f} GiB replicated per rank."
+    )
+
+    enable_fsdp_cpu_offload = kwargs.pop("enable_fsdp_offload", False) or bool(
+        getattr(getattr(model, "config", None), "cpu_offload", False)
+    )
+    if enable_fsdp_cpu_offload:
+        raise ValueError(
+            "fsdp_config.offload cannot be combined with fsdp_config.extra_parallel_only: "
+            "CPU offload relies on FSDP2 pre-forward hooks to stage weights onto the accelerator."
+        )
+    model._fsdp_cpu_offload_enabled = False
+    assert kwargs.get("init_device") == "meta", "Please use init_device: meta for FSDP2"
+    materialize_device = get_device_type()
+
+    _materialize_and_load_weights(
+        model,
+        weights_path,
+        materialize_device,
+        should_skip_hf_weight_load=should_skip_hf_weight_load,
+        is_peft_model=kwargs.pop("is_peft_model", False),
+        adapter_path=kwargs.pop("adapter_path", None),
+        broadcast_from_rank0=bool(kwargs.get("broadcast_model_weights_from_rank0")),
+        cpu_load_param_name=kwargs.get("cpu_load_param_name", None),
+        max_load_broadcast_size=kwargs.get("max_load_broadcast_size", 20.0),
+        fqn_to_index_mapping=kwargs.get("fqn_to_index_mapping"),
+        extra_parallel_stream_load=bool(kwargs.get("extra_parallel_stream_load")),
+        module_skip_hf_weight_load=kwargs.pop("module_skip_hf_weight_load", None),
+        module_is_peft_model=kwargs.pop("module_is_peft_model", None),
+        module_adapter_path=kwargs.pop("module_adapter_path", None),
+    )
+
+    _divide_extra_parallel_grads_like_fsdp(model, parallel_state, fqn2spec_info)
+    return model
+
+
+def _divide_extra_parallel_grads_like_fsdp(model: "nn.Module", parallel_state, fqn2spec_info) -> None:
+    """Divide non-persistent plan-sharded grads by ``extra_parallel_gradient_divide_factor``.
+
+    Matches FSDP2's ``set_gradient_divide_factor``; persistent params are skipped
+    because their own backward operator already divides.
+    """
+    for fqn, param in model.named_parameters():
+        spec_info = (fqn2spec_info or {}).get(fqn)
+        if not param.requires_grad or spec_info is None or not isinstance(spec_info.placement, Shard):
+            continue
+        if spec_info.persistent_fsdp_shard_dim is not None:
+            continue
+        para = spec_info.para_name
+        if not parallel_state.extra_parallel_enabled(para):
+            continue
+        factor = parallel_state.extra_parallel_gradient_divide_factor(para)
+        if factor > 1:
+            param.register_hook(lambda grad, factor=factor: grad / factor)
+
+
+def _fsdp_reduce_scatter_size(mesh) -> int:
+    """Size of the FSDP reduce-scatter axis (innermost dim on 2D HSDP, sole dim on 1D)."""
+    if mesh is None:
+        return 1
+    ndim = getattr(mesh, "ndim", 1)
+    return int(mesh.size(ndim - 1) if ndim > 1 else mesh.size())
+
+
+def _configure_extra_parallel_reduce_scatter(
+    module: FSDPModule,
+    gradient_divide_factor: float,
+    *,
+    reduce_scatter_size: int,
+    mixed_precision: Optional[MixedPrecisionConfig] = None,
+) -> None:
+    """Use ``ReduceOp.SUM`` + local post-divide for multi-rank ExtraParallel FSDP2 units.
+
+    When ``gradient_divide_factor != reduce_scatter_size`` (true whenever ``para_size > 1``),
+    PyTorch defaults to ``_make_nccl_premul_sum(1 / factor)``, which silently zeroes BF16
+    gradients on NCCL (``ncclRedOpCreatePreMulSum`` copies the low 2 bytes of the host FP32
+    scalar, i.e. ``0x0000`` for every ``1 / 2^k``), disables NVLS, and fails on Gloo.
+    Enabling ``set_force_sum_reduction_for_comms(True)`` switches to ``ReduceOp.SUM`` +
+    ATen post-division. Must stay gated on ``reduce_scatter_size > 1``: singleton groups
+    already divide in PyTorch's singleton copy branch and would otherwise divide twice.
+    """
+    module.set_gradient_divide_factor(gradient_divide_factor)
+    if reduce_scatter_size <= 1:
+        return
+    if hasattr(module, "set_force_sum_reduction_for_comms"):
+        module.set_force_sum_reduction_for_comms(True)
+    elif (
+        mixed_precision is not None
+        and mixed_precision.enable
+        and (mixed_precision.reduce_dtype or mixed_precision.param_dtype) == "bfloat16"
+    ):
+        from ..utils.device import IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
+
+        if not (IS_NPU_AVAILABLE or IS_MLU_AVAILABLE):
+            raise RuntimeError(
+                "BF16 gradient reduction over a multi-rank ExtraParallel reduce-scatter group "
+                "requires FSDPModule.set_force_sum_reduction_for_comms (to avoid NCCL PreMulSum "
+                "silently zeroing gradients). Upgrade PyTorch or set reduce_dtype='float32'."
+            )
+
+
 def _configure_fsdp_gradient_reduction(
     module: FSDPModule,
     *,
     gradient_divide_factor: float,
+    reduce_scatter_size: int,
     use_low_precision_transport: bool,
     transport_reduction_scales: dict[nn.Module, float],
+    mixed_precision: Optional[MixedPrecisionConfig] = None,
 ) -> None:
     if use_low_precision_transport:
         transport_reduction_scales[module] = 1.0 / gradient_divide_factor
     else:
         # Singleton, cross-node and unknown-placement groups keep native scaling.
-        module.set_gradient_divide_factor(gradient_divide_factor)
+        _configure_extra_parallel_reduce_scatter(
+            module,
+            gradient_divide_factor,
+            reduce_scatter_size=reduce_scatter_size,
+            mixed_precision=mixed_precision,
+        )
 
 
 def parallelize_model_fsdp2(
     model: "nn.Module",
     weights_path: Optional[str | Mapping[str, str]] = None,
+    extra_parallel_only: bool = False,
     enable_reshard_after_forward: bool = True,
     mixed_precision: MixedPrecisionConfig = MixedPrecisionConfig(enable=True),  # noqa
     basic_modules: Optional[List[str]] = None,
     muon_expert_zero_comm: bool = False,
     low_precision_reduce_scatter_comm: bool = False,
+    expert_weight_fp8_all_gather: bool = False,
+    expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
     **kwargs,
@@ -465,7 +638,32 @@ def parallelize_model_fsdp2(
     We will use this model for illustration of Expert Parallel + Embed Parallel below.
     """
     parallel_state = get_parallel_state()
+    if extra_parallel_only and mixed_precision.enable:
+        raise ValueError(
+            "fsdp_config.mixed_precision.enable cannot be combined with fsdp_config.extra_parallel_only: "
+            "MixedPrecisionPolicy requires the FSDP2 wrap, so without it weights would stay in FP32. "
+            "Set fsdp_config.mixed_precision.enable=false."
+        )
+    if extra_parallel_only and compile_config is not None and compile_config.enable:
+        # `validate_compile_runtime` below would reject ExtraParallel + compile,
+        # and the unwrapped path returns before reaching it. Fail up front rather
+        # than run eager while the config claims otherwise.
+        raise RuntimeError(
+            "model.accelerator.torch_compile.enable is not supported with "
+            "fsdp_config.extra_parallel_only: there is no FSDP2 wrap to compile decoder blocks under."
+        )
+    reject_qat_without_native_bf16(model)
 
+    if expert_weight_fp8_all_gather is not False:
+        from .fsdp2.fp8_all_gather import resolve_fp8_all_gather
+
+        expert_weight_fp8_all_gather = resolve_fp8_all_gather(
+            model,
+            expert_weight_fp8_all_gather,
+            mixed_precision,
+            offload=bool(kwargs.get("enable_fsdp_offload", False)),
+        )
+    validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim)
     use_low_precision_transport = validate_low_precision_reduce_scatter_comm(
         low_precision_reduce_scatter_comm, mixed_precision
     )
@@ -494,6 +692,8 @@ def parallelize_model_fsdp2(
 
     model._veomni_compile_enabled = False
     compile_config = compile_config or CompileConfig()
+    if expert_weight_fp8_all_gather and compile_config.enable:
+        raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     # Step 1: Apply ExtraParallel
     #   e.g. Apply expert parallelism (slice expert tensors [128,H,I] -> [16,H,I])
@@ -501,10 +701,12 @@ def parallelize_model_fsdp2(
     if parallel_state.any_extra_parallel_enabled:
         parallel_plan = get_runtime_parallel_plan(model)
         assert parallel_plan is not None, (
-            "ExtraParallel needs parallel plan defined in the model! \
-            Please see veomni/models/transformers/qwen3_moe/parallel_plan.py for example of expert parallelism. \
-            Please see tests/utils/test_extra_parallel_clip_grad_norm.py::test_clip_grad_norm_fsdp2_ep2_emb4 \
-            for example of expert parallelism + embed parallelism."
+            f"ExtraParallel {parallel_state.extra_parallel_names} is enabled for this run, but "
+            f"{type(model).__name__} declares no parallel plan. Either:\n"
+            "  * define a parallel plan on this model (see veomni/models/transformers/qwen3_moe/parallel_plan.py "
+            "or tests/utils/test_extra_parallel.py::test_clip_grad_norm_fsdp2_4gpu); or\n"
+            "  * disable the inherited ExtraParallel dimension on this module's `accelerator` block "
+            "(set `ep_size: 1` for `ep`, or drop non-`ep` dimensions from `extra_parallel_*`)."
         )
         # Add SpecInfo to extra_parallel modules,
         #   e.g. embed_tokens.weight, decoder.regular_mlp, decoder.embed_tokens.weight, and decoder.moe.experts
@@ -571,6 +773,16 @@ def parallelize_model_fsdp2(
         _extra_parallel_mesh = None
         _extra_parallel_map = None
 
+    if extra_parallel_only:
+        return _finish_without_fsdp_wrap(
+            model,
+            weights_path,
+            parallel_state,
+            fqn2spec_info,
+            should_skip_hf_weight_load=should_skip_hf_weight_load,
+            kwargs=kwargs,
+        )
+
     # Extract ExtraParallel modules from the target classes if any, then pair them.
     # Regard each target module as a layer.
     # Note that all target modules should include ExtraParallel modules.
@@ -620,14 +832,11 @@ def parallelize_model_fsdp2(
             fsdp_mode=parallel_state.dp_mode,
             any_extra_parallel_enabled=parallel_state.any_extra_parallel_enabled,
             enable_reshard_after_forward=enable_reshard_after_forward,
+            sequence_parallel_enabled=parallel_state.sp_enabled,
+            async_parallel_enabled=bool(parallel_state.async_enabled),
         )
 
-        compiled_count = compile_decoder_blocks(
-            model,
-            compile_config,
-            sequence_parallel_enabled=parallel_state.sp_enabled,
-            async_enabled=parallel_state.async_enabled,
-        )
+        compiled_count = compile_decoder_blocks(model, compile_config)
         if compiled_count == 0:
             raise RuntimeError("model.accelerator.torch_compile.enable found no decoder blocks to compile.")
         model._veomni_compile_enabled = True
@@ -639,11 +848,20 @@ def parallelize_model_fsdp2(
         "reshard_after_forward": enable_reshard_after_forward,
         "shard_placement_fn": _veomni_shard_placement_fn,
     }
-    if persistent_extra_parallel_params:
-        # These params already carry their complete 2D DTensor placement. Every
-        # ancestor FSDP group must ignore them or the parent layer/root would
-        # absorb them and reintroduce a parameter all-gather.
-        fsdp_kwargs["ignored_params"] = persistent_extra_parallel_params
+    ignored_params = set(persistent_extra_parallel_params or ())
+    # FSDP2 cannot shard non-floating parameters (e.g. packed int8 4-bit quantized weights);
+    # ignore those already sharded by the ExtraParallel plan so ancestor FSDP groups leave them alone.
+    for fqn, param in model.named_parameters():
+        if param.is_floating_point():
+            continue
+        spec_info = (fqn2spec_info or {}).get(fqn)
+        if spec_info is not None and isinstance(spec_info.placement, Shard):
+            ignored_params.add(param)
+    if ignored_params:
+        # These params already carry their complete placement. Every ancestor
+        # FSDP group must ignore them or the parent layer/root would absorb them
+        # and reintroduce a parameter all-gather.
+        fsdp_kwargs["ignored_params"] = ignored_params
     # prepare mp_policy kwargs
     if mixed_precision.enable:
         mp_policy = MixedPrecisionPolicy(
@@ -710,7 +928,15 @@ def parallelize_model_fsdp2(
             # default hidden-dim sharding. A para this model's plan does not
             # declare wraps nothing here, so leave it out of the report.
             declared = parallel_plan is not None and para in (parallel_plan.extra_parallel_plan or {})
-            if muon_expert_zero_comm and declared:
+            if para == "ep" and declared and expert_fsdp_shard_dim is not None:
+                para_fsdp_size = para_mesh[f"{para}_fsdp"].size()
+                if expert_fsdp_shard_dim == 0 and not _can_shard_extra_parallel_dim0(
+                    model, parallel_plan, para, para_fsdp_size
+                ):
+                    raise ValueError("expert_fsdp_shard_dim=0 requires evenly divisible EP expert stacks.")
+                shard_dim_for_para = expert_fsdp_shard_dim
+                logger.info_rank0(f"Using explicit EP expert FSDP Shard({shard_dim_for_para}).")
+            elif muon_expert_zero_comm and declared:
                 para_fsdp_size = para_mesh[f"{para}_fsdp"].size()
                 if _can_shard_extra_parallel_dim0(model, parallel_plan, para, para_fsdp_size):
                     shard_dim_for_para = 0
@@ -797,25 +1023,33 @@ def parallelize_model_fsdp2(
                 # experts_mod.set_gradient_divide_factor(parallel_state.ep_size)
                 # but for torch 2.7 we still use set_reduce_scatter_divide_factor(parallel_state.ep_size)
                 gradient_divide_factor = parallel_state.extra_parallel_gradient_divide_factor(para)
+                para_rs_size = _fsdp_reduce_scatter_size(extra_parallel_fsdp_kwargs[para]["mesh"])
                 logger.info(f"setting grad divide factor for {para} module to {gradient_divide_factor}")
                 if IS_NPU_AVAILABLE:
                     # NPU is using torch 2.7
                     _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
                 elif transport_reduction_scales is None:
-                    _para_mod.set_gradient_divide_factor(gradient_divide_factor)
+                    _configure_extra_parallel_reduce_scatter(
+                        _para_mod,
+                        gradient_divide_factor,
+                        reduce_scatter_size=para_rs_size,
+                        mixed_precision=mixed_precision,
+                    )
                 else:
                     _configure_fsdp_gradient_reduction(
                         _para_mod,
                         gradient_divide_factor=gradient_divide_factor,
+                        reduce_scatter_size=para_rs_size,
                         use_low_precision_transport=extra_parallel_transport_enabled[para],
                         transport_reduction_scales=transport_reduction_scales,
+                        mixed_precision=mixed_precision,
                     )
                 layer_mod._fsdp_modules.append(_para_mod)
 
         # shard module that needs to ignore mixed precision control
         if mp_ignored_classes:
             for sub_mod in layer_mod.modules():
-                if isinstance(sub_mod, mp_ignored_classes) and sub_mod is not layer_mod:
+                if isinstance(sub_mod, mp_ignored_classes) and not isinstance(sub_mod, FSDPModule):
                     fully_shard(sub_mod, **fsdp_kwargs_without_mp)
                     # Keep these modules off transport_reduction_scales: their genuine FP32
                     # gradients need native FP32 communication, not a lossy wire cast.
@@ -870,21 +1104,41 @@ def parallelize_model_fsdp2(
         parallel_state.any_extra_parallel_enabled or mp_ignored_classes is not None
     ) and kwargs.pop("enable_forward_prefetch", True)
     if need_manual_prefetch:
-        blocks = [pair[1][0] for pair in layer_pairs_list]  # all target modules
-        next_blocks = blocks[1:] + [None]
-        for current_block, next_block in zip(blocks, next_blocks):
-            if next_block is not None:
-                prefetch_modules = next_block._fsdp_modules
-                # prefetch in order of attn, gate, experts
-                current_block.set_modules_to_forward_prefetch(list(reversed(prefetch_modules)))
+        # Group target modules by their parent container prefix (e.g. "model.layers"
+        # vs "model.engram") so sidecar module groups registered after the main
+        # decoder stack do not chain into or out of the decoder layers' prefetch list.
+        # Additionally, in backward, only attach explicit prefetch to the inner
+        # FSDP module (or single-module block) so that when gradient checkpointing
+        # is enabled, layer L's outer pre_backward does not prefetch layer L-1's
+        # experts before layer L's own AC recomputation and expert backward have run.
+        groups_by_prefix: Dict[str, List[nn.Module]] = {}
+        for fqn, (layer_mod, _) in layer_pairs_list:
+            prefix = fqn.rsplit(".", 1)[0] if "." in fqn else ""
+            groups_by_prefix.setdefault(prefix, []).append(layer_mod)
 
-        # configure backward prefetch
-        rev_blocks = list(reversed(blocks))
-        prev_blocks = rev_blocks[1:] + [None]
-        for current_block, prev_block in zip(rev_blocks, prev_blocks):
-            if prev_block is not None:
-                prefetch_modules = prev_block._fsdp_modules
-                current_block.set_modules_to_backward_prefetch(list(reversed(prefetch_modules)))
+        for blocks in groups_by_prefix.values():
+            if len(blocks) <= 1:
+                continue
+            next_blocks = blocks[1:] + [None]
+            for current_block, next_block in zip(blocks, next_blocks):
+                if next_block is not None:
+                    prefetch_modules = next_block._fsdp_modules
+                    # prefetch in order of attn, gate, experts
+                    current_block.set_modules_to_forward_prefetch(list(reversed(prefetch_modules)))
+
+            # configure backward prefetch
+            rev_blocks = list(reversed(blocks))
+            prev_blocks = rev_blocks[1:] + [None]
+            for current_block, prev_block in zip(rev_blocks, prev_blocks):
+                if prev_block is not None:
+                    prefetch_modules = prev_block._fsdp_modules
+                    # Trigger backward prefetch from the inner FSDP submodule
+                    # (e.g. current_block.mlp.experts) rather than the outer
+                    # decoder layer so that under activation checkpointing the
+                    # next layer's weights are prefetched during current_block's
+                    # backward rather than before current_block's recompute.
+                    trigger_mod = current_block._fsdp_modules[0] if current_block._fsdp_modules else current_block
+                    trigger_mod.set_modules_to_backward_prefetch(list(reversed(prefetch_modules)))
 
     # Handle meta initialization for FSDP2 (fallback if pre-load not done)
     assert kwargs.get("init_device") == "meta", "Please use init_device: meta for FSDP2"
@@ -901,11 +1155,17 @@ def parallelize_model_fsdp2(
         cpu_load_param_name=kwargs.get("cpu_load_param_name", None),
         max_load_broadcast_size=kwargs.get("max_load_broadcast_size", 20.0),
         fqn_to_index_mapping=kwargs.get("fqn_to_index_mapping"),
-        ep_sharded_stream_load=bool(kwargs.get("ep_sharded_stream_load")),
+        extra_parallel_stream_load=bool(kwargs.get("extra_parallel_stream_load")),
         module_skip_hf_weight_load=kwargs.pop("module_skip_hf_weight_load", None),
         module_is_peft_model=kwargs.pop("module_is_peft_model", None),
         module_adapter_path=kwargs.pop("module_adapter_path", None),
     )
+
+    if expert_weight_fp8_all_gather:
+        from .fsdp2.fp8_all_gather import register_deepgemm_fp8_all_gather
+
+        count = register_deepgemm_fp8_all_gather(model)
+        logger.info_rank0(f"Enabled DeepGEMM FP8 all-gather for {count} expert parameters.")
 
     if materialize_device == "cpu":
         _move_buffers_to_device(model, get_device_type())
@@ -998,7 +1258,7 @@ def parallelize_model_ddp(
     # in `.agents/knowledge/constraints.md`.
     return DDP(
         model,
-        device_ids=[parallel_state.local_rank],
+        device_ids=None if get_device_type() == "cpu" else [parallel_state.local_rank],
         process_group=parallel_state.dp_group,
         broadcast_buffers=False,
     )
@@ -1007,6 +1267,7 @@ def parallelize_model_ddp(
 def build_parallelize_model(
     model: "nn.Module",
     weights_path: Optional[str | Mapping[str, str]] = None,
+    extra_parallel_only: bool = False,
     enable_reshard_after_forward: bool = True,
     mixed_precision: MixedPrecisionConfig = MixedPrecisionConfig(enable=True),  # noqa
     enable_gradient_checkpointing: bool = True,
@@ -1014,8 +1275,12 @@ def build_parallelize_model(
     recompute_policy: Optional[recompute_utils.RecomputePolicy] = None,
     muon_expert_zero_comm: bool = False,
     low_precision_reduce_scatter_comm: bool = False,
+    expert_weight_fp8_all_gather: bool = False,
+    expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
+    freeze_ple_embeddings: bool = False,
+    frozen_ple_dtype: Optional[str] = None,
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
@@ -1030,28 +1295,75 @@ def build_parallelize_model(
             EP-local dim is divisible by ``ep_fsdp_size``.
         recompute_policy: Per-block recomputation strategy, bound after HF has
             enabled gradient checkpointing and before FSDP2 shards the blocks.
+        expert_weight_fp8_all_gather: Gather weights of actual DeepGEMM experts in FP8.
+            Ignored when the model contains no matching experts.
+        freeze_ple_embeddings: Freeze Qwen4-Exp PLE n-gram tables before parallelization.
+        frozen_ple_dtype: Optional storage dtype (``"float32"`` or ``"bfloat16"``) applied
+            to frozen PLE tables after parallelization and weight loading.
     """
+    from ..models.frozen_ple import validate_frozen_ple_config
+
+    validate_frozen_ple_config(
+        freeze_ple_embeddings,
+        frozen_ple_dtype,
+        enable_fsdp_offload=bool(kwargs.get("enable_fsdp_offload", False)),
+    )
+
     parallel_state = get_parallel_state()
+    reject_qat_without_native_bf16(model)
+    validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim, fsdp_mode=parallel_state.dp_mode)
+    if expert_weight_fp8_all_gather is not False:
+        from .fsdp2.fp8_all_gather import resolve_fp8_all_gather
+
+        expert_weight_fp8_all_gather = resolve_fp8_all_gather(
+            model,
+            expert_weight_fp8_all_gather,
+            mixed_precision,
+            fsdp_mode=parallel_state.dp_mode,
+            offload=bool(kwargs.get("enable_fsdp_offload", False)),
+        )
     if low_precision_reduce_scatter_comm is not False:
         # Only literal False bypasses validation; false-like non-booleans must still raise.
         validate_low_precision_reduce_scatter_comm(
             low_precision_reduce_scatter_comm, mixed_precision, fsdp_mode=parallel_state.dp_mode
         )
     compile_config = compile_config or CompileConfig()
+    if expert_weight_fp8_all_gather and compile_config.enable:
+        raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     if not parallel_state.fsdp_enabled:
         if kwargs.get("init_device") not in ["cuda", "npu", "mlu"]:
             raise ValueError("Only FSDP training supports `init_device=meta`.")
 
+    if parallel_state.dp_mode == "fsdp2" and extra_parallel_only and mixed_precision.enable:
+        raise ValueError(
+            "fsdp_config.mixed_precision.enable cannot be combined with fsdp_config.extra_parallel_only: "
+            "MixedPrecisionPolicy requires the FSDP2 wrap, so without it weights would stay in FP32. "
+            "Set fsdp_config.mixed_precision.enable=false."
+        )
+
+    if freeze_ple_embeddings:
+        from ..models.frozen_ple import freeze_ple_embeddings as _freeze_ple_embeddings
+        from ..models.frozen_ple import has_frozen_ple_embeddings
+
+        if not has_frozen_ple_embeddings(model):
+            count = _freeze_ple_embeddings(model)
+            logger.info_rank0("Frozen PLE: %d tables", count)
+
     if mixed_precision.enable:  # upcast to float32 before feed it to optimizer
         model = model.float()
 
     checkpoint_early_stop = kwargs.pop("early_stop", True)
+    use_reentrant = False
     if enable_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         logger.info_rank0("Enable gradient checkpointing.")
         use_reentrant = kwargs.pop("enable_reentrant", False)
-        if use_reentrant:
-            torch.utils.checkpoint.CheckpointFunction = CheckpointFunction
+        if (
+            recompute_policy is not None
+            and recompute_policy.active
+            and recompute_policy.use_reentrant != use_reentrant
+        ):
+            raise ValueError("recompute_policy.use_reentrant must match enable_reentrant.")
 
         # The entry points the policy does not bind keep whatever HF is given here,
         # so the run's own recompute context has to be in it — otherwise a module
@@ -1078,9 +1390,13 @@ def build_parallelize_model(
     # Layer selection and SAC are bound per block, after HF has set its own
     # function on every checkpointing layer and before FSDP shards them. Runs
     # outside the branch above: models whose block loops drive checkpointing
-    # themselves (MiniMax-H3) still need their blocks bound.
+    # themselves still need their blocks bound.
     if recompute_policy is not None:
         recompute_utils.apply_recompute_policy(model, recompute_policy, basic_modules=basic_modules)
+
+    if use_reentrant:
+        # Install only after the model and policy have accepted checkpoint setup.
+        torch.utils.checkpoint.CheckpointFunction = CheckpointFunction
 
     if parallel_state.tp_enabled:
         logger.info_rank0("Apply tensor parallel to the model.")
@@ -1095,11 +1411,14 @@ def build_parallelize_model(
             model = parallelize_model_fsdp2(
                 model=model,
                 weights_path=weights_path,
+                extra_parallel_only=extra_parallel_only,
                 enable_reshard_after_forward=enable_reshard_after_forward,
                 mixed_precision=mixed_precision,
                 basic_modules=basic_modules,
                 muon_expert_zero_comm=muon_expert_zero_comm,
                 low_precision_reduce_scatter_comm=low_precision_reduce_scatter_comm,
+                expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
+                expert_fsdp_shard_dim=expert_fsdp_shard_dim,
                 compile_config=compile_config,
                 should_skip_hf_weight_load=should_skip_hf_weight_load,
                 **kwargs,
@@ -1119,5 +1438,11 @@ def build_parallelize_model(
         raise RuntimeError(
             "model.accelerator.torch_compile.enable requires FSDP2; compile without FSDP is not supported."
         )
+
+    if freeze_ple_embeddings:
+        from ..models.frozen_ple import prepare_ple_storage
+        from ..utils.device import get_device_type
+
+        prepare_ple_storage(model, frozen_ple_dtype, expected_device=get_device_type())
 
     return model
