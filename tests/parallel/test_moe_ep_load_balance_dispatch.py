@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe.ep_buffer import ReplicaBufferPool
 from veomni.distributed.moe.ep_load_balance import _Qwen3_5MoEEPLoadBalancer, cat_local_and_replica_weights
-from veomni.distributed.moe.moe_utils import _OrderedAliasGather, alias_permute
+from veomni.distributed.moe.moe_utils import _OrderedAliasGather, alias_permute, compact_permute, permute
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.ops.kernels.moe_experts.standard import npu, triton
 
@@ -21,19 +21,32 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 
 
-def test_ordered_alias_gather_preserves_duplicate_token_gradient_order():
+@pytest.mark.parametrize("layout", ["compact", "alias", "host_alias"])
+def test_balanced_permute_matches_ep_input_gradients(layout):
     generator = torch.Generator().manual_seed(372)
+    topk = 8
     tokens = torch.randn(64, 12, generator=generator, dtype=torch.bfloat16).T.requires_grad_()
     reference_tokens = tokens.detach().clone().requires_grad_()
-    logical = torch.randint(12, (12, 8), generator=generator)
-    physical = torch.randint(16, logical.shape, generator=generator)
-    reference, (logical_order, logical_to_physical) = alias_permute(reference_tokens, physical, logical)
-    physical_order = torch.argsort(physical.flatten(), stable=True)
-    actual = _OrderedAliasGather.apply(tokens, logical_order // 8, physical_order // 8, logical_to_physical)
-    gradient = torch.randn(actual.shape, generator=generator, dtype=torch.bfloat16)
-    actual.backward(gradient)
+    logical = torch.rand(12, 12, generator=generator).argsort(dim=1)[:, :topk]
+    routing_map = F.one_hot(logical, num_classes=12).sum(dim=1).T
+    reference, _ = permute(reference_tokens, routing_map, topk)
+    gradient = torch.randn(reference.shape, generator=generator, dtype=torch.bfloat16)
+    if layout == "compact":
+        actual, _ = compact_permute(tokens, logical)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        actual_gradient = gradient
+    else:
+        physical = torch.rand(12, 16, generator=generator).argsort(dim=1)[:, :topk]
+        actual, (logical_order, logical_to_physical) = alias_permute(tokens, physical, logical)
+        if layout == "host_alias":
+            physical_order = torch.argsort(physical.flatten(), stable=True)
+            actual = _OrderedAliasGather.apply(
+                tokens, logical_order // topk, physical_order // topk, logical_to_physical
+            )
+        torch.testing.assert_close(actual.index_select(0, logical_to_physical), reference, rtol=0, atol=0)
+        actual_gradient = torch.empty_like(gradient).index_copy_(0, logical_to_physical, gradient)
+    actual.backward(actual_gradient)
     reference.backward(gradient)
-    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     torch.testing.assert_close(tokens.grad, reference_tokens.grad, rtol=0, atol=0)
 
 

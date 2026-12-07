@@ -459,6 +459,13 @@ class OmniModelRuntime:
 
         return self.model(batch, node_runner=run_node)
 
+    def count_loss_tokens(self, micro_batches: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        """Pre-count window ``_loss_tokens`` totals per module under each module's ParallelState."""
+        counter = getattr(self.model, "count_loss_tokens", None)
+        if counter is None:
+            return {}
+        return counter(micro_batches, scope_fn=self.module_context)
+
     def clip_grad_norm(self) -> float:
         """Clip every module's grads and return the whole-model norm.
 
@@ -498,6 +505,19 @@ class OmniModelRuntime:
         modules = {name: self.get_module(name) for name in model._module_names}
         model.generation_graph.validate_modules({name: model.get_module(name) for name in model._module_names})
         generation_kwargs = model.resolve_generation_kwargs(generation_kwargs)
+        # Same contract as ``OmniModel.generate``: the FSM, including module
+        # forwards, must not retain activations across denoising steps.
+        with torch.no_grad():
+            return self._generate_fsm(ctx, modules, generation_kwargs, profiler)
+
+    def _generate_fsm(
+        self,
+        ctx: dict[str, Any],
+        modules: Mapping[str, Any],
+        generation_kwargs: dict[str, Any],
+        profiler: GraphProfiler | None,
+    ) -> list[dict[str, Any]]:
+        model = self.model
         max_new_tokens = generation_kwargs.get("max_new_tokens", 2048)
         max_steps = max_new_tokens
         total_steps = 0

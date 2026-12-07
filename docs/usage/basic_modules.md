@@ -125,6 +125,95 @@ train_dataset = build_dataset(
 )
 ```
 
+### LeRobot datasets
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for use with the
+`mapping` or `iterable` builder. Run the converter in a separate Python
+environment with `lerobot==0.4.4` installed, since LeRobot and VeOmni require
+different versions of `datasets`.
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+Pass `--root` to select where LeRobot reads or downloads the source dataset.
+The `--revision` option selects the Hub revision for downloads. The converter
+creates missing output directories.
+
+By default, each row contains one complete episode. The `state`, `action`,
+`index`, `frame_index`, `timestamp`, and `task_index` sequences share the same
+timestep axis. Each `task_index` refers to an entry in that row's `tasks` list.
+Additional one-dimensional `float32` features are stored under `observations`.
+Single-component vectors are stored as one-element lists per timestep.
+
+For video-backed cameras, each `videos` entry is a `{path, start, end}` window
+for the camera at the same position in `video_keys`. The path is relative to the
+LeRobot dataset root. Resolve it against the current root when loading media,
+so the root can move with its video directory intact. The half-open
+`[start, end)` range is in seconds on the shared MP4 timeline. Add an episode
+timestep's timestamp to the camera window's `start` to locate that frame.
+Image-backed cameras store PNG sequences in `images` under their original camera
+names. The converter supports three-channel RGB camera metadata and reports
+unsupported depth or grayscale streams.
+
+In the VeOmni environment, read the file and decode each video window at the
+episode's frame rate to keep the frames aligned with the actions.
+
+```python
+from pathlib import Path
+
+from veomni.data import build_dataset
+from veomni.data.seed_omni.utils.video import load_video
+
+dataset = build_dataset("mapping", train_path="episode-1.parquet")
+episode = dataset[0]
+task = episode["tasks"][episode["task_index"][0]]
+action_chunk = episode["action"][:8]
+source_root = Path("./lerobot-source")
+
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    video_ref = {**window, "path": str(source_root / window["path"])}
+    payload, _ = load_video(video_ref, fps=episode["fps"])
+    assert len(payload.video) == len(episode["action"]), key
+```
+
+Each episode stays intact when VeOmni shuffles rows. A recipe can select
+observation windows and action chunks within that row and apply its own padding,
+masks, and preprocessing. The exporter preserves the original episode timeline.
+
+To reproduce the video alignment check, run this in the LeRobot environment
+after exporting episode 1 with the command above. The check decodes the first
+and last referenced frames for each camera and compares them with the frames
+returned by LeRobot for the same timesteps.
+
+```python
+import pyarrow.parquet as pq
+import torch
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import decode_video_frames
+
+source = LeRobotDataset(
+    "hud-evals/datavendor-test-lerobot", root="./lerobot-source", episodes=[1], video_backend="pyav"
+)
+[episode] = pq.read_table("episode-1.parquet").to_pylist()
+first, last = source[0], source[len(source) - 1]
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    timestamps = [window["start"] + episode["timestamp"][i] for i in (0, -1)]
+    assert all(window["start"] <= timestamp < window["end"] for timestamp in timestamps)
+    frames = decode_video_frames(source.root / window["path"], timestamps, source.tolerance_s, backend="pyav")
+    torch.testing.assert_close(frames, torch.stack([first[key], last[key]]))
+```
+
+Use `--layout frame` for one row per timestep with inline PNGs and the original
+`observation.state` and `action` columns. This layout serves frame-level consumers
+and uses more disk space for video-backed cameras. Use the episode layout for
+recipes that require access to neighboring timesteps.
+
 ### Interleave Dataset
 To use interleave dataset, pass a `dataset.yaml` file path to the `data.train_path` argument. The argument management system will parse the file and build the interleave dataset based on `data.datasets_type`.
 
@@ -145,6 +234,54 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
     --data.train_path configs/multimodal/data/tulu_sharegpt4v_llavavideo_voiceassistant.yaml \
     --data.datasets_type iterable \
 ```
+
+#### Schema alignment requirement
+
+`interleave` builds each source with its own schema and then combines them through
+`datasets.interleave_datasets`, which requires the per-source schemas to be aligned:
+every column shared between sources must have a compatible type (a text-only source
+without `images` is fine — the column is null-padded in that source). Mixing sources whose
+media columns differ in *type* — e.g. `images` as path strings in one source and as
+embedded image entries (`[{"bytes": ..., "path": ...}]`) in another — fails with
+`ValueError: The features can't be aligned ...` before training starts, with the
+source names and the recovery options appended to the error.
+
+Two ways to resolve it:
+
+1. Normalize the sources to the same schema during preprocessing. For media columns,
+   path strings and raw binary (`Value("binary")`) columns are accepted by every VeOmni
+   image loader. The embedded-image feature the error message spells out — the
+   `[{"bytes": ..., "path": ...}]` list — is also accepted by the multimodal
+   `veomni/data/multimodal/image_utils.py::load_image` that `tasks/train_vlm.py` VLM
+   jobs use, but not yet by the SeedOmni loader
+   (`veomni/data/seed_omni/utils/image.py`), which only takes path strings, `bytes`, and
+   `PIL.Image.Image`.
+2. Set `data.multisource_datasets_type: veomni_weighted_multisource` **and**
+   `data.datasets_type: iterable`. The weighted multisource dataset is an iterable
+   stream without `__len__`, so the default `datasets_type: mapping` makes step
+   computation fail; VeOmni's own weighted sampler then interleaves the sources
+   without schema alignment.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_moe.yaml \
+    --data.train_path configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml \
+    --data.multisource_datasets_type veomni_weighted_multisource \
+    --data.datasets_type iterable
+```
+
+The example config sets neither sampler key, so it runs the defaults described below;
+set `level` / `stopping_strategy` in the multisource YAML to control the mixture.
+
+The sampler switch is not a drop-in equivalent of `interleave`:
+
+- it supports a single `const` schedule only — a `changing` schedule in the
+  multisource YAML raises;
+- `dataset_repeat: true` is ignored (warned); set `stopping_strategy:
+  never_exhausted` in the multisource YAML instead;
+- its `level` and `stopping_strategy` default to `sample` / `first_exhausted`,
+  which stops the mixture as soon as the first source runs dry. Set them
+  explicitly — the Qwen3-VL / SeedOmni multisource configs use `level: token`
+  with `stopping_strategy: all_exhausted`.
 
 ### Train Steps Computation
 
@@ -377,18 +514,29 @@ model = build_parallelize_model(
 
 ### Optimizer and LR Scheduler
 
-`build_optimizer` supports three optimizer types via `model.optimizer.type`:
+`build_optimizer` supports four optimizer types via `model.optimizer.type`:
 
 | Type | Description |
 |------|-------------|
 | `adamw` (default) | Standard `torch.optim.AdamW`. |
+| `adafactor` | `DistributedAdafactor`: Hugging Face Adafactor whose factored row/column statistics keep their FSDP2 DTensor placement. Fixed `lr` (no relative step), `beta1=None`, `decay_rate=-0.8`, `clip_threshold=1.0`; `betas` and `eps` are ignored. Works with FSDP2 and FSDP2 + ExtraParallel (incompatible with `fsdp_mode: hyper_fsdp2`, `fsdp_config.offload: true`, and `state_offload: cpu`). For 2D non-persistent ExtraParallel parameters whose stripped ExtraParallel shard dimension is in the last two dims, Adafactor falls back to unfactored `exp_avg_sq` to preserve EP/DCP placement consistency (resuming between `para_size=1` and `para_size>1` resets state on those 2D parameters). |
 | `anyprecision_adamw` | Mixed-precision AdamW (Llama-recipes' AnyPrecisionAdamW). |
 | `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases, norms, and 2D matrices that route, mix or gate rather than transform features (MoE router gates, mHC stream mixing, the DSA indexer's `weights_proj`, compressor `gate_proj`) — see `_DEFAULT_ADAMW_NAME_PATTERNS` in `veomni/optim/muon.py`. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
 
-`model.optimizer.state_offload: cpu` (with `type: adamw`) keeps the AdamW moment
-states in host buffers — pinned by default, pageable when `state_offload_pin_memory`
-is `false` or a pinned allocation fails — and streams them to the device in
-batches, lowering peak device memory.
+`model.optimizer.state_offload: cpu` (supported for `type: adamw` and `type: muon`)
+keeps the optimizer states in host buffers — pinned by default, pageable when
+`state_offload_pin_memory` is `false` or a pinned allocation fails — and streams
+them to the device in batches sized from the currently free device memory,
+lowering peak device memory. Both algorithms use the same batched pipeline:
+
+* `adamw` streams its two moments.
+* `muon` streams its single `momentum_buffer`. An owner-assigned all-to-all
+  chunk can span batch boundaries, and its parameters keep their device state
+  until the chunk flushes; one live chunk holds up to `world - 1` pending
+  shards. A separate chunk is kept per shard mesh and dtype, so peak state can
+  include up to `world - 1` pending shards for each incomplete chunk. Under
+  `type: muon` the AdamW sibling group (embeddings, `lm_head`, norms)
+  offloads through the same path.
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 

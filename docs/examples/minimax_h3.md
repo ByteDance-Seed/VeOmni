@@ -138,7 +138,7 @@ data:
 
 **Important**:
 
-- `train_path` must point to the **metadata.csv file** (or a directory that contains it). Directories are scanned for `parquet` / `json` / `csv` / `arrow` files only, so leftover images or `veomni_cli.yaml` are ignored.
+- `train_path` must point to the **metadata.csv file** (or a directory that contains it). Directories are scanned for `parquet` / `json` / `jsonl` / `csv` / `arrow` files; anything else (leftover images, `veomni_cli.yaml`) is skipped with a warning.
 - When changing data, `fps/min_frames/max_frames/height/width` must match the actual video parameters; the frame count must satisfy `(N-5) % 17 == 0`
 - `offline_embedding_save_dir` must match Stage 2's `data.train_path`
 

@@ -82,6 +82,7 @@ def test_unpermute_strided_inputs_and_router_only_gradients():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
+    """Both ``triton`` and ``eager`` are atomic-free and deterministic, so NVIDIA CUDA uses ``triton`` in both modes."""
     import veomni.ops as ops
     import veomni.utils.device as device
     from veomni.distributed.moe.moe_utils import unpermute
@@ -94,10 +95,14 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
         ops, "VeomniOp", lambda op, variant, impl: lambda *args, **kwargs: (selected.append(impl), args[0])[1]
     )
     x, weights, mapping, mask = torch.empty(2, 3), torch.ones(2, 1), torch.arange(2), torch.ones(1, 2)
-    for deterministic, expected in [(False, "triton"), (True, "eager")]:
+    for deterministic in (False, True):
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda enabled=deterministic: enabled)
         unpermute(x, weights, x.shape, mapping, mask)
-        assert selected[-1] == expected
+        assert selected[-1] == "triton"
+
+    monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", False)
+    unpermute(x, weights, x.shape, mapping, mask)
+    assert selected[-1] == "eager"
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -151,7 +156,8 @@ def test_npu_eager_unpermute_repeated_destinations(topk, tokens, hidden):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend native reduction")
-def test_npu_eager_unpermute_is_repeatable_in_deterministic_mode():
+@pytest.mark.parametrize("deterministic_mode", ["default", "error"])
+def test_npu_eager_unpermute_repeats_with_cancellation(deterministic_mode):
     tokens, hidden = 256, 2048
     # In FP32 the small term is lost between the two large terms, but
     # survives when those terms cancel first.
@@ -162,7 +168,7 @@ def test_npu_eager_unpermute_is_repeatable_in_deterministic_mode():
     combine = VeomniOp("moe_unpermute", "standard", "eager")
     previous_mode = torch.get_deterministic_debug_mode()
     try:
-        torch.set_deterministic_debug_mode("error")
+        torch.set_deterministic_debug_mode(deterministic_mode)
         reference = combine(rows, weights, indices, num_tokens=tokens)
         for _ in range(7):
             torch.testing.assert_close(combine(rows, weights, indices, num_tokens=tokens), reference, rtol=0, atol=0)
