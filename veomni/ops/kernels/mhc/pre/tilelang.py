@@ -27,6 +27,7 @@ from ..helper import (
     require_tilelang_input,
     trim_token_axis,
 )
+from . import eager as _eager
 
 
 def wrapper(
@@ -38,8 +39,23 @@ def wrapper(
     hc_mult: int,
     sinkhorn_iters: int,
     hc_eps: float,
+    *,
+    collapse: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """TileKernels pre / Sinkhorn / collapse. Lazy-imports ``tile_kernels``."""
+    """TileKernels pre / Sinkhorn (/ optional collapse). Lazy-imports ``tile_kernels``."""
+    if not collapse and not (
+        torch.is_grad_enabled()
+        and hidden_streams.is_cuda
+        and hidden_streams.dtype == torch.bfloat16
+        and hidden_streams.ndim == 4
+        and hc_mult == 4
+        and hidden_streams.shape[-2] == 4
+        and sinkhorn_iters >= 1
+    ):
+        return _eager.wrapper(
+            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+        )
+
     from tile_kernels.modeling.mhc.ops import (
         mhc_pre_apply_mix,
         mhc_pre_big_fuse,
@@ -53,7 +69,7 @@ def wrapper(
     scale = scale.float().contiguous()
     base = base.float().contiguous()
 
-    if not torch.is_grad_enabled():
+    if collapse and not torch.is_grad_enabled():
         # Inference: ``mhc_pre_big_fuse`` launches per token but its inner
         # ``_mhc_pre_norm_fn_fwd_mul`` tiles the query axis at 32, so that is the
         # granularity this path has to pad to.
@@ -72,25 +88,32 @@ def wrapper(
         )
         post, comb = trim_token_axis(post, seq_len), trim_token_axis(comb, seq_len)
         collapsed = trim_token_axis(collapsed, seq_len)
-    else:
-        hs, seq_len = pad_token_axis(hidden_streams, TOKEN_ALIGN)
-        mixes = mhc_pre_norm_fn(
-            hs,
-            fn,
-            None,
-            norm_eps,
-            fuse_grad_acc=False,
+        return post.squeeze(-1), comb, collapsed
+
+    hs, seq_len = pad_token_axis(hidden_streams, TOKEN_ALIGN)
+    mixes = mhc_pre_norm_fn(
+        hs,
+        fn,
+        None,
+        norm_eps,
+        fuse_grad_acc=False,
+    )
+    pre, post, comb = mhc_pre_split_mixes(
+        mixes,
+        scale,
+        base,
+        hc_mult,
+        POST_MULTIPLIER,
+        hc_eps,
+    )
+    comb = sinkhorn_normalize(comb, repeat=sinkhorn_iters, eps=hc_eps)
+    if not collapse:
+        return (
+            trim_token_axis(pre, seq_len).squeeze(-1),
+            trim_token_axis(post, seq_len).squeeze(-1),
+            trim_token_axis(comb, seq_len),
         )
-        pre, post, comb = mhc_pre_split_mixes(
-            mixes,
-            scale,
-            base,
-            hc_mult,
-            POST_MULTIPLIER,
-            hc_eps,
-        )
-        comb = sinkhorn_normalize(comb, repeat=sinkhorn_iters, eps=hc_eps)
-        collapsed = mhc_pre_apply_mix(hs, pre)
-        post, comb = trim_token_axis(post, seq_len), trim_token_axis(comb, seq_len)
-        collapsed = trim_token_axis(collapsed, seq_len)
+    collapsed = mhc_pre_apply_mix(hs, pre)
+    post, comb = trim_token_axis(post, seq_len), trim_token_axis(comb, seq_len)
+    collapsed = trim_token_axis(collapsed, seq_len)
     return post.squeeze(-1), comb, collapsed

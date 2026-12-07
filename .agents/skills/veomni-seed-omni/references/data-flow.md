@@ -1,102 +1,101 @@
 # Data Flow
 
 Read this for changes to `conversation_list`, CPU preprocessing, dummy items,
-raw data transforms, or request preprocessing.
+chat templates, raw data transforms, or request preprocessing.
 
-## Current Pipeline
+## Pipeline
 
-1. `seedomni_transform.py` builds and preprocesses one sample:
-   - Constructs `{"conversation_list": [ConversationItem, ...]}` from raw data
-     and decoded media, then runs the bound `OmniProcessor` (built from active
-     graph modules via `OmniProcessor.from_config` in `OmniTrainer._build_data_transform`).
-   - Preprocessors run serially in module declaration order on each sample,
-     mutating `ConversationItem.value` and `meta` (including `_omni_token_len`
-     and `labels` for `dyn_bsz`, plus per-sample `is_dummy` anchors) in place.
-2. `SeedOmniCollator` groups per-sample dicts (after optional `dyn_bsz` batching)
+1. `seedomni_transform.py` builds `{"conversation_list": [ConversationItem, ...]}`
+   from raw data and decoded media, then runs `OmniProcessor` (built from active
+   graph modules in `OmniTrainer._build_data_transform`).
+2. Preprocessors run serially in module declaration order on each sample,
+   mutating `ConversationItem.value` and `meta` in place (including
+   `_omni_token_len`, `labels`, and per-sample `is_dummy` anchors).
+3. `SeedOmniCollator` groups per-sample dicts (after optional `dyn_bsz` batching)
    into `{"conversation_list": [[...], ...]}` plus aligned extra keys.
-3. Module `pre_forward` selects items by `type`, `role`, and `meta` tags and
-   moves prepared CPU tensors to the module device.
-4. Module forward/modeling runs GPU work and returns a dict.
-5. `post_forward` scatters outputs back to carrier items and returns
-   `{"conversation_list": conversation}` (and optionally the exact scalar
-   `"_loss"` key).
+4. Module `pre_forward` selects items by `type`, `role`, and `meta` tags and
+   moves tensors to the module device.
+5. Module forward runs GPU work and returns a dict; `post_forward` writes
+   outputs back to carrier items and returns `{"conversation_list": conversation}`
+   (and optional scalar `"_loss"`).
 
 ## Preprocessor Contract
 
 `ModulePreprocessorBase` lives in `veomni/models/seed_omni/modules/module_processing_base.py`
-(see `docs/seed_omni/mixins/module_preprocessor.md`).
-
-Rules:
+(`docs/seed_omni/mixins/module_preprocessor.md`).
 
 - Implement `preprocess_conversations(conversation_list, inference=False, **kwargs)`
-  to mutate `ConversationItem.value` and `meta` in place.
-- Keep preprocessors picklable, weight-free, and CPU-only (using tokenizer,
-  image/video/audio processor, config values, and special token IDs) so they
-  can run inside DataLoader workers.
-- Shared by training and inference:
-  - Training: run per sample by `seedomni_transform` inside DataLoader workers.
-  - Inference: run once by `OmniInferencer` via `OmniProcessor` before the FSM.
-- Use `inference=True` for inference-only behavior (vision modules skip FSDP
-  dummy injection; text encoders append generation prompts when needed); when
-  `inference=False` and a modality is absent from a sample, append a per-sample
-  `is_dummy=True` placeholder to that sample with `_OMNI_TOKEN_LEN` set in `meta`.
+  mutating `ConversationItem.value` and `meta` in place.
+- Keep preprocessors picklable, weight-free, and CPU-only (tokenizer, media
+  processors, config values, special token IDs) so they run in DataLoader workers.
+- Shared by training (per sample in `seedomni_transform`) and inference (once in
+  `OmniInferencer` before the FSM).
+- Use `inference=True` for inference-only behavior (skip FSDP dummy injection;
+  append generation prompts). When `inference=False` and a modality is absent,
+  append a per-sample `is_dummy=True` item with `_OMNI_TOKEN_LEN` set.
+- Implement `bind_dummy_inputs()` on each media module's `ModulePreprocessorBase`
+  subclass (`OmniProcessor` invokes it on the preprocessor, not the model class)
+  and reject processor/config image-size mismatches early rather than failing
+  deep in forward.
 
 ## Dynamic Batching (`dyn_bsz`) Contract
 
-When adding or modifying a SeedOmni model or module, follow these three rules so
-`train.dyn_bsz: true` (`count_mode: total` or `effective`) works out of the box:
+1. **Stamp `_OMNI_TOKEN_LEN` on every `ConversationItem`** (import from
+   `veomni.models.seed_omni.utils.conversation`):
+   - **Text encoders**: `TextEncoderChatTemplate.tokenize` / `merge_text_embeds`
+     set `_OMNI_TOKEN_LEN` and `labels` automatically. Overrides (e.g.
+     `BagelChatTemplate`) must set `_OMNI_TOKEN_LEN = int(token_ids.numel())`
+     and `labels` (`IGNORE_INDEX = -100` for masked positions).
+   - **Media / codec / VAE preprocessors**: set `_OMNI_TOKEN_LEN` on **both**
+     real items and `is_dummy=True` placeholders to the exact token count the
+     GPU hook emits into the sequence.
+   - Derive token counts from module config (e.g. `vision_config.patch_size`,
+     `vq_config.num_patches`) — never from permissive `getattr(processor, ..., 1)`
+     fallbacks or fixed class constants that can diverge from the real grid.
+2. **Inject `is_dummy=True` per sample, never per batch**:
+   - `seedomni_transform` runs `OmniProcessor` per sample (`len(conversation_list) == 1`)
+     before `dyn_bsz` packs micro-batches. Always loop `for sample in conversation_list:`
+     and append the dummy to each sample missing that modality when `not inference`.
+   - Keep all selected items (real + `is_dummy=True`) in the module's GPU
+     `pre_forward` batch rather than dropping dummies when another sample has
+     real media.
+3. **Length computation (`veomni/data/dataset.py`)**:
+   - `get_length_fn` (`count_mode="total"` and `physical_token_cap`): sums
+     `_OMNI_TOKEN_LEN` over all items **including** `is_dummy=True`.
+   - `get_length_by_labels_fn` (`count_mode="effective"`): skips `is_dummy=True`;
+     sums `(labels != IGNORE_INDEX).sum()` for text, `_OMNI_TOKEN_LEN` for
+     `role == "assistant"` media, and `0` for `role == "user"` media.
 
-1. **Write `_OMNI_TOKEN_LEN` onto every `ConversationItem` in CPU preprocessors**:
-   - Import `_OMNI_TOKEN_LEN` from `veomni.models.seed_omni.utils.conversation`.
-   - **Text encoders**: `TextEncoderChatTemplate.tokenize` and `merge_text_embeds`
-     automatically set `item.meta[_OMNI_TOKEN_LEN]` and `item.meta["labels"]`.
-     If a model overrides `tokenize` or `merge_text_embeds` (e.g. `BagelChatTemplate`),
-     it must set `item.meta[_OMNI_TOKEN_LEN] = int(token_ids.numel())` and
-     `item.meta["labels"]` (`IGNORE_INDEX = -100` for masked positions).
-   - **Vision / audio / codec / VAE preprocessors (`ModulePreprocessorBase`)**:
-     In `preprocess_conversations`, set `item.meta[_OMNI_TOKEN_LEN]` on **every**
-     item (both real items and `is_dummy=True` placeholders) to the token count
-     that item contributes to the module/backbone sequence.
-2. **Inject `is_dummy=True` placeholders per sample, never per batch**:
-   - Because `seedomni_transform` runs `OmniProcessor.preprocess(conversation_list)`
-     on each sample individually at the Dataset stage **before** `dyn_bsz` packs
-     samples into a micro-batch, `preprocess_conversations` only sees a single
-     sample (`len(conversation_list) == 1`) during training.
-   - Always check missing modalities **per sample** (`for sample in conversation_list:`)
-     and append the `is_dummy=True` placeholder (with `_OMNI_TOKEN_LEN` set in `meta`)
-     to that `sample` when `not inference`.
-   - In the module's GPU `pre_forward`, keep all selected items (real + `is_dummy=True`)
-     in the forward batch rather than dropping `is_dummy` items when another
-     sample in the micro-batch has real media.
-3. **How `total` and `effective` lengths are computed (`veomni/data/dataset.py`)**:
-   - `get_length_fn(sample)` (`count_mode="total"` and `physical_token_cap`):
-     sums `item.meta[_OMNI_TOKEN_LEN]` across **all** items in
-     `sample["conversation_list"]`, **including** `is_dummy=True` items (since
-     dummy items still execute the encoder forward and consume physical budget).
-   - `get_length_by_labels_fn(sample)` (`count_mode="effective"`):
-     skips `is_dummy=True` items; sums `(item.meta["labels"] != IGNORE_INDEX).sum()`
-     for `type == "text"` items, `item.meta[_OMNI_TOKEN_LEN]` for
-     `role == "assistant"` media items (generation targets), and `0` for
-     `role == "user"` media items (conditioning inputs).
+## Item Routing & Carrier Invariants
 
-## Item Routing
+- Filter by `iter_desired_items(..., types=, roles=, meta=)` using the same
+  filter in CPU preprocessors and GPU hooks (`meta[_IMG_TAG_KEY]` = `"und"` /
+  `"gen"` / `"edit"`). Use family-specific `meta` keys when splitting an item
+  into internal phases.
+- Dummy items set `is_dummy=True` and preserve the `role` and tags of real
+  items; real-only filters check `not item.is_dummy`.
+- **Read tail items after merge**: `maybe_merge_outputs` pops merged items, so
+  read `conversation_list[-1]` *after* merging rather than mutating a cached
+  reference to a dropped item.
+- **Do not seal items a downstream node still consumes**: if flushing generated
+  text renames `type` from `"output"` to `"text"`, avoid sealing on paths where
+  a downstream node expects `type == "output"`.
+- **Use producer-defined typed metadata**: e.g. read
+  `meta[AUDIO_METADATA_KEY].sampling_rate` rather than ad-hoc string keys.
 
-Modules select items by `type`, `role`, and `meta` tags so the same data works
-across module combinations:
+## Chat Template Invariants
 
-- Route by the data layer's tags first (`role`, `meta[_IMG_TAG_KEY]` =
-  `"und"` / `"gen"` / `"edit"`); the CPU preprocessor and GPU hooks of one
-  module use the same `iter_desired_items(..., types=, roles=, meta=)` filter.
-- A model family that splits one item into internal copies or phases tags them
-  with its own `meta` key.
-- A dummy placeholder has `is_dummy=True` and preserves the `role` and tags of
-  the items it stands in for; preprocessors that select real inputs filter on
-  `not item.is_dummy`.
+- Validate chat templates at **token-ID and supervision-label level** against
+  upstream's Jinja template using the checkpoint's actual `tokenizer.json`
+  (rendered-string equality alone misses BPE boundary and special-token splits).
+- Cover single-turn, multi-turn (verifying EOS/stop token placement and masking
+  at turn boundaries), media-bearing turns, and generation prompts.
+- Ensure inference generation prompts match training prefixes token-for-token
+  (including any forced modality-start tokens such as `<begin_of_image>`).
 
 ## Training vs Inference
 
-- Training keeps every active graph node participating by injecting real-shaped
-  dummy items when a modality is absent from a micro-batch.
-- Inference skips absent optional inputs.
-- If a module generates a raw item mid-FSM during inference, the consuming
-  module preprocesses that generated item on the fly in `generate`.
+- Training keeps every active graph node participating via real-shaped dummy
+  items when a modality is absent.
+- Inference skips absent optional inputs; if a node generates a raw item mid-FSM,
+  the consuming module preprocesses it on the fly in `generate`.
