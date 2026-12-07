@@ -151,26 +151,35 @@ timestep axis. Each `task_index` refers to an entry in that row's `tasks` list.
 Additional one-dimensional `float32` features are stored under `observations`.
 Single-component vectors are stored as one-element lists per timestep.
 
-For video-backed cameras, `video_keys`, `videos`, `video_from_timestamps`, and
-`video_to_timestamps` are parallel lists ordered by camera. Each `videos` entry
-is a path relative to the LeRobot dataset root. Resolve it against the current
-root when loading media, so the root can move with its video directory intact.
-The timestamps delimit a half-open `[from, to)` range in seconds on the shared
-MP4 timeline. Add the timestep's episode timestamp to that camera's `from`
-value to locate the frame. Use a time-range-aware decoder to read these references.
+For video-backed cameras, each `videos` entry is a `{path, start, end}` window
+for the camera at the same position in `video_keys`. The path is relative to the
+LeRobot dataset root. Resolve it against the current root when loading media,
+so the root can move with its video directory intact. The half-open
+`[start, end)` range is in seconds on the shared MP4 timeline. Add an episode
+timestep's timestamp to the camera window's `start` to locate that frame.
 Image-backed cameras store PNG sequences in `images` under their original camera
 names. The converter supports three-channel RGB camera metadata and reports
 unsupported depth or grayscale streams.
 
-In the VeOmni environment, read the file with the existing builder:
+In the VeOmni environment, read the file and decode each video window at the
+episode's frame rate to keep the frames aligned with the actions.
 
 ```python
+from pathlib import Path
+
 from veomni.data import build_dataset
+from veomni.data.seed_omni.utils.video import load_video
 
 dataset = build_dataset("mapping", train_path="episode-1.parquet")
 episode = dataset[0]
 task = episode["tasks"][episode["task_index"][0]]
 action_chunk = episode["action"][:8]
+source_root = Path("./lerobot-source")
+
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    video_ref = {**window, "path": str(source_root / window["path"])}
+    payload, _ = load_video(video_ref, fps=episode["fps"])
+    assert len(payload.video) == len(episode["action"]), key
 ```
 
 Each episode stays intact when VeOmni shuffles rows. A recipe can select
@@ -193,13 +202,10 @@ source = LeRobotDataset(
 )
 [episode] = pq.read_table("episode-1.parquet").to_pylist()
 first, last = source[0], source[len(source) - 1]
-for key, path, start, end in zip(
-    episode["video_keys"], episode["videos"],
-    episode["video_from_timestamps"], episode["video_to_timestamps"], strict=True,
-):
-    timestamps = [start + episode["timestamp"][i] for i in (0, -1)]
-    assert all(start <= timestamp < end for timestamp in timestamps)
-    frames = decode_video_frames(source.root / path, timestamps, source.tolerance_s, backend="pyav")
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    timestamps = [window["start"] + episode["timestamp"][i] for i in (0, -1)]
+    assert all(window["start"] <= timestamp < window["end"] for timestamp in timestamps)
+    frames = decode_video_frames(source.root / window["path"], timestamps, source.tolerance_s, backend="pyav")
     torch.testing.assert_close(frames, torch.stack([first[key], last[key]]))
 ```
 

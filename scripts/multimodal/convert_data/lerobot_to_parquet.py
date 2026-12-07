@@ -110,6 +110,7 @@ def export_lerobot_episodes(dataset, output_path: Path) -> None:
     image_keys = [key for key in camera_keys if dataset.meta.features[key]["dtype"] == "image"]
     timeline_fields = [(key, pa.list_(dtype)) for key, dtype in scalar_fields if key != "episode_index"]
     vector_type = pa.list_(pa.list_(pa.float32()))
+    video_window_type = pa.struct([("path", pa.string()), ("start", pa.float64()), ("end", pa.float64())])
     fields = [
         ("episode_index", pa.int64()),
         ("fps", pa.float64()),
@@ -119,9 +120,7 @@ def export_lerobot_episodes(dataset, output_path: Path) -> None:
         ("state", vector_type),
         ("action", vector_type),
         ("video_keys", pa.list_(pa.string())),
-        ("videos", pa.list_(pa.string())),
-        ("video_from_timestamps", pa.list_(pa.float64())),
-        ("video_to_timestamps", pa.list_(pa.float64())),
+        ("videos", pa.list_(video_window_type)),
     ]
     if extra_vectors:
         fields.append(("observations", pa.struct([(key, vector_type) for key in extra_vectors])))
@@ -145,16 +144,18 @@ def export_lerobot_episodes(dataset, output_path: Path) -> None:
                 action=[],
                 video_keys=video_keys,
                 videos=[],
-                video_from_timestamps=[],
-                video_to_timestamps=[],
             )
             for key in video_keys:
                 path = dataset.root / dataset.meta.get_video_file_path(episode_index, key)
                 if not path.is_file():
                     raise FileNotFoundError(path)
-                row["videos"].append(path.relative_to(dataset.root).as_posix())
-                row["video_from_timestamps"].append(metadata[f"videos/{key}/from_timestamp"])
-                row["video_to_timestamps"].append(metadata[f"videos/{key}/to_timestamp"])
+                row["videos"].append(
+                    {
+                        "path": path.relative_to(dataset.root).as_posix(),
+                        "start": metadata[f"videos/{key}/from_timestamp"],
+                        "end": metadata[f"videos/{key}/to_timestamp"],
+                    }
+                )
             if extra_vectors:
                 row["observations"] = {key: [] for key in extra_vectors}
             if image_keys:

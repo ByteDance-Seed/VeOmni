@@ -196,9 +196,11 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
         assert episode["action"] == [[-start, 0.25], [-start - 1, 0.25]]
         assert episode["observations"]["observation.joint_vel"][0] == [start, -start, 0.5]
         assert episode["video_keys"] == [wrist]
-        assert episode["videos"] == [video_reference.as_posix()]
-        assert episode["video_from_timestamps"] == [float(episode_index)]
-        assert episode["video_to_timestamps"] == [float(episode_index + 1)]
+        assert episode["videos"] == [
+            {"path": video_reference.as_posix(), "start": float(episode_index), "end": float(episode_index + 1)}
+        ]
+        for obsolete_key in ("video_from_timestamps", "video_to_timestamps"):
+            assert obsolete_key not in episode
         with Image.open(BytesIO(episode["images"][front][1])) as image:
             assert image.getpixel((0, 0)) == (start + 1,) * 3
 
@@ -210,4 +212,4 @@ def test_episode_export_keeps_sequences_and_references_shared_video(tmp_path):
     assert output.read_bytes() == published
 
     relocated_root = source_root.rename(tmp_path / "relocated-source")
-    assert (relocated_root / dataset[1]["videos"][0]).is_file()
+    assert (relocated_root / dataset[1]["videos"][0]["path"]).is_file()
