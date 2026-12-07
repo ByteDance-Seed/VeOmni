@@ -652,10 +652,28 @@ def group_gemm_same_mn_td_kernel(
 
 #: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
 #: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
-#: it compiles and, the first time compilation reports that, switches for good to the tensor-descriptor kernel (fast,
-#: measured 65-87 TFLOPS on Intel B60), or to the pointer-arithmetic kernel (22-26 TFLOPS) if that does not compile.
+#: it compiles and, the first time compilation reports that, switches for good to the first fallback that compiles.
+#: The order is per device type because the best fallback differs (TFLOPS, bf16, 32 experts, 32k tokens):
+#:   Intel B60:  tensor-descriptor 65-87 vs pointer-arithmetic 22-26
+#:   NVIDIA A100: pointer-arithmetic 195 vs tensor-descriptor 145-160 (block-pointer original: 189)
+#: Unlisted devices take the pointer-arithmetic kernel: it compiles everywhere and matched block pointers on A100.
 _SAME_MN_KERNEL = group_gemm_same_mn_kernel
-_TD_WARPS = {"xpu": 8}  # tuned on Intel B60: 128x128x32 tiles with 8 warps; other devices keep Triton's default
+_FALLBACK_ORDER = {"xpu": ("td", "ptr")}
+_DEFAULT_FALLBACK_ORDER = ("ptr", "td")
+_TD_WARPS = {"xpu": 8}  # 128x128x32 tiles: 8 warps is best on Intel B60, 4 (Triton default here) on A100
+
+
+def _fallback_kernels(device_type: str) -> list:
+    kernels = {"td": group_gemm_same_mn_td_kernel, "ptr": group_gemm_same_mn_ptr_kernel}
+    order = _FALLBACK_ORDER.get(device_type, _DEFAULT_FALLBACK_ORDER)
+    return [kernels[k] for k in order if k != "td" or hasattr(tl, "make_tensor_descriptor")]
+
+
+def _kernel_name(kernel) -> str:
+    """Triton wraps kernels (JITFunction, Heuristics, ...); only some wrappers expose ``__name__``."""
+    while hasattr(kernel, "fn"):
+        kernel = kernel.fn
+    return getattr(kernel, "__name__", repr(kernel))
 
 
 def _block_ptr_removed(exc: Exception) -> bool:
@@ -735,8 +753,7 @@ def group_gemm_same_mn(
             _launch(_SAME_MN_KERNEL)
         except Exception as exc:
             if _SAME_MN_KERNEL is group_gemm_same_mn_kernel and _block_ptr_removed(exc):
-                candidates = [group_gemm_same_mn_td_kernel] if hasattr(tl, "make_tensor_descriptor") else []
-                candidates.append(group_gemm_same_mn_ptr_kernel)
+                candidates = _fallback_kernels(a.device.type)
             elif _SAME_MN_KERNEL is group_gemm_same_mn_td_kernel:
                 candidates = [group_gemm_same_mn_ptr_kernel]
             else:
@@ -750,7 +767,7 @@ def group_gemm_same_mn(
                     continue
                 logger.warning_rank0(
                     f"MoE wgrad grouped GEMM: the previous kernel does not compile on this Triton build, "
-                    f"switching to {kernel.__name__}."
+                    f"switching to {_kernel_name(kernel)}."
                 )
                 _SAME_MN_KERNEL = kernel
                 break
