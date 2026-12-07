@@ -54,7 +54,7 @@ def _release(root: Path, indexed=True):
         tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")), unk_token="<unk>", eos_token="<|im_end|>"
     )
     tok.save_pretrained(root / "text_tokenizer")
-    modules = _modules(accelerated=False)
+    modules = _modules()
     expected = {name: mod.to(torch.bfloat16).state_dict() for name, mod in modules.items()}
     tensors = {k: v for state in expected.values() for k, v in state.items()}
     tensors["blocks.0.unused.weight"] = torch.arange(4)

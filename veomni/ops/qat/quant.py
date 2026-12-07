@@ -72,7 +72,8 @@ def fast_pow2(x):
 
 def fast_round_scale(amax, fp8_max_inv):
     """Round an amax-derived scale upward to its E8M0 power of two."""
-    return fast_pow2(fast_log2_ceil(amax * fp8_max_inv))
+    scaled = amax * fp8_max_inv
+    return T.if_then_else(scaled != scaled, scaled, fast_pow2(fast_log2_ceil(scaled)))
 
 
 @tilelang.jit(pass_configs=pass_configs)
@@ -110,6 +111,7 @@ def act_quant_kernel(
             y_shared = T.alloc_shared((blk_m, group_size), out_dtype)
 
             for _ in T.Pipelined(1, num_stages=num_stages):
+                T.clear(amax_local)
                 T.copy(X[pid_m * blk_m, pid_n * group_size], x_shared)
                 T.copy(x_shared, x_local)
                 T.reduce_absmax(x_local, amax_local, dim=1)
@@ -202,6 +204,8 @@ def fp8_weight_quant_kernel(
             scale_local = T.alloc_fragment((1,), FP32)
             scale_shared = T.alloc_shared((1,), FP32)
 
+            T.clear(amax_row_local)
+            T.clear(scale_local)
             T.copy(X[by * block_size, bx * block_size], x_shared)
             T.reduce_absmax(x_shared, amax_row_local, dim=1)
             T.reduce_absmax(amax_row_local, scale_local, dim=0)
@@ -263,13 +267,14 @@ def fp8_weight_quant(
         weight (torch.float8_e4m3fn): Quantized weight, same shape as ``x``.
         scale (``scale_dtype``): One scale per ``block_size x block_size`` tile.
     """
-    assert x.dim() == 2, f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}"
-    assert x.dtype == torch.bfloat16, f"fp8_weight_quant expects a bfloat16 weight, got {x.dtype}"
+    if x.dim() != 2:
+        raise ValueError(f"fp8_weight_quant expects a 2D weight, got shape {tuple(x.shape)}")
+    if x.dtype != torch.bfloat16:
+        raise TypeError(f"fp8_weight_quant expects a bfloat16 weight, got {x.dtype}")
     validate_fp8_scale_pairing(scale_fmt, scale_dtype)
     M, N = x.shape
-    assert M % block_size == 0 and N % block_size == 0, (
-        f"weight shape {(M, N)} is not divisible by block_size {block_size}"
-    )
+    if M % block_size or N % block_size:
+        raise ValueError(f"weight shape {(M, N)} is not divisible by block_size {block_size}")
     z = x.contiguous()
     y = torch.empty_like(z) if dequant else torch.empty_like(z, dtype=torch.float8_e4m3fn)
     s = z.new_empty((M // block_size, N // block_size), dtype=scale_dtype)
@@ -317,6 +322,7 @@ def fp4_quant_kernel(N, block_size=32, in_dtype=BF16, scale_dtype=FE8M0, dequant
             y_shared = T.alloc_shared((blk_m, group_size), out_dtype)
 
             for _ in T.Pipelined(1, num_stages=2):
+                T.clear(amax_local)
                 T.copy(X[pid_m * blk_m, pid_n * group_size], x_shared)
                 T.copy(x_shared, x_local)
                 T.reduce_absmax(x_local, amax_local, dim=1)
@@ -334,7 +340,8 @@ def fp4_quant_kernel(N, block_size=32, in_dtype=BF16, scale_dtype=FE8M0, dequant
                     for i, j in T.Parallel(blk_m, group_size):
                         y_local[i, j] = T.clamp(x_local[i, j] / s_local[i], -fp4_max, fp4_max)
                 for i in T.Parallel(blk_m):
-                    S[pid_m * blk_m + i, pid_n] = T.Cast(scale_dtype, s_local[i])
+                    if pid_m * blk_m + i < M:
+                        S[pid_m * blk_m + i, pid_n] = T.Cast(scale_dtype, s_local[i])
                 T.copy(y_local, y_shared)
                 T.copy(y_shared, Y[pid_m * blk_m, pid_n * group_size])
 
