@@ -373,7 +373,7 @@ nothing else shipped here has assistant speech at all.
 
 Producing that corpus means running the speech graph over real prompts and
 recording both halves of each reply. The `voice_assistant_talker` preprocessor
-(`veomni/data/seed_omni/preprocess.py`) consumes that shape: it requires both
+(`veomni/data/seed_omni/preprocess`) consumes that shape: it requires both
 parts of the assistant turn and pairs clips to turns by position, refusing a
 count mismatch in either direction.
 
@@ -468,4 +468,3 @@ Still unverified here: training and generation end to end, and the index-space
 agreement between Mimi's codes and Qwen's vocoder. Both need the full Qwen3-Omni
 checkpoint, not only the encoder half.
 ```
-

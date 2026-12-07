@@ -74,7 +74,7 @@ Either root works as `model.model_path`.
 ## 2. Prepare data
 
 `data.yaml` lists a weighted multisource mix. Each `names` entry matches a
-preprocessor key in `veomni/data/seed_omni/preprocess.py`
+preprocessor key in `veomni/data/seed_omni/preprocess`
 (`SEED_OMNI_PREPROCESSOR_REGISTRY`):
 
 ```yaml

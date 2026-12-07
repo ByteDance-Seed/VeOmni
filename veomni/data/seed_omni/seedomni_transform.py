@@ -191,7 +191,7 @@ def process_seedomni_example(
         example: a dataset sample dict.  Required keys:
             - ``"source_name"`` (or pass ``source_name=...`` via ``kwargs``):
               key into ``SEED_OMNI_PREPROCESSOR_REGISTRY`` from
-              ``veomni/data/seed_omni/preprocess.py``.
+              ``veomni/data/seed_omni/preprocess``.
             - ``"conversations"``: list of message dicts in the source's
               native schema (``conv_preprocess`` translates it).  May be
               JSON-encoded ``bytes`` for parquet/arrow formats.

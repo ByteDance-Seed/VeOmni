@@ -124,7 +124,7 @@ Notes:
 
 Same weighted multisource mix as dense Qwen3, in this model's own
 `configs/seed_omni/Qwen/moe/train/data.yaml`. Each `names` entry must match a
-preprocessor key in `veomni/data/seed_omni/preprocess.py`
+preprocessor key in `veomni/data/seed_omni/preprocess`
 (`SEED_OMNI_PREPROCESSOR_REGISTRY`); `tulu-3-sft-mixture` maps each row's
 `messages` list to a `[role, ("text", content)]` conversation. `sources` are
 paths (`names` are keys, not paths) — the shipped value is a placeholder.
