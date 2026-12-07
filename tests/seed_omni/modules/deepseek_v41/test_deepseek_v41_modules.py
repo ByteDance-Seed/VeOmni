@@ -482,6 +482,43 @@ class TestEndToEndTrainGraph:
         assert frozen and all(p.grad is None for p in frozen)
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in trained)
 
+    @pytest.mark.parametrize("detach_backbone", [True, False])
+    def test_mtp_detach_backbone_controls_gradient_flow(self, monkeypatch, detach_backbone):
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True)
+        assert modules[MTP].config.detach_backbone is True
+        modules[MTP].config.detach_backbone = detach_backbone
+        if detach_backbone:
+            modules[MTP].gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model = build_toy_omni(modules)
+        model.train()
+        user, assistant, img = toy_conversation()[0]
+        img.is_dummy = False
+        out = model({"conversation_list": [[img, user, assistant]]})
+        out["losses"][f"{TEXT}.decode.mtp_loss"].backward()
+
+        def _has_grad(mod):
+            return any(p.grad is not None and p.grad.abs().sum() > 0 for p in mod.parameters())
+
+        assert _has_grad(modules[MTP])
+        if detach_backbone:
+            assert not _has_grad(modules[LLM])
+            assert not _has_grad(modules[VISION])
+            assert modules[TEXT].embed_tokens.weight.grad is None
+            assert modules[TEXT].lm_head.weight.grad is None
+            # Also verify the zero-supervised-token fallback branch of _dspark_loss keeps lm_head detached.
+            zero_hidden = torch.randn(1, 2, HIDDEN, requires_grad=True)
+            zero_bias = torch.randn(1, 2, VOCAB, requires_grad=True)
+            zero_labels = torch.full((1, 2), -100, dtype=torch.long)
+            zero_loss, _ = modules[TEXT]._dspark_loss(zero_hidden, zero_bias, zero_labels, detach_lm_head=True)
+            zero_loss.backward()
+            assert modules[TEXT].lm_head.weight.grad is None
+        else:
+            assert _has_grad(modules[LLM])
+            assert _has_grad(modules[VISION])
+            assert modules[TEXT].embed_tokens.weight.grad is not None
+            assert modules[TEXT].lm_head.weight.grad is not None
+
     @pytest.mark.parametrize("mode", ["eval", "frozen"])
     def test_mtp_skipped_forward_pre_returns_non_empty_kwargs_for_fsdp2(self, monkeypatch, mode):
         """Skipped MTP forward_pre must return non-empty kwargs so FSDP2 ``_to_kwargs`` does not index empty tuples."""

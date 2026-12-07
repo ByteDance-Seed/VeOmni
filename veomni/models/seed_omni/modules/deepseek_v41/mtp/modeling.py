@@ -413,8 +413,11 @@ class TrainingMixin(TrainingModuleMixin):
                         part.meta[meta_key] = next(row_iter)
                 if next(row_iter, None) is not None:
                     raise RuntimeError(f"{meta_key} segment count exceeds non-dummy conversation items.")
-            if dspark_head_weight is not None and first_non_dummy is not None:
-                first_non_dummy.meta["dspark_markov_head_weight"] = dspark_head_weight
+            if first_non_dummy is not None:
+                if dspark_head_weight is not None:
+                    first_non_dummy.meta["dspark_markov_head_weight"] = dspark_head_weight
+                if self.config.detach_backbone:
+                    first_non_dummy.meta["dspark_detach_lm_head"] = True
 
         # Clear ``dspark_inputs`` on the shared batch so references to
         # ``draft_hiddens`` / ``inputs_embeds`` are released before decode.
@@ -538,6 +541,9 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             raise ValueError("deepseek_v41_mtp requires inputs_embeds from deepseek_v41_llm.")
         if position_ids is None:
             raise ValueError("deepseek_v41_mtp requires position_ids from deepseek_v41_llm.")
+        if self.config.detach_backbone:
+            inputs_embeds = inputs_embeds.detach()
+            draft_hiddens = [h.detach() for h in draft_hiddens]
         draft, markov_bias = self.model.forward_train(
             inputs_embeds,
             position_ids,

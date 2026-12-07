@@ -125,6 +125,95 @@ train_dataset = build_dataset(
 )
 ```
 
+### LeRobot datasets
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for use with the
+`mapping` or `iterable` builder. Run the converter in a separate Python
+environment with `lerobot==0.4.4` installed, since LeRobot and VeOmni require
+different versions of `datasets`.
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+Pass `--root` to select where LeRobot reads or downloads the source dataset.
+The `--revision` option selects the Hub revision for downloads. The converter
+creates missing output directories.
+
+By default, each row contains one complete episode. The `state`, `action`,
+`index`, `frame_index`, `timestamp`, and `task_index` sequences share the same
+timestep axis. Each `task_index` refers to an entry in that row's `tasks` list.
+Additional one-dimensional `float32` features are stored under `observations`.
+Single-component vectors are stored as one-element lists per timestep.
+
+For video-backed cameras, each `videos` entry is a `{path, start, end}` window
+for the camera at the same position in `video_keys`. The path is relative to the
+LeRobot dataset root. Resolve it against the current root when loading media,
+so the root can move with its video directory intact. The half-open
+`[start, end)` range is in seconds on the shared MP4 timeline. Add an episode
+timestep's timestamp to the camera window's `start` to locate that frame.
+Image-backed cameras store PNG sequences in `images` under their original camera
+names. The converter supports three-channel RGB camera metadata and reports
+unsupported depth or grayscale streams.
+
+In the VeOmni environment, read the file and decode each video window at the
+episode's frame rate to keep the frames aligned with the actions.
+
+```python
+from pathlib import Path
+
+from veomni.data import build_dataset
+from veomni.data.seed_omni.utils.video import load_video
+
+dataset = build_dataset("mapping", train_path="episode-1.parquet")
+episode = dataset[0]
+task = episode["tasks"][episode["task_index"][0]]
+action_chunk = episode["action"][:8]
+source_root = Path("./lerobot-source")
+
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    video_ref = {**window, "path": str(source_root / window["path"])}
+    payload, _ = load_video(video_ref, fps=episode["fps"])
+    assert len(payload.video) == len(episode["action"]), key
+```
+
+Each episode stays intact when VeOmni shuffles rows. A recipe can select
+observation windows and action chunks within that row and apply its own padding,
+masks, and preprocessing. The exporter preserves the original episode timeline.
+
+To reproduce the video alignment check, run this in the LeRobot environment
+after exporting episode 1 with the command above. The check decodes the first
+and last referenced frames for each camera and compares them with the frames
+returned by LeRobot for the same timesteps.
+
+```python
+import pyarrow.parquet as pq
+import torch
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import decode_video_frames
+
+source = LeRobotDataset(
+    "hud-evals/datavendor-test-lerobot", root="./lerobot-source", episodes=[1], video_backend="pyav"
+)
+[episode] = pq.read_table("episode-1.parquet").to_pylist()
+first, last = source[0], source[len(source) - 1]
+for key, window in zip(episode["video_keys"], episode["videos"], strict=True):
+    timestamps = [window["start"] + episode["timestamp"][i] for i in (0, -1)]
+    assert all(window["start"] <= timestamp < window["end"] for timestamp in timestamps)
+    frames = decode_video_frames(source.root / window["path"], timestamps, source.tolerance_s, backend="pyav")
+    torch.testing.assert_close(frames, torch.stack([first[key], last[key]]))
+```
+
+Use `--layout frame` for one row per timestep with inline PNGs and the original
+`observation.state` and `action` columns. This layout serves frame-level consumers
+and uses more disk space for video-backed cameras. Use the episode layout for
+recipes that require access to neighboring timesteps.
+
 ### Interleave Dataset
 To use interleave dataset, pass a `dataset.yaml` file path to the `data.train_path` argument. The argument management system will parse the file and build the interleave dataset based on `data.datasets_type`.
 
