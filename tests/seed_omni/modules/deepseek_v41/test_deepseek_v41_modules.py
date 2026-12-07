@@ -638,6 +638,58 @@ class TestNgramPackingAndCP:
         assert out["ngram_embeds"][0].shape == (1, 1, ENGRAM_HEADS * (MAX_NGRAM - 1), ENGRAM_HEAD_DIM)
         assert torch.count_nonzero(out["ngram_embeds"][0]) == 0
 
+    @pytest.mark.parametrize("seq_len", [68, 1])
+    def test_cp_short_sequence_quantized_with_all_padding_tail_ranks_matches_unsharded(self, seq_len):
+        """Short sequences under cp_size=16 leave trailing ranks with empty local slices on FP8 tables."""
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
+            QUANT_BLOCK_SIZE,
+            SCALE_FMT,
+            quant_fp8_blockwise,
+        )
+
+        dim = 64
+        config = DeepseekV41NgramConfig(
+            layer_ids=[1, 14],
+            num_embeddings=[64, 64],
+            max_ngram_size=2,
+            n_heads=2,
+            head_dim=dim,
+            vocab_size=32,
+            hash_vocab_size=16,
+            compressed_vocab_size=16,
+            make_table_rows_divisible_by=8,
+            weight_quantization={"weight_block_size": [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE], "scale_fmt": SCALE_FMT},
+        )
+        model = DeepseekV41Ngram(config)
+        torch.manual_seed(7)
+        with torch.no_grad():
+            model.token_map.copy_(torch.arange(config.vocab_size) % config.compressed_vocab_size)
+            for table in model.tables:
+                packed, scale = quant_fp8_blockwise(
+                    torch.randn(table.weight.shape, dtype=torch.bfloat16), block=(1, QUANT_BLOCK_SIZE)
+                )
+                table.weight.copy_(packed)
+                table.weight_scale.copy_(scale)
+
+        input_ids = torch.randint(0, config.vocab_size, (1, seq_len))
+        unsharded = model(input_ids)["ngram_embeds"]
+
+        cp_size = 16
+        local_len = (seq_len + (-seq_len % cp_size)) // cp_size
+        per_layer_shards = [[] for _ in config.layer_ids]
+        for cp_rank in range(cp_size):
+            sharded = model(input_ids, cp_size=cp_size, cp_rank=cp_rank)["ngram_embeds"]
+            assert len(sharded) == len(config.layer_ids)
+            for layer_idx, rows in enumerate(sharded):
+                assert rows.dtype is torch.bfloat16
+                assert rows.shape[1] == local_len
+                per_layer_shards[layer_idx].append(rows)
+
+        for layer_idx, shards in enumerate(per_layer_shards):
+            stitched = torch.cat(shards, dim=1)
+            torch.testing.assert_close(stitched[:, :seq_len], unsharded[layer_idx], rtol=0, atol=0)
+            assert (stitched[:, seq_len:] == 0).all()
+
 
 class TestReviewRegressions:
     def test_vision_freeze_aligner_independent_and_forward_pre_kwargs_and_dummy_filter(self):
@@ -897,6 +949,12 @@ class TestReviewRegressions:
         empty_scales = torch.empty((0, 1), dtype=torch.float32)
         out = dequantize_rows(empty_rows, empty_scales)
         assert out.shape == (0, 128) and out.dtype == torch.bfloat16
+
+        # Empty FP8 rows still reject mismatched block scale shapes or unsupported block widths.
+        for bad_scale_cols in (3, 2):
+            bad_scales = torch.empty((0, bad_scale_cols), dtype=torch.float32)
+            with pytest.raises(ValueError, match="empty fp8 rows"):
+                dequantize_rows(empty_rows, bad_scales)
 
         # Prime bucket sum exceeding logical num_embeddings fails fast even if floor & padded rows pass.
         small_cfg = DeepseekV41NgramConfig(
