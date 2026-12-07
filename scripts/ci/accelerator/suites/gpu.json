@@ -495,6 +495,16 @@
     ]
   },
   {
+    "name": "muon-offload-parallel-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload_parallel.py"
+    ]
+  },
+  {
     "name": "45-unit",
     "suite": "unit",
     "conditional": false,
@@ -625,6 +635,21 @@
     ]
   },
   {
+    "name": "59a-determinism-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
     "name": "59-e2e",
     "suite": "e2e",
     "conditional": false,
@@ -683,6 +708,16 @@
       "tests/optim/test_cpu_offload_adamw.py",
       "tests/optim/test_cpu_offload_adamw_device.py",
       "tests/optim/test_master_fp32_adamw.py"
+    ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
     ]
   }
 ]
