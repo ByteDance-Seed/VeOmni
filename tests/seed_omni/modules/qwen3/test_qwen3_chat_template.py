@@ -12,7 +12,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.seed_omni.modules.helpers import load_from_omni, save_as_omni
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
 )
@@ -144,7 +143,7 @@ def test_qwen3_llm_and_text_encoder_save_reload_via_registry(tmp_path: Path):
             ops_implementation={"attn_implementation": "eager", "rms_norm_implementation": "eager"},
         )
     )
-    assert llm.config.text_config._attn_implementation == "eager"
+    assert llm.config.text_config._attn_implementation == "veomni_eager"
     assert llm.config.text_config.ops_config.rms_norm_implementation == "eager"
     save_as_omni(tmp_path / "llm", "qwen3_llm", llm)
     cfg, llm2 = load_from_omni(tmp_path / "llm", "qwen3_llm")
@@ -219,14 +218,14 @@ def test_qwen3_llm_decode_keeps_the_prompt_attention_mask(monkeypatch):
 def test_qwen3_accelerated_packed_matches_separate_forwards_and_grads(monkeypatch, attn_impl):
     import copy
 
-    import veomni.models.seed_omni.modules.qwen3.llm.accelerated.accelerated as qwen3_llm_acc
+    import veomni.models.seed_omni.modules.qwen3.llm.modeling as qwen3_llm_acc
 
     monkeypatch.setattr(
         qwen3_llm_acc,
         "get_parallel_state",
         lambda: SimpleNamespace(fsdp_enabled=False, sp_size=1, sp_group=None),
     )
-    Qwen3LlmAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_llm"]()
+    Qwen3LlmAcc = OMNI_MODEL_REGISTRY["qwen3_llm"]()
     Qwen3LlmConfig = OMNI_CONFIG_REGISTRY["qwen3_llm"]()
     torch.manual_seed(42)
     llm_packed = Qwen3LlmAcc(
@@ -307,7 +306,7 @@ def test_qwen3_accelerated_packed_matches_separate_forwards_and_grads(monkeypatc
 def test_qwen3_accelerated_packed_flex_attention_builds_block_mask_and_matches_separate_forwards(monkeypatch):
     import copy
 
-    import veomni.models.seed_omni.modules.qwen3.llm.accelerated.accelerated as qwen3_llm_acc
+    import veomni.models.seed_omni.modules.qwen3.llm.modeling as qwen3_llm_acc
     from veomni.ops.kernels.attention import lookup
 
     class _FlexOp:
@@ -324,7 +323,7 @@ def test_qwen3_accelerated_packed_flex_attention_builds_block_mask_and_matches_s
         "get_parallel_state",
         lambda: SimpleNamespace(fsdp_enabled=False, sp_size=1, sp_group=None),
     )
-    Qwen3LlmAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_llm"]()
+    Qwen3LlmAcc = OMNI_MODEL_REGISTRY["qwen3_llm"]()
     Qwen3LlmConfig = OMNI_CONFIG_REGISTRY["qwen3_llm"]()
     torch.manual_seed(42)
     llm_packed = Qwen3LlmAcc(
@@ -354,7 +353,7 @@ def test_qwen3_accelerated_packed_flex_attention_builds_block_mask_and_matches_s
             ],
         ]
         pre_out = llm_packed.pre_forward("forward", conversation_list=conversations)
-        assert isinstance(pre_out["attention_mask"], dict) and "full_attention" in pre_out["attention_mask"]
+        assert isinstance(pre_out["attention_mask"], torch.Tensor) and pre_out["attention_mask"].ndim == 2
         out_conv = llm_packed.post_forward("forward", **llm_packed(**pre_out))["conversation_list"]
 
         conv_0 = [
@@ -401,14 +400,14 @@ def test_qwen3_train_and_infer_yaml_configs_load():
         build_omni_model_runtime_args,
     )
 
-    cfg_dir = Path(__file__).resolve().parents[4] / "configs" / "seed_omni" / "Qwen" / "qwen3_0.6b" / "train"
+    cfg_dir = Path(__file__).resolve().parents[4] / "configs" / "seed_omni" / "Qwen" / "qwen3"
     args = OmniArguments(
         model=OmniModelRuntimeArguments(
             model_path=".",
             model_config={
-                "modules": str(cfg_dir / "modules_train.yaml"),
-                "train_graph": str(cfg_dir / "graph_train.yaml"),
-                "infer_graph": str(cfg_dir / "graph_infer.yaml"),
+                "modules": str(cfg_dir / "train/modules_train.yaml"),
+                "train_graph": str(cfg_dir / "train/graph_train.yaml"),
+                "infer_graph": str(cfg_dir / "infer/graph_infer.yaml"),
             },
         ),
         data=OmniDataArguments(train_path="."),

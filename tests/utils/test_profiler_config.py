@@ -1544,5 +1544,5 @@ def test_non_npu_profiler_records_allocator_history(monkeypatch, tmp_path, backe
     )
     profiler.start()
     profiler.stop()
-    history_kwargs = {"context": "state"} if backend == "cuda" else {}
+    history_kwargs = {"enabled": "all", "context": "state"} if backend == "cuda" else {"enabled": "all"}
     assert events == (["start", history_kwargs, "stop", {"enabled": None}] if profile_memory else ["start", "stop"])
