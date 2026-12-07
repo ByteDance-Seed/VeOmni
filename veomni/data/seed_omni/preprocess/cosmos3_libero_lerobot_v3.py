@@ -1,4 +1,4 @@
-"""LIBERO LeRobot v3: one policy window from an episode row."""
+"""LIBERO LeRobot v3: one action window from an episode row."""
 
 from __future__ import annotations
 
@@ -10,10 +10,19 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from ..utils.action_meta import (
+    ACTION_FPS_KEY,
+    ACTION_MODE_KEY,
+    CAMERA_KEY,
+    DEFAULT_ACTION_MODE,
+    DOMAIN_ID_KEY,
+    RAW_ACTION_DIM_KEY,
+    resolve_action_mode,
+)
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY
 
 
-# One LIBERO policy window. The stored episode stays one parquet row.
+# One LIBERO action window. The stored episode stays one parquet row.
 _POLICY_CHUNK = 16
 _POLICY_VIDEO_FRAMES = _POLICY_CHUNK + 1
 _POLICY_IMAGE_SIZE = 256
@@ -23,18 +32,7 @@ _LIBERO_DOMAIN_ID = 5
 _THIRD_PERSON_CAMERA = "observation.images.image"
 _WRIST_CAMERA = "observation.images.wrist_image"
 
-# Written onto the action item. The Cosmos3 modules read the same strings from
-# ``item_meta``; this file does not import that module.
-_ACTION_FPS_KEY = "cosmos3_action_fps"
-_DOMAIN_ID_KEY = "cosmos3_domain_id"
-_RAW_ACTION_DIM_KEY = "cosmos3_raw_action_dim"
-
-# Camera windows stay with this dataset.
-_CAMERA_KEY = "cosmos3_camera"
-_VIDEO_START_KEY = "cosmos3_video_start"
-_VIDEO_END_KEY = "cosmos3_video_end"
-_EPISODE_INDEX_KEY = "cosmos3_episode_index"
-_SPLIT_KEY = "cosmos3_split"
+COSMOS3_LIBERO_LEROBOT_V3_SOURCE = "cosmos3_libero_lerobot_v3"
 
 # global_raw q01 / q99. Dims 3:9 are the raw rot6d columns.
 _Q01 = (
@@ -63,15 +61,25 @@ _Q99 = (
 )
 
 
-@SEED_OMNI_PREPROCESSOR_REGISTRY.register("cosmos3_libero_lerobot_v3")
-def cosmos3_libero_lerobot_v3_preprocess(conversations, example, train_path="", window_start=0, **kwargs):
-    """One LIBERO episode, cut to one policy window.
+def configured_action_mode(source: str, mode: str | None, modes: Mapping[str, Any] | None) -> str | None:
+    """Pick ``mode`` for one source. A ``modes`` entry for that source wins."""
+    if isinstance(modes, Mapping) and source in modes:
+        return modes[source]
+    return mode
+
+
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register(COSMOS3_LIBERO_LEROBOT_V3_SOURCE)
+def cosmos3_libero_lerobot_v3_preprocess(
+    conversations, example, train_path="", window_start=0, mode=DEFAULT_ACTION_MODE, action_mode_seed=0, **kwargs
+):
+    """One LIBERO episode, cut to one action window.
 
     The turns are the task, the third-person clip, the wrist clip, and the
     padded action. The transform concatenates the two decoded clips after this
     returns. A relative mp4 path is joined to ``data.train_path``.
     ``window_start`` is a source-frame offset. The default is the first window
-    of the episode.
+    of the episode. ``mode`` is written on the action item; ``joint`` is resolved
+    here and is not itself a sample fact.
     """
     del example, kwargs
     payload = _lerobot_v3_payload(conversations)
@@ -85,27 +93,26 @@ def cosmos3_libero_lerobot_v3_preprocess(conversations, example, train_path="", 
             f"{len(starts)} start times, and {len(ends)} end times."
         )
     fps = float(payload["fps"])
-    action, action_meta = _policy_action(payload["action"], window_start=window_start)
-    action_meta[_ACTION_FPS_KEY] = fps
+    start = _window_start(window_start)
+    action, action_meta = _policy_action(payload["action"], window_start=start)
+    action_meta[ACTION_FPS_KEY] = fps
+    action_meta[ACTION_MODE_KEY] = resolve_action_mode(
+        mode,
+        seed=int(action_mode_seed),
+        identity=(str(payload["split"]), str(payload["episode_index"]), str(start)),
+    )
     views = _policy_video_refs(
         keys=keys,
         videos=[_join_train_path(str(path), train_path) for path in videos],
         starts=starts,
         ends=ends,
         fps=fps,
-        window_start=window_start,
+        window_start=start,
     )
-    shared = {
-        _EPISODE_INDEX_KEY: payload["episode_index"],
-        _SPLIT_KEY: payload["split"],
-        _ACTION_FPS_KEY: fps,
-        _DOMAIN_ID_KEY: action_meta[_DOMAIN_ID_KEY],
-        _RAW_ACTION_DIM_KEY: action_meta[_RAW_ACTION_DIM_KEY],
-    }
     turns: list = [["user", ("text", payload["task"])]]
     refs = []
     for ref, meta in views:
-        turns.append(["user", ("video", None, {**shared, **meta})])
+        turns.append(["user", ("video", None, meta)])
         refs.append(ref)
     turns.append(["user", ("action", action, action_meta)])
     return turns, {"video": refs}
@@ -145,7 +152,7 @@ def _policy_action(raw_action: Any, *, window_start: int = 0) -> tuple[torch.Ten
         dim=-1,
     )
     padded = F.pad(_quantile(rot6d), (0, _POLICY_ACTION_DIM - _POLICY_RAW_DIM))
-    return padded, {_DOMAIN_ID_KEY: _LIBERO_DOMAIN_ID, _RAW_ACTION_DIM_KEY: _POLICY_RAW_DIM}
+    return padded, {DOMAIN_ID_KEY: _LIBERO_DOMAIN_ID, RAW_ACTION_DIM_KEY: _POLICY_RAW_DIM}
 
 
 def _policy_video_refs(
@@ -177,7 +184,7 @@ def _policy_video_refs(
         window_start_s = cam_start + start / float(fps)
         window_end_s = window_start_s + span
         ref = {"path": path, "start": window_start_s, "end": window_end_s}
-        meta = {_CAMERA_KEY: name, _VIDEO_START_KEY: window_start_s, _VIDEO_END_KEY: window_end_s}
+        meta = {CAMERA_KEY: name}
         refs.append((ref, meta))
     return refs
 

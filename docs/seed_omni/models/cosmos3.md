@@ -27,7 +27,10 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/online.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
 | `train/t2v/offline_embedding.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/t2v/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
-| `train/action/online.yaml` | Online LIBERO action recipe. `data.train_path` is the shared `seedomni` directory. |
+| `train/action/online_wam.yaml` | Online LIBERO wam. `data.train_path` is the shared `seedomni` directory. |
+| `train/action/online_forward_dynamics.yaml` | Same graph and modules, `mode: forward_dynamics`. |
+| `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. |
+| `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one of the three modes. |
 | `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
 | `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
 | `train/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
@@ -107,7 +110,7 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`data.source_name: cosmos3_libero_lerobot_v3` reads one LIBERO LeRobot v3 episode. The row becomes the task text, one 17-frame clip (third-person on the left, wrist on the right), and a `[16, 64]` action. A relative mp4 path is joined to `data.train_path`.
+`data.source_name: cosmos3_libero_lerobot_v3` reads one LIBERO LeRobot v3 episode. The row becomes the task text, one 17-frame clip (third-person on the left, wrist on the right), and a `[16, 64]` action. A relative mp4 path is joined to `data.train_path`. `mm_configs.mode` defaults to `wam`.
 
 Where each step of the data pipeline happens:
 

@@ -10,20 +10,26 @@ import torch
 
 from veomni.data.seed_omni.preprocess import conv_preprocess
 from veomni.data.seed_omni.preprocess.cosmos3_libero_lerobot_v3 import (
-    _ACTION_FPS_KEY,
-    _CAMERA_KEY,
-    _DOMAIN_ID_KEY,
     _POLICY_ACTION_DIM,
     _POLICY_CHUNK,
     _POLICY_RAW_DIM,
     _POLICY_VIDEO_FRAMES,
-    _RAW_ACTION_DIM_KEY,
     _THIRD_PERSON_CAMERA,
     _WRIST_CAMERA,
     _policy_action,
     _rot6d,
+    configured_action_mode,
 )
 from veomni.data.seed_omni.seedomni_transform import _build_conversation_list, _concat_libero_policy_views
+from veomni.data.seed_omni.utils.action_meta import (
+    ACTION_FPS_KEY,
+    ACTION_MODE_KEY,
+    ACTION_MODES,
+    CAMERA_KEY,
+    DOMAIN_ID_KEY,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+)
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 
@@ -73,7 +79,7 @@ def test_policy_action_pads_the_quantile_normalized_rot6d():
     action, meta = _policy_action({"action": raw.tolist()})
     assert action.shape == (_POLICY_CHUNK, _POLICY_ACTION_DIM)
     assert action.dtype == torch.float32
-    assert meta == {_DOMAIN_ID_KEY: 5, _RAW_ACTION_DIM_KEY: _POLICY_RAW_DIM}
+    assert meta == {DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: _POLICY_RAW_DIM}
     assert torch.count_nonzero(action[:, _POLICY_RAW_DIM:]) == 0
     # Identity rot6d columns survive as the normalized rotation block, not zeros.
     assert torch.isfinite(action[:, :_POLICY_RAW_DIM]).all()
@@ -94,12 +100,14 @@ def test_cosmos3_libero_lerobot_v3_row_cuts_one_policy_window():
     assert media["video"][1]["end"] == pytest.approx(1.5 + span)
     action = constructed[-1][1][1]
     assert tuple(action.shape) == (_POLICY_CHUNK, _POLICY_ACTION_DIM)
-    assert constructed[-1][1][2][_DOMAIN_ID_KEY] == 5
-    assert constructed[-1][1][2][_RAW_ACTION_DIM_KEY] == _POLICY_RAW_DIM
-    assert constructed[-1][1][2][_ACTION_FPS_KEY] == 20.0
+    assert constructed[-1][1][2][DOMAIN_ID_KEY] == 5
+    assert constructed[-1][1][2][RAW_ACTION_DIM_KEY] == _POLICY_RAW_DIM
+    assert constructed[-1][1][2][ACTION_FPS_KEY] == 20.0
+    assert constructed[-1][1][2][ACTION_MODE_KEY] == WAM_ACTION_MODE
+    assert set(constructed[1][1][2]) == {CAMERA_KEY}
     # The wrist was listed first in the shard. The turns put third-person first.
-    assert constructed[1][1][2][_CAMERA_KEY] == _THIRD_PERSON_CAMERA
-    assert constructed[2][1][2][_CAMERA_KEY] == _WRIST_CAMERA
+    assert constructed[1][1][2][CAMERA_KEY] == _THIRD_PERSON_CAMERA
+    assert constructed[2][1][2][CAMERA_KEY] == _WRIST_CAMERA
 
 
 def test_relative_video_paths_join_the_yaml_train_path():
@@ -139,16 +147,37 @@ def test_concat_puts_the_third_person_view_on_the_left():
     assert frames.shape == (_POLICY_VIDEO_FRAMES, 3, 4, 8)
     assert torch.all(frames[..., :4] == 3)
     assert torch.all(frames[..., 4:] == 9)
-    assert _CAMERA_KEY not in items[1].meta
-    assert items[2].meta[_DOMAIN_ID_KEY] == 5
+    assert CAMERA_KEY not in items[1].meta
+    assert DOMAIN_ID_KEY not in items[1].meta
+    assert items[2].meta[DOMAIN_ID_KEY] == 5
+    assert items[2].meta[ACTION_MODE_KEY] == WAM_ACTION_MODE
 
 
 def test_action_turn_is_built_without_a_media_fetcher():
     action = torch.zeros(_POLICY_CHUNK, _POLICY_ACTION_DIM)
     items = _build_conversation_list(
-        [["user", ("text", "pick")], ["user", ("action", action, {_DOMAIN_ID_KEY: 5})]],
+        [["user", ("text", "pick")], ["user", ("action", action, {DOMAIN_ID_KEY: 5})]],
         {},
     )
     assert isinstance(items[1], ConversationItem)
     assert items[1].type == "action"
     assert items[1].value is action
+
+
+def test_mode_is_written_on_the_action_and_joint_is_stable():
+    payload = _payload()
+    forward, _ = conv_preprocess("cosmos3_libero_lerobot_v3", payload, {}, mode="forward_dynamics")
+    assert forward[-1][1][2][ACTION_MODE_KEY] == "forward_dynamics"
+    first, _ = conv_preprocess("cosmos3_libero_lerobot_v3", payload, {}, mode="joint", action_mode_seed=7)
+    second, _ = conv_preprocess("cosmos3_libero_lerobot_v3", payload, {}, mode="joint", action_mode_seed=7)
+    assert first[-1][1][2][ACTION_MODE_KEY] == second[-1][1][2][ACTION_MODE_KEY]
+    assert first[-1][1][2][ACTION_MODE_KEY] in ACTION_MODES
+    with pytest.raises(ValueError, match="action mode"):
+        conv_preprocess("cosmos3_libero_lerobot_v3", payload, {}, mode="policy")
+
+
+def test_modes_map_overrides_the_run_mode_for_this_source():
+    assert configured_action_mode(
+        "cosmos3_libero_lerobot_v3", "wam", {"cosmos3_libero_lerobot_v3": "inverse_dynamics"}
+    ) == ("inverse_dynamics")
+    assert configured_action_mode("cosmos3_t2v", "wam", {"cosmos3_libero_lerobot_v3": "inverse_dynamics"}) == "wam"

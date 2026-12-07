@@ -22,6 +22,12 @@ import torch
 import torch.nn as nn
 from diffusers import UniPCMultistepScheduler
 
+from veomni.data.seed_omni.utils.action_meta import (
+    ACTION_MODE_KEY,
+    DOMAIN_ID_KEY,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+)
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.lora.layers import is_lora_linear
 
@@ -41,11 +47,19 @@ from ..core import (
     patchify_latent,
     unpatchify_latent,
 )
-from ..item_meta import DOMAIN_ID_KEY, LATENT_KEY, LATENT_SHAPE_KEY, RAW_ACTION_DIM_KEY
+from ..item_meta import LATENT_KEY, LATENT_SHAPE_KEY
 from .configuration import T2V_GENERATION_DEFAULTS, Cosmos3FlowConnectorConfig
 
 
 SIGNAL_VIDEO_COMPLETE = "video_complete"
+
+
+def _require_wam(action: ConversationItem, index: int) -> None:
+    """This graph trains ``wam``. Other modes stay on the sample for a later graph."""
+    mode = action.meta.get(ACTION_MODE_KEY)
+    if mode != WAM_ACTION_MODE:
+        raise ValueError(f"policy sample {index} has action_mode {mode!r}; this graph trains {WAM_ACTION_MODE!r}.")
+
 
 # Fallback transcription of the release ``scheduler/scheduler_config.json``.
 # A connector loaded from that checkpoint uses ``config.scheduler_config`` instead.
@@ -396,6 +410,7 @@ class TrainingMixin(TrainingModuleMixin):
                 raise ValueError(f"policy sample {index} has no latent yet.")
             if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
                 raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
+            _require_wam(action, index)
             clips.append(clip)
             actions.append(action)
         self._conversation_carrier = conversation_list
@@ -483,6 +498,7 @@ class TrainingMixin(TrainingModuleMixin):
             clip, action = videos[0], rows[0]
             if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
                 raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
+            _require_wam(action, index)
             clips.append(clip)
             actions.append(action)
         return {

@@ -1,0 +1,36 @@
+# Cosmos3-Nano wam. One denoise state: latent frame 0 stays the encoded
+# observation, and the later video frames plus the action share one timestep.
+# Prompt embeddings are computed once. Each denoise step recomputes both towers
+# (there is no reasoner KV cache). The flow connector packs the conditional
+# prompt and the negative prompt as two samples, combines the velocities, and
+# steps the same UniPC schedule as text-to-video. The last step raises
+# wam_complete. LIBERO history is 0, so the action starts from noise; columns
+# past raw_action_dim stay 0. action_start_frame_offset stays 1.
+#
+# This FSM does not run yet. prepare_wam_query, advance_wam and read_action are
+# not on the flow connector, and vae.encode has no inference pre-hook.
+initial: condition_encode
+
+states:
+  condition_encode:
+    body:
+      - { from: cosmos3_text_encoder.encode_prompt, to: end }
+      - { from: cosmos3_vae.encode, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: denoise_step }
+
+  denoise_step:
+    body:
+      - { from: cosmos3_flow_connector.prepare_wam_query, to: cosmos3_mot.forward }
+      - { from: cosmos3_mot.forward, to: cosmos3_flow_connector.advance_wam }
+      - { from: cosmos3_flow_connector.advance_wam, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: wam_complete }, next_state: decode }
+      - { condition: { type: default }, next_state: denoise_step }
+
+  decode:
+    body:
+      - { from: cosmos3_vae.decode_generated, to: end }
+      - { from: cosmos3_flow_connector.read_action, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: done }

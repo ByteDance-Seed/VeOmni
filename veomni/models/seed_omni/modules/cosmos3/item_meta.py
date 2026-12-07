@@ -1,5 +1,10 @@
 """``ConversationItem.meta`` keys the Cosmos3 modules hand to each other.
 
+Action sample facts (``domain_id``, ``raw_action_dim``, ``action_fps``,
+``action_mode``) are dataset keys. They live in
+``veomni.data.seed_omni.utils.action_meta``.
+
+
 A Cosmos3 sample is one user prompt (``type="text"``) and one assistant clip
 (``type="video"``). The clip item's ``value`` is rewritten by every module it
 passes through — frames, then latent, then generation-tower rows — so whatever a
@@ -22,9 +27,3 @@ LATENT_SHAPE_KEY = "cosmos3_latent_shape"
 # How many generation-tower rows this item holds. The MoT writes it before the
 # forward replaces ``value``, then splits the packed output by it.
 GEN_LENGTH_KEY = "cosmos3_gen_length"
-
-# Sample facts the preprocessor writes on the action item. The preprocessor
-# defines the same strings itself and does not import this module.
-DOMAIN_ID_KEY = "cosmos3_domain_id"
-RAW_ACTION_DIM_KEY = "cosmos3_raw_action_dim"
-ACTION_FPS_KEY = "cosmos3_action_fps"

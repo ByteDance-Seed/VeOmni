@@ -1,10 +1,11 @@
-# Cosmos3-Nano LIBERO action recipe, online: the Wan2.2 VAE encodes inside the step.
-# Relative mp4 paths in the shards are joined to data.train_path.
+# Cosmos3-Nano LIBERO inverse dynamics, online.
+# Same graph and modules as online_wam.yaml. Each sample is stamped
+# inverse_dynamics: every video latent stays clean, and the action is noised.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_inverse_dynamics.yaml
 #
-# Action modules leave the action projection trainable. The graph denoises the
-# action; the video term is scaled to 0 in action/modules_train.yaml.
+# The shared graph still runs embed_policy / decode_policy and rejects any
+# action_mode other than wam, so this launcher sets the sample mode only.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
@@ -27,21 +28,17 @@ model:
     lr_decay_ratio: 1.0
     weight_decay: 0.0
     max_grad_norm: 0.1
-    # One norm over every trainable module, like the single-model trainer and the reference.
     grad_clip_scope: global
     betas: [0.9, 0.95]
 
   accelerator:
     init_device: meta
-    # Joint attention spans a whole sample, so it cannot be sequence-sharded.
     ulysses_size: 1
     gradient_checkpointing:
       enable: true
     fsdp_config:
       fsdp_mode: fsdp2
       reshard_after_forward: true
-      # bf16 weights end to end, like the reference: sigma, timesteps and the
-      # flow-matching targets stay fp32 because nothing casts the graph inputs.
       mixed_precision:
         enable: false
         param_dtype: bfloat16
@@ -53,13 +50,9 @@ model:
 data:
   train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
   train_size: 1000000000000
-  # mapping, not iterable: its sampler cursor resumes exactly. A plain iterable dataset sharded
-  # over more than one dp rank saves no cursor, so a resumed run would restart the stream.
   datasets_type: mapping
   data_type: seedomni
   source_name: cosmos3_libero_lerobot_v3
-  # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
-  # which the accelerator block turns on.
   max_seq_len: 45056
   dyn_bsz_buffer_size: 1
   dataloader:
@@ -67,10 +60,8 @@ data:
     num_workers: 1
     drop_last: true
   mm_configs:
-    # The preprocessor already cut a 17-frame window. fps null keeps every one of
-    # those frames. A set fps would subsample them and the 16 action steps would
-    # no longer line up.
     fps: null
+    mode: inverse_dynamics
 
 train:
   training_task: online_training
@@ -82,11 +73,11 @@ train:
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_action
+    output_dir: outputs/cosmos3_nano_action_inverse_dynamics
     save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_action
+    name: cosmos3_nano_action_inverse_dynamics

@@ -11,6 +11,13 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.data.seed_omni.utils.action_meta import (
+    ACTION_FPS_KEY,
+    ACTION_MODE_KEY,
+    DOMAIN_ID_KEY,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+)
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
@@ -32,14 +39,7 @@ from veomni.models.seed_omni.modules.cosmos3.core import (
 from veomni.models.seed_omni.modules.cosmos3.core.timestep_embedder import TimestepEmbedder
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import COSMOS3_HF_LAYOUT
-from veomni.models.seed_omni.modules.cosmos3.item_meta import (
-    ACTION_FPS_KEY,
-    DOMAIN_ID_KEY,
-    FPS_KEY,
-    GEN_LENGTH_KEY,
-    LATENT_KEY,
-    RAW_ACTION_DIM_KEY,
-)
+from veomni.models.seed_omni.modules.cosmos3.item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_KEY
 from veomni.models.seed_omni.modules.cosmos3.mot.configuration import Cosmos3MotConfig
 from veomni.models.seed_omni.modules.cosmos3.mot.modeling import LAST_LAYER_REASONER_ONLY_KEYS, TRAINABLE_NAME_KEYS
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.chat_template import Cosmos3ChatTemplate
@@ -856,7 +856,12 @@ def test_policy_losses_are_finite_and_the_action_projection_learns():
                 type="action",
                 value=action,
                 role="user",
-                meta={DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: 10, ACTION_FPS_KEY: 20.0},
+                meta={
+                    DOMAIN_ID_KEY: 5,
+                    RAW_ACTION_DIM_KEY: 10,
+                    ACTION_FPS_KEY: 20.0,
+                    ACTION_MODE_KEY: WAM_ACTION_MODE,
+                },
             ),
         ]
     ]

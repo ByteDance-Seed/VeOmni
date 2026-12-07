@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 import torch.nn as nn
 
+from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.utils import logging
 
@@ -33,7 +34,7 @@ from ..core import (
     build_segmented_latent_position_ids,
     build_segmented_text_position_ids,
 )
-from ..item_meta import ACTION_FPS_KEY, FPS_KEY, GEN_LENGTH_KEY, LATENT_SHAPE_KEY
+from ..item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_SHAPE_KEY
 from .configuration import Cosmos3MotConfig
 
 
@@ -301,7 +302,7 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
             cursor += video_length
             if action_length:
                 if self.config.enable_fps_modulation and rate is None:
-                    raise ValueError("an action row needs cosmos3_action_fps when fps modulation is on.")
+                    raise ValueError(f"an action row needs {ACTION_FPS_KEY} when fps modulation is on.")
                 action_rate = float(rate) if self.config.enable_fps_modulation else None
                 action_part = build_action_position_ids(
                     action_length,
