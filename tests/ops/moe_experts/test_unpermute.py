@@ -147,3 +147,24 @@ def test_npu_eager_unpermute_repeated_destinations(topk, tokens, hidden):
     actual.sum().backward()
     torch.testing.assert_close(values.grad.cpu(), weights[:, None].expand_as(rows), rtol=0, atol=0)
     torch.testing.assert_close(routing_weights.grad.cpu(), rows.float().sum(1).to(torch.bfloat16), rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend native reduction")
+def test_npu_eager_unpermute_is_repeatable_in_deterministic_mode():
+    tokens, hidden = 256, 2048
+    # In FP32 the small term is lost between the two large terms, but
+    # survives when those terms cancel first.
+    terms = torch.tensor([2.0**15, 2.0**-12, -(2.0**15), 0, 0, 0, 0, 0], dtype=torch.bfloat16)
+    rows = terms.repeat_interleave(tokens)[:, None].expand(-1, hidden).contiguous().to("npu")
+    weights = torch.ones(rows.shape[0], dtype=rows.dtype, device=rows.device)
+    indices = torch.arange(tokens, device=rows.device).repeat(terms.numel())
+    combine = VeomniOp("moe_unpermute", "standard", "eager")
+    previous_mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.set_deterministic_debug_mode("error")
+        reference = combine(rows, weights, indices, num_tokens=tokens)
+        for _ in range(7):
+            torch.testing.assert_close(combine(rows, weights, indices, num_tokens=tokens), reference, rtol=0, atol=0)
+    finally:
+        torch.set_deterministic_debug_mode(previous_mode)

@@ -458,6 +458,8 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
     assert candidate["metadata"]["optimize_memory"] is optimize_memory
     assert baseline["metadata"]["gradient_checkpointing"] is checkpointing
     assert candidate["metadata"]["gradient_checkpointing"] is checkpointing
+    assert len(_finite_curve(baseline, "moe/max_vio/avg")) == 3
+    assert not any(name.startswith("moe/ep_") for name in baseline["metrics"])
 
     before = _finite_curve(candidate, _TELEMETRY_KEYS["before"])
     after = _finite_curve(candidate, _TELEMETRY_KEYS["after"])
@@ -468,7 +470,7 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
     assert len(before) == len(after) == len(replicas) == len(moved_tokens) == len(moved_fraction) == 3
     assert all(value > 0 for value in replicas)
     assert all(value > 0 for value in moved_tokens)
-    assert all(value > 0 for value in moved_fraction)
+    assert moved_fraction == [0.5] * 3
     assert all(after_value <= before_value for before_value, after_value in zip(before, after, strict=True))
     assert any(after_value < before_value for before_value, after_value in zip(before, after, strict=True))
     # Count physical execution, including checkpoint recomputation, once per

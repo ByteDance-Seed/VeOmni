@@ -11,7 +11,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.distributed.moe import comm, ep_load_balance
+from veomni.distributed.moe import comm, ep_buffer, ep_load_balance
 
 
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
@@ -560,7 +560,7 @@ def test_inference_forward_storage_can_be_reused_by_training():
     assert torch.equal(value.grad, torch.full((4,), 3.0))
 
 
-def test_accelerator_pool_waits_for_every_stream_before_reuse():
+def test_accelerator_pool_waits_for_every_stream_before_reuse(monkeypatch):
     from veomni.utils.device import (
         IS_CUDA_AVAILABLE,
         IS_NPU_AVAILABLE,
@@ -585,6 +585,15 @@ def test_accelerator_pool_waits_for_every_stream_before_reuse():
     lease.tensor.fill_(7)
     for stream in streams[:2]:
         stream.wait_stream(api.current_stream())
+    events = []
+    create_event = ep_buffer.create_event
+
+    def track_event():
+        event = create_event()
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(ep_buffer, "create_event", track_event)
     results = []
     for index, stream in enumerate(streams[:2]):
         with api.stream(stream):
@@ -593,9 +602,21 @@ def test_accelerator_pool_waits_for_every_stream_before_reuse():
                 delay = delay @ delay
             results.append(lease.tensor.clone())
             lease.record_use()
+    assert len(events) == 2
     lease.release()
+    waited = []
+    stream_type = type(streams[2])
+    wait_event = stream_type.wait_event
+
+    def track_wait(stream, event):
+        waited.append(event)
+        wait_event(stream, event)
+
     with api.stream(streams[2]):
-        replacement = pool.acquire(reference, reference.shape)
+        with monkeypatch.context() as monitor:
+            monitor.setattr(stream_type, "wait_event", track_wait)
+            replacement = pool.acquire(reference, reference.shape)
+        assert sorted(map(id, waited)) == sorted(map(id, events))
         assert replacement.tensor.data_ptr() == pointer
         zeroed = replacement.tensor.clone()
         replacement.tensor.fill_(19)

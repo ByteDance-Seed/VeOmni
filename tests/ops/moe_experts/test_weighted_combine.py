@@ -8,10 +8,19 @@ import torch
 from veomni.distributed.moe.ep_load_balance import _build_ep_balance_plan_from_counts
 from veomni.distributed.moe.moe_utils import alias_permute, compact_unpermute
 from veomni.distributed.moe.weighted_combine import _WeightedCombine, weighted_combine
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_NPU_AVAILABLE,
+    get_device_type,
+    get_torch_device,
+    is_nvidia_cuda_device,
+)
 
 
-@pytest.mark.skipif(not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE), reason="Native CUDA or Ascend required")
+@pytest.mark.skipif(
+    not ((IS_CUDA_AVAILABLE and is_nvidia_cuda_device("cuda")) or IS_NPU_AVAILABLE),
+    reason="Requires NVIDIA CUDA or Ascend",
+)
 @pytest.mark.parametrize(
     "tokens,hidden,topk",
     [(7, 16, 1), (7, 16, 2), (17, 48, 4), (128, 512, 8), (5, 32, 16), (2048, 2048, 8)],

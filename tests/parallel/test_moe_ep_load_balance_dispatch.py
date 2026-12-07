@@ -46,7 +46,7 @@ def _reference_mlp(tokens, gates, downs):
 def _cpu_experts(tokens, gate, down, plan, group, gate_transfer, down_transfer, memory, limit, activation):
     # Keep Gloo exchange and the actual replica ownership path. Only substitute
     # the accelerator-specific GEMM for a reference tensor implementation.
-    assert plan.rank_loads_before == (16, 0) and plan.rank_loads_after == (8, 8)
+    assert plan.rank_loads_before == (28, 4) and plan.rank_loads_after == (16, 16)
     assert limit is None and activation == "silu"
     assert gate_transfer is not None and down_transfer is not None
     gates = cat_local_and_replica_weights(gate, gate_transfer.wait(), plan, group)
@@ -75,12 +75,33 @@ def _worker(rank, rendezvous, backend_name, memory):
             all_tokens = torch.arange(32, dtype=torch.float32).reshape(16, 2).mul_(0.01).requires_grad_()
             all_gate = torch.arange(32, dtype=torch.float32).reshape(4, 4, 2).mul_(0.01).requires_grad_()
             all_down = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2).mul_(0.01).requires_grad_()
-            all_routing = torch.full((16, 1), 0.75, requires_grad=True)
+            # Both senders contribute multiple chunks to the replica rank.
+            all_ids = torch.tensor(
+                [
+                    [0, 1],
+                    [0, 2],
+                    [0, 1],
+                    [0, 1],
+                    [1, 0],
+                    [0, 3],
+                    [1, 0],
+                    [0, 1],
+                    [0, 1],
+                    [3, 0],
+                    [0, 1],
+                    [1, 0],
+                    [0, 1],
+                    [0, 2],
+                    [0, 1],
+                    [0, 1],
+                ]
+            )
+            all_routing = torch.linspace(0.25, 0.75, all_ids.numel()).reshape_as(all_ids).requires_grad_()
             token_slice = slice(8 * rank, 8 * (rank + 1))
             expert_slice = slice(2 * rank, 2 * (rank + 1))
             tokens, routing = [t[token_slice].detach().clone().requires_grad_() for t in (all_tokens, all_routing)]
             gate, down = [t[expert_slice].detach().clone().requires_grad_() for t in (all_gate, all_down)]
-            ids = torch.zeros((8, 1), dtype=torch.long)
+            ids = all_ids[token_slice]
             empty = torch.empty(0)
 
             def actual(down_weight):
@@ -95,10 +116,11 @@ def _worker(rank, rendezvous, backend_name, memory):
 
             result = actual(down)
             result.sum().backward()
-            expected = (
-                _reference_mlp(all_tokens, all_gate[0].expand(16, -1, -1), all_down[0].expand(16, -1, -1))
-                * all_routing
+            selected = all_ids.flatten()
+            per_expert = _reference_mlp(
+                all_tokens.repeat_interleave(all_ids.shape[1], dim=0), all_gate[selected], all_down[selected]
             )
+            expected = (per_expert.reshape(*all_ids.shape, -1) * all_routing.unsqueeze(-1)).sum(dim=1)
             expected.sum().backward()
             torch.testing.assert_close(result, expected[token_slice])
             torch.testing.assert_close(tokens.grad, all_tokens.grad[token_slice])
