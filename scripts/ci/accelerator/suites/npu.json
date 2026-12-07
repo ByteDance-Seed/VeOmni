@@ -504,5 +504,16 @@
       "-x",
       "tests/optim/test_adafactor_fsdp2.py"
     ]
+  },
+  {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
   }
 ]

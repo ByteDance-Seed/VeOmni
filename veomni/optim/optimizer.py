@@ -487,9 +487,9 @@ def _build_state_offload_optimizer(
     ``model.optimizer.state_offload='cpu'`` is a placement choice, not an algorithm: the
     algorithm dispatch lives here, so a new offloadable algorithm is one branch
     rather than one helper per algorithm. Muon is handled in
-    ``_build_muon_with_adamw`` instead, because its momentum is a single buffer
-    per parameter and therefore streams one parameter at a time rather than in
-    the batched pipeline ``SwapAdamW`` uses.
+    ``_build_muon_with_adamw`` instead: its momentum is one buffer per parameter
+    with its own step schedule, so it shares ``HostStateMixin`` but not the
+    ``SwapAdamW`` loop.
     """
     if optimizer_type == "adamw":
         from .swap_adamw import SwapAdamW
@@ -706,6 +706,7 @@ def _build_muon_with_adamw(
     # momentum is one tensor per parameter, not two, and is read every step.
     state_offload = optimizer_config is not None and optimizer_config.state_offload == "cpu"
     state_offload_pin_memory = True if optimizer_config is None else optimizer_config.state_offload_pin_memory
+    state_offload_fraction = 0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
     # Summary-only keys; not DistributedMuon ctor args.
     expert_zero_comm = bool(muon_kwargs.pop("expert_zero_comm", False))
     adamw_lr = float(lr)
@@ -842,6 +843,7 @@ def _build_muon_with_adamw(
             expert_ns_max_experts=muon_kwargs.get("expert_ns_max_experts", -1),
             state_offload=state_offload,
             state_offload_pin_memory=state_offload_pin_memory,
+            state_offload_device_memory_fraction=state_offload_fraction,
         )
 
     def _make_adamw(params: List[torch.nn.Parameter]) -> Optimizer:
@@ -898,7 +900,7 @@ def _build_muon_with_adamw(
             )
             logger.info_rank0(
                 f"[state_offload] {name}: {type(sub).__name__} keeps momentum on host "
-                f"({resident / 1024**3:.2f} GiB of local shard momentum streamed one parameter at a time)"
+                f"({resident / 1024**3:.2f} GiB of local shard momentum, streamed in budget-sized batches)"
             )
 
     # Grad clipping groups by mesh, not by optimizer type.
