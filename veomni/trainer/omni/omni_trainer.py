@@ -156,10 +156,12 @@ class OmniTrainer:
     There is exactly **one** model handle: ``self.model``, an
     :class:`OmniModelRuntime`.  It composes one :class:`OmniModuleRuntime` per
     OmniModule (``self.model.module_runtimes``) into a clean :class:`OmniModel`
-    and adds the graph loops, ParallelState scoping and graph tracing; the bare
+    (which owns the training DAG and generation FSM loops) and adds VeOmni
+    per-node execution, ParallelState scoping and graph tracing; the bare
     :class:`OmniModel` surface (``config`` / ``modules_dict`` / ``save_pretrained``)
-    is forwarded, so shared callbacks read ``self.model``
-    unchanged.  Training requires the runtime — only it exposes the graph loops.
+    is forwarded, so shared callbacks read ``self.model`` unchanged.
+    Distributed training requires the runtime — it supplies the per-module
+    FSDP2/DDP wrappers, optimizers, schedulers and DCP checkpoint managers.
 
     Job state (``model`` / ``state`` / dataloaders / per-step trace metrics)
     lives on ``self``; the optimizer and lr-scheduler live on ``self.model``,
