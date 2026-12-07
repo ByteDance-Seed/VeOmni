@@ -31,6 +31,9 @@ source .venv/bin/activate
 ## Install with `pip`
 
 ```bash
+git clone https://github.com/ByteDance-Seed/VeOmni.git
+cd VeOmni
+
 pip3 install -e ".[gpu]" "transformers==5.16.1" \
   --find-links https://verl-project.github.io/verl-wheelhouse/cu130/torch2.11/simple/deep-gemm/
 ```

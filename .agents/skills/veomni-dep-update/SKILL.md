@@ -27,10 +27,10 @@ Read `pyproject.toml` as the single source of truth before editing any version p
    - Keep every `ghcr.io/astral-sh/uv:<ver>` pin inside `[tool.uv].required-version` and aligned across all uv-based Dockerfiles.
    - Keep `torch` pins aligned across `[project.optional-dependencies]`, `[tool.uv].override-dependencies` (`extra == '...'` markers are load-bearing!), `[tool.uv.sources]`, and matching Dockerfiles.
    - Keep `transformers` aligned between `[dependency-groups].transformers-stable` and active Dockerfiles.
-3. **Regenerate lockfile & verify**:
+3. **Regenerate lockfile & verify** (use the platform extra matching your target stack, since `gpu`, `npu`, and `npu_aarch64` conflict):
    ```bash
    uv lock
-   uv sync --extra gpu --dev
+   uv sync --extra gpu --dev          # CUDA updates (or --extra npu / --extra npu_aarch64 on Ascend)
    git diff --stat uv.lock
    make quality
    pytest tests/models/transformers/test_generated_modeling_imports.py tests/ops/base/

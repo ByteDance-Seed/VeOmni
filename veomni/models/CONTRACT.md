@@ -4,7 +4,7 @@ Hard invariants for model discovery, HF-derived modeling, config ownership, init
 
 ## Registration & Lazy Imports
 
-- Register model subpackages cleanly in `veomni/models/transformers/` and `veomni/models/diffusers/`.
+- Add new model subpackages to the explicit import list in `veomni/models/transformers/__init__.py` or `veomni/models/diffusers/__init__.py`.
 - Subpackage `__init__.py` files register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` entries at import time, **without** eagerly importing heavy `modeling_*.py` modules at package top level (`import veomni.models` must stay fast and lazy).
 - `config.json`'s `model_type` must match the registry key. `MODELING_BACKEND=hf` selects upstream HuggingFace classes; default `veomni` fails explicitly on unregistered types.
 
@@ -19,7 +19,7 @@ Hard invariants for model discovery, HF-derived modeling, config ownership, init
 Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
 
 - `_create_checkpoint_tensor_converter`: staticmethod/callable factory for custom weight conversion (e.g., per-expert MoE fusion).
-- `_convert_fqn_to_index_mapping`: FQN-to-shard mapping for streaming EP/checkpoint loads.
+- `_convert_fqn_to_index_mapping`: converts per-expert HF safetensors index keys into fused model FQNs (`convert_per_expert_fqn_mapping_to_fused`) for weight filtering on save/export.
 - `_convert_lora_targets_to_parameters`: maps LoRA target names to fused/3D parameter names.
 
 ## Config Ownership & Op Binding
@@ -39,4 +39,4 @@ Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
 
 - **MoE auxiliary loss**: do not attach Switch-style softmax `load_balancing_loss_func` to routers with non-softmax top-k semantics (e.g. sigmoid + bias routers like MiniMax M3).
 - **Zero implicit host-device syncs**: precompute metadata in collators; `tests/models/transformers/test_model_forward_no_implicit_sync.py` is the regression ratchet.
-- **Testing & CI**: `tests/models/` runs wholesale in GPU and NPU unit CI. Add tiny configs in `tests/models/tiny_configs.py`, registry tests in `tests/models/base/test_auto_registry.py`, and eager forward/backward parity tests.
+- **Testing & CI**: `tests/models/` runs wholesale in GPU and NPU unit CI. Add tiny configs in `tests/models/tiny_configs.py`, update `_EXPECTED_HF_MODEL_COUNT` in `tests/models/transformers/test_generated_modeling_imports.py` when adding an HF modeling file, add registry tests in `tests/models/base/test_auto_registry.py`, and add eager forward/backward parity tests.

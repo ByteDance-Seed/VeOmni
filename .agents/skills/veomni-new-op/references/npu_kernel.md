@@ -22,6 +22,7 @@ register_op(
     "example",
     "standard",
     "torch_npu",
+    description="Ascend torch_npu example kernel",
     wrapper=npu_example,
     requirement=NpuKernelRequirement(),
 )
@@ -31,4 +32,4 @@ register_op(
 
 - **Collectives**: HCCL does not support `ReduceOp.AVG` — use `SUM` then divide. Keep `veomni/distributed/hccl_premul_sum.py` intact for ExtraParallel `PREMUL_SUM`.
 - **Unweighted RMSNorm**: on NPU, unweighted RMSNorm supports `eager` only; explicit `torch_npu` must raise rather than silently remap.
-- **Test placement**: `tests/ops/` runs wholesale in `scripts/ci/accelerator/suites/npu.json` (`npu_unit_tests.yml`). Guard NPU-only tests with `@pytest.mark.skipif(not IS_NPU_AVAILABLE, ...)` and verify forward/backward parity against eager, non-NPU explicit rejection, and `make quality` on CPU.
+- **Test placement**: `scripts/ci/accelerator/suites/npu.json` (`npu_unit_tests.yml`) collects `tests/ops/` (excluding benchmark tests and `test_op_documentation.py`). Guard NPU-only tests with `@pytest.mark.skipif(not IS_NPU_AVAILABLE, ...)` and verify forward/backward parity against eager, non-NPU explicit rejection, and `make quality` on CPU.

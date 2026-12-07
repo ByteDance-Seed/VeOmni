@@ -7,19 +7,34 @@ VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Asce
 Choose the extra matching your host CPU architecture (`npu` and `npu_aarch64` are mutually exclusive with `gpu`):
 
 ```bash
+git clone https://github.com/ByteDance-Seed/VeOmni.git
+cd VeOmni
+
 # Ascend NPU (x86_64)
 uv sync --locked --extra npu
 source .venv/bin/activate
 
-# Ascend NPU (ARM / aarch64; omits torchcodec — build via docs/get_started/installation/install_torchcodec_Ascend.sh if needed)
+# Ascend NPU (ARM / aarch64; omits torchcodec — see source build below if video/audio decoding is needed)
 uv sync --locked --extra npu_aarch64
 source .venv/bin/activate
 
 # Optional HyperParallel acceleration backend (Ascend SuperPoD)
-uv sync --locked --extra npu --extra hyper
+uv sync --locked --extra npu --extra hyper          # x86_64
+uv sync --locked --extra npu_aarch64 --extra hyper  # ARM / aarch64
 ```
 
-### Docker Images
+### Optional ARM `torchcodec` Source Build
+
+`npu_aarch64` excludes `torchcodec`; if you need video/audio decoding on ARM, build `torchcodec` `v0.10.0` against CANN (`export CANN_path=/usr/local/Ascend` and `source $CANN_path/ascend-toolkit/set_env.sh`):
+
+```bash
+cd .. && git clone https://github.com/meta-pytorch/torchcodec.git && cd torchcodec
+git checkout v0.10.0
+cp ../VeOmni/docs/get_started/installation/install_torchcodec_Ascend.sh .
+bash install_torchcodec_Ascend.sh $CANN_path/ascend-toolkit/set_env.sh
+```
+
+### Docker Images & Container Runtime
 
 Standalone Dockerfiles live under `docker/ascend/` (named by CANN version, `torch-npu` version, SoC `910b`/`a3`/`a5`, and arch `.x86`/`.arm`). Build from repo root:
 
@@ -27,7 +42,18 @@ Standalone Dockerfiles live under `docker/ascend/` (named by CANN version, `torc
 docker build -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.x86 -t veomni:ascend-a2 .
 ```
 
-See `docker/README.md` for `APT_SOURCE` / `PIP_INDEX` build args and CI-built image tags.
+When launching NPU containers, mount the Ascend driver libraries and the three management devices (`/dev/davinci_manager`, `/dev/devmm_svm`, `/dev/hisi_hdc`) alongside `/dev/davinci*` (or use `--runtime=ascend --privileged`):
+
+```bash
+docker run --runtime=runc -it --shm-size=64G \
+  --device=/dev/davinci0 --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc \
+  -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
+  -v /usr/local/Ascend/driver/tools:/usr/local/Ascend/driver/tools:ro \
+  -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro \
+  veomni:ascend-a2 /bin/bash
+```
+
+See `docker/README.md` and `docker/ascend/README.md` for `APT_SOURCE` / `PIP_INDEX` build args and CI-built image tags (`quay.io/ascend/veomni`).
 
 ## Recommended Environment Variables
 
@@ -43,7 +69,7 @@ export HCCL_EXEC_TIMEOUT=1800
 
 HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `VeomniOp` dispatch (`veomni/ops/registry.py`):
 
-- **Attention**: `sdpa` or `eager` (or `torch_npu` for MiniMax sparse attention / QSA)
+- **Attention**: `flash_attention_2` (default via `torch_npu.npu_fusion_attention`), or `sdpa` / `eager` (`torch_npu` for MiniMax sparse attention / QSA)
 - **RMSNorm & RoPE**: `torch_npu` (unweighted RMSNorm uses `eager`)
 - **Cross-entropy**: `chunk_loss`
 - **MoE experts**: `fused_npu`
@@ -51,9 +77,14 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 
 ## Typical Launch & Profiling
 
+Prepare the dataset and model weights following the [Qwen3-VL training guide](../examples/qwen3_vl.md), then pass `--model.model_path` and `--data.train_path`:
+
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml \
-    --model.ops_implementation.attn_implementation=sdpa \
+    --model.model_path ./Qwen3-VL-8B-Instruct \
+    --data.train_path ./sharegpt4v_instruct_gpt4-vision_cap100k_coco.json \
+    --data.dataloader.type native \
+    --model.ops_implementation.attn_implementation=flash_attention_2 \
     --model.ops_implementation.rms_norm_implementation=torch_npu \
     --model.ops_implementation.rotary_pos_emb_implementation=torch_npu \
     --model.ops_implementation.cross_entropy_loss_implementation=chunk_loss

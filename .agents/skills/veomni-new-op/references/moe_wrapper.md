@@ -15,6 +15,7 @@ register_op(
     "moe_experts",
     "standard",
     "fused_triton",
+    description="Fused Triton grouped-GEMM MoE experts",
     wrapper=fused_triton_moe,
     requirement=...,
 )
@@ -26,5 +27,5 @@ register_op(
 ## QAT & Quantizing Rows
 
 - Validate supported `dtype` inside the row wrapper and keep `QUANTIZING_IMPLS` in sync where used.
-- Refuse sharded DTensor operands (only `Replicate` is valid for tensor-local fake-quant) and wrapped projections (e.g., `LoraLinear`) on quantizing rows — never fall back silently to unquantized `forward`.
-- Geometry parameters (`block_size`, `quant_features`, `rope_features`, `expert_dtype`) travel as call kwargs, not implementation names.
+- Refuse sharded 2D DTensor weights (ordinary projections require `Replicate`, while stacked 3D expert weights in `fp8_fake_quant_stacked_weight` accept `Replicate` or `Shard(0)`) and wrapped projections (e.g., `LoraLinear`) on quantizing rows — never fall back silently to unquantized `forward`.
+- Geometry and precision parameters (`block_size`, `quant_features`, `rope_features`, `dtype`) travel as call kwargs, not implementation names.

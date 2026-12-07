@@ -17,5 +17,5 @@ Reusable workflow definitions for AI coding agents working on VeOmni, following 
 
 - Each skill lives in `.agents/skills/<skill-name>/SKILL.md` with YAML frontmatter (`name` matching folder name, `description`).
 - Keep `SKILL.md` concise (`<= 85` lines) and place conditional details in `references/` or deterministic tools in `scripts/`.
-- Validate all skill references and repo paths with `make check-agent-docs`.
+- Validate skill references and repo paths in active agent docs with `make check-agent-docs` (excludes frozen `.agents/skills/veomni-seed-omni/`, `.agents/knowledge/veomni-seed-omni.md`, and Python source comments).
 - See [`AGENTS.md`](../../AGENTS.md) for the top-level routing table.

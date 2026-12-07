@@ -55,7 +55,7 @@ train:
 ## Key Config Sections
 
 - **`model` (`ModelArguments`, `VLMMModelArguments`, `DiTModelArguments`)**: `model_path`, `config_path`, `tokenizer_path`, `chat_template`, `ops_implementation` ([Op Selection](ops.md)), `lora_config`, `optimizer` (`OptimizerConfig`: `adamw`, `adafactor` via `DistributedAdafactor`, `anyprecision_adamw`, `muon`, `hyper_muon`), and `accelerator` (`AcceleratorConfig`: `fsdp_config`, `offload_config`, `gradient_checkpointing`, `torch_compile`, `ulysses_size`, `ep_size`, `extra_parallel_names`).
-- **`data` (`DataArguments`)**: `train_path`, `eval_path`, `data_type`, `max_seq_len`, `dyn_bsz_buffer_size`, `mm_configs`, `dataloader` (`num_workers`, `prefetch_factor`), and dataset transforms.
+- **`data` (`DataArguments`, plus multimodal subclasses `VLMDataArguments` / `DiTDataArguments` / `OmniDataArguments`)**: `train_path`, `eval_path`, `data_type`, `max_seq_len`, `dyn_bsz_buffer_size`, `dataloader` (`num_workers`, `prefetch_factor`), dataset transforms, and multimodal-only `mm_configs` (not present on base text `DataArguments`).
 - **`train` (`TrainingArguments`)**: `global_batch_size`, `micro_batch_size`, `num_train_epochs`, `max_steps`, `dyn_bsz`, `dyn_bsz_count_mode`, `enable_full_determinism`, `seed`, `checkpoint` (`CheckpointConfig`), `profile` (`ProfileConfig`), `wandb` (`WandbConfig`), and `eval` settings.
 
 ### Reproducibility
@@ -71,6 +71,6 @@ Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `d
 
 ### DPOConfig
 
-`TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig`: `beta`, `loss_type`, `label_smoothing`), cloning a frozen reference runtime from `model`.
+`TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig` in `veomni/trainer/text_dpo_trainer.py`: `beta`, `loss_type`, `label_smoothing`, etc.), cloning a frozen reference runtime from `model`.
 
-For complete field lists and defaults, inspect `veomni/arguments/arguments_types.py`.
+For complete general field lists and defaults, inspect `veomni/arguments/arguments_types.py` (and `veomni/trainer/text_dpo_trainer.py` for `DPOConfig`).

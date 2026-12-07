@@ -10,7 +10,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
   # Base-Transformers-Version: 5.16.1
   ```
   Never split into separate `_gpu` and `_npu` files. Inherit `VeOmniPreTrainedModel` (`veomni/models/modeling_base.py`), bind instance-local `VeomniOp` handles from `self.config.ops_config`, and gate rare NPU-only branches explicitly with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`).
-- **Lazy `__init__.py`**: register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` in `<m>/__init__.py` using loader functions so `import veomni.models` does not eagerly import `modeling_<m>.py`.
+- **Lazy `__init__.py`**: register `MODEL_CONFIG_REGISTRY`, `MODELING_REGISTRY`, and `MODEL_PROCESSOR_REGISTRY` in `<m>/__init__.py` using loader functions so `import veomni.models` does not eagerly import `modeling_<m>.py`, and add `<m>` to the explicit import list in `veomni/models/{transformers,diffusers}/__init__.py`.
 - **Hooks on `VeOmniPreTrainedModel`**: register `_create_checkpoint_tensor_converter`, `_convert_fqn_to_index_mapping`, and `_convert_lora_targets_to_parameters` for checkpoint conversion and LoRA mapping.
 - **Diffusion models**: place trainable DiT backbones and conditioning under `veomni/models/diffusers/<m>/` and train with `tasks/train_dit.py` (`DiTTrainer`).
 
@@ -22,7 +22,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
 ## 3. Verification Checklist
 
 1. Run `make quality` and `make check-agent-docs`.
-2. Add a tiny config in `tests/models/tiny_configs.py`, registry test in `tests/models/base/test_auto_registry.py`, and eager forward/backward parity tests under `tests/models/transformers/`.
+2. Add a tiny config in `tests/models/tiny_configs.py`, bump `_EXPECTED_HF_MODEL_COUNT` in `tests/models/transformers/test_generated_modeling_imports.py` (when adding an HF-derived `modeling_<m>.py`), add a registry test in `tests/models/base/test_auto_registry.py`, and add eager forward/backward parity tests under `tests/models/transformers/`.
 3. Run model tests:
    ```bash
    pytest tests/models/transformers/test_generated_modeling_imports.py tests/models/base/test_auto_registry.py

@@ -25,18 +25,19 @@ Read `veomni/models/CONTRACT.md` (plus `veomni/distributed/CONTRACT.md` for EP/S
 2. **Implement modeling & lazy registration**:
    - Subclass `VeOmniPreTrainedModel` (`veomni/models/modeling_base.py`) and register checkpoint conversion / LoRA mapping hooks.
    - Bind instance-local `VeomniOp` handles from `self.config.ops_config`; never import specific kernel modules directly in modeling. Gate rare structural NPU differences with `IS_NPU_AVAILABLE` (never `not IS_CUDA_AVAILABLE`).
-   - Register config/modeling/processor in `<m>/__init__.py` without eagerly importing `modeling_<m>.py` at module top level.
+   - Register config/modeling/processor in `<m>/__init__.py` without eagerly importing `modeling_<m>.py` at module top level, and add `<m>` to the explicit subpackage import list in `veomni/models/{transformers,diffusers}/__init__.py` (for new HF-derived `modeling_<m>.py` files, also bump `_EXPECTED_HF_MODEL_COUNT` in `tests/models/transformers/test_generated_modeling_imports.py`).
 3. **Audit checkpoint & Muon grouping on CPU**:
    Verify zero missing/unexpected/mismatched keys, valid `ParallelPlan`, and ensure custom 2D router gates, indexers, or score heads are routed to AdamW rather than `DistributedMuon` (`veomni/optim/muon.py`).
 4. **Integrate data & config**:
    - Reuse transforms/collators in `veomni/data/`; add a training YAML under `configs/{text,multimodal,dit}/`.
    - Prefer `TextTrainer`, `VLMTrainer`, or `DiTTrainer` and runtime-owned `ModelCheckpointManager`.
-5. **Validate in increasing cost order**:
+5. **Validate in increasing cost order** (choose the test dir, task script, and config matching your family: `text`, `vlm`, or `dit`):
    ```bash
    make quality && make check-agent-docs
+   for d in tasks veomni tests; do python3 tests/special_sanity/check_device_api_usage.py -d "$d"; done
    pytest tests/models/transformers/test_generated_modeling_imports.py tests/models/base/test_auto_registry.py
-   pytest tests/models/transformers/<family>/
-   bash train.sh tasks/train_text.py configs/text/<model>.yaml
+   pytest tests/models/{transformers,diffusers}/<family>/
+   bash train.sh tasks/train_{text,vlm,dit}.py configs/{text,multimodal,dit}/<model>.yaml
    ```
    - Add a tiny config in `tests/models/tiny_configs.py` and eager forward/backward parity tests.
    - For distributed E2E coverage, extend `tests/e2e/test_e2e_parallel.py` (default 4-proc matrix: dense `(SP1,EP1)/(SP2,EP1)`, MoE `(SP1,EP1)/(SP2,EP2)`) and verify fresh-process DCP resume.

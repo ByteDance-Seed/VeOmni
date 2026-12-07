@@ -6,7 +6,7 @@ Hard invariants for FSDP2, `ParallelState` scoping, Ulysses SP, DDP+SP, Expert/E
 
 - VeOmni uses **FSDP2 (`fully_shard()`)** exclusively (FSDP1 is removed). `parallelize_model_fsdp2()` wraps each transformer block, then the root model on `ParallelState.fsdp_mesh` (which fuses with SP as `dp_shard_sp` when SP is enabled).
 - `init_parallel_state_from_config()` builds a global `DeviceMesh` with dims `pp, dp_replicate, dp_shard, cp, ulysses, tp` and flattened subviews `dp`, `sp`, `dp_shard_sp`, `dp_sp`, plus `[<para> x <para>_fsdp]` submeshes for each ExtraParallel dimension (e.g. `ep`).
-- **Local `ParallelState` scoping**: never store `ParallelState` objects; `VeOmniModelRuntime.parallel_state` does a by-name registry lookup on every access. `BaseTrainer._setup()` registers `"base"`; `VeOmniModelRuntime.__init__` scopes build/wrap/load/optimizer under `use_parallel_state(self.model_name)`; runtime ops scope per-op (`forward`, `postforward`, `backward`) rather than whole `train_step`; callbacks cache `parallel_state` at construction. Call `clear_parallel_state()` after `destroy_process_group()`.
+- **Local `ParallelState` scoping**: model, op, and collective helpers never store `ParallelState` objects; `VeOmniModelRuntime.parallel_state` does a by-name registry lookup on every access. `BaseTrainer._setup()` registers `"base"`; `VeOmniModelRuntime.__init__` scopes build/wrap/load/optimizer under `use_parallel_state(self.model_name)`; runtime ops scope per-op (`forward`, `postforward`, `backward`) rather than whole `train_step`. As an explicit exception, `Callback.__init__` snapshots `self.parallel_state = get_parallel_state()` at construction by design (used by `ChannelLossComputer` so callback collectives stay independent of ambient state). Call `clear_parallel_state()` after `destroy_process_group()`.
 
 ## Ulysses Sequence Parallel (`veomni/distributed/sequence_parallel/`)
 
@@ -23,8 +23,8 @@ Hard invariants for FSDP2, `ParallelState` scoping, Ulysses SP, DDP+SP, Expert/E
 ## Expert Parallel & ExtraParallel (`veomni/distributed/parallel_plan.py`, `veomni/distributed/moe/`)
 
 - `ParallelPlan` defines ExtraParallel weight sharding (`Shard(0)` on EP mesh). In FSDP2, EP modules shard on `ep_fsdp` (`Shard(1)` default, or `expert_fsdp_shard_dim=0` for whole-expert shards recorded in `SpecInfo`; same-dim EP+FSDP requires `_StridedShard(dim, split_factor=ep_size)` in DCP so global expert IDs are not permuted).
-- `fsdp_config.extra_parallel_only` applies `ParallelPlan` without FSDP2 wrapping: requires `mixed_precision.enable=False`, `<para>_fsdp_size == 1`, no CPU offload or `torch.compile`.
-- **DeepGEMM FP8 all-gather** (`veomni/distributed/fsdp2/fp8_all_gather.py`): enabled only when DeepGEMM `veomni_moe` handles are active; keeps `FP8ExpertWeight` opaque outside DeepGEMM, transports FP8 payloads as `uint8` views with separate scale all-gather, and skips synchronous activation offload for `FP8ExpertWeight`.
+- `fsdp_config.extra_parallel_only` applies `ParallelPlan` without FSDP2 wrapping: requires `fsdp_mode == "fsdp2"` (and `fsdp_scope: module` on Omni jobs), `mixed_precision.enable=False`, `<para>_fsdp_size == 1`, and no CPU offload or `torch.compile`.
+- **DeepGEMM FP8 all-gather** (`veomni/distributed/fsdp2/fp8_all_gather.py`): enabled only when DeepGEMM `veomni_moe` handles are active; requires FSDP2, BF16 mixed precision, no CPU offload, and no `torch.compile`; keeps `FP8ExpertWeight` opaque outside DeepGEMM, transports FP8 payloads as `uint8` views with separate scale all-gather, and skips synchronous activation offload for `FP8ExpertWeight`.
 - **Async activation offload** (`veomni/distributed/async_offload.py`): selected modules must own gradient checkpointing inside `__call__` (like `GradientCheckpointingLayer`) so offload hooks wrap the checkpoint boundary; never select both parent and checkpointed children.
 
 ## Distributed Checkpoint (`veomni/checkpoint/`)

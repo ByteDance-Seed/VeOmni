@@ -20,7 +20,7 @@ checkpoints/global_step_{N}/
 
 - **Per-rank `loader/` & `extra_state/`**: iterable datasets shard by `dp_rank`, so every rank persists its own cursor, RNG, and scheduler state.
 - **Split `ckpt/` vs `optimizer/`**: weights and optimizer state live in separate DCP directories so weights can be exported or archived independently.
-- **Completion markers**: a step is complete only when `checkpoint_manifest.json` and `.metadata` inside every DCP directory are present. Failed/incomplete steps are skipped on resume.
+- **Completion markers**: a step is complete only when `checkpoint_manifest.json` and `.metadata` inside every DCP directory are present. Automatic discovery (`train.checkpoint.load_path: auto`) skips incomplete steps, whereas an explicit `load_path` pointing to an incomplete step fails validation.
 - **Multi-module jobs (SeedOmni)**: `model/`, `hf_ckpt/`, `lora_ckpt/`, and `model_assets/` nest one level deeper under `<module>/`; `loader/`, `extra_state/`, and `checkpoint_manifest.json` remain job-wide.
 
 ## Async Save & Resume
@@ -51,3 +51,15 @@ python scripts/merge_dcp_to_hf.py \
 | `--save-dir` | No | `<load-dir>/hf_ckpt` | Output HuggingFace checkpoint directory |
 | `--model-assets-dir` | No | `None` | Source config/tokenizer/processor directory (`output_dir/model_assets/<module>/` for multi-module runs) |
 | `--shard-size` | No | `2000000000` | Maximum safetensors shard size in bytes |
+| `--mode` | No | `auto` | `auto` (writes `adapter_model.safetensors` when PEFT LoRA keys exist, otherwise full sharded HF safetensors), `full`, or `lora` |
+| `--adapter-config-path` | No | `None` | Path to `adapter_config.json` (e.g. `<load-dir>/lora_ckpt/adapter_config.json`), copied alongside `adapter_model.safetensors` in `lora` mode so the exported adapter loads as-is |
+
+### Splitting Fused MoE Weights to Per-Expert HF Keys
+
+VeOmni stores MoE experts in fused 3D `gate_up_proj` / `down_proj` tensors during training. To convert an exported fused HF checkpoint back to per-expert HF safetensors keys (`experts.{j}.{gate,up,down}_proj.weight`) for `from_pretrained()` or inference engines (vLLM / SGLang):
+
+```bash
+python scripts/moe_ckpt_merge/moe_split.py \
+    --merge_hf_path <fused_hf_ckpt_dir> \
+    --split_hf_path <per_expert_output_dir>
+```

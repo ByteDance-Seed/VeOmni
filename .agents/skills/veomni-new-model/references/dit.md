@@ -3,14 +3,14 @@
 ## Placement & Runtime
 
 - Place DiT backbones and model-specific conditioning under `veomni/models/diffusers/<m>/`; reusable Transformers text encoders stay under `veomni/models/transformers/`.
-- Register lazily in `veomni/models/diffusers/<m>/__init__.py` (`pkgutil` auto-discovers subpackages).
-- Use `DiTTrainer` (`veomni/trainer/dit_trainer.py`) and `DiTModelRuntime` (`veomni/models/model_runtime.py`). Keep frozen condition models (text encoders, VAEs) distinct from the trainable DiT backbone.
+- Register lazily in `veomni/models/diffusers/<m>/__init__.py` and add `<m>` to the explicit import list in `veomni/models/diffusers/__init__.py`.
+- Use `DiTTrainer` and `DiTModelRuntime` (`veomni/trainer/dit_trainer.py`). Keep frozen condition models (text encoders, VAEs) distinct from the trainable DiT backbone.
 - Handwritten constructors accepting `attn_implementation` must apply a non-`None` override to the owning config before kernel binding.
 
 ## Data, Microbatching & Loss
 
 - `DiTTrainer` honors `train.micro_batch_size` with `dyn_bsz=false`; `DiTDataCollator` produces dict-of-lists microbatches.
-- Models return sample-mean scalar losses; `DiTTrainer` divides by `num_micro_steps`. Packing and SP/CP remain model-owned.
+- Models return `outputs.loss` as a `dict[str, Tensor]` of sample-mean scalar tensors (`DiTTrainer.postforward` iterates `.items()` and divides by `num_micro_steps`). Packing and SP/CP remain model-owned.
 - For offline-cached latents/embeddings, record encoder revision, preprocessing settings, dtype, and shape so stale caches are rejected.
 - Preserve exact source training objective (flow-matching velocity vs epsilon prediction, timestep sampling, noise schedule, CFG dropout).
 

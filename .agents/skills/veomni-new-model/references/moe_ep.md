@@ -14,7 +14,7 @@ Define `parallel_plan.py` in the model package only for ExtraParallel sharding (
 Register conversion hooks on the model class:
 
 - `_create_checkpoint_tensor_converter = staticmethod(create_<m>_checkpoint_tensor_converter)` — fuses per-expert `gate_proj` + `up_proj` into 3D `gate_up_proj` (and `down_proj` stack). Implement `fused_expert_target` + `for_expert_range` when supporting streaming EP loads (`extra_parallel_stream_load`).
-- `_convert_fqn_to_index_mapping` — maps fused FQN back to shard keys when streaming.
+- `_convert_fqn_to_index_mapping` — converts per-expert HF safetensors index keys into fused model FQNs (`convert_per_expert_fqn_mapping_to_fused`), which the save/export path uses to filter model weights.
 - `_convert_lora_targets_to_parameters` — maps LoRA target module names onto fused 3D expert parameters.
 
 ## Muon & Router Replay

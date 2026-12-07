@@ -27,13 +27,14 @@ register_op(
     "triton",
     forward=triton_forward,
     backward=triton_backward,
+    description="Triton example kernel on SM80+",
     requirement=GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=80),)),
-    config_field="example_implementation",
+    requires=("triton",),
 )
 ```
 
 - Pass tensor operands **positionally** and non-tensor attributes **by keyword** so `veomni/ops/registry.py`'s generated `torch.autograd.Function` binds cleanly.
 - For compound raw kernels calling a nested registered row, invoke the nested row's raw `forward`/`backward` and combine saved tensors with `veomni/ops/compound.py` — never invoke the nested autograd wrapper inside `forward`/`backward`.
-- Lazy-import optional third-party libraries (`quack`, `tilelang`, `flash_attn`, `deep_gemm`, `torchao`) inside the entry point and declare them in `requires=(...)` on `KernelRequirement`.
+- Lazy-import optional third-party libraries (`quack`, `tilelang`, `flash_attn`, `deep_gemm`, `torchao`) inside the entry point and declare them in `requires=(...)` on `register_op(...)`.
 - Guard `torch.compile` inference for single-tensor rows (covered by `tests/ops/base/test_op_entry.py`).
 - Keep `eager` as an opaque `wrapper` (pure PyTorch autograd) so activation offload (`saved_tensors_hooks`) and `torch.compile(fullgraph=True)` work without custom backward bugs.

@@ -40,19 +40,23 @@ See `references/perf_knobs.md` for bottleneck-to-knob mappings, MFU definitions,
        return total + (cur_e - cur_s)
 
    def summarize_trace(path):
+       from collections import defaultdict
        opener = gzip.open if path.endswith(".gz") else open
        with opener(path, "rt") as f:
            events = json.load(f).get("traceEvents", [])
-       compute, comm, all_gpu = [], [], []
+       by_pid = defaultdict(lambda: ([], [], []))
        for ev in events:
            if ev.get("cat") == "kernel" and ev.get("dur", 0) > 0:
+               compute, comm, all_gpu = by_pid[ev.get("pid", 0)]
                iv = (ev["ts"], ev["ts"] + ev["dur"])
                all_gpu.append(iv)
                (comm if "nccl" in ev.get("name", "").lower() else compute).append(iv)
-       gpu_busy = merge_union_us(all_gpu)
-       comp_us, comm_us = merge_union_us(compute), merge_union_us(comm)
-       overlap_us = comp_us + comm_us - gpu_busy
-       return {"gpu_busy_ms": gpu_busy / 1e3, "compute_ms": comp_us / 1e3, "comm_ms": comm_us / 1e3, "overlap_ms": overlap_us / 1e3}
+       out = {}
+       for pid, (compute, comm, all_gpu) in sorted(by_pid.items()):
+           gpu_busy = merge_union_us(all_gpu)
+           comp_us, comm_us = merge_union_us(compute), merge_union_us(comm)
+           out[pid] = {"gpu_busy_ms": gpu_busy / 1e3, "compute_ms": comp_us / 1e3, "comm_ms": comm_us / 1e3, "overlap_ms": (comp_us + comm_us - gpu_busy) / 1e3}
+       return out
    ```
 3. **Multi-rank comparison**: merge traces with `scripts/profile/merge_chrome_trace.py` or compare per-rank step durations to find stragglers.
 4. **Memory snapshots**: load `.pkl` snapshots (`profile_memory: true`) to inspect peak allocated bytes and top allocation stacks.

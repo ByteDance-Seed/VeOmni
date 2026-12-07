@@ -57,8 +57,8 @@ classes themselves remain unchanged. Custom config constructors forward
 `ops_implementation` to `super().__init__`. See [Op Selection](../usage/ops.md).
 
 
-Register the model class lazily from the package's `__init__.py` (subpackages under
-`veomni/models/transformers/` are discovered automatically via `pkgutil.iter_modules`):
+Register the model class lazily from the package's `__init__.py` (and add the new
+subpackage name to the explicit import list in `veomni/models/transformers/__init__.py`):
 
 ```python
 # veomni/models/transformers/your_custom_model/__init__.py

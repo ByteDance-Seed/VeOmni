@@ -22,7 +22,7 @@ Read `veomni/ops/CONTRACT.md` and inspect the closest peer family under `veomni/
    - Keep model-specific reshaping, HF signatures, and loss policy in `veomni/models/`, not `veomni/ops/`.
    - Choose **either** raw `(forward, backward)` **or** opaque `wrapper` — never both.
 2. **Implement & register (`veomni/ops/kernels/<family>/`)**:
-   - Register every row via `register_op(...)` in `veomni/ops/kernels/<family>/__init__.py` with `requirement=...` (`GpuKernelRequirement`, `NpuKernelRequirement`, `MluKernelRequirement`, or `None` for device-agnostic eager).
+   - Register every row via `register_op(..., description="...", requirement=...)` in `veomni/ops/kernels/<family>/__init__.py` (`GpuKernelRequirement`, `NpuKernelRequirement`, `MluKernelRequirement`, or `None` for device-agnostic eager; pass optional package dependencies via `requires=(...)` on `register_op`).
    - Import the family from `veomni/ops/kernels/__init__.py`.
    - Write English docstrings for all public modules, classes, functions, and `forward`/`backward`/`wrapper`/`__call__` methods (`tests/ops/base/test_op_documentation.py`).
 3. **Wire consumers**:
@@ -31,7 +31,8 @@ Read `veomni/ops/CONTRACT.md` and inspect the closest peer family under `veomni/
 4. **Verify**:
    ```bash
    make quality && make check-agent-docs
+   for d in tasks veomni tests; do python3 tests/special_sanity/check_device_api_usage.py -d "$d"; done
    pytest tests/ops/<family>/ tests/ops/base/ tests/arguments/
    ```
    - Test forward & backward numerical parity against eager, dtype/shape edge cases, `OpEntry` registration, single-tensor `torch.compile` inference if applicable, and explicit failure when requirements are unmet (no silent eager fallback).
-   - `tests/ops/` runs wholesale in GPU and NPU unit CI; verify cases skip cleanly on non-matching hardware via requirement markers.
+   - GPU and NPU unit CI manifests collect `tests/ops/` (excluding benchmark tests and `test_op_documentation.py`, which runs in lint CI); verify cases skip cleanly on non-matching hardware via requirement markers.

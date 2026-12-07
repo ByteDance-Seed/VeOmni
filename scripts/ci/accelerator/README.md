@@ -10,6 +10,7 @@ uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --i
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
+uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --collect-only
 ```
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
@@ -28,9 +29,9 @@ directories, need no extra entry. Account for any node-ID or pytest filters.
 
 Keep machine/dependency setup and triggers in workflow YAML. Selection-specific
 environment settings use the manifest's `env` field; card requirements come
-from the test's launch plan. See
-[suite manifests](suites/) for
-the manifest example, registration rules and collection check command.
+from the test's launch plan. See [suite manifests](suites/) for the manifest
+example. To check collection of a new selection without running it, add
+`--collect-only` to a command above.
 
 The `qwen38-channel_loss_callback-unit` selection is present in both
 `suites/gpu.json` and `suites/npu.json`. It collects

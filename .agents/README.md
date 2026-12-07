@@ -35,4 +35,4 @@ bash .agents/setup_agent.sh <agent-name>
 
 ## Verification
 
-Run `make check-agent-docs` (`python3 scripts/ci/docs/check_agent_doc_paths.py`) to verify repo paths and skill references stay valid. Use `<angle brackets>` for placeholders.
+Run `make check-agent-docs` (`python3 scripts/ci/docs/check_agent_doc_paths.py`) to verify repo paths and `/skill-name` references across `AGENTS.md`, `.agents/`, `.cursor/rules/`, and `veomni/*/CONTRACT.md` (frozen SeedOmni docs under `.agents/{skills/veomni-seed-omni,knowledge/veomni-seed-omni.md}` and Python source comments are excluded). Use `<angle brackets>` for placeholders.

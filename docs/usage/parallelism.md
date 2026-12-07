@@ -8,14 +8,17 @@ VeOmni uses PyTorch composable `fully_shard()` (`fsdp_mode: fsdp2`, FSDP1 has be
 
 ## Ulysses Sequence Parallelism (`ulysses_size`)
 
-Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequence/head dimensions around attention via autograd-aware all-to-all (`veomni/distributed/sequence_parallel/ulysses.py`). Enable async overlap with `ulysses_async: true` where supported. When SP is active, FSDP2 co-shards across `dp_shard_sp` (`dp_shard x ulysses x cp`).
+Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequence/head dimensions around attention via autograd-aware all-to-all (`veomni/distributed/sequence_parallel/ulysses.py`). Enable async overlap with `model.accelerator.enable_async: true` where supported. When SP is active, FSDP2 co-shards across `dp_shard_sp` (`dp_shard x ulysses x cp`).
 
 ## Expert Parallelism & ExtraParallel (`ep_size`, `extra_parallel_names`)
 
 - **MoE Expert Parallel (`ep_size > 1`)**: shards 3D expert weights along `Shard(0)` using the model's `ParallelPlan`, exchanges routed tokens via all-to-all (`veomni/distributed/moe/moe_layer.py`), and shards local experts over `ep_fsdp` (`Shard(1)` default, or `fsdp_config.expert_fsdp_shard_dim: 0` for whole-expert FSDP shards).
 - **Sharded Embedding (`extra_parallel_names: ["emb"]`)**: shards large vocabulary embeddings across the `emb` group with all-to-all lookup and tied projection support (`veomni/distributed/emb_parallel/`).
-- **ExtraParallel-only (`fsdp_config.extra_parallel_only: true`)**: applies `ParallelPlan` without FSDP2 wrapping (requires `mixed_precision.enable: false` and `<para>_fsdp_size == 1`).
-- **DeepGEMM FP8 all-gather (`fsdp_config.expert_weight_fp8_all_gather: true`)**: transports DeepGEMM expert weights as FP8 `uint8` views with separate block scales.
+- **ExtraParallel-only (`fsdp_config.extra_parallel_only: true`)**: applies `ParallelPlan` without FSDP2 wrapping (requires `fsdp_mode: fsdp2`, `fsdp_scope: module` on Omni jobs, `mixed_precision.enable: false`, `<para>_fsdp_size == 1`, and no CPU offload or `torch.compile`).
+
+### DeepGEMM FP8 Parameter All-Gather
+
+`fsdp_config.expert_weight_fp8_all_gather: true` transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) across FSDP2 all-gathers as FP8 `uint8` views with separate block scales. Requires `fsdp_mode: fsdp2`, BF16 mixed precision, and no CPU offload, and is incompatible with `torch.compile` (modules without DeepGEMM experts skip registration).
 
 ## Memory, Compile & Adapter Features
 
