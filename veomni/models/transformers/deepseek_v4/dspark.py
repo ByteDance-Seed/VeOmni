@@ -190,7 +190,12 @@ class DeepseekV4DSparkBlock(GradientCheckpointingLayer):
                 bias=False,
             )
             self.main_norm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps, config=config)
-            self.veomni_main_proj = VeomniOp("linear", "standard", config.ops_config.linear_implementation)
+            self.veomni_main_proj = VeomniOp(
+                "linear",
+                "standard",
+                config.ops_config.linear_implementation,
+                site=f"mtp.{stage_id}.main_proj",
+            )
         if stage_id == config.num_nextn_predict_layers - 1:
             self.hc_head = hyper_head_cls(config)
             self.norm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps, config=config)

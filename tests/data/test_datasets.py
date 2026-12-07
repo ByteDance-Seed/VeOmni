@@ -712,6 +712,135 @@ def test_get_data_files_empty_directory_errors(tmp_path):
         get_data_files(str(tmp_path))
 
 
+def _schema_mismatched_sources():
+    """The column shapes from the reported VLM failure: path strings vs embedded images.
+
+    The embedded column is the list-of-struct feature the error message prints as
+    ``[{'bytes': ..., 'path': ...}]``; it decodes to ``{'bytes': <bytes>, 'path': None}``,
+    the shape ``image_utils.load_image`` consumes. ``Sequence({...})`` is not used because
+    it decodes ``bytes`` as a single-element list, which no loader can read.
+    """
+    import io
+
+    from datasets import Dataset as HFDataset
+    from datasets import Features, Sequence, Value
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    path_images = HFDataset.from_dict(
+        {"images": [["a.jpg"]]},
+        features=Features({"images": Sequence(Value("string"))}),
+    )
+    embedded_images = HFDataset.from_dict(
+        {"images": [[{"bytes": png, "path": None}]]},
+        features=Features({"images": [{"bytes": Value("binary"), "path": Value("null")}]}),
+    )
+    return path_images, embedded_images
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("datasets_type", ["mapping", "iterable"])
+def test_interleave_multisource_schema_mismatch_is_actionable(datasets_type):
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = _schema_mismatched_sources()
+    if datasets_type == "iterable":
+        sources = tuple(source.to_iterable_dataset() for source in sources)
+
+    # The bare schema-mismatch ValueError must carry the source names and a hint.
+    with pytest.raises(ValueError, match="veomni_weighted_multisource") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, ["source_a", "source_b"])
+    assert "source_a" in str(excinfo.value) and "source_b" in str(excinfo.value)
+    # The weighted multisource dataset is iterable-only; the hint must say so.
+    assert "datasets_type: iterable" in str(excinfo.value)
+    assert "can't be aligned" in str(excinfo.value.__cause__)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_numeric_source_names_format():
+    # YAML `names: [1, 2]` must not turn the hint into a TypeError.
+    from veomni.data.dataset import _interleave_multisource
+
+    sources = tuple(source.to_iterable_dataset() for source in _schema_mismatched_sources())
+    with pytest.raises(ValueError, match="Failed to interleave") as excinfo:
+        _interleave_multisource(list(sources), [0.5, 0.5], 42, [1, 2])
+    assert "1, 2" in str(excinfo.value)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_interleave_multisource_non_alignment_errors_pass_through():
+    from datasets import Dataset as HFDataset
+
+    from veomni.data.dataset import _interleave_multisource
+
+    # Plain (mapping) datasets validate probabilities at construction time.
+    left = HFDataset.from_dict({"images": ["a.jpg"]})
+    right = HFDataset.from_dict({"images": ["b.jpg"]})
+
+    # Only schema-alignment errors are enriched; other ValueErrors surface as-is.
+    with pytest.raises(ValueError, match="do not sum to 1") as excinfo:
+        _interleave_multisource([left, right], [0.9, 0.9], 42, ["source_a", "source_b"])
+    assert "source_a" not in str(excinfo.value)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_warns_when_skipping_dir_artifacts(tmp_path, monkeypatch, caplog):
+    # VeOmni's logger does not propagate to pytest's root capture handler.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "shard.jsonl").write_text("{}\n")
+    (tmp_path / "readme.md").write_text("not data")
+
+    files, _ = get_data_files(str(tmp_path))
+    assert files == [str(tmp_path / "shard.jsonl")]
+    warnings = [r for r in caplog.records if r.name == dataset_module.__name__]
+    assert any("readme.md" in r.getMessage() for r in warnings)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_rejects_unsupported_explicit_file(tmp_path):
+    # An explicitly listed path is a user assertion (usually a typo): keep the hard
+    # error so the typo surfaces, instead of a warning the user may never read.
+    readme = tmp_path / "readme.md"
+    readme.write_text("not data")
+
+    with pytest.raises(ValueError, match="md files are not supported"):
+        get_data_files(str(readme))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_skips_auxiliary_metadata_files(tmp_path, monkeypatch, caplog):
+    # HuggingFace metadata files carry a supported extension, so a scan used to
+    # collect them as data and reject the directory with "Mixed data file types".
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        (tmp_path / name).write_text("{}")
+    parquet = tmp_path / "train-00000-of-00001.parquet"
+    parquet.write_bytes(b"PAR1")
+
+    files, loader = get_data_files(str(tmp_path))
+    assert loader == "parquet"
+    assert files == [str(parquet)]
+    messages = [r.getMessage() for r in caplog.records if r.name == dataset_module.__name__]
+    for name in ("dataset_infos.json", "dataset_info.json", "state.json"):
+        assert any(name in message for message in messages)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_get_data_files_metadata_only_directory_explains_itself(tmp_path, monkeypatch, caplog):
+    # Only metadata is left, so the generic "no supported data files" would name jsonl as
+    # supported right after skipping metadata.jsonl; say what was found instead.
+    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("WARNING", logger=dataset_module.__name__)
+    (tmp_path / "metadata.jsonl").write_text('{"file_name": "a.png"}\n')
+
+    with pytest.raises(FileNotFoundError, match="Only HuggingFace metadata files were found"):
+        get_data_files(str(tmp_path))
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_iterable_drop_last_equalizes_ranks():
     source = list(range(15))
