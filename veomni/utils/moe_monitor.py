@@ -19,15 +19,13 @@ Monitors expert load distribution across MoE layers during training. Produces a
 
 Architecture
 ------------
-The monitor is **driver-attached**, not patch-registered. The trainer (VeOmni
-``MoERouterMonitorCallback`` or verl ``VeOmniEngine``) constructs a
+The trainer (VeOmni ``MoERouterMonitorCallback`` or verl ``VeOmniEngine``) constructs a
 :class:`MoERouterMonitor`, then calls :func:`attach_moe_router_monitor` once on
-the fully-constructed model. That function walks the model, finds every
-recognized router/gate module via :data:`ROUTER_EXTRACTORS`, and registers a
-forward hook on each. No model-patch code needs to know about the monitor.
+the fully-constructed model. Attachment registers recognized routers in layer
+order. A forward hook reads router outputs when they supply the final indices.
+Other MoE blocks record their selections explicitly before expert dispatch.
 
-Each registered hook is gated by :func:`get_active_monitor` so the cost when
-disabled is one ``if`` per router forward.
+Both paths check the active monitor before counting.
 
 At logging cadence the caller invokes :meth:`MoERouterMonitor.compute_metrics`
 to get a plain dict of scalars + a PIL heatmap; the caller wraps it for its
@@ -42,16 +40,15 @@ Register an extractor::
     def _extract(output):
         return output["indices"]  # or output[2], etc.
 
-**Case B — top-k math lives downstream of the router** (DeepSeek-V3 family).
-The router only produces logits; the actual top-k is computed inside the
-patched MoE block (with sigmoid + bias correction + group routing for
-DeepSeek-V3). For these families:
+**Case B — the MoE block decides the final top-k indices.**
+The block may compute the indices itself (DeepSeek-V3) or replace the
+router's selection through replay (VeOmni Qwen3.5-MoE).
 
-1. Call :func:`register_external_record_router` for the router class so
-   :func:`attach_moe_router_monitor` pre-registers the layer (stable order
-   in the heatmap).
-2. Insert one line into the patched MoE block's ``forward`` right after the
-   indices are computed::
+1. Call :func:`register_external_record_router` so the monitor pre-registers
+   the layer. Pass the class itself if an upstream router shares its name
+   and still needs a forward hook.
+2. Record the final indices in the patched MoE block's ``forward``, immediately
+   before expert dispatch::
 
        record_router_indices(self.gate, topk_indices)
 
@@ -129,18 +126,14 @@ def _extract_qwen3_topk(output: Any) -> Optional[torch.Tensor]:
 
 
 # ---------------------------------------------------------------------------
-# External-record routers. Families whose router forward doesn't surface
-# indices (DeepSeek-V3, GLM-MoE-DSA) record by calling :func:`record_router_indices`
-# explicitly from the patched MoE block. We still want
-# :func:`attach_moe_router_monitor` to count and pre-register these modules
-# so the heatmap layer order is stable across resumes.
+# Routers recorded explicitly by their MoE block. Class registration
+# distinguishes VeOmni routers from upstream classes with the same name.
 # ---------------------------------------------------------------------------
-EXTERNAL_RECORD_ROUTERS: set[str] = set()
+EXTERNAL_RECORD_ROUTERS: set[str | type[nn.Module]] = set()
 
 
-def register_external_record_router(class_name: str) -> None:
-    """Mark a router class as recording via explicit ``record_router_indices()``
-    calls rather than a forward hook."""
+def register_external_record_router(class_name: str | type[nn.Module]) -> None:
+    """Register a router class or class name for explicit index recording."""
     EXTERNAL_RECORD_ROUTERS.add(class_name)
 
 
@@ -151,13 +144,11 @@ register_external_record_router("GlmMoeDsaTopkRouter")
 def record_router_indices(router_module: nn.Module, indices: torch.Tensor) -> None:
     """Record expert selections from a family-patched MoE block.
 
-    Called from inside the patched ``DeepseekV3MoE.forward`` (and any other
-    family whose top-k math lives downstream of the router). No-op when no
-    monitor is active or the monitor is paused. Symmetric to
-    :func:`veomni.utils.moe_router_replay.maybe_replay_indices`.
+    Called after the MoE block has selected the indices it will dispatch.
+    Counts belong to routers attached to the active, unpaused monitor.
     """
     monitor = _active_monitor
-    if monitor is None or monitor._paused:
+    if monitor is None or monitor._paused or id(router_module) not in monitor._layer_order:
         return
     monitor.record(router_module, indices)
 
@@ -203,15 +194,15 @@ def attach_moe_router_monitor(model: nn.Module, monitor: "MoERouterMonitor") -> 
     """
     attached = 0
     for mod in model.modules():
-        cls_name = type(mod).__name__
-        extractor = ROUTER_EXTRACTORS.get(cls_name)
-        if extractor is not None:
+        router_type = type(mod)
+        cls_name = router_type.__name__
+        if router_type not in EXTERNAL_RECORD_ROUTERS and cls_name not in EXTERNAL_RECORD_ROUTERS:
+            extractor = ROUTER_EXTRACTORS.get(cls_name)
+            if extractor is None:
+                continue
             mod.register_forward_hook(_make_router_hook(extractor))
-            monitor._register_layer(mod)
-            attached += 1
-        elif cls_name in EXTERNAL_RECORD_ROUTERS:
-            monitor._register_layer(mod)
-            attached += 1
+        monitor._register_layer(mod)
+        attached += 1
     monitor._attached_count = attached
     return attached
 

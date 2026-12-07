@@ -90,9 +90,10 @@ communication scope.
 the model configuration exposes `num_experts`. At training start it attaches
 supported routers and registers their order; if none are recognized, it warns and
 disables monitoring. Most supported routers expose selected indices through a
-hook; DeepSeek-V3 records them explicitly from its patched MoE block. Detached
-`torch.bincount` operations accumulate counts on-device without contributing to
-optimization.
+hook. DeepSeek-V3 and VeOmni's Qwen3.5-MoE record the final selections in
+their MoE blocks, so Qwen3.5-MoE counts the experts selected after router
+replay. The upstream Hugging Face Qwen3.5 router still uses the hook.
+Detached `torch.bincount` operations accumulate counts on-device.
 
 The unit being counted is an observed expert selection, not a deduplicated
 supervised token. Gradient-checkpoint recomputation may also pass through the

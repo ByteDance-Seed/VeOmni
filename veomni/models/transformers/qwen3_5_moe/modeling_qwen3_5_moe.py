@@ -74,6 +74,7 @@ from veomni.ops import VeomniOp
 from veomni.utils import logging
 from veomni.utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin, MoeCausalLMOutputWithLogProbs
+from veomni.utils.moe_monitor import record_router_indices, register_external_record_router
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
 
@@ -1153,6 +1154,9 @@ class Qwen3_5MoeTopKRouter(nn.Module):
         return router_logits, router_scores, router_indices
 
 
+register_external_record_router(Qwen3_5MoeTopKRouter)
+
+
 # ======================================================================
 # [MODIFIED CLASS] Qwen3_5MoeSparseMoeBlock
 # Methods patched: forward
@@ -1192,6 +1196,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             routing_weights = routing_scores.gather(1, selected_experts)
             routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
             routing_weights = routing_weights.to(target_dtype)
+        record_router_indices(self.gate, selected_experts)
         expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
 
         shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
