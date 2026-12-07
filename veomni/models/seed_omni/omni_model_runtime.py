@@ -290,34 +290,29 @@ class OmniModelRuntime:
         if for_inference:
             acc.fsdp_config.mixed_precision.enable = False
 
-        from ...lora import VeOmniLoraModel
-
-        raw_model = self.model
         modules = self.module_runtimes
         # Cache readers stay on meta and must not go through the composed
         # materialisation path: ``skip_hf_weight_load`` still calls ``to_empty``.
         cache_readers = {
-            name: raw_model._modules.pop(name) for name, runtime in modules.items() if runtime.reads_offline_cache
+            name: self.model._modules.pop(name) for name, runtime in modules.items() if runtime.reads_offline_cache
         }
         modules_to_wrap = {name: runtime for name, runtime in modules.items() if name not in cache_readers}
         wrap_units = _scoped_no_split_modules(modules_to_wrap)
-        raw_model._no_split_modules = wrap_units
+        self.model._no_split_modules = wrap_units
 
-        is_peft_by_module = {
-            name: isinstance(runtime.model, VeOmniLoraModel) for name, runtime in modules_to_wrap.items()
-        }
         kwargs: dict[str, Any] = {
             "cpu_load_param_name": None,
             "module_skip_hf_weight_load": {
                 name: runtime.skip_hf_weight_load for name, runtime in modules_to_wrap.items()
             },
-            "module_is_peft_model": is_peft_by_module,
+            "module_is_peft_model": {
+                name: bool(runtime.args.lora_config) for name, runtime in modules_to_wrap.items()
+            },
             "module_adapter_path": {
-                name: (runtime.args.lora_config or {}).get("lora_adapter") if is_peft_by_module[name] else None
-                for name, runtime in modules_to_wrap.items()
+                name: (runtime.args.lora_config or {}).get("lora_adapter") for name, runtime in modules_to_wrap.items()
             },
         }
-        if any(is_peft_by_module.values()):
+        if any(kwargs["module_is_peft_model"].values()):
             kwargs["is_peft_model"] = True
 
         from ...distributed.torch_compile import CompileConfig
@@ -337,52 +332,39 @@ class OmniModelRuntime:
             + (f"; leaving cache reader(s) on meta: {list(cache_readers)}" if cache_readers else "")
             + "."
         )
-        # Temporarily expose any child LoRA wrapper (``VeOmniLoraModel``) on
-        # ``raw_model._modules`` so ``_materialize_and_load_weights`` sees its
-        # ``base_model.model.*`` key layout and ``fully_shard`` traverses it.
-        swapped_children = {
-            name: raw_model._modules[name]
-            for name, runtime in modules_to_wrap.items()
-            if runtime.model is not raw_model._modules[name]
-        }
-        for name in swapped_children:
-            raw_model._modules[name] = modules_to_wrap[name].model
-        try:
-            # ``OmniTrainer._setup`` registered ``base`` from the same top-level accelerator.
-            with use_parallel_state("base"):
-                self.model = build_parallelize_model(
-                    raw_model,
-                    init_device=acc.init_device,
-                    # A composed wrap always applies FSDP2 to the parent; the
-                    # per-module plan is inside it, so `extra_parallel_only` cannot be
-                    # used here (`_validate_composed_wrap` refuses that pairing).
-                    extra_parallel_only=False,
-                    weights_path=weights_path,
-                    should_skip_hf_weight_load=False,
-                    enable_reshard_after_forward=acc.fsdp_config.reshard_after_forward,
-                    mixed_precision=acc.fsdp_config.mixed_precision,
-                    enable_gradient_checkpointing=False,
-                    basic_modules=wrap_units,
-                    enable_reentrant=acc.gradient_checkpointing.enable_reentrant,
-                    early_stop=acc.gradient_checkpointing.early_stop,
-                    enable_forward_prefetch=acc.fsdp_config.forward_prefetch,
-                    enable_fsdp_offload=acc.fsdp_config.offload,
-                    fsdp_offload_pin_memory=acc.fsdp_config.offload_pin_memory,
-                    broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
-                    extra_parallel_stream_load=args.extra_parallel_stream_load,
-                    max_load_broadcast_size=acc.fsdp_config.max_load_broadcast_size,
-                    muon_expert_zero_comm=muon_expert_zero_comm,
-                    expert_weight_fp8_all_gather=acc.fsdp_config.expert_weight_fp8_all_gather,
-                    expert_fsdp_shard_dim=acc.fsdp_config.expert_fsdp_shard_dim,
-                    compile_config=compile_config,
-                    **kwargs,
-                )
-        finally:
-            for name, orig_module in swapped_children.items():
-                raw_model._modules[name] = orig_module
-            for name, module in cache_readers.items():
-                raw_model.add_module(name, module)
-                modules[name].model = module
+        # ``OmniTrainer._setup`` registered ``base`` from the same top-level accelerator.
+        with use_parallel_state("base"):
+            self.model = build_parallelize_model(
+                self.model,
+                init_device=acc.init_device,
+                # A composed wrap always applies FSDP2 to the parent; the
+                # per-module plan is inside it, so `extra_parallel_only` cannot be
+                # used here (`_validate_composed_wrap` refuses that pairing).
+                extra_parallel_only=False,
+                weights_path=weights_path,
+                should_skip_hf_weight_load=False,
+                enable_reshard_after_forward=acc.fsdp_config.reshard_after_forward,
+                mixed_precision=acc.fsdp_config.mixed_precision,
+                enable_gradient_checkpointing=False,
+                basic_modules=wrap_units,
+                enable_reentrant=acc.gradient_checkpointing.enable_reentrant,
+                early_stop=acc.gradient_checkpointing.early_stop,
+                enable_forward_prefetch=acc.fsdp_config.forward_prefetch,
+                enable_fsdp_offload=acc.fsdp_config.offload,
+                fsdp_offload_pin_memory=acc.fsdp_config.offload_pin_memory,
+                broadcast_model_weights_from_rank0=args.broadcast_model_weights_from_rank0,
+                extra_parallel_stream_load=args.extra_parallel_stream_load,
+                max_load_broadcast_size=acc.fsdp_config.max_load_broadcast_size,
+                muon_expert_zero_comm=muon_expert_zero_comm,
+                expert_weight_fp8_all_gather=acc.fsdp_config.expert_weight_fp8_all_gather,
+                expert_fsdp_shard_dim=acc.fsdp_config.expert_fsdp_shard_dim,
+                compile_config=compile_config,
+                **kwargs,
+            )
+
+        for name, module in cache_readers.items():
+            self.model.add_module(name, module)
+            modules[name].model = module
 
         if not for_inference:
             for name, runtime in modules.items():
