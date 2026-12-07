@@ -29,7 +29,7 @@ directories, need no extra entry. Account for any node-ID or pytest filters.
 Keep machine/dependency setup and triggers in workflow YAML. Selection-specific
 environment settings use the manifest's `env` field; card requirements come
 from the test's launch plan. See
-[Registering Tests in CI](../../../docs/testing.md#registering-tests-in-ci) for
+[suite manifests](suites/) for
 the manifest example, registration rules and collection check command.
 
 The `qwen38-channel_loss_callback-unit` selection is present in both
@@ -59,8 +59,8 @@ Use the same configuration to launch workers. Missing or undersized plans fail
 before a distributed launch. `skipif` describes eligibility and does not declare
 a device count. Use `runner_device_count()` for hardware-dependent launch
 configuration and eligibility, and the runtime's visible count for indexing
-actual devices. See the [test API and examples](../../../docs/design/ci_case_scheduling.md#test-api)
-and [test author guide](../../../docs/testing.md#launch-plans-for-new-tests).
+actual devices. See the [launch plan API](launch_plan.py)
+and [scheduler tests](../../../tests/ci/test_accelerator.py).
 
 ## Execution and isolation
 

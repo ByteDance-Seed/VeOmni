@@ -34,7 +34,7 @@ instance-local `VeomniOp` handles.
 
 ### 2. Register Your Model
 
-See the [new-model guide](../usage/support_new_models/guide_and_checklist.md) for more details.
+See [Adding New Models](../usage/adding_models.md) for more details.
 
 
 ### 3. Model Configuration
@@ -54,21 +54,21 @@ To extend an HF schema, inherit `(VeOmniPretrainedConfig, HFConfig)`; declared
 defining an extension, use `get_veomni_config_class(HFConfig)`. VeOmni's
 loaders and generated model base adapt native HF inputs automatically; native HF
 classes themselves remain unchanged. Custom config constructors forward
-`ops_implementation` to `super().__init__`. See the
-[module configuration contract](../design/module_config.md).
+`ops_implementation` to `super().__init__`. See [Op Selection](../usage/ops.md).
 
 
-Register the model class from the package's `__init__.py`:
+Register the model class lazily from the package's `__init__.py` (subpackages under
+`veomni/models/transformers/` are discovered automatically via `pkgutil.iter_modules`):
 
 ```python
 # veomni/models/transformers/your_custom_model/__init__.py
 from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
 
-from .configuration_your_custom_model import YourCustomConfig
-
 
 @MODEL_CONFIG_REGISTRY.register("your_custom_model")
 def register_config():
+    from .configuration_your_custom_model import YourCustomConfig
+
     return YourCustomConfig
 
 
@@ -79,9 +79,7 @@ def register_modeling(architecture: str):
     return YourCustomModel
 ```
 
-Import the package from `veomni/models/transformers/__init__.py` so the
-decorators run at package import time. See the
-[new-model guide](../usage/support_new_models/guide_and_checklist.md) for the
+See [Adding New Models](../usage/adding_models.md) for the
 `modeling_<model>.py` authoring and validation workflow.
 
 ### 4. Loading Your Model

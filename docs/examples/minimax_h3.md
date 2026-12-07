@@ -207,14 +207,6 @@ Thus missing metadata can make the reported MFU an underestimate. Online encodin
 may construct `packed` only after the meter runs, resulting in zero MFU when no
 rank has usable lengths.
 
-For the model-specific FLOPs metadata callback contract, see:
-
-```{toctree}
-:maxdepth: 1
-
-../design/flops_metadata_callback.md
-```
-
 With `train.micro_batch_size > 1`, H3 packs samples inside its ordinary forward.
 Both **FL2VA** and **visual Ref2VA** (image/video references, without reference
 audio) use `process_condition(**batch) → model(**batch)` and return sample-mean
