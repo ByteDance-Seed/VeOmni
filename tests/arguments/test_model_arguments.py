@@ -54,15 +54,22 @@ def test_state_offload_device_memory_fraction_is_coerced_and_ranged():
         OptimizerConfig(state_offload="cpu", state_offload_device_memory_fraction=1.5)
 
 
-def test_state_offload_rejects_non_adamw_types_and_unknown_values():
+def test_state_offload_rejects_unsupported_types_and_unknown_values():
     # The literal is not enforced for YAML values, so the constructor validates
     # it; otherwise a typo would silently fall back to the stock AdamW path.
     with pytest.raises(ValueError, match="must be 'none' or 'cpu'"):
         OptimizerConfig(state_offload="gpu")
-    with pytest.raises(ValueError, match="only supported for type='adamw'"):
-        OptimizerConfig(type="muon", state_offload="cpu")
-    with pytest.raises(ValueError, match="only supported for type='adamw'"):
+    assert OptimizerConfig(type="muon", state_offload="cpu").state_offload == "cpu"
+    assert (
+        OptimizerConfig(
+            type="muon", state_offload="cpu", state_offload_device_memory_fraction="8e-1"
+        ).state_offload_device_memory_fraction
+        == 0.8
+    )
+    with pytest.raises(ValueError, match="only supported for type='adamw' or 'muon'"):
         OptimizerConfig(type="anyprecision_adamw", state_offload="cpu")
+    with pytest.raises(ValueError, match="only supported for type='adamw' or 'muon'"):
+        OptimizerConfig(type="hyper_muon", state_offload="cpu")
 
 
 def test_state_offload_rejects_fsdp_cpu_offload():
@@ -72,6 +79,18 @@ def test_state_offload_rejects_fsdp_cpu_offload():
             optimizer=OptimizerConfig(state_offload="cpu"),
             accelerator=AcceleratorConfig(fsdp_config=FSDPConfig(offload=True)),
         )
+
+
+def test_optimizer_selection_is_validated_before_model_loading():
+    with pytest.raises(ValueError, match="Unknown model.optimizer.type"):
+        OptimizerConfig(type="admaw")
+    with pytest.raises(ValueError, match="Hyper FSDP does not support"):
+        ModelArguments(
+            model_path="weights",
+            optimizer=OptimizerConfig(type="anyprecision_adamw"),
+            accelerator=AcceleratorConfig(fsdp_config=FSDPConfig(fsdp_mode="hyper_fsdp2")),
+        )
+    assert ModelArguments(model_path="weights", optimizer=OptimizerConfig(type="anyprecision_adamw"))
 
 
 @pytest.mark.parametrize(
@@ -102,7 +121,7 @@ def test_fp8_all_gather_validates_policies_only_for_matching_experts(
     assert config.expert_weight_fp8_all_gather is True
     model = nn.Sequential(nn.Linear(2, 2))
     if has_experts:
-        model[0].veomni_moe = SimpleNamespace(impl="deepgemm_fp8")
+        model[0].veomni_moe = SimpleNamespace(impl="deepgemm")
     calls = []
     monkeypatch.setattr(
         torch_parallelize,
@@ -169,7 +188,7 @@ def test_fp8_all_gather_still_validates_selected_experts():
     from veomni.distributed.fsdp2.fp8_all_gather import register_deepgemm_fp8_all_gather
 
     module = nn.Linear(2, 2)
-    module.veomni_moe = SimpleNamespace(impl="deepgemm_fp8")
+    module.veomni_moe = SimpleNamespace(impl="deepgemm")
     with pytest.raises(ValueError, match="two merged expert weights"):
         register_deepgemm_fp8_all_gather(module)
 

@@ -14,6 +14,8 @@
 
 # Following codes are inspired from https://github.com/volcengine/verl/blob/main/verl/utils/device.py
 
+import os
+from functools import cache
 from typing import Any
 
 import torch
@@ -81,6 +83,39 @@ def get_torch_device() -> Any:
 def get_device_id() -> int:
     """Get current device id based on device type."""
     return get_torch_device().current_device()
+
+
+def is_caching_allocator_active() -> bool:
+    """Whether ``record_stream`` can defer the free of an accelerator allocation.
+
+    Only the native CUDA caching allocator keeps a block alive until the recording
+    stream reaches it. Every other backend returns False so the caller keeps its
+    host synchronize: NPU / MLU allocators, the async backend (its
+    ``record_stream`` keeps no per-block stream-use list), and
+    ``PYTORCH_NO_CUDA_MEMORY_CACHING`` (which makes ``record_stream`` a no-op).
+    """
+    if get_device_type() != "cuda":
+        return False
+    if os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING", "0") not in ("0", ""):
+        return False
+    try:
+        return get_torch_device().memory.get_allocator_backend() == "native"
+    except Exception:
+        return False
+
+
+def normalize_cuda_device(device: torch.types.Device | int | None = None) -> torch.device | None:
+    """Resolve a PyTorch CUDA/ROCm device, or return ``None`` off that device namespace."""
+    if not IS_CUDA_AVAILABLE:
+        return None
+    device_type = get_device_type()
+    if device is None:
+        resolved = torch.device(device_type, get_device_id())
+    elif isinstance(device, int):
+        resolved = torch.device(device_type, device)
+    else:
+        resolved = torch.device(device)
+    return resolved if resolved.type == device_type else None
 
 
 def is_moe_kernel_supported(device: torch.device | str) -> bool:
@@ -194,6 +229,21 @@ def get_gpu_compute_capability(device: torch.types.Device | int | None = None) -
 def is_sm90_or_above() -> bool:
     """Check if the current CUDA device has SM90+ capability."""
     return get_gpu_compute_capability() >= 90
+
+
+@cache
+def _get_rocm_gcn_arch(device_index: int) -> str:
+    return torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
+
+
+def get_rocm_gcn_arch(device: torch.types.Device | int | None = None) -> str | None:
+    """Return the cached AMD GPU architecture (e.g. ``"gfx950"``), or ``None`` off ROCm."""
+    if torch.version.hip is None:
+        return None
+    resolved = normalize_cuda_device(device)
+    if resolved is None:
+        return None
+    return _get_rocm_gcn_arch(resolved.index if resolved.index is not None else get_device_id())
 
 
 def create_stream(device=None, priority: int = 0) -> Any:
