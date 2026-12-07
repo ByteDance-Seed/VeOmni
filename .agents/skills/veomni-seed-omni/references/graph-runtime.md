@@ -1,22 +1,20 @@
 # Graph Runtime And YAML
 
-Read this before editing `configs/seed_omni/**` graph or module files.
+Read this before editing `configs/seed_omni/**` graph, module, or launcher files.
 
-## File Split
-
-Typical layout:
+## Config Layout
 
 ```text
 configs/seed_omni/<Model>/<variant>/
-├── data.yaml                        # only if two or more tasks share it
-├── train/                           # one folder per task; the folder name
-│   ├── base.yaml                    # absorbs the task SUFFIX only -- the
-│   ├── modules_train.yaml           # graph_train / modules_train prefixes
-│   └── graph_train.yaml             # stay, so a file still says what it is
-├── packed/                          # a second task, same three files
-│   ├── base.yaml                    # (was base_packed.yaml)
-│   ├── modules_train.yaml           # (was modules_train_packed.yaml)
-│   └── graph_train.yaml             # (was graph_train_packed.yaml)
+├── data.yaml                        # shared across >=2 tasks
+├── train/                           # one folder per task
+│   ├── base.yaml
+│   ├── modules_train.yaml
+│   └── graph_train.yaml
+├── packed/                          # optional second task
+│   ├── base.yaml
+│   ├── modules_train.yaml
+│   └── graph_train.yaml
 └── infer/                           # inference fragments shared across tasks
     ├── modules_infer_eager.yaml
     ├── modules_infer_fsdp.yaml
@@ -24,17 +22,13 @@ configs/seed_omni/<Model>/<variant>/
     └── graph_infer_<scenario>.yaml
 ```
 
-Each task folder holds its launcher plus the fragments only that task uses. A
-fragment two or more tasks share moves up — to `infer/` for inference graphs and
-module overrides, or to the model root for `configs/seed_omni/<Model>/<variant>/data.yaml`. A task whose inference
-graph is its own alone keeps it inside its own folder.
-
-`base.yaml` points to module and graph files. **A graph file *is* its graph** —
-the payload sits at the file top level with no wrapper key.
+Each task folder holds its launcher and task-only fragments; shared fragments
+move up to `infer/` or the model root. **A graph file *is* its graph** — the
+payload sits at top level with no wrapper key.
 
 ## Training Graph
 
-Training graph YAML is a flat edge list at the top level:
+Flat edge list at the top level:
 
 ```yaml
 - { from: vision_encoder, to: backbone }
@@ -43,29 +37,27 @@ Training graph YAML is a flat edge list at the top level:
 - { from: text_encoder.decode, to: end }
 ```
 
-Rules:
-
-- Endpoints are `module[.method]` strings.
-- Bare module names use the framework default method.
-- Active nodes are derived from edge endpoints.
-- Every sink needs an outgoing edge to `end`.
-- Topological sort determines execution order.
-- Edges declare dependency order. Data flows through the shared carrier.
+- Endpoints are `module[.method]` strings (bare module names use the default method).
+- Active nodes are derived from edge endpoints; every sink needs `to: end`.
+- Topological sort determines execution order; data flows through the shared carrier.
 
 ## Generation Graph
 
-Generation graph YAML is an FSM, with `initial:` and `states:` at the file top
-level:
+FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- State transitions use `module_signal` or `default`.
-- `default` must be the last transition.
-- `done` is injected automatically by the framework.
-- Module code emits semantic `module_signal` strings (such as `text_done` or
-  `image_complete`) to drive state transitions.
+- Transitions match `module_signal` strings emitted by modules, with `default` last.
+- `done` is injected automatically by the framework (do not declare a `done` state).
+- **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
+  deduplicates by canonical `module.method`. Express a second pass over the same
+  endpoint as a separate state.
+- **Body order is execution order**: list producer/prep nodes before the
+  backbone or consumer that reads their outputs. Assert state node order in
+  tests over `iter_nodes`.
+- Do not ship FSM scenarios that no available checkpoint or workflow can execute.
 
-One authoring file declares one scenario. `model.model_config.infer_graph` maps every
-scenario name to its file, and `model.model_config.infer_type` picks the active one:
+One file declares one scenario; `model.model_config.infer_graph` maps scenario
+names to files and `infer_type` selects the active one:
 
 ```yaml
 model:
@@ -76,51 +68,42 @@ model:
     infer_type: infer_gen
 ```
 
-## Generation Graphs In A Checkpoint
+## Recipe Consistency Rules
 
-`OmniConfig` stores **every** scenario, not just the active one, so an exported
-checkpoint is not locked to the scenario it was exported under:
+- **Match `infer_type` and `modules` YAML**: every node in the active graph must
+  be loaded by the paired `modules.yaml`. When switching `infer_type`, switch
+  `model.model_config.modules` to match (in both configs and docs).
+- **Override inherited checkpoint flags explicitly**: omitting a key in a
+  module's `model_config` preserves whatever value was saved in the checkpoint.
+  Explicitly set flags (e.g. `add_speech_system_prompt: false`,
+  `collect_thinker_states: false`) in every recipe that must not inherit them.
+- **Verify step budgets**: ensure `save_steps` and `max_steps` are reachable and
+  that offline-embedding configs do not silently truncate dataset passes.
+- Verify every launcher parses cleanly through `parse_omni_args(OmniArguments)`
+  and that all referenced `configs/` paths and graph endpoints resolve.
 
-- `config.training_graphs` — `{train_type: dag}`, all training DAGs.
-- `config.train_type` — the active training scenario (unset means the first declared).
-- `config.training_graph` — read-only property returning the active DAG.
-- `config.generation_graphs` — `{infer_type: fsm_spec}`, all generation FSMs.
-- `config.infer_type` — the active generation scenario (unset means the first declared).
-- `config.generation_graph` — read-only property returning the active FSM.
+## Graphs In Checkpoints
 
-The checkpoint sidecar `<checkpoint>/generation_graph.yaml` is that map — no
-wrapping key, since the filename is the identity:
+`OmniConfig` stores all scenarios so exported checkpoints are not locked to the
+active one:
 
-```yaml
-infer_gen: {initial: ..., states: {...}}
-infer_und: {initial: ..., states: {...}}
-```
+- `training_graphs` / `train_type` / `training_graph` (read-only active DAG)
+- `generation_graphs` / `infer_type` / `generation_graph` (read-only active FSM)
 
-The `<checkpoint>/training_graph.yaml` sidecar is the same map idea, keyed by ``train_type`` (a lone DAG
-uses the name ``default``):
+Sidecars at `<checkpoint>/generation_graph.yaml` and `<checkpoint>/training_graph.yaml`
+store the scenario map with no wrapper key (a single training DAG uses key `default`).
 
-```yaml
-default:
-- {from: fake_module_a, to: fake_module_b}
-- {from: fake_module_b, to: end}
-```
+## Module Config & Templates
 
-## Module Config
+Module YAMLs map module names to model paths and optional per-module training or
+accelerator settings; `model_type` comes from each module's `config.json`.
 
-Module files map module names to model paths and optional per-module training or
-accelerator settings; `model_type` is read from each module's checkpoint
-`config.json`.
+Skeletons in `templates/`:
+- `base.template.yaml`
+- `modules_train.template.yaml`
+- `modules_infer_eager.template.yaml`
+- `modules_infer_fsdp.template.yaml`
+- `graph_train.template.yaml`
+- `graph_infer.template.yaml`
 
-## Templates
-
-Use:
-
-- `templates/base.template.yaml`
-- `templates/modules_train.template.yaml`
-- `templates/modules_infer_eager.template.yaml`
-- `templates/modules_infer_fsdp.template.yaml`
-- `templates/graph_train.template.yaml`
-- `templates/graph_infer.template.yaml`
-
-After copying a template, compare against the live Janus config for exact field
-names used on the current branch.
+Compare copied templates against a live family config for current field names.
