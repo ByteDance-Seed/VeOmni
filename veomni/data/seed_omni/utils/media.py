@@ -63,6 +63,12 @@ else:
         )
 
 
+def save_action(path: str, value: Any, meta: Mapping[str, Any] | None = None) -> None:
+    """Write one generated action tensor. ``meta`` rides along so the width and domain stay with it."""
+    tensor = value.detach().cpu() if torch.is_tensor(value) else torch.as_tensor(value)
+    torch.save({"value": tensor, "meta": dict(meta or {})}, path)
+
+
 def _fetch_image_items(refs: list, **kwargs) -> list[tuple[torch.Tensor, dict[str, Any]]]:
     """``fetch_images`` in the ``(payload, meta)`` shape the other fetchers use.
 
@@ -140,6 +146,7 @@ MEDIA_SAVERS = {
     "image": MediaSaver(".png", save_image),
     "audio": MediaSaver(".wav", save_audio),
     "video": MediaSaver(".mp4", save_video),
+    "action": MediaSaver(".pt", save_action),
 }
 
 

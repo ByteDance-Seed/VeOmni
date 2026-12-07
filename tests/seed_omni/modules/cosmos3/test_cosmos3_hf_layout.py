@@ -91,7 +91,7 @@ def _assert_weights(model, expected):
     assert text._tokenizer.convert_tokens_to_ids("<|vision_start|>") == 2
     assert model.config.train_type == "online_training"
     assert model.config.infer_type == "t2v"
-    assert set(model.config.generation_graphs) == {"t2v"}
+    assert set(model.config.generation_graphs) == {"t2v", "wam"}
 
 
 @pytest.mark.parametrize("indexed", [False, True])

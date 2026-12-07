@@ -321,7 +321,7 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
         "offline_embedding": "train/graph_offline_embedding.yaml",
         "offline_training": "train/t2v/graph_offline_training.yaml",
     },
-    generation_graphs={"t2v": "infer/graph_t2v.yaml"},
+    generation_graphs={"t2v": "infer/graph_t2v.yaml", "wam": "infer/graph_wam.yaml"},
     infer_type="t2v",
     generation_kwargs=dict(T2V_GENERATION_DEFAULTS),
     load_hf_config=_config,

@@ -6,9 +6,6 @@
 # steps the same UniPC schedule as text-to-video. The last step raises
 # wam_complete. LIBERO history is 0, so the action starts from noise; columns
 # past raw_action_dim stay 0. action_start_frame_offset stays 1.
-#
-# This FSM does not run yet. prepare_wam_query, advance_wam and read_action are
-# not on the flow connector, and vae.encode has no inference pre-hook.
 initial: condition_encode
 
 states:

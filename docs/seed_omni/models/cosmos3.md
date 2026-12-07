@@ -39,8 +39,11 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/graph_offline_training.yaml` | T2V stage 2 DAG. |
 | `train/graph_offline_embedding.yaml` | Shared cache DAG. |
 | `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
+| `infer/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
 | `infer/modules_infer.yaml` | Per-module eager loading and disabled gradient checkpointing. |
-| `infer/t2v.yaml` | Single-process eager launcher for that FSM. |
+| `infer/modules_infer_wam.yaml` | Same eager load. The VAE keeps a 17-frame, 20 fps window. |
+| `infer/t2v.yaml` | Single-process eager launcher for text-to-video. |
+| `infer/wam.yaml` | Single-process eager launcher for the wam FSM. |
 
 ---
 
@@ -273,8 +276,10 @@ pytest tests/seed_omni/modules/cosmos3/ -q
 ## 6. What is not supported
 
 - **Image-to-video, video-to-video, and audio.** Training can mask a clean
-  latent prefix; the inference graph does not. Action training is
-  `train/action/graph_online.yaml`. Inference does not generate actions.
+  latent prefix. Text-to-video inference does not. WAM inference is
+  `infer/graph_wam.yaml`: latent frame 0 stays the observation, and the later
+  video frames and the action are denoised together. It is not the default
+  `infer_type`.
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.
