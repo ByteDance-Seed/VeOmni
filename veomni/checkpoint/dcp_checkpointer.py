@@ -1502,7 +1502,7 @@ def _apply_extra_parallel_dim(
                 tensor,
                 fsdp_submesh,
                 fsdp_shard_dim,
-                extra_parallel_only=getattr(parallel_state, "extra_parallel_only", False),
+                extra_parallel_only=key_match == "exact" or getattr(parallel_state, "extra_parallel_only", False),
             )
         elif action == "restore" and not versioned:
             tensor = restore_extra_parallel_dim(
