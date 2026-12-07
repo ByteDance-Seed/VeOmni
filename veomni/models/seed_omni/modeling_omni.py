@@ -54,7 +54,7 @@ from .modules.module_configuration_base import OmniModuleConfig
 
 
 if TYPE_CHECKING:
-    from .utils.hf_layout import HFSource
+    from .utils.graph_profiler import GraphProfiler
 
 
 logger = helper.create_logger(__name__)
@@ -312,6 +312,8 @@ class OmniModel(PreTrainedModel):
         read from each module's own :class:`OmniModuleConfig` during
         construction without relying on the process-global ops config.
         """
+        from .utils.modules import load_omni_module
+
         modules: dict[str, PretrainedOmniModule] = {}
         for name in config.module_names:
             entry = config._module_entries[name]
@@ -322,69 +324,25 @@ class OmniModel(PreTrainedModel):
             # TODO: make it per module kwargs
             module_kwargs = dict(kwargs)
 
-            if load_weights and config._hf_source is not None:
-                if os.path.normpath(module_path) != os.path.normpath(os.path.join(str(checkpoint_root), name)):
+            if load_weights:
+                if config._hf_source is not None and os.path.normpath(module_path) != os.path.normpath(
+                    os.path.join(str(checkpoint_root), name)
+                ):
                     raise ValueError(
                         f"Module {name!r} reads from {module_path!r}, but {checkpoint_root} is a view of the "
                         f"HuggingFace `{config._hf_source.model_type}` checkpoint every module loads from."
                     )
-                modules[name] = cls._load_module_from_hf_source(
-                    mod_cls, name, module_config, module_path, config._hf_source, module_kwargs
+                modules[name] = load_omni_module(
+                    mod_cls,
+                    name,
+                    module_config,
+                    module_path,
+                    hf_source=config._hf_source,
+                    **module_kwargs,
                 )
-            elif load_weights:
-                modules[name] = mod_cls.from_pretrained(module_path, config=module_config, **module_kwargs)
             else:
                 modules[name] = mod_cls._from_config(module_config, **cls._init_only_load_kwargs(module_kwargs))
         return modules
-
-    @staticmethod
-    def _load_module_from_hf_source(
-        mod_cls: type,
-        name: str,
-        module_config: OmniModuleConfig,
-        module_path: str,
-        source: HFSource,
-        load_kwargs: dict[str, Any],
-    ) -> PretrainedOmniModule:
-        """``from_pretrained`` for a module whose weights live in the upstream HF checkpoint.
-
-        Takes the same ``torch_dtype`` (or ``dtype``) / ``device_map`` /
-        ``max_memory`` / ``attn_implementation`` options; ``torch_dtype="auto"``
-        is the checkpoint's dtype, and ``device_map="auto"`` spreads the module
-        over the visible devices as HF does. Assets bind from the weight-free
-        view's subfolder.
-        """
-        from .modules.module_processing_base import bind_module_assets
-        from .utils.hf_layout import load_module_from_hf_source
-
-        load_kwargs = dict(load_kwargs)
-        device_map = load_kwargs.pop("device_map", None)
-        max_memory = load_kwargs.pop("max_memory", None)
-        torch_dtype = load_kwargs.pop("torch_dtype", None)
-        dtype = load_kwargs.pop("dtype", None)
-        torch_dtype = torch_dtype if torch_dtype is not None else dtype
-        attn_implementation = load_kwargs.pop("attn_implementation", None)
-        if load_kwargs:
-            raise ValueError(f"Loading from a HuggingFace checkpoint does not take {sorted(load_kwargs)}.")
-        if torch_dtype == "auto":
-            torch_dtype = getattr(module_config, "dtype", None)
-            if torch_dtype is None:
-                hf_config = source.layout.read_hf_config(source.path)
-                torch_dtype = getattr(hf_config, "dtype", None) or getattr(hf_config, "torch_dtype", None)
-        if isinstance(torch_dtype, str):
-            torch_dtype = getattr(torch, torch_dtype)
-        module = load_module_from_hf_source(
-            mod_cls,
-            module_config,
-            source,
-            name,
-            device_map=device_map,
-            max_memory=max_memory,
-            torch_dtype=torch_dtype,
-            attn_implementation=attn_implementation,
-        )
-        bind_module_assets(module, checkpoint_path=module_path)
-        return module
 
     def _save_module_subdirectory(
         self,
@@ -646,8 +604,14 @@ class OmniModel(PreTrainedModel):
             return normalized
         return None
 
-    def _collect_generated(self, payload: dict[str, Any]) -> None:
-        """Drain ``payload["generated"]`` into :attr:`_generated` (one-shot).
+    def _collect_generated(
+        self,
+        payload: dict[str, Any],
+        profiler: GraphProfiler | None = None,
+        *,
+        label: str = "generated",
+    ) -> None:
+        """Drain ``payload["generated"]`` into :attr:`_generated` (one-shot), optionally tracing it.
 
         ``payload`` is the FSM ``ctx`` after a node ran, or whatever a module's
         ``finalize`` returned — both carry an artefact under the same key.
@@ -655,6 +619,8 @@ class OmniModel(PreTrainedModel):
         normalized = self._normalize_generated(payload.pop("generated", None))
         if normalized is not None:
             self._generated.append(normalized)
+            if profiler is not None:
+                profiler.record(f"{label}:{normalized['type']}")
 
     def _run_generation_node(
         self,
@@ -702,8 +668,11 @@ class OmniModel(PreTrainedModel):
         self,
         request: dict[str, Any],
         generation_kwargs: dict[str, Any] | None = None,
+        *,
+        node_runner: Callable[[NodeDef, dict[str, Any], str, dict[str, Any]], None] | None = None,
+        profiler: GraphProfiler | None = None,
     ) -> list[dict[str, Any]]:
-        """Run inference using the FSM (eager path).
+        """Run inference using the FSM.
 
         Parameters
         ----------
@@ -715,6 +684,14 @@ class OmniModel(PreTrainedModel):
             Per-request knobs merged on top of :attr:`~OmniConfig.generation_kwargs`
             defaults (request keys win). Forwarded to every module's FSM step.
             The framework only reads ``max_new_tokens`` (default 2048).
+        node_runner:
+            Optional ``(node, ctx, state_name, generation_kwargs) -> None``
+            override used by :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
+            to execute each node through wrapped modules and scoped
+            ``ParallelState`` (mirroring :meth:`forward`'s ``node_runner``).
+        profiler:
+            Optional :class:`GraphProfiler` for recording transitions and
+            generated artefacts.
 
         Returns
         -------
@@ -734,24 +711,37 @@ class OmniModel(PreTrainedModel):
         # Inference must not record a graph. A denoiser that writes each step's
         # sample back into the next forward would otherwise retain every step.
         with torch.no_grad():
-            return self._generate_fsm(ctx, generation_kwargs)
+            return self._generate_fsm(ctx, generation_kwargs, node_runner=node_runner, profiler=profiler)
 
-    def _generate_fsm(self, ctx: dict[str, Any], generation_kwargs: dict[str, Any]) -> list[dict[str, Any]]:
+    def _generate_fsm(
+        self,
+        ctx: dict[str, Any],
+        generation_kwargs: dict[str, Any],
+        *,
+        node_runner: Callable[[NodeDef, dict[str, Any], str, dict[str, Any]], None] | None = None,
+        profiler: GraphProfiler | None = None,
+    ) -> list[dict[str, Any]]:
         max_new_tokens = generation_kwargs.get("max_new_tokens", 2048)
         max_steps = max_new_tokens
         total_steps = 0
         while not self.generation_graph.is_done() and total_steps < max_steps:
             self._emit_progress(total_steps)
+            state_name = self.generation_graph.current_state_name
             emitted_before = len(self._generated)
             for node in self.generation_graph.iter_nodes(ctx):
-                module = getattr(self, node.module)
-                self._run_generation_node(module, node, ctx, generation_kwargs)
+                if node_runner is not None:
+                    node_runner(node, ctx, state_name, generation_kwargs)
+                else:
+                    module = getattr(self, node.module)
+                    self._run_generation_node(module, node, ctx, generation_kwargs)
                 # Per node, not per body pass: ``ctx`` is one shared dict, so a
                 # second node emitting ``generated`` overwrites the first's
                 # artefact before a pass-level drain could see it.
-                self._collect_generated(ctx)
+                self._collect_generated(ctx, profiler, label="generated")
             total_steps += 1
-            self.generation_graph.maybe_transition(ctx)
+            fired = self.generation_graph.maybe_transition(ctx)
+            if fired is not None and profiler is not None:
+                profiler.record(f"transition: {fired.from_state} -> {fired.to_state} [{fired.condition}]")
             if total_steps == 1 and len(self._generated) == emitted_before:
                 # Pass 1 emitted nothing: it was prompt prefill, so it must not
                 # consume the token budget.
@@ -764,10 +754,10 @@ class OmniModel(PreTrainedModel):
         # span mid-flight (often mid-image tokens, which cannot be finalized),
         # so this is a best-effort salvage, typically text-only.
         if not self.generation_graph.is_done():
-            for _, module in self.named_omni_modules():
+            for name, module in self.named_omni_modules():
                 self._run_module_finalize(module, ctx)
                 # Drained per module for the same reason as the node loop above.
-                self._collect_generated(ctx)
+                self._collect_generated(ctx, profiler, label=f"finalize:{name} | generated")
 
         return list(self._generated)
 

@@ -12,27 +12,83 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""VeOmni composite runtime config — the accelerated counterpart of ``OmniConfig``.
+"""VeOmni runtime argument dataclasses for composed SeedOmni models and modules.
+
+:class:`OmniModuleRuntimeArguments` is one module's slice of a composed Omni model
+(the inherited :class:`~veomni.arguments.arguments_types.ModelArguments` fields plus
+its one-way projection onto an HF :class:`OmniModuleConfig` descriptor).
 
 :class:`OmniModelRuntimeArguments` is one composed Omni model: the inherited
-:class:`~veomni.arguments.arguments_types.ModelArguments` fields (which double as
-the defaults each module is merged over) plus the modules it decomposes into
-and every training / generation graph scenario.
+``ModelArguments`` defaults plus the per-module slices it decomposes into and
+every training / generation graph scenario.
 
-It does **not** inherit :class:`~veomni.models.seed_omni.configuration_omni.OmniConfig`:
-that is the HuggingFace checkpoint shape. This dataclass is the launcher/runtime
-view; :meth:`to_hf_config` is the one-way projection.
-
-It is re-exported from :mod:`veomni.arguments.omni_arguments_types`. YAML resolution (``build_omni_model_runtime_args``, ``build_omni_module_runtime_args``)
-stays in ``arguments/`` to avoid an arguments ↔ accelerated import cycle.
+Neither inherits :class:`~veomni.models.seed_omni.configuration_omni.OmniConfig`
+or :class:`~veomni.models.seed_omni.modules.module_configuration_base.OmniModuleConfig`:
+those are HuggingFace checkpoint shapes; these dataclasses are the launcher /
+runtime view, and :meth:`to_hf_config` is the one-way projection.
 """
 
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .....arguments.arguments_types import ModelArguments
-from ..omni_module.omni_module_config import OmniModuleRuntimeArguments
+from .arguments_types import ModelArguments
+
+
+LAUNCHER_CONFIG_KEYS = frozenset({"modules", "train_graph", "train_type", "infer_graph", "infer_type"})
+
+
+def hf_module_model_config(model_config: Optional[dict]) -> dict:
+    """Drop launcher layout keys before merging or exporting per-module ``model_config``."""
+    if not model_config:
+        return {}
+    return {key: value for key, value in model_config.items() if key not in LAUNCHER_CONFIG_KEYS}
+
+
+@dataclass
+class OmniModuleRuntimeArguments(ModelArguments):
+    """Per-module runtime — one module's slice of a composed Omni model.
+
+    ``ModelArguments`` already is a complete training unit: the model
+    fields plus this module's own ``accelerator`` and ``optimizer``, with
+    ``model_path`` localized and ``fqn_to_index_mapping`` parsed lazily and cached
+    per index path (several modules routinely share one checkpoint). All this adds
+    is the projection onto an HF module descriptor.
+    """
+
+    def to_hf_config(self) -> dict:
+        """Project onto this module's ``OmniConfig._module_entries`` entry.
+
+        The module's name is the key that entry is filed under, so it is not
+        repeated inside it.
+
+        ``model_path`` is carried through explicitly: by the time this runs,
+        ``build_omni_module_runtime_args`` / ``_resolve_model_path`` has already
+        resolved it to an absolute path — usually ``<checkpoint_root>/<name>``,
+        but a launcher YAML module override may point it at a wholly different
+        checkpoint (e.g. Qwen3 visual-instruction-tuning composing
+        ``qwen3_llm``/``qwen3_text_encoder`` from one HF model with
+        ``qwen3vl_vision`` from another). Dropping it and re-deriving
+        ``checkpoint_root/name`` downstream (as
+        :meth:`~veomni.models.seed_omni.modules.module_configuration_base.OmniModuleConfig.resolve_path`
+        does for an entry without one) would silently resolve to the wrong path
+        for that module.
+
+        Kernels are projected too, so a checkpoint remembers what each module
+        was trained with: ``build_omni_module_runtime_args`` layers the entry under
+        the launcher's per-module YAML, and a bare ``OmniModel.from_pretrained``
+        applies it to the module config.
+        """
+        entry: dict = {}
+        if self.model_path:
+            entry["model_path"] = self.model_path
+        if self.ops_implementation is not None:
+            entry["ops_implementation"] = self.ops_implementation.to_dict()
+        if model_config := hf_module_model_config(self.model_config):
+            entry["model_config"] = deepcopy(model_config)
+        if self.processor_config:
+            entry["processor_config"] = deepcopy(self.processor_config)
+        return entry
 
 
 @dataclass
@@ -92,7 +148,7 @@ class OmniModelRuntimeArguments(ModelArguments):
 
     @property
     def training_graph(self) -> list[dict]:
-        from ...configuration_omni import select_graph
+        from ..models.seed_omni.configuration_omni import select_graph
 
         graph = select_graph(
             self.training_graphs,
@@ -104,7 +160,7 @@ class OmniModelRuntimeArguments(ModelArguments):
 
     @property
     def generation_graph(self) -> dict:
-        from ...configuration_omni import select_graph
+        from ..models.seed_omni.configuration_omni import select_graph
 
         return select_graph(
             self.generation_graphs,
@@ -128,7 +184,7 @@ class OmniModelRuntimeArguments(ModelArguments):
         so handing over only the active graph would lose every other scenario a
         launcher declared.
         """
-        from ...configuration_omni import OmniConfig
+        from ..models.seed_omni.configuration_omni import OmniConfig
 
         module_entries = {name: mod.to_hf_config() for name, mod in self.modules.items()}
         return OmniConfig.from_dict(
@@ -143,4 +199,9 @@ class OmniModelRuntimeArguments(ModelArguments):
         )
 
 
-__all__ = ["OmniModelRuntimeArguments"]
+__all__ = [
+    "LAUNCHER_CONFIG_KEYS",
+    "OmniModelRuntimeArguments",
+    "OmniModuleRuntimeArguments",
+    "hf_module_model_config",
+]

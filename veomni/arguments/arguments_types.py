@@ -736,7 +736,7 @@ class FSDPConfig:
         metadata={
             "help": (
                 "Data parallel mode. 'eager' skips every wrapper for the single-process "
-                "inference path an omni module takes via ModuleRuntime._init_eager_inference."
+                "inference path an omni module takes via OmniModuleRuntime._init_eager_inference."
             )
         },
     )

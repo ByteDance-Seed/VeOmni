@@ -1243,7 +1243,7 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
 
     from veomni.distributed.parallel_state import clear_parallel_state
     from veomni.distributed.utils import sort_fqn_by_submodule_first
-    from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
+    from veomni.models.seed_omni.utils.dispatch import call_graph_endpoint
     from veomni.utils.device import (
         IS_CUDA_AVAILABLE,
         IS_NPU_AVAILABLE,

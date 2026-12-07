@@ -733,7 +733,7 @@ recompute`.
 #### The runtime recompute context
 
 A model whose blocks run under their own parallel state (SeedOmni
-`ModuleRuntime`) needs that state current in the replayed forward too, and the
+`OmniModuleRuntime`) needs that state current in the replayed forward too, and the
 recompute runs in backward, outside the `module_context` the forward was wrapped
 in. The runtime hook `VeOmniModelRuntime._recompute_context()` supplies it: the
 base returns `None` (torch's default context), while SeedOmni returns

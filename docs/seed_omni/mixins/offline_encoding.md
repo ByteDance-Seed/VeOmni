@@ -7,7 +7,7 @@ it declares no method.
 
 - Mixin: [`OfflineEncodingMixin`](../../../veomni/models/seed_omni/mixins/offline_encoding_mixin.py#L20)
 - Run selector: [`train.training_task`](../../../veomni/arguments/omni_arguments_types.py#L702)
-- Meta build: [`ModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L216)
+- Meta build: [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L252)
 
 ## Why cache a module's encoder
 
@@ -131,23 +131,23 @@ This follows the DiT trainer's condition model: either the module is loaded in
 full, or it is built on meta.
 
 - **`offline_training`.**
-  [`ModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L216)
+  [`OmniModuleRuntime.reads_offline_cache`](../../../veomni/models/seed_omni/omni_module_runtime.py#L252)
   is true when the module's class mixes in `OfflineEncodingMixin`. The class
   is resolved from the module config with `get_model_class`, because the init
   device has to be chosen before the module exists. Then
-  [`_build_model`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L318)
+  [`_build_model`](../../../veomni/models/seed_omni/omni_module_runtime.py#L344)
   passes `init_device="meta"`, and the
-  [training build stops](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L160)
+  [training build stops](../../../veomni/models/seed_omni/omni_module_runtime.py#L196)
   right after `requires_grad_(False)`: no parallel wrap, no weight load, no
   optimizer, no checkpoint manager. The offline-training method therefore must
   read only the config, never a parameter or buffer: parameters are meta
   tensors, and buffers keep the values the constructor gave them, not the
   checkpoint's. Under `fsdp_scope: model`,
-  [`_parallelize_composed_model`](../../../veomni/models/seed_omni/accelerated/omni_model/omni_model_runtime.py#L241)
+  [`_parallelize_composed_model`](../../../veomni/models/seed_omni/omni_model_runtime.py#L269)
   detaches cache readers before the composed wrap so they stay on meta and are
   not materialised with the rest.
 - **`offline_embedding`.** Every module, cached or not, is built and
-  [frozen](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L171),
+  [frozen](../../../veomni/models/seed_omni/omni_module_runtime.py#L207),
   then loaded and wrapped like any other: the run trains nothing, so no module
   gets an optimizer or a checkpoint manager, and
   [`OmniTrainer`](../../../veomni/trainer/omni/omni_trainer.py#L276) allows the
@@ -222,7 +222,7 @@ class XxxModel(TrainingModuleMixin, BaseMixin, XxxOfflineMixin, PretrainedOmniMo
 
 The HF modeling class always builds every sub-network; it holds no VeOmni run
 logic, because which method runs is decided by the graph YAML, and whether
-weights are loaded by `ModuleRuntime`.
+weights are loaded by `OmniModuleRuntime`.
 
 ## The functions
 
@@ -230,8 +230,8 @@ weights are loaded by `ModuleRuntime`.
 
 | Function | Module's job | Called by | Effect |
 |----------|--------------|-----------|--------|
-| The offline-embedding method, e.g. `offline_encode(**kwargs) -> dict` | **Must implement** on the sibling `*OfflineMixin`, under any name. Turn tensor inputs into deterministic cache tensors. | The `offline_embedding` graph node naming it, through [`execute_train_node`](../../../veomni/models/seed_omni/accelerated/utils/executor.py#L27) | Produces the cache artifacts. |
-| The offline-training method, e.g. `online_process(**kwargs) -> dict` | **Must implement** on the sibling `*OfflineMixin`, under any name, without touching weights. Turn cache tensors back into the tensors training needs. | The `offline_training` graph node naming it, through [`execute_train_node`](../../../veomni/models/seed_omni/accelerated/utils/executor.py#L27) | Materializes runtime tensors from the cache. |
+| The offline-embedding method, e.g. `offline_encode(**kwargs) -> dict` | **Must implement** on the sibling `*OfflineMixin`, under any name. Turn tensor inputs into deterministic cache tensors. | The `offline_embedding` graph node naming it, through [`execute_train_node`](../../../veomni/models/seed_omni/utils/executor.py#L38) | Produces the cache artifacts. |
+| The offline-training method, e.g. `online_process(**kwargs) -> dict` | **Must implement** on the sibling `*OfflineMixin`, under any name, without touching weights. Turn cache tensors back into the tensors training needs. | The `offline_training` graph node naming it, through [`execute_train_node`](../../../veomni/models/seed_omni/utils/executor.py#L38) | Materializes runtime tensors from the cache. |
 | `@pre_forward` / `@post_forward` for both methods | **Must write** on the module. Translate between the graph's conversation payload and the method's tensors. The mixin defines none. | [`TrainingModuleMixin.pre_forward`](../../../veomni/models/seed_omni/mixins/training_module_mixin.py#L59) / [`post_forward`](../../../veomni/models/seed_omni/mixins/training_module_mixin.py#L66) | The endpoint receives tensors and the graph receives the hook's output. |
 
 ### What each hook does
@@ -293,7 +293,7 @@ The pieces that complete this workflow are in place:
 runs the encoding run, and
 [`SeedOmniOfflineCacheWriter.save_conversation_list`](../../../veomni/models/seed_omni/utils/offline_cache.py#L181)
 persists each conversation of the `conversation_list` that
-[`OmniModel.forward`](../../../veomni/models/seed_omni/modeling_omni.py#L516)
+[`OmniModel.forward`](../../../veomni/models/seed_omni/modeling_omni.py#L482)
 returns. The training graph must only mutate `ConversationItem` fields in
 place (for example `value` and `meta`); it must not replace the list, append
 items, or drop items. Structural changes belong in the processor / collator
@@ -307,7 +307,7 @@ given. Two rules follow:
   passed in. Under `fsdp_scope: model` the root wrap already hands the graph
   copies.
 - The offline-embedding node must put its edits where the batch sees them. The
-  [`pre_forward` / `post_forward` hooks](../../../veomni/models/seed_omni/accelerated/utils/executor.py#L61)
+  [`pre_forward` / `post_forward` hooks](../../../veomni/models/seed_omni/utils/executor.py#L68)
   run on the batch itself, outside the module's wrap, so edits made there land.
   The method body gets its kwargs after the module wrap's cast, so in-place
   edits there are lost unless it returns `conversation_list`.
@@ -328,13 +328,13 @@ generation graph names, e.g. an encoding run loads only the encoder. So
 checks it against the loaded modules
 ([`GenerationGraph.validate_modules`](../../../veomni/models/seed_omni/graphs/generation_graph.py#L312))
 at the start of
-[`OmniModel.generate`](../../../veomni/models/seed_omni/modeling_omni.py#L630).
+[`OmniModel.generate`](../../../veomni/models/seed_omni/modeling_omni.py#L667).
 A missing module or method still fails before the first request runs.
 
 ## Current scope
 
 - **Cached modules are not checkpointed.** They are frozen in both cache tasks,
-  and [fully frozen modules have no checkpoint manager](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py#L634),
+  and [fully frozen modules have no checkpoint manager](../../../veomni/models/seed_omni/omni_module_runtime.py#L673),
   so a checkpoint never holds a meta module.
 - **Every cacheable module is read from the cache.** `offline_training` builds
   every module that mixes in `OfflineEncodingMixin` on meta; one run cannot
