@@ -85,7 +85,7 @@ the learning rate before training both towers.
 
 ## 3. Data
 
-`data.source_name: cosmos3_sft_jsonl` reads the open-source SFT JSONL dump, one
+`data.source_name: cosmos3_t2v` reads the open-source SFT JSONL dump, one
 row per clip:
 
 | Field | Meaning |
@@ -100,6 +100,8 @@ row per clip:
 ```
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
+
+`data.source_name: cosmos3_libero_lerobot_v3` reads one LIBERO LeRobot v3 episode. The row becomes the task text, one 17-frame clip (third-person on the left, wrist on the right), and a `[16, 64]` action. A relative mp4 path is joined to `data.train_path`.
 
 Where each step of the data pipeline happens:
 

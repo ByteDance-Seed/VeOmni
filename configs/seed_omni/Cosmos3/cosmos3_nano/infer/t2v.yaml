@@ -48,7 +48,7 @@ data:
   train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
   datasets_type: mapping
   data_type: seedomni
-  source_name: cosmos3_sft_jsonl
+  source_name: cosmos3_t2v
 
 train:
   training_task: online_training

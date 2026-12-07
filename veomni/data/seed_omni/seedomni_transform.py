@@ -80,9 +80,21 @@ import json
 import pickle
 from typing import Any, List
 
+import torch
+import torch.nn.functional as F
+
 from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
+from .preprocess.cosmos3_libero_lerobot_v3 import (
+    _CAMERA_KEY,
+    _POLICY_IMAGE_SIZE,
+    _POLICY_VIDEO_FRAMES,
+    _THIRD_PERSON_CAMERA,
+    _VIDEO_END_KEY,
+    _VIDEO_START_KEY,
+    _WRIST_CAMERA,
+)
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 
@@ -164,8 +176,10 @@ def _build_conversation_list(
                     )
                 meta.update(media_meta)
                 consumed[type_] += 1
-            elif type_ == "text":
-                assert value is not None, "text value must not be None"
+            elif type_ in ("text", "action"):
+                # Action is computed by the preprocessor. It is not a file the
+                # fetchers decode.
+                assert value is not None, f"{type_} value must not be None"
             else:
                 raise ValueError(f"modality type {type_!r} is not yet handled")
             out.append(ConversationItem(type=type_, value=value, role=role, meta=meta))
@@ -177,6 +191,70 @@ def _build_conversation_list(
                 f"paired by position with the {type_} turns, so an unequal count would misattach them."
             )
     return out
+
+
+def _concat_libero_policy_views(
+    items: list[ConversationItem], *, image_size: int = _POLICY_IMAGE_SIZE
+) -> list[ConversationItem]:
+    """Replace the two camera clips with one ``[T, 3, size, 2*size]`` clip.
+
+    Item order comes out text, video, action. The left half is the third-person
+    view even when the shard listed the wrist first.
+    """
+    from .utils.video import VideoInputs
+
+    text = [item for item in items if item.type == "text"]
+    videos = [item for item in items if item.type == "video"]
+    actions = [item for item in items if item.type == "action"]
+    if len(text) != 1 or len(videos) != 2 or len(actions) != 1:
+        raise ValueError(
+            "LIBERO policy sample needs one text, two video clips, and one action, "
+            f"got {len(text)} text, {len(videos)} video, {len(actions)} action."
+        )
+    by_camera = {str(item.meta.get(_CAMERA_KEY)): item for item in videos}
+    missing = [name for name in (_THIRD_PERSON_CAMERA, _WRIST_CAMERA) if name not in by_camera]
+    if missing:
+        raise ValueError(f"LIBERO policy clips are missing camera(s) {missing}.")
+    left = _square_view(by_camera[_THIRD_PERSON_CAMERA], image_size)
+    right = _square_view(by_camera[_WRIST_CAMERA], image_size)
+    if tuple(left.shape) != tuple(right.shape):
+        raise ValueError(f"LIBERO policy cameras decoded to {tuple(left.shape)} and {tuple(right.shape)}.")
+    combined = torch.cat([left, right], dim=-1)
+    source = by_camera[_THIRD_PERSON_CAMERA]
+    meta = {
+        key: value for key, value in source.meta.items() if key not in {_CAMERA_KEY, _VIDEO_START_KEY, _VIDEO_END_KEY}
+    }
+    video = ConversationItem(
+        type="video",
+        value=VideoInputs(video=combined, audio=None),
+        role=source.role,
+        meta=meta,
+    )
+    return [text[0], video, actions[0]]
+
+
+def _square_view(item: ConversationItem, image_size: int) -> torch.Tensor:
+    from .utils.video import VideoInputs
+
+    value = item.value
+    frames = value.video if isinstance(value, VideoInputs) else value
+    if not torch.is_tensor(frames) or frames.ndim != 4:
+        raise ValueError(f"LIBERO policy clip {item.meta.get(_CAMERA_KEY)!r} has no (T, C, H, W) frames.")
+    if int(frames.shape[0]) != _POLICY_VIDEO_FRAMES:
+        raise ValueError(
+            f"LIBERO policy clip {item.meta.get(_CAMERA_KEY)!r} has {int(frames.shape[0])} frames, "
+            f"the window is {_POLICY_VIDEO_FRAMES}."
+        )
+    if int(frames.shape[-2]) == image_size and int(frames.shape[-1]) == image_size:
+        return frames
+    flat = frames.reshape(-1, int(frames.shape[1]), int(frames.shape[-2]), int(frames.shape[-1])).float()
+    resized = F.interpolate(flat, size=(image_size, image_size), mode="bilinear", align_corners=False)
+    return (
+        resized.round()
+        .clamp(0, 255)
+        .to(torch.uint8)
+        .reshape(_POLICY_VIDEO_FRAMES, int(frames.shape[1]), image_size, image_size)
+    )
 
 
 @DATA_TRANSFORM_REGISTRY.register("seedomni")
@@ -245,6 +323,8 @@ def process_seedomni_example(
     media = fetch_media(media_refs, f"process_seedomni_example: preprocessor for source {source!r}", kwargs)
 
     conversation_list = _build_conversation_list(constructed, media)
+    if source == "cosmos3_libero_lerobot_v3":
+        conversation_list = _concat_libero_policy_views(conversation_list)
     if processor is not None:
         return [processor.preprocess(conversation_list)]
     return [{"conversation_list": conversation_list}]

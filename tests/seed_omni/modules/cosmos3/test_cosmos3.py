@@ -632,19 +632,19 @@ def test_vae_preprocessor_needs_every_source_frame():
         preprocessor.preprocess_conversations([[_clip_item(11, 64, 64, stride=6)]])
 
 
-def test_sft_jsonl_preprocess():
-    from veomni.data.seed_omni.preprocess import cosmos3_sft_jsonl_preprocess
+def test_t2v_preprocess():
+    from veomni.data.seed_omni.preprocess import cosmos3_t2v_preprocess
 
     row = {"vision_path": "videos/a.mp4", "t2w_windows": [{"caption_json": {"subjects": ["a bridge"]}}]}
-    constructed, media = cosmos3_sft_jsonl_preprocess(row, row, data_dir="/data")
+    constructed, media = cosmos3_t2v_preprocess(row, row, data_dir="/data")
     assert constructed == [["user", ("text", '{"subjects": ["a bridge"]}')], ["assistant", ("video", None)]]
     assert media == {"video": [os.path.join("/data", "videos/a.mp4")]}
 
     dense = {"vision_path": "/abs/a.mp4", "t2w_windows": [{"caption": "a bridge"}]}
-    constructed, media = cosmos3_sft_jsonl_preprocess(dense, dense, data_dir="/data")
+    constructed, media = cosmos3_t2v_preprocess(dense, dense, data_dir="/data")
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["/abs/a.mp4"]}
-    assert cosmos3_sft_jsonl_preprocess(row, row, cfg_dropout_rate=1.0)[0][0][1] == ("text", "")
-    assert cosmos3_sft_jsonl_preprocess(row, row, cfg_dropout_rate=0.0)[0][0][1][1] != ""
+    assert cosmos3_t2v_preprocess(row, row, cfg_dropout_rate=1.0)[0][0][1] == ("text", "")
+    assert cosmos3_t2v_preprocess(row, row, cfg_dropout_rate=0.0)[0][0][1][1] != ""
 
     # A blank structured caption falls back to the dense ones; a URI is not joined to data_dir.
     blank = {
@@ -652,7 +652,7 @@ def test_sft_jsonl_preprocess():
         "t2w_windows": [{"caption_json": " ", "caption": " "}],
         "caption": "a bridge",
     }
-    constructed, media = cosmos3_sft_jsonl_preprocess(blank, blank, data_dir="/data")
+    constructed, media = cosmos3_t2v_preprocess(blank, blank, data_dir="/data")
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["https://host/a.mp4"]}
 
 
@@ -747,14 +747,14 @@ def test_only_the_mot_recomputes(name):
 
 def test_cfg_dropout_is_a_function_of_the_seed_and_the_row():
     """The same rows drop in every worker, process and resume; the rate holds over many rows."""
-    from veomni.data.seed_omni.preprocess import cosmos3_sft_jsonl_preprocess
+    from veomni.data.seed_omni.preprocess import cosmos3_t2v_preprocess
 
     def dropped(seed):
         rows = [
             {"vision_path": f"v/{index}.mp4", "t2w_windows": [{"caption": f"clip {index}"}]} for index in range(2000)
         ]
         return [
-            cosmos3_sft_jsonl_preprocess(row, row, cfg_dropout_rate=0.1, cfg_dropout_seed=seed)[0][0][1][1] == ""
+            cosmos3_t2v_preprocess(row, row, cfg_dropout_rate=0.1, cfg_dropout_seed=seed)[0][0][1][1] == ""
             for row in rows
         ]
 

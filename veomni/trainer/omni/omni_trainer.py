@@ -303,6 +303,7 @@ class OmniTrainer:
         self.data_transform = build_data_transform(
             args.data.data_type,
             processor=processor,
+            train_path=args.data.train_path,
             **args.data.mm_configs,
         )
 
