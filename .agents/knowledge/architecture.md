@@ -247,8 +247,8 @@ after dictionary changes; runtime caches are excluded from exports. Child defaul
 resets use `null` markers in saved ops diffs to block parent inheritance on reload.
 
 Modeling passes `config.ops_config.<field>` directly to `VeomniOp`. The attention
-`eager` row uses model-local eager math when present and otherwise forwards to
-`veomni_sdpa`. On NPU, unweighted RMSNorm supports only `eager`; explicit
+`eager` row forwards to `veomni_eager`
+(`veomni/ops/kernels/attention/standard/eager.py`). On NPU, unweighted RMSNorm supports only `eager`; explicit
 `torch_npu`/`npu` is rejected rather than remapped across variants.
 
 MiniMax M3 sparse layers call two packed operators in sequence.
@@ -279,6 +279,14 @@ Single-sample Ulysses padding stays inside the DiT forward. Packed batches retur
 ordinary sample-mean scalar losses and per-sample prediction lists, without a
 Trainer packing API; samples may differ in target geometry. See
 `docs/examples/minimax_h3.md` for the model-specific support limits.
+
+MiniMax H3-Image uses the same model-owned fixed-microbatch contract for T2I
+and editing. Its image layout packs independent DiT/refiner attention segments,
+offsets timestep indices, and retains each sample's selected PDD head. The loss
+is the mean of weighted target-only sample losses; reference rows are excluded.
+Online encoders remain sample-local, while offline caches may mix target
+geometries. Image Ulysses SP and dynamic token-budget scheduling remain unsupported.
+See `docs/examples/minimax_h3_image.md`.
 
 ## Parallelization Flow
 

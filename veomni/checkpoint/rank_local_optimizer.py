@@ -32,7 +32,9 @@ def rank_scalar_key(rank: int) -> str:
 
 
 def _is_small_optimizer_value(key: str) -> bool:
-    return key.startswith("param_groups.") or (key.startswith("state.") and key.endswith(".step"))
+    return key.startswith("param_groups.") or (
+        key.startswith("state.") and key.rsplit(".", 1)[-1] in {"step", "factored", "RMS"}
+    )
 
 
 def _decode_scalar_payload(payload) -> dict:

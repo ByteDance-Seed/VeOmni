@@ -54,7 +54,7 @@ model:
 
 FSDP and optimizer selection are independent:
 
-- `fsdp_mode: hyper_fsdp2` supports AdamW (`adamw`), VeOmni Muon (`muon`), and Hyper Muon (`hyper_muon`), but not `anyprecision_adamw`.
+- `fsdp_mode: hyper_fsdp2` supports AdamW (`adamw`), VeOmni Muon (`muon`), and Hyper Muon (`hyper_muon`), but not `anyprecision_adamw` or `adafactor`.
 - `optimizer.type: hyper_muon` works with either Torch FSDP2 or Hyper FSDP.
 
 `comm_fusion_vit` controls visual-tower communication fusion. The default `null`

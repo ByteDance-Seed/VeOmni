@@ -39,11 +39,11 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, from_parameter, runne
 from tests.tools.launch_utils import spawn_with_rendezvous
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.qwen3.text_encoder.accelerated import Qwen3TextEncoderAccelerated
+from veomni.models.seed_omni.modules.qwen3.text_encoder.modeling import Qwen3TextEncoder
 from veomni.models.seed_omni.modules.qwen3.text_encoder.processing import Qwen3TextEncoderPreprocessor
 from veomni.models.seed_omni.modules.qwen3vl.vision.processing import Qwen3VLVisionPreprocessor
 from veomni.models.seed_omni.processing_omni import OmniProcessor
@@ -228,7 +228,7 @@ def _build_modules(*, device: torch.device, dtype: torch.dtype) -> dict[str, tor
     torch.manual_seed(2026)
     ops = make_eager_ops_config(attn_implementation="veomni_sdpa")
 
-    vision = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_vision"]()(
+    vision = OMNI_MODEL_REGISTRY["qwen3vl_vision"]()(
         OMNI_CONFIG_REGISTRY["qwen3vl_vision"]()(
             vision_config=dict(_VISION_CONFIG),
             out_hidden_size=HIDDEN,
@@ -237,7 +237,7 @@ def _build_modules(*, device: torch.device, dtype: torch.dtype) -> dict[str, tor
             ops_implementation=ops,
         )
     )
-    text_encoder = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_text_encoder"]()(
+    text_encoder = OMNI_MODEL_REGISTRY["qwen3_text_encoder"]()(
         OMNI_CONFIG_REGISTRY["qwen3_text_encoder"]()(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
@@ -248,7 +248,7 @@ def _build_modules(*, device: torch.device, dtype: torch.dtype) -> dict[str, tor
     )
     text_encoder._tokenizer = _SmallTokenizer()
     text_encoder._chat_template = _text_preprocessor()._chat_template
-    llm = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_llm"]()(
+    llm = OMNI_MODEL_REGISTRY["qwen3_llm"]()(
         OMNI_CONFIG_REGISTRY["qwen3_llm"]()(text_config=dict(_TEXT_CONFIG), ops_implementation=ops)
     )
     vision.freeze_model()
@@ -390,9 +390,7 @@ def test_a_composed_step_trains_only_what_the_overrides_selected():
     # The vision special-token rows are the only place the text encoder trains.
     table_grad = grads[("qwen3_text_encoder", "embed_tokens.weight")]
     touched = (table_grad.abs().sum(dim=1) > 0).nonzero().flatten().tolist()
-    expected_rows = sorted(
-        _VISION_SPECIAL_TOKENS[token] for token in Qwen3TextEncoderAccelerated._VISION_SPECIAL_TOKENS
-    )
+    expected_rows = sorted(_VISION_SPECIAL_TOKENS[token] for token in Qwen3TextEncoder._VISION_SPECIAL_TOKENS)
     assert touched == expected_rows, (touched, expected_rows)
 
 
@@ -843,10 +841,10 @@ def test_the_toy_recipe_converges():
 
 def test_image_mode_rejects_an_untied_head_and_unknown_vision_tokens():
     """The silent-failure modes are errors, not wrong training."""
-    TextEncoderAccelerated = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_text_encoder"]()
+    TextEncoder = OMNI_MODEL_REGISTRY["qwen3_text_encoder"]()
     TextEncoderConfig = OMNI_CONFIG_REGISTRY["qwen3_text_encoder"]()
 
-    untied = TextEncoderAccelerated(
+    untied = TextEncoder(
         TextEncoderConfig(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
@@ -864,7 +862,7 @@ def test_image_mode_rejects_an_untied_head_and_unknown_vision_tokens():
             """Simulate a tokenizer that has no id for the token at all."""
             return None
 
-    unknown = TextEncoderAccelerated(
+    unknown = TextEncoder(
         TextEncoderConfig(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
@@ -882,7 +880,7 @@ def test_image_mode_rejects_an_untied_head_and_unknown_vision_tokens():
             """Simulate a tokenizer that reports an unk id of ``-1``."""
             return -1
 
-    wrapping = TextEncoderAccelerated(
+    wrapping = TextEncoder(
         TextEncoderConfig(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
