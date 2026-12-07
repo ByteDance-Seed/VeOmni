@@ -3,6 +3,7 @@
 """Finite-mask QSA selection semantics for Qwen4-Exp NPU vs GPU generated modeling."""
 
 import importlib
+import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,7 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
         k_layernorm=torch.nn.Identity(),
         veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
         veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
+        qsa_indexer_implementation="eager",
     )
     positions = (torch.ones(1, 25, 2), torch.zeros(1, 25, 2))
     boundaries = torch.tensor([0, 9, 25], dtype=torch.int32)
@@ -89,6 +91,62 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
     assert (actual[0, 9] >= 0).sum() == 1  # The next packed example starts fresh.
 
 
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="CANN Lightning Indexer requires Ascend NPU and cann_ops_transformer",
+)
+def test_npu_ascendc_dispatch_matches_eager_selection():
+    """One indexer forward, both rows: the dispatch feeds each row its contract."""
+    modeling = _load_qwen4_exp_modeling()
+
+    torch.manual_seed(5)
+    device = "npu"
+    hidden = torch.randn(1, 30, 8, device=device, dtype=torch.bfloat16)
+    positions = (torch.ones(1, 30, 128, device=device), torch.zeros(1, 30, 128, device=device))
+    boundaries = torch.tensor([0, 9, 25, 30], dtype=torch.int32, device=device)
+    packed = [9, 16, 5]
+    indexer = SimpleNamespace(
+        index_kv_heads=1,
+        index_n_heads=2,
+        index_head_dim=128,
+        compress_ratio=4,
+        block_topk=2,
+        token_budget=8,
+        index_qk_proj=torch.nn.Linear(8, 3 * 128, bias=False).to(device=device, dtype=torch.bfloat16),
+        q_layernorm=torch.nn.Identity(),
+        k_layernorm=torch.nn.Identity(),
+        veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
+        veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
+        qsa_indexer_implementation="eager",
+    )
+
+    eager = modeling.Qwen4ExpTextQSAIndexer.forward(
+        indexer,
+        hidden,
+        positions,
+        attention_mask=None,
+        past_key_values=None,
+        cu_seq_lens_q=boundaries,
+        packed_seq_lens=packed,
+    )
+    indexer.veomni_qsa_indexer = resolve_op("qsa_indexer", "standard", "npu_ascendc").wrapper
+    indexer.qsa_indexer_implementation = "npu_ascendc"
+    ascendc = modeling.Qwen4ExpTextQSAIndexer.forward(
+        indexer,
+        hidden,
+        positions,
+        attention_mask=None,
+        past_key_values=None,
+        cu_seq_lens_q=boundaries,
+        packed_seq_lens=packed,
+    )
+
+    assert ascendc.dtype == torch.int32
+    assert ascendc.shape == eager.shape
+    # TopK does not specify the order of equal entries, so lanes compare as sets per row.
+    assert torch.equal(ascendc.sort(dim=-1).values, eager.sort(dim=-1).values)
+
+
 def _native_indexer_worker(rank, world_size, endpoint):
     """Compare the real NPU INT8 gather against a bool-gather oracle on packed shards."""
     from datetime import timedelta
@@ -121,6 +179,7 @@ def _native_indexer_worker(rank, world_size, endpoint):
             k_layernorm=torch.nn.Identity(),
             veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
             veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
+            qsa_indexer_implementation="eager",
         )
         gather = torch.Tensor.gather
         bool_calls = []

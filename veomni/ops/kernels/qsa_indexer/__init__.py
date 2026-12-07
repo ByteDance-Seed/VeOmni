@@ -15,13 +15,18 @@
 
 """Qwen4-Exp query-sparse block indexer.
 
-``qsa_indexer`` takes already-projected ReLU block scores and a visibility
-mask, and returns the compact top-k block ids. Projections, RoPE, packed
-metadata, and the compressed-row gather stay in the model.
+``qsa_indexer`` selects the top-k visible compressed blocks per query;
+projections, RoPE, packed metadata, and the compressed-row gather stay in
+the model. ``eager`` takes the already-projected ReLU block scores and a
+visibility mask and runs PyTorch topk. ``npu_ascendc`` fuses the score
+computation and the top-k into the CANN LightningIndexerV2 operator (Ascend
+NPU with ``cann_ops_transformer``).
 """
 
+from ...platform import NpuKernelRequirement
 from ...registry import register_op
 from .standard import eager as qsa_indexer_eager
+from .standard import npu_ascendc as qsa_indexer_npu_ascendc
 
 
 register_op(
@@ -30,4 +35,14 @@ register_op(
     "eager",
     description="PyTorch QSA block top-k with a finite visibility mask",
     wrapper=qsa_indexer_eager.wrapper,
+)
+
+register_op(
+    "qsa_indexer",
+    "standard",
+    "npu_ascendc",
+    description="Ascend CANN Lightning Indexer QSA block selection",
+    wrapper=qsa_indexer_npu_ascendc.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
 )
