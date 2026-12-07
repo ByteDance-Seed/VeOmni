@@ -1128,8 +1128,10 @@ class MoEEPBalanceConfig:
         self.max_replicas_per_rank = max_replicas
 
         accelerator = model.accelerator
-        if accelerator.ep_size <= 1:
-            raise ValueError("train.moe_ep_load_balance.enabled requires model.accelerator.ep_size > 1.")
+        names, sizes, placement_innermost = accelerator.resolved_extra_parallel
+        ep_index = names.index("ep")
+        if sizes[ep_index] <= 1:
+            raise ValueError("train.moe_ep_load_balance.enabled requires ep_size > 1 in the resolved EP topology.")
         if accelerator.fsdp_config.fsdp_mode != "fsdp2":
             raise ValueError(
                 "train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.fsdp_mode='fsdp2'."
@@ -1139,8 +1141,10 @@ class MoEEPBalanceConfig:
                 "train.moe_ep_load_balance.enabled requires resolved "
                 "model.accelerator.dp_replicate_size == 1; HSDP is unsupported."
             )
-        if accelerator.ep_outside:
-            raise ValueError("train.moe_ep_load_balance.enabled requires model.accelerator.ep_outside=False.")
+        if placement_innermost[ep_index]:
+            raise ValueError(
+                "train.moe_ep_load_balance.enabled requires ep_outside=False in the resolved EP topology."
+            )
         if accelerator.fsdp_config.offload:
             raise ValueError("train.moe_ep_load_balance.enabled requires model.accelerator.fsdp_config.offload=False.")
         if accelerator.offload_config.enable_activation:

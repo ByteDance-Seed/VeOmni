@@ -49,6 +49,7 @@ def _arguments(
     gradient_checkpointing_enable=False,
     moe_implementation=None,
     lora_config=None,
+    **extra_parallel,
 ):
     return VeOmniArguments(
         model=ModelArguments(
@@ -71,6 +72,7 @@ def _arguments(
                     enable_activation=activation_offload, enable_async_activation=async_activation_offload
                 ),
                 gradient_checkpointing=GradientCheckpointingConfig(enable=gradient_checkpointing_enable),
+                **extra_parallel,
             ),
         ),
         data=DataArguments(train_path="test-data"),
@@ -86,9 +88,14 @@ def _arguments(
 
 
 def test_moe_ep_load_balance_defaults_are_disabled():
-    args = _arguments()
+    args = VeOmniArguments(
+        model=ModelArguments(config_path="test-config"),
+        data=DataArguments(train_path="test-data"),
+    )
 
-    assert args.train.moe_ep_load_balance == MoEEPBalanceConfig(enabled=False, max_replicas_per_rank=1)
+    assert args.train.moe_ep_load_balance == MoEEPBalanceConfig(
+        enabled=False, max_replicas_per_rank=1, optimize_memory=False
+    )
 
 
 def test_memory_optimization_requires_enabled_replica_balancing():
@@ -197,6 +204,34 @@ def test_moe_ep_load_balance_normalizes_integer_like_replica_count():
 def test_moe_ep_load_balance_requires_expert_parallelism():
     with pytest.raises(ValueError, match="ep_size > 1"):
         _arguments(enabled=True, ep_size=1)
+
+
+def test_moe_ep_load_balance_accepts_explicit_ep_topology():
+    args = _arguments(
+        enabled=True,
+        ep_size=1,
+        ep_outside=True,
+        extra_parallel_names=["ep"],
+        extra_parallel_sizes=[2],
+        extra_parallel_placement_innermost=[False],
+    )
+    assert args.model.accelerator.resolved_extra_parallel == (["ep"], [2], [False])
+
+
+@pytest.mark.parametrize(
+    ("size", "placement", "message"),
+    [(1, False, "ep_size > 1"), (2, True, "ep_outside=False")],
+)
+def test_moe_ep_load_balance_rejects_unsupported_explicit_ep_topology(size, placement, message):
+    with pytest.raises(ValueError, match=message):
+        _arguments(
+            enabled=True,
+            ep_size=2,
+            ep_outside=False,
+            extra_parallel_names=["ep"],
+            extra_parallel_sizes=[size],
+            extra_parallel_placement_innermost=[placement],
+        )
 
 
 @pytest.mark.parametrize(
