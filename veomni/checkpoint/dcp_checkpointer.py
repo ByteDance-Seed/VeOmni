@@ -193,7 +193,7 @@ def _apply_extra_parallel_dim(
                 tensor,
                 fsdp_submesh,
                 fsdp_shard_dim,
-                extra_parallel_only=getattr(parallel_state, "extra_parallel_only", False),
+                extra_parallel_only=key_match == "exact" or getattr(parallel_state, "extra_parallel_only", False),
             )
         else:
             tensor = restore_extra_parallel_dim(
@@ -202,7 +202,7 @@ def _apply_extra_parallel_dim(
                 fsdp_submesh,
                 ep_shard_dim,
                 fsdp_shard_dim,
-                extra_parallel_only=getattr(parallel_state, "extra_parallel_only", False),
+                extra_parallel_only=key_match == "exact" or getattr(parallel_state, "extra_parallel_only", False),
             )
         state_dict[name] = tensor
 
