@@ -578,7 +578,7 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                             fused_linear_aux.entropy = torch.nn.functional.pad(fused_linear_aux.entropy, (0, pad))
                     if loss is None and log_probs is not None:
                         valid = shift_labels.reshape(-1) != IGNORE_INDEX
-                        flat_log_probs = fused_linear_aux.log_probs.reshape(-1)
+                        flat_log_probs = fused_linear_aux.log_probs.reshape(-1)[: valid.numel()]
                         if valid.any():
                             loss = -flat_log_probs[valid].sum() / valid.sum().clamp_min(1)
                         else:

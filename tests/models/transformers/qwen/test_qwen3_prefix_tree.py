@@ -163,6 +163,24 @@ def test_prefix_tree_restores_padded_output_length():
     assert output.logits.shape[1] == padded_input_ids.shape[1]
 
 
+def test_prefix_tree_padded_log_probs_keep_valid_loss_indexing():
+    model = _build_model()
+    input_ids, cu, position_ids = _packed_batch()
+    plan = build_prefix_tree_plan(input_ids, cu, position_ids=position_ids)
+    padded_input_ids = torch.nn.functional.pad(input_ids, (0, 2), value=0)
+    padded_labels = torch.nn.functional.pad(_packed_labels(input_ids, cu), (0, 2), value=-100)
+    output = model(
+        input_ids=padded_input_ids,
+        labels=padded_labels,
+        prefix_tree=plan,
+        return_log_probs=True,
+        use_cache=False,
+    )
+    assert output.fused_linear_aux.log_probs.shape[-1] == padded_input_ids.shape[-1]
+    assert output.loss.requires_grad
+    output.loss.backward()
+
+
 def test_prefix_tree_rejects_in_sequence_attention_mask():
     model = _build_model()
     input_ids, cu, position_ids = _packed_batch()
