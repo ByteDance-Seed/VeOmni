@@ -2620,7 +2620,9 @@ class TestStageDirValidation:
             patch("veomni.checkpoint.dcp_checkpointer.dist.get_rank", return_value=1),
             patch("veomni.checkpoint.dcp_checkpointer._checkpoint_optimizer_policy", return_value=(None, False)),
             patch("veomni.checkpoint.dcp_checkpointer._reject_unproven_extra_parallel_optimizer"),
-            patch("veomni.utils.dist_utils.any_rank_failed", side_effect=[False, True, True]),
+            patch("veomni.checkpoint.dcp_checkpointer.any_rank_failed", return_value=False),
+            # Both async-health and file-backed preflights succeed before marker removal.
+            patch("veomni.utils.dist_utils.any_rank_failed", side_effect=[False, False, True, True]),
             patch.object(DistributedCheckpointer, "_async_save_failed", False),
             patch.object(DistributedCheckpointer, "execute_save") as execute_save,
         ):
