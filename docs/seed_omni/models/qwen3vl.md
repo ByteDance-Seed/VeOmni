@@ -90,7 +90,7 @@ the export rewrites it from the trained embedding.)
 ## 2. Prepare data
 
 `data.yaml` lists a weighted multisource mix. Each `names` entry must match a
-preprocessor key in `veomni/data/seed_omni/preprocess.py`
+preprocessor key in `veomni/data/seed_omni/preprocess`
 (`SEED_OMNI_PREPROCESSOR_REGISTRY`); `sharegpt4v_cap_100k` maps each row to an
 `image` + `text` user turn plus an assistant caption, `llava_video` maps to a
 `video` + `text` turn (the video is decoded into a `VideoInputs` carrier), and
