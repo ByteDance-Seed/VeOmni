@@ -105,6 +105,7 @@ class OptimizerConfig:
 
     type: Literal[
         "adamw",
+        "adafactor",
         "anyprecision_adamw",
         "muon",
         "hyper_muon",
@@ -122,9 +123,10 @@ class OptimizerConfig:
             "help": (
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
                 "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
-                "in host buffers and streams them to the device in batches, lowering peak device "
-                "memory (type='adamw' only). This cannot be combined with selective ExtraParallel "
-                "CPU offload."
+                "in host buffers, lowering peak device memory (supported for type='adamw' and "
+                "type='muon': AdamW swaps its two moments in batches, and Muon streams its single "
+                "momentum buffer one parameter at a time while its AdamW leaf swaps in batches). "
+                "This cannot be combined with selective ExtraParallel CPU offload."
             )
         },
     )
@@ -190,8 +192,10 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
-                "used to size one streamed batch of optimizer states. It is recomputed every step; "
-                "a parameter whose states exceed it cannot be swapped in and step() raises."
+                "used to size one streamed batch of SwapAdamW optimizer states (for type='adamw', and for "
+                "the AdamW sibling leaf under type='muon'). It is recomputed every step; an AdamW parameter "
+                "whose states exceed it cannot be swapped in and step() raises. Muon's own momentum "
+                "streaming is not capped by this setting."
             )
         },
     )
@@ -345,6 +349,7 @@ class OptimizerConfig:
             self.betas = tuple(self.betas)
         supported_types = (
             "adamw",
+            "adafactor",
             "anyprecision_adamw",
             "muon",
             "hyper_muon",
@@ -363,10 +368,13 @@ class OptimizerConfig:
         if self.state_offload not in ("none", "cpu"):
             raise ValueError(f"model.optimizer.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
         if self.state_offload == "cpu":
-            if self.type == "adamw":
+            if self.type in ("adamw", "muon"):
                 # YAML resolves an exponent literal without a decimal point
                 # (``8e-1``) to a string, so coerce before the range check (same
                 # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
+                # ``muon`` reads the fraction for its AdamW leaf (embeddings,
+                # lm_head, norms); its own momentum streams one parameter at a
+                # time and needs no budget.
                 self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
                 if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
                     raise ValueError(
@@ -375,7 +383,8 @@ class OptimizerConfig:
                     )
             else:
                 raise ValueError(
-                    f"model.optimizer.state_offload='cpu' is only supported for type='adamw'; got type={self.type!r}."
+                    "model.optimizer.state_offload='cpu' is only supported for type='adamw' or "
+                    f"'muon'; got type={self.type!r}."
                 )
 
 
@@ -1670,6 +1679,7 @@ class OpsImplementationConfig:
             "magi_attention",
             "sage_attention",
             "native-sparse",
+            "veomni_eager",
             "veomni_flash_attention_2",
             "veomni_flash_attention_2_hub",
             "veomni_flash_attention_3",
@@ -1684,7 +1694,7 @@ class OpsImplementationConfig:
     ] = field(
         default="flash_attention_2",
         metadata={
-            "help": "Attention implementation. Short names (flash_attention_2, flex_attention, "
+            "help": "Attention implementation. Short names (eager, flash_attention_2, flex_attention, "
             "aiter, magi_attention, sage_attention, sdpa) rewrite to the matching veomni_* adapter when "
             "MODELING_BACKEND=veomni. Pass a veomni_* name to select that adapter directly."
         },
@@ -1722,7 +1732,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
-            "'qat' (SM90+, dtype='fp8') | 'torchao' (dtype='fp8', 'nvfp4', or 'mxfp4', needs the "
+            "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
+            "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
             "SiLU only, SM90/SM100) | 'eager'. "
             "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
@@ -1731,9 +1742,10 @@ class OpsImplementationConfig:
     linear_implementation: Optional[str] | OpsSelection = field(
         default=None,
         metadata={
-            "help": "Dense projection. 'qat' (fake quantization of both GEMM operands, SM90+, dtype='fp8') | "
-            "'torchao' (dynamic FP8 GEMMs or FP4 fake quantization, 'standard' variant only, needs the "
-            "'torchao' package, dtype='fp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
+            "help": "Dense projection. 'qat' (fake quantization of both GEMM operands, dtype='fp8', "
+            "SM90+ or ROCm gfx942/gfx950) | "
+            "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
+            "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
             "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
@@ -1948,6 +1960,7 @@ class OpsImplementationConfig:
         }.get(implementation, implementation)
         if veomni_names and get_env("MODELING_BACKEND") == "veomni":
             return {
+                "eager": "veomni_eager",
                 "flash_attention_2": "veomni_flash_attention_2",
                 "flash_attention_3": "veomni_flash_attention_3",
                 "flash_attention_4": "veomni_flash_attention_4",
@@ -2271,10 +2284,18 @@ class ModelArguments(BaseModelArguments):
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
 
     def __post_init__(self):
-        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type == "anyprecision_adamw":
+        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type in (
+            "anyprecision_adamw",
+            "adafactor",
+        ):
             raise ValueError(
-                "Hyper FSDP does not support optimizer.type='anyprecision_adamw'. "
+                f"Hyper FSDP does not support optimizer.type={self.optimizer.type!r}. "
                 "Use 'adamw', 'muon', or 'hyper_muon'."
+            )
+        if self.optimizer.type == "adafactor" and self.accelerator.fsdp_config.offload:
+            raise ValueError(
+                "model.optimizer.type='adafactor' does not support model.accelerator.fsdp_config.offload=True "
+                "(CPUOffloadPolicy keeps local shards on CPU, which is incompatible with DTensor reductions in DistributedAdafactor)."
             )
         super().__post_init__()
         # Both move training state to host; running them together would double

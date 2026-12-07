@@ -21,6 +21,7 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, _get_fqns,
 from ..utils.dist_utils import raise_if_any_rank_failed
 from .optimizer_resume_layout import (
     MULTI_LAYOUT_MARKER,
+    _group_option_value,
     coordinated_multi_layout,
     frozen_parameter_digest,
 )
@@ -87,6 +88,35 @@ def _validate_fresh_swap_optimizer(leaf):
                 raise RuntimeError("SwapAdamW checkpoint resume requires pristine host state")
 
 
+def _validate_fresh_offloaded_muon(leaf):
+    owned = {param for group in leaf.param_groups for param in group["params"]}
+    if set(leaf.state) != set(leaf._host_momentum) or not set(leaf.state) <= owned:
+        raise RuntimeError("Offloaded Muon checkpoint resume requires intact host momentum ownership")
+    for param, fields in leaf.state.items():
+        host = leaf._host_momentum[param]
+        holder = fields.get("momentum_buffer")
+        local = holder.to_local() if isinstance(holder, DTensor) else holder
+        local_param = param.to_local() if isinstance(param, DTensor) else param
+        if (
+            set(fields) != {"momentum_buffer"}
+            or local is None
+            or local.data_ptr() != host.data_ptr()
+            or host.device.type != "cpu"
+            or host.dtype != param.dtype
+            or host.shape != local_param.shape
+            or (
+                isinstance(param, DTensor)
+                and (
+                    not isinstance(holder, DTensor)
+                    or holder.placements != param.placements
+                    or holder.device_mesh != param.device_mesh
+                )
+            )
+            or bool(torch.count_nonzero(host).item())
+        ):
+            raise RuntimeError("Offloaded Muon checkpoint resume requires pristine host momentum")
+
+
 def _clear_swap_checkpoint_staging(optimizer):
     from ..optim.swap_adamw import SwapAdamW
 
@@ -118,7 +148,26 @@ def _expected_optimizer_fields(leaf, param_group):
     raise RuntimeError("Unsupported MultiOptimizer leaf")
 
 
+_ADAFACTOR_SCALARS = {"step", "factored", "RMS"}
+
+
+def _validate_adafactor_scalars(values, factored):
+    import math
+
+    if (
+        type(values["step"]) is not int
+        or values["step"] < 1
+        or type(values["factored"]) is not bool
+        or values["factored"] != factored
+        or type(values["RMS"]) is not float
+        or not math.isfinite(values["RMS"])
+        or values["RMS"] < 0
+    ):
+        raise RuntimeError("Adafactor checkpoint scalar state differs from its layout")
+
+
 def _validate_source_optimizer_states(optimizer, model):
+    from ..optim.adafactor import DistributedAdafactor
     from ..optim.checkpoint_adapter import rank_local_adamw_adapter
     from ..optim.optimizer import AnyPrecisionAdamW
     from ..optim.swap_adamw import SwapAdamW
@@ -130,10 +179,33 @@ def _validate_source_optimizer_states(optimizer, model):
             if set(leaf.state) != set(leaf._host_states) or set(leaf.state) != set(leaf._device_states):
                 raise RuntimeError("SwapAdamW checkpoint state ownership is inconsistent")
         for group in leaf.param_groups:
-            expected = _expected_optimizer_fields(leaf, group)
+            adafactor = type(leaf) is DistributedAdafactor
+            expected = None if adafactor else _expected_optimizer_fields(leaf, group)
             for param in group["params"]:
                 state = leaf.state.get(param, {})
                 if not state:
+                    continue
+                if adafactor:
+                    factored, layouts = leaf.checkpoint_tensor_layouts(param, group)
+                    if set(state) != set(layouts) | _ADAFACTOR_SCALARS:
+                        raise RuntimeError("Adafactor checkpoint has incomplete state")
+                    _validate_adafactor_scalars(state, factored)
+                    for field, (shape, local_shape, dtype, placements) in layouts.items():
+                        value = state[field]
+                        if (
+                            not torch.is_tensor(value)
+                            or tuple(value.shape) != shape
+                            or value.dtype != dtype
+                            or getattr(value, "placements", None) != placements
+                            or (
+                                placements is not None
+                                and (
+                                    value.device_mesh != param.device_mesh
+                                    or tuple(value.to_local().shape) != local_shape
+                                )
+                            )
+                        ):
+                            raise RuntimeError(f"Adafactor checkpoint tensor state differs for {field}")
                     continue
                 if set(state) != expected:
                     raise RuntimeError("MultiOptimizer has incomplete or unsupported parameter state")
@@ -279,11 +351,14 @@ def _preflight_multi_optimizer_layout(
                         "trainable-only resume cannot prove the value of a frozen parameter with optimizer history; "
                         "use a full-model checkpoint or a verified migration"
                     )
-        for leaf in _iter_optimizer_leaves(optimizer):
-            from ..optim.swap_adamw import SwapAdamW
+        from ..optim.muon import DistributedMuon
+        from ..optim.swap_adamw import SwapAdamW
 
+        for leaf in _iter_optimizer_leaves(optimizer):
             if type(leaf) is SwapAdamW:
                 _validate_fresh_swap_optimizer(leaf)
+            elif type(leaf) is DistributedMuon and leaf.state_offload:
+                _validate_fresh_offloaded_muon(leaf)
             elif leaf.state:
                 raise RuntimeError("MultiOptimizer checkpoint resume requires a fresh optimizer without state")
             if any(param.grad is not None for param_group in leaf.param_groups for param in param_group["params"]):
@@ -500,7 +575,9 @@ def _prepare_multi_optimizer_saved_states(
         return
     error = None
     try:
+        from ..optim.adafactor import DistributedAdafactor
         from ..optim.checkpoint_adapter import rank_local_adamw_adapter
+        from ..optim.muon import DistributedMuon
         from ..optim.optimizer import AnyPrecisionAdamW
         from ..optim.swap_adamw import SwapAdamW
 
@@ -533,12 +610,21 @@ def _prepare_multi_optimizer_saved_states(
                     saved[name][field] = value
         if unknown_state_names:
             raise RuntimeError("optimizer checkpoint contains state for unknown model parameters")
-        expected_groups = {key for key in optimizer._sparse_state_dict() if key.startswith("param_groups.")}
+        expected_groups = {
+            key: value for key, value in optimizer._sparse_state_dict().items() if key.startswith("param_groups.")
+        }
         if rank_local:
             scalars = load_rank_scalars(reader_factory, checkpoint_path, current_rank())
             actual_groups = {key for key in scalars if key.startswith("param_groups.")}
-            if expected_groups != actual_groups:
+            if expected_groups.keys() != actual_groups:
                 raise RuntimeError("rank-local optimizer parameter group inventory differs")
+            if any(type(leaf) is DistributedAdafactor for leaf in _iter_optimizer_leaves(optimizer)) and any(
+                key.rsplit(".", 1)[-1] not in {"lr", "initial_lr"}
+                and json.dumps(_group_option_value(scalars[key]), sort_keys=True)
+                != json.dumps(_group_option_value(value), sort_keys=True)
+                for key, value in expected_groups.items()
+            ):
+                raise RuntimeError("Adafactor checkpoint parameter group options differ")
             owned_names = {
                 name
                 for leaf in _iter_optimizer_leaves(optimizer)
@@ -546,26 +632,26 @@ def _prepare_multi_optimizer_saved_states(
                 for param in param_group["params"]
                 for name in names_by_id[id(param)]
             }
-            unknown_steps = {
+            unknown_scalars = {
                 key
                 for key in scalars
-                if key.startswith("state.") and key.removeprefix("state.").removesuffix(".step") not in owned_names
+                if key.startswith("state.") and key.removeprefix("state.").rsplit(".", 1)[0] not in owned_names
             }
-            if unknown_steps:
-                raise RuntimeError("rank-local optimizer checkpoint has unowned parameter steps")
+            if unknown_scalars:
+                raise RuntimeError("rank-local optimizer checkpoint has unowned parameter scalars")
             if set(saved) - owned_names:
                 raise RuntimeError("rank-local optimizer checkpoint has unowned parameter state")
-            for name in names:
-                step_key = f"state.{name}.step"
-                if step_key in scalars:
-                    saved[name]["step"] = scalars[step_key]
+            for key, value in scalars.items():
+                if key.startswith("state."):
+                    name, field = key.removeprefix("state.").rsplit(".", 1)
+                    saved[name][field] = value
         else:
             actual_groups = {
                 key.removeprefix("optimizer.")
                 for key in metadata.state_dict_metadata
                 if key.startswith("optimizer.param_groups.")
             }
-            if expected_groups != actual_groups:
+            if expected_groups.keys() != actual_groups:
                 raise RuntimeError("MultiOptimizer checkpoint parameter group inventory differs")
 
         for leaf in _iter_optimizer_leaves(optimizer):
@@ -585,6 +671,26 @@ def _prepare_multi_optimizer_saved_states(
                     if not candidates:
                         continue
                     fields = saved[candidates[0]]
+                    if type(leaf) is DistributedAdafactor:
+                        factored, layouts = leaf.checkpoint_tensor_layouts(param, param_group)
+                        if not rank_local or set(fields) != set(layouts) | _ADAFACTOR_SCALARS:
+                            raise RuntimeError("Adafactor requires proven rank-local optimizer checkpoint state")
+                        _validate_adafactor_scalars(fields, factored)
+                        state = {field: fields[field] for field in _ADAFACTOR_SCALARS}
+                        for field, layout in layouts.items():
+                            entry = fields[field]
+                            _, local_shape, dtype, _ = layout
+                            if (
+                                not isinstance(entry, TensorStorageMetadata)
+                                or tuple(entry.size) != local_shape
+                                or entry.properties.dtype != dtype
+                            ):
+                                raise RuntimeError(f"Adafactor checkpoint tensor metadata differs for {field}")
+                            if not validate_only:
+                                state[field] = leaf.allocate_checkpoint_tensor(param, layout)
+                        if not validate_only:
+                            leaf.state[param] = state
+                        continue
                     expected = _expected_optimizer_fields(leaf, param_group)
                     if set(fields) != expected:
                         raise RuntimeError("MultiOptimizer checkpoint has incomplete or unsupported parameter state")
@@ -638,7 +744,10 @@ def _prepare_multi_optimizer_saved_states(
                         if tuple(entry.size) != tuple(local_param.shape):
                             raise RuntimeError(f"MultiOptimizer checkpoint shape mismatch for {candidates[0]}.{field}")
                         if not validate_only:
-                            if type(leaf) is SwapAdamW or (
+                            if type(leaf) is DistributedMuon and leaf.state_offload:
+                                leaf._ensure_host_state(param)
+                                state[field] = leaf.state[param][field]
+                            elif type(leaf) is SwapAdamW or (
                                 adapter is not None and adapter.state_is_offloaded(leaf, param)
                             ):
                                 from .rank_local_optimizer import zeros_like_parameter_on_cpu

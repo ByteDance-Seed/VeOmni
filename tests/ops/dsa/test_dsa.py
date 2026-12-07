@@ -1271,3 +1271,75 @@ def test_dsa_indexer_tilelang_matches_eager():
     for actual_grad, expected_grad in zip((q_t.grad, k_t.grad, w_t.grad), (q_e.grad, k_e.grad, w_e.grad)):
         assert actual_grad is not None and expected_grad is not None
         assert_gradient_direction_and_scale(actual_grad, expected_grad, min_cosine=0.95, norm_rtol=0.25)
+
+
+def test_dsa_indexer_deepseek_v41_eager_two_stage_and_gradients():
+    """DeepSeek-V4.1 ``dsa_indexer`` eager row handles candidate source/consumer, gradients, and empty keys."""
+    torch.manual_seed(7)
+    batch, seq_len, heads, dim, comp_len, topk = 1, 8, 4, 16, 6, 3
+    q = torch.randn(batch, seq_len, heads, dim)
+    k = torch.randn(batch, comp_len, dim)
+    w = torch.randn(batch, seq_len, heads) * 0.1
+    range_starts = torch.zeros(seq_len, dtype=torch.int32)
+    range_ends = torch.tensor([1, 2, 3, 4, 5, 6, 6, 6], dtype=torch.int32)
+
+    op = resolve_op("dsa_indexer", "deepseek_v41", "eager").wrapper
+    q1, k1, w1 = make_grad_leaves(q, k, w)
+    idxs_src, scores_src, cand_mask = op(
+        q1,
+        k1,
+        w1,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=2,
+        candidate_topk_blocks=1,
+        is_candidate_source=True,
+    )
+    assert idxs_src.shape == (batch, seq_len, topk) and idxs_src.dtype == torch.int32
+    assert scores_src is not None and scores_src.shape == (batch, seq_len, topk)
+    assert cand_mask is not None and cand_mask.shape == (batch, seq_len, 3) and cand_mask.dtype == torch.bool
+    # Valid scores backprop into q, k, w; masked -1 slots have -inf scores.
+    valid = idxs_src >= 0
+    assert torch.isfinite(scores_src[valid]).all()
+    assert torch.isneginf(scores_src[~valid]).all()
+    scores_src[valid].sum().backward()
+    assert q1.grad is not None and k1.grad is not None and w1.grad is not None
+
+    # Consumer layer restricts selection strictly to the emitted candidate block mask.
+    idxs_cons, scores_cons, emitted = op(
+        q,
+        k,
+        w,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=2,
+        candidates=cand_mask,
+    )
+    assert emitted is None and scores_cons is not None
+    expanded = cand_mask.repeat_interleave(2, dim=-1)[..., :comp_len]
+    valid_cons = idxs_cons >= 0
+    assert expanded.gather(-1, idxs_cons.clamp_min(0).long())[valid_cons].all()
+
+    # Empty compressed KV returns empty tensors without crashing.
+    empty_idxs, empty_scores, empty_cand = op(
+        q,
+        torch.empty(batch, 0, dim),
+        w,
+        range_starts,
+        torch.zeros(seq_len, dtype=torch.int32),
+        0,
+        return_scores=True,
+        is_candidate_source=True,
+    )
+    assert empty_idxs.shape == (batch, seq_len, 0)
+    assert empty_scores is not None and empty_scores.shape == (batch, seq_len, 0)
+    assert empty_cand is not None and empty_cand.shape == (batch, seq_len, 0)
+
+    # Direct callers passing topk > compressed_len clamp cleanly to compressed_len.
+    clamped_idxs, clamped_scores, _ = op(q, k, w, range_starts, range_ends, comp_len + 10, return_scores=True)
+    assert clamped_idxs.shape == (batch, seq_len, comp_len)
+    assert clamped_scores is not None and clamped_scores.shape == (batch, seq_len, comp_len)

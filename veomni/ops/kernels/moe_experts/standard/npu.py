@@ -67,31 +67,40 @@ class GmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Grouped dgrad and wgrad via ``npu_grouped_matmul``."""
+        """Compute only the grouped matmul gradients required by autograd."""
         import torch_npu
 
         input_tensor, weight = ctx.saved_tensors
         group_list = ctx.group_list
 
-        if ctx.rematerialize_weight:
-            weight = weight.to(input_tensor.dtype)
-        weight = torch.transpose(weight, 1, 2)
-        grad_input = torch_npu.npu_grouped_matmul(
-            [grad_output], [weight], bias=None, group_list=group_list, split_item=2, group_type=0, group_list_type=1
-        )[0]
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            if ctx.rematerialize_weight:
+                weight = weight.to(input_tensor.dtype)
+            grad_input = torch_npu.npu_grouped_matmul(
+                [grad_output],
+                [weight.transpose(1, 2)],
+                bias=None,
+                group_list=group_list,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+            )[0]
 
-        grad_weight = torch_npu.npu_grouped_matmul(
-            [input_tensor.float().contiguous().T if ctx.fp32_wgrad else input_tensor.T],
-            [grad_output.float() if ctx.fp32_wgrad else grad_output],
-            bias=None,
-            group_list=group_list,
-            split_item=3,
-            group_type=2,
-            group_list_type=1,
-        )[0]
+        grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = torch_npu.npu_grouped_matmul(
+                [input_tensor.float().contiguous().T if ctx.fp32_wgrad else input_tensor.T],
+                [grad_output.float() if ctx.fp32_wgrad else grad_output],
+                bias=None,
+                group_list=group_list,
+                split_item=3,
+                group_type=2,
+                group_list_type=1,
+            )[0]
 
-        if ctx.fp32_wgrad and grad_weight.dtype != torch.float32:
-            raise RuntimeError("FP32 expert weight-gradient GEMM did not return FP32")
+            if ctx.fp32_wgrad and grad_weight.dtype != torch.float32:
+                raise RuntimeError("FP32 expert weight-gradient GEMM did not return FP32")
 
         return (grad_input, grad_weight, None, None, None)[: len(ctx.needs_input_grad)]
 
