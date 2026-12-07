@@ -33,6 +33,7 @@ def forward(
     *,
     swiglu_limit: float | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "fp32",
 ) -> tuple[Tensor, SavedState]:
     """Same MLP as eager; ``silu(gate) * up`` uses Liger.
 
@@ -54,11 +55,14 @@ def forward(
         has_gate_bias=gate_b.numel() > 0,
         has_up_bias=up_b.numel() > 0,
         has_down_bias=down_b.numel() > 0,
+        clamp_dtype=clamp_dtype,
     )
-    if swiglu_limit is not None:
-        gate = gate.float()
-        up = up.float()
-    gate_c, up_c = _eager.clamp_gate_up(gate, up, swiglu_limit)
+    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
+    # Unclamp masks must compare in the same dtype the clamp used.
+    if swiglu_limit is not None and clamp_dtype == "fp32":
+        gate_mask, up_mask = gate.float(), up.float()
+    else:
+        gate_mask, up_mask = gate, up
 
     from liger_kernel.ops.swiglu import swiglu_forward
 
@@ -67,7 +71,7 @@ def forward(
         hidden = hidden.to(dtype=x.dtype)
     output = _eager.linear(hidden, down_w, down_b)
     return output, SavedState(
-        (x, gate_w, gate_b, up_w, up_b, down_w, down_b, gate, up, hidden, saved_gate, saved_up),
+        (x, gate_w, gate_b, up_w, up_b, down_w, down_b, gate_mask, up_mask, hidden, saved_gate, saved_up),
         meta,
     )
 
@@ -141,6 +145,7 @@ def wrapper(
     *,
     swiglu_limit: float | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "fp32",
 ) -> Tensor:
     """Row entry point: take the MLP module and run it through Liger.
 
@@ -148,7 +153,7 @@ def wrapper(
     that asks for another activation -- or whose projections cannot be read by
     weight -- is served by its own projection modules instead of by this row. That
     decision is :func:`.._module.render`'s, so a model's MLP forward stays a single
-    handle call.
+    handle call. ``clamp_dtype`` follows the eager contract.
     """
     from .._module import render
 
@@ -157,7 +162,7 @@ def wrapper(
         # An empty grid is not what Liger is for, and the raw pair's empty path
         # returns a detached zero -- which would cut the block out of the backward
         # pass. Plain PyTorch is exact on zero elements and keeps the graph.
-        return _eager.wrapper(mlp, x, swiglu_limit=swiglu_limit, activation=activation)
+        return _eager.wrapper(mlp, x, swiglu_limit=swiglu_limit, activation=activation, clamp_dtype=clamp_dtype)
 
     # ``_autograd``, not ``forward``: the kernels in ``forward`` build no graph, so
     # calling it directly would return a tensor whose gradient never reaches
@@ -173,4 +178,5 @@ def wrapper(
         down_b,
         swiglu_limit=swiglu_limit,
         activation=activation,
+        clamp_dtype=clamp_dtype,
     )

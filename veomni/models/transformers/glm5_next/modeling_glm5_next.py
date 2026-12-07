@@ -189,9 +189,19 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
         if not isinstance(cu, torch.Tensor):
             cu = torch.as_tensor(cu, dtype=torch.long)
         elif cu.device.type != "cpu":
-            # Avoid synchronizing just to classify packing; collated batches
-            # should hit the host-slices path above.
-            return
+            # ``numel`` is shape metadata — no device sync. Without host slices,
+            # reject any accelerator ``cu`` that could encode >1 content segment.
+            # ``[0, S]`` (numel 2) is a single sample; ``[0, a, a+pad]`` with a
+            # known host pad length (numel 3) is still one content sample.
+            if cu.numel() <= 2 or (tail_pads > 0 and cu.numel() == 3):
+                return
+            raise ValueError(
+                "glm5_next does not support packed multi-sample batches "
+                f"(accelerator cu_seq_lens_q has {int(cu.numel())} boundaries without "
+                "host packed_sequence_slices): KDA recurrent state and DSA "
+                "visibility ignore pack boundaries. Pass packed_sequence_slices "
+                "from the collator, or keep one sample per row."
+            )
         seg_lens = torch.diff(cu)
         if tail_pads > 0 and seg_lens.numel() > 0 and int(seg_lens[-1].item()) == tail_pads:
             seg_lens = seg_lens[:-1]
@@ -292,10 +302,10 @@ class Glm5NextTextRMSNorm(nn.Module):
 
 
 class Glm5NextTextMLP(nn.Module):
-    # ── Dense MLP and shared experts. Clamp + act stay in the model dtype. ──
-    # ``gated_mlp`` upcasts a set ``swiglu_limit`` to fp32 for DeepSeek-V4 shared
-    # experts. Hugging Face GLM-5 clamps in the projection dtype, so this module
-    # does not call that op. Routed experts stay on ``moe_experts``.
+    # ── Dense MLP and shared experts. ───────────────────────────────────────
+    # HF GLM-5 clamps in the projection dtype; pass ``clamp_dtype="input"`` so
+    # ``gated_mlp`` does not use the DeepSeek-V4 eager fp32 widen. Routed
+    # experts stay on ``moe_experts``.
     def __init__(self, config, intermediate_size=None):
         nn.Module.__init__(self)
         self.config = config
@@ -306,13 +316,16 @@ class Glm5NextTextMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
         self.limit = config.swiglu_limit
+        self.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", config.ops_config.gated_mlp_implementation)
 
     def forward(self, x):
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
-        gate = gate.clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
-        return self.down_proj(self.act_fn(gate) * up)
+        return self.veomni_gated_mlp(
+            self,
+            x,
+            swiglu_limit=self.limit,
+            activation=self.config.hidden_act,
+            clamp_dtype="input",
+        )
 
 
 # ======================================================================
@@ -2093,11 +2106,26 @@ class Glm5NextVisionMLP(nn.Module):
         self.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", config.ops_config.gated_mlp_implementation)
 
     def forward(self, hidden_state):
-        return self.veomni_gated_mlp(self, hidden_state, swiglu_limit=self.limit, activation=self.config.hidden_act)
+        return self.veomni_gated_mlp(
+            self,
+            hidden_state,
+            swiglu_limit=self.limit,
+            activation=self.config.hidden_act,
+            clamp_dtype="input",
+        )
 
 
 class Glm5NextVisionPatchMerger(nn.Module):
-    def __init__(self, dim: int, context_dim: int, hidden_act: str, swiglu_limit: float, bias: bool = False) -> None:
+    def __init__(
+        self,
+        dim: int,
+        context_dim: int,
+        hidden_act: str,
+        swiglu_limit: float,
+        bias: bool = False,
+        *,
+        config=None,
+    ) -> None:
         super().__init__()
         self.proj = nn.Linear(dim, dim, bias=bias)
         self.post_projection_norm = LayerNorm(dim)
@@ -2106,17 +2134,22 @@ class Glm5NextVisionPatchMerger(nn.Module):
         self.down_proj = nn.Linear(context_dim, dim, bias=bias)
         self.act1 = nn.GELU()
         self.act_fn = ACT2FN[hidden_act]
+        self.hidden_act = hidden_act
         self.swiglu_limit = swiglu_limit
+        impl = "eager" if config is None else config.ops_config.gated_mlp_implementation
+        self.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", impl)
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         hidden_state = self.proj(hidden_state)
         hidden_state = self.act1(self.post_projection_norm(hidden_state))
-        gate = self.gate_proj(hidden_state)
-        up = self.up_proj(hidden_state)
-        # Key difference using clamping
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        return self.down_proj(self.act_fn(gate) * up)
+        # Same projection-dtype clamp as text / vision MLP (HF merger math).
+        return self.veomni_gated_mlp(
+            self,
+            hidden_state,
+            swiglu_limit=self.swiglu_limit,
+            activation=self.hidden_act,
+            clamp_dtype="input",
+        )
 
 
 # ======================================================================
@@ -2370,6 +2403,7 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
             context_dim=config.projection_intermediate_size,
             hidden_act=config.hidden_act,
             swiglu_limit=config.swiglu_limit,
+            config=config,
         )
         self.downsample = nn.Conv2d(
             in_channels=config.hidden_size,

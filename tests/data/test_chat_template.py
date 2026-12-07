@@ -410,6 +410,57 @@ def test_glm5_next_text_template_built_from_processor_uses_tokenizer():
     assert encoded["input_ids"][0].item() == tokenizer._SPECIALS["[gMASK]"]
 
 
+def test_glm5_next_text_template_preserves_explicit_loss_mask():
+    tokenizer = _Glm5NextSpecialTokenizer()
+    template = build_chat_template("glm5_next_text", tokenizer)
+    encoded = template.encode_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "skip", "loss_mask": 0},
+            {"role": "user", "content": "again"},
+            {"role": "assistant", "content": "keep", "loss_mask": 1},
+        ],
+        max_seq_len=8192,
+    )
+    input_ids = encoded["input_ids"].tolist()
+    labels = encoded["labels"].tolist()
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "skip"},
+        {"role": "user", "content": "again"},
+        {"role": "assistant", "content": "keep"},
+    ]
+    second_prompt_len = len(
+        tokenizer.encode(
+            _render_fake_glm_chat_template(messages[:3], add_generation_prompt=True),
+            add_special_tokens=False,
+        )
+    )
+    expected_ids = tokenizer.encode(
+        _render_fake_glm_chat_template(messages, add_generation_prompt=False),
+        add_special_tokens=False,
+    ) + [tokenizer.eos_token_id]
+    assert input_ids == expected_ids
+    # Masked assistant turn (and everything before the final supervised span) is ignored.
+    assert labels[:second_prompt_len] == [IGNORE_INDEX] * second_prompt_len
+    skip_id = tokenizer.encode("skip", add_special_tokens=False)[0]
+    keep_id = tokenizer.encode("keep", add_special_tokens=False)[0]
+    assert skip_id not in labels
+    assert keep_id in labels[second_prompt_len:]
+    assert labels[-1] == tokenizer.eos_token_id
+    # Final EOS is also ignored when the last assistant turn is masked.
+    masked_last = template.encode_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "bye", "loss_mask": 0},
+        ],
+        max_seq_len=8192,
+    )
+    assert masked_last["input_ids"][-1].item() == tokenizer.eos_token_id
+    assert masked_last["labels"][-1].item() == IGNORE_INDEX
+    assert all(label == IGNORE_INDEX for label in masked_last["labels"].tolist())
+
+
 def test_glm5_next_template_appends_eos_only_after_final_assistant():
     tokenizer = _Glm5NextSpecialTokenizer()
     template = build_chat_template("glm5_next", _Glm5NextNativeProcessor(tokenizer))

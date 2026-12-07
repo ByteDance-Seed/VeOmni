@@ -65,12 +65,16 @@ def wrapper(
     recipe: str | None = None,
     emulated: bool | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "fp32",
 ) -> Tensor:
     """Run a gated MLP with torchao low-precision projections and the optional clamp.
 
     ``mlp`` is the model's MLP block; ``render`` reads the plain projection
     weights and refuses wrapped projections rather than silently running at full
     precision. ``dtype`` picks ``"fp8"``, ``"nvfp4"``, or ``"mxfp4"``.
+
+    An active clamp always runs in the model dtype. ``clamp_dtype='fp32'`` is
+    accepted for API compatibility with eager callers but does not widen here.
     """
     from .._module import render
 
@@ -78,6 +82,8 @@ def wrapper(
         raise ValueError(
             f"gated_mlp_implementation='torchao' cannot run with dtype={dtype!r}; supported dtypes: {SUPPORTED_DTYPES}."
         )
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     use_emulated = _resolve_emulated(dtype, emulated)
 
     if dtype == "fp8":
@@ -92,7 +98,7 @@ def wrapper(
             x, gate_w, _eager.optional_bias(gate_b), recipe=resolved_recipe, emulated=use_emulated
         )
         up = torchao_fp8_linear(x, up_w, _eager.optional_bias(up_b), recipe=resolved_recipe, emulated=use_emulated)
-        gate_c, up_c = _eager.clamp_gate_up(gate, up, swiglu_limit)
+        gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, "input")
         hidden = apply_activation(gate_c, activation) * up_c
         if hidden.dtype != x.dtype:
             hidden = hidden.to(dtype=x.dtype)
@@ -118,7 +124,7 @@ def wrapper(
     gate = F.linear(x_q, quantize(gate_w, block_size), _eager.optional_bias(gate_b))
     up = F.linear(x_q, quantize(up_w, block_size), _eager.optional_bias(up_b))
 
-    gate_c, up_c = _eager.clamp_gate_up(gate, up, swiglu_limit)
+    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, "input")
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)

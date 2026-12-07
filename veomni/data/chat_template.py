@@ -544,33 +544,47 @@ class _Glm5NextNativeEncodeMixin:
                 "assistant-only loss masking requires prefix-stable rendering."
             )
 
-    def _tokenize_and_label(self, messages: List[Dict[str, str]]) -> Dict[str, torch.Tensor]:
-        """Render turn by turn with native jinja; supervise assistant content (+ final eos)."""
+    def _tokenize_and_label(self, messages: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """Render turn by turn with native jinja; supervise by ``loss_mask`` (+ final eos).
+
+        Default policy matches other VeOmni templates: assistant turns are
+        supervised (``loss_mask=1``), other roles are ignored. An explicit
+        ``loss_mask`` on a message overrides that default, including masking the
+        final supervised EOS when the last assistant turn is ``loss_mask=0``.
+        """
         if messages and messages[0]["role"] == "assistant":
             raise ValueError("glm5_next conversations must not start with an assistant message.")
 
+        # Jinja only needs role/content; keep loss_mask off the render path.
+        render_messages = [{"role": message["role"], "content": message["content"]} for message in messages]
         input_ids: List[int] = []
         labels: List[int] = []
         eos_id = int(self.tokenizer.eos_token_id)
 
         for end, message in enumerate(messages, start=1):
+            loss_mask = message.get("loss_mask", 1 if message["role"] == "assistant" else 0)
             if message["role"] == "assistant":
-                prefix = self._render_and_tokenize(messages[: end - 1], add_generation_prompt=True)
+                prefix = self._render_and_tokenize(render_messages[: end - 1], add_generation_prompt=True)
                 self._require_prefix(input_ids, prefix, "rendered conversation history")
-                current_ids = self._render_and_tokenize(messages[:end], add_generation_prompt=False)
+                current_ids = self._render_and_tokenize(render_messages[:end], add_generation_prompt=False)
                 self._require_prefix(prefix, current_ids, "assistant generation prefix")
                 boundary = len(prefix)
-                labels.extend([IGNORE_INDEX] * (boundary - len(input_ids)) + current_ids[boundary:])
+                new_tokens = current_ids[boundary:]
+                if loss_mask == 1:
+                    labels.extend([IGNORE_INDEX] * (boundary - len(input_ids)) + new_tokens)
+                else:
+                    labels.extend([IGNORE_INDEX] * (len(current_ids) - len(input_ids)))
                 input_ids = current_ids
                 # Only the last turn gets an explicit stop: mid-conversation native
                 # histories continue with <|user|> / <|observation|>, not <|endoftext|>.
                 if end == len(messages):
                     input_ids = input_ids + [eos_id]
-                    labels = labels + [eos_id]
+                    labels = labels + ([eos_id] if loss_mask == 1 else [IGNORE_INDEX])
             else:
-                current_ids = self._render_and_tokenize(messages[:end], add_generation_prompt=False)
+                current_ids = self._render_and_tokenize(render_messages[:end], add_generation_prompt=False)
                 self._require_prefix(input_ids, current_ids, "rendered conversation history")
-                labels.extend([IGNORE_INDEX] * (len(current_ids) - len(input_ids)))
+                new_tokens = current_ids[len(input_ids) :]
+                labels.extend(new_tokens if loss_mask == 1 else [IGNORE_INDEX] * len(new_tokens))
                 input_ids = current_ids
 
         return {
@@ -585,8 +599,9 @@ class Glm5NextTextChatTemplate(_Glm5NextNativeEncodeMixin, ChatTemplate):
     """Text-only GLM-5.3-Flash native chat template (``[gMASK]<sop>``, ``<think>``).
 
     Use this for text SFT instead of ``chatml``: ChatML's ``<|im_start|>`` markers
-    do not match the released GLM tokenizer / inference jinja. Labels follow the
-    same assistant-only + final-eos policy as the multimodal ``glm5_next`` template.
+    do not match the released GLM tokenizer / inference jinja. Labels default to
+    assistant-only + final-eos (same as multimodal ``glm5_next``); an explicit
+    per-message ``loss_mask`` overrides that default.
     """
 
     _template_name = "glm5_next_text"
@@ -598,7 +613,12 @@ class Glm5NextTextChatTemplate(_Glm5NextNativeEncodeMixin, ChatTemplate):
         self._require_apply_chat_template(tokenizer_or_processor)
 
     def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, torch.Tensor]:
-        normalized = [{"role": message["role"], "content": message["content"]} for message in messages]
+        normalized = []
+        for message in messages:
+            item: Dict[str, Any] = {"role": message["role"], "content": message["content"]}
+            if "loss_mask" in message:
+                item["loss_mask"] = message["loss_mask"]
+            normalized.append(item)
         tokenized = self._tokenize_and_label(normalized)
         return {key: value[-max_seq_len:] for key, value in tokenized.items()}
 

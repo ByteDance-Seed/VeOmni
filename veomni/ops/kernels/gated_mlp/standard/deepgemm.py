@@ -40,6 +40,7 @@ def wrapper(
     dtype: str = "fp8",
     block_size: int | None = None,
     activation: str = "silu",
+    clamp_dtype: str = "fp32",
 ) -> Tensor:
     """Run gated-MLP GEMMs on the FP8 tensor cores: forward, dgrad and wgrad.
 
@@ -61,9 +62,15 @@ def wrapper(
     two formats depending on which row the config selected. ``block_size=None``
     means "the row's own recipe" and is the default, matching the ``linear`` rows
     and ``torchao``; the ``qat`` row defaults it to 128 and honors the value.
+
+    ``clamp_dtype`` is accepted for API parity with eager; this row's fused
+    SwiGLU always clamps in the model dtype.
     """
     from .._module import render
+    from . import eager as _eager
 
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(
             f"gated_mlp/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "

@@ -15,8 +15,10 @@
 """Gated MLP kernel family.
 
 Variant ``standard`` is ``down(act(gate(x)) * up(x))`` for any activation
-``veomni.ops.activation`` evaluates, with the optional DSV4 clamp. Variant
-``geglu`` is the same shape fixed to ``gelu_pytorch_tanh``.
+``veomni.ops.activation`` evaluates, with the optional DSV4-shaped clamp.
+``swiglu_limit`` selects the clamp; ``clamp_dtype`` selects its compute width
+(``fp32`` for DeepSeek-V4 eager, ``input`` for HF GLM-5 / deployment rows).
+Variant ``geglu`` is the same shape fixed to ``gelu_pytorch_tanh``.
 
 Every row takes the **MLP module** and returns the block's output, so a model's
 forward is one handle call with no branch: the row decides for itself whether it

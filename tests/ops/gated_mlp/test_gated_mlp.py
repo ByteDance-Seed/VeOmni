@@ -97,12 +97,25 @@ def _mlp_from_tensors(
     return _mlp_of(*layers)
 
 
-def _reference(mlp: nn.Module, x: Tensor, *, tanh_gelu: bool = False, swiglu_limit: float | None = None):
+def _reference(
+    mlp: nn.Module,
+    x: Tensor,
+    *,
+    tanh_gelu: bool = False,
+    swiglu_limit: float | None = None,
+    clamp_dtype: str = "fp32",
+):
     """The plain-PyTorch MLP the rows are compared against."""
     gate, up = mlp.gate_proj(x), mlp.up_proj(x)
     if swiglu_limit is not None:
-        gate = gate.float().clamp(max=swiglu_limit)
-        up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        if clamp_dtype == "fp32":
+            gate = gate.float().clamp(max=swiglu_limit)
+            up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        elif clamp_dtype == "input":
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+        else:
+            raise ValueError(f"unknown clamp_dtype={clamp_dtype!r}")
     activation = F.gelu(gate, approximate="tanh") if tanh_gelu else F.silu(gate)
     hidden_state = activation * up
     if hidden_state.dtype != x.dtype:
@@ -237,6 +250,32 @@ def test_autocast_forward_backward_matches_pytorch(impl: str, device: str, swigl
             atol=SWIGLU_FUSED_GRAD_ATOL,
             rtol=SWIGLU_FUSED_GRAD_RTOL,
         )
+
+
+@_cpu
+def test_eager_clamp_dtype_input_matches_projection_dtype_math():
+    """``clamp_dtype='input'`` stays in bf16; default ``fp32`` widens and diverges."""
+    torch.manual_seed(3)
+    hidden, intermediate, limit = 32, 64, 0.5
+    mlp = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(dtype=torch.bfloat16)
+    x = torch.randn(2, 8, hidden, dtype=torch.bfloat16)
+    # Force values past the clamp so the dtype choice is observable.
+    with torch.no_grad():
+        mlp.gate_proj.weight.mul_(4)
+        mlp.up_proj.weight.mul_(4)
+
+    wrapper = resolve_op("gated_mlp", "standard", "eager").wrapper
+    out_input = wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+    out_fp32 = wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    expected_input = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+    expected_fp32 = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    assert torch.equal(out_input, expected_input)
+    assert torch.equal(out_fp32, expected_fp32)
+    assert not torch.equal(out_input, out_fp32)
 
 
 def test_eager_matches_swiglu_limit():

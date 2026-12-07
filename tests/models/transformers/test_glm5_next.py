@@ -86,8 +86,8 @@ def test_glm5_next_text_eager_matches_hf():
     config = _tiny_config()
     hf = HFGlm5NextTextModel(config)
     ours = _build_ours(config)
-    assert not hasattr(ours.layers[0].mlp, "veomni_gated_mlp")
-    assert not hasattr(ours.layers[2].mlp.shared_experts, "veomni_gated_mlp")
+    assert hasattr(ours.layers[0].mlp, "veomni_gated_mlp")
+    assert hasattr(ours.layers[2].mlp.shared_experts, "veomni_gated_mlp")
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
@@ -523,6 +523,37 @@ def test_glm5_next_packing_guard_ignores_accelerator_tail_without_sync():
             "tail_padding_length_host": 5,
         }
     )
+
+
+def test_glm5_next_rejects_accelerator_cu_without_host_slices():
+    from veomni.models.transformers.glm5_next.modeling_glm5_next import _reject_packed_multi_sample_batch
+
+    class _AccelCu(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, torch.as_tensor(data, dtype=torch.int32), require_grad=False)
+
+        @property
+        def device(self):
+            return torch.device("meta")
+
+        def item(self):
+            raise AssertionError("packing guard must not synchronize via .item() on accelerator cu_seq_lens_q")
+
+        def __int__(self):
+            raise AssertionError("packing guard must not synchronize via int() on accelerator cu_seq_lens_q")
+
+    # Single sample stays allowed without reading values.
+    _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 8])})
+    # One content sample + known host pad length is still allowed.
+    _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 3, 8]), "tail_padding_length_host": 5})
+    try:
+        _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 3, 8])})
+    except ValueError as exc:
+        assert "packed multi-sample" in str(exc)
+        assert "packed_sequence_slices" in str(exc)
+    else:
+        raise AssertionError("expected rejection for accelerator multi-boundary cu without host slices")
 
 
 def test_eager_dsa_zeros_empty_query_rows():
