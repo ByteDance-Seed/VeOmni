@@ -60,12 +60,19 @@ must not exceed the original expert rows per EP rank. See the
 | A2 R02 | Same source, scoped input-Embedding FSDP grouping, 20 steps/mode | −12.65% | Eight matched layout windows exact; ON active every step |
 
 A2 R02 Memory is 4.128807 s/step and matched OFF mean is 3.606386 s/step.
-The shared layout also speeds OFF up; it is not an EP-enablement speedup.
-NPU performance nonregression remains unmet. GPU GP06 does not establish a
-repeatable 5% gain. Five-percent gain is aspirational, not the acceptance gate.
+The scoped layout also speeds up OFF. The A2 C04 and R02 cohorts fell short
+of throughput nonregression in their 20-step checks. The throughput
+acceptance gate is nonregression. A five-percent gain remains aspirational.
 
-GPU timing excludes 20 warmup steps; NPU qualification excludes five. Timing
-uses the slowest-rank synchronized whole window and one global token count.
+The later 8-device Ascend 910B3 L24/EP8 validation at `95eda94a` used
+native top-8 BF16 training and the default chunk-loss allocator policy.
+Memory ON throughput exceeded matched OFF by 210.44% in the 100-step run
+and 199.47% in the 200-step run. The respective measured windows were 80
+and 180 steps after excluding the first 20 steps of each run.
+
+The historical GPU cohorts exclude 20 warmup steps, and the short A2
+qualification runs exclude five. Timing uses the slowest-rank synchronized
+whole window and one global token count.
 Thresholds and hardware/software/source cohorts are not pooled across runs.
 The older A3 comparison at `639469d` used pre-loss NPU cache reclamation.
 Chunk loss now uses the default allocator behavior. To reproduce that
@@ -76,8 +83,8 @@ are qualification evidence, not the five-group formal performance protocol.
 Memory C04 allocated peak is 50.283 GiB, near OFF 50.624–50.626 GiB and below
 Legacy 54.772 GiB; memory savings do not establish a throughput benefit.
 
-[Immutable published measurements and raw evidence](https://github.com/ZhentaoFan/VeOmni/tree/fc459f6c92bcbcfe4e2178a81f7ce1f1755bf158/docs/performance)
-identify the source and runtime of each experiment. When validating a new
+[Published evidence for the historical table](https://github.com/ZhentaoFan/VeOmni/tree/fc459f6c92bcbcfe4e2178a81f7ce1f1755bf158/docs/performance)
+identifies the source and runtime of each cohort. When validating a new
 revision, record paired OFF, Legacy and Memory throughput on the same hardware
 with the same loss implementation and allocator settings.
 
