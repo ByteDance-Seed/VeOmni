@@ -482,6 +482,39 @@ class TestEndToEndTrainGraph:
         assert frozen and all(p.grad is None for p in frozen)
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in trained)
 
+    @pytest.mark.parametrize("mode", ["eval", "frozen"])
+    def test_mtp_skipped_forward_pre_returns_non_empty_kwargs_for_fsdp2(self, monkeypatch, mode):
+        """Skipped MTP forward_pre must return non-empty kwargs so FSDP2 ``_to_kwargs`` does not index empty tuples."""
+        from torch.distributed.fsdp._fully_shard._fsdp_state import _to_kwargs
+
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True, freeze_mtp=(mode == "frozen"))
+        mtp = modules[MTP]
+        if mode == "eval":
+            mtp.eval()
+        conversation = toy_conversation()
+
+        # Verify empty kwargs trigger FSDP2's empty tuple output (IndexError on args_tuple[0]).
+        empty_args, empty_kwargs = _to_kwargs((), {}, torch.device("cpu"), False)
+        assert empty_args == () and empty_kwargs == ()
+
+        pre_out = mtp.forward_pre(conversation_list=conversation, dspark_inputs={"draft_hiddens": []})
+        assert pre_out == {"draft_hiddens": None}
+        args_tuple, kwargs_tuple = _to_kwargs((), pre_out, torch.device("cpu"), False)
+        assert len(args_tuple) == 1 and kwargs_tuple[0] == {"draft_hiddens": None}
+
+        fwd_out = mtp.forward(**pre_out)
+        assert fwd_out == {}
+        post_out = mtp.forward_post(**fwd_out)
+        assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+
+        if mode == "eval":
+            model = build_toy_omni(modules)
+            model.eval()
+            with torch.no_grad():
+                out = model({"conversation_list": toy_conversation()})
+            assert torch.isfinite(out["loss"])
+
     def test_parallel_plans_resolve_on_llm_mtp_and_ngram(self):
         modules = build_toy_modules(with_ngram=True, dspark=True)
         llm_names = {n for n, _ in modules[LLM].named_parameters()}
