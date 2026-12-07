@@ -71,14 +71,14 @@ register_op(
     "standard",
     "eager",
     wrapper=unpermute.eager,
-    description="Weighted token scatter with FP32 accumulation",
+    description="Deterministic weighted token combine with FP32 accumulation",
 )
 register_op(
     "moe_unpermute",
     "standard",
     "triton",
     wrapper=unpermute.triton,
-    description="Fused weighted token scatter with FP32 accumulation",
+    description="Deterministic fused weighted token combine with FP32 accumulation",
     requirement=GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS,)),
     requires=("triton",),
 )
