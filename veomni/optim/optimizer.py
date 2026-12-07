@@ -38,6 +38,7 @@ from torch.optim.optimizer import Optimizer
 
 from ..distributed.parallel_state import get_parallel_state
 from ..utils import logging
+from .adafactor import DistributedAdafactor
 from .muon import DistributedMuon, infer_head_block_counts, split_muon_adamw_params
 
 
@@ -534,6 +535,13 @@ class MultiOptimizer(Optimizer, Stateful):
         self._is_multi_optimizer: bool = True
         self.key_names = key_names
 
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        groups: list[dict[str, Any]] = []
+        for opt in self.optimizers_dict.values():
+            groups.extend(opt.param_groups)
+        return groups
+
     def step(self, closure=None):
         if getattr(self, "_veomni_dcp_restore_failed", False):
             raise RuntimeError("MultiOptimizer cannot train after a failed checkpoint restore; rebuild the optimizer")
@@ -561,9 +569,13 @@ class MultiOptimizer(Optimizer, Stateful):
         from .swap_adamw import SwapAdamW
 
         for optimizer in self.optimizers_dict.values():
-            if type(optimizer) not in (torch.optim.AdamW, AnyPrecisionAdamW, DistributedMuon, SwapAdamW) and (
-                rank_local_adamw_adapter(optimizer) is None
-            ):
+            if type(optimizer) not in (
+                torch.optim.AdamW,
+                AnyPrecisionAdamW,
+                DistributedAdafactor,
+                DistributedMuon,
+                SwapAdamW,
+            ) and (rank_local_adamw_adapter(optimizer) is None):
                 raise RuntimeError("Cannot construct a MultiOptimizer snapshot for an unsupported optimizer leaf")
         return {
             key: value.detach().clone() if torch.is_tensor(value) else copy.deepcopy(value)
@@ -627,6 +639,17 @@ class MultiOptimizer(Optimizer, Stateful):
                 optimizer = self.optimizers_dict[name]
                 from .checkpoint_adapter import rank_local_adamw_context
 
+                # DCP already filled these owned buffers. Generic Optimizer.load_state_dict
+                # casts floating states to the parameter dtype, which can round these FP32 statistics.
+                adafactor_buffers = (
+                    {
+                        p: {k: v for k, v in fields.items() if torch.is_tensor(v)}
+                        for p, fields in optimizer.state.items()
+                    }
+                    if type(optimizer) is DistributedAdafactor
+                    else {}
+                )
+
                 with (
                     rank_local_adamw_context(optimizer),
                     _dcp_restore_frozen_ownership(optimizer),
@@ -640,6 +663,8 @@ class MultiOptimizer(Optimizer, Stateful):
                         optim_state_dict=state_dict,
                         options=StateDictOptions(flatten_optimizer_state_dict=True),
                     )
+                for param, fields in adafactor_buffers.items():
+                    optimizer.state[param].update(fields)
             except BaseException as exc:
                 error = exc
             from ..utils.dist_utils import raise_if_any_rank_failed
@@ -730,6 +755,37 @@ def _collect_muon_kwargs(optimizer_cfg: "OptimizerConfig") -> Dict[str, Any]:
     }
 
 
+def _collect_extra_parallel_specs(model: "nn.Module") -> Dict[int, Any]:
+    """Map post-wrap ``id(param)`` to its ``SpecInfo`` (``fully_shard`` strips attrs off params)."""
+    fqn2spec_info = getattr(model, "_fqn2spec_info", None)
+    if not fqn2spec_info:
+        return {}
+    return {id(p): fqn2spec_info[fqn] for fqn, p in model.named_parameters() if fqn in fqn2spec_info}
+
+
+def _build_adafactor(
+    param_groups: Sequence[Dict[str, Any]],
+    lr: float,
+    weight_decay: float,
+    *,
+    model: Optional["nn.Module"] = None,
+) -> DistributedAdafactor:
+    extra_parallel_specs = _collect_extra_parallel_specs(model) if model is not None else None
+    return DistributedAdafactor(
+        param_groups,
+        lr=lr,
+        eps=(1e-30, 1e-3),
+        clip_threshold=1.0,
+        decay_rate=-0.8,
+        beta1=None,
+        weight_decay=weight_decay,
+        scale_parameter=False,
+        relative_step=False,
+        warmup_init=False,
+        extra_parallel_specs=extra_parallel_specs,
+    )
+
+
 def _build_state_offload_optimizer(
     optimizer_type: str,
     param_groups: Sequence[Dict[str, Any]],
@@ -744,8 +800,10 @@ def _build_state_offload_optimizer(
 
     ``model.optimizer.state_offload='cpu'`` is a placement choice, not an algorithm: the
     algorithm dispatch lives here, so a new offloadable algorithm is one branch
-    rather than one helper per algorithm. Muon will add its own ``elif`` (its
-    AdamW leaf is what carries host state today).
+    rather than one helper per algorithm. Muon is handled in
+    ``_build_muon_with_adamw`` instead, because its momentum is a single buffer
+    per parameter and therefore streams one parameter at a time rather than in
+    the batched pipeline ``SwapAdamW`` uses.
     """
     if optimizer_type == "adamw":
         from .swap_adamw import SwapAdamW
@@ -763,7 +821,8 @@ def _build_state_offload_optimizer(
         )
     else:
         raise ValueError(
-            f"model.optimizer.state_offload='cpu' is only supported for type='adamw'; got type={optimizer_type!r}."
+            "model.optimizer.state_offload='cpu' is only supported for type='adamw' or 'muon'; "
+            f"got type={optimizer_type!r}."
         )
 
 
@@ -823,6 +882,7 @@ def build_optimizer(
             no_decay_modules=no_decay_modules,
             no_decay_params=no_decay_params,
             muon_kwargs=muon_kwargs,
+            optimizer_config=optimizer_config,
         )
 
     if param_groups is not None:
@@ -886,11 +946,13 @@ def build_optimizer(
         foreach = not fused
         fused = fused
         optim = AdamW(param_groups, lr, betas, eps, weight_decay, fused=fused, foreach=foreach)
+    elif optimizer_type == "adafactor":
+        optim = _build_adafactor(param_groups, lr=lr, weight_decay=weight_decay, model=model)
     elif optimizer_type == "anyprecision_adamw":
         optim = AnyPrecisionAdamW(param_groups, lr, betas, eps, weight_decay)
     else:
         raise ValueError(
-            "Only adamw, anyprecision_adamw and muon are supported as optimizers; "
+            "Only adamw, adafactor, anyprecision_adamw and muon are supported as optimizers; "
             f"got optimizer_type={optimizer_type!r}."
         )
 
@@ -952,6 +1014,7 @@ def _build_muon_with_adamw(
     no_decay_modules: Optional[List[str]],
     no_decay_params: Optional[List[str]],
     muon_kwargs: Optional[Dict[str, Any]],
+    optimizer_config: Optional["OptimizerConfig"] = None,
 ) -> "MultiOptimizer":
     """Build a Muon (2D/3D hidden weights) + AdamW (everything else) MultiOptimizer.
 
@@ -959,6 +1022,11 @@ def _build_muon_with_adamw(
     dict keys and grad-clipping metadata stay keyed by mesh.
     """
     muon_kwargs = dict(muon_kwargs or {})
+    # Placement for Muon's momentum buffer. The AdamW half of this multi-optimizer
+    # has its own state-offload branch below; Muon needs its own because its
+    # momentum is one tensor per parameter, not two, and is read every step.
+    state_offload = optimizer_config is not None and optimizer_config.state_offload == "cpu"
+    state_offload_pin_memory = True if optimizer_config is None else optimizer_config.state_offload_pin_memory
     # Summary-only keys; not DistributedMuon ctor args.
     expert_zero_comm = bool(muon_kwargs.pop("expert_zero_comm", False))
     adamw_lr = float(lr)
@@ -1093,10 +1161,28 @@ def _build_muon_with_adamw(
             ns_implementation=muon_kwargs.get("ns_implementation", "gram_quack"),
             gram_ns_reset_iterations=muon_kwargs.get("gram_ns_reset_iterations", (2,)),
             expert_ns_max_experts=muon_kwargs.get("expert_ns_max_experts", -1),
+            state_offload=state_offload,
+            state_offload_pin_memory=state_offload_pin_memory,
         )
 
-    def _make_adamw(params: List[torch.nn.Parameter]) -> AdamW:
+    def _make_adamw(params: List[torch.nn.Parameter]) -> Optimizer:
         groups = _make_param_groups_for_subset(model, params, weight_decay, no_decay_modules, no_decay_params)
+        if state_offload:
+            # Same placement choice as the Muon half: the AdamW leaf (embeddings,
+            # lm_head, norms) keeps its two moments on the host too.
+            from .swap_adamw import SwapAdamW
+
+            return SwapAdamW(
+                groups,
+                lr=lr,
+                betas=betas,
+                eps=eps,
+                weight_decay=weight_decay,
+                device_memory_fraction=(
+                    0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
+                ),
+                pin_memory=state_offload_pin_memory,
+            )
         foreach = not fused
         return AdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=fused, foreach=foreach)
 
@@ -1118,6 +1204,23 @@ def _build_muon_with_adamw(
             optimizer_dict["non_extra_parallel"] = _make_adamw(adamw_non_para)
     elif adamw_params:
         optimizer_dict["adamw"] = _make_adamw(adamw_non_para)
+
+    # Say where the state actually landed. A run configured for host momentum
+    # looks identical in the logs whether the offload took or silently did nothing.
+    if state_offload:
+        for name, sub in optimizer_dict.items():
+            if not hasattr(sub, "state_offload"):
+                continue
+            resident = sum(
+                local.numel() * local.element_size()
+                for group in sub.param_groups
+                for p in group["params"]
+                for local in (p.to_local() if hasattr(p, "to_local") else p,)
+            )
+            logger.info_rank0(
+                f"[state_offload] {name}: {type(sub).__name__} keeps momentum on host "
+                f"({resident / 1024**3:.2f} GiB of local shard momentum streamed one parameter at a time)"
+            )
 
     # Grad clipping groups by mesh, not by optimizer type.
     if extra_parallel_aware:
@@ -1273,10 +1376,12 @@ def build_extra_parallel_fsdp2_optimizer(
             foreach = not fused
             _fused = fused
             return AdamW(groups, lr, betas, eps, weight_decay, fused=_fused, foreach=foreach)
+        elif optimizer_type == "adafactor":
+            return _build_adafactor(groups, lr=lr, weight_decay=weight_decay, model=model)
         elif optimizer_type == "anyprecision_adamw":
             return AnyPrecisionAdamW(groups, lr, betas, eps, weight_decay)
         else:
-            raise ValueError("Only adamw and anyprecision_adamw are supported as optimizers.")
+            raise ValueError("Only adamw, adafactor and anyprecision_adamw are supported as optimizers.")
 
     optimizer_dict: Dict[str, Optimizer] = {}
     for para in parallel_state.extra_parallel_names:

@@ -121,7 +121,7 @@ is not an acceptance test.
 ## Optional file-backed state abort hook
 
 An optimizer that owns file-backed state may provide the zero-argument
-`checkpoint_abort_file_backed_state()` hook. `ModelCheckpointManager.load()`
+`checkpoint_abort_file_backed_state()` hook. [`ModelCheckpointManager.load()`](../../veomni/models/checkpoint/manager.py#L355)
 calls the hook on the optimizer and on each `MultiOptimizer` leaf that defines
 it if checkpoint loading, trainer step or scheduler restoration, generation
 validation, or the final distributed barrier fails. These failures may occur
