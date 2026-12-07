@@ -19,6 +19,7 @@ from transformers.modeling_outputs import ModelOutput
 
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
+from ...minimax_h3_image.layout import pack_image_samples
 from ..minimax_h3_core.batch_packing import pack_samples
 from ..minimax_h3_core.core import bind_minimax_attention, is_flash_attn_impl
 from ..minimax_h3_core.minimax_h3_dit import (
@@ -55,7 +56,7 @@ _PACKED_FLASH_BACKENDS = (
 
 
 def _veomni_attn_impl(attn_implementation: str | None) -> str | None:
-    if attn_implementation in (None, "eager", "sdpa", "veomni_sdpa"):
+    if attn_implementation in (None, "eager", "veomni_eager", "sdpa", "veomni_sdpa"):
         return None
     if attn_implementation.startswith("flash_attention_"):
         return f"veomni_{attn_implementation}"
@@ -161,7 +162,7 @@ class MiniMaxH3DiTModel(PreTrainedModel):
 
     def _load_packed_attention_kernel(self):
         implementation = self._packed_attn_implementation
-        if implementation in (None, "eager", "sdpa", "veomni_sdpa"):
+        if implementation in (None, "eager", "veomni_eager", "sdpa", "veomni_sdpa"):
             return
         impl = _veomni_attn_impl(implementation)
         if impl is None or implementation not in _PACKED_FLASH_BACKENDS:
@@ -201,6 +202,62 @@ class MiniMaxH3DiTModel(PreTrainedModel):
             predictions=[[out.predictions[0] for out in outputs], [out.predictions[1] for out in outputs]],
             loss=losses,
         )
+
+    def _forward_image_batch(self, samples):
+        for sample in samples:
+            self._validate_image_inputs(sample)
+            num_pdd_heads = sample["num_pdd_heads"]
+            if num_pdd_heads is not None and num_pdd_heads != self.config.num_pdd_heads:
+                raise ValueError("Condition schedule and transformer must have the same number of PDD heads.")
+            if any(sample[key] is None for key in ("training_target", "pdd_step_index", "image_loss_weight")):
+                raise ValueError("Packed H3-Image SFT requires targets, PDD step indices and loss weights.")
+        packed_inputs, row_counts = pack_image_samples(samples)
+        self._load_packed_attention_kernel()
+        video, _ = self.dit(**packed_inputs, packed_batch=True)
+        outputs = [
+            self._finish_outputs(rows, None, **sample) for rows, sample in zip(video.split(row_counts), samples)
+        ]
+        return MiniMaxH3DiTOutput(
+            predictions=[output.predictions[0] for output in outputs],
+            loss={"mse_image": torch.stack([output.loss["mse_image"] for output in outputs]).mean()},
+        )
+
+    @staticmethod
+    def _validate_image_inputs(sample):
+        allowed = {
+            "x",
+            "img_position_ids",
+            "unique_timesteps",
+            "inverse_indices",
+            "update_mask",
+            "token_tags",
+            "prompt_embeds",
+            "img_pos_info",
+            "text_pos_info",
+            "img_pos_for_infer_output_info",
+            "packed_seq_params",
+            "refiner_packed_seq_params",
+            "training_target",
+            "pdd_step_index",
+            "num_pdd_heads",
+            "image_loss_weight",
+            "skip_mask_out_condition",
+            "cond_rows",
+        }
+        forbidden = {
+            "audio_x",
+            "audio_pos_info",
+            "audio_latent_shape",
+            "training_target_audio",
+            "video_latent_shape",
+            "scheduler_audio",
+            "scheduler_video",
+            "unconditional_inputs",
+        }
+        if any(sample.get(key) is not None for key in forbidden) or any(
+            key not in allowed and key not in forbidden for key in sample
+        ):
+            raise ValueError("Audio-free H3 expects visual rows without audio/video training metadata.")
 
     def forward(
         self,
@@ -244,8 +301,6 @@ class MiniMaxH3DiTModel(PreTrainedModel):
         if isinstance(x, list):
             if not x:
                 raise ValueError("H3 requires a nonempty microbatch.")
-            if not self.config.audio_enabled and len(x) != 1:
-                raise ValueError("H3-Image training requires micro_batch_size=1.")
             columns = dict(
                 x=x,
                 audio_x=audio_x,
@@ -270,6 +325,14 @@ class MiniMaxH3DiTModel(PreTrainedModel):
                 image_loss_weight=image_loss_weight,
                 **kwargs,
             )
+            for key, value in (
+                ("timestep_indices", timestep_indices),
+                ("position_ids", position_ids),
+                ("image_indices", image_indices),
+                ("text_indices", text_indices),
+            ):
+                if value is not None:
+                    columns[key] = value
             for key, values in columns.items():
                 if isinstance(values, list) and len(values) != len(x):
                     raise ValueError(f"H3 input column {key} has length {len(values)}, expected {len(x)}.")
@@ -279,6 +342,8 @@ class MiniMaxH3DiTModel(PreTrainedModel):
             ]
             if len(samples) == 1:
                 return self.forward(**samples[0])
+            if not self.config.audio_enabled:
+                return self._forward_image_batch(samples)
             return self._forward_batch(samples)
 
         image_inference = not self.config.audio_enabled and position_ids is not None
@@ -299,20 +364,19 @@ class MiniMaxH3DiTModel(PreTrainedModel):
         if num_pdd_heads is not None and num_pdd_heads != self.config.num_pdd_heads:
             raise ValueError("Condition schedule and transformer must have the same number of PDD heads.")
         if not self.config.audio_enabled:
-            if kwargs or any(
-                value is not None
-                for value in (
-                    audio_x,
-                    audio_pos_info,
-                    audio_latent_shape,
-                    training_target_audio,
-                    video_latent_shape,
-                    scheduler_audio,
-                    scheduler_video,
-                    negative_inputs,
+            self._validate_image_inputs(
+                dict(
+                    audio_x=audio_x,
+                    audio_pos_info=audio_pos_info,
+                    audio_latent_shape=audio_latent_shape,
+                    training_target_audio=training_target_audio,
+                    video_latent_shape=video_latent_shape,
+                    scheduler_audio=scheduler_audio,
+                    scheduler_video=scheduler_video,
+                    unconditional_inputs=negative_inputs,
+                    **kwargs,
                 )
-            ):
-                raise ValueError("Audio-free H3 expects visual rows without audio/video training metadata.")
+            )
             if training_target is not None and (pdd_step_index is None or image_loss_weight is None):
                 raise ValueError("H3-Image SFT requires a PDD step index and a loss weight.")
             skip_mask_out_condition = skip_mask_out_condition or update_mask is None

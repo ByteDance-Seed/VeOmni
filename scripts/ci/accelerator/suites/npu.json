@@ -459,6 +459,21 @@
     ]
   },
   {
+    "name": "npu-unit-40a-determinism",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
     "name": "npu-e2e-40",
     "suite": "e2e",
     "args": [
@@ -508,6 +523,17 @@
       "-s",
       "-x",
       "tests/optim/test_swap_adamw_device.py"
+    ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
     ]
   }
 ]

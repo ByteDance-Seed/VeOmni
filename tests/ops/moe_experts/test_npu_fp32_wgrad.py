@@ -163,6 +163,17 @@ def test_fp32_wgrad_keeps_bf16_forward_and_input_gradient(fake_npu):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_fp32_wgrad_flag_allows_a_frozen_expert_weight(fake_npu):
+    x, master, dy = _cpu_inputs()
+    counts = [6, 7]
+    inp = x.requires_grad_()
+    GmmFunction.apply(inp, master, counts, True).backward(dy)
+    expected = _grouped([dy], [master.bfloat16().transpose(1, 2)], group_list=counts, group_type=0)[0]
+    torch.testing.assert_close(inp.grad, expected, atol=0, rtol=0)
+    assert master.grad is None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("saved_hooks", [False, True])
 def test_fp32_weight_rematerialization_preserves_gradients_and_hook_fallback(fake_npu, saved_hooks):
     from contextlib import nullcontext

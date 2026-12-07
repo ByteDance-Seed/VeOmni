@@ -396,6 +396,14 @@ def _process_sample_qwen_vl_base(
         "video_grid_thw": video_grid_thw,
         "attention_mask": attention_mask.unsqueeze(0),
     }
+    # Qwen2.5-VL spaces video frames in temporal RoPE by the seconds each temporal
+    # grid covers. Mirror Qwen2_5_VLProcessor: the frames are already sampled, so
+    # the effective rate is VideoMetadata.sampled_fps, not the requested fps.
+    if video_metadata is not None and "second_per_grid_ts" in getattr(processor, "model_input_names", ()):
+        temporal_patch_size = processor.video_processor.temporal_patch_size
+        position_id_func_kwargs["second_per_grid_ts"] = torch.tensor(
+            [temporal_patch_size / metadata.sampled_fps for metadata in video_metadata]
+        )
 
     mm_token_type_ids = torch.zeros_like(input_ids)
     mm_token_type_ids[tokenized_example["image_mask"]] = 1

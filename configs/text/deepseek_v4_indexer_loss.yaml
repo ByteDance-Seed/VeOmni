@@ -109,9 +109,9 @@ model:
   chat_template: chatml
 
 data:
-  # tulu-3-sft-mixture/data, not tulu-3-sft-mixture/. get_data_files lists a directory
-  # non-recursively and takes the extension of its first sorted entry; if the parent holds a
-  # .cache entry it raises " files are not supported" before it ever sees a parquet.
+  # tulu-3-sft-mixture/data, not tulu-3-sft-mixture/. The parent only adds a README.md
+  # and dot-files, which scans skip, so either path loads the same shards; data/ is
+  # the documented layout.
   train_path: tulu-3-sft-mixture/data
   data_type: conversation
   max_seq_len: 8192
