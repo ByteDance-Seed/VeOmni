@@ -52,6 +52,18 @@ def test_rocm_platform_uses_pytorch_cuda_namespace(monkeypatch):
     assert RocmGpuPlatform().matches()
 
 
+@pytest.mark.parametrize(("architecture", "expected"), (("gfx90a", False), ("gfx942", True), ("gfx950", True)))
+def test_rocm_platform_architecture_allow_list(monkeypatch, architecture, expected):
+    monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
+    monkeypatch.setattr("veomni.ops.platform.gpu.torch.version.hip", "6.0", raising=False)
+    monkeypatch.setattr("veomni.ops.platform.gpu.get_rocm_gcn_arch", lambda: architecture)
+
+    platform = RocmGpuPlatform(architectures=("gfx942", "gfx950"))
+
+    assert platform.matches() is expected
+    assert "gfx942" in platform.describe()
+
+
 def test_default_gpu_requirement_supports_nvidia_and_rocm():
     """Default GPU requirements cover both platforms without architecture bounds."""
     requirement = GpuKernelRequirement()
@@ -81,6 +93,26 @@ def test_nvidia_platform_compute_capability_range(monkeypatch, cc, expected):
     assert NvidiaGpuPlatform(min_cc=80, max_cc=90).matches() is expected
 
 
+def test_kv_round_triton_row_rejects_ampere(monkeypatch):
+    """FP8 E4M3 needs SM89; on an A100 the row must fail to resolve, not fail to compile.
+
+    ``_triton_kernels`` casts to ``tl.float8e4nv``, which Triton enables from SM89
+    only, so registering this row as "any CUDA GPU" would let an A100 select it.
+    """
+    from veomni.ops import OP_REGISTRY
+
+    monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
+    monkeypatch.setattr("veomni.ops.platform.gpu.torch.version.hip", None, raising=False)
+    monkeypatch.setattr("veomni.ops.platform.gpu.get_gpu_compute_capability", lambda: 80)
+
+    entry = next(row for row in OP_REGISTRY.list_entries("kv_round", "deepseek_v4") if row.impl == "triton")
+    assert not entry.requirement.matches()
+    assert "compute capability >= 89" in entry.requirement.platforms[0].describe()
+
+    monkeypatch.setattr("veomni.ops.platform.gpu.get_gpu_compute_capability", lambda: 89)
+    assert entry.requirement.matches()
+
+
 def test_gpu_requirement_error_describes_supported_platforms(monkeypatch):
     """Requirement errors expose platform and architecture constraints."""
     monkeypatch.setattr("veomni.ops.platform.gpu.IS_CUDA_AVAILABLE", True)
@@ -103,6 +135,12 @@ def test_nvidia_platform_rejects_invalid_cc_range(kwargs):
     """Invalid NVIDIA CC intervals fail at registration construction time."""
     with pytest.raises(ValueError):
         NvidiaGpuPlatform(**kwargs)
+
+
+@pytest.mark.parametrize("architectures", ((), ["gfx942"], ("gfx942", "gfx942"), ("",)))
+def test_rocm_platform_rejects_invalid_architectures(architectures):
+    with pytest.raises(ValueError, match="architectures"):
+        RocmGpuPlatform(architectures=architectures)
 
 
 def test_gpu_requirement_requires_platforms():

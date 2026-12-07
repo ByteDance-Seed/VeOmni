@@ -31,6 +31,8 @@ from .attention.glm import flashmla_cudnn as glm_attn_flashmla
 from .indexer.deepseek_v4 import cann as dsv4_indexer_cann
 from .indexer.deepseek_v4 import eager as dsv4_indexer_eager
 from .indexer.deepseek_v4 import tilelang as dsv4_indexer_tilelang
+from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
+from .indexer.deepseek_v41 import tilelang as dsv41_indexer_tilelang
 from .indexer.glm import cudnn as glm_indexer_cudnn
 from .indexer.glm import eager as glm_indexer_eager
 
@@ -121,6 +123,33 @@ register_op(
     wrapper=dsv4_indexer_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "eager",
+    description="PyTorch DeepSeek-V4.1 two-stage sparse-attention indexer",
+    wrapper=dsv41_indexer_eager.wrapper,
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "tilelang",
+    description="TileLang DeepSeek-V4.1 two-stage sparse-attention indexer",
+    wrapper=dsv41_indexer_tilelang.wrapper,
+    requirement=_TILELANG,
+    requires=("tilelang",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "cann",
+    description="PyTorch DeepSeek-V4.1 two-stage sparse-attention indexer for CANN builds",
+    wrapper=dsv41_indexer_eager.wrapper,
+    requirement=NpuKernelRequirement(),
 )
 
 register_op(

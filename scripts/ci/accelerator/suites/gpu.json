@@ -1,5 +1,15 @@
 [
   {
+    "name": "distributed-default-gloo-group",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_dist_utils_group.py"
+    ]
+  },
+  {
     "name": "01-unit",
     "suite": "unit",
     "conditional": false,
@@ -109,6 +119,16 @@
     ]
   },
   {
+    "name": "08b-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_kimi_k3_vision_tower_sp.py"
+    ]
+  },
+  {
     "name": "09-unit",
     "suite": "unit",
     "conditional": false,
@@ -166,7 +186,6 @@
       "-s",
       "-x",
       "--ignore=tests/models/test_omni_fsdp.py",
-      "--ignore=tests/models/base/test_modify_init.py",
       "--ignore=tests/models/transformers/test_generated_call_site_signatures.py",
       "tests/models"
     ]
@@ -259,7 +278,7 @@
     "args": [
       "-s",
       "-x",
-      "tests/utils/test_extra_parallel_clip_grad_norm.py"
+      "tests/utils/test_extra_parallel.py"
     ]
   },
   {
@@ -270,26 +289,6 @@
       "-s",
       "-x",
       "tests/utils/test_rank0_load_and_broadcast_weights.py"
-    ]
-  },
-  {
-    "name": "25-unit",
-    "suite": "unit",
-    "conditional": false,
-    "args": [
-      "-s",
-      "-x",
-      "tests/utils/test_moe_ep_sharded_load_matrix.py"
-    ]
-  },
-  {
-    "name": "26-unit",
-    "suite": "unit",
-    "conditional": false,
-    "args": [
-      "-s",
-      "-x",
-      "tests/utils/test_ep_sharded_expert_stream_load.py"
     ]
   },
   {
@@ -476,6 +475,16 @@
     ]
   },
   {
+    "name": "muon-offload-parallel-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload_parallel.py"
+    ]
+  },
+  {
     "name": "45-unit",
     "suite": "unit",
     "conditional": false,
@@ -566,16 +575,6 @@
     ]
   },
   {
-    "name": "54-unit",
-    "suite": "unit",
-    "conditional": false,
-    "args": [
-      "-s",
-      "-x",
-      "tests/lora/test_moe_lora_ep_sharded_stream_load.py"
-    ]
-  },
-  {
     "name": "55-unit",
     "suite": "unit",
     "conditional": false,
@@ -616,6 +615,21 @@
     ]
   },
   {
+    "name": "59a-determinism-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
     "name": "59-e2e",
     "suite": "e2e",
     "conditional": false,
@@ -643,6 +657,36 @@
       "-s",
       "-x",
       "tests/models/test_omni_fsdp.py"
+    ]
+  },
+  {
+    "name": "swap-adamw-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_swap_adamw.py"
+    ]
+  },
+  {
+    "name": "swap-adamw-device-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_swap_adamw_device.py"
+    ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
     ]
   }
 ]

@@ -2,7 +2,7 @@
 
 This guide describes the **on-disk conversation schema** used by SeedOmni
 (`data_type: seedomni`) and the multisource preprocessors under
-``veomni/data/seed_omni/preprocess.py``. Preprocessors normalize each dataset's
+``veomni/data/seed_omni/preprocess``. Preprocessors normalize each dataset's
 raw `conversations` column into a uniform `user` / `assistant` turn list so the
 same pipeline feeds understanding (I2T), generation (T2I), and interleaved
 editing / UG training.
@@ -13,7 +13,7 @@ editing / UG training.
 parquet row (conversations + images)
         │
         ▼  conv_preprocess(<source_name>, …)
-        │  veomni/data/seed_omni/preprocess.py
+        │  veomni/data/seed_omni/preprocess
         ▼
 seedomni_transform.process_seedomni_example
         │  veomni/data/seed_omni/seedomni_transform.py
@@ -24,7 +24,7 @@ raw_batch["conversation_list"]  →  OmniModel modules (SigLIP / VQVAE / …)
 Set `data.data_type: seedomni` and point `data.train_path` at a multisource YAML
 (see ``configs/seed_omni/Janus/data.yaml``). Each source's ``names`` entry
 must match a key in ``SEED_OMNI_PREPROCESSOR_REGISTRY`` (or add your own
-preprocessor in ``veomni/data/seed_omni/preprocess.py``).
+preprocessor under ``veomni/data/seed_omni/preprocess`` and import it from that package).
 
 ## On-disk row schema (parquet / jsonl)
 
@@ -35,7 +35,7 @@ Each training sample is one row:
 | `source_name` | `str` | Preprocessor id, e.g. `imagenet1k`, `tulu-3-sft-mixture`, `sharegpt4v_cap_100k` |
 | `conversations` | JSON bytes / list | Chat messages (see below) |
 | `images` | `list[bytes]` | PNG/JPEG bytes, consumed **in conversation order** for every `{"type": "image"}` placeholder |
-| `videos` | `list[bytes \| str]` | Optional; paired in order with every `{"type": "video"}` placeholder |
+| `videos` | `list[bytes \| str \| {"path", "start", "end"}]` | Optional; paired in order with every `{"type": "video"}` placeholder. A dict reads `[start, end)` seconds from a shared file |
 | `audios` | `list[bytes \| str]` | Optional; paired in order with every `{"type": "audio"}` placeholder |
 
 Media bytes are **not** embedded inside `conversations`. Each media item is a
@@ -54,13 +54,15 @@ in order, and likewise per modality.
 - **Video** is decoded and frame-sampled once in the data layer, recording the
   source clip's `fps`, frame count, and kept `frames_indices` in
   `meta["video_metadata"]` (query `frame_timestamps()` and `duration` on the
-  metadata; see [Media](../design/media.md#3-timeline-rules)). For pre-decoded
+  metadata; see [Media](../design/media.md#3-timeline-rules)). A
+  `{"path", "start", "end"}` ref reads that half-open window of a shared file;
+  the recorded indices are relative to the window. For pre-decoded
   frame lists (PIL images or image bytes), declare the source capture rate via
   `data.mm_configs.frames_fps`.
 
 ## Normalized turn layout
 
-Each preprocessor in `veomni/data/seed_omni/preprocess.py` converts a source row
+Each preprocessor in `veomni/data/seed_omni/preprocess` converts a source row
 into `(constructed, media_refs)`:
 
 ```python
@@ -180,24 +182,22 @@ placeholders when it reaches `DynamicBatchingSizeDataset` / `TextBatchingStrateg
 
 ## Multisource training
 
-In-tree smoke configs live under `configs/seed_omni/fake_model/train/base.yaml`.
-For full model families (such as Janus on the `omniv2` branch / follow-up model
-PRs, where data sources are declared in `configs/seed_omni/Janus/data.yaml`),
-launch with:
+A family declares its data sources in its own `data.yaml` (Janus:
+`configs/seed_omni/Janus/data.yaml`). Launch with:
 
 ```bash
 # In-tree stand-in config:
 bash train.sh tasks/omni/train_omni.py configs/seed_omni/fake_model/train/base.yaml
 
-# Janus family config (on omniv2 / follow-up model PRs):
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Janus/janus_1.3b/train/base.yaml
+# Janus family config:
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Janus/janus/train/base.yaml
 ```
 
 See [Training and Inference](training_and_inference.md) for the full convert → train → resume → infer pipeline.
 
 ## Custom datasets
 
-Implement a preprocessor in `veomni/data/seed_omni/preprocess.py` returning
+Add a module under `veomni/data/seed_omni/preprocess`, import it from that package's `__init__.py`, and return
 `(constructed, media_refs)`, where `constructed` is the internal tuple form and
 `media_refs` keys the sample's media refs **by the item type they pair with**:
 
