@@ -255,6 +255,18 @@ def test_audio_preprocessor_encoder_and_sp_scatter():
     assert model._check_and_adjust_attn_implementation("sdpa") == "sdpa"
     assert model.forward(input_features=None, feature_lens=None) == {"audio_embeds": None}
 
+    # Empty audio batches must return non-empty kwargs so FSDP2 ``_to_kwargs`` does not index empty tuples.
+    from torch.distributed.fsdp._fully_shard._fsdp_state import _to_kwargs
+
+    text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
+    empty_pre = model.forward_pre(conversation_list=text_only_conv)
+    assert empty_pre == {"input_features": None}
+    args_tuple, kwargs_tuple = _to_kwargs((), empty_pre, torch.device("cpu"), False)
+    assert len(args_tuple) == 1 and kwargs_tuple[0] == {"input_features": None}
+    empty_fwd = model.forward(**empty_pre)
+    assert empty_fwd == {"audio_embeds": None}
+    assert model.forward_post(**empty_fwd) == {"conversation_list": text_only_conv}
+
     items = [
         ConversationItem(type="audio", value=torch.randn(m, NUM_MEL_BINS), role="user", meta={_OMNI_MEL_LEN: m})
         for m in (13, 100, 201)
