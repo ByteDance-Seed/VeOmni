@@ -541,9 +541,8 @@ class BaseTrainer(Stateful, ABC):
             self.environ_meter_callback,
             self.tqdm_callback,
             self.channel_loss_callback,
-            self.moe_monitor_callback,
-            self.wandb_callback,
             self.profile_callback,
+            # Save before rank-local MoE image generation and logging.
             # Weights first, then the cursor: at resume the DCP load frees its
             # materialization buffers before the dataloader prefetches, and at
             # save a crash between the two leaves weights whose trainer state is
@@ -551,6 +550,8 @@ class BaseTrainer(Stateful, ABC):
             # share CheckpointCallback so the sidecar export runs before load.
             self.checkpoint_callback,
             self.global_state_callback,
+            self.moe_monitor_callback,
+            self.wandb_callback,
             self.evaluate_callback,
         ]
         self.state = TrainerState()

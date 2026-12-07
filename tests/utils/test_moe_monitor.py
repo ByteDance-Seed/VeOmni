@@ -1042,19 +1042,9 @@ def test_base_trainer_orders_monitor_after_metric_producers_before_wandb(monkeyp
     trainer.args = SimpleNamespace(model=SimpleNamespace(lora_config={}))
     trainer._init_callbacks()
     order = [callback.name for callback in trainer._callbacks]
-    assert order == [
-        "environment",
-        "tqdm",
-        "channel_loss",
-        "moe_monitor",
-        "wandb",
-        "profile",
-        "checkpoint",
-        "global_state",
-        "evaluate",
-    ]
     assert order.index("environment") < order.index("moe_monitor")
     assert order.index("channel_loss") < order.index("moe_monitor")
+    assert order.index("checkpoint") < order.index("global_state") < order.index("moe_monitor")
     assert order.index("moe_monitor") < order.index("wandb")
 
 
