@@ -17,7 +17,7 @@ from veomni.arguments.omni_arguments_types import (
     build_omni_model_runtime_args,
     build_omni_module_runtime_args,
 )
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modules import OMNI_CONFIG_REGISTRY
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.processing import PackedConversation, preprocess_mot_inputs
@@ -98,12 +98,7 @@ def config_cls(model_type: str):
 
 
 def model_cls(model_type: str):
-    """Return the VeOmni-accelerated module class (training / graph hooks)."""
-    return OMNI_ACCELERATED_MODEL_REGISTRY[model_type]()
-
-
-def native_model_cls(model_type: str):
-    """Return the HF-native module class (eager inference weights)."""
+    """Return the registered module class (one class per ``model_type``)."""
     return OMNI_MODEL_REGISTRY[model_type]()
 
 

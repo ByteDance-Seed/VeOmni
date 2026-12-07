@@ -134,6 +134,13 @@ Common overrides:
 
 - `--train.global_batch_size` / `--train.micro_batch_size`: global vs per-step
   micro batch.
+- `--train.loss_reduction`: how a gradient-accumulation window is averaged
+  (`sample_mean`, default, averages micro-batches equally; `token_mean` scales
+  each micro-batch's backward by the loss node's group-reduced `_loss_tokens`
+  count and divides the accumulated gradients by the window's total tokens so
+  long samples are not diluted by short ones; supported for single-loss graphs
+  whose loss node emits `_loss_tokens` — see
+  [Loss Token Count Contract](../mixins/loss_tokens.md)).
 - `--data.max_seq_len`: packed sequence length.
 - `--train.checkpoint.output_dir`: run root; DCP checkpoints land in
   `<output_dir>/checkpoints/`.
@@ -141,6 +148,11 @@ Common overrides:
   save cadence.
 - `--train.wandb.enable false`: disable wandb for quick runs.
 - `--model.accelerator.fsdp_config.fsdp_mode`: the global FSDP mode.
+
+When `clip_grad_norm()` produces a non-finite norm (`NaN` or `Inf`),
+`OmniTrainer` logs a rank-0 warning and skips `optimizer.step()` for that step
+to protect model weights while still advancing the LR scheduler and zeroing
+gradients.
 
 ### Parallelism
 
@@ -194,7 +206,7 @@ flowchart TB
       I1["OmniInferencer + launcher YAML"] --> I2{any module not eager?}
       I2 -->|no: all eager| I3["OmniModel.from_pretrained<br/>same native classes"]
       I2 -->|yes: FSDP2 / DDP / EP| I4["OmniModelRuntime<br/>one ModuleRuntime per module"]
-      I4 --> I5["OMNI_ACCELERATED_MODEL_REGISTRY<br/>modules/*/accelerated/accelerated.py"]
+      I4 --> I5["OMNI_MODEL_REGISTRY<br/>modules/*/modeling.py"]
       I3 --> I6["OmniModel.generate"]
       I5 --> I6
     end
@@ -204,13 +216,14 @@ flowchart TB
 |--|-----------|-------------------|
 | CLI | `python tasks/omni/infer_omni_native.py` | `python tasks/omni/infer_omni.py <base.yaml>` (distributed: `bash train.sh ...`) |
 | Handle | `OmniModel` | all eager: `OmniModel`; any FSDP2 / DDP / extra-parallel module: `OmniModelRuntime` |
-| Module class | `modeling.py` via `OMNI_MODEL_REGISTRY` | eager modules: native `modeling.py`; distributed modules: `accelerated/accelerated.py` |
+| Module class | `modeling.py` via `OMNI_MODEL_REGISTRY` | the same `modeling.py` class, wrapped per module by `ModuleRuntime` |
 | Config | checkpoint `config.json` + `--infer_type` | `base.yaml` (graphs, per-module `accelerator` overlays, `--infer.*`) |
 | When to use | single-process HF-style load, no VeOmni launcher | YAML graphs, processor pipeline, FSDP2 / DDP / vocab-parallel inference |
 
-`generate()` always lives on the native `modeling.py`, so an all-eager Inferencer
-run builds the same object a native user gets from `OmniModel.from_pretrained`;
-the launcher only projects the YAML onto `OmniConfig` first. When the checkpoint
+`generate()` always lives on the module's `modeling.py` class, so an all-eager
+Inferencer run builds the same object a native user gets from
+`OmniModel.from_pretrained`; the launcher only projects the YAML onto
+`OmniConfig` first. When the checkpoint
 declares `generation_kwargs` defaults, `infer.generation_kwargs` overrides them
 per key rather than replacing the bag.
 

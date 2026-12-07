@@ -33,7 +33,7 @@ from torch.distributed.tensor import DTensor
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -154,7 +154,7 @@ def _build_modules(*, attn_implementation: str, device: torch.device, dtype: tor
     """The two modules the SP path touches, seeded with the same weights on every rank."""
     torch.manual_seed(2026)
     ops = make_eager_ops_config(attn_implementation=attn_implementation)
-    text_encoder = OMNI_ACCELERATED_MODEL_REGISTRY["janus_text_encoder"]()(
+    text_encoder = OMNI_MODEL_REGISTRY["janus_text_encoder"]()(
         OMNI_CONFIG_REGISTRY["janus_text_encoder"]()(
             vocab_size=VOCAB,
             hidden_size=HIDDEN,
@@ -167,7 +167,7 @@ def _build_modules(*, attn_implementation: str, device: torch.device, dtype: tor
     # ``OMNI_CONFIG_REGISTRY[key]`` is a factory returning the class, so it takes
     # two calls (the qwen3_moe harness does the same). The backbone owns no wte /
     # lm_head: ``embed_tokens`` is an ``nn.Identity`` over the text encoder's.
-    llm = OMNI_ACCELERATED_MODEL_REGISTRY["janus_llama"]()(
+    llm = OMNI_MODEL_REGISTRY["janus_llama"]()(
         OMNI_CONFIG_REGISTRY["janus_llama"]()(text_config=_TEXT_CONFIG, ops_implementation=ops)
     )
     return {
