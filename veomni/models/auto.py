@@ -261,8 +261,11 @@ def build_foundation_model(
         _validate_attention_parallelism(effective_attn)
     else:
         for cfg in _iter_configs(config_path):
+            cfg_ops = getattr(cfg, "ops_config", None)
             _validate_attention_parallelism(
-                attn_implementation if attn_implementation is not None else cfg.ops_config.attn_implementation
+                attn_implementation
+                if attn_implementation is not None
+                else getattr(cfg_ops, "attn_implementation", None)
             )
 
     if config_kwargs is None:
@@ -270,14 +273,24 @@ def build_foundation_model(
 
     if isinstance(config_path, PretrainedConfig):
         config = config_path
-        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+        if hasattr(config, "_apply_ops_overrides"):
+            config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
     else:
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:
             load_kwargs["attn_implementation"] = attn_implementation
         config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
-    effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
+    config_ops = getattr(config, "ops_config", None)
+    effective_attn = (
+        attn_implementation
+        if attn_implementation is not None
+        else (
+            config_ops.attn_implementation
+            if config_ops is not None
+            else (ops_implementation.attn_implementation if ops_implementation is not None else None)
+        )
+    )
 
     check_context_parallel_supported(config)
     check_model_build_prerequisites(config)
