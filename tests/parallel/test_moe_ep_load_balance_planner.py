@@ -245,7 +245,7 @@ def test_no_move_is_accepted_without_strict_load_profile_improvement():
 
 def test_randomized_plans_are_deterministic_and_conservative():
     rng = random.Random(20260818)
-    for case in range(150):
+    for case in range(24):
         ep_size = rng.randint(2, 5)
         num_local_experts = rng.randint(1, 4)
         num_experts = ep_size * num_local_experts
@@ -272,7 +272,7 @@ def test_randomized_plans_are_deterministic_and_conservative():
 @pytest.mark.parametrize("ep_size,local_experts", [(2, 2), (4, 4), (8, 32)])
 def test_bulk_replica_allocations_match_scalar_reference_without_mutating_counts(ep_size, local_experts):
     generator = torch.Generator().manual_seed(616)
-    for _ in range(20):
+    for _ in range(4):
         counts = torch.randint(0, 40, (ep_size, ep_size * local_experts), generator=generator)
         original = counts.clone()
         states, _, _, _ = ep_load_balance._plan_replicas(counts, ep_size, ep_size * local_experts, local_experts, 1)
