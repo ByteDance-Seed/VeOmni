@@ -44,7 +44,7 @@ keep the dtype they have after model parallelization.
 
 ## Weight export
 
-- **In-memory weight iteration ([`export_weights`](../../veomni/models/checkpoint/convert.py#L453)).**
+- **In-memory weight iteration ([`export_weights`](../../veomni/models/checkpoint/convert.py#L460)).**
   The default export includes frozen PLE tables and crops padded runtime rows
   back to their logical checkpoint row counts via
   [`crop_hf_export_tensor`](../../veomni/models/transformers/qwen4_exp/checkpoint_tensor_converter.py#L107).

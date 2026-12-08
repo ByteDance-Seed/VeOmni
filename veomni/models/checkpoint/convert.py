@@ -315,6 +315,20 @@ def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, 
     return {fqn: shard_index_from_filename(filename) for fqn, filename in weight_map.items()}
 
 
+def _step_unwrap_model(
+    model: Union["nn.Module", "PreTrainedModel"],
+) -> Optional[Union["nn.Module", "PreTrainedModel"]]:
+    """Return one level inside a DDP ``.module`` or PEFT ``.get_base_model()`` wrapper, if any."""
+    inner = getattr(model, "module", None)
+    if isinstance(inner, nn.Module):
+        return inner
+    if hasattr(model, "get_base_model"):
+        base = model.get_base_model()
+        if base is not model:
+            return base
+    return None
+
+
 def _unwrap_model_for_fqn_mapping(
     model: Union["nn.Module", "PreTrainedModel"],
 ) -> Union["nn.Module", "PreTrainedModel"]:
@@ -322,16 +336,10 @@ def _unwrap_model_for_fqn_mapping(
     seen: set[int] = set()
     while id(model) not in seen:
         seen.add(id(model))
-        inner = getattr(model, "module", None)
-        if isinstance(inner, nn.Module):
-            model = inner
-            continue
-        if hasattr(model, "get_base_model"):
-            base = model.get_base_model()
-            if base is not model:
-                model = base
-                continue
-        break
+        nxt = _step_unwrap_model(model)
+        if nxt is None:
+            break
+        model = nxt
     return model
 
 
@@ -398,8 +406,7 @@ def resolve_fqn_to_index_mapping_for_save(
         cached = getattr(cur, "_veomni_prepared_fqn_to_index_mapping", None)
         if cached is not None:
             return cached
-        inner = getattr(cur, "module", None)
-        cur = inner if isinstance(inner, nn.Module) else None
+        cur = _step_unwrap_model(cur)
     return maybe_convert_fqn_to_index_mapping(fqn_to_index_mapping, model)
 
 

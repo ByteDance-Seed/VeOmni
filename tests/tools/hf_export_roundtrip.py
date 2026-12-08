@@ -203,12 +203,12 @@ def assert_mapping_preserves_current_spelling(model) -> None:
     """
     from veomni.models.checkpoint.weights import _convert_weight_key
 
-    for cls in type(model).__mro__:
-        if "_checkpoint_conversion_mapping" not in vars(cls):
-            continue
-        for name in model.state_dict():
-            converted = _convert_weight_key(name, model)
-            assert converted == name, (
-                f"{cls.__name__} rewrites an already-current key: {name!r} -> {converted!r}. "
-                "The conversion mapping must only rename pre-5.23 spellings."
-            )
+    assert hasattr(model, "_checkpoint_conversion_mapping"), (
+        f"{type(model).__name__} must declare _checkpoint_conversion_mapping"
+    )
+    for name in model.state_dict():
+        converted = _convert_weight_key(name, model)
+        assert converted == name, (
+            f"{type(model).__name__} rewrites an already-current key: {name!r} -> {converted!r}. "
+            "The conversion mapping must only rename pre-5.23 spellings."
+        )
