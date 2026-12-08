@@ -712,6 +712,10 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
     _keep_in_fp32_modules = ["indexer.weights_proj"]
 
+    def get_ignore_modules_in_mixed_precision(self):
+        """Keep FP32 MoE router weights in a dedicated FSDP unit so decoder layers stay uniform-dtype."""
+        return (GlmMoeDsaTopkRouter,)
+
     @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)

@@ -519,6 +519,10 @@ class DeepseekV3PreTrainedModel(PreTrainedModel):
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.61.*"]
 
+    def get_ignore_modules_in_mixed_precision(self):
+        """Keep FP32 MoE router weights in a dedicated FSDP unit so decoder layers stay uniform-dtype."""
+        return (DeepseekV3TopkRouter,)
+
     @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
