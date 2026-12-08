@@ -1,17 +1,15 @@
 # Cosmos3-Nano LIBERO forward dynamics, online.
-# Same graph and modules as online_wam.yaml. Each sample is stamped
-# forward_dynamics: latent frame 0 and the whole action stay clean, and the
-# later video frames are the trained term.
+# Same graph as online_wam.yaml. Each sample is stamped forward_dynamics:
+# latent frame 0 and the whole action stay clean, and the later video frames
+# are the trained term. modules_train_forward_dynamics.yaml sets loss_scale 10.
+# The data path stays the LIBERO shards until the DROID set is available.
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_forward_dynamics.yaml
-#
-# The shared graph still runs embed_policy / decode_policy and rejects any
-# action_mode other than wam, so this launcher sets the sample mode only.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_train.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_train_forward_dynamics.yaml
     train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
   ops_implementation:
     attn_implementation: flash_attention_2

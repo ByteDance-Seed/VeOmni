@@ -28,11 +28,12 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/offline_embedding.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/t2v/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
 | `train/action/online_wam.yaml` | Online LIBERO wam. `data.train_path` is the shared `seedomni` directory. |
-| `train/action/online_forward_dynamics.yaml` | Same graph and modules, `mode: forward_dynamics`. |
+| `train/action/online_forward_dynamics.yaml` | Same graph, `mode: forward_dynamics`. Video loss is on. |
 | `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. |
 | `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one of the three modes. |
 | `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
 | `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
+| `train/action/modules_train_forward_dynamics.yaml` | Same modules. `loss_scale: 10` keeps the video term. The action is conditioning. |
 | `train/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
 | `train/t2v/graph_online.yaml` | T2V online DAG. |
 | `train/action/graph_online.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |

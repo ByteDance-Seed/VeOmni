@@ -26,6 +26,8 @@ from veomni.data.seed_omni.utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
     DOMAIN_ID_KEY,
+    FORWARD_DYNAMICS_ACTION_MODE,
+    INVERSE_DYNAMICS_ACTION_MODE,
     RAW_ACTION_DIM_KEY,
     WAM_ACTION_MODE,
 )
@@ -56,11 +58,39 @@ SIGNAL_VIDEO_COMPLETE = "video_complete"
 SIGNAL_WAM_COMPLETE = "wam_complete"
 
 
-def _require_wam(action: ConversationItem, index: int) -> None:
-    """This graph trains ``wam``. Other modes stay on the sample for a later graph."""
+def _training_action_mode(action: ConversationItem, index: int) -> str:
+    """The mode this graph can train. Inverse dynamics stays rejected until its mask exists."""
     mode = action.meta.get(ACTION_MODE_KEY)
-    if mode != WAM_ACTION_MODE:
-        raise ValueError(f"policy sample {index} has action_mode {mode!r}; this graph trains {WAM_ACTION_MODE!r}.")
+    if mode in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE):
+        return str(mode)
+    if mode == INVERSE_DYNAMICS_ACTION_MODE:
+        raise ValueError(
+            f"policy sample {index} has action_mode {mode!r}; inverse dynamics is not trained on this graph yet."
+        )
+    raise ValueError(
+        f"policy sample {index} has action_mode {mode!r}; "
+        f"this graph trains {WAM_ACTION_MODE!r} or {FORWARD_DYNAMICS_ACTION_MODE!r}."
+    )
+
+
+def _condition_masks(
+    mode: str, frames: int, steps: int, history: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Clean-frame masks. 1 is conditioning and stays out of the noised region.
+
+    ``wam`` and ``forward_dynamics`` both keep latent frame 0. ``wam`` also keeps
+    the action history. ``forward_dynamics`` keeps every action step.
+    """
+    if mode not in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE):
+        raise ValueError(f"no condition mask for action_mode {mode!r}.")
+    video = torch.zeros((frames, 1, 1), device=device, dtype=torch.float32)
+    video[:1] = 1.0
+    action = torch.zeros((steps, 1), device=device, dtype=torch.float32)
+    if mode == FORWARD_DYNAMICS_ACTION_MODE:
+        action.fill_(1.0)
+    elif history:
+        action[:history] = 1.0
+    return video, action
 
 
 # Fallback transcription of the release ``scheduler/scheduler_config.json``.
@@ -723,7 +753,6 @@ class TrainingMixin(TrainingModuleMixin):
                 raise ValueError(f"policy sample {index} has no latent yet.")
             if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
                 raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
-            _require_wam(action, index)
             clips.append(clip)
             actions.append(action)
         self._conversation_carrier = conversation_list
@@ -734,6 +763,7 @@ class TrainingMixin(TrainingModuleMixin):
             "actions": [item.value.to(self.device) for item in actions],
             "domain_ids": [int(item.meta[DOMAIN_ID_KEY]) for item in actions],
             "raw_action_dims": [int(item.meta[RAW_ACTION_DIM_KEY]) for item in actions],
+            "action_modes": [_training_action_mode(item, index) for index, item in enumerate(actions)],
         }
 
     @post_forward("embed_policy")
@@ -811,7 +841,7 @@ class TrainingMixin(TrainingModuleMixin):
             clip, action = videos[0], rows[0]
             if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
                 raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
-            _require_wam(action, index)
+            _training_action_mode(action, index)
             clips.append(clip)
             actions.append(action)
         return {
@@ -963,15 +993,18 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
         actions: list[torch.Tensor],
         domain_ids: list[int],
         raw_action_dims: list[int],
+        action_modes: list[str],
         *,
         num_history_actions: int = 0,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """Policy noising: latent frame 0 stays clean, and the action is fully noised when history is 0.
+        """Noise one sample from its ``action_mode``.
 
-        Video rows go through ``proj_in``. Action rows go through ``action_proj_in``
-        plus ``action_modality_embed``. Both get the same per-sample sigma. The
-        padded action tail stays 0. This does not draw the T2V / I2V / V2V prefix.
+        ``wam`` keeps latent frame 0 and the action history. ``forward_dynamics``
+        keeps latent frame 0 and every action step. Video rows go through
+        ``proj_in``. Action rows go through ``action_proj_in`` plus
+        ``action_modality_embed``. Both get the same per-sample sigma. The padded
+        action tail stays 0. This does not draw the T2V / I2V / V2V prefix.
         """
         del kwargs
         self._refuse_lora()
@@ -979,7 +1012,7 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
         if history < 0:
             raise ValueError(f"num_history_actions must be >= 0, got {num_history_actions}.")
         noisy, video_targets, video_masks, action_noisy, action_targets, action_masks, timesteps = self.sample_policy(
-            latents, actions, raw_action_dims, num_history_actions=history
+            latents, actions, raw_action_dims, action_modes, num_history_actions=history
         )
         video_rows = [patchify_latent(latent, self.patch_size) for latent in noisy]
         video_hidden = [self.proj_in(rows.to(self.proj_in.weight.dtype)) for rows in video_rows]
@@ -1085,6 +1118,7 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
         latents: list[torch.Tensor],
         actions: list[torch.Tensor],
         raw_action_dims: list[int],
+        action_modes: list[str],
         *,
         num_history_actions: int = 0,
     ) -> tuple[
@@ -1098,14 +1132,15 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
     ]:
         """One shared sigma per sample, then video noise, then action noise.
 
-        The video mask is 1 on latent frame 0 and 0 after it. The action mask is 1
-        on the history prefix and 0 everywhere else. Columns ``raw_action_dim:`` of
-        the action noise and of ``x_t`` stay 0.
+        ``wam`` and ``forward_dynamics`` keep latent frame 0. ``wam`` keeps the
+        action history and noises the rest. ``forward_dynamics`` keeps every
+        action step. Columns ``raw_action_dim:`` of the action noise and of
+        ``x_t`` stay 0.
         """
-        if not len(latents) == len(actions) == len(raw_action_dims) or not latents:
+        if not len(latents) == len(actions) == len(raw_action_dims) == len(action_modes) or not latents:
             raise ValueError(
-                f"sample_policy needs one latent, action and raw dim per sample, got {len(latents)}, "
-                f"{len(actions)} and {len(raw_action_dims)}."
+                "sample_policy needs one latent, action, raw dim and mode per sample, "
+                f"got {len(latents)}, {len(actions)}, {len(raw_action_dims)} and {len(action_modes)}."
             )
         history = int(num_history_actions)
         generator = self._sampling_generator()
@@ -1114,20 +1149,11 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
         sigmas = self.train_time_sampler(count, generator=generator, shift=shift).to(torch.float32)
         noisy, video_targets, video_masks = [], [], []
         action_noisy, action_targets, action_masks, timesteps = [], [], [], []
-        for index, (clean, action, raw_dim) in enumerate(zip(latents, actions, raw_action_dims)):
+        for index, (clean, action, raw_dim, mode) in enumerate(zip(latents, actions, raw_action_dims, action_modes)):
             clean = clean.float()
             if clean.ndim != 4 or int(clean.shape[1]) < 1:
                 raise ValueError(f"policy latent must be (C, T, H, W) with T >= 1, got {tuple(clean.shape)}.")
             sigma = sigmas[index : index + 1]
-            video_noise = torch.randn(clean.shape, generator=generator, dtype=torch.float32).to(clean.device)
-            video_mask = torch.zeros((int(clean.shape[1]), 1, 1), device=clean.device, dtype=torch.float32)
-            video_mask[:1] = 1.0
-            effective = sigma.to(device=video_noise.device).reshape(1, 1, 1) * (1.0 - video_mask)
-            x_t, target = interpolate(video_noise, clean, effective)
-            noisy.append(x_t)
-            video_targets.append(target)
-            video_masks.append(video_mask)
-
             matrix = action.float()
             if matrix.ndim != 2 or int(matrix.shape[1]) != self.config.action_dim:
                 raise ValueError(
@@ -1139,13 +1165,19 @@ class Cosmos3FlowConnector(TrainingMixin, BaseMixin, InferenceMixin, PretrainedO
             steps = int(matrix.shape[0])
             if history > steps:
                 raise ValueError(f"num_history_actions {history} exceeds the {steps} action steps.")
+            video_mask, action_mask = _condition_masks(str(mode), int(clean.shape[1]), steps, history, clean.device)
+            video_noise = torch.randn(clean.shape, generator=generator, dtype=torch.float32).to(clean.device)
+            effective = sigma.to(device=video_noise.device).reshape(1, 1, 1) * (1.0 - video_mask)
+            x_t, target = interpolate(video_noise, clean, effective)
+            noisy.append(x_t)
+            video_targets.append(target)
+            video_masks.append(video_mask)
+
             matrix = matrix.clone()
             matrix[:, width:] = 0
             action_noise = torch.randn(matrix.shape, generator=generator, dtype=torch.float32).to(matrix.device)
             action_noise[:, width:] = 0
-            action_mask = torch.zeros((steps, 1), device=matrix.device, dtype=torch.float32)
-            if history:
-                action_mask[:history] = 1.0
+            action_mask = action_mask.to(device=matrix.device)
             effective_action = sigma.to(device=action_noise.device).reshape(1, 1) * (1.0 - action_mask)
             action_x, action_target = interpolate(action_noise, matrix, effective_action)
             action_x = action_x.clone()

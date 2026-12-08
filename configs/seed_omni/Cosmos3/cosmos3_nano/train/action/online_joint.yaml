@@ -6,8 +6,9 @@
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_joint.yaml
 #
-# The shared graph still runs embed_policy / decode_policy and rejects any
-# action_mode other than wam, so a sample drawn as another mode stops the step.
+# A drawn inverse_dynamics sample still stops the step. A drawn
+# forward_dynamics sample takes that mask, but this recipe keeps loss_scale 0,
+# so its video term does not enter the loss.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano

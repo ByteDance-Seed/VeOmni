@@ -1,5 +1,6 @@
 # Cosmos3-Nano online action training. The prompt still enters the MoT.
-# Video goes through embed_policy (latent frame 0 clean); the action is noised.
+# embed_policy reads action_mode. wam noises the action past its history.
+# forward_dynamics keeps latent frame 0 and the whole action clean.
 - { from: cosmos3_text_encoder.encode,              to: cosmos3_mot }
 - { from: cosmos3_vae.encode,                       to: cosmos3_flow_connector.embed_policy }
 - { from: cosmos3_flow_connector.embed_policy,      to: cosmos3_mot }

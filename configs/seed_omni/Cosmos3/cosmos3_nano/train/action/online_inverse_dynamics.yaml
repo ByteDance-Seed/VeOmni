@@ -4,8 +4,8 @@
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_inverse_dynamics.yaml
 #
-# The shared graph still runs embed_policy / decode_policy and rejects any
-# action_mode other than wam, so this launcher sets the sample mode only.
+# The shared graph still rejects inverse_dynamics. This launcher only stamps
+# the sample mode.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano

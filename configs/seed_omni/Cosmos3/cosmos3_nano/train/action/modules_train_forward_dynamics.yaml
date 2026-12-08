@@ -1,0 +1,55 @@
+# Cosmos3-Nano forward-dynamics modules. Same as modules_train.yaml except the
+# video term is trained: the whole action is conditioning, so its loss is 0.
+#
+# Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
+# module with decoder blocks; the others have nothing to recompute and do not support it.
+#
+# Joint training of both towers: set `train_joint_reasoner: true` on BOTH
+# cosmos3_text_encoder (releases embed_tokens) and cosmos3_mot (releases the
+# reasoner blocks).
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    train_joint_reasoner: false
+    max_sequence_length: 2048
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    # The preprocessor already cut a 17-frame, 20 fps window. Sampling at that
+    # rate keeps every frame (17 = 4k+1), so the 16 action steps stay aligned.
+    sample_fps: 20
+    min_frames: 5
+    max_frames: 117
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+  model_config:
+    train_joint_reasoner: false
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    freeze_action: false
+    # Connector default. The action term is 0 because every action step is conditioned.
+    loss_scale: 10
+    num_train_timesteps: 1000
+    train_time_video_distribution: waver
+    resolution: "256"
+    shift:
+      "256": 3
+      "480": 5
+      "720": 10
+    conditioning_config:  # clean latent-prefix frames: 70% T2V, 20% I2V, 10% V2V
+      0: 0.7
+      1: 0.2
+      2: 0.1
+    seed: 42

@@ -3,9 +3,8 @@
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_wam.yaml
 #
-# mode wam keeps latent frame 0 clean and noises the action. The four action
-# recipes share the graph and the modules. loss_scale 0 in modules_train.yaml
-# drops the video term, so this run learns the action.
+# mode wam keeps latent frame 0 clean and noises the action. loss_scale 0 in
+# modules_train.yaml drops the video term, so this run learns the action.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
