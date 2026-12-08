@@ -6,8 +6,9 @@ import pytest
 import torch
 
 from veomni.distributed.moe.ep_load_balance import _build_ep_balance_plan_from_counts
-from veomni.distributed.moe.moe_utils import alias_permute, compact_unpermute
+from veomni.distributed.moe.moe_utils import alias_permute
 from veomni.distributed.moe.weighted_combine import _WeightedCombine, weighted_combine
+from veomni.ops.kernels.moe_experts.shared.unpermute import eager
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -47,11 +48,11 @@ def test_native_weighted_combine_matches_eager(tokens, hidden, topk):
     gradient = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
     reference_values = values.detach().clone().requires_grad_()
     reference_weights = weights.detach().clone().requires_grad_()
-    expected = compact_unpermute(
+    expected = eager(
         reference_values.index_select(0, logical_to_physical),
-        reference_weights,
-        (tokens, hidden),
-        logical_order,
+        reference_weights.flatten().index_select(0, logical_order),
+        logical_order // topk,
+        num_tokens=tokens,
     )
     expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
     with patch.object(_WeightedCombine, "apply", wraps=_WeightedCombine.apply) as fused:

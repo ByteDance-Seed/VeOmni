@@ -85,7 +85,7 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     """Both ``triton`` and ``eager`` are atomic-free and deterministic, so NVIDIA CUDA uses ``triton`` in both modes."""
     import veomni.ops as ops
     import veomni.utils.device as device
-    from veomni.distributed.moe.moe_utils import unpermute
+    from veomni.distributed.moe.moe_utils import compact_unpermute, unpermute
 
     selected = []
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", True)
@@ -98,11 +98,49 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     for deterministic in (False, True):
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda enabled=deterministic: enabled)
         unpermute(x, weights, x.shape, mapping, mask)
-        assert selected[-1] == "triton"
+        compact_unpermute(x, weights, x.shape, mapping)
+        assert selected[-2:] == ["triton", "triton"]
 
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", False)
     unpermute(x, weights, x.shape, mapping, mask)
-    assert selected[-1] == "eager"
+    compact_unpermute(x, weights, x.shape, mapping)
+    assert selected[-2:] == ["eager", "eager"]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not is_nvidia_cuda_device(get_device_type()), reason="Requires NVIDIA CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cuda_compact_unpermute_matches_standard_without_replicas(dtype):
+    from veomni.distributed.moe.moe_utils import compact_unpermute, generate_weights_idx, unpermute
+
+    torch.manual_seed(112)
+    device = get_device_type()
+    tokens, topk, experts, hidden = 257, 8, 16, 128
+    selected = (torch.arange(tokens, device=device)[:, None] + torch.arange(topk, device=device)) % experts
+    order = torch.argsort(selected.flatten(), stable=True)
+    routing_map = torch.nn.functional.one_hot(selected, experts).sum(1).T
+    rows = torch.randn(tokens * topk, hidden, device=device, dtype=dtype).requires_grad_()
+    weights = torch.rand(tokens, topk, device=device, dtype=dtype).requires_grad_()
+    gradient = torch.randn(tokens, hidden, device=device, dtype=dtype)
+    reference_rows, reference_weights = (
+        rows.detach().clone().requires_grad_(),
+        weights.detach().clone().requires_grad_(),
+    )
+    expected = unpermute(
+        reference_rows,
+        generate_weights_idx(reference_weights, selected, experts),
+        gradient.shape,
+        order // topk,
+        routing_map,
+    )
+    actual = compact_unpermute(rows, weights, gradient.shape, order)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for left, right in zip(
+        torch.autograd.grad(actual, (rows, weights), gradient),
+        torch.autograd.grad(expected, (reference_rows, reference_weights), gradient),
+        strict=True,
+    ):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

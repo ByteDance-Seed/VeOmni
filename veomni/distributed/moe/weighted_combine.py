@@ -51,8 +51,8 @@ def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
     user indices). Metadata shape/device checks do not add GPU value scans.
     The CUDA and Ascend BF16 paths support first-order gradients for hidden
     widths aligned to 16 elements. Ascend additionally bounds packed sort keys
-    to exact FP32 integers and requires Triton-Ascend. Other inputs retain the
-    original PyTorch implementation.
+    to exact FP32 integers and requires Triton-Ascend. Other inputs restore
+    logical rows and use the standard routed-row combine.
     """
     if value.ndim != 2 or weights.ndim != 2 or weights.shape[1] <= 0:
         raise ValueError("Expected expert rows and nonempty top-k weights as matrices.")

@@ -123,13 +123,21 @@ def compact_permute(tokens: torch.Tensor, selected_experts: torch.Tensor):
     return _PermuteTokens.apply(tokens, token_indices, topk), order
 
 
+def _combine_routed_rows(tokens, weights, token_indices, num_tokens):
+    from ...ops import VeomniOp
+
+    # Both implementations use deterministic FP32 accumulation. CUDA can
+    # fuse weighting and accumulation without an FP32 copy of the routed rows.
+    supported_weights = weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    impl = "triton" if supported_weights and _use_triton_gather_sum(tokens, token_indices) else "eager"
+    return VeomniOp("moe_unpermute", "standard", impl)(tokens, weights, token_indices, num_tokens=num_tokens)
+
+
 def compact_unpermute(tokens, routing_weights, hidden_states_shape, occurrence_order):
     """Combine expert-major rows with the shared deterministic FP32 reduction."""
     weights = routing_weights.reshape(-1).index_select(0, occurrence_order)
     token_indices = torch.div(occurrence_order, routing_weights.shape[-1], rounding_mode="floor")
-    from ...ops.kernels.moe_experts.shared.unpermute import eager
-
-    return eager(tokens, weights, token_indices, num_tokens=hidden_states_shape[0])
+    return _combine_routed_rows(tokens, weights, token_indices, hidden_states_shape[0])
 
 
 class _OrderedAliasGather(torch.autograd.Function):
@@ -244,20 +252,7 @@ def unpermute(
 
     tokens_weight = routing_weights.T.contiguous().masked_select(routing_map.bool())
 
-    from ...ops import VeomniOp
-    from ...utils.device import IS_CUDA_AVAILABLE, get_device_type
-
-    # Both `triton` and `eager` accumulate deterministically in FP32 without atomics,
-    # so NVIDIA CUDA uses the fused Triton kernel even when deterministic algorithms
-    # are enabled.
-    impl = (
-        "triton"
-        if IS_CUDA_AVAILABLE and torch.version.hip is None and tokens.device.type == get_device_type()
-        else "eager"
-    )
-    return VeomniOp("moe_unpermute", "standard", impl)(
-        tokens, tokens_weight, permutation_mapping, num_tokens=hidden_states_shape[0]
-    ).to(out_dtype)
+    return _combine_routed_rows(tokens, tokens_weight, permutation_mapping, hidden_states_shape[0]).to(out_dtype)
 
 
 def generate_weights_idx(routing_weights: torch.Tensor, selected_experts: torch.Tensor, num_experts) -> torch.Tensor:
