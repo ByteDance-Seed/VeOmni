@@ -2460,3 +2460,77 @@ class TestMiniMaxM3VLConverter:
         model_keys = set(model.state_dict())
         assert sorted(model_keys - converted) == []
         assert sorted(converted - model_keys) == []
+
+
+def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path):
+    """``moe_split.py`` splits Qwen3-Omni thinker fused experts while keeping ``thinker.`` keys."""
+    import importlib.util
+
+    from safetensors.torch import load_file, save_file
+    from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
+
+    spec = importlib.util.spec_from_file_location(
+        "moe_split",
+        Path(__file__).resolve().parents[3] / "scripts" / "moe_ckpt_merge" / "moe_split.py",
+    )
+    moe_split = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(moe_split)
+
+    fused_dir = tmp_path / "fused"
+    split_dir = tmp_path / "split"
+    fused_dir.mkdir()
+
+    cfg = Qwen3OmniMoeConfig()
+    cfg.thinker_config.text_config.num_hidden_layers = 1
+    cfg.thinker_config.text_config.num_experts = 2
+    cfg.thinker_config.text_config.hidden_size = 8
+    cfg.thinker_config.text_config.moe_intermediate_size = 4
+    cfg.talker_config.text_config.num_hidden_layers = 0
+    cfg.save_pretrained(fused_dir)
+
+    gate_up = torch.arange(2 * 8 * 8, dtype=torch.bfloat16).reshape(2, 8, 8)
+    down = torch.arange(2 * 8 * 4, dtype=torch.bfloat16).reshape(2, 8, 4)
+    embed = torch.ones((16, 8), dtype=torch.bfloat16)
+    save_file(
+        {
+            "thinker.model.embed_tokens.weight": embed,
+            "thinker.model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "thinker.model.layers.0.mlp.experts.down_proj": down,
+        },
+        str(fused_dir / "model.safetensors"),
+    )
+
+    moe_split.main(str(fused_dir), str(split_dir))
+    split_tensors = load_file(str(split_dir / "model.safetensors"))
+
+    assert (split_dir / "config.json").is_file()
+    assert "thinker.model.layers.0.mlp.experts.gate_up_proj" not in split_tensors
+    assert "thinker.model.layers.0.mlp.experts.down_proj" not in split_tensors
+    assert torch.equal(split_tensors["thinker.model.embed_tokens.weight"], embed)
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate)
+        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up)
+        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
+
+    flat_fused_dir = tmp_path / "flat_fused"
+    flat_split_dir = tmp_path / "flat_split"
+    flat_fused_dir.mkdir()
+    from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+
+    flat_cfg = Qwen3MoeConfig(num_hidden_layers=1, num_experts=2, hidden_size=8, moe_intermediate_size=4)
+    flat_cfg.save_pretrained(flat_fused_dir)
+    save_file(
+        {
+            "model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "model.layers.0.mlp.experts.down_proj": down,
+        },
+        str(flat_fused_dir / "model.safetensors"),
+    )
+    moe_split.main(str(flat_fused_dir), str(flat_split_dir))
+    flat_split_tensors = load_file(str(flat_split_dir / "model.safetensors"))
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])

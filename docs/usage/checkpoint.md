@@ -20,7 +20,7 @@ checkpoints/global_step_{N}/
 
 - **Per-rank `loader/` & `extra_state/`**: iterable datasets shard by `dp_rank`, so every rank persists its own cursor, RNG, and scheduler state.
 - **Split `ckpt/` vs `optimizer/`**: weights and optimizer state live in separate DCP directories so weights can be exported or archived independently.
-- **Completion markers**: a step is complete only when `checkpoint_manifest.json` and `.metadata` inside every DCP directory are present. Automatic discovery (`train.checkpoint.load_path: auto`) skips incomplete steps, whereas an explicit `load_path` pointing to an incomplete step fails validation.
+- **Completion markers**: a step is complete only when `checkpoint_manifest.json` and `.metadata` inside every DCP directory are present. Automatic discovery (`train.checkpoint.load_path: auto`) calls `checkpoint_is_complete` to skip incomplete steps, whereas an explicit `load_path` does not run this check (if trainer state is missing, the run resumes weights only and logs a warning).
 - **Multi-module jobs (SeedOmni)**: `model/`, `hf_ckpt/`, `lora_ckpt/`, and `model_assets/` nest one level deeper under `<module>/`; `loader/`, `extra_state/`, and `checkpoint_manifest.json` remain job-wide.
 
 ## Async Save & Resume
@@ -56,7 +56,7 @@ python scripts/merge_dcp_to_hf.py \
 
 ### Splitting Fused MoE Weights to Per-Expert HF Keys
 
-VeOmni stores MoE experts in fused 3D `gate_up_proj` / `down_proj` tensors during training. To convert an exported fused HF checkpoint back to per-expert HF safetensors keys (`experts.{j}.{gate,up,down}_proj.weight`) for `from_pretrained()` or inference engines (vLLM / SGLang):
+VeOmni stores MoE experts in fused 3D `gate_up_proj` / `down_proj` tensors during training. To convert an exported fused HF checkpoint back to per-expert HF safetensors keys (`{prefix}.{i}.mlp.experts.{j}.{gate,up,down}_proj.weight`, supporting both flat `model.layers` checkpoints like Qwen3-MoE and nested `thinker.model.layers` checkpoints like Qwen3-Omni-MoE while preserving prefixes) for `from_pretrained()` or inference engines (vLLM / SGLang):
 
 ```bash
 python scripts/moe_ckpt_merge/moe_split.py \

@@ -31,7 +31,7 @@ Read `veomni/ops/CONTRACT.md` and inspect the closest peer family under `veomni/
 4. **Verify**:
    ```bash
    make quality && make check-agent-docs
-   for d in tasks veomni tests; do python3 tests/special_sanity/check_device_api_usage.py -d "$d"; done
+   python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
    pytest tests/ops/<family>/ tests/ops/base/ tests/arguments/
    ```
    - Test forward & backward numerical parity against eager, dtype/shape edge cases, `OpEntry` registration, single-tensor `torch.compile` inference if applicable, and explicit failure when requirements are unmet (no silent eager fallback).

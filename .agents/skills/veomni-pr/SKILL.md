@@ -47,11 +47,11 @@ Output: Verdict (`safe` / `needs-attention` / `risky`) + Findings (`file:line`, 
 ## Step 3: Draft `.pr-drafts/` & Open / Update PR
 
 1. Read `.github/PULL_REQUEST_TEMPLATE.md` directly (do not reconstruct from memory) and fill every section, including exact test commands and results under `### Test`.
-2. Create `.pr-drafts/` (`mkdir -p .pr-drafts`) and write the draft to `.pr-drafts/<pr-number>.md` (existing PR) or `.pr-drafts/<sanitized-branch>.md` (new PR, replacing `/` with `-`): line 1 = PR title, line 2 = blank, lines 3+ = body.
+2. Create `.pr-drafts/` (`mkdir -p .pr-drafts`) and write the draft to `.pr-drafts/<pr-number>.md` (existing PR) or `.pr-drafts/<encoded-branch>.md` (new PR, URL-encoding `/` as `%2F` via `${branch//\//%2F}` so `feat/x` and `feat-x` never collide, and checking that no existing draft is overwritten): line 1 = PR title, line 2 = blank, lines 3+ = body.
 3. Push and open/update via `gh`:
    ```bash
    git push -u origin HEAD
    tail -n +3 .pr-drafts/<name>.md > /tmp/pr-body.md
    gh pr create --base <base> --title "<title>" --body-file /tmp/pr-body.md   # or: gh pr edit <num> ...
    ```
-   Rename `.pr-drafts/<sanitized-branch>.md` to `.pr-drafts/<pr-number>.md` after creation and output both the PR URL and draft path.
+   Rename `.pr-drafts/<encoded-branch>.md` to `.pr-drafts/<pr-number>.md` after creation and output both the PR URL and draft path.

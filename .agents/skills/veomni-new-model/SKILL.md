@@ -34,9 +34,9 @@ Read `veomni/models/CONTRACT.md` (plus `veomni/distributed/CONTRACT.md` for EP/S
 5. **Validate in increasing cost order** (choose the test dir, task script, and config matching your family: `text`, `vlm`, or `dit`):
    ```bash
    make quality && make check-agent-docs
-   for d in tasks veomni tests; do python3 tests/special_sanity/check_device_api_usage.py -d "$d"; done
+   python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
    pytest tests/models/transformers/test_generated_modeling_imports.py tests/models/base/test_auto_registry.py
-   pytest tests/models/{transformers,diffusers}/<family>/
+   pytest tests/models/transformers/<family>/   # or: pytest tests/models/diffusers/test_<model>.py
    bash train.sh tasks/train_{text,vlm,dit}.py configs/{text,multimodal,dit}/<model>.yaml
    ```
    - Add a tiny config in `tests/models/tiny_configs.py` and eager forward/backward parity tests.
