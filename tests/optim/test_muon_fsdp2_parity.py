@@ -773,93 +773,6 @@ def _run_qwen3_moe_smoke(use_zero_comm: bool, *, init_dist: bool = True) -> None
             clear_parallel_state()
 
 
-def _run_dense_overlap(*, init_dist: bool = True) -> None:
-    """Verify async all-to-all overlap_fn parity and non-blocking execution on 4-rank FSDP2."""
-    from veomni.optim.muon import DEFAULT_NS_COEFFICIENTS, DEFAULT_NS_STEPS, _fsdp_all2all_submesh
-
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    device_type = get_device_type()
-    if init_dist:
-        get_torch_device().set_device(f"{device_type}:{local_rank}")
-        dist.init_process_group(backend=get_dist_comm_backend())
-    world_size = dist.get_world_size()
-    rank = dist.get_rank()
-    assert world_size == 4, f"this test expects exactly 4 ranks, got {world_size}"
-
-    mesh = init_device_mesh(device_type, (world_size,), mesh_dim_names=("fsdp",))
-    device = torch.device(f"{device_type}:{local_rank}")
-
-    _seed_all(SEED, device)
-    model = _ToyDenseModel(hidden=32, intermediate=64).to(device)
-    for block in (model.block0, model.block1, model.block2):
-        fully_shard(block, mesh=mesh)
-    fully_shard(model, mesh=mesh)
-
-    opt = DistributedMuon(model.parameters(), lr=1e-2, momentum=0.9, nesterov=True)
-    full_shapes = {n: tuple(p.shape) for n, p in model.named_parameters()}
-    _make_grads(model, full_shapes, step=0, device=device)
-    updates = [p.grad for p in model.parameters() if p.grad is not None]
-    assert len(updates) == 6
-    submesh = _fsdp_all2all_submesh(updates[0])
-    assert submesh is not None and submesh.size(0) == world_size
-
-    ns_kwargs = {
-        "ns_coefficients": DEFAULT_NS_COEFFICIENTS,
-        "ns_steps": DEFAULT_NS_STEPS,
-        "eps": 1e-7,
-        "ns_implementation": "gram",
-        "gram_ns_reset_iterations": (2,),
-        "head_blocks": 1,
-        "expert_ns_max_experts": -1,
-    }
-
-    device_backend = get_torch_device()
-    # Test both a full world-sized chunk (4) and a partial trailing chunk (2).
-    for chunk in (updates[:world_size], updates[world_size:]):
-        if hasattr(device_backend, "synchronize"):
-            device_backend.synchronize()
-        if hasattr(device_backend, "reset_peak_memory_stats"):
-            device_backend.reset_peak_memory_stats()
-        blocking = opt._ortho_fsdp_group_all2all(chunk, submesh, ns_kwargs)
-        blocking_peak = device_backend.max_memory_allocated() if hasattr(device_backend, "max_memory_allocated") else 0
-
-        overlap_work = torch.randn(64, 64, device=device)
-        overlap_calls = [0]
-
-        def _overlap_compute(_w=overlap_work, _c=overlap_calls):
-            _c[0] += 1
-            _ = _w @ _w.T
-
-        if hasattr(device_backend, "synchronize"):
-            device_backend.synchronize()
-        if hasattr(device_backend, "reset_peak_memory_stats"):
-            device_backend.reset_peak_memory_stats()
-        overlapped = opt._ortho_fsdp_group_all2all(chunk, submesh, ns_kwargs, overlap_fn=_overlap_compute)
-        overlapped_peak = (
-            device_backend.max_memory_allocated() if hasattr(device_backend, "max_memory_allocated") else 0
-        )
-        assert overlap_calls[0] == 2, f"expected 2 overlap calls (gather + scatter), got {overlap_calls[0]}"
-        assert len(overlapped) == len(blocking)
-        for a, b in zip(overlapped, blocking):
-            torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
-        if blocking_peak > 0 and rank == 0:
-            print(
-                f"[rank0] chunk={len(chunk)} peak_mem blocking={blocking_peak} bytes "
-                f"overlapped={overlapped_peak} bytes"
-            )
-
-    if rank == 0:
-        print("[rank0] FSDP2 all-to-all overlap_fn parity OK (full + trailing chunks)")
-    dist.barrier()
-
-    if init_dist:
-        try:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-        finally:
-            clear_parallel_state()
-
-
 def _run_dense_all() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     device_type = get_device_type()
@@ -871,7 +784,6 @@ def _run_dense_all() -> None:
         lambda: _run_dense_hsdp(label="dense_hsdp", init_dist=False),
         lambda: _run_dense(mixed_dtype=True, label="dense_mixed_dtype", init_dist=False),
         lambda: _run_dense(head_blocks=4, label="dense_head_split", init_dist=False),
-        lambda: _run_dense_overlap(init_dist=False),
     ]
     if os.environ.get("VEOMNI_REVERSE_SCENARIOS") == "1":
         scenarios = list(reversed(scenarios))
@@ -941,7 +853,7 @@ def _torchrun_cmd(nproc: int, mode: str, use_zero_comm: bool = False) -> list[st
 @pytest.mark.launch_plan(provider=_CI_LAUNCH)
 @pytest.mark.skipif(not _has_devices(4), reason="device_count should be >= 4")
 def test_dense_parity_4gpu():
-    """Fused 4-rank worker covering dense, empty-shards, 2D HSDP, mixed-dtype, head-split, and overlap."""
+    """Fused 4-rank worker covering dense, empty-shards, 2D HSDP, mixed-dtype, and head-split."""
     cmd = _torchrun_cmd(nproc=_CI_LAUNCH.nproc, mode="dense_all")
     env = os.environ.copy()
     env.setdefault("NCCL_DEBUG", "WARN")
@@ -974,7 +886,6 @@ if __name__ == "__main__":
             "dense_empty",
             "dense_mixed_dtype",
             "dense_head_split",
-            "dense_overlap",
             "moe",
             "moe_offload",
             "smoke",
@@ -998,8 +909,6 @@ if __name__ == "__main__":
     elif args.mode == "dense_head_split":
         # up is [64, 32] and down is [32, 64], so 4 blocks divide both evenly.
         _run_dense(head_blocks=4)
-    elif args.mode == "dense_overlap":
-        _run_dense_overlap()
     elif args.mode == "moe_offload":
         _run_qwen3_moe(use_zero_comm=False, offload=True, nesterov=False, steps=2)
     elif args.mode == "smoke":

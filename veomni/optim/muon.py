@@ -1095,7 +1095,6 @@ class DistributedMuon(HostStateMixin, Optimizer):
         weight_decay: float,
         adjust_lr_fn: Optional[str],
         release_state: bool,
-        overlap_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         """Flush one all-to-all bucket, then release its parameters' state when held.
 
@@ -1113,7 +1112,6 @@ class DistributedMuon(HostStateMixin, Optimizer):
             lr=lr,
             weight_decay=weight_decay,
             adjust_lr_fn=adjust_lr_fn,
-            overlap_fn=overlap_fn,
         )
         for p in params:
             self._release_momentum(p)
@@ -1154,37 +1152,6 @@ class DistributedMuon(HostStateMixin, Optimizer):
             # bounds temporary updates and orthogonalized shards by world size
             # instead of retaining the entire optimizer group.
             a2a_buckets: Dict[Tuple[Any, torch.dtype], List[Tuple[Tensor, Tensor]]] = {}
-            # Hold at most one collective-free local parameter (local 2D or
-            # zero-comm 3D expert stack) when an all-to-all bucket is open so
-            # its NS compute can overlap the next bucket's async all-to-all
-            # without growing peak memory across layers. Disabled under
-            # state_offload so HostStateMixin's per-batch memory budget stays
-            # exact and rank-independent.
-            local_overlap_queue: List[Tuple[Tensor, Tensor, str]] = []
-
-            def _drain_local_one(
-                _q=local_overlap_queue,
-                _ns=ns_kwargs,
-                _lr=lr,
-                _wd=weight_decay,
-                _adj=adjust_lr_fn,
-                _hb=head_blocks,
-            ) -> None:
-                if not _q:
-                    return
-                p_local, upd_local, kind_local = _q.pop(0)
-                ortho_local = self._compute_ortho(upd_local, kind_local, **_ns)
-                del upd_local
-                self._apply_ortho(
-                    p_local,
-                    ortho_local,
-                    is_local_shard=False,
-                    lr=_lr,
-                    weight_decay=_wd,
-                    adjust_lr_fn=_adj,
-                    head_blocks=_hb,
-                )
-                del ortho_local
 
             active = [p for p in group["params"] if p.grad is not None]
             for p in active:
@@ -1250,16 +1217,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                                 weight_decay=weight_decay,
                                 adjust_lr_fn=adjust_lr_fn,
                                 release_state=release_on_flush,
-                                overlap_fn=_drain_local_one if local_overlap_queue else None,
                             )
-                    elif (
-                        not self.state_offload
-                        and kind in (_KIND_LOCAL, _KIND_MOE_LOCAL_3D)
-                        and not local_overlap_queue
-                        and any(a2a_buckets.values())
-                    ):
-                        local_overlap_queue.append((p, update, kind))
-                        del update
                     else:
                         ortho = self._compute_ortho(update, kind, **ns_kwargs)
                         del update
@@ -1289,10 +1247,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                     weight_decay=weight_decay,
                     adjust_lr_fn=adjust_lr_fn,
                     release_state=release_on_flush,
-                    overlap_fn=_drain_local_one if local_overlap_queue else None,
                 )
-            while local_overlap_queue:
-                _drain_local_one()
             if self.state_offload:
                 # Every bucket has flushed by now, so the group's state can be
                 # freed even when it ended on a partial bucket.
@@ -1309,16 +1264,12 @@ class DistributedMuon(HostStateMixin, Optimizer):
         lr: float,
         weight_decay: float,
         adjust_lr_fn: Optional[str],
-        overlap_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         if not entries:
             return
 
         updates = [update for _p, update in entries]
-        if overlap_fn is not None:
-            local_orthos = self._ortho_fsdp_group_all2all(updates, mesh, ns_kwargs, overlap_fn=overlap_fn)
-        else:
-            local_orthos = self._ortho_fsdp_group_all2all(updates, mesh, ns_kwargs)
+        local_orthos = self._ortho_fsdp_group_all2all(updates, mesh, ns_kwargs)
         params = [p for p, _update in entries]
         entries.clear()
         del updates
@@ -1379,8 +1330,6 @@ class DistributedMuon(HostStateMixin, Optimizer):
         updates: List["DTensor"],
         mesh: Any,
         ns_kwargs: Dict[str, Any],
-        *,
-        overlap_fn: Optional[Callable[[], None]] = None,
     ) -> List[Tensor]:
         """Orthogonalize evenly-sharded 2D ``Shard(0)`` updates via all-to-all.
 
@@ -1392,12 +1341,6 @@ class DistributedMuon(HostStateMixin, Optimizer):
         runs NS once; a reverse ``all_to_all`` scatters the row shards back.
         This keeps the same math while cutting redundant compute by ``world``
         and removing the redistribute round-trip.
-
-        When ``overlap_fn`` is provided, both the gather and scatter
-        ``all_to_all`` collectives are launched asynchronously and
-        ``overlap_fn()`` is invoked while each collective is in flight before
-        waiting for completion. ``overlap_fn`` must not issue collectives on
-        the same process group or mutate the tensors in ``updates``.
 
         Invariant: every rank must call this with the same ``updates`` list
         length and ordering (guaranteed by the shared ``param_groups`` order and
@@ -1451,13 +1394,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                     send_list.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
                 recv_list.append(torch.empty(owned_rows[j], owned_k, device=device, dtype=owned_dtype))
 
-            work1 = dist.all_to_all(recv_list, send_list, group=group, async_op=overlap_fn is not None)
-            try:
-                if overlap_fn is not None:
-                    overlap_fn()
-            finally:
-                if work1 is not None:
-                    work1.wait()
+            dist.all_to_all(recv_list, send_list, group=group)
             del send_list
 
             if owned_update is not None:
@@ -1485,13 +1422,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                 else:
                     back_recv.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
 
-            work2 = dist.all_to_all(back_recv, scatter_send, group=group, async_op=overlap_fn is not None)
-            try:
-                if overlap_fn is not None:
-                    overlap_fn()
-            finally:
-                if work2 is not None:
-                    work2.wait()
+            dist.all_to_all(back_recv, scatter_send, group=group)
             del scatter_send
 
             for j in range(world):
