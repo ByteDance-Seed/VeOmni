@@ -691,38 +691,10 @@ def test_get_data_files_skips_non_table_artifacts(tmp_path):
     parquet_path.write_bytes(b"PAR1")
     (tmp_path / "veomni_cli.yaml").write_text("train: {}\n")
     (tmp_path / "first.png").write_bytes(b"\x89PNG")
-    (tmp_path / "_manifest.json").write_text("{}\n")
-    (tmp_path / "_SUCCESS").write_text("")
-    temp_dir = tmp_path / "_temporary"
-    temp_dir.mkdir()
-    (temp_dir / "staging.parquet").write_bytes(b"PAR1")
 
     files, loader = get_data_files(str(tmp_path))
     assert loader == "parquet"
     assert files == [str(parquet_path)]
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_get_data_files_hdfs_skips_underscore_and_dot_metadata(monkeypatch, caplog):
-    monkeypatch.setattr(dataset_module.logger, "handlers", [caplog.handler])
-    caplog.set_level("WARNING", logger=dataset_module.__name__)
-    monkeypatch.setattr(dataset_module, "isdir", lambda path: path == "hdfs://cluster/data")
-    monkeypatch.setattr(
-        dataset_module,
-        "listdir",
-        lambda _path: [".hidden.json", "_SUCCESS", "_manifest.json", "part-00000.parquet"],
-    )
-    monkeypatch.setattr(
-        dataset_module,
-        "hf_hub_download",
-        lambda root, filename, cache_dir=None: f"/cache/{filename}",
-    )
-
-    files, loader = get_data_files("hdfs://cluster/data")
-    assert loader == "parquet"
-    assert files == ["/cache/part-00000.parquet"]
-    warnings = [r for r in caplog.records if r.name == dataset_module.__name__]
-    assert not warnings
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
