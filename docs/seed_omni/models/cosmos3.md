@@ -30,7 +30,7 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/action/online_wam.yaml` | Online LIBERO wam. `data.train_path` is the shared `seedomni` directory. |
 | `train/action/online_forward_dynamics.yaml` | Same graph, `mode: forward_dynamics`. Video loss is on. |
 | `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. Every latent frame stays clean and the action is trained. |
-| `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one of the three modes. |
+| `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one mode. `loss_scale: 0` still drops a drawn wam video term. A drawn forward-dynamics sample counts its video term at 10. |
 | `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
 | `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
 | `train/action/modules_train_forward_dynamics.yaml` | Same modules. `loss_scale: 10` keeps the video term. The action is conditioning. |

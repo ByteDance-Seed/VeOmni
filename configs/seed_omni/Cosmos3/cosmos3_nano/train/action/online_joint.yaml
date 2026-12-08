@@ -6,10 +6,10 @@
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_joint.yaml
 #
-# A drawn inverse_dynamics sample trains the action. Every latent frame is
-# conditioning, so its video term is 0. A drawn forward_dynamics sample takes
-# that mask, but this recipe keeps loss_scale 0, so its video term does not
-# enter the loss.
+# loss_scale 0 matches online_wam.yaml, so a drawn wam sample drops its video
+# term. A drawn forward_dynamics sample still counts the later video frames at
+# the connector default, 10. A drawn inverse_dynamics sample trains the action.
+# Every latent frame is conditioning, so its video term is 0.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano

@@ -264,7 +264,6 @@ class TrainingMixin(TrainingModuleMixin):
             clip, action = videos[0], rows[0]
             if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
                 raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
-            _training_action_mode(action, index)
             clips.append(clip)
             actions.append(action)
         return {
@@ -277,6 +276,7 @@ class TrainingMixin(TrainingModuleMixin):
             "action_mask": action_mask,
             "domain_ids": [int(item.meta[DOMAIN_ID_KEY]) for item in actions],
             "raw_action_dims": [int(item.meta[RAW_ACTION_DIM_KEY]) for item in actions],
+            "action_modes": [_training_action_mode(action, index) for index, action in enumerate(actions)],
         }
 
     def __init__(self, *args, **kwargs) -> None:
@@ -496,14 +496,17 @@ class Cosmos3FlowConnector(
         action_mask: list[torch.Tensor],
         domain_ids: list[int],
         raw_action_dims: list[int],
+        action_modes: list[str],
         **kwargs: Any,
     ) -> Dict[str, torch.Tensor]:
         """Video velocity through ``proj_out`` plus action velocity through ``action_proj_out``.
 
-        The video term uses ``config.loss_scale``. The action term does not, and it
-        drops the padded tail (``raw_action_dim:``), which the noise left at 0.
-        ``_loss`` is the sum, so a later recipe can set the video scale to 0
-        without removing the action term.
+        ``wam`` uses ``config.loss_scale``, so a recipe can drop that video term.
+        ``forward_dynamics`` keeps the video term when that scale is 0, at the
+        connector default of 10. ``inverse_dynamics`` covers every latent frame,
+        so its video term is 0 at either scale. The action term stays at scale 1
+        and drops the padded tail (``raw_action_dim:``), which the noise left at 0.
+        ``_loss`` is the sum of the two means.
         """
         del kwargs
         if not (
@@ -516,6 +519,7 @@ class Cosmos3FlowConnector(
             == len(action_mask)
             == len(domain_ids)
             == len(raw_action_dims)
+            == len(action_modes)
         ):
             raise ValueError("decode_policy received mismatched per-sample lists.")
         video_predictions = [
@@ -527,9 +531,9 @@ class Cosmos3FlowConnector(
                 prediction.float().unsqueeze(0),
                 target.float().unsqueeze(0),
                 condition_mask=[mask.to(device=prediction.device, dtype=torch.float32).unsqueeze(0)],
-                loss_scale=self.config.loss_scale,
+                loss_scale=self._policy_video_loss_scale(mode),
             )
-            for prediction, target, mask in zip(video_predictions, video_target, video_mask)
+            for prediction, target, mask, mode in zip(video_predictions, video_target, video_mask, action_modes)
         ]
         action_losses = []
         for hidden, target, mask, domain_id, raw_dim in zip(
@@ -550,6 +554,19 @@ class Cosmos3FlowConnector(
         video_loss = torch.stack(video_losses).mean()
         action_loss = torch.stack(action_losses).mean()
         return {"_loss": video_loss + action_loss, "video_loss": video_loss, "action_loss": action_loss}
+
+    def _policy_video_loss_scale(self, mode: str) -> float:
+        """Video multiplier for one sample.
+
+        A joint recipe sets ``loss_scale`` to 0 so a drawn ``wam`` sample matches
+        ``online_wam.yaml``. A drawn ``forward_dynamics`` sample still counts the
+        later video frames, at the connector default of 10. A non-zero recipe
+        scale is kept, which is how ``modules_train_forward_dynamics.yaml`` sets 10.
+        """
+        scale = float(self.config.loss_scale)
+        if mode == FORWARD_DYNAMICS_ACTION_MODE and scale == 0.0:
+            return 10.0
+        return scale
 
     @torch.no_grad()
     def sample_policy(
