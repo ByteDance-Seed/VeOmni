@@ -2,7 +2,7 @@
 
 VeOmni targets Python `>=3.11, <3.13`, CUDA 13.0, PyTorch 2.11 (`+cu130`), and `transformers==5.16.1`.
 
-For other accelerators, see [Ascend NPU](../../hardware_support/ascend_npu.md), [AMD ROCm](../../hardware_support/rocm/README.md), and [Cambricon MLU](../../hardware_support/mlu/README.md).
+For other accelerators, see [Ascend NPU](../../hardware_support/ascend_npu.md), [AMD ROCm](../../hardware_support/rocm.md), and [Cambricon MLU](../../hardware_support/mlu.md).
 
 ## Install with `uv` (Recommended)
 

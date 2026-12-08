@@ -38,8 +38,8 @@ usage/hdfs_fuse_patch.md
 :caption: Hardware Support
 
 hardware_support/ascend_npu.md
-hardware_support/rocm/README.md
-hardware_support/mlu/README.md
+hardware_support/rocm.md
+hardware_support/mlu.md
 ```
 
 ```{toctree}
