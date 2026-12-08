@@ -13,10 +13,8 @@ _ACCELERATOR_2_RANKS = LaunchSpec(nproc=2, device="accelerator")
 
 
 def _worker(rank, rendezvous):
-    from veomni.distributed.moe.ep_load_balance import (
-        _build_ep_balance_plan_from_counts,
-        build_ep_balance_plan,
-    )
+    from veomni.distributed.moe.ep_load_balance import build_ep_balance_plan
+    from veomni.distributed.moe.ep_load_balance.replicas import _build_ep_balance_plan_from_counts
     from veomni.ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
 
     device = torch.device(get_device_type(), rank)

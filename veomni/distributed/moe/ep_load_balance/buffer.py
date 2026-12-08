@@ -14,7 +14,7 @@
 
 import torch
 
-from ...utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, create_event, get_device_type, get_torch_device
+from ....utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, create_event, get_device_type, get_torch_device
 
 
 def _device_api(tensor: torch.Tensor):

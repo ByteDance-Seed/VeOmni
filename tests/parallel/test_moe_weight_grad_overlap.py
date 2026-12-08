@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.distributed.moe import ep_grad
+from veomni.distributed.moe.ep_load_balance import grad as ep_grad
 from veomni.ops.kernels.moe_experts import shared
 from veomni.ops.kernels.moe_experts.shared import ep
 

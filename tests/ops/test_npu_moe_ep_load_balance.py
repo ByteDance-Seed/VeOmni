@@ -23,7 +23,7 @@ import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools import torchrun
-from veomni.distributed.moe import ep_load_balance
+from veomni.distributed.moe.ep_load_balance import replicas as ep_load_balance
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.ops.kernels.moe_experts.standard import npu
 from veomni.utils.device import IS_NPU_AVAILABLE, get_torch_device

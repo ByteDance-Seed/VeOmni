@@ -11,7 +11,9 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.distributed.moe import comm, ep_buffer, ep_load_balance
+from veomni.distributed.moe import comm, ep_load_balance
+from veomni.distributed.moe.ep_load_balance import buffer as ep_buffer
+from veomni.distributed.moe.ep_load_balance.replicas import _merge_replica_weight_gradient_parts
 
 
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
@@ -244,22 +246,22 @@ def _empty_plan_worker(rank: int, world_size: int, rendezvous: str) -> None:
             ep_load_balance.cat_local_and_replica_weights(
                 local_weight, nn.Parameter(torch.zeros((1, 1))), plan, dist.group.WORLD
             )
-        original_isend = ep_load_balance.dist.isend
-        original_irecv = ep_load_balance.dist.irecv
+        original_isend = dist.isend
+        original_irecv = dist.irecv
 
         def unexpected_p2p(*args, **kwargs):
             raise AssertionError("An empty plan must not issue point-to-point communication.")
 
-        ep_load_balance.dist.isend = unexpected_p2p
-        ep_load_balance.dist.irecv = unexpected_p2p
+        dist.isend = unexpected_p2p
+        dist.irecv = unexpected_p2p
         try:
             replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, dist.group.WORLD).wait()
             combined = ep_load_balance.cat_local_and_replica_weights(
                 local_weight, replica_weight, plan, dist.group.WORLD
             )
         finally:
-            ep_load_balance.dist.isend = original_isend
-            ep_load_balance.dist.irecv = original_irecv
+            dist.isend = original_isend
+            dist.irecv = original_irecv
 
         assert replica_weight.shape == (1, 1)
         assert torch.count_nonzero(replica_weight).item() == 0
@@ -333,7 +335,7 @@ def test_real_noncontiguous_process_groups_map_ep_ranks_to_global_peers(tmp_path
 
 
 def _buffer_pool(max_cached=2):
-    return ep_load_balance.ReplicaBufferPool(max_cached=max_cached)
+    return ep_buffer.ReplicaBufferPool(max_cached=max_cached)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -482,9 +484,7 @@ def _pooled_gradient_parts_worker(rank, world_size, rendezvous):
             local_grad = torch.arange(6.0).reshape(1, 3, 2).transpose(1, 2) + rank * 10
             replica_grad = torch.full((1, 3, 2), float(20 + rank)).transpose(1, 2)
             original = local_grad.clone()
-            result = ep_load_balance._merge_replica_weight_gradient_parts(
-                local_grad, replica_grad, plan, dist.group.WORLD
-            )
+            result = _merge_replica_weight_gradient_parts(local_grad, replica_grad, plan, dist.group.WORLD)
             assert torch.equal(result, original + 21 if rank == 0 else original)
             assert torch.equal(local_grad, original)
             assert result.dtype == local_grad.dtype
@@ -511,7 +511,7 @@ def test_pooled_two_rank_refresh_and_noncontiguous_gradient_parts(tmp_path):
 def test_stream_record_failure_permanently_excludes_storage(monkeypatch, failure_stage):
     # The host has no accelerator. Substitute only the stream API boundary;
     # the lease, pool, tensor storage and pointer-reuse checks are real.
-    buffer_module = sys.modules[ep_load_balance.ReplicaBufferPool.__module__]
+    buffer_module = sys.modules[ep_buffer.ReplicaBufferPool.__module__]
     failing = True
 
     class StreamTensor(torch.Tensor):

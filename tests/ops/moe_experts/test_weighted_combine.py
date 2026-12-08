@@ -5,9 +5,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from veomni.distributed.moe.ep_load_balance import _build_ep_balance_plan_from_counts
+from veomni.distributed.moe.ep_load_balance.replicas import _build_ep_balance_plan_from_counts
+from veomni.distributed.moe.ep_load_balance.weighted_combine import _WeightedCombine, weighted_combine
 from veomni.distributed.moe.moe_utils import alias_permute
-from veomni.distributed.moe.weighted_combine import _WeightedCombine, weighted_combine
 from veomni.ops.kernels.moe_experts.shared.unpermute import eager
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,

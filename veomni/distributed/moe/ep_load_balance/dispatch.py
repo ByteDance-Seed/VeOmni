@@ -20,8 +20,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from ..parallel_state import get_parallel_state
-from .ep_load_balance import EPBalancePlan, _Qwen3_5MoEEPLoadBalancer, _validate_executor_plan
+from ...parallel_state import get_parallel_state
+from .replicas import EPBalancePlan, _Qwen3_5MoEEPLoadBalancer, _validate_executor_plan
 
 
 def _validate_merged_expert_weights(gate_up_proj: Any, down_proj: Any) -> None:
@@ -156,7 +156,7 @@ def _validate_ep_balance_dispatch(
 
 
 def _record_ep_balance(load_balancer: Any, plan: EPBalancePlan) -> None:
-    from ...utils.moe_monitor import get_active_monitor
+    from ....utils.moe_monitor import get_active_monitor
 
     monitor = get_active_monitor()
     record_ep_balance = getattr(monitor, "record_ep_balance", None)

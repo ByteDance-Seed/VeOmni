@@ -19,19 +19,9 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from ..parallel_state import get_parallel_state
-from .comm import batch_ep_p2p
-from .ep_buffer import ReplicaBufferLease, ReplicaBufferPool
-
-
-__all__ = [
-    "EPBalancePlan",
-    "ExpertReplica",
-    "ExpertReplicaTransfer",
-    "attach_ep_load_balancers",
-    "build_ep_balance_plan",
-    "cat_local_and_replica_weights",
-]
+from ...parallel_state import get_parallel_state
+from ..comm import batch_ep_p2p
+from .buffer import ReplicaBufferLease, ReplicaBufferPool
 
 
 @dataclass(frozen=True)
@@ -786,7 +776,7 @@ def build_ep_balance_plan(
         local_counts = selected_experts.new_full((num_experts,), -1, dtype=torch.long)
     granularity = 1
     if selected_experts.is_cuda:
-        from ...ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
+        from ....ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
 
         granularity = _GROUP_GEMM_BLOCK["BLOCK_K"]
     gathered_counts_flat = local_counts.new_empty(ep_size * num_experts)
@@ -844,7 +834,7 @@ class _Qwen3_5MoEEPLoadBalancer:
 
 def attach_ep_load_balancers(model: nn.Module, max_replicas_per_rank: int, *, optimize_memory: bool = False) -> int:
     """Attach a private planner to each expert module that declares replica support."""
-    from ...ops.kernels.moe_experts.shared.activation import is_silu
+    from ....ops.kernels.moe_experts.shared.activation import is_silu
 
     parallel_state = get_parallel_state()
     ep_group = parallel_state.ep_group

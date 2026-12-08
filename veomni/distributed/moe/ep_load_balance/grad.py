@@ -7,7 +7,7 @@ import torch.distributed as dist
 def _launch_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
     import triton
 
-    from ...ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK, group_gemm_same_mn_kernel
+    from ....ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK, group_gemm_same_mn_kernel
 
     groups, m, n = c.shape
     launch_groups = groups if group_indices is None else group_indices.numel()

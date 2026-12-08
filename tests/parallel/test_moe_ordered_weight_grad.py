@@ -13,7 +13,7 @@ from tests.parallel.test_moe_ep_load_balance_planner import (
 from tests.parallel.test_moe_ep_load_balance_planner import (
     ep_load_balance as ep,
 )
-from veomni.distributed.moe import ep_grad
+from veomni.distributed.moe.ep_load_balance import grad as ep_grad
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
 
 
@@ -173,7 +173,7 @@ def test_ordered_fp32_prefix_chain_matches_original_with_cancellation_and_tails(
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA metadata synchronization regression")
 @pytest.mark.parametrize("side_stream", [False, True])
 def test_cuda_ordered_metadata_does_not_synchronize_the_current_stream(monkeypatch, side_stream):
-    from veomni.distributed.moe.ep_grad import make_ordered_weight_grad
+    from veomni.distributed.moe.ep_load_balance.grad import make_ordered_weight_grad
 
     counts = [[128, 0, 0, 0], [128, 0, 0, 0]]
     plan = ep._build_ep_balance_plan_from_counts(
@@ -210,7 +210,7 @@ def test_cuda_ordered_metadata_does_not_synchronize_the_current_stream(monkeypat
 @pytest.mark.parametrize("m,n", [(3, 5), (33, 65), (64, 64), (129, 63)])
 @pytest.mark.parametrize("suffix", [0, 1, 31, 33])
 def test_cuda_seeded_weight_gradient_preserves_original_order_and_masks_tails(m, n, suffix):
-    from veomni.distributed.moe.ep_grad import _launch_weight_grad
+    from veomni.distributed.moe.ep_load_balance.grad import _launch_weight_grad
 
     torch.manual_seed(41)
     device = get_device_type()

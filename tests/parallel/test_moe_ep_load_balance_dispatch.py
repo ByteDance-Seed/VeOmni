@@ -10,8 +10,9 @@ import torch.multiprocessing as mp
 from torch.nn import functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.distributed.moe.ep_buffer import ReplicaBufferPool
-from veomni.distributed.moe.ep_load_balance import _Qwen3_5MoEEPLoadBalancer, cat_local_and_replica_weights
+from veomni.distributed.moe.ep_load_balance import cat_local_and_replica_weights
+from veomni.distributed.moe.ep_load_balance.buffer import ReplicaBufferPool
+from veomni.distributed.moe.ep_load_balance.replicas import _Qwen3_5MoEEPLoadBalancer
 from veomni.distributed.moe.moe_utils import _OrderedAliasGather, alias_permute, compact_permute, permute
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.ops.kernels.moe_experts.standard import npu, triton

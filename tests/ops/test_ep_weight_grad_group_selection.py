@@ -10,7 +10,7 @@ import torch
 @pytest.mark.parametrize("selected", [[], [0], [1, 3], [3, 1, 0, 2]])
 @pytest.mark.parametrize("accumulate", [False, True])
 def test_selected_groups_exact_and_unselected_untouched(dtype, shape, selected, accumulate):
-    from veomni.distributed.moe.ep_grad import _launch_weight_grad
+    from veomni.distributed.moe.ep_load_balance.grad import _launch_weight_grad
 
     torch.manual_seed(1038)
     sizes = [0, 32, 65, 129]

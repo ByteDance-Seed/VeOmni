@@ -2,7 +2,7 @@
 
 import torch
 
-from ...utils.device import get_torch_device, is_nvidia_cuda_device
+from ....utils.device import get_torch_device, is_nvidia_cuda_device
 
 
 def _integers(value, name):
@@ -66,7 +66,7 @@ class ChunkPermutation:
         if not self.rows:
             return
         if accelerated:
-            from ...ops.kernels.moe_experts.shared.ep_permutation import fill_chunk_row_maps
+            from ....ops.kernels.moe_experts.shared.ep_permutation import fill_chunk_row_maps
 
             with get_torch_device().device(self.device):
                 metadata = torch.tensor(

@@ -10,7 +10,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.distributed.moe import ep_load_balance
+from veomni.distributed.moe.ep_load_balance import replicas as ep_load_balance
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

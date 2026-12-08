@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from tests.parallel.test_moe_ep_load_balance_planner import ep_load_balance as ep
+from veomni.distributed.moe.ep_load_balance import replicas as ep
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

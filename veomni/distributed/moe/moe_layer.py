@@ -20,10 +20,11 @@ import torch.distributed as dist
 
 from ...utils.device import is_nvidia_cuda_device
 from ..parallel_state import get_parallel_state
-from .chunk_permutation import ChunkPermutation
 from .comm import all_to_all
-from .ep_dispatch import _record_ep_balance, _validate_ep_balance_dispatch
 from .ep_load_balance import ExpertReplicaTransfer
+from .ep_load_balance.chunk_permutation import ChunkPermutation
+from .ep_load_balance.dispatch import _record_ep_balance, _validate_ep_balance_dispatch
+from .ep_load_balance.weighted_combine import weighted_combine
 from .moe_utils import (
     alias_permute,
     compact_permute,
@@ -33,7 +34,6 @@ from .moe_utils import (
     sort_chunks_by_idxs,
     unpermute,
 )
-from .weighted_combine import weighted_combine
 
 
 def preprocess(
