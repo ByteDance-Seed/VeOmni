@@ -545,15 +545,28 @@ def test_glm5_next_rejects_accelerator_cu_without_host_slices():
 
     # Single sample stays allowed without reading values.
     _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 8])})
-    # One content sample + known host pad length is still allowed.
-    _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 3, 8]), "tail_padding_length_host": 5})
-    try:
-        _reject_packed_multi_sample_batch({"cu_seq_lens_q": _AccelCu([0, 3, 8])})
-    except ValueError as exc:
-        assert "packed multi-sample" in str(exc)
-        assert "packed_sequence_slices" in str(exc)
-    else:
-        raise AssertionError("expected rejection for accelerator multi-boundary cu without host slices")
+    # numel>2 is ambiguous without host slices: a host pad length alone cannot
+    # prove the last segment is padding without syncing segment lengths.
+    for kwargs in (
+        {"cu_seq_lens_q": _AccelCu([0, 3, 8])},
+        {"cu_seq_lens_q": _AccelCu([0, 3, 8]), "tail_padding_length_host": 5},
+        {"cu_seq_lens_q": _AccelCu([0, 3, 8]), "tail_padding_length_host": 2},
+    ):
+        try:
+            _reject_packed_multi_sample_batch(kwargs)
+        except ValueError as exc:
+            assert "packed multi-sample" in str(exc)
+            assert "packed_sequence_slices" in str(exc)
+        else:
+            raise AssertionError("expected rejection for accelerator multi-boundary cu without host slices")
+    # Collator host slices still allow the one-sample + pad layout.
+    _reject_packed_multi_sample_batch(
+        {
+            "cu_seq_lens_q": _AccelCu([0, 3, 8]),
+            "packed_sequence_slices": ((0, 3), (3, 8)),
+            "tail_padding_length_host": 5,
+        }
+    )
 
 
 def test_eager_dsa_zeros_empty_query_rows():

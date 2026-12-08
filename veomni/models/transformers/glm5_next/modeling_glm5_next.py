@@ -189,11 +189,11 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
         if not isinstance(cu, torch.Tensor):
             cu = torch.as_tensor(cu, dtype=torch.long)
         elif cu.device.type != "cpu":
-            # ``numel`` is shape metadata — no device sync. Without host slices,
-            # reject any accelerator ``cu`` that could encode >1 content segment.
-            # ``[0, S]`` (numel 2) is a single sample; ``[0, a, a+pad]`` with a
-            # known host pad length (numel 3) is still one content sample.
-            if cu.numel() <= 2 or (tail_pads > 0 and cu.numel() == 3):
+            # ``numel`` is shape metadata — no device sync. Without host slices
+            # we cannot prove a trailing segment is padding (reading segment
+            # lengths would sync), so only accept an unambiguous single sample
+            # ``[0, S]``. SP/pad layouts must supply ``packed_sequence_slices``.
+            if cu.numel() <= 2:
                 return
             raise ValueError(
                 "glm5_next does not support packed multi-sample batches "
@@ -558,11 +558,10 @@ class Glm5NextTextForgetGate(nn.Module):
         if self.safe_gate_lower_bound is not None:
             return self.safe_gate_lower_bound * torch.sigmoid(decay_rate * g)
 
-        # Softplus "log(1 + exp(x))" with uper bound restraint to avoid overflows
-        # NOTE: Softplus for larger values (e.g. 20+), Softplus(x) == x
-        g_softplus = torch.where(g > 20.0, g, torch.log(1.0 + torch.exp(g)))
-
-        return -decay_rate * g_softplus
+        # F.softplus is backward-safe for large finite inputs; a manual
+        # ``where(g > 20, g, log1p(exp(g)))`` still evaluates ``exp(g)`` and can
+        # produce Inf/NaN gradients when ``linear_lower_bound`` is unset.
+        return -decay_rate * F.softplus(g)
 
 
 @use_kernel_forward_from_hub("RMSNormGated")
@@ -891,8 +890,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         decay_rate = torch.exp(a_log)
         if gate.safe_gate_lower_bound is not None:
             return gate.safe_gate_lower_bound * torch.sigmoid(decay_rate * g)
-        g_softplus = torch.where(g > 20.0, g, torch.log(1.0 + torch.exp(g)))
-        return -decay_rate * g_softplus
+        return -decay_rate * F.softplus(g)
 
     def _forward_ulysses(
         self,
