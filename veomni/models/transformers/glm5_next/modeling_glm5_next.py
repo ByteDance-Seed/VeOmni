@@ -1651,14 +1651,11 @@ class Glm5NextTextAttention(nn.Module):
                     f"Ulysses SP expects a local attention_mask shard "
                     f"(got last-dim {attention_mask.shape[-1]}, hidden_states {seq_length})."
                 )
-            # Indexer / shared top-k need the full sequence; Q uses true Ulysses
-            # a2a; expanded KV is all-gathered then narrowed to this rank's heads
-            # (deepseek_v4 hybrid skeleton; GLM expands MLA to multi-head).
-            indexer_hidden = gather_outputs(hidden_states, gather_dim=1, group=group)
-            indexer_q_resid = gather_outputs(q_resid, gather_dim=1, group=group)
-            indexer_mask = (
-                gather_outputs(attention_mask, gather_dim=-1, group=group) if attention_mask is not None else None
-            )
+            # Q uses true Ulysses a2a; expanded KV is all-gathered then narrowed
+            # to this rank's heads (deepseek_v4 hybrid skeleton; GLM expands MLA
+            # to multi-head). Full-indexer inputs are gathered only when this
+            # layer owns an indexer — shared layers reuse prev top-k and must
+            # not pay three unused sequence all-gathers.
             query_states = (
                 gather_seq_scatter_heads(
                     query_states.transpose(1, 2).contiguous(),
@@ -1675,7 +1672,7 @@ class Glm5NextTextAttention(nn.Module):
             key_states = key_states[:, head_start : head_start + local_heads]
             value_states = value_states[:, head_start : head_start + local_heads]
 
-            full_seq = indexer_hidden.shape[1]
+            full_seq = query_states.shape[2]
             if full_seq % sp_size != 0:
                 raise ValueError(
                     f"glm5_next DSA Ulysses SP requires sequence length ({full_seq}) "
@@ -1686,6 +1683,11 @@ class Glm5NextTextAttention(nn.Module):
             q_end = q_start + local_q
 
             if self.indexer is not None:
+                indexer_hidden = gather_outputs(hidden_states, gather_dim=1, group=group)
+                indexer_q_resid = gather_outputs(q_resid, gather_dim=1, group=group)
+                indexer_mask = (
+                    gather_outputs(attention_mask, gather_dim=-1, group=group) if attention_mask is not None else None
+                )
                 topk_local = self.indexer(
                     hidden_states=indexer_hidden,
                     q_resid=indexer_q_resid,
