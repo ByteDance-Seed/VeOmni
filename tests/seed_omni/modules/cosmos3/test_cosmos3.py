@@ -1292,38 +1292,13 @@ def test_joint_batch_counts_each_drawn_mode():
     assert action_gradient is not None and torch.count_nonzero(action_gradient) > 0
 
 
-def test_forward_dynamics_recipe_keeps_the_video_loss():
+def test_action_recipe_shares_one_graph_and_one_modules_file():
     import yaml
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
-    recipe = yaml.safe_load((root / "online_forward_dynamics.yaml").read_text())
-    modules = yaml.safe_load((root / "modules_train_forward_dynamics.yaml").read_text())
-    wam = yaml.safe_load((root / "modules_train.yaml").read_text())
-    assert recipe["data"]["mm_configs"]["mode"] == "forward_dynamics"
-    assert recipe["model"]["model_config"]["modules"].endswith("modules_train_forward_dynamics.yaml")
-    assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
-    assert wam["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
-
-
-def test_inverse_dynamics_recipe_uses_the_action_modules():
-    import yaml
-
-    root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
-    recipe = yaml.safe_load((root / "online_inverse_dynamics.yaml").read_text())
+    recipe = yaml.safe_load((root / "online.yaml").read_text())
     modules = yaml.safe_load((root / "modules_train.yaml").read_text())
-    assert recipe["data"]["mm_configs"]["mode"] == "inverse_dynamics"
-    assert recipe["model"]["model_config"]["modules"].endswith("modules_train.yaml")
-    assert recipe["model"]["model_config"]["train_graph"].endswith("graph_online.yaml")
-    assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
-
-
-def test_joint_recipe_shares_the_action_modules():
-    import yaml
-
-    root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
-    recipe = yaml.safe_load((root / "online_joint.yaml").read_text())
-    modules = yaml.safe_load((root / "modules_train.yaml").read_text())
-    assert recipe["data"]["mm_configs"]["mode"] == "joint"
+    assert recipe["data"]["mm_configs"]["mode"] == "wam"
     assert recipe["model"]["model_config"]["modules"].endswith("modules_train.yaml")
     assert recipe["model"]["model_config"]["train_graph"].endswith("graph_online.yaml")
     assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
@@ -1344,8 +1319,7 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
     [
         "t2v/modules_train.yaml",
         "action/modules_train.yaml",
-        "action/modules_train_forward_dynamics.yaml",
-        "modules_offline_embedding.yaml",
+        "t2v/modules_offline_embedding.yaml",
     ],
 )
 def test_only_the_mot_recomputes(name):

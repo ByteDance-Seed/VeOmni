@@ -38,7 +38,8 @@ cosmos3_flow_connector:
       enable: false
   model_config:
     freeze_action: false
-    # Drops the video term from `_loss`. The action term stays at scale 1.
+    # Drops the wam and inverse-dynamics video terms. A forward_dynamics sample
+    # with this 0 still counts its later video frames at the connector default, 10.
     loss_scale: 0
     num_train_timesteps: 1000
     train_time_video_distribution: waver

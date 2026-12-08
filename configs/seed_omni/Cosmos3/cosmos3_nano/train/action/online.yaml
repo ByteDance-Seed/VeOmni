@@ -1,10 +1,17 @@
-# Cosmos3-Nano LIBERO wam, online: the Wan2.2 VAE encodes inside the step.
-# Relative mp4 paths in the shards are joined to data.train_path.
+# Cosmos3-Nano action training, online. One graph and one modules file.
+# data.mm_configs.mode selects the mask. The default is wam.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_wam.yaml
+#   wam                latent frame 0 clean, action noised, video term dropped
+#   forward_dynamics   frame 0 and the action clean; later video frames count at 10
+#   inverse_dynamics   every latent clean, action noised, video term 0
+#   joint              each sample draws one of the three; action_mode_seed is the draw
 #
-# mode wam keeps latent frame 0 clean and noises the action. loss_scale 0 in
-# modules_train.yaml drops the video term, so this run learns the action.
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml \
+#     --data.mm_configs.mode forward_dynamics
+#
+# Relative mp4 paths in the shards are joined to data.train_path. The data path
+# stays the LIBERO shards until the DROID set is available.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
@@ -72,6 +79,7 @@ data:
     # no longer line up.
     fps: null
     mode: wam
+    action_mode_seed: 42
 
 train:
   training_task: online_training
@@ -83,11 +91,11 @@ train:
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_action_wam
+    output_dir: outputs/cosmos3_nano_action
     save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_action_wam
+    name: cosmos3_nano_action

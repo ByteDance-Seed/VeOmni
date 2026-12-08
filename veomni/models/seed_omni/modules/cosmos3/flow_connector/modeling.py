@@ -562,10 +562,9 @@ class Cosmos3FlowConnector(
     def _policy_video_loss_scale(self, mode: str) -> float:
         """Video multiplier for one sample.
 
-        A joint recipe sets ``loss_scale`` to 0 so a drawn ``wam`` sample matches
-        ``online_wam.yaml``. A drawn ``forward_dynamics`` sample still counts the
-        later video frames, at the connector default of 10. A non-zero recipe
-        scale is kept, which is how ``modules_train_forward_dynamics.yaml`` sets 10.
+        The action recipe sets ``loss_scale`` to 0, so a ``wam`` sample drops its
+        video term. A ``forward_dynamics`` sample still counts the later video
+        frames, at the connector default of 10. A non-zero recipe scale is kept.
         """
         scale = float(self.config.loss_scale)
         if mode == FORWARD_DYNAMICS_ACTION_MODE and scale == 0.0:

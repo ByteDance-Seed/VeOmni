@@ -7,8 +7,8 @@ model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
     # Only the VAE: the prompts are cached as text and tokenized by the training run.
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/modules_offline_embedding.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_offline_embedding.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/modules_offline_embedding.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/graph_offline_embedding.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager

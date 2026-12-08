@@ -27,18 +27,14 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/online.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
 | `train/t2v/offline_embedding.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/t2v/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
-| `train/action/online_wam.yaml` | Online LIBERO wam. `data.train_path` is the shared `seedomni` directory. |
-| `train/action/online_forward_dynamics.yaml` | Same graph, `mode: forward_dynamics`. Video loss is on. |
-| `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. Every latent frame stays clean and the action is trained. |
-| `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one mode. `loss_scale: 0` still drops a drawn wam video term. A drawn forward-dynamics sample counts its video term at 10. |
+| `train/action/online.yaml` | One action recipe. `data.mm_configs.mode` is `wam`, `forward_dynamics`, `inverse_dynamics`, or `joint`. |
 | `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
-| `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
-| `train/action/modules_train_forward_dynamics.yaml` | Same modules. `loss_scale: 10` keeps the video term. The action is conditioning. |
-| `train/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
+| `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops a wam video term. A forward-dynamics sample still counts later video frames at 10. |
+| `train/t2v/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
 | `train/t2v/graph_online.yaml` | T2V online DAG. |
 | `train/action/graph_online.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |
 | `train/t2v/graph_offline_training.yaml` | T2V stage 2 DAG. |
-| `train/graph_offline_embedding.yaml` | Shared cache DAG. |
+| `train/t2v/graph_offline_embedding.yaml` | T2V cache DAG. |
 | `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
 | `infer/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
 | `infer/graph_forward_dynamics.yaml` | Forward-dynamics FSM. Latent frame 0 and the whole action stay clean. Only later video frames are denoised. |
@@ -185,7 +181,7 @@ The cache holds each sample's prompt after CFG dropout. Whether a row is dropped
 depends only on `cfg_dropout_seed`, its clip path and its prompt, so stage 1
 drops the same prompts an online run with the same seed would, and so does a
 resumed run. The same rows are dropped in every epoch; the recipes train one. The VAE frame settings decide what is in the cache,
-which is why `modules_offline_embedding.yaml` repeats them. A cache written
+which is why `t2v/modules_offline_embedding.yaml` repeats them. A cache written
 before the kept-frame rate change stores the old rate, and stage 2 feeds that
 cached rate to the mRoPE as it is: it never recomputes the rate from the clip.
 Re-embed such a cache into a new directory (the writer refuses to overwrite
