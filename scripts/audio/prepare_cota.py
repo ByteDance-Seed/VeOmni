@@ -87,10 +87,18 @@ TAG_RE = re.compile(r"<[^>]+>")
 # insensitive because a corpus that upper-cases its labels is the same corpus.
 OPTION_SPLIT_RE = re.compile(r"\(([a-dA-D])\)\s*")
 
-# The verdict itself. The lookahead is what stops "The answer is correct." from
-# parsing as letter C — without it, a malformed row would be relabelled by the
-# permutation below instead of being dropped.
-VERDICT_RE = re.compile(r"(?i)(?:the\s+)?(?:correct\s+)?answer\s+is\s*[(\[]?([a-dA-D])(?![A-Za-z])")
+# The verdict itself. A bare letter has to *end* the verdict — bracketed, or
+# followed only by punctuation or end of text. A looser pattern reads the article
+# in "The answer is a dog." as option A and the one in "The answer is correct."
+# as C, and a mislabelled row is worse than a dropped one because nothing records
+# it: the row stays self-consistent and the permutation carries the wrong letter
+# into the target.
+VERDICT_RE = re.compile(
+    r"(?i)(?:the\s+)?(?:correct\s+)?answer\s+is\s*"
+    r"(?:\((?P<bracketed>[a-d])\)"
+    r"|\[(?P<square>[a-d])\]"
+    r"|(?P<bare>[a-d])(?=[.,;:!?)\]}]|\s*$))"
+)
 
 # Every letter a reasoning chain can point at an option with: "(b)", "[b]",
 # "option b", and the verdict's own "answer is b". Rewritten through one pass of
@@ -98,7 +106,11 @@ VERDICT_RE = re.compile(r"(?i)(?:the\s+)?(?:correct\s+)?answer\s+is\s*[(\[]?([a-
 # would rescan each other's output and remap the same letter twice, which is
 # exactly the silent contradiction this rewrite exists to avoid.
 OPTION_REFERENCE_RE = re.compile(
-    r"(?i)(?P<verdict>(?:the\s+)?(?:correct\s+)?answer\s+is\s*[(\[]?)(?P<verdict_letter>[a-d])(?![A-Za-z])"
+    # A *bare* verdict letter, held to the same "must end the verdict" rule as
+    # VERDICT_RE; a bracketed one is caught by the bracket alternative below,
+    # which also runs after "answer is".
+    r"(?i)(?P<verdict>(?:the\s+)?(?:correct\s+)?answer\s+is\s*)"
+    r"(?P<verdict_letter>[a-d])(?=[.,;:!?)\]}]|\s*$)"
     r"|(?P<bracket>[\[(])(?P<bracket_letter>[a-d])(?=[)\]])"
     r"|(?P<word>\boption\s+)(?P<word_letter>[a-d])\b"
 )
@@ -228,16 +240,27 @@ def split_reasoning(assistant: str) -> str:
         raise ValueError("no <THINK> block")
     body = think[1].split("</THINK>", 1)[0]
 
+    # Walked rather than collected with ``findall``, so prose that sits outside
+    # the recognised tags survives in its original order. A chain that opens with
+    # a sentence before its first section is common, and ``findall`` would drop
+    # exactly that — silently, since a chain with one tagged section still looks
+    # complete.
     parts = []
-    for name, text in SECTION_RE.findall(body):
-        cleaned = " ".join(TAG_RE.sub(" ", text).split())
+    cursor = 0
+    for match in SECTION_RE.finditer(body):
+        lead = " ".join(TAG_RE.sub(" ", body[cursor : match.start()]).split())
+        if lead:
+            parts.append(lead)
+        cleaned = " ".join(TAG_RE.sub(" ", match.group(2)).split())
         if cleaned:
-            parts.append(f"{name.capitalize()}: {cleaned}")
+            parts.append(f"{match.group(1).capitalize()}: {cleaned}")
+        cursor = match.end()
+    tail = " ".join(TAG_RE.sub(" ", body[cursor:]).split())
+    if tail:
+        parts.append(tail)
+
     if not parts:
-        cleaned = " ".join(TAG_RE.sub(" ", body).split())
-        if not cleaned:
-            raise ValueError("empty <THINK> body")
-        parts.append(cleaned)
+        raise ValueError("empty <THINK> body")
     return "\n".join(parts)
 
 
@@ -271,7 +294,7 @@ def parse_row(user: str, assistant: str) -> dict:
         "preamble": preamble,
         "options": options,
         "reasoning": split_reasoning(assistant),
-        "letter": match.group(1).lower(),
+        "letter": next(letter for letter in match.groups() if letter is not None).lower(),
     }
 
 

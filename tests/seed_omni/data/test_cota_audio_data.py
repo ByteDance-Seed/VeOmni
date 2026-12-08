@@ -353,6 +353,43 @@ def test_reasoning_references_are_rewritten_in_every_spelling():
             assert "answer is B" not in reasoning
 
 
+@pytest.mark.parametrize("verdict", ["The answer is a dog.", "The answer is an apple."])
+def test_the_verdict_parser_rejects_an_article(verdict):
+    """A bare letter has to end the verdict. Without that, the article in "The
+    answer is a dog." reads as option A and the row is relabelled rather than
+    dropped."""
+    prepare = _prepare_module()
+    with pytest.raises(ValueError, match="after </THINK>"):
+        prepare.parse_row(
+            f"<audio>{COTA_QUESTION}",
+            f"<THINK><PLANNING>p</PLANNING></THINK><RESPONSE>{verdict}</RESPONSE>",
+        )
+
+
+def test_bare_and_bracketed_verdicts_are_both_read():
+    prepare = _prepare_module()
+    for verdict, expected in [("The answer is A.", "a"), ("The answer is (b).", "b"), ("The answer is [c]", "c")]:
+        parsed = prepare.parse_row(
+            f"<audio>{COTA_QUESTION}", f"<THINK><PLANNING>p</PLANNING></THINK><RESPONSE>{verdict}</RESPONSE>"
+        )
+        assert parsed["letter"] == expected, verdict
+
+
+def test_reasoning_outside_the_section_tags_is_kept_in_order():
+    """A chain often opens with a sentence before its first section. ``findall``
+    over the section pattern drops exactly that, and a chain with one tagged
+    section still looks complete, so the loss is silent."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(
+        f"<audio>{COTA_QUESTION}",
+        "<THINK>I hear a calm voice first. <PLANNING>p</PLANNING> then a pause "
+        "<REASONING>r</REASONING> and finally a sigh.</THINK>The answer is B.",
+    )
+    assert parsed["reasoning"] == (
+        "I hear a calm voice first.\nPlanning: p\nthen a pause\nReasoning: r\nand finally a sigh."
+    )
+
+
 def test_the_answer_parser_requires_a_letter_not_a_word():
     """``The answer is correct.`` would otherwise parse as letter C and be
     relabelled by the permutation — a silently wrong label, which nothing in the
@@ -648,6 +685,21 @@ def test_mmau_names_why_a_row_cannot_be_used(patch, match):
         mmau.parse_row(row, seed=42, audio_sha="0" * 64)
 
 
+@pytest.mark.parametrize("answer", ["A dog", "an apple", "(A) alpha", "A."])
+def test_mmau_rejects_an_answer_that_is_more_than_a_letter(answer):
+    """A prefix match reads "A dog" as option A and scores the row against text it
+    does not answer; a mislabelled row is worse than a dropped one because nothing
+    records it."""
+    mmau = _prepare_module("prepare_mmau")
+    row = {"instruction": "q", "choices": ["(A) a", "(B) b", "(C) c", "(D) d"], "answer": answer}
+    if answer == "A.":
+        # Punctuation after the letter is still a bare letter.
+        assert mmau.parse_row(row, seed=42, audio_sha="f" * 64)["letter"] in mmau.LETTERS
+    else:
+        with pytest.raises(ValueError, match="unparseable answer"):
+            mmau.parse_row(row, seed=42, audio_sha="f" * 64)
+
+
 @pytest.mark.parametrize("answer", ["(A)", "A", "(c)", "d)"])
 def test_mmau_accepts_the_answer_letter_spellings_the_release_uses(answer):
     mmau = _prepare_module("prepare_mmau")
@@ -703,14 +755,19 @@ def test_mmau_keeps_a_non_string_attribute_out_of_the_table_write(tmp_path):
     assert [row["task"] for row in rows] == ["sound", "music"]
 
     # The same blob stored as a JSON string, which is how a metadata column often
-    # lands: it cannot be read attribute-by-attribute, so the eval columns are
-    # null rather than the run failing.
-    string_input = _write_parquet(pyarrow, [record(2, '{"category": "speech"}')], tmp_path / "string.parquet")
+    # lands: it is decoded, so the eval columns survive rather than going null.
+    string_input = _write_parquet(
+        pyarrow,
+        [record(2, '{"category": "speech", "task": "speech"}'), record(3, "not json at all")],
+        tmp_path / "string.parquet",
+    )
     manifest = mmau.build(string_input, tmp_path / "prepared_string", seed=42)
 
-    assert manifest["rows"] == 1
+    assert manifest["rows"] == 2
     rows = pyarrow.parquet.read_table(tmp_path / "prepared_string" / "test-00000.parquet").to_pylist()
-    assert rows[0]["category"] is None and rows[0]["task"] is None
+    assert rows[0]["category"] == "speech" and rows[0]["task"] == "speech"
+    # A blob that is not JSON is ignored rather than failing the run.
+    assert rows[1]["category"] is None and rows[1]["task"] is None
 
 
 def test_mmau_writes_one_test_shard_and_counts_what_it_dropped(tmp_path):

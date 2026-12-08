@@ -66,10 +66,11 @@ LETTERS = "ABCD"
 SAMPLE_RATE = 16000
 # "(A) option text" — the prefix MMAU puts on every choice.
 CHOICE_RE = re.compile(r"^\(([A-Da-d])\)\s*")
-# The answer column holds a letter, bare or parenthesised — "(A)", "A", "b)".
-# Anchored at the start because a substring search would accept the "a" in a
-# prose answer and silently score the row against the wrong option.
-ANSWER_RE = re.compile(r"^\W*\(?([A-Da-d])\)?(\W|$)")
+# The answer column holds a letter and nothing else — "(A)", "A", "b)", "(c)".
+# Matched whole rather than by prefix: a prefix match accepts "A dog" or the "a"
+# in a prose answer and scores the row against the wrong option, and a mislabelled
+# row is worse than a dropped one because nothing records it.
+ANSWER_RE = re.compile(r"^\s*\(?([A-Da-d])\)?[\s.,;:]*$")
 
 
 # The three prepare_*.py scripts are run standalone (they get copied to whichever
@@ -245,8 +246,15 @@ def build(input_path: Path, output_dir: Path, *, seed: int = 42) -> dict:
             continue
 
         attributes = record.get("other_attributes")
+        if isinstance(attributes, (str, bytes, bytearray)):
+            # The column is a metadata blob and lands as JSON rather than a
+            # struct in some exports. Decoded here so the eval columns survive; a
+            # blob that does not decode to an object is ignored, not fatal.
+            try:
+                attributes = json.loads(attributes)
+            except (TypeError, ValueError):
+                attributes = {}
         if not isinstance(attributes, dict):
-            # The column is a metadata blob: it can arrive as a JSON string.
             attributes = {}
         rows.append(
             {
