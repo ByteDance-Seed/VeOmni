@@ -223,6 +223,8 @@ class MoERouterMonitor:
         self,
         num_experts: int,
         dp_group: Optional["dist.ProcessGroup"] = None,
+        *,
+        collect_ep_balance: bool = True,
     ):
         """
         Args:
@@ -235,9 +237,12 @@ class MoERouterMonitor:
                 this is ``parallel_state.fsdp_group``. Physical balance plans
                 are already EP-global, so their caller records them on only
                 one EP representative before this group's reduction.
+            collect_ep_balance: Collect physical EP metrics. Use the same
+                setting on every rank in ``dp_group``.
         """
         self.num_experts = num_experts
         self.dp_group = dp_group
+        self._collect_ep_balance = collect_ep_balance
         # Sticky disable, separate from pause/resume so callers using
         # pause/resume for phase scoping can't clobber a hard disable.
         self._disabled: bool = False
@@ -371,7 +376,7 @@ class MoERouterMonitor:
         validates each plan before mutating interval state and stores the
         values on the host for transfer when the interval snapshot is collected.
         """
-        if self._paused or self._disabled:
+        if not self._collect_ep_balance or self._paused or self._disabled:
             return
 
         layer_index = self._validate_nonnegative_integer("layer_index", layer_index)
@@ -513,7 +518,7 @@ class MoERouterMonitor:
         if matrix.numel() == 0:
             return matrix.float(), None, collective_device
 
-        interval_rank_size = self._resolve_interval_ep_rank_size(matrix.device)
+        interval_rank_size = self._resolve_interval_ep_rank_size(matrix.device) if self._collect_ep_balance else None
         ep_balance = None
         if interval_rank_size is not None:
             # The group-wide metadata agreement above makes every rank enter

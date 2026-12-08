@@ -30,6 +30,7 @@ from __future__ import annotations
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -725,21 +726,28 @@ def test_ep_balance_real_world2_gloo_dp_reduction_and_reset(tmp_path):
     mp.spawn(_two_rank_ep_monitor_worker, args=(_CPU_2_RANKS.nproc, rendezvous), nprocs=_CPU_2_RANKS.nproc, join=True)
 
 
-def _asymmetric_ep_monitor_worker(rank: int, world_size: int, rendezvous: str) -> None:
+def _asymmetric_ep_monitor_worker(rank: int, world_size: int, rendezvous: str, collect_ep_balance: bool) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD)
+        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=collect_ep_balance)
         _register_router_counts(monitor)
-        if rank == 0:
+        if rank == 0 and collect_ep_balance:
             monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
 
-        metrics = monitor.compute_metrics(current_step=3, format_only_on=rank == 0)
-        if rank == 0:
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reductions:
+            metrics = monitor.compute_metrics(current_step=3, format_only_on=rank == 0, render_heatmaps=False)
+        assert reductions.call_args_list[-1].kwargs["op"] == dist.ReduceOp.MIN
+        if not collect_ep_balance:
+            assert reductions.call_count == 2
+        if rank == 0 and collect_ep_balance:
             assert metrics["moe/ep_rank_imbalance_before/layer_0"] == 1.0
             assert metrics["moe/ep_rank_imbalance_after/layer_0"] == 0.0
             assert metrics["moe/ep_active_replicas/sum"] == 1
             assert metrics["moe/ep_moved_tokens/sum"] == 2
             assert metrics["moe/ep_moved_token_fraction/avg"] == pytest.approx(0.5)
+        elif rank == 0:
+            assert "moe/max_vio/avg" in metrics
+            assert not any(key.startswith("moe/ep_") for key in metrics)
         else:
             assert metrics == {}
         assert monitor._ep_rank_loads_before == {}
@@ -751,11 +759,12 @@ def _asymmetric_ep_monitor_worker(rank: int, world_size: int, rendezvous: str) -
 
 
 @pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_ep_balance_real_world2_asymmetric_record_uses_matching_collectives(tmp_path):
+@pytest.mark.parametrize("collect_ep_balance", [True, False], ids=["physical", "router-only"])
+def test_ep_balance_real_world2_asymmetric_record_uses_matching_collectives(tmp_path, collect_ep_balance):
     rendezvous = f"file://{tmp_path / 'moe-monitor-asymmetric-world2'}"
     process_context = mp.spawn(
         _asymmetric_ep_monitor_worker,
-        args=(_CPU_2_RANKS.nproc, rendezvous),
+        args=(_CPU_2_RANKS.nproc, rendezvous, collect_ep_balance),
         nprocs=_CPU_2_RANKS.nproc,
         join=False,
     )
@@ -903,6 +912,7 @@ def _monitor_callback_trainer(*, config, wandb_enabled=False, global_rank=0):
         args=SimpleNamespace(
             train=SimpleNamespace(
                 moe_load_balance_monitor_interval=2,
+                moe_ep_load_balance=SimpleNamespace(enabled=False),
                 global_rank=global_rank,
                 wandb=SimpleNamespace(enable=wandb_enabled),
             )

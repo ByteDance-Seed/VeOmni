@@ -67,7 +67,9 @@ class MoERouterMonitorCallback(Callback):
 
         # Process groups are read lazily in on_train_begin once the device
         # mesh is guaranteed to be initialized.
-        self.monitor = MoERouterMonitor(num_experts=num_experts)
+        self.monitor = MoERouterMonitor(
+            num_experts=num_experts, collect_ep_balance=args.train.moe_ep_load_balance.enabled
+        )
         set_active_monitor(self.monitor)
         ps = self.parallel_state
         logger.info_rank0(

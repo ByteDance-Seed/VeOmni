@@ -132,12 +132,9 @@ router modules and inspect these W&B keys:
 * `moe/{max,min,avg}_vio/layer_<i>`: per-layer metrics;
 * `moe/{max,min,avg}_vio/{max,avg}`: across-layer aggregates.
 
-Only global rank 0 publishes, but **all ranks must execute metric computation**.
-The current callback does not pass `format_only_on`, so every rank also builds
-the matplotlib heatmap and encodes its PNG at each non-empty report; non-logging
-ranks discard that formatted result. This adds CPU work even on those ranks.
-Custom callers can pass `format_only_on=False` on non-logging ranks to skip
-formatting, while still calling `compute_metrics` on every rank for reduction
-and counter reset.
+Only global rank 0 formats and publishes metrics. Every rank reduces its
+logical router counts and participates in the formatter status reduction before
+resetting the interval. The callback enables physical EP discovery and metrics
+only when `train.moe_ep_load_balance.enabled` is set.
 In particular, `moe/min_vio/max` is the maximum of the per-layer minimum values;
 it is not the most negative deficit across all layers.
