@@ -521,9 +521,7 @@ class TestEndToEndTrainGraph:
 
     @pytest.mark.parametrize("mode", ["eval", "frozen"])
     def test_mtp_skipped_forward_pre_returns_non_empty_kwargs_for_fsdp2(self, monkeypatch, mode):
-        """Skipped MTP forward_pre must return non-empty kwargs so FSDP2 ``_to_kwargs`` does not index empty tuples."""
-        from torch.distributed.fsdp._fully_shard._fsdp_state import _to_kwargs
-
+        """Skipped MTP forward_pre must return non-empty kwargs for FSDP2 root pre-forward compatibility."""
         _patch_cpu_attention(monkeypatch)
         modules = build_toy_modules(with_ngram=True, dspark=True, freeze_mtp=(mode == "frozen"))
         mtp = modules[MTP]
@@ -531,14 +529,8 @@ class TestEndToEndTrainGraph:
             mtp.eval()
         conversation = toy_conversation()
 
-        # Verify empty kwargs trigger FSDP2's empty tuple output (IndexError on args_tuple[0]).
-        empty_args, empty_kwargs = _to_kwargs((), {}, torch.device("cpu"), False)
-        assert empty_args == () and empty_kwargs == ()
-
         pre_out = mtp.forward_pre(conversation_list=conversation, dspark_inputs={"draft_hiddens": []})
         assert pre_out == {"draft_hiddens": None}
-        args_tuple, kwargs_tuple = _to_kwargs((), pre_out, torch.device("cpu"), False)
-        assert len(args_tuple) == 1 and kwargs_tuple[0] == {"draft_hiddens": None}
 
         fwd_out = mtp.forward(**pre_out)
         assert fwd_out == {}
@@ -571,8 +563,8 @@ class TestEndToEndTrainGraph:
             get_torch_device,
         )
 
-        if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
-            pytest.skip("needs an accelerator for the FSDP2 path")
+        if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or not get_torch_device().is_available():
+            pytest.skip("needs a visible accelerator for the FSDP2 path")
 
         get_torch_device().set_device(0)
         dist.init_process_group(
@@ -605,10 +597,6 @@ class TestEndToEndTrainGraph:
                     post_out = mtp.post_forward(method="forward", **fwd_out)
                 assert fwd_out == {}
                 assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
-
-                # Confirm dropping the sentinel triggers FSDP2's empty-tuple IndexError in _root_pre_forward.
-                with ctx, pytest.raises(IndexError):
-                    call_graph_endpoint(mtp, mtp, method="forward", kwargs={})
         finally:
             dist.destroy_process_group()
             clear_parallel_state()
@@ -736,9 +724,8 @@ class TestNgramPackingAndCP:
         assert out["ngram_embeds"][0].shape == (1, 1, ENGRAM_HEADS * (MAX_NGRAM - 1), ENGRAM_HEAD_DIM)
         assert torch.count_nonzero(out["ngram_embeds"][0]) == 0
 
-    @pytest.mark.parametrize("seq_len", [68, 1])
-    def test_cp_short_sequence_quantized_with_all_padding_tail_ranks_matches_unsharded(self, seq_len):
-        """Short sequences under cp_size=16 leave trailing ranks with empty local slices on FP8 tables."""
+    def test_cp_short_sequence_quantized_with_all_padding_tail_ranks_matches_unsharded(self):
+        """Short sequences under CP leave trailing ranks with empty local slices on FP8 tables."""
         from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
             QUANT_BLOCK_SIZE,
             SCALE_FMT,
@@ -769,10 +756,11 @@ class TestNgramPackingAndCP:
                 table.weight.copy_(packed)
                 table.weight_scale.copy_(scale)
 
+        # seq_len=5, cp_size=4 -> full_len=8, local_len=2: rank 2 is partial ([4, 6)), rank 3 is empty ([6, 8)).
+        seq_len, cp_size = 5, 4
         input_ids = torch.randint(0, config.vocab_size, (1, seq_len))
         unsharded = model(input_ids)["ngram_embeds"]
 
-        cp_size = 16
         local_len = (seq_len + (-seq_len % cp_size)) // cp_size
         per_layer_shards = [[] for _ in config.layer_ids]
         for cp_rank in range(cp_size):

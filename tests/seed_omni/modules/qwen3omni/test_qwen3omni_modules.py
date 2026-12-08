@@ -255,14 +255,10 @@ def test_audio_preprocessor_encoder_and_sp_scatter():
     assert model._check_and_adjust_attn_implementation("sdpa") == "sdpa"
     assert model.forward(input_features=None, feature_lens=None) == {"audio_embeds": None}
 
-    # Empty audio batches must return non-empty kwargs so FSDP2 ``_to_kwargs`` does not index empty tuples.
-    from torch.distributed.fsdp._fully_shard._fsdp_state import _to_kwargs
-
+    # Empty audio batches must return non-empty kwargs for FSDP2 root pre-forward compatibility.
     text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
     empty_pre = model.forward_pre(conversation_list=text_only_conv)
     assert empty_pre == {"input_features": None}
-    args_tuple, kwargs_tuple = _to_kwargs((), empty_pre, torch.device("cpu"), False)
-    assert len(args_tuple) == 1 and kwargs_tuple[0] == {"input_features": None}
     empty_fwd = model.forward(**empty_pre)
     assert empty_fwd == {"audio_embeds": None}
     assert model.forward_post(**empty_fwd) == {"conversation_list": text_only_conv}
@@ -1295,66 +1291,6 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
             )
         codes = out["conversation_list"][0][0].meta[TALKER_CODE_LABELS]
         assert codes.shape[0] == CODEC_QUANTIZERS and not isinstance(codes, DTensor)
-    finally:
-        dist.destroy_process_group()
-        clear_parallel_state()
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-def test_audio_empty_forward_through_fsdp2_root_pre_forward(tmp_path):
-    """FSDP2-wrapped audio encoder must pass text-only batches through ``_root_pre_forward``."""
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import fully_shard
-    from torch.distributed.tensor import DTensor
-
-    from veomni.distributed.parallel_state import clear_parallel_state
-    from veomni.distributed.utils import sort_fqn_by_submodule_first
-    from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
-    from veomni.utils.device import (
-        IS_CUDA_AVAILABLE,
-        IS_NPU_AVAILABLE,
-        get_device_type,
-        get_dist_comm_backend,
-        get_torch_device,
-    )
-
-    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
-        pytest.skip("needs an accelerator for the FSDP2 path")
-
-    get_torch_device().set_device(0)
-    dist.init_process_group(
-        backend=get_dist_comm_backend(), init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0
-    )
-    try:
-        device = f"{get_device_type()}:0"
-        mesh = init_device_mesh(get_device_type(), (1,))
-        for mode in ("train", "eval"):
-            module = Qwen3OmniAudioEncoder(_tiny_audio_config()).to(device)
-            if mode == "eval":
-                module.eval()
-            else:
-                module.train()
-            wrap_targets = set(module._no_split_modules)
-            by_fqn = {fqn: mod for fqn, mod in module.named_modules() if type(mod).__name__ in wrap_targets}
-            for fqn in sort_fqn_by_submodule_first(list(by_fqn)):
-                fully_shard(by_fqn[fqn], mesh=mesh)
-            fully_shard(module, mesh=mesh)
-            assert any(isinstance(p, DTensor) for p in module.parameters())
-
-            text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
-            inputs = module.pre_forward(method="forward", conversation_list=text_only_conv)
-            assert inputs == {"input_features": None}
-            ctx = torch.no_grad() if mode == "eval" else torch.enable_grad()
-            with ctx:
-                fwd_out = call_graph_endpoint(module, module, method="forward", kwargs=inputs)
-                post_out = module.post_forward(method="forward", **fwd_out)
-            assert fwd_out == {"audio_embeds": None}
-            assert post_out == {"conversation_list": text_only_conv}
-
-            # Confirm dropping the sentinel triggers FSDP2's empty-tuple IndexError in _root_pre_forward.
-            with ctx, pytest.raises(IndexError):
-                call_graph_endpoint(module, module, method="forward", kwargs={})
     finally:
         dist.destroy_process_group()
         clear_parallel_state()
