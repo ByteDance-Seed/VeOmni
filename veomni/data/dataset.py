@@ -1696,9 +1696,9 @@ def _collect_local_data_files(root: str) -> tuple[list[str], list[str], list[str
     """Recursively collect data paths under ``root`` plus the skipped and auxiliary names."""
     collected, ignored, auxiliary = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith((".", "_")))
         data, found_auxiliary, found_ignored = _scan_data_files(
-            [filename for filename in sorted(filenames) if not filename.startswith(".")]
+            [filename for filename in sorted(filenames) if not filename.startswith((".", "_"))]
         )
         collected.extend(os.path.join(dirpath, filename) for filename in data)
         auxiliary.extend(found_auxiliary)
@@ -1715,7 +1715,13 @@ def get_data_files(train_path):
             if not isdir(data_path):
                 raise FileNotFoundError(f"Dataset {data_path} not exists.")
 
-            data, auxiliary, ignored = _scan_data_files(sorted(listdir(data_path)))
+            data, auxiliary, ignored = _scan_data_files(
+                [
+                    filename
+                    for filename in sorted(listdir(data_path))
+                    if not os.path.basename(filename).startswith((".", "_"))
+                ]
+            )
             auxiliary_files.extend(auxiliary)
             ignored_files.extend(ignored)
             from ..utils.helper import get_cache_dir

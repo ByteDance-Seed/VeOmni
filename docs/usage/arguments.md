@@ -419,7 +419,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| train_path | `str` | **Required** | Path of the training dataset. Use comma to separate multiple datasets. Directories are scanned for `parquet` / `jsonl` / `json` / `csv` / `arrow` files; shards under one `train_path` must share a single format. Unsupported files and HuggingFace metadata files (`dataset_info*.json`, `state.json`, `metadata.jsonl`) are skipped with a rank-0 warning, and an explicitly listed unsupported file raises. Point `train_path` at the directory that holds the shards, not at a parent that also holds other layouts. |
+| train_path | `str` | **Required** | Path of the training dataset. Use comma to separate multiple datasets. Directories are scanned for `parquet` / `jsonl` / `json` / `csv` / `arrow` files; shards under one `train_path` must share a single format. Hidden and underscore-prefixed metadata entries (such as `.DS_Store`, `_SUCCESS`, `_manifest.json`, and `_temporary/`) are skipped during directory scans; other unsupported files and HuggingFace metadata files (`dataset_info*.json`, `state.json`, `metadata.jsonl`) are skipped with a rank-0 warning, and an explicitly listed unsupported file raises. Point `train_path` at the directory that holds the shards, not at a parent that also holds other layouts. |
 | eval_path | `Optional[str]` | `None` | Path of the evaluation dataset. |
 | train_size | `int` | `10_000_000` | Number of tokens for training (used to compute steps under dynamic batch). |
 | train_sample | `int` | `10_000` | Number of samples for training (used to compute steps under non-dynamic batch). |
