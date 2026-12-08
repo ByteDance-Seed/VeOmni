@@ -12,10 +12,11 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.core import (
+    MotRope,
     add_time_conditioning,
     build_latent_grid,
     build_packed_layout,
@@ -26,6 +27,7 @@ from veomni.models.seed_omni.modules.cosmos3.core import (
     patchify_latent,
     unpatchify_latent,
 )
+from veomni.models.seed_omni.modules.cosmos3.core.timestep_embedder import TimestepEmbedder
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import COSMOS3_HF_LAYOUT
 from veomni.models.seed_omni.modules.cosmos3.item_meta import FPS_KEY, LATENT_KEY
@@ -109,9 +111,9 @@ TINY_MOT = {
 LATENT_CHANNELS = 2  # patch_latent_dim = 2 * 2 * 2
 
 
-def _modules(attn_implementation: str = "eager", accelerated: bool = True, **mot_overrides):
+def _modules(attn_implementation: str = "eager", **mot_overrides):
     torch.manual_seed(0)
-    registry = OMNI_ACCELERATED_MODEL_REGISTRY if accelerated else OMNI_MODEL_REGISTRY
+    registry = OMNI_MODEL_REGISTRY
     ops = {**EAGER_OPS, "attn_implementation": attn_implementation}
     text_encoder = registry["cosmos3_text_encoder"]()(
         Cosmos3TextEncoderConfig(vocab_size=128, hidden_size=64, generation_marker_ids=[1, 2])
@@ -122,8 +124,8 @@ def _modules(attn_implementation: str = "eager", accelerated: bool = True, **mot
     )
     for module in (text_encoder, mot, connector):
         module.eval()
-    if accelerated:
-        text_encoder.tokenizer = SimpleNamespace()
+    # The module builds its chat template from the tokenizer in the setter.
+    text_encoder.tokenizer = SimpleNamespace()
     return {"cosmos3_text_encoder": text_encoder, "cosmos3_mot": mot, "cosmos3_flow_connector": connector}
 
 
@@ -241,13 +243,13 @@ def _reference_loss(modules, samples) -> torch.Tensor:
 
 def test_every_module_is_registered():
     for model_type in MODULE_TYPES:
-        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY, OMNI_ACCELERATED_MODEL_REGISTRY):
+        for registry in (OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY):
             assert model_type in registry.valid_keys(), (registry, model_type)
 
 
 def test_parameter_names_are_the_checkpoint_keys_of_their_own_module():
     """Union equality with the release, and every name routes back to the module that holds it."""
-    modules = _modules(accelerated=False)
+    modules = _modules()
     expected = set(TOP_LEVEL_KEYS)
     for index in range(TINY_MOT["num_hidden_layers"]):
         expected |= {f"layers.{index}.{suffix}" for suffix in LAYER_KEY_SUFFIXES}
@@ -267,7 +269,7 @@ def test_dropped_and_unknown_checkpoint_keys():
 
 
 def test_freezing_the_reasoner_keeps_only_the_generation_tower_trainable():
-    modules = _modules(accelerated=False)
+    modules = _modules()
     for module in modules.values():
         if hasattr(module, "freeze_model"):
             module.freeze_model()
@@ -335,7 +337,7 @@ def test_graph_matches_the_monolithic_forward(count):
 @pytest.mark.parametrize("attn_implementation", ["eager", "veomni_eager", "sdpa"])
 def test_packed_forward_matches_per_sample_forward(attn_implementation):
     """Packing must isolate samples: each keeps its own positions, fps and attention range."""
-    mot = _modules(attn_implementation, accelerated=False)["cosmos3_mot"]
+    mot = _modules(attn_implementation)["cosmos3_mot"]
     generator = torch.Generator().manual_seed(7)
     und_lengths, grids, fps = [7, 3], [(3, 2, 3), (2, 1, 2)], [5.0, 24.0]
     und = [torch.randn(length, 64, generator=generator) for length in und_lengths]
@@ -359,8 +361,8 @@ def test_packed_veomni_eager_matches_veomni_sdpa():
     """Packed two-pass Cosmos3 MoT attention matches between ``veomni_eager`` and ``veomni_sdpa``."""
     from veomni.models.seed_omni.modules.cosmos3.core.mot_attention import joint_attention
 
-    eager_mot = _modules("veomni_eager", accelerated=False)["cosmos3_mot"]
-    sdpa_mot = _modules("veomni_sdpa", accelerated=False)["cosmos3_mot"]
+    eager_mot = _modules("veomni_eager")["cosmos3_mot"]
+    sdpa_mot = _modules("veomni_sdpa")["cosmos3_mot"]
     sdpa_mot.load_state_dict(eager_mot.state_dict())
 
     generator = torch.Generator().manual_seed(11)
@@ -393,7 +395,7 @@ def test_packed_veomni_eager_matches_veomni_sdpa():
 
 def test_loss_is_a_per_sample_mean():
     """The trainer divides by the micro-batch count, so a micro-batch must not sum its samples."""
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     shape = (LATENT_CHANNELS, 3, 4, 6)
     rows = torch.randn(3 * 2 * 3, 64)
     target, mask = torch.randn(shape), torch.tensor([1.0, 0.0, 0.0]).view(3, 1, 1)
@@ -403,7 +405,7 @@ def test_loss_is_a_per_sample_mean():
 
 
 def test_sampling_stream_resumes_from_its_state():
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     latents = [sample["latent"] for sample in _samples()]
     state = connector.rng_state_dict()
     first = connector.sample_flow(latents)
@@ -416,7 +418,7 @@ def test_sampling_stream_resumes_from_its_state():
 
 def _check_bf16_latents_are_noised_in_fp32(device: torch.device) -> None:
     """With the shipped bf16 VAE, noising in bf16 would round sigma (0.999 -> 1.0) away from the timestep."""
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"].to(device)
+    connector = _modules()["cosmos3_flow_connector"].to(device)
     latents = [sample["latent"].to(device) for sample in _samples()]
     state = connector.rng_state_dict()
     expected = connector.sample_flow([latent.bfloat16().float() for latent in latents])
@@ -440,7 +442,7 @@ def test_bf16_latents_are_noised_in_fp32_on_the_accelerator():
 
 def _check_latent_placement(device: torch.device) -> None:
     """`seedomni_cached` rows are CPU tensors and nothing upstream moves them (see `batch_to_device`)."""
-    connector = _modules(accelerated=True)["cosmos3_flow_connector"].to(device)
+    connector = _modules()["cosmos3_flow_connector"].to(device)
     conversation = _conversation(_samples())
     cached = [item.value for item in conversation[0] if item.type == "video"]
     assert all(latent.device.type == "cpu" for latent in cached)
@@ -465,7 +467,7 @@ def test_embed_latent_places_cached_latents_on_the_accelerator():
 def test_connector_refuses_lora_adapters():
     from veomni.lora.layers import LoraLinear
 
-    connector = _modules(accelerated=False)["cosmos3_flow_connector"]
+    connector = _modules()["cosmos3_flow_connector"]
     connector.proj_in = LoraLinear(connector.proj_in, "default", r=2, lora_alpha=2)
     with pytest.raises(ValueError, match="takes no LoRA adapters"):
         connector.embed_latent([sample["latent"] for sample in _samples()])
@@ -476,7 +478,7 @@ def test_gradient_checkpointing_keeps_the_gradients():
     und, gen = torch.randn(5, 64, generator=generator), torch.randn(12, 64, generator=generator)
     grads = []
     for checkpointing in (False, True):
-        mot = _modules(accelerated=False, train_joint_reasoner=True)["cosmos3_mot"]
+        mot = _modules(train_joint_reasoner=True)["cosmos3_mot"]
         mot.freeze_model()
         mot.train()
         if checkpointing:
@@ -652,6 +654,83 @@ def test_sft_jsonl_preprocess():
     }
     constructed, media = cosmos3_sft_jsonl_preprocess(blank, blank, data_dir="/data")
     assert constructed[0][1] == ("text", "a bridge.") and media == {"video": ["https://host/a.mp4"]}
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param("accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))),
+    ]
+)
+def precision_device(request):
+    return torch.device("cpu") if request.param == "cpu" else _accelerator_device()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_timestep_frequencies_survive_dtype_round_trip(dtype, precision_device):
+    reference = TimestepEmbedder(32).to(device=precision_device)
+    cast = TimestepEmbedder(32).to(device=precision_device, dtype=dtype)
+    assert cast._timestep_frequencies.dtype == torch.float32
+    assert cast._timestep_frequencies.device == precision_device
+    cast.float()
+    # Reload identical weights to isolate the non-persistent frequency buffer.
+    cast.load_state_dict(reference.state_dict())
+    assert cast._timestep_frequencies.dtype == torch.float32
+    torch.testing.assert_close(cast._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999], device=precision_device)
+    torch.testing.assert_close(cast(timesteps), reference(timesteps), rtol=0, atol=0)
+    assert "_timestep_frequencies" not in cast.state_dict()
+
+
+@pytest.mark.parametrize("init_device", ["cpu", "meta"])
+def test_timestep_frequencies_survive_materialization(init_device, precision_device):
+    reference = TimestepEmbedder(32).to(device=precision_device)
+    with torch.device(init_device):
+        materialized = TimestepEmbedder(32).to(dtype=torch.bfloat16)
+    assert materialized._timestep_frequencies.device.type == init_device
+    materialized.to_empty(device=precision_device).float()
+    materialized.load_state_dict(reference.state_dict())
+    assert materialized._timestep_frequencies.dtype == torch.float32
+    assert materialized._timestep_frequencies.device == precision_device
+    torch.testing.assert_close(materialized._timestep_frequencies, reference._timestep_frequencies, rtol=0, atol=0)
+    timesteps = torch.tensor([0.001, 0.1, 0.5, 0.999], device=precision_device)
+    torch.testing.assert_close(materialized(timesteps), reference(timesteps), rtol=0, atol=0)
+
+
+def test_mot_rope_inv_freq_stays_fp32_across_bf16_cast(precision_device):
+    """``.to(bfloat16)`` must not quantize the RoPE table. Generation ids sit near 16000."""
+    reference = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(device=precision_device)
+    cast = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20)).to(
+        device=precision_device, dtype=torch.bfloat16
+    )
+    assert cast.inv_freq.dtype == torch.float32
+    assert cast.inv_freq.device == precision_device
+    torch.testing.assert_close(cast.inv_freq, reference.inv_freq)
+
+    position_ids = torch.tensor([[16000.0], [0.0], [1.0]], device=precision_device)
+    reference_cos, reference_sin = reference(position_ids)
+    cast_cos, cast_sin = cast(position_ids)
+    torch.testing.assert_close(cast_cos, reference_cos)
+    torch.testing.assert_close(cast_sin, reference_sin)
+
+    with torch.device("meta"):
+        meta = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
+    materialized = meta.to_empty(device=precision_device).to(dtype=torch.bfloat16)
+    assert materialized.inv_freq.dtype == torch.float32
+    assert materialized.inv_freq.device == precision_device
+    torch.testing.assert_close(materialized.inv_freq, reference.inv_freq)
+
+
+def test_mot_rope_writes_rebuilt_inv_freq_back(precision_device):
+    rope = MotRope(128, rope_theta=5_000_000.0, mrope_section=(24, 20, 20))
+    rope.inv_freq = torch.empty_like(rope.inv_freq, dtype=torch.bfloat16)
+    position_ids = torch.tensor([[16000.0], [0.0], [1.0]], device=precision_device)
+    rope(position_ids)
+    assert rope.inv_freq.dtype == torch.float32
+    assert rope.inv_freq.device == precision_device
+    rebuilt = rope.inv_freq
+    rope(position_ids)
+    assert rope.inv_freq is rebuilt
 
 
 @pytest.mark.parametrize("name", ["modules_train.yaml", "modules_offline_embedding.yaml"])

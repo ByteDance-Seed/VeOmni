@@ -62,7 +62,11 @@ veomni/
 │   │                   Shard(0) experts run locally with zero comm (opt-in
 │   │                   via OptimizerConfig.muon_expert_zero_comm), Shard(d>0)
 │   │                   experts go through one all-to-all-gather over the
-│   │                   ep_fsdp mesh.
+│   │                   ep_fsdp mesh. With state_offload='cpu' it streams
+│   │                   momentum through HostStateMixin.
+│   ├── host_state.py   HostStateMixin: host buffers, copy streams, batch
+│   │                   budget and deferred free shared by the offloaded
+│   │                   optimizers.
 │   ├── swap_adamw.py   SwapAdamW: AdamW whose moment states live on host
 │   │                   memory (pinned by default; pageable when disabled or a
 │   │                   pinned allocation fails) and stream to the device in
@@ -166,7 +170,7 @@ and past construction:
 
 Which preprocessor a model gets follows from what the checkpoint holds, not from a declaration: `_build_model_assets` always calls `build_processor`, since `AutoProcessor` falls back to `AutoTokenizer` when a repository has no processor to offer. If a real `ProcessorMixin` comes back, `processor` is set and `tokenizer` is taken from inside it (never loaded twice, so the object the data pipeline reads through is the object exported); otherwise only `tokenizer` is set. `processor is not None` is therefore the job's signal that a model sees more than text. `DiTModelRuntime` overrides this to load neither. A path with no preprocessor to load warns rather than raises — a toy config exercising the loop on synthetic batches has none and never asks for one.
 
-The same method assembles `model_assets`, the sidecars an export writes beside the weights: the config always, plus whatever preprocessor loaded. Caching the list is safe because nothing replaces or rewrites those objects afterwards. This mirrors SeedOmni V2's `ModuleRuntime._load_module_assets`. It also builds `chat_template` when this model named one (`model.chat_template`), because the template is the third thing a model needs before it can read text: the tokenizer says how a string becomes ids, the processor how pixels do, and the template how a *conversation* becomes a training sample — including the assistant-only label mask no jinja can express. A trainer therefore never assembles one; it reads `model.chat_template` the way it reads `model.tokenizer`, and always forwards it to `build_data_transform` (transforms take `**kwargs`, so one that has no use for it ignores it). The field defaults to `None`: a config asks for a template by naming one and otherwise gets none (plaintext with no conversation to lay out, or a Qwen-Omni job that formats through its processor). A model that loaded no preprocessor (a DiT over latents) warns and leaves it unset rather than failing a build with no use for one.
+The same method assembles `model_assets`, the sidecars an export writes beside the weights: the config always, plus whatever preprocessor loaded. Caching the list is safe because nothing replaces or rewrites those objects afterwards. This mirrors SeedOmni V2's `OmniModuleRuntime._build_model_assets`. It also builds `chat_template` when this model named one (`model.chat_template`), because the template is the third thing a model needs before it can read text: the tokenizer says how a string becomes ids, the processor how pixels do, and the template how a *conversation* becomes a training sample — including the assistant-only label mask no jinja can express. A trainer therefore never assembles one; it reads `model.chat_template` the way it reads `model.tokenizer`, and always forwards it to `build_data_transform` (transforms take `**kwargs`, so one that has no use for it ignores it). The field defaults to `None`: a config asks for a template by naming one and otherwise gets none (plaintext with no conversation to lay out, or a Qwen-Omni job that formats through its processor). A model that loaded no preprocessor (a DiT over latents) warns and leaves it unset rather than failing a build with no use for one.
 
 The template is not in `model_assets` and is not written onto the tokenizer: it is a data-layout choice, so an export keeps the checkpoint's jinja.
 
@@ -279,6 +283,14 @@ Single-sample Ulysses padding stays inside the DiT forward. Packed batches retur
 ordinary sample-mean scalar losses and per-sample prediction lists, without a
 Trainer packing API; samples may differ in target geometry. See
 `docs/examples/minimax_h3.md` for the model-specific support limits.
+
+MiniMax H3-Image uses the same model-owned fixed-microbatch contract for T2I
+and editing. Its image layout packs independent DiT/refiner attention segments,
+offsets timestep indices, and retains each sample's selected PDD head. The loss
+is the mean of weighted target-only sample losses; reference rows are excluded.
+Online encoders remain sample-local, while offline caches may mix target
+geometries. Image Ulysses SP and dynamic token-budget scheduling remain unsupported.
+See `docs/examples/minimax_h3_image.md`.
 
 ## Parallelization Flow
 
