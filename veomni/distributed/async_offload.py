@@ -722,6 +722,13 @@ def _patch_instance_call(module):
         except (IndexError, AttributeError):
             hidden_states = None
 
+        # Match only the layer's primary boundary input (args[hidden_states_idx],
+        # e.g. hidden_states or multi-stream hidden_streams, falling back to the
+        # hidden_states kwarg). Keeping this selector model-agnostic avoids
+        # hardcoding model-specific kwarg names; models such as DeepSeek-V4.1
+        # already pass hidden_streams as args[0] and compute compressed KV
+        # internally on SharedAttentionState rather than passing a separate
+        # boundary hidden tensor.
         if hidden_states is not None:
             target_ptr = hidden_states.data_ptr()
 
