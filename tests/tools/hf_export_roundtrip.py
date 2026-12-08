@@ -77,11 +77,18 @@ def export_all_tensors(model) -> dict:
 
     ``save_hf_safetensor`` with ``ckpt_manager="dcp"`` is the route training
     takes whenever ``checkpoint.save_hf_weights`` is enabled, so exercising it
-    here also covers the mapping resolution and the post-filter.
+    here also covers the mapping resolution and the post-filter. On NPU or
+    PyTorch < 2.9 ``should_use_distributed_hf_safetensor_save`` routes to the
+    legacy rank-0 checkpoint converter, which requires a saved DCP directory on
+    disk; callers on those platforms skip the live-model write path.
     """
+    import pytest
     from safetensors.torch import load_file
 
-    from veomni.utils.save_safetensor_utils import save_hf_safetensor
+    from veomni.utils.save_safetensor_utils import save_hf_safetensor, should_use_distributed_hf_safetensor_save
+
+    if not should_use_distributed_hf_safetensor_save("dcp"):
+        pytest.skip("Distributed HF safetensor export from a live model is disabled on NPU / PyTorch < 2.9")
 
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "hf_export")
@@ -110,13 +117,25 @@ def export_all_tensors(model) -> dict:
 
 def assert_released_checkpoint_exports_completely(model, thinker_prefix: str = "thinker.") -> None:
     """Every live parameter must reach the exported files under a released key."""
-    from veomni.models.checkpoint import prepare_fqn_to_index_mapping_for_model
+    from veomni.models.checkpoint import prepare_fqn_to_index_mapping_for_model, resolve_fqn_to_index_mapping_for_save
+    from veomni.utils.save_safetensor_utils import should_use_distributed_hf_safetensor_save
 
     released = released_index_keys(model, thinker_prefix)
     prepare_fqn_to_index_mapping_for_model(model, dict(released))
 
-    written = export_all_tensors(model)
     live = set(model.state_dict())
+    resolved = resolve_fqn_to_index_mapping_for_save(model, None)
+    assert resolved is not None, "resolve_fqn_to_index_mapping_for_save returned None after preparing released index"
+    unmapped = live - set(resolved)
+    assert not unmapped, (
+        f"Export mapping resolution dropped {len(unmapped)} of {len(live)} live parameters; "
+        f"the export-side key rename is missing or stale. First dropped: {sorted(unmapped)[:5]}"
+    )
+
+    if not should_use_distributed_hf_safetensor_save("dcp"):
+        return
+
+    written = export_all_tensors(model)
 
     missing = live - set(written)
     assert not missing, (
@@ -198,8 +217,8 @@ def assert_mapping_preserves_current_spelling(model) -> None:
     nested: ``thinker.model.audio_tower.*`` becomes
     ``thinker.model.language_model.audio_tower.*``, which matches no parameter and
     is dropped with a log line. A model saved by this very version then fails to
-    reload. Check both class levels, because the tower prefixes differ between
-    them and a lookahead copied from one is wrong for the other.
+    reload. Callers should run this on both the outer wrapper and the standalone
+    thinker model, because their tower prefixes differ.
     """
     from veomni.models.checkpoint.weights import _convert_weight_key
 

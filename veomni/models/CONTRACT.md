@@ -16,7 +16,7 @@ Hard invariants for model discovery, HF-derived modeling, config ownership, init
 - **5.23+ upstream shifts**:
   - Per-model `*CausalLMOutputWithPast` classes for `qwen2_vl` / `qwen2_5_vl` / `qwen3_vl` / `qwen3_vl_moe` / `qwen2_5_omni` / `qwen3_omni_moe` were replaced upstream by `Multimodal*CausalLMOutputWithPast` (without `rope_deltas`); import VeOmni's subclasses from `veomni/utils/model_outputs.py`, never from `transformers.models.<m>`.
   - `Qwen2_5OmniThinkerModel` / `Qwen3OmniMoeThinkerModel` hoist `audio_tower` / `visual` / `language_model` under `model.`; keep `_checkpoint_conversion_mapping` (excluding already-nested prefixes via negative lookahead) and `_convert_fqn_to_index_mapping` in sync so pre-5.23 flat and 5.23+ nested checkpoints round-trip cleanly.
-  - `compute_default_rope_parameters` ignores positional `device` (returns CPU); move tables explicitly when materializing off CPU. `GlmMoeDsa` and `DeepseekV3` keep `"gate.weight"` in `_keep_in_fp32_modules_strict`.
+  - Upstream 5.24.1 `Qwen2_5OmniRotaryEmbedding.compute_default_rope_parameters` and `DeepseekV3RotaryEmbedding.compute_default_rope_parameters` accept only `(config, **kwargs)` (passing a positional `device` raises `TypeError`), whereas VeOmni's overrides accept `device=None` and move tables explicitly. `GlmMoeDsa` and `DeepseekV3` keep `"gate.weight"` in `_keep_in_fp32_modules_strict` (and return their `TopkRouter` from `get_ignore_modules_in_mixed_precision()` so FSDP2 shards it in its own uniform-dtype unit).
 
 ## `VeOmniPreTrainedModel` Hooks (`veomni/models/modeling_base.py`)
 

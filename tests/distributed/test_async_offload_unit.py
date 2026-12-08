@@ -196,7 +196,7 @@ def test_apply_async_activation_offload_auto_discovery_fails_closed(no_split_mod
 
 
 @pytest.mark.skipif(
-    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
+    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
     reason="activation offload only packs tensors that live on an active accelerator",
 )
 def test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary():

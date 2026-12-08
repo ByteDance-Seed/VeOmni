@@ -1525,14 +1525,28 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
         # on we therefore skip whole-layer checkpointing and checkpoint ONLY
         # the attention stack (collective-free); the MoE block keeps its
         # activations so it is never replayed.
-        return self.training and getattr(self, "gradient_checkpointing", False) and get_parallel_state().ep_enabled
+        if getattr(self, "_in_attn_selective_recompute", False):
+            return True
+        return (
+            self.training
+            and torch.is_grad_enabled()
+            and getattr(self, "gradient_checkpointing", False)
+            and get_parallel_state().ep_enabled
+        )
 
     def __call__(self, *args, **kwargs):
         if self._attn_selective_recompute():
-            # Skip the whole-layer checkpoint (see _attn_selective_recompute)
-            # and run nn.Module.__call__ directly; forward() checkpoints the
-            # attention stack itself.
-            return super(GradientCheckpointingLayer, self).__call__(*args, **kwargs)
+            # transformers 5.23+ wraps ``forward`` via GradientCheckpointingLayer.__init_subclass__
+            # (checking ``self.gradient_checkpointing``) instead of overriding ``__call__``.
+            # Temporarily suppress the whole-layer wrapper while flagging selective attention
+            # recompute so forward() checkpoints only the attention stack (leaving MoE un-replayed).
+            self.gradient_checkpointing = False
+            self._in_attn_selective_recompute = True
+            try:
+                return super().__call__(*args, **kwargs)
+            finally:
+                self._in_attn_selective_recompute = False
+                self.gradient_checkpointing = True
         return super().__call__(*args, **kwargs)
 
 
