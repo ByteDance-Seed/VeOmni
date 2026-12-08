@@ -193,7 +193,7 @@ class VeOmniModelRuntime:
         Its own by default. A composed runtime whose wrap happens one level up
         overrides this so mesh and init follow the owner of the wrap rather than
         the model's local overlay (see
-        :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`).
+        :class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime`).
         """
         return self.args.accelerator
 
@@ -428,7 +428,7 @@ class VeOmniModelRuntime:
     def _compile_config(self):
         """``CompileConfig`` for this model's wrap, taken from its ``accelerator``.
 
-        SeedOmni's :class:`ModuleRuntime` overrides this to read its own module's
+        SeedOmni's :class:`OmniModuleRuntime` overrides this to read its own module's
         ``accelerator`` and to honour the composed-wrap split.
         """
         from ..distributed.torch_compile import CompileConfig
@@ -450,7 +450,7 @@ class VeOmniModelRuntime:
             # mode reaching it would be handed to DDP instead.
             raise ValueError(
                 "model.accelerator.fsdp_config.fsdp_mode='eager' is only supported by SeedOmni "
-                "module inference (ModuleRuntime._init_eager_inference)."
+                "module inference (OmniModuleRuntime._init_eager_inference)."
             )
 
         self._apply_async_activation_offload()

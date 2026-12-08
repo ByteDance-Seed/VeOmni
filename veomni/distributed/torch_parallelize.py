@@ -1113,8 +1113,9 @@ def parallelize_model_fsdp2(
     ) and kwargs.pop("enable_forward_prefetch", True)
     if need_manual_prefetch:
         # Group target modules by their parent container prefix (e.g. "model.layers"
-        # vs "model.engram") so sidecar module groups registered after the main
-        # decoder stack do not chain into or out of the decoder layers' prefetch list.
+        # vs standalone targets such as "model.embed_tokens" / "decoder.embed_tokens",
+        # or separate block stacks) so modules outside a sequential block stack do
+        # not chain into or out of its prefetch list.
         # Additionally, in backward, only attach explicit prefetch to the inner
         # FSDP module (or single-module block) so that when gradient checkpointing
         # is enabled, layer L's outer pre_backward does not prefetch layer L-1's
@@ -1340,7 +1341,7 @@ def build_parallelize_model(
         raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     if not parallel_state.fsdp_enabled:
-        if kwargs.get("init_device") not in ["cuda", "npu", "mlu"]:
+        if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
             raise ValueError("Only FSDP training supports `init_device=meta`.")
 
     if parallel_state.dp_mode == "fsdp2" and extra_parallel_only and mixed_precision.enable:

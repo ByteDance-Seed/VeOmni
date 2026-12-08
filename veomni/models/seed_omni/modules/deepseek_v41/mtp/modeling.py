@@ -339,7 +339,10 @@ class TrainingMixin(TrainingModuleMixin):
         if not self.dspark_trains:
             self._pack_inputs_embeds_shape = None
             self._sequence_shard = None
-            return {}
+            # PyTorch FSDP2's ``_root_pre_forward`` calls ``_to_kwargs(args, kwargs, ...)``
+            # on CUDA and indexes ``args_tuple[0]``, which raises ``IndexError`` when both
+            # ``args`` and ``kwargs`` are empty. Match ``vision``'s non-empty sentinel.
+            return {"draft_hiddens": None}
         if not dspark_inputs:
             raise ValueError(
                 "deepseek_v41_mtp is trainable in the graph but deepseek_v41_llm did not emit "

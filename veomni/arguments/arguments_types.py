@@ -737,7 +737,7 @@ class FSDPConfig:
         metadata={
             "help": (
                 "Data parallel mode. 'eager' skips every wrapper for the single-process "
-                "inference path an omni module takes via ModuleRuntime._init_eager_inference."
+                "inference path an omni module takes via OmniModuleRuntime._init_eager_inference."
             )
         },
     )
@@ -987,10 +987,10 @@ class AcceleratorConfig:
             "`conversation_list`. Global to the run: per-module overrides are ignored."
         },
     )
-    init_device: Literal["cuda", "meta", "npu", "mlu"] = field(
+    init_device: Literal["cuda", "meta", "npu", "mlu", "xpu"] = field(
         default="meta",
         metadata={
-            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU."
+            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU. 5. `xpu`: Init parameters on Intel GPU."
         },
     )
     fsdp_config: FSDPConfig = field(default_factory=FSDPConfig)
