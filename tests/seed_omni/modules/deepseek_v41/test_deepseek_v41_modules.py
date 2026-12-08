@@ -552,6 +552,67 @@ class TestEndToEndTrainGraph:
                 out = model({"conversation_list": toy_conversation()})
             assert torch.isfinite(out["loss"])
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    def test_mtp_skipped_forward_through_fsdp2_root_pre_forward(self, tmp_path):
+        """FSDP2-wrapped MTP must pass skipped eval/frozen calls through ``_root_pre_forward``."""
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.tensor import DTensor
+
+        from veomni.distributed.parallel_state import clear_parallel_state
+        from veomni.distributed.utils import sort_fqn_by_submodule_first
+        from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
+        from veomni.utils.device import (
+            IS_CUDA_AVAILABLE,
+            IS_NPU_AVAILABLE,
+            get_device_type,
+            get_dist_comm_backend,
+            get_torch_device,
+        )
+
+        if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+            pytest.skip("needs an accelerator for the FSDP2 path")
+
+        get_torch_device().set_device(0)
+        dist.init_process_group(
+            backend=get_dist_comm_backend(), init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0
+        )
+        try:
+            device = f"{get_device_type()}:0"
+            mesh = init_device_mesh(get_device_type(), (1,))
+            for mode in ("eval", "frozen"):
+                mtp = build_toy_modules(with_ngram=False, dspark=True, freeze_mtp=(mode == "frozen"))[MTP].to(device)
+                if mode == "eval":
+                    mtp.eval()
+                else:
+                    mtp.train()
+                wrap_targets = set(mtp._no_split_modules)
+                by_fqn = {fqn: mod for fqn, mod in mtp.named_modules() if type(mod).__name__ in wrap_targets}
+                for fqn in sort_fqn_by_submodule_first(list(by_fqn)):
+                    fully_shard(by_fqn[fqn], mesh=mesh)
+                fully_shard(mtp, mesh=mesh)
+                assert any(isinstance(p, DTensor) for p in mtp.parameters())
+
+                conversation = toy_conversation()
+                inputs = mtp.pre_forward(
+                    method="forward", conversation_list=conversation, dspark_inputs={"draft_hiddens": []}
+                )
+                assert inputs == {"draft_hiddens": None}
+                ctx = torch.no_grad() if mode == "eval" else torch.enable_grad()
+                with ctx:
+                    fwd_out = call_graph_endpoint(mtp, mtp, method="forward", kwargs=inputs)
+                    post_out = mtp.post_forward(method="forward", **fwd_out)
+                assert fwd_out == {}
+                assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+
+                # Confirm dropping the sentinel triggers FSDP2's empty-tuple IndexError in _root_pre_forward.
+                with ctx, pytest.raises(IndexError):
+                    call_graph_endpoint(mtp, mtp, method="forward", kwargs={})
+        finally:
+            dist.destroy_process_group()
+            clear_parallel_state()
+
     def test_parallel_plans_resolve_on_llm_mtp_and_ngram(self):
         modules = build_toy_modules(with_ngram=True, dspark=True)
         llm_names = {n for n, _ in modules[LLM].named_parameters()}

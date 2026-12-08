@@ -1298,3 +1298,63 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
     finally:
         dist.destroy_process_group()
         clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_audio_empty_forward_through_fsdp2_root_pre_forward(tmp_path):
+    """FSDP2-wrapped audio encoder must pass text-only batches through ``_root_pre_forward``."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor
+
+    from veomni.distributed.parallel_state import clear_parallel_state
+    from veomni.distributed.utils import sort_fqn_by_submodule_first
+    from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
+    from veomni.utils.device import (
+        IS_CUDA_AVAILABLE,
+        IS_NPU_AVAILABLE,
+        get_device_type,
+        get_dist_comm_backend,
+        get_torch_device,
+    )
+
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        pytest.skip("needs an accelerator for the FSDP2 path")
+
+    get_torch_device().set_device(0)
+    dist.init_process_group(
+        backend=get_dist_comm_backend(), init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0
+    )
+    try:
+        device = f"{get_device_type()}:0"
+        mesh = init_device_mesh(get_device_type(), (1,))
+        for mode in ("train", "eval"):
+            module = Qwen3OmniAudioEncoder(_tiny_audio_config()).to(device)
+            if mode == "eval":
+                module.eval()
+            else:
+                module.train()
+            wrap_targets = set(module._no_split_modules)
+            by_fqn = {fqn: mod for fqn, mod in module.named_modules() if type(mod).__name__ in wrap_targets}
+            for fqn in sort_fqn_by_submodule_first(list(by_fqn)):
+                fully_shard(by_fqn[fqn], mesh=mesh)
+            fully_shard(module, mesh=mesh)
+            assert any(isinstance(p, DTensor) for p in module.parameters())
+
+            text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
+            inputs = module.pre_forward(method="forward", conversation_list=text_only_conv)
+            assert inputs == {"input_features": None}
+            ctx = torch.no_grad() if mode == "eval" else torch.enable_grad()
+            with ctx:
+                fwd_out = call_graph_endpoint(module, module, method="forward", kwargs=inputs)
+                post_out = module.post_forward(method="forward", **fwd_out)
+            assert fwd_out == {"audio_embeds": None}
+            assert post_out == {"conversation_list": text_only_conv}
+
+            # Confirm dropping the sentinel triggers FSDP2's empty-tuple IndexError in _root_pre_forward.
+            with ctx, pytest.raises(IndexError):
+                call_graph_endpoint(module, module, method="forward", kwargs={})
+    finally:
+        dist.destroy_process_group()
+        clear_parallel_state()
