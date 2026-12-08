@@ -32,7 +32,7 @@ three management devices (`davinci_manager` / `devmm_svm` / `hisi_hdc`) in
 addition to `ASCEND_VISIBLE_DEVICES`. A plain runc container with raw
 `/dev/davinci*` mounts enumerates devices but every aclnn op fails with
 `SpaceRegistry is nullptr`. See
-[Ascend Docker usage](../hardware_support/AscendDockerUsage/overview.md) for details.
+[Ascend NPU support](../hardware_support/ascend_npu.md) for details.
 
 K3-specific operators need extra packages (inside the container):
 

@@ -29,8 +29,7 @@ Register hooks on the enclosing attention or MLP module to observe its calls.
 `lm_head` is outside the `linear` and `gated_mlp` op families and is never
 quantized by these selections.
 
-See [op selection](../design/op_selection.md) for the full registry design and
-[FP8 MoE training](../design/deepgemm_moe.md) for DeepGEMM MoE internals.
+See [Op Selection](ops.md) for the registry overview and DeepGEMM MoE knobs.
 
 ---
 
@@ -216,9 +215,9 @@ For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
   being limited to fake quantization.
 
 See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yaml)
-for an all-QAT configuration and [FP8 MoE training](../design/deepgemm_moe.md)
+for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
 for DeepGEMM requirements, `expert_fsdp_shard_dim`, and optional
-`expert_weight_fp8_all_gather`.
+`expert_weight_fp8_all_gather` (which requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 
 ---
 
@@ -230,7 +229,7 @@ accepts a mapping with `overrides` to run selected layers or projections on a
 different row or kwargs (later rules win; `site` is matched with
 `re.fullmatch`).
 
-See [Choosing different rows per site](../design/op_selection.md#choosing-different-rows-per-site)
+See [Op Selection](ops.md)
 and the complete example in
 [`configs/text/deepseek_v4_mixed_precision.yaml`](../../configs/text/deepseek_v4_mixed_precision.yaml).
 

@@ -249,6 +249,26 @@ class TestSplit:
             "layers.0.self_attn.compressor.indexer.kv_proj.weight",
         }
 
+    def test_extra_adamw_name_patterns_validation(self):
+        """`extra_adamw_name_patterns` routes matching weights to AdamW and rejects non-sequence strings."""
+        model = nn.Module()
+        model.keep_muon = nn.Linear(16, 16, bias=False)
+        model.custom_gate = nn.Linear(16, 8, bias=False)
+
+        _, _, muon_names, adamw_names = split_muon_adamw_params(
+            model,
+            extra_adamw_name_patterns=["custom_gate"],
+        )
+        assert muon_names == ["keep_muon.weight"]
+        assert adamw_names == ["custom_gate.weight"]
+
+        with pytest.raises(ValueError, match="extra_adamw_name_patterns"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns="custom_gate")
+        with pytest.raises(ValueError, match="extra_adamw_name_patterns"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns=b"custom_gate")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="must all be strings"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns=["custom_gate", 123])  # type: ignore[list-item]
+
 
 class TestParamShapeEligibility:
     """``DistributedMuon`` must accept 2D/3D and reject 1D/4D+."""
