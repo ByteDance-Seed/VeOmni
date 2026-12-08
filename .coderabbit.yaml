@@ -65,7 +65,7 @@ knowledge_base:
     filePatterns:
       - files: "AGENTS.md"
         applyTo: "**/*"
-      - files: ".agents/knowledge/constraints.md"
+      - files: "veomni/*/CONTRACT.md"
         applyTo: "veomni/**/*.py,veomni/**/*.yaml,veomni/**/*.yml"
       - files: "CONTRIBUTING.md"
         applyTo: "**/*"

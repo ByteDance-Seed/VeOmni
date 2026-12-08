@@ -17,7 +17,7 @@
 Unlike single-model trainers (BaseTrainer / VLMTrainer), OmniModel is a
 *composition* of several independent OmniModule sub-models (Janus: siglip /
 vqvae / text_encoder / llama).  Each sub-model is backed by its **own**
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime` — a
+:class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime` — a
 :class:`~veomni.models.model_runtime.VeOmniModelRuntime` subclass, so it inherits
 the per-model build sequence and gives that module its own FSDP2 unit,
 optimizer, lr-scheduler and on-disk checkpoint subfolder.
@@ -30,15 +30,16 @@ autograd graph connects every FSDP2 unit), and the per-module optimizer step.
 
 Division of labour
 ------------------
-* :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime` (per
+* :class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime` (per
   module): ``_build_model`` → ``_build_model_assets`` → ``_freeze_model_module``
   (freeze + LoRA) → ``_build_parallelized_model`` (FSDP2 wrap + weight load) →
   ``_build_optimizer`` → ``build_checkpoint`` (its own per-module DCP manager).
   The lr-scheduler is built by :meth:`OmniModelRuntime._build_lr_scheduler`
   once ``train_steps`` is known from the dataset.
-* :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  (``self.model``): composes the module runtimes into one :class:`OmniModel`,
-  owns the graph loops, ParallelState scoping and graph tracing, aggregates the
+* :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
+  (``self.model``): composes the module runtimes into one :class:`OmniModel`
+  (which owns the training DAG and generation FSM loops), supplies per-node
+  execution, ParallelState scoping and graph tracing, aggregates the
   per-module optimizers / schedulers behind ``MultiOptimizer`` /
   ``MultiLRScheduler``, and fans clipping and checkpoint load / save out to
   every module runtime.
@@ -69,8 +70,8 @@ from ...data.seed_omni.collator import SeedOmniCollator
 from ...distributed.async_offload import reset_async_activation_offload
 from ...distributed.offloading import build_activation_offloading_context
 from ...distributed.parallel_state import clear_parallel_state, init_parallel_state_from_config, use_parallel_state
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
-from ...models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from ...models.seed_omni.omni_model_runtime import OmniModelRuntime, build_omni_model_runtime
+from ...models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.offline_cache import SeedOmniOfflineCacheWriter
 from ...ops.batch_invariant import set_batch_invariant_mode
@@ -82,6 +83,7 @@ from ...utils.device import (
     is_nccl_backend,
     synchronize,
 )
+from ...utils.loss_utils import OmniLossAccumulator, scale_omni_micro_batch_loss
 from ...utils.omni_helper import OmniEnvironMeter
 from ..base import VeOmniIter
 from ..callbacks import (
@@ -121,11 +123,11 @@ def batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[str, An
 
 
 def cascade_module_reshard(
-    module_runtimes: Mapping[str, ModuleRuntime],
+    module_runtimes: Mapping[str, OmniModuleRuntime],
     micro_step: int,
     num_micro_steps: int,
 ) -> None:
-    """Cascade grad-accum FSDP2 reshard intent into every :class:`ModuleRuntime`.
+    """Cascade grad-accum FSDP2 reshard intent into every :class:`OmniModuleRuntime`.
 
     First micro-step keeps params gathered (``reshard=False``); last micro-step
     reshards (``reshard=True``); middle steps are no-ops. Matches
@@ -144,7 +146,7 @@ def cascade_module_reshard(
 
 
 class OmniTrainer:
-    """Orchestrator for OmniModel — one :class:`ModuleRuntime` per module.
+    """Orchestrator for OmniModel — one :class:`OmniModuleRuntime` per module.
 
     Not a :class:`BaseTrainer` subclass: ``BaseTrainer`` assumes one model, one
     optimizer and one checkpoint, while every OmniModule here carries its own.
@@ -152,12 +154,14 @@ class OmniTrainer:
     :class:`VeOmniIter`) are reused directly.
 
     There is exactly **one** model handle: ``self.model``, an
-    :class:`OmniModelRuntime`.  It composes one :class:`ModuleRuntime` per
+    :class:`OmniModelRuntime`.  It composes one :class:`OmniModuleRuntime` per
     OmniModule (``self.model.module_runtimes``) into a clean :class:`OmniModel`
-    and adds the graph loops, ParallelState scoping and graph tracing; the bare
+    (which owns the training DAG and generation FSM loops) and adds VeOmni
+    per-node execution, ParallelState scoping and graph tracing; the bare
     :class:`OmniModel` surface (``config`` / ``modules_dict`` / ``save_pretrained``)
-    is forwarded, so shared callbacks read ``self.model``
-    unchanged.  Training requires the runtime — only it exposes the graph loops.
+    is forwarded, so shared callbacks read ``self.model`` unchanged.
+    Distributed training requires the runtime — it supplies the per-module
+    FSDP2/DDP wrappers, optimizers, schedulers and DCP checkpoint managers.
 
     Job state (``model`` / ``state`` / dataloaders / per-step trace metrics)
     lives on ``self``; the optimizer and lr-scheduler live on ``self.model``,
@@ -165,7 +169,7 @@ class OmniTrainer:
     future student+teacher trainer holds two handles by calling
     :func:`build_omni_model_runtime` twice.
 
-    Checkpoint I/O is **not** owned here: each :class:`ModuleRuntime` owns its
+    Checkpoint I/O is **not** owned here: each :class:`OmniModuleRuntime` owns its
     DCP manager and :class:`OmniModelRuntime` fans ``load`` / ``save_dcp`` /
     ``save_hf_or_lora`` out to them; :class:`CheckpointCallback` only schedules those calls.
     """
@@ -290,10 +294,10 @@ class OmniTrainer:
         processor = OmniProcessor.from_config(self.model.config, checkpoint_root=args.model.resolved_model_path)
         # FSDP-anchor dummy tensors are only exercised by the training (inference=False)
         # branch. The model runtime is already built, so every module's own
-        # resolved `ModuleRuntime.model_config` is sitting in memory — hand that
+        # resolved `OmniModuleRuntime.model_config` is sitting in memory — hand that
         # straight to the processor instead of re-reading each module's config.json
         # from disk. Mirrors the per-module load dtype resolved in
-        # ModuleRuntime.build_model; a single dtype is fine since these dummies
+        # OmniModuleRuntime.build_model; a single dtype is fine since these dummies
         # get re-cast to each module's live self.dtype before reaching its forward.
         dummy_dtype = torch.float32 if args.model.accelerator.fsdp_config.mixed_precision.enable else torch.bfloat16
         module_configs = {name: rt.model_config for name, rt in self.model.module_runtimes.items()}
@@ -497,13 +501,18 @@ class OmniTrainer:
             self.LOG_SAMPLE = False
         return micro_batch
 
-    def forward_backward_step(self, micro_batch: Dict[str, Any], *, num_micro_steps: int = 1):
+    def forward_backward_step(
+        self,
+        micro_batch: Dict[str, Any],
+        *,
+        num_micro_steps: int = 1,
+        window_loss_tokens: Mapping[str, torch.Tensor] | None = None,
+    ):
         """One gradient-accumulation micro-batch over the training DAG.
 
         ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
-        Under ``sample_mean``, backward scales by ``1 / num_micro_steps``; under ``token_mean``,
-        backward scales by the single loss node's group-reduced ``_loss_tokens`` so :meth:`train_step`
-        can divide accumulated gradients by the window's total tokens before ``clip_grad_norm()``.
+        Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
+        :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`.
         """
         micro_batch = self.preforward(micro_batch)
 
@@ -517,30 +526,21 @@ class OmniTrainer:
         del result
         micro_batch.clear()
 
-        if getattr(self.args.train, "loss_reduction", "sample_mean") == "token_mean":
-            if len(loss_dict) != 1 or loss_dict.keys() != loss_tokens.keys():
-                raise ValueError(
-                    "train.loss_reduction='token_mean' requires a single loss node reporting '_loss_tokens'; "
-                    f"got losses={list(loss_dict.keys())} and loss_tokens={list(loss_tokens.keys())}. "
-                    "Use train.loss_reduction='sample_mean' instead."
-                )
-            raw_tokens = next(iter(loss_tokens.values()))
-            token_count = (
-                raw_tokens.detach().to(device=total_loss.device, dtype=torch.int64)
-                if isinstance(raw_tokens, torch.Tensor)
-                else torch.tensor(raw_tokens, device=total_loss.device, dtype=torch.int64)
-            )
-            scaled_loss = total_loss * token_count.float()
-        else:
-            token_count = None
-            scaled_loss = total_loss / num_micro_steps
+        scaled_loss, token_counts = scale_omni_micro_batch_loss(
+            total_loss,
+            loss_dict,
+            loss_tokens,
+            loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
+            num_micro_steps=num_micro_steps,
+            window_loss_tokens=window_loss_tokens,
+        )
 
         # Backward: separate offload hook stack (may differ from forward when GC is on).
         with self.model_bwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
             scaled_loss.backward()
 
         del micro_batch
-        return total_loss, loss_dict, token_count
+        return total_loss, loss_dict, token_counts
 
     def _scale_optimizer_grads(self, scale: float) -> None:
         """Rescale all live gradients across every module optimizer in-place."""
@@ -579,42 +579,26 @@ class OmniTrainer:
         self.sync_before_train_step()
 
         loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
-        total_loss_tensor: torch.Tensor | None = None
-        total_loss_dict_tensors: Dict[str, torch.Tensor] = {}
-        total_tokens_tensor: torch.Tensor | None = None
         num_micro_steps = len(micro_batches)
+        window_loss_tokens: Dict[str, torch.Tensor] | None = None
+        if loss_reduction == "token_mean" and num_micro_steps > 1:
+            count_fn = getattr(self.model, "count_loss_tokens", None)
+            if callable(count_fn):
+                window_loss_tokens = count_fn(micro_batches)
 
+        accumulator = OmniLossAccumulator(loss_reduction=loss_reduction, num_micro_steps=num_micro_steps)
         for micro_step, micro_batch in enumerate(micro_batches):
             self.model_reshard(micro_step, num_micro_steps)
-            loss, loss_dict, token_count = self.forward_backward_step(micro_batch, num_micro_steps=num_micro_steps)
-            if loss_reduction == "token_mean":
-                weight = token_count.float()
-                total_tokens_tensor = (
-                    token_count if total_tokens_tensor is None else (total_tokens_tensor + token_count)
-                )
-            else:
-                weight = 1.0
-            loss_w = loss.detach().float() * weight
-            total_loss_tensor = loss_w if total_loss_tensor is None else (total_loss_tensor + loss_w)
-            for k, v in loss_dict.items():
-                v_w = v.detach().float() * weight
-                total_loss_dict_tensors[k] = (
-                    v_w if k not in total_loss_dict_tensors else (total_loss_dict_tensors[k] + v_w)
-                )
+            loss, loss_dict, token_counts = self.forward_backward_step(
+                micro_batch,
+                num_micro_steps=num_micro_steps,
+                window_loss_tokens=window_loss_tokens,
+            )
+            accumulator.update(loss, loss_dict, token_counts)
 
-        if loss_reduction == "token_mean":
-            denom = float(total_tokens_tensor.item()) if total_tokens_tensor is not None else 0.0
-            if denom > 0.0:
-                self._scale_optimizer_grads(1.0 / denom)
-        else:
-            denom = float(num_micro_steps)
-
-        total_loss = (
-            float(total_loss_tensor.item()) / denom if (total_loss_tensor is not None and denom > 0.0) else 0.0
-        )
-        total_loss_dict = {
-            k: float(v.item()) / denom if denom > 0.0 else 0.0 for k, v in total_loss_dict_tensors.items()
-        }
+        total_loss, total_loss_dict, grad_scale = accumulator.finalize()
+        if grad_scale is not None:
+            self._scale_optimizer_grads(grad_scale)
 
         grad_norm = self.model.clip_grad_norm()
         if math.isfinite(float(grad_norm)):

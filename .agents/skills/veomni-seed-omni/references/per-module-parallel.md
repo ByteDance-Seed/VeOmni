@@ -8,10 +8,10 @@ User-facing doc: `docs/seed_omni/distributed/per_module_parallelism.md`.
 
 - Top-level `accelerator` defines the default topology (`"base"`).
 - A module may override with its own `accelerator:` block in a modules YAML.
-- Each **distributed** `ModuleRuntime` registers its `ParallelState` under
+- Each **distributed** `OmniModuleRuntime` registers its `ParallelState` under
   `self.module_name` via `init_parallel_state_from_config(accelerator,
   self.module_name)` and enters it via `use_parallel_state(self.module_name)`
-  (`ModuleRuntime._scoped()`). Eager modules register no module-scoped
+  (`OmniModuleRuntime._scoped()`). Eager modules register no module-scoped
   `ParallelState` (`_scoped()` is a no-op; calling `use_parallel_state` for
   them raises `ValueError`), so eager code must not depend on one.
 - Identical-topology modules share the cached `ParallelState` / device mesh in
@@ -114,10 +114,13 @@ backbone:
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
 - **Empty-slice anchors**: always use `sum() * 0`, never `mean()`.
-- **Relative imports in `accelerated/`**: `<sub>/accelerated/accelerated.py` is
-  one level deeper than `<sub>/modeling.py` (`....base` vs `...base`). Ensure
-  tests execute every SP branch (including media producers) so lazy imports and
-  slicing code actually run.
+- **Relative imports in `modeling.py`**: `<sub>/modeling.py` is one level
+  shallower than the old `accelerated/` file was, so an import moved from there
+  loses a dot (`....base` becomes `...base`). Importing a sibling package's
+  `packing.py` from `modeling.py` can also close a cycle
+  (`packing -> <sub>.modeling -> packed -> packing`); import it lazily inside
+  the hook. Ensure tests execute every SP branch (including media producers) so
+  lazy imports and slicing code actually run.
 
 ## Inference
 

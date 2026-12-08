@@ -37,7 +37,7 @@ python3 scripts/download_hf_model.py \
 > step is required. `scripts/moe_ckpt_merge/moe_merge.py` is deprecated but
 > may still be useful as a one-time optimization for very large checkpoints
 > (e.g. Qwen3-235B) to amortize per-load stacking cost. See
-> `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for details.
+> [Checkpoints & Weight Conversion](../usage/checkpoint.md) for details.
 
 ## Start training on GPU/NPU
 

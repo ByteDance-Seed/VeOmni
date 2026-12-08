@@ -22,7 +22,7 @@ RUN echo "Setting timezone to CST (China Standard Time)..." && \
     ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     echo "Asia/Shanghai" > /etc/timezone
 
-# Preserve the ARM Ubuntu mirror override used by the A3 Dockerfile.
+# Preserve the ARM Ubuntu mirror override used by the Atlas A3 training products Dockerfile.
 RUN if [ "${APT_SOURCE}" != "http://ports.ubuntu.com/ubuntu-ports/" ]; then \
     cp /etc/apt/sources.list /etc/apt/sources.list.bak && \
     sed -E -i "s#https?://[^[:space:]]+/ubuntu-ports/?#${APT_SOURCE}#g" /etc/apt/sources.list; \
