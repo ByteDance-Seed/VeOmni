@@ -401,17 +401,17 @@ pytest workflow lines. See `.agents/knowledge/testing.md` before adding a test.
 ### Dense MXFP8 parameter transport
 
 `FSDPConfig.mxfp8_all_gather` selects the weights consumed by resolved
-`linear/standard` and `gated_mlp/standard` MXFP8 rows. The FSDP2 builder
-installs hooks on materialized local shards before the first unshard. The
-functional rows consume the gathered weight in either GEMM orientation.
-Optimizers and checkpoint loaders continue to operate on ordinary master shards.
-See [dense MXFP8 transport](../../docs/usage/low_precision_training.md#optional-fsdp2-allgather).
+`linear/standard` and `gated_mlp/standard` MXFP8 rows. `distributed/fsdp2/low_precision_all_gather.py`
+installs hooks on materialized local shards before the first unshard, producing
+`MXFP8GatheredWeight` views from `distributed/fsdp2/low_precision_weight.py` for
+both GEMM orientations. Optimizers and checkpoint loaders continue to operate
+on ordinary master shards. See [dense MXFP8 transport](../../docs/usage/low_precision_training.md#optional-fsdp2-allgather).
 
 ### DeepGEMM FP8 expert parameter transport
 
 `FSDPConfig.expert_weight_fp8_all_gather` flows through `VeOmniModelRuntime` and
 `build_parallelize_model` into `parallelize_model_fsdp2`. After materialization,
-`distributed/fsdp2/fp8_all_gather.py` attaches native FSDP pre/post all-gather
+`distributed/fsdp2/low_precision_all_gather.py` attaches native FSDP pre/post all-gather
 hooks to expert parameters selected by their actual DeepGEMM op handle.
 Before wrapping, the builders resolve the flag against those same handles:
 no matches means no FP8 hooks or FP8-specific compatibility checks, for all

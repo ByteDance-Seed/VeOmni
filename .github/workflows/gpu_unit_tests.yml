@@ -150,9 +150,9 @@ jobs:
         # selection below.
         run: |
           uv sync --frozen --extra gpu --extra float8 --group dev
-      - name: Run the torchao float8 tests
+      - name: Run the torchao low-precision training tests
         run: |
-          uv run --no-sync pytest -q tests/models/test_float8_training.py
+          uv run --no-sync pytest -q tests/models/test_low_precision_training.py
       - name: Run the torchao projection tests
         shell: bash
         # The native-MXFP8 cases in this list live beside their emulated twins and
@@ -167,7 +167,7 @@ jobs:
             tests/models/transformers/qwen/test_qwen3.py::test_qwen3_mxfp8_preserves_tied_weights
             tests/ops/gated_mlp/test_gated_mlp.py
             tests/models/test_qat_fsdp.py
-            tests/models/test_mxfp8_fsdp.py
+            tests/models/test_low_precision_fsdp.py
             tests/distributed/test_torch_compile.py::test_mxfp8_aot_eager_training
             tests/distributed/test_torch_compile.py::test_native_mxfp8_inductor_linear
           )

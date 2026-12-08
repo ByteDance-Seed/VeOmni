@@ -308,7 +308,7 @@ Floating-point atomic summation order may differ from the eager scatter.
 The operator supports first-order autograd and requires valid token indices.
 
 The implementation is in
-[fp8_all_gather.py](../../veomni/distributed/fsdp2/fp8_all_gather.py), with a
+[low_precision_all_gather.py](../../veomni/distributed/fsdp2/low_precision_all_gather.py), with a
 [weight container](../../veomni/ops/kernels/moe_experts/shared/fp8_weight.py)
 consumed by the existing grouped-linear autograd implementation.
 

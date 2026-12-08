@@ -172,9 +172,9 @@ scales. Together they carry 2.0625 bytes per weight element before collective
 padding, compared with 2 bytes for BF16. This moves weight quantization onto
 the local shard and avoids quantizing the gathered weight on each rank.
 
-Use eager native FSDP2 with BF16 mixed precision and accelerator-resident
-parameters. Each weight must be evenly sharded on dimension 0, with both
-local dimensions divisible by 32. All aliases of a shared projection weight
+Use eager native FSDP2 (`fsdp_size > 1`) with BF16 mixed precision and
+accelerator-resident parameters. Each weight must be evenly sharded on dimension
+0, with both local dimensions divisible by 32. All aliases of a shared projection weight
 must belong to the same FSDP unit and use MXFP8 with the same emulation setting.
 Unselected tied embeddings and heads keep their ordinary FSDP behavior.
 Partial resharding and model compilation are unsupported with this option.
@@ -303,6 +303,6 @@ training, DCP resume, HF export) require the `float8` extra and skip when
 
 ```bash
 uv sync --locked --extra gpu --extra float8 --dev
-pytest tests/models/test_float8_training.py tests/models/test_qat_fsdp.py tests/models/test_mxfp8_fsdp.py \
+pytest tests/models/test_low_precision_training.py tests/models/test_qat_fsdp.py tests/models/test_low_precision_fsdp.py \
   tests/ops/linear/ tests/ops/gated_mlp/ tests/models/transformers/qwen/test_qwen3.py -q
 ```

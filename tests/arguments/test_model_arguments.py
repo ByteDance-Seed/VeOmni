@@ -171,6 +171,7 @@ def test_mxfp8_all_gather_requires_explicit_boolean():
     "options, message",
     [
         ({"enable_fsdp_offload": True}, "no CPU offload"),
+        ({"mixed_precision": None}, "BF16"),
         ({"mixed_precision": MixedPrecisionConfig(param_dtype="float16")}, "BF16"),
         ({"extra_parallel_only": True}, "native FSDP2"),
         ({"compile_config": CompileConfig(enable=True)}, "torch.compile"),
@@ -195,6 +196,65 @@ def test_mxfp8_transport_checks_selected_rows_before_sharding(monkeypatch, optio
         parallelize_model_fsdp2(model, mxfp8_all_gather=True, **options)
 
 
+@pytest.mark.parametrize(
+    ("fsdp_enabled", "dp_mode", "mixed_precision", "compile_enabled", "message"),
+    [
+        (True, "ddp", MixedPrecisionConfig(), False, "mxfp8_all_gather requires"),
+        (False, "fsdp2", MixedPrecisionConfig(), False, "mxfp8_all_gather requires"),
+        (True, "fsdp2", None, False, "mxfp8_all_gather requires"),
+        (True, "fsdp2", MixedPrecisionConfig(), True, "does not support torch.compile"),
+    ],
+)
+@pytest.mark.parametrize("has_targets", [False, True])
+def test_mxfp8_all_gather_validates_policies_only_for_matching_projections(
+    monkeypatch, fsdp_enabled, dp_mode, mixed_precision, compile_enabled, message, has_targets
+):
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.distributed import torch_parallelize
+    from veomni.ops import OpsSelection, VeomniOp
+    from veomni.ops import registry as ops_registry
+
+    is_available = ops_registry.is_package_available
+    monkeypatch.setattr(ops_registry, "is_package_available", lambda name: name == "torchao" or is_available(name))
+    monkeypatch.setattr(ops_registry, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+
+    model = nn.Module()
+    model.q_proj = nn.Linear(64, 64)
+    if has_targets:
+        model.veomni_q_proj = VeomniOp(
+            "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": True})
+        )
+
+    calls = []
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(fsdp_enabled=fsdp_enabled, tp_enabled=False, dp_mode=dp_mode),
+    )
+    for builder in ("parallelize_model_fsdp2", "parallelize_model_ddp"):
+        monkeypatch.setattr(torch_parallelize, builder, lambda **kw: calls.append(kw) or kw["model"])
+
+    options = dict(
+        mxfp8_all_gather=True,
+        mixed_precision=mixed_precision if has_targets or mixed_precision is not None else MixedPrecisionConfig(),
+        init_device="cuda",
+        enable_gradient_checkpointing=False,
+        compile_config=CompileConfig(enable=compile_enabled),
+    )
+    if has_targets:
+        with pytest.raises(ValueError, match=message):
+            torch_parallelize.build_parallelize_model(model, **options)
+        assert not calls
+    elif not compile_enabled:
+        assert torch_parallelize.build_parallelize_model(model, **options) is model
+        if fsdp_enabled and dp_mode == "fsdp2":
+            assert calls[0]["mxfp8_all_gather"] is False
+
+
 def test_fp8_all_gather_is_opt_in():
     from veomni.arguments.arguments_types import FSDPConfig
 
@@ -208,7 +268,7 @@ def test_fp8_all_gather_allows_empty_selection(impl):
 
     from torch import nn
 
-    from veomni.distributed.fsdp2.fp8_all_gather import register_deepgemm_fp8_all_gather
+    from veomni.distributed.fsdp2.low_precision_all_gather import register_deepgemm_fp8_all_gather
 
     module = nn.Linear(2, 2)
     if impl is not None:
@@ -221,7 +281,7 @@ def test_fp8_all_gather_still_validates_selected_experts():
 
     from torch import nn
 
-    from veomni.distributed.fsdp2.fp8_all_gather import register_deepgemm_fp8_all_gather
+    from veomni.distributed.fsdp2.low_precision_all_gather import register_deepgemm_fp8_all_gather
 
     module = nn.Linear(2, 2)
     module.veomni_moe = SimpleNamespace(impl="deepgemm")

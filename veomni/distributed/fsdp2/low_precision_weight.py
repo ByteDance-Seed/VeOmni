@@ -1,7 +1,7 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compute views of MXFP8 weights gathered by native FSDP2."""
+"""Compute views of low-precision weights gathered by native FSDP2."""
 
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing

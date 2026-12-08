@@ -64,8 +64,10 @@ Set it on the child when the child owns its FSDP2 wrap. When the top-level
 accelerator wraps the composed model under `fsdp_scope: model`, its setting
 applies to the whole wrap and conflicting child overrides raise an error. See [dense MXFP8 transport](../../usage/low_precision_training.md#optional-fsdp2-allgather).
 
-During inference, a module that owns its FSDP2 wrap loads BF16 weights
-directly and uses ordinary AllGather. Its selected MXFP8 operators still run.
+During inference, both per-module (`fsdp_scope: module`) and composed
+(`fsdp_scope: model`) FSDP2 wraps disable `mxfp8_all_gather` and use ordinary
+AllGather. Per-module wraps also load BF16 weights directly. Selected MXFP8
+operators still run.
 
 Two per-module properties are not accelerator settings but change how the
 module is wrapped and saved:

@@ -32,7 +32,7 @@ class OffloadPolicy(enum.Enum):
 class custom_save_on_cpu(saved_tensors_hooks):
     def __init__(self, gpu_limit_in_gb: float = 0, pin_memory: bool = False, min_offload_size: int = 1024) -> None:
         from ..ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
-        from .fsdp2.mxfp8_weight import MXFP8GatheredWeight
+        from .fsdp2.low_precision_weight import MXFP8GatheredWeight
 
         self.cur_gpu_ram_in_mb = 0.0
 

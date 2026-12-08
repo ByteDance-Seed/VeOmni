@@ -1,7 +1,7 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise MXFP8 FSDP2 transport through normal Qwen3 training and checkpoint calls."""
+"""Exercise low-precision FSDP2 AllGather transport through Qwen3 training and checkpoint calls."""
 
 from pathlib import Path
 
@@ -22,7 +22,7 @@ _SELECTED = {
 }
 
 
-def _build(path, rows, *, gather, resume=False):
+def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
     from torch.distributed.fsdp import FSDPModule
 
     from veomni.arguments import MixedPrecisionConfig
@@ -39,8 +39,9 @@ def _build(path, rows, *, gather, resume=False):
         model,
         weights_path=str(path),
         init_device="meta",
+        enable_reshard_after_forward=True,
         mixed_precision=MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32"),
-        enable_gradient_checkpointing=True,
+        enable_gradient_checkpointing=enable_gradient_checkpointing,
         enable_reentrant=False,
         broadcast_model_weights_from_rank0=True,
         should_skip_hf_weight_load=resume,
@@ -61,8 +62,10 @@ def _build(path, rows, *, gather, resume=False):
     return model, torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
 
 
-def _step(model, optimizer, step, *, inspect_payload=False, emulated=False):
-    from veomni.distributed.fsdp2.mxfp8_weight import MXFP8GatheredWeight
+def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, verify_reshard=False):
+    from torch.distributed.fsdp import FSDPModule
+
+    from veomni.distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
     from veomni.ops.torchao import _quantize_mxfp8
 
     seen = set()
@@ -107,6 +110,19 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False):
             use_cache=False,
         ).loss
         assert torch.isfinite(loss)
+        if verify_reshard:
+            # Without gradient checkpointing, forward saved MXFP8GatheredWeight
+            # for backward and reshard_after_forward must free its buffers before
+            # backward re-unshards them in place.
+            layer = model.model.layers[0]
+            assert isinstance(layer, FSDPModule)
+            resharded = 0
+            for fsdp_param in layer._get_fsdp_state()._fsdp_param_group.fsdp_params:
+                unsharded = getattr(fsdp_param, "_unsharded_param", None)
+                if isinstance(unsharded, MXFP8GatheredWeight):
+                    assert all(t.untyped_storage().nbytes() == 0 for t in unsharded.payload)
+                    resharded += 1
+            assert resharded == len(_SELECTED)
         loss.backward()
     finally:
         for hook in hooks:
@@ -162,12 +178,15 @@ def _worker(root, emulated):
             )
             source.save_pretrained(base)
         dist.barrier()
-        model, optimizer = _build(base, rows, gather=True)
-        ordinary, ordinary_optimizer = _build(base, rows, gather=False)
+
+        # Non-checkpointing lifecycle: forward saves MXFP8GatheredWeight, post-forward
+        # reshard frees its storage, and backward re-unshards it in place.
+        model, optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False)
+        ordinary, ordinary_optimizer = _build(base, rows, gather=False, enable_gradient_checkpointing=False)
         initial = _master_snapshot(model)
         torch.testing.assert_close(initial, _master_snapshot(ordinary), **exact)
         for step in range(2):
-            result = _step(model, optimizer, step, inspect_payload=True, emulated=emulated)
+            result = _step(model, optimizer, step, inspect_payload=True, emulated=emulated, verify_reshard=True)
             torch.testing.assert_close(result, _step(ordinary, ordinary_optimizer, step), **exact)
             updated = _master_snapshot(model)
             torch.testing.assert_close(updated, _master_snapshot(ordinary), **exact)
@@ -176,10 +195,12 @@ def _worker(root, emulated):
                 DistributedCheckpointer.save(str(dcp), {"model": model, "optimizer": optimizer})
 
         expected = _master_snapshot(model)
-        resumed, resumed_optimizer = _build(base, rows, gather=True, resume=True)
+        resumed, resumed_optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False, resume=True)
         DistributedCheckpointer.load(str(dcp), {"model": resumed, "optimizer": resumed_optimizer})
         torch.testing.assert_close(
-            _step(resumed, resumed_optimizer, 1, inspect_payload=True, emulated=emulated), result, **exact
+            _step(resumed, resumed_optimizer, 1, inspect_payload=True, emulated=emulated, verify_reshard=True),
+            result,
+            **exact,
         )
         torch.testing.assert_close(_master_snapshot(resumed), expected, **exact)
         torch.testing.assert_close(
@@ -188,10 +209,18 @@ def _worker(root, emulated):
         save_hf_safetensor(
             save_hf_safetensor_path=str(hf), ckpt_manager="dcp", model=resumed, model_assets=[resumed.config]
         )
-        reloaded, _ = _build(hf, rows, gather=True)
+        reloaded, _ = _build(hf, rows, gather=True, enable_gradient_checkpointing=False)
         torch.testing.assert_close(
             _master_snapshot(reloaded), {n: t.bfloat16().float() for n, t in expected.items()}, **exact
         )
+
+        # Gradient-checkpointing lifecycle: recomputation unshards during backward.
+        ckpt_model, ckpt_optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=True)
+        ckpt_ordinary, ckpt_ordinary_optimizer = _build(base, rows, gather=False, enable_gradient_checkpointing=True)
+        for step in range(2):
+            ckpt_result = _step(ckpt_model, ckpt_optimizer, step, inspect_payload=True, emulated=emulated)
+            torch.testing.assert_close(ckpt_result, _step(ckpt_ordinary, ckpt_ordinary_optimizer, step), **exact)
+            torch.testing.assert_close(_master_snapshot(ckpt_model), _master_snapshot(ckpt_ordinary), **exact)
     finally:
         clear_parallel_state()
 

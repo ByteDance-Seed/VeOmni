@@ -285,7 +285,7 @@ def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
 
 
 def _mxfp8_weight_operand(weight: Tensor, emulated: bool, *, transposed: bool = False) -> Tensor:
-    from ..distributed.fsdp2.mxfp8_weight import MXFP8GatheredWeight
+    from ..distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
 
     if isinstance(weight, MXFP8GatheredWeight):
         return weight.mx(transposed=transposed, emulated=emulated)

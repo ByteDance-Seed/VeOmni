@@ -105,7 +105,7 @@ def _worker(
             if ep_size > 1:
                 module.set_gradient_divide_factor(state.ep_gradient_divide_factor)
         if expert_weight_fp8_all_gather:
-            from veomni.distributed.fsdp2.fp8_all_gather import register_deepgemm_fp8_all_gather
+            from veomni.distributed.fsdp2.low_precision_all_gather import register_deepgemm_fp8_all_gather
 
             assert register_deepgemm_fp8_all_gather(module) == 2
         expected_weights = []

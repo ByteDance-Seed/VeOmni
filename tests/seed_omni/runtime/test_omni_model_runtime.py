@@ -523,6 +523,14 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     assert captured["compile_config"] is not None
     assert captured["compile_config"].enable is False
 
+    # Composed inference must disable mxfp8_all_gather without mutating the config.
+    captured.clear()
+    llm.build_after_omni_model_wrap.reset_mock()
+    runtime._parallelize_composed_model(for_inference=True)
+    assert captured["mxfp8_all_gather"] is False
+    assert runtime.omni_model_runtime_args.accelerator.fsdp_config.mxfp8_all_gather is True
+    llm.build_after_omni_model_wrap.assert_not_called()
+
 
 def _exporting_runtime(checkpoint):
     return SimpleNamespace(model=MagicMock(name="model"), checkpoint=checkpoint, save_hf_or_lora=MagicMock())
