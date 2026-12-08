@@ -22,23 +22,26 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 import torch
 
-from .....checkpoint import layout
-from .....distributed.clip_grad_norm import veomni_omni_model_clip_grad_norm
-from .....distributed.parallel_state import use_parallel_state
-from .....utils.logging import get_logger
-from ...mixins import MetricMeterMixin, MetricMeterResult
-from ...modeling_omni import OmniModel
-from ...utils.graph_profiler import GraphProfiler
-from ...utils.hf_layout import HFSource, copy_source_non_weight_files, save_hf_source_checkpoint
-from ..utils.executor import TrainNodeRunner, execute_generation_node
-from ..utils.modules import save_module_subdirectory
+from ...checkpoint import layout
+from ...distributed.clip_grad_norm import veomni_omni_model_clip_grad_norm
+from ...distributed.parallel_state import use_parallel_state
+from ...utils.logging import get_logger
+from .mixins import MetricMeterMixin, MetricMeterResult
+from .modeling_omni import OmniModel
+from .omni_module_runtime import OmniModuleRuntime, build_omni_module_runtime, composed_model_owns_wrap
+from .utils.executor import TrainNodeRunner, execute_generation_node
+from .utils.graph_profiler import GraphProfiler
+from .utils.hf_layout import HFSource, copy_source_non_weight_files, save_hf_source_checkpoint
+from .utils.modules import save_module_subdirectory
 
 
 if TYPE_CHECKING:
-    from .....arguments.omni_arguments_types import OmniGraphProfileArguments, OmniTrainingArguments
-    from .....trainer.callbacks import TrainerState
-    from ..omni_module.omni_module_runtime import ModuleRuntime
-    from .omni_model_config import OmniModelRuntimeArguments
+    from ...arguments.omni_arguments_types import (
+        OmniGraphProfileArguments,
+        OmniModelRuntimeArguments,
+        OmniTrainingArguments,
+    )
+    from ...trainer.callbacks import TrainerState
 
 
 logger = get_logger(__name__)
@@ -50,8 +53,8 @@ class MultiOptimizer:
     Exposes the minimal :class:`torch.optim.Optimizer` surface the logging
     callbacks read (``param_groups``) and the train loop drives
     (``step`` / ``zero_grad``).  Optimizer state is checkpointed per module by
-    each :class:`ModuleRuntime`'s own DCP manager, so no ``state_dict`` is needed
-    here.
+    each :class:`OmniModuleRuntime`'s own DCP manager, so no ``state_dict`` is
+    needed here.
     """
 
     def __init__(self, optimizers: dict[str, torch.optim.Optimizer]):
@@ -100,7 +103,7 @@ class MultiLRScheduler:
                 sched.load_state_dict(state[name])
 
 
-def _scoped_no_split_modules(module_runtimes: Mapping[str, ModuleRuntime]) -> list[str]:
+def _scoped_no_split_modules(module_runtimes: Mapping[str, OmniModuleRuntime]) -> list[str]:
     """Prefix each child's ``_no_split_modules`` with that child's name.
 
     A bare class name is ambiguous once the children share one FSDP tree:
@@ -125,11 +128,11 @@ def _scoped_no_split_modules(module_runtimes: Mapping[str, ModuleRuntime]) -> li
 
 
 def _reject_lora_that_matched_nothing(
-    module_runtimes: Mapping[str, ModuleRuntime], train_args: OmniTrainingArguments | None = None
+    module_runtimes: Mapping[str, OmniModuleRuntime], train_args: OmniTrainingArguments | None = None
 ) -> None:
     """Fail a LoRA run that left the composed model with nothing to train.
 
-    A single module whose targets missed is normal — ``ModuleRuntime`` already
+    A single module whose targets missed is normal — ``OmniModuleRuntime`` already
     logs and stays frozen. A sibling doing full-parameter SFT still trains.
     Raise only when LoRA was requested and **every** module is frozen, which
     would look like a healthy run whose loss never moves.
@@ -152,7 +155,7 @@ def _reject_lora_that_matched_nothing(
     )
 
 
-def _reject_sp_handoff_unsupported_modules(module_runtimes: Mapping[str, ModuleRuntime]) -> None:
+def _reject_sp_handoff_unsupported_modules(module_runtimes: Mapping[str, OmniModuleRuntime]) -> None:
     """Fail a ``skip_sp_gather_between_modules`` run that includes a module which cannot take part.
 
     The switch is run-wide: it says *every* module's ``post_forward`` hands its
@@ -187,8 +190,8 @@ class OmniModelRuntime:
       over a checkpoint root holding ``config.json``. Every sub-module is a plain
       ``PreTrainedModel`` and the composed model is a plain ``PreTrainedModel``;
       no VeOmni infrastructure is involved (eager single-process inference).
-    * **VeOmni** — :func:`build_omni_model_runtime`. Every sub-module is owned by a
-      :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`
+    * **VeOmni** — :func:`build_omni_model_runtime`. Every sub-module is owned by an
+      :class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime`
       (FSDP2/DDP wrap, weight load, optimizer, checkpoint manager) and the
       composed model is *this* class. ``OmniTrainer.model`` /
       ``OmniInferencer.model`` hold it. Training enters the wrapped
@@ -196,7 +199,7 @@ class OmniModelRuntime:
       ParallelState scoping, graph tracing and metric metering.
 
     The two lines stay apart: :class:`OmniModel` holds each runtime's bare
-    module (:attr:`ModuleRuntime.omni_module`), and whatever a runtime wrapped
+    module (:attr:`OmniModuleRuntime.omni_module`), and whatever a runtime wrapped
     it in (DDP, LoRA) stays on the runtime. Nodes and generation call the
     module through its runtime (:meth:`get_module`), so a DDP module still
     syncs its gradients.
@@ -207,9 +210,11 @@ class OmniModelRuntime:
     :meth:`OmniModel.named_omni_modules`, …).
     :meth:`forward` enters the (possibly FSDP-wrapped) :class:`OmniModel` so
     root leftover params unshard, then :meth:`OmniModel.forward` runs the
-    training graph. :meth:`get_module`, :meth:`clip_grad_norm`, :meth:`generate` and
-    :meth:`save_pretrained` stay on this wrapper, and so do
-    :attr:`optimizer` / :attr:`lr_scheduler`, which step every module's own.
+    training graph; :meth:`generate` likewise delegates the generation FSM loop
+    to :meth:`OmniModel.generate` with a runtime-aware ``node_runner``.
+    :meth:`get_module`, :meth:`clip_grad_norm` and :meth:`save_pretrained` stay
+    on this wrapper, and so do :attr:`optimizer` / :attr:`lr_scheduler`, which
+    step every module's own.
 
     :attr:`hf_source` is set when the modules were read from an upstream HF
     checkpoint; exports then write that checkpoint's layout.
@@ -221,7 +226,7 @@ class OmniModelRuntime:
         self,
         model: OmniModel,
         *,
-        module_runtimes: Mapping[str, ModuleRuntime] | None = None,
+        module_runtimes: Mapping[str, OmniModuleRuntime] | None = None,
         omni_model_runtime_args: OmniModelRuntimeArguments | None = None,
         train_args: OmniTrainingArguments | None = None,
         hf_source: HFSource | None = None,
@@ -266,7 +271,7 @@ class OmniModelRuntime:
     def _parallelize_composed_model(self, *, for_inference: bool = False) -> None:
         """``fully_shard`` the composed :class:`OmniModel` when ``fsdp_scope='model'``.
 
-        Each :class:`ModuleRuntime` has already meta-initialized, frozen, and
+        Each :class:`OmniModuleRuntime` has already meta-initialized, frozen, and
         bound assets, but skipped its own wrap. One FSDP2 tree over the parent:
         wrap each child's ``_no_split_modules`` **scoped to that child**
         (``janus_llama.LlamaDecoderLayer``, ``janus_text_encoder.Embedding``, …),
@@ -278,12 +283,12 @@ class OmniModelRuntime:
         (aligner, final norm, anything not in a nested unit) unshard on
         :meth:`OmniModel.forward`.
         """
-        from ..omni_module.omni_module_runtime import composed_model_owns_wrap
-
         args = self.omni_model_runtime_args
         acc = args.accelerator
         if not composed_model_owns_wrap(acc):
             return
+        if for_inference:
+            acc.fsdp_config.mixed_precision.enable = False
 
         modules = self.module_runtimes
         # Cache readers stay on meta and must not go through the composed
@@ -310,8 +315,8 @@ class OmniModelRuntime:
         if any(kwargs["module_is_peft_model"].values()):
             kwargs["is_peft_model"] = True
 
-        from .....distributed.torch_compile import CompileConfig
-        from .....distributed.torch_parallelize import build_parallelize_model
+        from ...distributed.torch_compile import CompileConfig
+        from ...distributed.torch_parallelize import build_parallelize_model
 
         # Compilation is refused for this scope at parse time
         # (``_validate_composed_wrap``), so nothing here compiles: this wrap only
@@ -368,7 +373,7 @@ class OmniModelRuntime:
                 runtime.build_after_omni_model_wrap()
 
     def __getattr__(self, name: str) -> Any:
-        """Forward undshadowed :class:`OmniModel` APIs."""
+        """Forward unshadowed :class:`OmniModel` APIs."""
         try:
             model = object.__getattribute__(self, "model")
         except AttributeError:
@@ -469,7 +474,7 @@ class OmniModelRuntime:
     def clip_grad_norm(self) -> float:
         """Clip every module's grads and return the whole-model norm.
 
-        Each :class:`ModuleRuntime` clips its own params against **its own**
+        Each :class:`OmniModuleRuntime` clips its own params against **its own**
         ``optimizer.max_grad_norm`` (every OmniModule carries its own optimizer
         config); the returned norm is the L2 combination of the pre-clip module
         norms. Takes no threshold, since no single one applies. With no module
@@ -493,80 +498,25 @@ class OmniModelRuntime:
     ) -> list[dict[str, Any]]:
         """Run the generation FSM with VeOmni per-node execution.
 
-        Signature-compatible with :meth:`OmniModel.generate` so a caller holding
-        either handle drives it the same way; ``profiler`` defaults to
-        :attr:`step_profiler` (see :meth:`begin_request_trace`).
-
-        ``request`` is mutated in place. Returns the collected generated artefacts.
+        Delegates the FSM loop to :meth:`OmniModel.generate` with a VeOmni
+        ``node_runner`` (just as :meth:`forward` delegates the DAG loop),
+        adding unwrap, ParallelState scoping, and optional graph profiling.
         """
         profiler = profiler if profiler is not None else self._step_profiler
-        model = self.model
-        ctx: dict[str, Any] = request
-        modules = {name: self.get_module(name) for name in model._module_names}
-        model.generation_graph.validate_modules({name: model.get_module(name) for name in model._module_names})
-        generation_kwargs = model.resolve_generation_kwargs(generation_kwargs)
-        # Same contract as ``OmniModel.generate``: the FSM, including module
-        # forwards, must not retain activations across denoising steps.
-        with torch.no_grad():
-            return self._generate_fsm(ctx, modules, generation_kwargs, profiler)
+        modules = {name: self.get_module(name) for name in self.model._module_names}
 
-    def _generate_fsm(
-        self,
-        ctx: dict[str, Any],
-        modules: Mapping[str, Any],
-        generation_kwargs: dict[str, Any],
-        profiler: GraphProfiler | None,
-    ) -> list[dict[str, Any]]:
-        model = self.model
-        max_new_tokens = generation_kwargs.get("max_new_tokens", 2048)
-        max_steps = max_new_tokens
-        total_steps = 0
+        def run_node(node: Any, ctx: dict[str, Any], state_name: str, gen_kwargs: dict[str, Any]) -> None:
+            execute_generation_node(
+                modules,
+                node,
+                ctx,
+                state_name=state_name,
+                generation_kwargs=gen_kwargs,
+                profiler=profiler,
+                scope_fn=self.module_context,
+            )
 
-        while not model.generation_graph.is_done() and total_steps < max_steps:
-            model._emit_progress(total_steps)
-            state_name = model.generation_graph.current_state_name
-            emitted_before = len(model._generated)
-            for node in model.generation_graph.iter_nodes(ctx):
-                execute_generation_node(
-                    modules,
-                    node,
-                    ctx,
-                    state_name=state_name,
-                    generation_kwargs=generation_kwargs,
-                    profiler=profiler,
-                    scope_fn=self.module_context,
-                )
-                # Per node, as in ``OmniModel.generate``: a later node emitting
-                # ``generated`` would overwrite this one's in the shared ``ctx``.
-                self._collect_generated(ctx, profiler, label="generated")
-            total_steps += 1
-            fired = model.generation_graph.maybe_transition(ctx)
-            if fired is not None and profiler is not None:
-                profiler.record(f"transition: {fired.from_state} -> {fired.to_state} [{fired.condition}]")
-            if total_steps == 1 and len(model._generated) == emitted_before:
-                # Pass 1 emitted nothing: it was prompt prefill, so it must not
-                # consume the token budget.
-                max_steps += 1
-
-        model._emit_progress(total_steps)
-
-        if not model.generation_graph.is_done():
-            for name, raw in self.named_omni_modules():
-                out = raw.finalize(ctx=ctx)
-                if not isinstance(out, dict):
-                    raise TypeError(f"{type(raw).__name__}.finalize must return a dict, got {type(out).__name__}.")
-                ctx.update(out)
-                self._collect_generated(ctx, profiler, label=f"finalize:{name} | generated")
-
-        return list(model._generated)
-
-    def _collect_generated(self, ctx: dict[str, Any], profiler: GraphProfiler | None, *, label: str) -> None:
-        """Drain ``ctx["generated"]`` via :meth:`OmniModel._collect_generated`, tracing what it kept."""
-        generated = self.model._generated
-        before = len(generated)
-        self.model._collect_generated(ctx)
-        if profiler is not None and len(generated) > before:
-            profiler.record(f"{label}:{generated[-1]['type']}")
+        return self.model.generate(request, generation_kwargs, node_runner=run_node, profiler=profiler)
 
     def get_module(self, name: str) -> Any:
         """Module ``name`` as the graph runs it: wrapped as its runtime wrapped it.
@@ -580,8 +530,8 @@ class OmniModelRuntime:
     def save_pretrained(self, save_directory: str | os.PathLike, **kwargs: Any) -> None:
         """Save the omni-root HF layout (config + graphs + module sidecars).
 
-        Each module's sidecars are its runtime's :attr:`ModuleRuntime.model_assets`. Weights are
-        written from the main process alone, so weight export only suits
+        Each module's sidecars are its runtime's :attr:`OmniModuleRuntime.model_assets`.
+        Weights are written from the main process alone, so weight export only suits
         unsharded modules (eager, DDP); it strips DDP but keeps a LoRA wrapper,
         whose ``save_pretrained`` writes the adapter. Training exports sharded
         weights per module via ``OmniTrainer.save_hf_or_lora`` and calls this
@@ -686,7 +636,7 @@ class OmniModelRuntime:
         hold the source weights, so :func:`save_hf_source_checkpoint` copies
         their tensors from the source rather than gathering them.
         """
-        trained: dict[str, ModuleRuntime] = {}
+        trained: dict[str, OmniModuleRuntime] = {}
         for name, module_runtime in self.module_runtimes.items():
             checkpoint = module_runtime.checkpoint
             if checkpoint is None:
@@ -724,16 +674,14 @@ def build_omni_model_runtime(
         omni_model_runtime_args: The resolved model section (modules, graphs, global accelerator).
         train_args: The job's ``train:`` config section (``OmniArguments.train``), not a
             train/infer switch — ``for_inference`` is that. ``None`` for inference builds.
-            Forwarded unchanged to every :class:`ModuleRuntime`, which reads
+            Forwarded unchanged to every :class:`OmniModuleRuntime`, which reads
             ``training_task`` and the shared checkpoint ``save_path``/``output_dir``/``load_path``.
         for_inference: Build for generation, which skips the optimizer and the training-only checks.
     """
-    from ..omni_module.omni_module_runtime import build_omni_module_runtime
-
     omni_config = omni_model_runtime_args.to_hf_config()
     omni_config.load_checkpoint_sidecars(omni_model_runtime_args.resolved_model_path)
     module_runtime_args = omni_model_runtime_args.modules
-    module_runtimes: dict[str, ModuleRuntime] = {}
+    module_runtimes: dict[str, OmniModuleRuntime] = {}
     for name in omni_config.module_names:
         module_args = module_runtime_args[name]
         module_runtime = build_omni_module_runtime(
@@ -746,7 +694,7 @@ def build_omni_model_runtime(
             hf_source=omni_config._hf_source,
         )
         module_runtimes[name] = module_runtime
-        logger.info_rank0(f"OmniModelRuntime: built ModuleRuntime '{name}' from {module_runtime.weights_path}")
+        logger.info_rank0(f"OmniModelRuntime: built OmniModuleRuntime '{name}' from {module_runtime.weights_path}")
 
     logger.info_rank0(
         f"OmniModelRuntime: composed OmniModel with {len(module_runtimes)} module(s) ({list(module_runtimes)})."

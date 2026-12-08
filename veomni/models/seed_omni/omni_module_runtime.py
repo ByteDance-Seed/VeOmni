@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ModuleRuntime — one OmniModule's training unit (model + opt + ckpt + FSDP2).
+"""OmniModuleRuntime — one OmniModule's training unit (model + opt + ckpt + FSDP2).
 
 A single OmniModule sub-model's training unit (model + optimizer + lr_scheduler +
 FSDP2) and the per-module checkpoint manager it owns.  The orchestrator
@@ -32,23 +32,24 @@ import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import noop_context_fn
 
-from .....distributed.clip_grad_norm import veomni_omni_module_clip_grad_norm
-from .....distributed.parallel_state import use_parallel_state
-from .....utils import logging, recompute_utils
-from .....utils.checkpoint_utils import should_skip_hf_weight_load
-from .....utils.device import get_device_type
-from ....model_runtime import VeOmniModelRuntime
-from ...mixins.offline_encoding_mixin import OfflineEncodingMixin
-from ...utils.checkpoint import OmniModuleCheckpointManager
-from ..utils.dispatch import unwrap_module_chain
+from ...distributed.clip_grad_norm import veomni_omni_module_clip_grad_norm
+from ...distributed.parallel_state import use_parallel_state
+from ...utils import logging, recompute_utils
+from ...utils.checkpoint_utils import should_skip_hf_weight_load
+from ...utils.device import get_device_type
+from ..model_runtime import VeOmniModelRuntime
+from .mixins.offline_encoding_mixin import OfflineEncodingMixin
+from .utils.checkpoint import OmniModuleCheckpointManager
+from .utils.dispatch import unwrap_module_chain
+from .utils.modules import load_omni_module
 
 
 if TYPE_CHECKING:
-    from .....arguments.arguments_types import AcceleratorConfig
-    from .....arguments.omni_arguments_types import OmniModuleRuntimeArguments, OmniTrainingArguments
-    from .....trainer.callbacks import TrainerState
-    from ...modules.module_configuration_base import OmniModuleConfig
-    from ...utils.hf_layout import HFSource
+    from ...arguments.arguments_types import AcceleratorConfig
+    from ...arguments.omni_arguments_types import OmniModuleRuntimeArguments, OmniTrainingArguments
+    from ...trainer.callbacks import TrainerState
+    from .modules.module_configuration_base import OmniModuleConfig
+    from .utils.hf_layout import HFSource
 
 
 logger = logging.get_logger(__name__)
@@ -58,7 +59,7 @@ def composed_model_owns_wrap(accelerator: "AcceleratorConfig") -> bool:
     """Whether the top-level ``accelerator`` wraps the composed :class:`OmniModel` once.
 
     The one rule both sides read: :class:`OmniModelRuntime` wraps the parent
-    exactly when this holds, and every :class:`ModuleRuntime` skips its own
+    exactly when this holds, and every :class:`OmniModuleRuntime` skips its own
     wrap exactly when this holds. A module's own ``fsdp_scope`` overlay is not
     consulted — letting it differ would wrap that module twice, or leave it on
     meta with nothing left to wrap it.
@@ -81,7 +82,7 @@ def module_compile_config(accelerator: "AcceleratorConfig", *, global_accelerato
     the launcher leg below is a guard for runtimes built directly rather than
     through the launcher.
     """
-    from .....distributed.torch_compile import CompileConfig
+    from ...distributed.torch_compile import CompileConfig
 
     run_config = accelerator.torch_compile
     fsdp2 = accelerator.fsdp_config.fsdp_mode == "fsdp2"
@@ -99,7 +100,7 @@ def module_compile_config(accelerator: "AcceleratorConfig", *, global_accelerato
     )
 
 
-class ModuleRuntime(VeOmniModelRuntime):
+class OmniModuleRuntime(VeOmniModelRuntime):
     """One OmniModule's training unit (model + optimizer + lr_scheduler + FSDP2).
 
     A :class:`~veomni.models.model_runtime.VeOmniModelRuntime` whose "one model"
@@ -176,6 +177,8 @@ class ModuleRuntime(VeOmniModelRuntime):
                 self._init_eager_inference()
             else:
                 args.accelerator.fsdp_config.mixed_precision.enable = False
+                if self.wrap_omni_model:
+                    global_accelerator.fsdp_config.mixed_precision.enable = False
                 self.setup()
                 with self._scoped():
                     self._build_model()
@@ -195,7 +198,7 @@ class ModuleRuntime(VeOmniModelRuntime):
                     # detaches this module before the composed wrap so it is not
                     # materialised with the rest under ``fsdp_scope='model'``.
                     logger.info_rank0(
-                        f"ModuleRuntime '{self.module_name}': mixes in OfflineEncodingMixin, so "
+                        f"OmniModuleRuntime '{self.module_name}': mixes in OfflineEncodingMixin, so "
                         "offline_training reads it from the cache; left on meta, frozen and unwrapped."
                     )
                     self.model.requires_grad_(False)
@@ -257,7 +260,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         """
         if self.train_args is None or self.train_args.training_task != "offline_training":
             return False
-        from .....models.loader import get_model_class
+        from ..loader import get_model_class
 
         model_cls = get_model_class(self.module_config)
         return isinstance(model_cls, type) and issubclass(model_cls, OfflineEncodingMixin)
@@ -306,45 +309,32 @@ class ModuleRuntime(VeOmniModelRuntime):
 
     def _init_eager_inference(self) -> None:
         """Single-process eager load via ``from_pretrained`` + ``device_map``."""
-        args = self.args
         assert self.is_eager
-        from ... import OMNI_MODEL_REGISTRY
+        from . import OMNI_MODEL_REGISTRY
 
-        model_path = args.model_path
+        model_path = self.args.model_path
         model_type = self.module_config.model_type
         cls = OMNI_MODEL_REGISTRY[model_type]()
         module_dtype = getattr(self.module_config, "dtype", None) or torch.bfloat16
         if isinstance(module_dtype, str):
             module_dtype = getattr(torch, module_dtype)
         if dist.is_initialized():
-            device_map = {"": f"{get_device_type()}:{int(os.getenv('LOCAL_RANK', 0))}"}
+            device_map: Any = {"": f"{get_device_type()}:{int(os.getenv('LOCAL_RANK', 0))}"}
         else:
             device_map = "auto"
-        if self.hf_source is not None:
-            from ...utils.hf_layout import load_module_from_hf_source
 
-            logger.info_rank0(
-                f"ModuleRuntime '{self.module_name}': eager inference load "
-                f"(model_type={model_type}, cls={cls.__name__}, device_map={device_map}) from {self.hf_source.path}"
-            )
-            self.model = load_module_from_hf_source(
-                cls,
-                self.module_config,
-                self.hf_source,
-                self.module_name,
-                device_map=device_map,
-                torch_dtype=module_dtype,
-            ).eval()
-            self.model_config = self.model.config
-            self._build_model_assets()
-            return
+        source_desc = self.hf_source.path if self.hf_source is not None else model_path
         logger.info_rank0(
-            f"ModuleRuntime '{self.module_name}': eager inference load "
-            f"(model_type={model_type}, cls={cls.__name__}, device_map={device_map}) from {model_path}"
+            f"OmniModuleRuntime '{self.module_name}': eager inference load "
+            f"(model_type={model_type}, cls={cls.__name__}, device_map={device_map}) from {source_desc}"
         )
-        self.model = cls.from_pretrained(
+        self.model = load_omni_module(
+            cls,
+            self.module_name,
+            self.module_config,
             model_path,
-            config=self.module_config,
+            hf_source=self.hf_source,
+            bind_assets=False,
             torch_dtype=module_dtype,
             device_map=device_map,
         ).eval()
@@ -364,8 +354,8 @@ class ModuleRuntime(VeOmniModelRuntime):
         ``init_device``, otherwise by the parallelize step.
         """
         args = self.args
-        logger.info_rank0(f"ModuleRuntime '{self.module_name}': build module model")
-        from .....models import build_foundation_model
+        logger.info_rank0(f"OmniModuleRuntime '{self.module_name}': build module model")
+        from .. import build_foundation_model
 
         acc = self.mesh_accelerator
         init_device = "meta" if self.reads_offline_cache else acc.init_device
@@ -377,8 +367,8 @@ class ModuleRuntime(VeOmniModelRuntime):
             ops_implementation=self.module_config.ops_config,
         )
         if self.hf_source is not None:
-            from ....checkpoint.weights import load_model_weights
-            from ...utils.hf_layout import attach_hf_source_converter
+            from ..checkpoint.weights import load_model_weights
+            from .utils.hf_layout import attach_hf_source_converter
 
             attach_hf_source_converter(self.model, self.hf_source, self.module_name)
             # Mirrors the loaders' ``empty_init``: off rank 0 a CPU init stays on meta.
@@ -413,7 +403,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         # processors once anything had set its tokenizer -- the public
         # `tokenizer` setter does exactly that.
         try:
-            from ...modules.module_processing_base import bind_module_assets
+            from .modules.module_processing_base import bind_module_assets
 
             bind_module_assets(
                 model,
@@ -422,10 +412,10 @@ class ModuleRuntime(VeOmniModelRuntime):
             )
         except Exception as e:  # noqa: BLE001 — surfaced lazily by the module if the modality is used
             logger.warning_once(
-                f"ModuleRuntime '{label}': could not bind module assets from {self.args.model_path}: {e}."
+                f"OmniModuleRuntime '{label}': could not bind module assets from {self.args.model_path}: {e}."
             )
             return
-        logger.info_rank0(f"ModuleRuntime '{label}': bound module assets.")
+        logger.info_rank0(f"OmniModuleRuntime '{label}': bound module assets.")
 
     def _freeze_model_module(self) -> None:
         """Freeze + LoRA this module, heading the base's report with its name.
@@ -438,7 +428,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         number. A header rather than a second reading, so the log carries one
         VRAM line per module instead of two.
         """
-        logger.info_rank0(f"ModuleRuntime '{self.module_name}': freeze + LoRA")
+        logger.info_rank0(f"OmniModuleRuntime '{self.module_name}': freeze + LoRA")
         super()._freeze_model_module()
 
     def on_lora_matched_nothing(self) -> None:
@@ -457,7 +447,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         can see that. It is raised in :func:`build_omni_model_runtime`.
         """
         logger.info_rank0(
-            f"ModuleRuntime '{self.module_name}': the LoRA config matched no parameters here; "
+            f"OmniModuleRuntime '{self.module_name}': the LoRA config matched no parameters here; "
             "training this module frozen."
         )
 
@@ -473,7 +463,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         if self.wrap_omni_model:
             self._apply_async_activation_offload()
             logger.info_rank0(
-                f"ModuleRuntime '{self.module_name}': leaving the FSDP wrap to the composed "
+                f"OmniModuleRuntime '{self.module_name}': leaving the FSDP wrap to the composed "
                 "OmniModel (accelerator.fsdp_config.fsdp_scope='model')."
             )
             return
@@ -595,7 +585,7 @@ class ModuleRuntime(VeOmniModelRuntime):
 
         if not self.has_trainable_parameters:
             logger.info_rank0(
-                f"ModuleRuntime[{self.module_name}]: fully frozen module has persistent model state; "
+                f"OmniModuleRuntime[{self.module_name}]: fully frozen module has persistent model state; "
                 "loading HF weights because no module DCP checkpoint will restore it."
             )
             return False
@@ -624,7 +614,7 @@ class ModuleRuntime(VeOmniModelRuntime):
     def _build_lr_scheduler(self, total_steps: int) -> None:
         """Build this module's lr-scheduler over ``total_steps``.
 
-        :meth:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime._build_lr_scheduler`
+        :meth:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime._build_lr_scheduler`
         calls this with the ``total_steps`` the trainer computes once the
         dataset-derived ``train_steps`` (already clamped by the global
         ``train.max_steps`` debug cap) is known. A no-op for a fully-frozen
@@ -690,12 +680,12 @@ class ModuleRuntime(VeOmniModelRuntime):
         assume one.
         """
         if not any(p.requires_grad for p in self.model.parameters()):
-            logger.info_rank0(f"ModuleRuntime[{self.module_name}]: fully frozen — skipping DCP/HF checkpoint.")
+            logger.info_rank0(f"OmniModuleRuntime[{self.module_name}]: fully frozen — skipping DCP/HF checkpoint.")
             if any(
                 getattr(self.omni_module, hook, None) is not None for hook in ("extra_state_dict", "rng_state_dict")
             ):
                 logger.warning_rank0(
-                    f"ModuleRuntime[{self.module_name}]: the fully frozen module contributes extra checkpoint state, "
+                    f"OmniModuleRuntime[{self.module_name}]: the fully frozen module contributes extra checkpoint state, "
                     "but has no checkpoint manager, so that state is not saved. Keep it on a trainable module."
                 )
             self._has_trainable_parameters = False
@@ -718,7 +708,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         if save is not None:
             if getattr(self.omni_module, "load_extra_state_dict", None) is None:
                 logger.warning_rank0(
-                    f"ModuleRuntime[{self.module_name}]: extra_state_dict is defined without "
+                    f"OmniModuleRuntime[{self.module_name}]: extra_state_dict is defined without "
                     "load_extra_state_dict; saved state cannot be restored."
                 )
             return {"module_extra_state": save()}
@@ -738,7 +728,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         load_rng = getattr(self.omni_module, "load_rng_state_dict", None)
         if load_rng is None:
             logger.warning_rank0(
-                f"ModuleRuntime[{self.module_name}]: checkpoint carries module RNG state, "
+                f"OmniModuleRuntime[{self.module_name}]: checkpoint carries module RNG state, "
                 "but the module has no load_rng_state_dict hook; state was not restored."
             )
             return
@@ -769,7 +759,7 @@ class ModuleRuntime(VeOmniModelRuntime):
         :attr:`model_assets` under ``<root>/<module>/`` beside the root config.
         """
         raise NotImplementedError(
-            f"ModuleRuntime '{self.module_name}' does not write model assets; "
+            f"OmniModuleRuntime '{self.module_name}' does not write model assets; "
             "the composed checkpoint root's assets go through OmniModelRuntime.save_model_assets()."
         )
 
@@ -804,9 +794,9 @@ def build_omni_module_runtime(
     train_args: Optional["OmniTrainingArguments"] = None,
     for_inference: bool = False,
     hf_source: Optional["HFSource"] = None,
-) -> ModuleRuntime:
-    """Build the :class:`ModuleRuntime` for one module of a composed model."""
-    return ModuleRuntime(
+) -> OmniModuleRuntime:
+    """Build the :class:`OmniModuleRuntime` for one module of a composed model."""
+    return OmniModuleRuntime(
         args,
         module_name=module_name,
         module_config=module_config,
@@ -817,4 +807,9 @@ def build_omni_module_runtime(
     )
 
 
-__all__ = ["ModuleRuntime", "build_omni_module_runtime", "composed_model_owns_wrap"]
+__all__ = [
+    "OmniModuleRuntime",
+    "build_omni_module_runtime",
+    "composed_model_owns_wrap",
+    "module_compile_config",
+]

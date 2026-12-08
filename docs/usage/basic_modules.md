@@ -524,21 +524,19 @@ model = build_parallelize_model(
 | `muon` | [Muon](https://kellerjordan.github.io/posts/muon/) (PyTorch 2.9+) for 2D hidden weights and 3D MoE expert stacks (Phase 2), with AdamW for embeddings, lm_head, biases, norms, and 2D matrices that route, mix or gate rather than transform features (MoE router gates, mHC stream mixing, the DSA indexer's `weights_proj`, compressor `gate_proj`) — see `_DEFAULT_ADAMW_NAME_PATTERNS` in `veomni/optim/muon.py`. Returns a `MultiOptimizer` wrapping both. Supports single-device, FSDP2 (dense models), and FSDP2 + ExtraParallel (EP) for MoE. |
 
 `model.optimizer.state_offload: cpu` (supported for `type: adamw` and `type: muon`)
-keeps the moment states in host buffers — pinned by default, pageable when
-`state_offload_pin_memory` is `false` or a pinned allocation fails — lowering
-peak device memory, with a different shape per algorithm:
+keeps the optimizer states in host buffers — pinned by default, pageable when
+`state_offload_pin_memory` is `false` or a pinned allocation fails — and streams
+them to the device in batches sized from the currently free device memory,
+lowering peak device memory. Both algorithms use the same batched pipeline:
 
-* `adamw` streams its two moments to the device in batches sized from the
-  currently free device memory.
-* `muon` holds one `momentum_buffer` per parameter, which no other tensor reads,
-  so it streams that buffer in immediately before each parameter's update and
-  writes it back straight after. Non-all-to-all parameters (single-device and
-  3D local expert stacks under `muon_expert_zero_comm`) stage one local shard at
-  a time; FSDP2-sharded 2D parameters entering the owner-assigned all-to-all
-  path keep up to one chunk of `shard_world_size` local update shards live until
-  the chunk flushes (still bounded by roughly one full parameter instead of the
-  entire Muon group). Under `type: muon` the AdamW sibling group (embeddings,
-  `lm_head`, norms) offloads in batches too via `SwapAdamW`.
+* `adamw` streams its two moments.
+* `muon` streams its single `momentum_buffer`. An owner-assigned all-to-all
+  chunk can span batch boundaries, and its parameters keep their device state
+  until the chunk flushes; one live chunk holds up to `world - 1` pending
+  shards. A separate chunk is kept per shard mesh and dtype, so peak state can
+  include up to `world - 1` pending shards for each incomplete chunk. Under
+  `type: muon` the AdamW sibling group (embeddings, `lm_head`, norms)
+  offloads through the same path.
 
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 
