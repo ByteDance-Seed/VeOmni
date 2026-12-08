@@ -29,10 +29,10 @@ flowchart LR
     class YAML,CFG f
 ```
 
-Every module also owns its own training unit. `ModuleRuntime` builds,
+Every module also owns its own training unit. `OmniModuleRuntime` builds,
 parallelizes, loads, freezes, optimizes and checkpoints one module on its own
 `ParallelState`, so one job can freeze the ViT, EP-shard the LLM and DDP the VAE.
-`OmniModelRuntime` composes the `ModuleRuntime`s around one `OmniModel`, and
+`OmniModelRuntime` composes the `OmniModuleRuntime`s around one `OmniModel`, and
 `OmniTrainer` is a thin orchestrator: distributed init, dataloader, train loop
 and callbacks.
 
@@ -74,7 +74,7 @@ with `getattr`, so a module that never appears in a training graph simply never
 has them invoked — there is no second class, and no second registry.
 
 `OMNI_MODEL_REGISTRY` maps each `model_type` to that single class, so
-`OmniModel.from_pretrained` (eager inference) and `ModuleRuntime` (training and
+`OmniModel.from_pretrained` (eager inference) and `OmniModuleRuntime` (training and
 distributed inference) build the same type.
 
 **Why one class.** The earlier design kept a pure-HF `modeling.py` class plus an
@@ -337,12 +337,12 @@ Paths are relative to `veomni/models/seed_omni/` unless they start with
 | `utils/convert_registry.py` | HF -> split-checkpoint conversion registry |
 | `utils/checkpoint.py` | `OmniModuleCheckpointManager`: per-module DCP / HF / LoRA |
 | `utils/offline_cache.py` | offline-cache writer and reader |
-| `accelerated/omni_model/omni_model_config.py` | `OmniModelRuntimeArguments`; `.to_hf_config()` -> `OmniConfig` |
-| `accelerated/omni_model/omni_model_runtime.py` | `OmniModelRuntime`: composed graph loops over one `OmniModel` |
-| `accelerated/omni_module/omni_module_config.py` | `OmniModuleRuntimeArguments`: per-module runtime args |
-| `accelerated/omni_module/omni_module_runtime.py` | `ModuleRuntime(VeOmniModelRuntime)`: per-module wrap, optimizer, checkpoint |
-| `accelerated/utils/executor.py` | `TrainNodeRunner`, `execute_train_node` / `execute_generation_node` |
-| `accelerated/utils/dispatch.py` | unwrap FSDP / DDP / LoRA wrappers, `call_graph_endpoint` |
+| `omni_model_runtime.py` | `OmniModelRuntime`: composed graph execution over one `OmniModel` |
+| `omni_module_runtime.py` | `OmniModuleRuntime(VeOmniModelRuntime)`: per-module wrap, optimizer, checkpoint |
+| `utils/executor.py` | `TrainNodeRunner`, `execute_train_node` / `execute_generation_node` |
+| `utils/dispatch.py` | unwrap FSDP / DDP / LoRA wrappers, `call_graph_endpoint` |
+| `utils/modules.py` | `load_omni_module`, `save_module_subdirectory` |
+| `veomni/arguments/omni_model_arguments.py` | `OmniModelRuntimeArguments` (`.to_hf_config()` -> `OmniConfig`), `OmniModuleRuntimeArguments` |
 | `veomni/arguments/omni_arguments_types.py` | launcher schema (`OmniArguments`) and YAML merge into the runtime args |
 | `veomni/data/seed_omni/` | transform, preprocessors and `SeedOmniCollator` |
 | `veomni/trainer/omni/omni_trainer.py` | `OmniTrainer`: build the runtime, drive the loop |

@@ -205,7 +205,7 @@ flowchart TB
     subgraph inferencer["VeOmni Inferencer"]
       I1["OmniInferencer + launcher YAML"] --> I2{any module not eager?}
       I2 -->|no: all eager| I3["OmniModel.from_pretrained<br/>same native classes"]
-      I2 -->|yes: FSDP2 / DDP / EP| I4["OmniModelRuntime<br/>one ModuleRuntime per module"]
+      I2 -->|yes: FSDP2 / DDP / EP| I4["OmniModelRuntime<br/>one OmniModuleRuntime per module"]
       I4 --> I5["OMNI_MODEL_REGISTRY<br/>modules/*/modeling.py"]
       I3 --> I6["OmniModel.generate"]
       I5 --> I6
@@ -216,7 +216,7 @@ flowchart TB
 |--|-----------|-------------------|
 | CLI | `python tasks/omni/infer_omni_native.py` | `python tasks/omni/infer_omni.py <base.yaml>` (distributed: `bash train.sh ...`) |
 | Handle | `OmniModel` | all eager: `OmniModel`; any FSDP2 / DDP / extra-parallel module: `OmniModelRuntime` |
-| Module class | `modeling.py` via `OMNI_MODEL_REGISTRY` | the same `modeling.py` class, wrapped per module by `ModuleRuntime` |
+| Module class | `modeling.py` via `OMNI_MODEL_REGISTRY` | the same `modeling.py` class, wrapped per module by `OmniModuleRuntime` |
 | Config | checkpoint `config.json` + `--infer_type` | `base.yaml` (graphs, per-module `accelerator` overlays, `--infer.*`) |
 | When to use | single-process HF-style load, no VeOmni launcher | YAML graphs, processor pipeline, FSDP2 / DDP / vocab-parallel inference |
 
