@@ -42,12 +42,15 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
 | `infer/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
 | `infer/graph_forward_dynamics.yaml` | Forward-dynamics FSM. Latent frame 0 and the whole action stay clean. Only later video frames are denoised. |
+| `infer/graph_inverse_dynamics.yaml` | Inverse-dynamics FSM. Every latent frame stays clean. Only the action is denoised. |
 | `infer/modules_infer.yaml` | Per-module eager loading and disabled gradient checkpointing. |
 | `infer/modules_infer_wam.yaml` | Same eager load. The VAE keeps a 17-frame, 20 fps window. |
 | `infer/modules_infer_forward_dynamics.yaml` | Same eager load. The VAE keeps a 61-frame, 30 fps clip. |
+| `infer/modules_infer_inverse_dynamics.yaml` | Same eager load. The VAE keeps a 17-frame, 5 fps clip. |
 | `infer/t2v.yaml` | Single-process eager launcher for text-to-video. |
 | `infer/wam.yaml` | Single-process eager launcher for the wam FSM. |
 | `infer/forward_dynamics.yaml` | Single-process eager launcher for the forward-dynamics FSM. |
+| `infer/inverse_dynamics.yaml` | Single-process eager launcher for the inverse-dynamics FSM. |
 
 ---
 
@@ -284,9 +287,9 @@ pytest tests/seed_omni/modules/cosmos3/ -q
   `infer/graph_wam.yaml`: latent frame 0 stays the observation, and the later
   video frames and the action are denoised together. Forward dynamics is
   `infer/graph_forward_dynamics.yaml`: latent frame 0 and the whole action stay
-  clean, and only the later video frames are denoised. Neither is the default
-  `infer_type`. Inverse dynamics trains on the shared action graph. Its
-  generation graph is not built.
+  clean, and only the later video frames are denoised. Inverse dynamics is
+  `infer/graph_inverse_dynamics.yaml`: every latent frame stays clean, and only
+  the action is denoised. None of these is the default `infer_type`.
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.

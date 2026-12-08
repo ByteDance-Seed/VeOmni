@@ -47,10 +47,12 @@ from ..item_meta import LATENT_KEY, LATENT_SHAPE_KEY
 from .configuration import Cosmos3FlowConnectorConfig
 from .mixins import (
     SIGNAL_FORWARD_DYNAMICS_COMPLETE,
+    SIGNAL_INVERSE_DYNAMICS_COMPLETE,
     SIGNAL_VIDEO_COMPLETE,
     SIGNAL_WAM_COMPLETE,
     DenoiseMixin,
     ForwardDynamicsInferenceMixin,
+    InverseDynamicsInferenceMixin,
     T2VInferenceMixin,
     WamInferenceMixin,
     combine_cfg,
@@ -293,6 +295,7 @@ class Cosmos3FlowConnector(
     T2VInferenceMixin,
     WamInferenceMixin,
     ForwardDynamicsInferenceMixin,
+    InverseDynamicsInferenceMixin,
     DenoiseMixin,
     PretrainedOmniModule,
 ):
@@ -324,6 +327,7 @@ class Cosmos3FlowConnector(
         self._denoise_state: Optional[_DenoiseState] = None
         self._wam_state: Optional[_WamState] = None
         self._forward_dynamics_state: Optional[_WamState] = None
+        self._inverse_dynamics_state: Optional[_WamState] = None
         self.post_init()
 
     @torch.no_grad()
@@ -742,6 +746,7 @@ class Cosmos3FlowConnector(
 
 __all__ = [
     "SIGNAL_FORWARD_DYNAMICS_COMPLETE",
+    "SIGNAL_INVERSE_DYNAMICS_COMPLETE",
     "SIGNAL_VIDEO_COMPLETE",
     "SIGNAL_WAM_COMPLETE",
     "Cosmos3FlowConnector",

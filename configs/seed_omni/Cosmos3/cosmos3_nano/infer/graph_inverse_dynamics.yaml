@@ -1,0 +1,28 @@
+# Cosmos3-Nano inverse dynamics. The encoded clip stays clean. Only the action
+# past its history is denoised. Prompt embeddings are computed once. Each step
+# packs the conditional prompt and the negative prompt as two samples. The last
+# step raises inverse_dynamics_complete. The clip is not an output.
+initial: condition_encode
+
+states:
+  condition_encode:
+    body:
+      - { from: cosmos3_text_encoder.encode_prompt, to: end }
+      - { from: cosmos3_vae.encode, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: denoise_step }
+
+  denoise_step:
+    body:
+      - { from: cosmos3_flow_connector.prepare_inverse_dynamics_query, to: cosmos3_mot.forward }
+      - { from: cosmos3_mot.forward, to: cosmos3_flow_connector.advance_inverse_dynamics }
+      - { from: cosmos3_flow_connector.advance_inverse_dynamics, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: inverse_dynamics_complete }, next_state: decode }
+      - { condition: { type: default }, next_state: denoise_step }
+
+  decode:
+    body:
+      - { from: cosmos3_flow_connector.read_action, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: done }

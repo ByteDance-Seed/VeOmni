@@ -325,6 +325,7 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
         "t2v": "infer/graph_t2v.yaml",
         "wam": "infer/graph_wam.yaml",
         "forward_dynamics": "infer/graph_forward_dynamics.yaml",
+        "inverse_dynamics": "infer/graph_inverse_dynamics.yaml",
     },
     infer_type="t2v",
     generation_kwargs=dict(T2V_GENERATION_DEFAULTS),

@@ -23,6 +23,7 @@ from ..configuration import T2V_GENERATION_DEFAULTS
 SIGNAL_VIDEO_COMPLETE = "video_complete"
 SIGNAL_WAM_COMPLETE = "wam_complete"
 SIGNAL_FORWARD_DYNAMICS_COMPLETE = "forward_dynamics_complete"
+SIGNAL_INVERSE_DYNAMICS_COMPLETE = "inverse_dynamics_complete"
 
 
 # Fallback transcription of the release ``scheduler/scheduler_config.json``.
@@ -233,9 +234,10 @@ class DenoiseMixin:
         return video.float(), action.float()
 
     def _pin_wam(self, state: _WamState) -> None:
-        """Put the observation and the action history back, and clear the padded tail."""
+        """Put conditioned video frames and the action history back, and clear the padded tail."""
         state.latents = state.latents.clone()
-        state.latents[:, :1] = state.clean_latent[:, :1]
+        clean_frames = state.video_mask.reshape(-1) > 0
+        state.latents[:, clean_frames] = state.clean_latent[:, clean_frames]
         history = int(state.action_mask[:, 0].sum().item())
         state.action = state.action.clone()
         if history:
