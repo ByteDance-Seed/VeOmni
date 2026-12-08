@@ -74,10 +74,8 @@ The historical GPU cohorts exclude 20 warmup steps, and the short A2
 qualification runs exclude five. Timing uses the slowest-rank synchronized
 whole window and one global token count.
 Thresholds and hardware/software/source cohorts are not pooled across runs.
-The older A3 comparison at `639469d` used pre-loss NPU cache reclamation.
-Chunk loss now uses the default allocator behavior. To reproduce that
-fragmentation workaround, set `VEOMNI_NPU_CHUNK_LOSS_EMPTY_CACHE=1` for every
-comparison arm. The workaround synchronizes the device while freeing cached blocks.
+The older A3 comparison at `639469d` used an experimental pre-loss NPU cache
+reclamation step that synchronized the device before freeing cached blocks.
 Native precision uses abs(delta)<=1e-4+1e-3*abs(reference). Short NPU windows
 are qualification evidence, not the five-group formal performance protocol.
 Memory C04 allocated peak is 50.283 GiB, near OFF 50.624–50.626 GiB and below
