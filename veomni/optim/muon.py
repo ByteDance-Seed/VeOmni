@@ -432,7 +432,13 @@ def split_muon_adamw_params(
     """Split model parameters into Muon-eligible weights and AdamW fallback weights."""
     no_decay_modules = no_decay_modules or []
     no_decay_params = no_decay_params or []
+    if isinstance(extra_adamw_name_patterns, (str, bytes)):
+        raise ValueError(
+            "extra_adamw_name_patterns must be a sequence of parameter name substrings, not a bare string."
+        )
     extra_patterns = list(extra_adamw_name_patterns or ())
+    if any(not isinstance(pat, str) for pat in extra_patterns):
+        raise ValueError("extra_adamw_name_patterns entries must all be strings.")
 
     forced_adamw_fqns: set = set()
     for module_name, module in model.named_modules():
@@ -1264,7 +1270,10 @@ class DistributedMuon(HostStateMixin, Optimizer):
 
         updates = [update for _p, update in entries]
         local_orthos = self._ortho_fsdp_group_all2all(updates, mesh, ns_kwargs)
-        for (p, _update), local_ortho in zip(entries, local_orthos):
+        params = [p for p, _update in entries]
+        entries.clear()
+        del updates
+        for p, local_ortho in zip(params, local_orthos):
             self._apply_ortho(
                 p,
                 local_ortho,
@@ -1274,7 +1283,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                 adjust_lr_fn=adjust_lr_fn,
                 head_blocks=int(ns_kwargs.get("head_blocks", 1)),
             )
-        entries.clear()
+        del local_orthos
 
     @staticmethod
     def _apply_ortho(
@@ -1386,12 +1395,17 @@ class DistributedMuon(HostStateMixin, Optimizer):
                 recv_list.append(torch.empty(owned_rows[j], owned_k, device=device, dtype=owned_dtype))
 
             dist.all_to_all(recv_list, send_list, group=group)
+            del send_list
 
             if owned_update is not None:
                 full_grad = torch.cat(recv_list, dim=0)
+                del recv_list
                 full_ortho = self._compute_ortho(full_grad, _KIND_LOCAL, **ns_kwargs)
+                del full_grad
                 scatter_send = [c.contiguous() for c in torch.split(full_ortho, owned_rows, dim=0)]
+                del full_ortho
             else:
+                del recv_list
                 scatter_send = [torch.empty(0, 0, device=device, dtype=pad_dtype) for _ in range(world)]
 
             # Reverse all_to_all: owner ``j`` returns each rank ``i`` its row
@@ -1409,6 +1423,7 @@ class DistributedMuon(HostStateMixin, Optimizer):
                     back_recv.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
 
             dist.all_to_all(back_recv, scatter_send, group=group)
+            del scatter_send
 
             for j in range(world):
                 pos = base + j
