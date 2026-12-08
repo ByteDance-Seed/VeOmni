@@ -2238,8 +2238,33 @@ class ModelArguments(BaseModelArguments):
 #
 # Hierarchy:
 #   data.*
-#   └── dataloader.*         → DataloaderConfig
+#   ├── dataloader.*         → DataloaderConfig
+#   └── prefix_tree.*        → PrefixTreeConfig
 #
+
+
+@dataclass
+class PrefixTreeConfig:
+    """data.prefix_tree.* — Generic token-prefix tree packing."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Enable generic prefix-tree training for supported full-attention models."},
+    )
+    min_saved_tokens: int = field(
+        default=1,
+        metadata={"help": "Skip prefix-tree packing when fewer than this many tokens would be saved."},
+    )
+    max_nodes: int = field(
+        default=262_144,
+        metadata={"help": "Skip prefix-tree packing when the compact tree exceeds this many nodes."},
+    )
+
+    def __post_init__(self):
+        if self.min_saved_tokens < 1:
+            raise ValueError(f"data.prefix_tree.min_saved_tokens must be >= 1, got {self.min_saved_tokens}.")
+        if self.max_nodes < 1:
+            raise ValueError(f"data.prefix_tree.max_nodes must be >= 1, got {self.max_nodes}.")
 
 
 @dataclass
@@ -2351,6 +2376,7 @@ class DataArguments:
         default=2048,
         metadata={"help": "Maximum sequence length in training."},
     )
+    prefix_tree: PrefixTreeConfig = field(default_factory=PrefixTreeConfig)
     silent_exception: bool = field(  # TODO: add silent_exception feature
         default=False,
         metadata={"help": "Whether to ignore exceptions when loading data. Defaults to ``False``"},
@@ -2379,6 +2405,12 @@ class DataArguments:
 
         if self.dataloader.num_workers == 0:
             self.dataloader.prefetch_factor = None
+
+        if self.prefix_tree.enabled and self.data_type not in ("plaintext", "conversation"):
+            raise ValueError(
+                "data.prefix_tree currently supports packed plaintext/conversation training only; "
+                f"got data_type={self.data_type!r}."
+            )
 
 
 # ================================ Top-Level Arguments ======================================

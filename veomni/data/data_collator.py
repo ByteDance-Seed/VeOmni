@@ -32,6 +32,7 @@ from ..utils.seqlen_pos_transform_utils import (
     prepare_fa_kwargs_from_position_ids,
     valid_seqlens_from_cu_seqlens,
 )
+from .prefix_tree import PrefixTreeCollator
 
 
 # A model-provided hook that derives ``multimodal_metadata`` from a packed +
@@ -448,6 +449,9 @@ class MainCollator(DataCollator):
     pad_to_length: bool = False
     seq_classification: bool = False
     metadata_collate_func: Optional[MetadataCollateFunc] = None
+    prefix_tree_enabled: bool = False
+    prefix_tree_min_saved_tokens: int = 1
+    prefix_tree_max_nodes: int = 262_144
 
     """
     Data collator pipeline with a unified collate info.
@@ -463,6 +467,12 @@ class MainCollator(DataCollator):
             Optional model-provided hook (``model.get_metadata_collate_func()``)
             that derives ``multimodal_metadata`` from the packed + SP-padded
             batch. ``None`` for text models. See ``MetadataCollateFunc``.
+        prefix_tree_enabled:
+            Build a generic token-prefix tree after packing and before SP slicing.
+        prefix_tree_min_saved_tokens:
+            Skip the plan when fewer than this many tokens would be saved.
+        prefix_tree_max_nodes:
+            Skip the plan when the compact tree exceeds this many nodes.
     """
 
     def __post_init__(self):
@@ -498,6 +508,15 @@ class MainCollator(DataCollator):
                 metadata_collate_func=self.metadata_collate_func,
             )
         )
+        if self.prefix_tree_enabled:
+            if get_parallel_state().sp_enabled:
+                raise NotImplementedError("Prefix-tree training does not support sequence parallelism yet.")
+            self.preforward_pipeline.append(
+                PrefixTreeCollator(
+                    min_saved_tokens=self.prefix_tree_min_saved_tokens,
+                    max_nodes=self.prefix_tree_max_nodes,
+                )
+            )
         if get_parallel_state().sp_enabled:
             self.preforward_pipeline.append(
                 SequenceParallelCollator(
