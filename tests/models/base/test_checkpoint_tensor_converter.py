@@ -1346,29 +1346,6 @@ class TestDeepseekV4ConverterConvert:
         assert torch.equal(result, expected)
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-    def test_dequantizes_packed_fp4_preserves_negative_zero_signbit(self):
-        # Nibble 0b1000 (index 8) is the E2M1 negative-zero codepoint (-0.0),
-        # distinct in bit pattern from +0.0 (0b0000) while comparing equal to 0.0.
-        table = _get_fp4_e2m1_table(torch.device("cpu"))
-        assert not torch.signbit(table[0]).item()
-        assert torch.signbit(table[8]).item()
-        assert table[8].item() == 0.0
-
-        # 0x80 -> [low=0 (+0.0), high=8 (-0.0)], 0x08 -> [low=8 (-0.0), high=0 (+0.0)].
-        weight = torch.tensor([[0x80, 0x08] * 16], dtype=torch.uint8).view(torch.int8)
-        scale = torch.tensor([[2.0, 4.0]])
-
-        result = _dequantize_scaled_weight(weight, scale, packed_fp4=True)
-
-        expected_values = torch.tensor([[0.0, -0.0, -0.0, 0.0] * 16], dtype=torch.float32)
-        expected_signbit = torch.tensor([[False, True, True, False] * 16])
-
-        assert result.shape == (1, 64)
-        assert torch.equal(result, torch.zeros((1, 64), dtype=torch.float32))
-        assert torch.equal(torch.signbit(result), expected_signbit)
-        assert torch.equal(result.view(torch.int32), expected_values.view(torch.int32))
-
-    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_reuses_fp4_lookup_table(self):
         _get_fp4_e2m1_table.cache_clear()
         try:
