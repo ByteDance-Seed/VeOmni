@@ -95,6 +95,8 @@ def restore_owner_wgrad_inputs(tokens, grad_output, plan, group, device_counts=N
     The planner allocates successive global sender-major prefixes, in replica
     order. Combining independently rounded partial wgrads cannot preserve the
     native OFF GMM's reduction, even when the partials themselves use FP32.
+    Both receive layouts exchange X and dY separately in replica order.
+    Local weight contiguity decides where to receive, never what to send.
     """
     counts = plan.tokens_per_local_physical_expert.sum(0).tolist()
     offsets = [0]
@@ -109,23 +111,22 @@ def restore_owner_wgrad_inputs(tokens, grad_output, plan, group, device_counts=N
         return _restore_owner_wgrad_inputs_direct(tokens, grad_output, plan, group, offsets, device_counts)
     rank = dist.get_rank(group)
     received = {}
-    retained = []
     operations = []
+    inputs = (tokens, grad_output)
     for replica in plan.replicas:
         if rank == replica.target_rank:
             slot = plan.num_local_experts + replica.target_slot
             start, end = offsets[slot : slot + 2]
-            rows = torch.cat((tokens[start:end], grad_output[start:end]), dim=1).contiguous()
-            retained.append(rows)
-            operations.append(
-                dist.P2POp(dist.isend, rows, dist.get_global_rank(group, replica.source_rank), group=group)
-            )
+            rows = tuple(tensor[start:end].contiguous() for tensor in inputs)
+            transfer, peer = dist.isend, replica.source_rank
         elif rank == replica.source_rank:
-            rows = tokens.new_empty((replica.moved_tokens, tokens.shape[1] + grad_output.shape[1]))
+            rows = tuple(tensor.new_empty((replica.moved_tokens, tensor.shape[1])) for tensor in inputs)
             received.setdefault(replica.source_local_expert, []).append(rows)
-            operations.append(
-                dist.P2POp(dist.irecv, rows, dist.get_global_rank(group, replica.target_rank), group=group)
-            )
+            transfer, peer = dist.irecv, replica.target_rank
+        else:
+            continue
+        global_peer = dist.get_global_rank(group, peer)
+        operations.extend(dist.P2POp(transfer, row, global_peer, group=group) for row in rows)
     pending = batch_ep_p2p(operations) if operations else []
     for work in pending:
         work.wait()
@@ -146,11 +147,11 @@ def restore_owner_wgrad_inputs(tokens, grad_output, plan, group, device_counts=N
     for expert in range(plan.num_local_experts):
         start, end = offsets[expert : expert + 2]
         prefixes = received.get(expert, ())
-        owner_tokens.extend(rows[:, : tokens.shape[1]] for rows in prefixes)
-        owner_grad.extend(rows[:, tokens.shape[1] :] for rows in prefixes)
+        owner_tokens.extend(prefix for prefix, _ in prefixes)
+        owner_grad.extend(prefix for _, prefix in prefixes)
         owner_tokens.append(tokens[start:end])
         owner_grad.append(grad_output[start:end])
-        owner_counts.append(end - start + sum(rows.shape[0] for rows in prefixes))
+        owner_counts.append(end - start + sum(prefix.shape[0] for prefix, _ in prefixes))
     return (
         torch.cat(owner_tokens, dim=0),
         torch.cat(owner_grad, dim=0),
