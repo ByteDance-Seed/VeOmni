@@ -941,7 +941,7 @@ def _torchrun_cmd(nproc: int, mode: str, use_zero_comm: bool = False) -> list[st
 @pytest.mark.launch_plan(provider=_CI_LAUNCH)
 @pytest.mark.skipif(not _has_devices(4), reason="device_count should be >= 4")
 def test_dense_parity_4gpu():
-    """Fused 4-rank worker covering dense, empty-shards, 2D HSDP, mixed-dtype, and head-split."""
+    """Fused 4-rank worker covering dense, empty-shards, 2D HSDP, mixed-dtype, head-split, and overlap."""
     cmd = _torchrun_cmd(nproc=_CI_LAUNCH.nproc, mode="dense_all")
     env = os.environ.copy()
     env.setdefault("NCCL_DEBUG", "WARN")

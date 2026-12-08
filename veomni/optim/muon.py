@@ -1452,10 +1452,12 @@ class DistributedMuon(HostStateMixin, Optimizer):
                 recv_list.append(torch.empty(owned_rows[j], owned_k, device=device, dtype=owned_dtype))
 
             work1 = dist.all_to_all(recv_list, send_list, group=group, async_op=overlap_fn is not None)
-            if overlap_fn is not None:
-                overlap_fn()
-            if work1 is not None:
-                work1.wait()
+            try:
+                if overlap_fn is not None:
+                    overlap_fn()
+            finally:
+                if work1 is not None:
+                    work1.wait()
             del send_list
 
             if owned_update is not None:
@@ -1484,10 +1486,12 @@ class DistributedMuon(HostStateMixin, Optimizer):
                     back_recv.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
 
             work2 = dist.all_to_all(back_recv, scatter_send, group=group, async_op=overlap_fn is not None)
-            if overlap_fn is not None:
-                overlap_fn()
-            if work2 is not None:
-                work2.wait()
+            try:
+                if overlap_fn is not None:
+                    overlap_fn()
+            finally:
+                if work2 is not None:
+                    work2.wait()
             del scatter_send
 
             for j in range(world):

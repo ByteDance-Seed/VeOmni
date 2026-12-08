@@ -1719,7 +1719,7 @@ def get_data_files(train_path):
                 [
                     filename
                     for filename in sorted(listdir(data_path))
-                    if not os.path.basename(filename).startswith((".", "_"))
+                    if not os.path.basename(filename.rstrip("/")).startswith((".", "_"))
                 ]
             )
             auxiliary_files.extend(auxiliary)
