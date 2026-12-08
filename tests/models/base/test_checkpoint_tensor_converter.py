@@ -2534,3 +2534,61 @@ def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path):
         assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate)
         assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up)
         assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
+
+    # VL wrapper checkpoint (model.language_model.layers.*) + nested split_hf_path inside merge_hf_path
+    from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeConfig
+
+    vl_fused_dir = tmp_path / "vl_fused"
+    vl_nested_split_dir = vl_fused_dir / "split_out"
+    vl_fused_dir.mkdir()
+    vl_cfg = Qwen3VLMoeConfig()
+    vl_cfg.text_config.num_hidden_layers = 1
+    vl_cfg.text_config.num_experts = 2
+    vl_cfg.text_config.hidden_size = 8
+    vl_cfg.text_config.moe_intermediate_size = 4
+    vl_cfg.save_pretrained(vl_fused_dir)
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "model.language_model.layers.0.mlp.experts.down_proj": down,
+        },
+        str(vl_fused_dir / "model.safetensors"),
+    )
+    # Run twice into a subdirectory of merge_hf_path: must not copy split_out into split_out/split_out
+    moe_split.main(str(vl_fused_dir), str(vl_nested_split_dir))
+    moe_split.main(str(vl_fused_dir), str(vl_nested_split_dir))
+    assert not (vl_nested_split_dir / "split_out").exists()
+    vl_split_tensors = load_file(str(vl_nested_split_dir / "model.safetensors"))
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate
+        )
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up
+        )
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j]
+        )
+
+    # Unmatched checkpoint keys must raise rather than silently saving unchanged fused tensors
+    unmatched_dir = tmp_path / "unmatched"
+    unmatched_dir.mkdir()
+    flat_cfg.save_pretrained(unmatched_dir)
+    save_file({"model.embed_tokens.weight": embed}, str(unmatched_dir / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="No fused or stacked MoE expert tensors matched"):
+        moe_split.main(str(unmatched_dir), str(tmp_path / "unmatched_out"))
+
+    # Transposed stock Qwen3-VL-MoE layout [E, H, 2*I] / [E, I, H] must be rejected rather than mis-chunked
+    transposed_dir = tmp_path / "vl_transposed"
+    transposed_dir.mkdir()
+    vl_cfg.save_pretrained(transposed_dir)
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up.transpose(1, 2).contiguous(),
+            "model.language_model.layers.0.mlp.experts.down_proj": down.transpose(1, 2).contiguous(),
+        },
+        str(transposed_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="Unexpected fused expert layout"):
+        moe_split.main(str(transposed_dir), str(tmp_path / "vl_transposed_out"))
