@@ -40,6 +40,7 @@ usage/hdfs_fuse_patch.md
 hardware_support/ascend_npu.md
 hardware_support/rocm.md
 hardware_support/mlu.md
+hardware_support/xpu.md
 ```
 
 ```{toctree}
