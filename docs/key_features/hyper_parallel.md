@@ -6,9 +6,7 @@ This integration supports the Text and VLM trainers.
 
 ## Install dependencies
 
-Set up VeOmni using the Ascend installation guide for your machine:
-[ARM](../get_started/installation/install_ascend_arm.md) or
-[x86](../get_started/installation/install_ascend_x86.md).
+Set up VeOmni using the [Ascend NPU guide](../hardware_support/ascend_npu.md) for your machine (ARM64 or x86_64).
 
 HyperParallel is installed through the optional `hyper` extra. From the VeOmni
 repository root, combine it with the Ascend extra for your machine:
