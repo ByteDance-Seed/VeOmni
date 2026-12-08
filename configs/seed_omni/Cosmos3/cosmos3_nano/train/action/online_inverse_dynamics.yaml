@@ -1,11 +1,11 @@
 # Cosmos3-Nano LIBERO inverse dynamics, online.
 # Same graph and modules as online_wam.yaml. Each sample is stamped
-# inverse_dynamics: every video latent stays clean, and the action is noised.
+# inverse_dynamics: every video latent stays clean, and the action past its
+# history is noised. The video term is 0 because every latent frame is
+# conditioning. The data path stays the LIBERO shards until the DROID set
+# is available.
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online_inverse_dynamics.yaml
-#
-# The shared graph still rejects inverse_dynamics. This launcher only stamps
-# the sample mode.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano

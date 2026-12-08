@@ -29,7 +29,7 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
 | `train/action/online_wam.yaml` | Online LIBERO wam. `data.train_path` is the shared `seedomni` directory. |
 | `train/action/online_forward_dynamics.yaml` | Same graph, `mode: forward_dynamics`. Video loss is on. |
-| `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. |
+| `train/action/online_inverse_dynamics.yaml` | Same graph and modules, `mode: inverse_dynamics`. Every latent frame stays clean and the action is trained. |
 | `train/action/online_joint.yaml` | Same graph and modules, `mode: joint`. Each sample draws one of the three modes. |
 | `train/t2v/modules_train.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
 | `train/action/modules_train.yaml` | Action modules. `freeze_action: false` trains the action projection. `loss_scale: 0` drops the video term. `sample_fps: 20` keeps the 17-frame window. |
@@ -285,7 +285,8 @@ pytest tests/seed_omni/modules/cosmos3/ -q
   video frames and the action are denoised together. Forward dynamics is
   `infer/graph_forward_dynamics.yaml`: latent frame 0 and the whole action stay
   clean, and only the later video frames are denoised. Neither is the default
-  `infer_type`.
+  `infer_type`. Inverse dynamics trains on the shared action graph. Its
+  generation graph is not built.
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.

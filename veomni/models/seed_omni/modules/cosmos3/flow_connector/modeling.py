@@ -60,17 +60,14 @@ from .mixins.common import _DenoiseState, _WamState
 
 
 def _training_action_mode(action: ConversationItem, index: int) -> str:
-    """The mode this graph can train. Inverse dynamics stays rejected until its mask exists."""
+    """The mode this graph can train."""
     mode = action.meta.get(ACTION_MODE_KEY)
-    if mode in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE):
+    if mode in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE, INVERSE_DYNAMICS_ACTION_MODE):
         return str(mode)
-    if mode == INVERSE_DYNAMICS_ACTION_MODE:
-        raise ValueError(
-            f"policy sample {index} has action_mode {mode!r}; inverse dynamics is not trained on this graph yet."
-        )
     raise ValueError(
         f"policy sample {index} has action_mode {mode!r}; "
-        f"this graph trains {WAM_ACTION_MODE!r} or {FORWARD_DYNAMICS_ACTION_MODE!r}."
+        f"this graph trains {WAM_ACTION_MODE!r}, {FORWARD_DYNAMICS_ACTION_MODE!r}, "
+        f"or {INVERSE_DYNAMICS_ACTION_MODE!r}."
     )
 
 
@@ -79,13 +76,17 @@ def _condition_masks(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Clean-frame masks. 1 is conditioning and stays out of the noised region.
 
-    ``wam`` and ``forward_dynamics`` both keep latent frame 0. ``wam`` also keeps
-    the action history. ``forward_dynamics`` keeps every action step.
+    ``wam`` and ``forward_dynamics`` keep latent frame 0. ``inverse_dynamics``
+    keeps every latent frame. ``wam`` and ``inverse_dynamics`` keep the action
+    history. ``forward_dynamics`` keeps every action step.
     """
-    if mode not in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE):
+    if mode not in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE, INVERSE_DYNAMICS_ACTION_MODE):
         raise ValueError(f"no condition mask for action_mode {mode!r}.")
     video = torch.zeros((frames, 1, 1), device=device, dtype=torch.float32)
-    video[:1] = 1.0
+    if mode == INVERSE_DYNAMICS_ACTION_MODE:
+        video.fill_(1.0)
+    else:
+        video[:1] = 1.0
     action = torch.zeros((steps, 1), device=device, dtype=torch.float32)
     if mode == FORWARD_DYNAMICS_ACTION_MODE:
         action.fill_(1.0)
@@ -570,8 +571,9 @@ class Cosmos3FlowConnector(
     ]:
         """One shared sigma per sample, then video noise, then action noise.
 
-        ``wam`` and ``forward_dynamics`` keep latent frame 0. ``wam`` keeps the
-        action history and noises the rest. ``forward_dynamics`` keeps every
+        ``wam`` and ``forward_dynamics`` keep latent frame 0. ``inverse_dynamics``
+        keeps every latent frame. ``wam`` and ``inverse_dynamics`` keep the
+        action history and noise the rest. ``forward_dynamics`` keeps every
         action step. Columns ``raw_action_dim:`` of the action noise and of
         ``x_t`` stay 0.
         """

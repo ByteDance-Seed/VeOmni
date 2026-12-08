@@ -855,34 +855,26 @@ def test_forward_dynamics_sample_keeps_frame_zero_and_the_action_clean():
     torch.testing.assert_close(action_noisy[0], expected)
 
 
-def test_inverse_dynamics_is_rejected_until_its_mask_exists():
+def test_inverse_dynamics_sample_keeps_the_video_clean_and_noises_the_action():
     connector = _modules()["cosmos3_flow_connector"]
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
     action = torch.randn(16, connector.config.action_dim)
-    conversation = [
-        [
-            ConversationItem(
-                type="video",
-                value=latent,
-                role="user",
-                meta={LATENT_KEY: True},
-            ),
-            ConversationItem(
-                type="action",
-                value=action,
-                role="user",
-                meta={
-                    DOMAIN_ID_KEY: 5,
-                    RAW_ACTION_DIM_KEY: 10,
-                    ACTION_MODE_KEY: INVERSE_DYNAMICS_ACTION_MODE,
-                },
-            ),
-        ]
-    ]
-    with pytest.raises(ValueError, match="inverse dynamics"):
-        connector.embed_policy_pre(conversation_list=conversation)
-    with pytest.raises(ValueError, match="no condition mask"):
-        connector.sample_policy([latent], [action], [10], [INVERSE_DYNAMICS_ACTION_MODE])
+    noisy, _, video_masks, action_noisy, _, action_masks, _ = connector.sample_policy(
+        [latent],
+        [action],
+        [10],
+        [INVERSE_DYNAMICS_ACTION_MODE],
+        num_history_actions=2,
+    )
+    torch.testing.assert_close(noisy[0], latent)
+    assert torch.count_nonzero(video_masks[0] - 1) == 0
+    assert torch.count_nonzero(action_masks[0][:2] - 1) == 0
+    assert torch.count_nonzero(action_masks[0][2:]) == 0
+    expected = action.clone()
+    expected[:, 10:] = 0
+    torch.testing.assert_close(action_noisy[0][:2], expected[:2])
+    assert torch.count_nonzero(action_noisy[0][2:, :10] - expected[2:, :10]) > 0
+    assert torch.count_nonzero(action_noisy[0][:, 10:]) == 0
 
 
 def test_policy_losses_are_finite_and_the_action_projection_learns():
@@ -1136,6 +1128,86 @@ def test_online_forward_dynamics_graph_trains_the_video():
     assert torch.count_nonzero(video_gradient) > 0
 
 
+def test_online_inverse_dynamics_graph_trains_the_action():
+    """The shared action DAG trains the action and leaves the fully conditioned video at loss 0."""
+    import yaml
+
+    modules = _modules()
+    connector = modules["cosmos3_flow_connector"]
+    mot = modules["cosmos3_mot"]
+    connector.config.loss_scale = 0
+    connector.config.freeze_action = False
+    connector.freeze_model()
+    mot.freeze_model()
+    modules["cosmos3_vae"] = Cosmos3Vae(
+        Cosmos3VaeConfig(
+            vae_config={
+                "base_dim": 4,
+                "decoder_base_dim": 4,
+                "z_dim": LATENT_CHANNELS,
+                "dim_mult": [1, 2],
+                "num_res_blocks": 1,
+                "temperal_downsample": [False],
+                "latents_mean": [0.0, 0.0],
+                "latents_std": [1.0, 1.0],
+            }
+        )
+    ).eval()
+    latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
+    action = torch.zeros(16, connector.config.action_dim)
+    action[:, :10] = torch.randn(16, 10)
+    conversation = [
+        [
+            ConversationItem(type="text", value=torch.randint(0, 128, (4,)), role="user"),
+            ConversationItem(
+                type="video",
+                value=latent,
+                role="user",
+                meta={LATENT_KEY: True, FPS_KEY: 20.0},
+            ),
+            ConversationItem(
+                type="action",
+                value=action,
+                role="user",
+                meta={
+                    DOMAIN_ID_KEY: 5,
+                    RAW_ACTION_DIM_KEY: 10,
+                    ACTION_FPS_KEY: 20.0,
+                    ACTION_MODE_KEY: INVERSE_DYNAMICS_ACTION_MODE,
+                },
+            ),
+        ]
+    ]
+    graph = yaml.safe_load(
+        (
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"
+        ).read_text()
+    )
+    model = OmniModel(
+        OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={"online_training": graph},
+            generation_graphs={},
+            train_type="online_training",
+        ),
+        modules,
+    )
+    model.train()
+    batch = {"conversation_list": conversation}
+    out = model(batch)
+    assert batch["video_loss"].detach().item() == 0.0
+    assert torch.isfinite(batch["action_loss"])
+    assert batch["action_loss"].detach().item() != 0.0
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    for name in ("action_proj_in.fc.weight", "action_proj_out.fc.weight", "action_modality_embed"):
+        gradient = dict(connector.named_parameters())[name].grad
+        assert gradient is not None and torch.isfinite(gradient).all(), name
+        assert torch.count_nonzero(gradient) > 0, name
+    video_gradient = dict(connector.named_parameters())["proj_out.weight"].grad
+    assert video_gradient is None or torch.count_nonzero(video_gradient) == 0
+
+
 def test_forward_dynamics_recipe_keeps_the_video_loss():
     import yaml
 
@@ -1147,6 +1219,18 @@ def test_forward_dynamics_recipe_keeps_the_video_loss():
     assert recipe["model"]["model_config"]["modules"].endswith("modules_train_forward_dynamics.yaml")
     assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert wam["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
+
+
+def test_inverse_dynamics_recipe_uses_the_action_modules():
+    import yaml
+
+    root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
+    recipe = yaml.safe_load((root / "online_inverse_dynamics.yaml").read_text())
+    modules = yaml.safe_load((root / "modules_train.yaml").read_text())
+    assert recipe["data"]["mm_configs"]["mode"] == "inverse_dynamics"
+    assert recipe["model"]["model_config"]["modules"].endswith("modules_train.yaml")
+    assert recipe["model"]["model_config"]["train_graph"].endswith("graph_online.yaml")
+    assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
 
 
 def test_recipe_modules_choose_whether_the_action_projection_trains():
