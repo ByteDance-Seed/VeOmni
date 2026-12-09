@@ -1,6 +1,6 @@
 # VeOmni Agent Guide
 
-VeOmni is a modular distributed training framework for multi-modality models (text, vision, audio, diffusion, omni) across GPUs and Ascend NPUs (Python `>=3.11, <3.13`, `transformers==5.16.1`, FSDP2).
+VeOmni is a modular distributed training framework for multi-modality models (text, vision, audio, diffusion, omni) across GPUs and Ascend NPUs (Python `>=3.11, <3.13`, `transformers==5.24.1`, FSDP2).
 
 ## Setup & Commands
 
