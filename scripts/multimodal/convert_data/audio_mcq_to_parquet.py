@@ -44,7 +44,7 @@ Corpora supported via ``--corpus``:
   shard with rebalanced option positions and ``category`` / ``task`` columns.
   ``mmau_mini`` is evaluation-only and has no dedicated training preprocessor;
   to load it through ``process_seedomni_example`` / multisource ``data.yaml``,
-  override ``source_name`` to ``esc50_choice`` or ``esc50_choice_chat``.
+  override ``source_name`` to ``esc50_choice``.
 
 Usage::
 
@@ -74,8 +74,10 @@ import json
 import os
 import random
 import re
+import shutil
 import string
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -85,6 +87,7 @@ import numpy as np
 LETTERS_LOWER = "abcd"
 LETTERS_UPPER = "ABCD"
 BATCH_SIZE = 256
+_MAX_WAV_SAMPLE_RATE = 2**31 - 1
 
 # ── CoTA parsing constants ────────────────────────────────────────────────────
 
@@ -143,12 +146,12 @@ def _validate_rate(rate) -> int:
     if isinstance(rate, bool) or not isinstance(rate, (int, np.integer)):
         raise ValueError(f"invalid sampling_rate: {rate!r}")
     rate_int = int(rate)
-    if rate_int <= 0:
+    if rate_int <= 0 or rate_int > _MAX_WAV_SAMPLE_RATE:
         raise ValueError(f"invalid sampling_rate: {rate_int}")
     return rate_int
 
 
-def _to_mono_float32(samples) -> np.ndarray:
+def _to_mono_float32(samples, channel_axis: int | None = None) -> np.ndarray:
     """Validate float waveform samples and downmix multi-channel arrays to mono."""
     raw = np.asarray(samples)
     if np.issubdtype(raw.dtype, np.integer):
@@ -160,7 +163,7 @@ def _to_mono_float32(samples) -> np.ndarray:
         return array
     if array.ndim != 2:
         raise ValueError(f"expected 1-D or 2-D samples: got shape {tuple(array.shape)}")
-    axis = 1 if array.shape[1] <= array.shape[0] else 0
+    axis = channel_axis if channel_axis is not None else (1 if array.shape[1] <= array.shape[0] else 0)
     return array.mean(axis=axis, dtype=np.float32)
 
 
@@ -183,7 +186,8 @@ def _validate_encoded_bytes(blob: bytes | bytearray) -> tuple[bytes, str]:
     except RuntimeError as exc:
         raise ValueError(f"undecodable audio: {type(exc).__name__}") from exc
     rate_int = _validate_rate(rate)
-    mono = _to_mono_float32(samples)
+    # ``soundfile.read`` always returns ``(frames, channels)`` for multi-channel files.
+    mono = _to_mono_float32(samples, channel_axis=1)
     return raw, _waveform_identity(mono, rate_int)
 
 
@@ -267,6 +271,42 @@ def _flush_batch(writer, buffer: list[dict], schema) -> None:
     if buffer:
         writer.write_table(pa.Table.from_pylist(buffer, schema=schema))
         buffer.clear()
+
+
+def _publish_generation(staged_to_final: list[tuple[Path, Path]], output_dir: Path) -> None:
+    """Publish staged shards and manifest as one generation with rollback on failure.
+
+    Each existing target is backed up inside a private sibling directory before
+    replacement; if any step fails, all previously replaced targets are restored
+    so live shards and ``manifest.json`` never mix generations.
+    """
+    for _, final_path in staged_to_final:
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+
+    backup_dir = Path(tempfile.mkdtemp(prefix=".backup-", dir=output_dir))
+    replaced: list[tuple[Path, Path | None]] = []
+    try:
+        for index, (staged_path, final_path) in enumerate(staged_to_final):
+            backup_path: Path | None = None
+            if final_path.exists():
+                backup_path = backup_dir / f"{index}-{final_path.name}"
+                os.replace(final_path, backup_path)
+            try:
+                os.replace(staged_path, final_path)
+            except BaseException:
+                if backup_path is not None and backup_path.exists():
+                    os.replace(backup_path, final_path)
+                raise
+            replaced.append((final_path, backup_path))
+    except BaseException:
+        for final_path, backup_path in reversed(replaced):
+            if backup_path is not None and backup_path.exists():
+                os.replace(backup_path, final_path)
+            elif final_path.exists():
+                final_path.unlink()
+        raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 # ── CoTA ──────────────────────────────────────────────────────────────────────
@@ -413,7 +453,8 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_paths: dict[str, Path] = {}
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=output_dir))
+    staged_paths: dict[str, Path] = {}
     final_paths: dict[str, Path] = {}
     writers: dict[str, pq.ParquetWriter] = {}
     buffers: dict[str, list[dict]] = {"train": [], "val": []}
@@ -421,17 +462,16 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
     letter_counts: dict[str, Counter] = {"train": Counter(), "val": Counter()}
     clip_ids_by_split: dict[str, set[str]] = {"train": set(), "val": set()}
     dropped: Counter = Counter()
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, tuple[tuple[str, str], ...]]] = set()
 
-    for part in ("train", "val"):
-        part_dir = output_dir / part
-        part_dir.mkdir(exist_ok=True)
-        final_paths[part] = part_dir / f"{part}-00000.parquet"
-        tmp_paths[part] = part_dir / f".{part}-00000.parquet.tmp"
-        writers[part] = pq.ParquetWriter(tmp_paths[part], schema)
-
-    succeeded = False
     try:
+        for part in ("train", "val"):
+            final_paths[part] = output_dir / part / f"{part}-00000.parquet"
+            staged_path = staging_dir / part / f"{part}-00000.parquet"
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_paths[part] = staged_path
+            writers[part] = pq.ParquetWriter(staged_path, schema)
+
         for path in inputs:
             for record in _iter_parquet_records(path):
                 try:
@@ -442,7 +482,11 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
                     continue
 
                 sha = hashlib.sha256(audio).hexdigest()
-                key = (clip_id, parsed["preamble"] + str(parsed["options"]))
+                key = (
+                    clip_id,
+                    parsed["preamble"],
+                    tuple((label, parsed["options"][label]) for label in LETTERS_LOWER),
+                )
                 if key in seen:
                     dropped["duplicate clip + question"] += 1
                     continue
@@ -473,37 +517,41 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
             _flush_batch(writers[part], buffers[part], schema)
             writers[part].close()
 
-        # Validate both splits before moving either staged shard into place so an
-        # empty split never leaves an existing output directory half-replaced.
         for part in ("train", "val"):
             if counts[part] == 0:
                 raise SystemExit(f"no rows for split {part!r}; lower --val_ratio or pass more inputs")
 
-        for part in ("train", "val"):
-            os.replace(tmp_paths[part], final_paths[part])
-        succeeded = True
+        overlap = clip_ids_by_split["train"] & clip_ids_by_split["val"]
+        manifest = {
+            "corpus": "cota",
+            "sources": [str(path) for path in inputs],
+            "seed": seed,
+            "val_ratio": val_ratio,
+            "counts": counts,
+            "dropped": dict(dropped),
+            "audio_sha256_overlap": len(overlap),
+            "files": {
+                str(final_paths[part].relative_to(output_dir)): _sha256_file(staged_paths[part])
+                for part in ("train", "val")
+            },
+            "letter_distribution": {part: dict(letter_counts[part].most_common()) for part in ("train", "val")},
+        }
+        staged_manifest = staging_dir / "manifest.json"
+        staged_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        _publish_generation(
+            [
+                (staged_paths["train"], final_paths["train"]),
+                (staged_paths["val"], final_paths["val"]),
+                (staged_manifest, output_dir / "manifest.json"),
+            ],
+            output_dir,
+        )
+        return manifest
     finally:
         for writer in writers.values():
             writer.close()
-        if not succeeded:
-            for tmp_path in tmp_paths.values():
-                if tmp_path.exists():
-                    tmp_path.unlink()
-
-    overlap = clip_ids_by_split["train"] & clip_ids_by_split["val"]
-    manifest = {
-        "corpus": "cota",
-        "sources": [str(path) for path in inputs],
-        "seed": seed,
-        "val_ratio": val_ratio,
-        "counts": counts,
-        "dropped": dict(dropped),
-        "audio_sha256_overlap": len(overlap),
-        "files": {str(path.relative_to(output_dir)): _sha256_file(path) for path in sorted(final_paths.values())},
-        "letter_distribution": {part: dict(letter_counts[part].most_common()) for part in ("train", "val")},
-    }
-    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-    return manifest
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 # ── ESC-50 ────────────────────────────────────────────────────────────────────
@@ -544,6 +592,28 @@ def build_esc50_row(record: dict, categories: list[str], seed: int) -> tuple[dic
     return row, clip_id
 
 
+def _parse_esc50_fold(value) -> int:
+    """Strictly parse an ESC-50 fold value in 1..5, rejecting bools and fractions."""
+    if isinstance(value, bool):
+        raise ValueError(f"invalid fold value: {value!r} (boolean)")
+    if isinstance(value, (int, np.integer)):
+        fold = int(value)
+    elif isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or not float(value).is_integer():
+            raise ValueError(f"invalid fold value: {value!r} (non-integer float)")
+        fold = int(value)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped.isdigit():
+            raise ValueError(f"invalid fold value: {value!r}")
+        fold = int(stripped)
+    else:
+        raise ValueError(f"invalid fold value: {value!r}")
+    if fold not in ESC50_TRAIN_FOLDS and fold not in ESC50_VAL_FOLDS:
+        raise ValueError(f"fold {fold} out of range; ESC-50 folds run 1-5")
+    return fold
+
+
 def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict:
     """Write ESC-50 ``train`` (folds 1-4) and ``val`` (fold 5) shards plus ``manifest.json``."""
     import pyarrow as pa
@@ -563,9 +633,9 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
             total_rows += 1
             category_set.add(str(record["category"]))
             try:
-                folds_present[int(record["fold"])] += 1
-            except (TypeError, ValueError) as exc:
-                raise SystemExit(f"the fold column is not an integer: {exc}") from exc
+                folds_present[_parse_esc50_fold(record["fold"])] += 1
+            except ValueError as exc:
+                raise SystemExit(f"the fold column is invalid: {exc}") from exc
     if total_rows == 0:
         raise SystemExit("no rows in the given inputs")
 
@@ -589,7 +659,8 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_paths: dict[str, Path] = {}
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=output_dir))
+    staged_paths: dict[str, Path] = {}
     final_paths: dict[str, Path] = {}
     writers: dict[str, pq.ParquetWriter] = {}
     buffers: dict[str, list[dict]] = {"train": [], "val": []}
@@ -598,25 +669,19 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
     letter_counts: dict[str, Counter] = {"train": Counter(), "val": Counter()}
     clip_ids_by_split: dict[str, set[str]] = {"train": set(), "val": set()}
 
-    for split in ("train", "val"):
-        split_dir = output_dir / split
-        split_dir.mkdir(parents=True, exist_ok=True)
-        final_paths[split] = split_dir / f"{split}-00000.parquet"
-        tmp_paths[split] = split_dir / f".{split}-00000.parquet.tmp"
-        writers[split] = pq.ParquetWriter(tmp_paths[split], schema)
-
-    succeeded = False
     try:
-        # Pass 2: stream records and write per-split shards atomically.
+        for split in ("train", "val"):
+            final_paths[split] = output_dir / split / f"{split}-00000.parquet"
+            staged_path = staging_dir / split / f"{split}-00000.parquet"
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_paths[split] = staged_path
+            writers[split] = pq.ParquetWriter(staged_path, schema)
+
+        # Pass 2: stream records and write per-split shards into private staging.
         for path in inputs:
             for record in _iter_parquet_records(path):
-                fold = int(record["fold"])
-                if fold in ESC50_TRAIN_FOLDS:
-                    split = "train"
-                elif fold in ESC50_VAL_FOLDS:
-                    split = "val"
-                else:
-                    continue
+                fold = _parse_esc50_fold(record["fold"])
+                split = "train" if fold in ESC50_TRAIN_FOLDS else "val"
                 try:
                     row, clip_id = build_esc50_row(record, categories, seed)
                 except (KeyError, TypeError, ValueError) as exc:
@@ -643,36 +708,42 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
         if overlap:
             raise SystemExit(f"audio hash overlap between folds: {len(overlap)} clips appear in both train and val")
 
-        for split in ("train", "val"):
-            os.replace(tmp_paths[split], final_paths[split])
-        succeeded = True
+        stats = {
+            split: {
+                "rows": counts[split],
+                "dropped": dict(dropped_by_split[split]),
+                "answer_distribution": dict(letter_counts[split].most_common()),
+                "categories": len(categories),
+                "path": str(final_paths[split]),
+            }
+            for split in ("train", "val")
+        }
+        manifest = {
+            "corpus": "esc50",
+            "seed": seed,
+            "folds": {"train": sorted(ESC50_TRAIN_FOLDS), "val": sorted(ESC50_VAL_FOLDS)},
+            "splits": stats,
+            "files": {
+                str(final_paths[split].relative_to(output_dir)): _sha256_file(staged_paths[split])
+                for split in ("train", "val")
+            },
+        }
+        staged_manifest = staging_dir / "manifest.json"
+        staged_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        _publish_generation(
+            [
+                (staged_paths["train"], final_paths["train"]),
+                (staged_paths["val"], final_paths["val"]),
+                (staged_manifest, output_dir / "manifest.json"),
+            ],
+            output_dir,
+        )
+        return manifest
     finally:
         for writer in writers.values():
             writer.close()
-        if not succeeded:
-            for tmp_path in tmp_paths.values():
-                if tmp_path.exists():
-                    tmp_path.unlink()
-
-    stats = {
-        split: {
-            "rows": counts[split],
-            "dropped": dict(dropped_by_split[split]),
-            "answer_distribution": dict(letter_counts[split].most_common()),
-            "categories": len(categories),
-            "path": str(final_paths[split]),
-        }
-        for split in ("train", "val")
-    }
-    manifest = {
-        "corpus": "esc50",
-        "seed": seed,
-        "folds": {"train": sorted(ESC50_TRAIN_FOLDS), "val": sorted(ESC50_VAL_FOLDS)},
-        "splits": stats,
-        "files": {str(path.relative_to(output_dir)): _sha256_file(path) for path in sorted(final_paths.values())},
-    }
-    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-    return manifest
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 # ── MMAU-mini ─────────────────────────────────────────────────────────────────
@@ -765,17 +836,18 @@ def build_mmau(inputs: Path | list[Path], output_dir: Path, *, seed: int = 42) -
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=output_dir))
     out_path = output_dir / "test-00000.parquet"
-    tmp_path = output_dir / ".test-00000.parquet.tmp"
-    writer = pq.ParquetWriter(tmp_path, schema)
+    staged_path = staging_dir / "test-00000.parquet"
+    writer: pq.ParquetWriter | None = None
 
     buffer: list[dict] = []
     row_count = 0
     dropped: Counter = Counter()
     answer_counts: Counter = Counter()
     task_counts: Counter = Counter()
-    succeeded = False
     try:
+        writer = pq.ParquetWriter(staged_path, schema)
         for input_path in input_paths:
             for record in _iter_parquet_records(input_path):
                 try:
@@ -823,12 +895,25 @@ def build_mmau(inputs: Path | list[Path], output_dir: Path, *, seed: int = 42) -
 
         if row_count == 0:
             raise SystemExit(f"no usable rows in {input_paths}; dropped: {dict(dropped)}")
-        os.replace(tmp_path, out_path)
-        succeeded = True
+
+        manifest = {
+            "corpus": "mmau",
+            "sources": [str(path) for path in input_paths],
+            "seed": seed,
+            "rows": row_count,
+            "dropped": dict(dropped),
+            "answer_distribution": dict(answer_counts.most_common()),
+            "task_distribution": dict(task_counts.most_common()),
+            "files": {out_path.name: _sha256_file(staged_path)},
+        }
+        staged_manifest = staging_dir / "manifest.json"
+        staged_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        _publish_generation([(staged_path, out_path), (staged_manifest, output_dir / "manifest.json")], output_dir)
     finally:
-        writer.close()
-        if not succeeded and tmp_path.exists():
-            tmp_path.unlink()
+        if writer is not None:
+            writer.close()
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
     if dropped:
         reason, count = dropped.most_common(1)[0]
@@ -839,17 +924,6 @@ def build_mmau(inputs: Path | list[Path], output_dir: Path, *, seed: int = 42) -
             file=sys.stderr,
         )
 
-    manifest = {
-        "corpus": "mmau",
-        "sources": [str(path) for path in input_paths],
-        "seed": seed,
-        "rows": row_count,
-        "dropped": dict(dropped),
-        "answer_distribution": dict(answer_counts.most_common()),
-        "task_distribution": dict(task_counts.most_common()),
-        "files": {out_path.name: _sha256_file(out_path)},
-    }
-    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     return manifest
 
 
