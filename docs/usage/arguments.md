@@ -67,7 +67,7 @@ train:
 | Default | `train.enable_full_determinism: true` | Logs a warning (`warn_only=True`) and runs the nondeterministic kernel |
 | Strict | `train.enable_full_determinism: true` + `VEOMNI_DETERMINISM_STRICT=1` (or `enable_full_determinism(seed, strict=True)`) | Raises or selects a deterministic kernel where one exists |
 
-Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `deterministic=` on attention calls) override environment variables. Strict mode does not narrow the SDPA backend list or eliminate atomic reductions in custom MoE/scatter kernels (`enable_batch_invariant_mode` controls batch-size invariance separately).
+Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `deterministic=` on attention calls) override environment variables. Independent of `strict`, `enable_full_determinism` narrows the SDPA backend list on CUDA (see above). It does not eliminate atomic reductions in custom MoE/scatter kernels (`enable_batch_invariant_mode` controls batch-size invariance separately).
 
 ### DPOConfig
 
