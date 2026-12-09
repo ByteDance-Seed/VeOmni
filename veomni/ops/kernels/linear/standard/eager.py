@@ -31,6 +31,19 @@ def wrapper(linear: nn.Module, x: Tensor, *, block_size: int = 128) -> Tensor:
     its unshard hook runs in ``forward``, so bypassing it hands this row a sharded
     ``DTensor`` weight. Calling the module also covers adapter-wrapped projections
     without a special case, which is why this row needs no ``resolve_projection``.
+
+    Refuses a pre-quantized projection (``weight_scale`` present) instead of
+    letting ``F.linear`` run on FP8 weights, and dispatches self-dispatched
+    ``nn.Linear`` subclasses (whose own ``forward`` invokes this handle) through
+    their ``_eager_forward`` hook to avoid recursion.
     """
     del block_size
+    if getattr(linear, "is_quantized", False) or getattr(linear, "weight_scale", None) is not None:
+        raise ValueError(
+            f"linear_implementation='eager' cannot run on pre-quantized projection "
+            f"{type(linear).__name__!r} (holds `weight_scale`). Set linear_implementation='deepinfer' "
+            "for quantized inference, or clear `weight_quantization` to dequantize weights at load."
+        )
+    if getattr(linear, "_veomni_self_dispatched", False):
+        return linear._eager_forward(x)
     return linear(x)

@@ -1359,3 +1359,45 @@ def test_the_routed_expert_row_has_the_same_activation_restriction():
     from veomni.ops.kernels.linear.standard import deepgemm as linear_deepgemm
 
     assert "activation" not in inspect.signature(linear_deepgemm.wrapper).parameters
+
+
+@_cpu
+def test_gated_mlp_deepinfer_and_non_deepinfer_fail_fast_contracts():
+    """``gated_mlp/standard/deepinfer`` requires quantized FP8 projections; other rows refuse them."""
+    from torch import nn
+
+    from veomni.ops.kernels.gated_mlp._module import QUANTIZING_IMPLS, render
+    from veomni.ops.kernels.gated_mlp.standard import deepinfer as gated_deepinfer
+
+    plain_mlp = _mlp_of(
+        nn.Linear(64, 32, bias=False, dtype=torch.bfloat16),
+        nn.Linear(64, 32, bias=False, dtype=torch.bfloat16),
+        nn.Linear(32, 64, bias=False, dtype=torch.bfloat16),
+    )
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        gated_deepinfer.wrapper(plain_mlp, x)
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        gated_deepinfer.wrapper(plain_mlp, x, dtype="fp4")
+    with pytest.raises(ValueError, match="only block_size=32"):
+        gated_deepinfer.wrapper(plain_mlp, x, block_size=128)
+
+    def _quant_linear(in_f: int, out_f: int) -> nn.Linear:
+        proj = nn.Linear(in_f, out_f, bias=False)
+        proj.weight = nn.Parameter(torch.empty(out_f, in_f, dtype=torch.float8_e4m3fn), requires_grad=False)
+        proj.weight_scale = nn.Parameter(
+            torch.empty(out_f // 32, in_f // 32, dtype=torch.float8_e8m0fnu), requires_grad=False
+        )
+        return proj
+
+    quant_mlp = _mlp_of(_quant_linear(64, 32), _quant_linear(64, 32), _quant_linear(32, 64))
+    with pytest.raises(RuntimeError, match="inference-only"):
+        gated_deepinfer.wrapper(quant_mlp, x.detach().clone().requires_grad_(True))
+    quant_mlp.down_proj.bias = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16), requires_grad=True)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        gated_deepinfer.wrapper(quant_mlp, x)
+    quant_mlp.down_proj.bias = None
+    for impl in ("eager", "liger_kernel", *sorted(QUANTIZING_IMPLS)):
+        with pytest.raises(ValueError, match="gated_mlp_implementation='deepinfer'"):
+            render(quant_mlp, impl=impl, activation="silu")

@@ -2561,3 +2561,90 @@ def test_gpt_oss_eager_refuses_weights_sharded_by_the_wrong_factor():
                 torch.randn(experts, hidden),
                 num_experts=experts,
             )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_moe_experts_deepinfer_fail_fast_contracts():
+    """``moe_experts/standard/deepinfer`` enforces FP4 weights, scales, recipe, and no-grad."""
+    from veomni.ops.kernels.moe_experts.standard import deepinfer as moe_deepinfer
+
+    hidden, intermediate, experts = 64, 64, 2
+    x = torch.randn(4, hidden, dtype=torch.bfloat16)
+    routing_weights = torch.ones(4, 1, dtype=torch.bfloat16)
+    selected_experts = torch.zeros(4, 1, dtype=torch.long)
+    unused = torch.empty(0)
+    bf16_w1 = torch.randn(experts, 2 * intermediate, hidden, dtype=torch.bfloat16)
+    bf16_w2 = torch.randn(experts, hidden, intermediate, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="`fc1_1_2_scale` and `fc2_scale`"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+        )
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            dtype="fp8",
+        )
+    with pytest.raises(ValueError, match="only block_size=32"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            block_size=128,
+        )
+    with pytest.raises(RuntimeError, match="inference-only"):
+        moe_deepinfer.wrapper(
+            x.detach().clone().requires_grad_(True),
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+        )
+    with pytest.raises(ValueError, match="merged gate/up weights"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            bf16_w1,
+            bf16_w1,
+            bf16_w2,
+            None,
+            num_experts=experts,
+        )
+    scale_1 = torch.empty(experts, 2 * intermediate, hidden // 32, dtype=torch.float8_e8m0fnu)
+    scale_2 = torch.empty(experts, hidden, intermediate // 32, dtype=torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="packed FP4"):
+        moe_deepinfer.wrapper(
+            x,
+            routing_weights,
+            selected_experts,
+            unused,
+            unused,
+            bf16_w2,
+            bf16_w1,
+            num_experts=experts,
+            fc1_1_2_scale=scale_1,
+            fc2_scale=scale_2,
+        )

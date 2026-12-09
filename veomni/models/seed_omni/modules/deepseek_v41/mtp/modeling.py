@@ -36,6 +36,8 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
+from ......ops.kernels.linear import paired_linear
+from ......utils.device import IS_CUDA_AVAILABLE
 from ......utils.tensor_utils import unflatten
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
@@ -44,9 +46,11 @@ from ....utils.conversation import ConversationItem
 from ...base.sp_shard import split_sp_sharded_tensor
 from ...module_modeling_base import PretrainedOmniModule
 from ..checkpoint_tensor_converter import quantized_storage_dtype
+from ..llm.decode import CUDAGraphSpecRunner
 from ..llm.modeling import (
     DeepseekV4RMSNorm,
     DeepseekV41Attention,
+    DeepseekV41AttentionCache,
     DeepseekV41HyperConnection,
     DeepseekV41RotaryEmbedding,
     DeepseekV41SparseMoeBlock,
@@ -54,6 +58,7 @@ from ..llm.modeling import (
     DSparkMarkovHead,
     SequenceShard,
     apply_interleaved_rope,
+    dense_sparse_attn,
     dispatch_linear,
     expand_to_streams,
     identity_pre_mix,
@@ -66,6 +71,7 @@ from ..llm.modeling import (
     require_fp32_pre_mix,
     resolve_module_op_impl,
     round_window_kv,
+    try_sm100_mega_mhc,
 )
 from ..ngram.modeling import pack_ngram_inputs
 from .configuration import DeepseekV41MtpConfig
@@ -96,6 +102,9 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         self.mlp.gate._uniform_route_image_mask = True
         self.input_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
+        if linear_quant_dtype(config) is not None:
+            self.input_layernorm.fuse_fp8_quant = True
+            self.post_attention_layernorm.fuse_fp8_quant = True
         self.attn_hc = DeepseekV41HyperConnection(config)
         self.ffn_hc = DeepseekV41HyperConnection(config)
         self.veomni_mhc_collapse = self.attn_hc.veomni_mhc_collapse
@@ -108,6 +117,8 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
                 config.hidden_size,
                 bias=False,
                 quant_dtype=linear_quant_dtype(config),
+                config=config,
+                site=f"layers.{layer_idx}.main_proj",
             )
             self.veomni_main_proj = VeomniOp(
                 "linear",
@@ -156,6 +167,26 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
                     markov_bias, _ = self.markov_head(input_ids)
         return hidden_streams, pre_mix, main_x, draft, markov_bias
 
+    def seed_window(
+        self,
+        main_x: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: DeepseekV41RotaryEmbedding,
+        cache: DeepseekV41AttentionCache,
+        *,
+        detach: bool = True,
+    ) -> None:
+        """Write the backbone token's window KV, matching ``DSparkAttention`` at any start_pos."""
+        attn = self.self_attn
+        seq_len = main_x.shape[1]
+        kv = self._window_kv(main_x, position_ids, rotary_emb)
+        if seq_len == 1 and cache.window is not None:
+            cache.append_window(kv)
+            return
+        width = min(attn.sliding_window, seq_len)
+        window = kv[:, seq_len - width : seq_len]
+        cache.window = window.detach() if detach else window
+
     def _window_kv(
         self,
         hidden_states: torch.Tensor,
@@ -171,6 +202,113 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             training=attn.training,
             op=attn.veomni_kv_round_fp8,
         )
+
+    def forward_draft(
+        self,
+        hidden_streams: torch.Tensor,
+        pre_mix: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: DeepseekV41RotaryEmbedding,
+        cache: DeepseekV41AttentionCache,
+        main_x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One DSpark block on a draft block, after the window has been seeded from ``main_x``."""
+        mega_attn = try_sm100_mega_mhc(
+            hidden_streams,
+            pre_mix,
+            self.attn_hc,
+            self.input_layernorm,
+        )
+        if mega_attn is not None:
+            residual, attn_pre, attn_post, attn_comb, attn_normed = mega_attn
+        else:
+            residual = hidden_streams
+            attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
+            collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+            attn_normed = self.input_layernorm(collapsed)
+
+        attn_out = self._draft_attention(attn_normed, position_ids, rotary_emb, cache, main_x)
+
+        mega_moe_target = self.mlp.get_sm100_mega_moe_target(attn_out)
+        mega_ffn = try_sm100_mega_mhc(
+            residual,
+            attn_pre,
+            self.ffn_hc,
+            self.post_attention_layernorm,
+            prev_sublayer_out=attn_out,
+            prev_post=attn_post,
+            prev_comb=attn_comb,
+            mega_moe_target=mega_moe_target,
+        )
+        if mega_ffn is not None:
+            residual, ffn_pre, ffn_post, ffn_comb, ffn_normed = mega_ffn
+        else:
+            hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
+            residual = hidden_streams
+            ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
+            collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+            ffn_normed = self.post_attention_layernorm(collapsed)
+
+        mlp_out, _ = self.mlp(ffn_normed, image_mask=None)
+        hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
+        return hidden_streams, ffn_pre
+
+    def _draft_attention(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: DeepseekV41RotaryEmbedding,
+        cache: DeepseekV41AttentionCache,
+        main_x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Window attention: queries from the draft tokens, KV = cached main + draft KV."""
+        attn = self.self_attn
+        if main_x.shape[1] == 1:
+            self.seed_window(main_x, position_ids[:, :1], rotary_emb, cache)
+
+        batch, block_size, _ = hidden_states.shape
+        can_inplace = not torch.is_grad_enabled()
+        draft_positions = position_ids[:, :1] + 1 + torch.arange(block_size, device=hidden_states.device)
+        cos, sin = rotary_emb(draft_positions, compressed=False)
+
+        wq_a_out, wkv_out = paired_linear(
+            hidden_states, attn.wq_a, attn.wkv, op_a=attn.veomni_wq_a, op_b=attn.veomni_wkv
+        )
+        q_residual = attn.q_norm(wq_a_out)
+        query = dispatch_linear(attn.veomni_wq_b, attn.wq_b, q_residual).unflatten(-1, (attn.n_heads, attn.head_dim))
+        query = apply_interleaved_rope(
+            query, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, op=attn.veomni_rope
+        )
+
+        kv = attn.kv_norm(wkv_out)
+        kv = apply_interleaved_rope(kv, cos, sin, inplace=can_inplace, op=attn.veomni_rope)
+        kv = round_window_kv(
+            kv,
+            training=attn.training,
+            op=attn.veomni_kv_round_fp8,
+        )
+
+        window = cache.window
+        if window is None:
+            raise RuntimeError("DSpark window cache is empty; seed it from the backbone token first")
+        window_len = window.shape[1]
+        topk_idxs = (
+            torch.cat(
+                [
+                    torch.arange(window_len, device=hidden_states.device, dtype=torch.int32),
+                    window_len + torch.arange(block_size, device=hidden_states.device, dtype=torch.int32),
+                ]
+            )
+            .view(1, 1, -1)
+            .expand(batch, block_size, -1)
+        )
+
+        output = dense_sparse_attn(query, window, attn.attn_sink, topk_idxs, attn.softmax_scale, kv_extra=kv)
+        output = apply_interleaved_rope(
+            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=attn.veomni_rope
+        )
+        grouped = dispatch_linear(attn.veomni_wo_a, attn.wo_a, output.reshape(batch, block_size, attn.n_groups, -1))
+        return dispatch_linear(attn.veomni_wo_b, attn.wo_b, grouped.flatten(2))
 
     def forward_draft_packed(
         self,
@@ -274,6 +412,27 @@ class DeepseekV41MtpBackbone(nn.Module):
             raise RuntimeError("project_main was called but this module has no DSpark stages")
         return self.mtp[0].project_main(draft_hiddens)
 
+    def seed_windows(
+        self,
+        draft_hiddens: list[torch.Tensor],
+        position_ids: torch.Tensor,
+        caches: list[DeepseekV41AttentionCache],
+    ) -> torch.Tensor | None:
+        """Write each DSpark stage's window KV from the backbone's target-layer inputs."""
+        if not self.mtp:
+            return None
+        if len(draft_hiddens) != len(self.config.dspark_target_layer_ids):
+            raise ValueError(
+                f"DSpark expected {len(self.config.dspark_target_layer_ids)} target-layer hiddens, "
+                f"got {len(draft_hiddens)}"
+            )
+        if len(caches) != len(self.mtp):
+            raise ValueError(f"DSpark cache has {len(caches)} slots but there are {len(self.mtp)} stages")
+        main_x = self.mtp[0].project_main(draft_hiddens)
+        for stage, cache in zip(self.mtp, caches):
+            stage.seed_window(main_x, position_ids, self.rotary_emb, cache)
+        return main_x
+
     def forward_train(
         self,
         inputs_embeds: torch.Tensor,
@@ -312,6 +471,30 @@ class DeepseekV41MtpBackbone(nn.Module):
                 factored_markov if stage_id == last else False,
             )
         return draft, markov_bias
+
+    def forward_spec(
+        self,
+        draft_embeds: torch.Tensor,
+        position: int,
+        caches: list[DeepseekV41AttentionCache],
+        main_x: torch.Tensor,
+    ) -> torch.Tensor:
+        """One DSpark block after a verified token, matching official ``forward_spec``."""
+        if not self.mtp:
+            raise RuntimeError("forward_spec was called but this module has no DSpark stages")
+        if draft_embeds.dim() == 2:
+            draft_embeds = draft_embeds.unsqueeze(0)
+        if main_x.dim() == 2:
+            main_x = main_x.unsqueeze(0)
+        batch = draft_embeds.shape[0]
+        position_ids = torch.full((batch, 1), position, dtype=torch.long, device=draft_embeds.device)
+        hidden_streams = expand_to_streams(draft_embeds, self.config.hc_mult)
+        pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
+        for stage, cache in zip(self.mtp, caches):
+            hidden_streams, pre_mix = stage.forward_draft(
+                hidden_streams, pre_mix, position_ids, self.rotary_emb, cache, main_x
+            )
+        return self.mtp[-1].collapse_draft(hidden_streams, pre_mix)
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -496,6 +679,10 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         super().__init__(config)
         self.config = config
         self.model = DeepseekV41MtpBackbone(config)
+        self._dspark_caches: list[DeepseekV41AttentionCache] | None = None
+        self._dspark_main: torch.Tensor | None = None
+        self._dspark_ready: bool = False
+        self._cudagraph_runner: CUDAGraphSpecRunner | None = None
         self.post_init()
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -560,6 +747,156 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             if markov_hw is not None:
                 outputs["dspark_markov_head_weight"] = markov_hw
         return outputs
+
+    def reset_local_inference_state(self) -> None:
+        return
+
+    def reset_global_inference_state(self) -> None:
+        self.reset_local_inference_state()
+        self._dspark_caches = None
+        self._dspark_main = None
+        self._dspark_ready = False
+        self._cudagraph_runner = None
+
+    def _get_cudagraph_runner(self) -> CUDAGraphSpecRunner | None:
+        if not getattr(self.config, "enable_cudagraph", False) or not IS_CUDA_AVAILABLE:
+            return None
+        runner = getattr(self, "_cudagraph_runner", None)
+        if runner is None:
+            runner = CUDAGraphSpecRunner(self.model)
+            self._cudagraph_runner = runner
+        return runner
+
+    def generate(
+        self,
+        conversation_list: list[ConversationItem] | None = None,
+        dspark_prefill_hiddens: list[torch.Tensor] | None = None,
+        dspark_prefill_positions: torch.Tensor | None = None,
+        dspark_step: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        if getattr(self, "_dspark_caches", None) is None:
+            return self._prefill(conversation_list, dspark_prefill_hiddens, dspark_prefill_positions)
+        return self._step(conversation_list, dspark_step)
+
+    def _prefill(
+        self,
+        conversation_list: list[ConversationItem],
+        dspark_prefill_hiddens: list[torch.Tensor] | None,
+        dspark_prefill_positions: torch.Tensor | None,
+    ) -> dict[str, Any]:
+        """Seed each DSpark stage's window cache from the backbone's prefill target-layer inputs."""
+        self._dspark_caches = [
+            DeepseekV41AttentionCache(compress_ratio=0, sliding_window=self.config.sliding_window)
+            for _ in range(len(self.model.mtp))
+        ]
+        self._dspark_main = None
+        if dspark_prefill_hiddens and self._dspark_caches and dspark_prefill_positions is not None:
+            self.model.seed_windows(
+                dspark_prefill_hiddens,
+                dspark_prefill_positions,
+                self._dspark_caches,
+            )
+            self._dspark_main = self.model.project_main([h[:, -1:] for h in dspark_prefill_hiddens]).detach()
+        self._dspark_ready = False
+        return {
+            "conversation_list": conversation_list,
+            "dspark_prefill_hiddens": None,
+            "dspark_prefill_positions": None,
+        }
+
+    def _step(
+        self,
+        conversation_list: list[ConversationItem],
+        dspark_step: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Update DSpark window caches and draft the next speculative block."""
+        if dspark_step is None:
+            return {
+                "conversation_list": conversation_list,
+                "dspark_step": None,
+                "dspark_hiddens": None,
+                "dspark_start_id": None,
+                "dspark_markov_embed_weight": None,
+                "dspark_markov_head_weight": None,
+                "dspark_accepted_ids": None,
+            }
+
+        draft_hiddens = dspark_step.get("draft_hiddens")
+        position = int(dspark_step["position"])
+        accepted = int(dspark_step["accepted"])
+        verified_block = bool(dspark_step["verified_block"])
+        dspark_start_id = dspark_step.get("dspark_start_id")
+        dspark_accepted_ids = dspark_step.get("dspark_accepted_ids")
+        tail = conversation_list[-1]
+
+        spec_hiddens: torch.Tensor | None = None
+        if self.model.mtp:
+            if not verified_block:
+                spec_hiddens = self._run_spec(tail, start_pos=position - 1)
+                if draft_hiddens:
+                    self._dspark_main = self.model.project_main([h[:, -1:] for h in draft_hiddens]).detach()
+                self._dspark_ready = True
+            else:
+                if draft_hiddens:
+                    if accepted > 1:
+                        pos_prefix = (
+                            position + torch.arange(accepted - 1, device=draft_hiddens[0].device, dtype=torch.long)
+                        ).unsqueeze(0)
+                        main_prefix = self.model.project_main([h[:, : accepted - 1] for h in draft_hiddens]).detach()
+                        for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
+                            for idx in range(accepted - 1):
+                                stage.seed_window(
+                                    main_prefix[:, idx : idx + 1],
+                                    pos_prefix[:, idx : idx + 1],
+                                    self.model.rotary_emb,
+                                    dspark_cache,
+                                )
+                    self._dspark_main = self.model.project_main(
+                        [h[:, accepted - 1 : accepted] for h in draft_hiddens]
+                    ).detach()
+                self._dspark_ready = True
+                spec_hiddens = self._run_spec(tail, start_pos=position + accepted - 1)
+
+        markov = None if spec_hiddens is None else self.model.mtp[-1].markov_head
+        return {
+            "conversation_list": conversation_list,
+            "dspark_step": None,
+            "dspark_hiddens": spec_hiddens,
+            "dspark_start_id": None if spec_hiddens is None else dspark_start_id,
+            "dspark_markov_embed_weight": None if markov is None else markov.embed.weight,
+            "dspark_markov_head_weight": None if markov is None else markov.head.weight,
+            "dspark_accepted_ids": dspark_accepted_ids,
+        }
+
+    def _run_spec(self, tail: ConversationItem, *, start_pos: int) -> torch.Tensor | None:
+        if (
+            not self.model.mtp
+            or not self._dspark_caches
+            or not self._dspark_ready
+            or self._dspark_main is None
+            or tail.meta.get("dspark_embeds") is None
+        ):
+            return None
+        embeds = tail.meta["dspark_embeds"]
+        if not torch.is_tensor(embeds):
+            return None
+        embeds_dev = embeds.to(self.device)
+        runner = self._get_cudagraph_runner()
+        if runner is not None and embeds_dev.is_cuda:
+            return runner.step_spec(
+                embeds_dev,
+                start_pos,
+                self._dspark_caches,
+                self._dspark_main,
+            )
+        return self.model.forward_spec(
+            embeds_dev,
+            start_pos,
+            self._dspark_caches,
+            self._dspark_main,
+        )
 
 
 __all__ = [

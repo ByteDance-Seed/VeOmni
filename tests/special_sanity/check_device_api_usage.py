@@ -88,6 +88,9 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # ``.cuda`` in fallback/util paths. Excluded wholesale, matching the ruff
     # exclude in pyproject.toml.
     "veomni/ops/kernels/gated_delta_rule/vendor/",
+    # DeepSeek-V4.1 CUDAGraph decode and DSpark speculative runners capture and
+    # replay ``torch.cuda.CUDAGraph`` on CUDA streams (no device-agnostic API).
+    "veomni/models/seed_omni/modules/deepseek_v41/llm/decode.py",
 ]
 
 # directory or file path must contain keyword "nccl"

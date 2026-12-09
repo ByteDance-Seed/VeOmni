@@ -34,8 +34,8 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_linear_registry_entries():
-    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "deepgemm"]
-    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm"]
+    assert OP_REGISTRY.list_registered("linear", "standard") == ["eager", "qat", "torchao", "deepgemm", "deepinfer"]
+    assert OP_REGISTRY.list_registered("linear", "grouped") == ["eager", "qat", "deepgemm", "deepinfer"]
     assert OP_REGISTRY.default_impl("linear", "standard", device="cpu") == "eager"
     assert OP_REGISTRY.default_impl("linear", "grouped", device="cpu") == "eager"
 
@@ -597,3 +597,71 @@ def test_the_deepgemm_rows_refuse_a_block_size_they_cannot_honor(block_size: int
     linear = torch.nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="only block_size=128"):
         linear_standard.deepgemm.wrapper(linear, torch.randn(2, 256, dtype=torch.bfloat16), block_size=block_size)
+
+
+def test_opt_in_plain_linear_subclass_is_admitted_without_inheriting_to_wrappers():
+    """Delegating BF16 subclasses (e.g. ``DeepseekV41Linear``) opt in on their own class dict."""
+    from torch import nn
+
+    from veomni.ops.kernels.linear._module import resolve_projection
+
+    class _OptInLinear(nn.Linear):
+        _veomni_plain_linear = True
+
+    class _DynamicWrapper(_OptInLinear):
+        pass
+
+    opt_in = _OptInLinear(8, 4, bias=False)
+    for impl in ("qat", "deepgemm", "torchao"):
+        w, sc = resolve_projection(impl, opt_in, torch.randn(2, 8))
+        assert sc is None and w is opt_in.weight
+
+    with pytest.raises(ValueError, match="nn.Linear subclass"):
+        resolve_projection("deepgemm", _DynamicWrapper(8, 4, bias=False), torch.randn(2, 8))
+
+
+def test_linear_deepinfer_and_non_deepinfer_fail_fast_contracts():
+    """``deepinfer`` requires pre-quantized FP8 weights; non-``deepinfer`` rows refuse them."""
+    from torch import nn
+
+    from veomni.ops.kernels.linear._module import QUANTIZING_IMPLS, resolve_projection
+    from veomni.ops.kernels.linear.grouped import deepinfer as grouped_deepinfer
+    from veomni.ops.kernels.linear.grouped import eager as grouped_eager
+    from veomni.ops.kernels.linear.standard import deepinfer as standard_deepinfer
+    from veomni.ops.kernels.linear.standard import eager as standard_eager
+
+    plain = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        standard_deepinfer.wrapper(plain, x)
+    with pytest.raises(ValueError, match="supports dtype=.* only"):
+        standard_deepinfer.wrapper(plain, x, dtype="fp4")
+    with pytest.raises(ValueError, match="only block_size=32"):
+        standard_deepinfer.wrapper(plain, x, block_size=128)
+    with pytest.raises(ValueError, match="requires a pre-quantized projection"):
+        grouped_deepinfer.wrapper(plain, x)
+
+    quant = nn.Linear(64, 32, bias=False)
+    quant.weight = nn.Parameter(torch.empty(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+    quant.weight_scale = nn.Parameter(torch.empty(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+
+    with pytest.raises(ValueError, match="n_groups"):
+        grouped_deepinfer.wrapper(quant, x)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        standard_deepinfer.wrapper(quant, x.detach().clone().requires_grad_(True))
+    quant_with_grad_bias = nn.Linear(64, 32, bias=True)
+    quant_with_grad_bias.weight = nn.Parameter(torch.empty(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+    quant_with_grad_bias.weight_scale = nn.Parameter(
+        torch.empty(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False
+    )
+    with pytest.raises(RuntimeError, match="inference-only"):
+        standard_deepinfer.wrapper(quant_with_grad_bias, x)
+
+    with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
+        standard_eager.wrapper(quant, x)
+    with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
+        grouped_eager.module_wrapper(quant, x)
+    for impl in sorted(QUANTIZING_IMPLS):
+        with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
+            resolve_projection(impl, quant, x)

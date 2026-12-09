@@ -22,18 +22,20 @@ It also owns the shared embedding and LM head used by the DSpark draft stages
 backbone's ``embed`` / ``head`` rather than carrying its own.
 """
 
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
 
+from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
-from ....utils.conversation import ConversationItem
+from ....utils.conversation import ConversationItem, maybe_merge_outputs
 from ...base.llm_packing import item_token_len
 from ...text_encoder.modeling import TextEncoder
 from ..llm.modeling import resolve_module_op_impl
@@ -43,6 +45,7 @@ from .processing import DeepseekV41TextEncoderPreprocessor
 
 
 _DSPARK_CHUNK_SIZE = 2048
+SIGNAL_TEXT_DONE = "text_done"
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -415,10 +418,175 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
     preprocessor_class = DeepseekV41TextEncoderPreprocessor
     base_model_prefix = "deepseek_v41_text_encoder"
 
+    def __init__(self, config: DeepseekV41TextEncoderConfig):
+        super().__init__(config)
+        self._dspark_queue: List[int] = []
+
     def freeze_model(self) -> None:
         """Freeze ``embed_tokens`` and ``lm_head`` together when ``config.freeze`` is set."""
         if self.config.freeze:
             self.requires_grad_(False)
 
+    def reset_global_inference_state(self) -> None:
+        super().reset_global_inference_state()
+        self._dspark_queue = []
 
-__all__ = ["DeepseekV41TextEncoder"]
+    def generate(
+        self,
+        conversation_list: Optional[List[ConversationItem]] = None,
+        generation_kwargs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        del kwargs
+        tail = conversation_list[-1]
+        if not self._prompt_encoded:
+            return self._encode_prompt(conversation_list)
+
+        if tail.type != "output":
+            raise ValueError(f"Invalid conversation tail type: {tail.type}")
+
+        outputs: Dict[str, Any] = {"conversation_list": conversation_list}
+        hidden_states = tail.value
+        if hidden_states.dim() == 2:
+            hidden_states = hidden_states.unsqueeze(0)
+        sampling = self._extract_sampling_kwargs(generation_kwargs, 1.0, 1.0, {})
+        sampled_id = tail.meta.pop("dspark_sampled_id", None)
+        if sampled_id is not None:
+            output_token_id = int(sampled_id)
+        else:
+            output_token_id = self._sample_token(hidden_states, **sampling)
+        spec_rest: List[int] = []
+        if self._dspark_queue:
+            proposed = self._dspark_queue.pop(0)
+            if proposed == output_token_id and output_token_id != self.config.eos_token_id:
+                spec_rest = list(self._dspark_queue)
+            self._dspark_queue.clear()
+        self._text_token_cache.append(output_token_id)
+        token_ids = [output_token_id, *spec_rest]
+        input_ids = torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(0)
+        inputs_embeds = self.encode(input_ids)["inputs_embeds"]
+
+        tail.value = inputs_embeds
+        if (
+            len(conversation_list) >= 2
+            and conversation_list[-2].type == "output"
+            and "input_ids" in conversation_list[-2].meta
+        ):
+            maybe_merge_outputs(conversation_list)
+        tail = conversation_list[-1]
+        tail.meta["input_ids"] = input_ids
+        if spec_rest:
+            tail.meta["dspark_spec_ids"] = torch.tensor(spec_rest, dtype=torch.long, device=self.device)
+        else:
+            tail.meta.pop("dspark_spec_ids", None)
+        self._stash_dspark_block(tail, output_token_id)
+        outputs["dspark_lm_head_weight"] = (
+            self.embed_tokens.weight if self.config.tie_word_embeddings else self.lm_head.weight
+        )
+        outputs["dspark_sampling"] = sampling
+
+        if output_token_id == self.config.eos_token_id:
+            outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
+            outputs["generated"] = self._flush_text_generated(conversation_list)
+        return outputs
+
+    def draft(
+        self,
+        conversation_list: Optional[List[ConversationItem]] = None,
+        generation_kwargs: Optional[Dict[str, Any]] = None,
+        dspark_hiddens: Optional[torch.Tensor] = None,
+        dspark_start_id: Optional[torch.Tensor] = None,
+        dspark_markov_embed_weight: Optional[torch.Tensor] = None,
+        dspark_markov_head_weight: Optional[torch.Tensor] = None,
+        dspark_accepted_ids: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Sample the DSpark block with the shared LM head plus the Markov residual."""
+        del kwargs
+        outputs: Dict[str, Any] = {"conversation_list": conversation_list}
+        if dspark_accepted_ids is not None:
+            for token_id in dspark_accepted_ids.reshape(-1).tolist():
+                token_id = int(token_id)
+                self._text_token_cache.append(token_id)
+                if token_id == self.config.eos_token_id:
+                    outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
+                    outputs["generated"] = self._flush_text_generated(conversation_list)
+                    return outputs
+        if (
+            dspark_hiddens is None
+            or dspark_start_id is None
+            or dspark_markov_embed_weight is None
+            or dspark_markov_head_weight is None
+            or self.config.dspark_block_size <= 0
+        ):
+            return outputs
+        hidden = dspark_hiddens.to(self.device)
+        if hidden.dim() == 2:
+            hidden = hidden.unsqueeze(0)
+        sampling = self._extract_sampling_kwargs(generation_kwargs, 1.0, 1.0, {})
+        token_id = int(dspark_start_id.reshape(-1)[0].item())
+        drafts: List[int] = []
+        base_logits = self._project(hidden).squeeze(0)
+        for index in range(hidden.shape[1]):
+            token = torch.tensor([token_id], dtype=torch.long, device=self.device)
+            markov_embed = F.embedding(token, dspark_markov_embed_weight)
+            logits = base_logits[index : index + 1] + F.linear(markov_embed, dspark_markov_head_weight)
+            token_id = self._sample_from_logits(logits, **sampling)
+            drafts.append(token_id)
+            if token_id == self.config.eos_token_id:
+                break
+        self._dspark_queue = drafts
+        return outputs
+
+    def _stash_dspark_block(self, tail: ConversationItem, token_id: int) -> None:
+        block_size = self.config.dspark_block_size
+        if block_size <= 0:
+            return
+        block = torch.full(
+            (1, block_size),
+            self.config.dspark_noise_token_id,
+            dtype=torch.long,
+            device=self.device,
+        )
+        block[0, 0] = token_id
+        tail.meta["dspark_input_ids"] = block
+        embeds = self.encode(block)["inputs_embeds"]
+        tail.meta["dspark_embeds"] = embeds
+        if block_size > 1:
+            noise = embeds[:, 1:2] if embeds.dim() == 3 else embeds[1:2]
+            tail.meta["dspark_noise_embed"] = noise
+        else:
+            noise = torch.tensor([[self.config.dspark_noise_token_id]], dtype=torch.long, device=self.device)
+            tail.meta["dspark_noise_embed"] = self.encode(noise)["inputs_embeds"]
+
+    @staticmethod
+    def _agree_on_token(token_id: int, device: torch.device) -> int:
+        if not dist.is_available() or not dist.is_initialized():
+            return token_id
+        agreed = torch.tensor([token_id], dtype=torch.long, device=device)
+        dist.broadcast(agreed, src=0)
+        return int(agreed.item())
+
+    def _sample_from_logits(
+        self,
+        logits: torch.Tensor,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        do_sample: bool = True,
+        **kwargs,
+    ) -> int:
+        del kwargs
+        if logits.dim() == 1:
+            logits = logits.unsqueeze(0)
+        if not do_sample:
+            return self._agree_on_token(int(logits.argmax(dim=-1).item()), logits.device)
+        if temperature != 1.0:
+            logits = logits / max(temperature, 1e-6)
+        if top_p < 1.0:
+            logits = self._top_p_filter(logits, top_p)
+        probs = F.softmax(logits, dim=-1)
+        token = torch.multinomial(probs, num_samples=1)
+        return self._agree_on_token(int(token.item()), logits.device)
+
+
+__all__ = ["DeepseekV41TextEncoder", "SIGNAL_TEXT_DONE"]

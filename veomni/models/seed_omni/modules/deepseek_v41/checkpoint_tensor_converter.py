@@ -65,9 +65,10 @@ SCALE_DTYPE = torch.float8_e8m0fnu
 #: The GEMM families that carry quantized weights. Every registered training GEMM
 #: op (``eager``, ``fused_triton``, ``liger_kernel``, ``deepgemm``, ``qat``,
 #: ``torchao``, etc.) consumes bf16 master parameters (with dynamic on-the-fly
-#: quantization for ``deepgemm``/``qat``/``torchao``), so selecting any of them
-#: on ``deepseek_v41_llm`` / ``deepseek_v41_mtp`` implies bf16 allocation and
-#: load-time dequantization.
+#: quantization for ``deepgemm``/``qat``/``torchao``), whereas ``deepinfer``
+#: executes directly on the pre-quantized FP8/FP4 checkpoint tensors. Selecting
+#: any non-``deepinfer`` GEMM op on ``deepseek_v41_llm`` / ``deepseek_v41_mtp``
+#: implies bf16 allocation and load-time dequantization.
 _GEMM_FIELDS = ("moe_implementation", "linear_implementation", "gated_mlp_implementation")
 
 
@@ -75,10 +76,14 @@ def _llm_uses_bf16_gemm_ops(config) -> bool:
     """Whether any GEMM family on ``config`` explicitly selects a bf16-parameter op."""
     if getattr(config, "model_type", None) not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
         return False
+    from .....ops import OpsSelection
     from .llm.modeling import resolve_module_op_impl
 
     for field in _GEMM_FIELDS:
-        if resolve_module_op_impl(config, field) is not None:
+        selection = resolve_module_op_impl(config, field)
+        if selection is None:
+            continue
+        if any(impl != "deepinfer" for impl in OpsSelection.from_config_value(selection).all_impls()):
             return True
     return False
 
