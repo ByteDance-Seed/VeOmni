@@ -290,6 +290,7 @@ def _publish_generation(staged_to_final: list[tuple[Path, Path]], output_dir: Pa
         fcntl.flock(lock_handle, fcntl.LOCK_EX)
         backup_dir = Path(tempfile.mkdtemp(prefix=".backup-", dir=output_dir))
         replaced: list[tuple[Path, Path | None]] = []
+        clean_backups = False
         try:
             for index, (staged_path, final_path) in enumerate(staged_to_final):
                 backup_path: Path | None = None
@@ -299,19 +300,32 @@ def _publish_generation(staged_to_final: list[tuple[Path, Path]], output_dir: Pa
                 try:
                     os.replace(staged_path, final_path)
                 except BaseException:
-                    if backup_path is not None and backup_path.exists():
-                        os.replace(backup_path, final_path)
+                    replaced.append((final_path, backup_path))
                     raise
                 replaced.append((final_path, backup_path))
+            clean_backups = True
         except BaseException:
+            restore_errors: list[tuple[Path, Exception]] = []
             for final_path, backup_path in reversed(replaced):
-                if backup_path is not None and backup_path.exists():
-                    os.replace(backup_path, final_path)
-                elif final_path.exists():
-                    final_path.unlink()
+                try:
+                    if backup_path is not None and backup_path.exists():
+                        os.replace(backup_path, final_path)
+                    elif final_path.exists():
+                        final_path.unlink()
+                except Exception as exc:
+                    restore_errors.append((final_path, exc))
+            if restore_errors:
+                failed_paths = ", ".join(f"{path} ({exc})" for path, exc in restore_errors)
+                print(
+                    f"[error] rollback incomplete; backups retained at {backup_dir}: {failed_paths}",
+                    file=sys.stderr,
+                )
+            else:
+                clean_backups = True
             raise
         finally:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            if clean_backups:
+                shutil.rmtree(backup_dir, ignore_errors=True)
             fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
 
