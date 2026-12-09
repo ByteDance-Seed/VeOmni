@@ -89,6 +89,8 @@ def _link_sources_to_github(app, docname, source):
                 fragment or "#attention-adapter-contract",
             ),
         }.get(rel_doc)
+        if rel_doc == "usage/arguments.md" and fragment == "#opsimplementationconfig":
+            moved = ("usage/ops.md", "")
         if moved:
             moved_path, moved_frag = moved
             relative_path = os.path.relpath(os.path.join(docs_root, moved_path), doc_dir).replace(os.sep, "/")
