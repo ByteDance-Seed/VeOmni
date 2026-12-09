@@ -419,7 +419,8 @@ class VeOmniRLTrainer:
         ep_mesh = None
         if getattr(ps, "device_mesh", None) is not None:
             fsdp_mesh = getattr(ps, "fsdp_mesh", None) or getattr(ps, "dp_mesh", None)
-            ep_mesh = getattr(ps, "ep_mesh", None)
+            if getattr(ps, "ep_enabled", False):
+                ep_mesh = getattr(ps, "ep_mesh", None)
         raw = (
             self.model.module
             if self.model is not None and hasattr(self.model, "module") and isinstance(self.model.module, nn.Module)
