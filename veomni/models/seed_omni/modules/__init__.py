@@ -122,7 +122,6 @@ def read_model_type(model_path: str) -> str:
 # ``convert_model`` imports ``convert_registry``, whose ``convert_checkpoint`` reads
 # ``read_hf_model_type`` back from this module.
 from . import (  # noqa: F401  E402
-    bagel,
     base,
     cosmos3,
     deepseek_v41,
@@ -134,6 +133,12 @@ from . import (  # noqa: F401  E402
     qwen3vl,
     text_encoder,
 )
+
+
+try:
+    from . import bagel  # noqa: F401  E402
+except ImportError:
+    pass
 
 
 __all__ = [
