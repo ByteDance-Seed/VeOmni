@@ -1928,8 +1928,10 @@ def build_interleave_dataset(
         for idx, source in enumerate(sources):
             dataset = build_mapping_dataset(source, namespace=namespace)
             ds = dataset._data
-            ds = ds.add_column("ds_idx", [idx] * len(ds))
-            ds = ds.add_column("source_name", [source_names[idx]] * len(ds))
+            for col, values in (("ds_idx", [idx] * len(ds)), ("source_name", [source_names[idx]] * len(ds))):
+                if col in ds.column_names:
+                    ds = ds.remove_columns(col)
+                ds = ds.add_column(col, values)
             datasets.append(ds)
         interleave_dataset = InterleavedMappingDataset(
             _interleave_multisource(datasets, weights, seed, source_names),

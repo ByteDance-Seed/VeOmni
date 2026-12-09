@@ -20,7 +20,7 @@ Each corpus is written to the standard SeedOmni conversation row layout::
     conversations  JSON bytes: [{"from": "human", ...}, {"from": "gpt", ...}]
     audios         list<binary>: native-rate audio bytes (no resampling)
     audio_sha256   string: sha256 of the stored audio bytes
-    answer_letter  string: rebalanced upper-case answer letter (A-D)
+    answer_letter  string: rebalanced upper-case answer letter
 
 Audio clips keep their **native sampling rate**: encoded containers
 (wav / flac / ogg / mp3) are validated and kept verbatim, and raw HF ``Audio``
@@ -32,8 +32,9 @@ downstream module resample to its own target rate.
 Corpora supported via ``--corpus``:
 
 * ``cota`` — Audio-Reasoner-CoTA ``choice`` parquets (``user``, ``assistant``,
-  ``audio``). Splits train/val by clip hash, deduplicates exact
-  ``(audio_sha256, question)`` pairs, rebalances options per clip while
+  ``audio``). Splits train/val by decoded clip identity (waveform + rate, so
+  container metadata differences do not leak a clip across splits), deduplicates
+  exact ``(clip_id, question)`` pairs, and rebalances options per clip while
   rewriting option references in ``reasoning_content``.
 * ``esc50`` — ESC-50 parquets (``audio``, ``category``, ``filename``, ``fold``).
   Splits on official folds 1-4 (train) vs 5 (val), sampling three distinct
@@ -41,6 +42,9 @@ Corpora supported via ``--corpus``:
 * ``mmau`` — MMAU-mini evaluation parquet (``context``, ``instruction``,
   ``choices``, ``answer``, optional ``other_attributes``). Writes one ``test``
   shard with rebalanced option positions and ``category`` / ``task`` columns.
+  ``mmau_mini`` is evaluation-only and has no dedicated training preprocessor;
+  to load it through ``process_seedomni_example`` / multisource ``data.yaml``,
+  override ``source_name`` to ``esc50_choice`` or ``esc50_choice_chat``.
 
 Usage::
 
@@ -67,8 +71,10 @@ import glob
 import hashlib
 import io
 import json
+import os
 import random
 import re
+import string
 import sys
 from collections import Counter
 from pathlib import Path
@@ -78,6 +84,7 @@ import numpy as np
 
 LETTERS_LOWER = "abcd"
 LETTERS_UPPER = "ABCD"
+BATCH_SIZE = 256
 
 # ── CoTA parsing constants ────────────────────────────────────────────────────
 
@@ -109,8 +116,8 @@ ESC50_QUESTION = "Which of the following sound events is present in this audio c
 ESC50_TRAIN_FOLDS = frozenset({1, 2, 3, 4})
 ESC50_VAL_FOLDS = frozenset({5})
 
-MMAU_CHOICE_RE = re.compile(r"^\(([A-Da-d])\)\s*")
-MMAU_ANSWER_RE = re.compile(r"^\s*\(?([A-Da-d])\)?[\s.,;:]*$")
+MMAU_CHOICE_RE = re.compile(r"^\(([A-Za-z])\)\s*")
+MMAU_ANSWER_RE = re.compile(r"^\s*\(?([A-Za-z])\)?[\s.,;:]*$")
 
 
 # ── Shared audio & IO helpers ─────────────────────────────────────────────────
@@ -119,6 +126,26 @@ MMAU_ANSWER_RE = re.compile(r"^\s*\(?([A-Da-d])\)?[\s.,;:]*$")
 def drop_key(exc: Exception) -> str:
     """Short drop reason prefix for manifest counters."""
     return str(exc).split(":", 1)[0]
+
+
+def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
+    """Stream-hash a file without loading it into memory."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _validate_rate(rate) -> int:
+    if rate is None:
+        raise ValueError("audio declares no sampling_rate")
+    if isinstance(rate, bool) or not isinstance(rate, (int, np.integer)):
+        raise ValueError(f"invalid sampling_rate: {rate!r}")
+    rate_int = int(rate)
+    if rate_int <= 0:
+        raise ValueError(f"invalid sampling_rate: {rate_int}")
+    return rate_int
 
 
 def _to_mono_float32(samples) -> np.ndarray:
@@ -137,7 +164,16 @@ def _to_mono_float32(samples) -> np.ndarray:
     return array.mean(axis=axis, dtype=np.float32)
 
 
-def _validate_encoded_bytes(blob: bytes | bytearray) -> bytes:
+def _waveform_identity(mono: np.ndarray, rate: int) -> str:
+    """Canonical clip identity derived from decoded mono samples and native rate."""
+    arr = np.ascontiguousarray(mono, dtype="<f4")
+    hasher = hashlib.sha256()
+    hasher.update(f"{rate}:{arr.size}:".encode())
+    hasher.update(arr.tobytes())
+    return hasher.hexdigest()
+
+
+def _validate_encoded_bytes(blob: bytes | bytearray) -> tuple[bytes, str]:
     """Verify encoded audio container bytes decode to non-empty samples; keep original bytes."""
     import soundfile
 
@@ -146,54 +182,56 @@ def _validate_encoded_bytes(blob: bytes | bytearray) -> bytes:
         samples, rate = soundfile.read(io.BytesIO(raw), dtype="float32", always_2d=False)
     except RuntimeError as exc:
         raise ValueError(f"undecodable audio: {type(exc).__name__}") from exc
-    if int(rate) <= 0:
-        raise ValueError(f"invalid sampling_rate: {rate}")
-    _to_mono_float32(samples)
-    return raw
+    rate_int = _validate_rate(rate)
+    mono = _to_mono_float32(samples)
+    return raw, _waveform_identity(mono, rate_int)
 
 
-def _encode_native_wav(samples, rate: int) -> bytes:
+def _encode_native_wav(samples, rate) -> tuple[bytes, str]:
     """Wrap float samples as PCM_16 WAV at their native ``rate`` (no resampling)."""
     import soundfile
 
-    rate_int = int(rate)
-    if rate_int <= 0:
-        raise ValueError(f"invalid sampling_rate: {rate}")
+    rate_int = _validate_rate(rate)
     mono = _to_mono_float32(samples)
     buffer = io.BytesIO()
     soundfile.write(buffer, mono, rate_int, format="WAV", subtype="PCM_16")
-    return buffer.getvalue()
+    return buffer.getvalue(), _waveform_identity(mono, rate_int)
 
 
-def extract_clip_bytes(value, declared_rate: int | None = None) -> bytes:
-    """Return validated native-rate audio bytes from a parquet audio column.
+def extract_clip(value, declared_rate: int | None = None) -> tuple[bytes, str]:
+    """Return ``(audio_bytes, clip_identity_sha256)`` from a parquet audio column.
 
     Encoded containers (``{"bytes": ...}`` or raw ``bytes``) are validated and
     preserved verbatim at their native rate and container format. Raw float
     waveforms (``{"array": [...], "sampling_rate": N}`` or list/ndarray with
     ``declared_rate``) are wrapped as WAV at their declared ``sampling_rate``.
+    The returned clip identity hashes decoded mono samples + rate, so two
+    containers of the same clip differing only in metadata chunks group together.
     """
     if isinstance(value, dict):
         if value.get("bytes") is not None:
             return _validate_encoded_bytes(value["bytes"])
         if value.get("array") is not None:
-            rate = value.get("sampling_rate") or declared_rate
-            if not rate:
-                raise ValueError("audio declares no sampling_rate")
-            return _encode_native_wav(value["array"], int(rate))
+            rate = value.get("sampling_rate")
+            if rate is None:
+                rate = declared_rate
+            return _encode_native_wav(value["array"], rate)
         raise ValueError(f"unsupported audio column keys: {sorted(value)}")
     if isinstance(value, (bytes, bytearray)):
         return _validate_encoded_bytes(value)
     if isinstance(value, (list, tuple, np.ndarray)):
-        if not declared_rate:
-            raise ValueError("audio declares no sampling_rate")
-        return _encode_native_wav(value, int(declared_rate))
+        return _encode_native_wav(value, declared_rate)
     raise ValueError(f"unsupported audio column type: {type(value).__name__}")
 
 
-def clip_bytes(record: dict, column: str) -> bytes:
-    """Extract validated native-rate audio bytes from ``record[column]``."""
-    return extract_clip_bytes(record[column], record.get("sampling_rate"))
+def extract_clip_bytes(value, declared_rate: int | None = None) -> bytes:
+    """Return validated native-rate audio bytes from a parquet audio column."""
+    return extract_clip(value, declared_rate)[0]
+
+
+def clip_with_identity(record: dict, column: str) -> tuple[bytes, str]:
+    """Extract ``(audio_bytes, clip_identity_sha256)`` from ``record[column]``."""
+    return extract_clip(record[column], record.get("sampling_rate"))
 
 
 def expand_inputs(patterns: list[str]) -> list[Path]:
@@ -211,11 +249,28 @@ def _as_str(value) -> str | None:
     return None if value is None else str(value)
 
 
+def _iter_parquet_records(path: Path, columns: list[str] | None = None, batch_size: int = BATCH_SIZE):
+    """Yield row dicts from ``path`` one bounded Arrow batch at a time."""
+    import pyarrow.parquet as pq
+
+    parquet_file = pq.ParquetFile(path)
+    for batch in parquet_file.iter_batches(batch_size=batch_size, columns=columns):
+        yield from batch.to_pylist()
+
+
+def _flush_batch(writer, buffer: list[dict], schema) -> None:
+    import pyarrow as pa
+
+    if buffer:
+        writer.write_table(pa.Table.from_pylist(buffer, schema=schema))
+        buffer.clear()
+
+
 # ── CoTA ──────────────────────────────────────────────────────────────────────
 
 
 def _is_option_reference(letter: str, terminated: bool) -> bool:
-    """Upper-case letters or punctuated/end-of-text lower-case letters name an option."""
+    """Upper-case letters or punctuated/end-of-line lower-case letters name an option."""
     return letter.isupper() or terminated
 
 
@@ -256,6 +311,11 @@ def _inside_response(tail: str) -> str | None:
 
 def parse_cota_row(user: str, assistant: str) -> dict:
     """Split one CoTA row into preamble, options, reasoning, and answer letter."""
+    if not isinstance(user, str):
+        raise ValueError(f"invalid user column: expected str, got {type(user).__name__}")
+    if not isinstance(assistant, str):
+        raise ValueError(f"invalid assistant column: expected str, got {type(assistant).__name__}")
+
     question = user.replace("<audio>", "").strip()
     matches = list(OPTION_SPLIT_RE.finditer(question))
     labels = [match.group(1).lower() for match in matches]
@@ -299,7 +359,11 @@ def remap_cota_options(parsed: dict, seed: int, audio_sha: str) -> dict:
         letter = match.group("verdict_letter")
         if letter is not None:
             following = match.string[match.end("verdict_letter") : match.end("verdict_letter") + 1]
-            if not _is_option_reference(letter, terminated=following in ("", *VERDICT_TERMINATORS)):
+            # Treat end-of-text, section-boundary newlines, and punctuation as
+            # terminators so lowercase verdicts at the end of a reasoning section
+            # follow the permutation while same-line prose ("the answer is a dog")
+            # stays untouched.
+            if not _is_option_reference(letter, terminated=following in ("", "\n", *VERDICT_TERMINATORS)):
                 return match.group(0)
             return match.group("verdict") + remap(letter)
 
@@ -321,57 +385,19 @@ def remap_cota_options(parsed: dict, seed: int, audio_sha: str) -> dict:
     }
 
 
-def split_of(audio_sha: str, seed: int, val_ratio: float) -> str:
-    """Assign ``"val"`` or ``"train"`` deterministically from a clip hash."""
-    digest = hashlib.sha256(f"{seed}:{audio_sha}".encode()).hexdigest()
+def split_of(clip_id: str, seed: int, val_ratio: float) -> str:
+    """Assign ``"val"`` or ``"train"`` deterministically from a clip identity."""
+    digest = hashlib.sha256(f"{seed}:{clip_id}".encode()).hexdigest()
     return "val" if int(digest[:8], 16) / 0xFFFFFFFF < val_ratio else "train"
 
 
 def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_ratio: float = 0.2) -> dict:
-    """Write CoTA ``train`` / ``val`` shards plus ``manifest.json``."""
+    """Stream CoTA parquets into ``train`` / ``val`` shards plus ``manifest.json``."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     if not 0.0 < val_ratio < 1.0:
         raise SystemExit(f"--val_ratio must be in (0, 1), got {val_ratio}")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for part in ("train", "val"):
-        (output_dir / part).mkdir(exist_ok=True)
-
-    rows: dict[str, list[dict]] = {"train": [], "val": []}
-    dropped: Counter = Counter()
-    seen: set[tuple[str, str]] = set()
-    for path in inputs:
-        for record in pq.read_table(path).to_pylist():
-            try:
-                parsed = parse_cota_row(record["user"], record["assistant"])
-                audio = clip_bytes(record, "audio")
-            except (KeyError, TypeError, ValueError) as exc:
-                dropped[drop_key(exc)] += 1
-                continue
-
-            sha = hashlib.sha256(audio).hexdigest()
-            key = (sha, parsed["preamble"] + str(parsed["options"]))
-            if key in seen:
-                dropped["duplicate audio_sha256 + question"] += 1
-                continue
-            seen.add(key)
-
-            remapped = remap_cota_options(parsed, seed, sha)
-            conversations = [
-                {"from": "human", "value": remapped["question"]},
-                {"from": "gpt", "value": remapped["letter"], "reasoning_content": remapped["reasoning"]},
-            ]
-            rows[split_of(sha, seed, val_ratio)].append(
-                {
-                    "conversations": json.dumps(conversations, ensure_ascii=False).encode("utf-8"),
-                    "audios": [audio],
-                    "audio_sha256": sha,
-                    "answer_letter": remapped["letter"],
-                    "source_name": "cota_choice",
-                }
-            )
 
     schema = pa.schema(
         [
@@ -382,30 +408,96 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
             ("source_name", pa.string()),
         ]
     )
-    for part, part_rows in rows.items():
-        if not part_rows:
-            raise SystemExit(f"no rows for split {part!r}; lower --val_ratio or pass more inputs")
-        pq.write_table(pa.Table.from_pylist(part_rows, schema=schema), output_dir / part / f"{part}-00000.parquet")
 
-    shas = {part: {row["audio_sha256"] for row in part_rows} for part, part_rows in rows.items()}
-    overlap = shas["train"] & shas["val"]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_paths: dict[str, Path] = {}
+    final_paths: dict[str, Path] = {}
+    writers: dict[str, pq.ParquetWriter] = {}
+    buffers: dict[str, list[dict]] = {"train": [], "val": []}
+    counts: dict[str, int] = {"train": 0, "val": 0}
+    letter_counts: dict[str, Counter] = {"train": Counter(), "val": Counter()}
+    clip_ids_by_split: dict[str, set[str]] = {"train": set(), "val": set()}
+    dropped: Counter = Counter()
+    seen: set[tuple[str, str]] = set()
 
+    for part in ("train", "val"):
+        part_dir = output_dir / part
+        part_dir.mkdir(exist_ok=True)
+        final_paths[part] = part_dir / f"{part}-00000.parquet"
+        tmp_paths[part] = part_dir / f".{part}-00000.parquet.tmp"
+        writers[part] = pq.ParquetWriter(tmp_paths[part], schema)
+
+    succeeded = False
+    try:
+        for path in inputs:
+            for record in _iter_parquet_records(path):
+                try:
+                    parsed = parse_cota_row(record["user"], record["assistant"])
+                    audio, clip_id = clip_with_identity(record, "audio")
+                except (KeyError, TypeError, ValueError) as exc:
+                    dropped[drop_key(exc)] += 1
+                    continue
+
+                sha = hashlib.sha256(audio).hexdigest()
+                key = (clip_id, parsed["preamble"] + str(parsed["options"]))
+                if key in seen:
+                    dropped["duplicate clip + question"] += 1
+                    continue
+                seen.add(key)
+
+                remapped = remap_cota_options(parsed, seed, clip_id)
+                conversations = [
+                    {"from": "human", "value": remapped["question"]},
+                    {"from": "gpt", "value": remapped["letter"], "reasoning_content": remapped["reasoning"]},
+                ]
+                part = split_of(clip_id, seed, val_ratio)
+                buffers[part].append(
+                    {
+                        "conversations": json.dumps(conversations, ensure_ascii=False).encode("utf-8"),
+                        "audios": [audio],
+                        "audio_sha256": sha,
+                        "answer_letter": remapped["letter"],
+                        "source_name": "cota_choice",
+                    }
+                )
+                counts[part] += 1
+                letter_counts[part][remapped["letter"]] += 1
+                clip_ids_by_split[part].add(clip_id)
+                if len(buffers[part]) >= BATCH_SIZE:
+                    _flush_batch(writers[part], buffers[part], schema)
+
+        for part in ("train", "val"):
+            _flush_batch(writers[part], buffers[part], schema)
+            writers[part].close()
+
+        # Validate both splits before moving either staged shard into place so an
+        # empty split never leaves an existing output directory half-replaced.
+        for part in ("train", "val"):
+            if counts[part] == 0:
+                raise SystemExit(f"no rows for split {part!r}; lower --val_ratio or pass more inputs")
+
+        for part in ("train", "val"):
+            os.replace(tmp_paths[part], final_paths[part])
+        succeeded = True
+    finally:
+        for writer in writers.values():
+            writer.close()
+        if not succeeded:
+            for tmp_path in tmp_paths.values():
+                if tmp_path.exists():
+                    tmp_path.unlink()
+
+    overlap = clip_ids_by_split["train"] & clip_ids_by_split["val"]
     manifest = {
         "corpus": "cota",
         "sources": [str(path) for path in inputs],
         "seed": seed,
         "val_ratio": val_ratio,
-        "counts": {part: len(part_rows) for part, part_rows in rows.items()},
+        "counts": counts,
         "dropped": dict(dropped),
         "audio_sha256_overlap": len(overlap),
-        "files": {
-            str(path.relative_to(output_dir)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in sorted(output_dir.rglob("*.parquet"))
-        },
-        "letter_distribution": {
-            part: dict(Counter(row["answer_letter"] for row in part_rows).most_common())
-            for part, part_rows in rows.items()
-        },
+        "files": {str(path.relative_to(output_dir)): _sha256_file(path) for path in sorted(final_paths.values())},
+        "letter_distribution": {part: dict(letter_counts[part].most_common()) for part in ("train", "val")},
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     return manifest
@@ -414,8 +506,8 @@ def build_cota(inputs: list[Path], output_dir: Path, *, seed: int = 42, val_rati
 # ── ESC-50 ────────────────────────────────────────────────────────────────────
 
 
-def build_esc50_row(record: dict, categories: list[str], seed: int) -> dict:
-    """Build one ESC-50 four-way MCQ row with three distinct distractor categories."""
+def build_esc50_row(record: dict, categories: list[str], seed: int) -> tuple[dict, str]:
+    """Build one ESC-50 four-way MCQ row and return ``(row_dict, clip_identity)``."""
     true = str(record["category"])
     name = str(record["filename"])
     if true not in categories:
@@ -435,8 +527,8 @@ def build_esc50_row(record: dict, categories: list[str], seed: int) -> dict:
         + "\n".join(f"({LETTERS_UPPER[position]}) {choices[index]}" for position, index in enumerate(order))
     )
 
-    audio = clip_bytes(record, "audio")
-    return {
+    audio, clip_id = clip_with_identity(record, "audio")
+    row = {
         "conversations": json.dumps(
             [{"from": "human", "value": question}, {"from": "gpt", "value": letter}], ensure_ascii=False
         ).encode("utf-8"),
@@ -446,6 +538,7 @@ def build_esc50_row(record: dict, categories: list[str], seed: int) -> dict:
         "source_name": "esc50_choice",
         "category": true,
     }
+    return row, clip_id
 
 
 def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict:
@@ -453,25 +546,31 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    records = []
+    # Pass 1: inspect schema and collect categories + folds without loading audio blobs.
+    category_set: set[str] = set()
+    folds_present: Counter = Counter()
+    total_rows = 0
     for path in inputs:
-        table = pq.read_table(path)
-        missing = [column for column in ("audio", "category", "filename", "fold") if column not in table.column_names]
+        pf = pq.ParquetFile(path)
+        col_names = pf.schema_arrow.names
+        missing = [column for column in ("audio", "category", "filename", "fold") if column not in col_names]
         if missing:
             raise SystemExit(f"{path}: missing column(s) {missing}; ESC-50 shards carry audio/category/filename/fold")
-        records.extend(table.to_pylist())
-    if not records:
+        for record in _iter_parquet_records(path, columns=["category", "fold"]):
+            total_rows += 1
+            category_set.add(str(record["category"]))
+            try:
+                folds_present[int(record["fold"])] += 1
+            except (TypeError, ValueError) as exc:
+                raise SystemExit(f"the fold column is not an integer: {exc}") from exc
+    if total_rows == 0:
         raise SystemExit("no rows in the given inputs")
 
-    categories = sorted({str(record["category"]) for record in records})
+    categories = sorted(category_set)
     if len(categories) < 4:
         raise SystemExit(
             f"ESC-50 needs at least four distinct categories to build a four-way question, got {len(categories)}"
         )
-    try:
-        folds_present = Counter(int(record["fold"]) for record in records)
-    except (TypeError, ValueError) as exc:
-        raise SystemExit(f"the fold column is not an integer: {exc}") from exc
     if not folds_present.keys() & ESC50_TRAIN_FOLDS or not folds_present.keys() & ESC50_VAL_FOLDS:
         raise SystemExit(f"the fold column holds {sorted(folds_present)}; ESC-50 folds run 1-5")
 
@@ -487,52 +586,87 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    rows_by_split: dict[str, list[dict]] = {}
-    dropped_by_split: dict[str, Counter] = {}
-    stats: dict[str, dict] = {}
-    for split, folds in (("train", ESC50_TRAIN_FOLDS), ("val", ESC50_VAL_FOLDS)):
-        rows: list[dict] = []
-        dropped: Counter = Counter()
-        for record in records:
-            if int(record["fold"]) not in folds:
-                continue
-            try:
-                rows.append(build_esc50_row(record, categories, seed))
-            except (KeyError, TypeError, ValueError) as exc:
-                dropped[drop_key(exc)] += 1
-        if not rows:
-            raise SystemExit(f"no rows for split {split!r}; does the input carry fold column values {sorted(folds)}?")
-        rows_by_split[split] = rows
-        dropped_by_split[split] = dropped
+    tmp_paths: dict[str, Path] = {}
+    final_paths: dict[str, Path] = {}
+    writers: dict[str, pq.ParquetWriter] = {}
+    buffers: dict[str, list[dict]] = {"train": [], "val": []}
+    counts: dict[str, int] = {"train": 0, "val": 0}
+    dropped_by_split: dict[str, Counter] = {"train": Counter(), "val": Counter()}
+    letter_counts: dict[str, Counter] = {"train": Counter(), "val": Counter()}
+    clip_ids_by_split: dict[str, set[str]] = {"train": set(), "val": set()}
 
-    overlap = {row["audio_sha256"] for row in rows_by_split["train"]} & {
-        row["audio_sha256"] for row in rows_by_split["val"]
-    }
-    if overlap:
-        raise SystemExit(f"audio hash overlap between folds: {len(overlap)} clips appear in both train and val")
-
-    for split, rows in rows_by_split.items():
+    for split in ("train", "val"):
         split_dir = output_dir / split
         split_dir.mkdir(parents=True, exist_ok=True)
-        out_path = split_dir / f"{split}-00000.parquet"
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), out_path)
-        stats[split] = {
-            "rows": len(rows),
-            "dropped": dict(dropped_by_split[split]),
-            "answer_distribution": dict(Counter(row["answer_letter"] for row in rows).most_common()),
-            "categories": len(categories),
-            "path": str(out_path),
-        }
+        final_paths[split] = split_dir / f"{split}-00000.parquet"
+        tmp_paths[split] = split_dir / f".{split}-00000.parquet.tmp"
+        writers[split] = pq.ParquetWriter(tmp_paths[split], schema)
 
+    succeeded = False
+    try:
+        # Pass 2: stream records and write per-split shards atomically.
+        for path in inputs:
+            for record in _iter_parquet_records(path):
+                fold = int(record["fold"])
+                if fold in ESC50_TRAIN_FOLDS:
+                    split = "train"
+                elif fold in ESC50_VAL_FOLDS:
+                    split = "val"
+                else:
+                    continue
+                try:
+                    row, clip_id = build_esc50_row(record, categories, seed)
+                except (KeyError, TypeError, ValueError) as exc:
+                    dropped_by_split[split][drop_key(exc)] += 1
+                    continue
+                buffers[split].append(row)
+                counts[split] += 1
+                letter_counts[split][row["answer_letter"]] += 1
+                clip_ids_by_split[split].add(clip_id)
+                if len(buffers[split]) >= BATCH_SIZE:
+                    _flush_batch(writers[split], buffers[split], schema)
+
+        for split in ("train", "val"):
+            _flush_batch(writers[split], buffers[split], schema)
+            writers[split].close()
+
+        for split, folds in (("train", ESC50_TRAIN_FOLDS), ("val", ESC50_VAL_FOLDS)):
+            if counts[split] == 0:
+                raise SystemExit(
+                    f"no rows for split {split!r}; does the input carry fold column values {sorted(folds)}?"
+                )
+
+        overlap = clip_ids_by_split["train"] & clip_ids_by_split["val"]
+        if overlap:
+            raise SystemExit(f"audio hash overlap between folds: {len(overlap)} clips appear in both train and val")
+
+        for split in ("train", "val"):
+            os.replace(tmp_paths[split], final_paths[split])
+        succeeded = True
+    finally:
+        for writer in writers.values():
+            writer.close()
+        if not succeeded:
+            for tmp_path in tmp_paths.values():
+                if tmp_path.exists():
+                    tmp_path.unlink()
+
+    stats = {
+        split: {
+            "rows": counts[split],
+            "dropped": dict(dropped_by_split[split]),
+            "answer_distribution": dict(letter_counts[split].most_common()),
+            "categories": len(categories),
+            "path": str(final_paths[split]),
+        }
+        for split in ("train", "val")
+    }
     manifest = {
         "corpus": "esc50",
         "seed": seed,
         "folds": {"train": sorted(ESC50_TRAIN_FOLDS), "val": sorted(ESC50_VAL_FOLDS)},
         "splits": stats,
-        "files": {
-            str(path.relative_to(output_dir)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in sorted(output_dir.rglob("*.parquet"))
-        },
+        "files": {str(path.relative_to(output_dir)): _sha256_file(path) for path in sorted(final_paths.values())},
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     return manifest
@@ -541,91 +675,80 @@ def build_esc50(inputs: list[Path], output_dir: Path, *, seed: int = 42) -> dict
 # ── MMAU-mini ─────────────────────────────────────────────────────────────────
 
 
-def parse_mmau_row(row: dict, seed: int, audio_sha: str) -> dict:
-    """Parse one MMAU-mini row and shuffle its four options reproducibly."""
-    choices = [str(choice) for choice in row["choices"]]
-    if len(choices) != len(LETTERS_UPPER):
-        raise ValueError(f"expected four choices: got {len(choices)}")
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split()).lower()
 
-    by_letter = {}
+
+def parse_mmau_row(row: dict, seed: int, audio_sha: str) -> dict:
+    """Parse one MMAU-mini row (supporting 2..26 labeled choices) and shuffle options."""
+    if not isinstance(row.get("instruction"), str):
+        raise ValueError(f"invalid instruction column: expected str, got {type(row.get('instruction')).__name__}")
+    raw_choices = row.get("choices")
+    if not isinstance(raw_choices, (list, tuple)):
+        raise ValueError(f"invalid choices column: expected list, got {type(raw_choices).__name__}")
+
+    choices = [str(choice) for choice in raw_choices]
+    n_choices = len(choices)
+    if n_choices < 2 or n_choices > len(string.ascii_uppercase):
+        raise ValueError(f"expected between 2 and 26 choices: got {n_choices}")
+    expected_labels = list(string.ascii_uppercase[:n_choices])
+
+    by_letter: dict[str, str] = {}
+    full_choice_to_letter: dict[str, str] = {}
     for choice in choices:
         match = MMAU_CHOICE_RE.match(choice)
         if match is None:
-            raise ValueError(f"choice is missing its (A)-(D) prefix: {choice!r}")
-        by_letter[match.group(1).upper()] = MMAU_CHOICE_RE.sub("", choice).strip()
-    if sorted(by_letter) != list(LETTERS_UPPER):
-        raise ValueError(f"expected (A)-(D) prefixes: got {sorted(by_letter)}")
-    texts = [by_letter[letter] for letter in LETTERS_UPPER]
+            raise ValueError(f"choice is missing its (A)-({expected_labels[-1]}) prefix: {choice!r}")
+        label = match.group(1).upper()
+        if label in by_letter:
+            raise ValueError(f"duplicate choice prefix: {label!r}")
+        text = MMAU_CHOICE_RE.sub("", choice).strip()
+        by_letter[label] = text
+        full_choice_to_letter[_norm_ws(choice)] = label
+    if sorted(by_letter) != expected_labels:
+        raise ValueError(f"expected (A)-({expected_labels[-1]}) prefixes: got {sorted(by_letter)}")
+    texts = [by_letter[label] for label in expected_labels]
 
-    answer = str(row["answer"]).strip()
-    match = MMAU_ANSWER_RE.search(answer)
-    if match is None or match.group(1).upper() not in LETTERS_UPPER:
+    raw_answer = row.get("answer")
+    if not isinstance(raw_answer, str) or not raw_answer.strip():
+        raise ValueError(f"unparseable answer: {raw_answer!r}")
+    answer = raw_answer.strip()
+
+    # 1. Exact match against a full labeled choice such as "(A) Man" (how the
+    #    published MMAU-mini parquet stores answers).
+    answer_label = full_choice_to_letter.get(_norm_ws(answer))
+    if answer_label is None:
+        # 2. Labeled choice with minor whitespace/case differences: "(A) man".
+        labeled_match = MMAU_CHOICE_RE.match(answer)
+        if labeled_match is not None:
+            candidate = labeled_match.group(1).upper()
+            remainder = MMAU_CHOICE_RE.sub("", answer).strip()
+            if candidate in by_letter and _norm_ws(remainder) == _norm_ws(by_letter[candidate]):
+                answer_label = candidate
+    if answer_label is None:
+        # 3. Bare or parenthesised letter: "(A)", "A", "A.", "d)".
+        letter_match = MMAU_ANSWER_RE.search(answer)
+        if letter_match is not None and letter_match.group(1).upper() in by_letter:
+            answer_label = letter_match.group(1).upper()
+    if answer_label is None:
         raise ValueError(f"unparseable answer: {answer!r}")
-    answer_index = LETTERS_UPPER.index(match.group(1).upper())
 
-    order = random.Random(f"{seed}:{audio_sha}").sample(range(len(LETTERS_UPPER)), len(LETTERS_UPPER))
+    answer_index = expected_labels.index(answer_label)
+    order = random.Random(f"{seed}:{audio_sha}").sample(range(n_choices), n_choices)
     question = (
-        str(row["instruction"]).strip()
+        row["instruction"].strip()
         + "\n"
-        + "\n".join(f"({LETTERS_UPPER[position]}) {texts[index]}" for position, index in enumerate(order))
+        + "\n".join(f"({expected_labels[position]}) {texts[index]}" for position, index in enumerate(order))
     )
-    return {"question": question, "letter": LETTERS_UPPER[order.index(answer_index)]}
+    return {"question": question, "letter": expected_labels[order.index(answer_index)]}
 
 
 def build_mmau(inputs: Path | list[Path], output_dir: Path, *, seed: int = 42) -> dict:
-    """Write MMAU-mini ``test`` shard plus ``manifest.json``."""
+    """Stream MMAU-mini parquet(s) into one ``test`` shard plus ``manifest.json``."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     input_paths = [inputs] if isinstance(inputs, Path) else list(inputs)
-    rows = []
-    dropped: Counter = Counter()
-    for input_path in input_paths:
-        for record in pq.read_table(input_path).to_pylist():
-            try:
-                audio = clip_bytes(record, "context")
-                sha = hashlib.sha256(audio).hexdigest()
-                parsed = parse_mmau_row(record, seed, sha)
-            except (KeyError, TypeError, ValueError) as exc:
-                dropped[drop_key(exc)] += 1
-                continue
-
-            attributes = record.get("other_attributes")
-            if isinstance(attributes, (str, bytes, bytearray)):
-                try:
-                    attributes = json.loads(attributes)
-                except (TypeError, ValueError):
-                    attributes = {}
-            if not isinstance(attributes, dict):
-                attributes = {}
-            rows.append(
-                {
-                    "conversations": json.dumps(
-                        [
-                            {"from": "human", "value": parsed["question"]},
-                            {"from": "gpt", "value": parsed["letter"]},
-                        ],
-                        ensure_ascii=False,
-                    ).encode("utf-8"),
-                    "audios": [audio],
-                    "audio_sha256": sha,
-                    "answer_letter": parsed["letter"],
-                    "source_name": "mmau_mini",
-                    "category": _as_str(attributes.get("category")),
-                    "task": _as_str(attributes.get("task")),
-                }
-            )
-    if not rows:
-        raise SystemExit(f"no usable rows in {input_paths}; dropped: {dict(dropped)}")
-    if dropped:
-        reason, count = dropped.most_common(1)[0]
-        print(
-            f"warning: dropped {sum(dropped.values())} row(s), kept {len(rows)}; "
-            f"most common reason {reason!r} ({count}). Check the input's columns against "
-            f"this script's docstring.",
-            file=sys.stderr,
-        )
-
     schema = pa.schema(
         [
             ("conversations", pa.binary()),
@@ -637,19 +760,91 @@ def build_mmau(inputs: Path | list[Path], output_dir: Path, *, seed: int = 42) -
             ("task", pa.string()),
         ]
     )
+
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / "test-00000.parquet"
-    pq.write_table(pa.Table.from_pylist(rows, schema=schema), out_path)
+    tmp_path = output_dir / ".test-00000.parquet.tmp"
+    writer = pq.ParquetWriter(tmp_path, schema)
+
+    buffer: list[dict] = []
+    row_count = 0
+    dropped: Counter = Counter()
+    answer_counts: Counter = Counter()
+    task_counts: Counter = Counter()
+    succeeded = False
+    try:
+        for input_path in input_paths:
+            for record in _iter_parquet_records(input_path):
+                try:
+                    audio, clip_id = clip_with_identity(record, "context")
+                    sha = hashlib.sha256(audio).hexdigest()
+                    parsed = parse_mmau_row(record, seed, clip_id)
+                except (KeyError, TypeError, ValueError) as exc:
+                    dropped[drop_key(exc)] += 1
+                    continue
+
+                attributes = record.get("other_attributes")
+                if isinstance(attributes, (str, bytes, bytearray)):
+                    try:
+                        attributes = json.loads(attributes)
+                    except (TypeError, ValueError):
+                        attributes = {}
+                if not isinstance(attributes, dict):
+                    attributes = {}
+                task_val = _as_str(attributes.get("task"))
+                buffer.append(
+                    {
+                        "conversations": json.dumps(
+                            [
+                                {"from": "human", "value": parsed["question"]},
+                                {"from": "gpt", "value": parsed["letter"]},
+                            ],
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
+                        "audios": [audio],
+                        "audio_sha256": sha,
+                        "answer_letter": parsed["letter"],
+                        "source_name": "mmau_mini",
+                        "category": _as_str(attributes.get("category")),
+                        "task": task_val,
+                    }
+                )
+                row_count += 1
+                answer_counts[parsed["letter"]] += 1
+                task_counts[task_val] += 1
+                if len(buffer) >= BATCH_SIZE:
+                    _flush_batch(writer, buffer, schema)
+
+        _flush_batch(writer, buffer, schema)
+        writer.close()
+
+        if row_count == 0:
+            raise SystemExit(f"no usable rows in {input_paths}; dropped: {dict(dropped)}")
+        os.replace(tmp_path, out_path)
+        succeeded = True
+    finally:
+        writer.close()
+        if not succeeded and tmp_path.exists():
+            tmp_path.unlink()
+
+    if dropped:
+        reason, count = dropped.most_common(1)[0]
+        print(
+            f"warning: dropped {sum(dropped.values())} row(s), kept {row_count}; "
+            f"most common reason {reason!r} ({count}). Check the input's columns against "
+            f"this script's docstring.",
+            file=sys.stderr,
+        )
 
     manifest = {
         "corpus": "mmau",
         "sources": [str(path) for path in input_paths],
         "seed": seed,
-        "rows": len(rows),
+        "rows": row_count,
         "dropped": dict(dropped),
-        "answer_distribution": dict(Counter(row["answer_letter"] for row in rows).most_common()),
-        "task_distribution": dict(Counter(row["task"] for row in rows).most_common()),
-        "files": {out_path.name: hashlib.sha256(out_path.read_bytes()).hexdigest()},
+        "answer_distribution": dict(answer_counts.most_common()),
+        "task_distribution": dict(task_counts.most_common()),
+        "files": {out_path.name: _sha256_file(out_path)},
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     return manifest

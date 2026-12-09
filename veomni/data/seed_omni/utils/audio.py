@@ -70,7 +70,8 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
                 raise ValueError(
                     f"load_audio: integer waveform of dtype {raw.dtype}: expected float samples in [-1, 1]"
                 )
-            rate = audio.get("sampling_rate") or audio_sampling_rate
+            declared_rate = audio.get("sampling_rate")
+            rate = audio_sampling_rate if declared_rate is None else declared_rate
             return load_audio(raw, audio_sampling_rate=rate)
         if audio.get("path"):
             return load_audio(audio["path"], audio_sampling_rate=audio_sampling_rate)
@@ -82,9 +83,16 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
                 "load_audio: a raw sample array declares no rate, so one must be passed as "
                 "audio_sampling_rate. Downstream modules resample to what they need and cannot guess."
             )
+        if isinstance(audio_sampling_rate, bool) or not isinstance(audio_sampling_rate, (int, np.integer)):
+            raise ValueError(
+                f"load_audio: audio_sampling_rate must be a positive integer, got {audio_sampling_rate!r}"
+            )
+        rate_int = int(audio_sampling_rate)
+        if rate_int <= 0:
+            raise ValueError(f"load_audio: audio_sampling_rate must be positive, got {rate_int}")
         # Channel axis unknown for a bare array, so it is guessed; see
         # ``_to_mono_float32``. A decoded file does not need the guess.
-        return _to_mono_float32(audio), int(audio_sampling_rate)
+        return _to_mono_float32(audio), rate_int
 
     if isinstance(audio, (bytes, bytearray)):
         source: object = BytesIO(bytes(audio))

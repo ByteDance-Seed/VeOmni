@@ -643,8 +643,8 @@ def test_the_esc50_option_shuffle_is_per_clip_and_reproducible():
     categories = ["dog", "rain", "siren", "chirping", "engine", "footsteps"]
     records = _esc50_records(categories, folds=(1,))
 
-    letters = [conv.build_esc50_row(record, categories, seed=42)["answer_letter"] for record in records]
-    assert letters == [conv.build_esc50_row(record, categories, seed=42)["answer_letter"] for record in records]
+    letters = [conv.build_esc50_row(record, categories, seed=42)[0]["answer_letter"] for record in records]
+    assert letters == [conv.build_esc50_row(record, categories, seed=42)[0]["answer_letter"] for record in records]
     assert len(set(letters)) > 1, letters
 
 
@@ -675,12 +675,12 @@ def test_mmau_moves_the_answer_letter_with_its_option():
 @pytest.mark.parametrize(
     "patch,match",
     [
-        ({"choices": ["(A) a", "(B) b", "(C) c"]}, "expected four choices"),
-        ({"choices": ["(A) a", "(B) b", "(C) c", "(C) d"]}, "expected \\(A\\)-\\(D\\)"),
+        ({"choices": ["(A) a"]}, "expected between 2 and 26 choices"),
+        ({"choices": ["(A) a", "(B) b", "(C) c", "(C) d"]}, "duplicate choice prefix"),
         ({"choices": ["a", "(B) b", "(C) c", "(D) d"]}, "missing its \\(A\\)-\\(D\\) prefix"),
         ({"answer": "cannot tell"}, "unparseable answer"),
     ],
-    ids=["three-choices", "duplicate-prefix", "missing-prefix", "prose-answer"],
+    ids=["one-choice", "duplicate-prefix", "missing-prefix", "prose-answer"],
 )
 def test_mmau_names_why_a_row_cannot_be_used(patch, match):
     conv = _convert_module()
@@ -694,15 +694,32 @@ def test_mmau_names_why_a_row_cannot_be_used(patch, match):
         conv.parse_mmau_row(row, seed=42, audio_sha="0" * 64)
 
 
-@pytest.mark.parametrize("answer", ["A dog", "an apple", "(A) alpha", "A."])
-def test_mmau_rejects_an_answer_that_is_more_than_a_letter(answer):
+@pytest.mark.parametrize("answer", ["A dog", "an apple", "(A) wrong", "(A) alpha", "A."])
+def test_mmau_resolves_full_labeled_answer_and_rejects_mismatched_text(answer):
     conv = _convert_module()
-    row = {"instruction": "q", "choices": ["(A) a", "(B) b", "(C) c", "(D) d"], "answer": answer}
-    if answer == "A.":
-        assert conv.parse_mmau_row(row, seed=42, audio_sha="f" * 64)["letter"] in conv.LETTERS_UPPER
+    row = {"instruction": "q", "choices": ["(A) alpha", "(B) beta", "(C) gamma", "(D) delta"], "answer": answer}
+    if answer in ("A.", "(A) alpha"):
+        parsed = conv.parse_mmau_row(row, seed=42, audio_sha="f" * 64)
+        assert parsed["letter"] in conv.LETTERS_UPPER
+        assert f"({parsed['letter']}) alpha" in parsed["question"]
     else:
         with pytest.raises(ValueError, match="unparseable answer"):
             conv.parse_mmau_row(row, seed=42, audio_sha="f" * 64)
+
+
+def test_mmau_supports_questions_with_more_than_four_choices():
+    """Published MMAU-mini includes questions with up to 8 choices (A-H)."""
+    conv = _convert_module()
+    labels = "ABCDEFGH"
+    row = {
+        "instruction": "Which instrument plays?",
+        "choices": [f"({label}) opt_{label}" for label in labels],
+        "answer": "(F) opt_F",
+    }
+    for index in range(10):
+        parsed = conv.parse_mmau_row(row, seed=42, audio_sha=f"{index:064x}")
+        assert parsed["letter"] in labels
+        assert f"({parsed['letter']}) opt_F" in parsed["question"]
 
 
 @pytest.mark.parametrize("answer", ["(A)", "A", "(c)", "d)"])
@@ -813,7 +830,7 @@ def test_cota_keeps_every_question_about_one_clip_on_the_same_side(tmp_path):
     prepared = tmp_path / "prepared"
     manifest = conv.build_cota([input_path], prepared, seed=42, val_ratio=0.25)
 
-    assert manifest["dropped"] == {"duplicate audio_sha256 + question": 1}
+    assert manifest["dropped"] == {"duplicate clip + question": 1}
     assert sum(manifest["counts"].values()) == 11
     assert manifest["audio_sha256_overlap"] == 0
     assert all(manifest["counts"].values()), manifest["counts"]
@@ -836,3 +853,145 @@ def test_cota_keeps_every_question_about_one_clip_on_the_same_side(tmp_path):
         assert conversation[1]["value"] == row["answer_letter"]
         if row["answer_letter"].lower() != "b":
             assert "(b)" not in reasoning
+
+
+def test_cota_drops_null_text_columns_without_aborting(tmp_path):
+    """Null ``user`` / ``assistant`` parquet cells must be counted and skipped, not raise AttributeError."""
+    pyarrow = pytest.importorskip("pyarrow")
+    conv = _convert_module()
+
+    records = [
+        {
+            "user": f"<audio>{COTA_QUESTION} v{index}",
+            "assistant": COTA_ASSISTANT,
+            "audio": {"bytes": _wav(0.2 * np.ones(1600 + 40 * index), 16000)},
+        }
+        for index in range(10)
+    ]
+    records.append({"user": None, "assistant": COTA_ASSISTANT, "audio": {"bytes": _wav(0.2 * np.ones(1600), 16000)}})
+    records.append(
+        {"user": f"<audio>{COTA_QUESTION}", "assistant": None, "audio": {"bytes": _wav(0.2 * np.ones(1600), 16000)}}
+    )
+
+    input_path = _write_parquet(pyarrow, records, tmp_path / "cota.parquet")
+    manifest = conv.build_cota([input_path], tmp_path / "prepared", seed=42, val_ratio=0.4)
+
+    assert sum(manifest["counts"].values()) == 10
+    assert manifest["dropped"] == {"invalid user column": 1, "invalid assistant column": 1}
+
+
+def test_lowercase_verdict_at_section_newline_boundary_is_rewritten():
+    """``the answer is b\\nSummary: ...`` ends on a section boundary and must follow the shuffle."""
+    conv = _convert_module()
+    parsed = conv.parse_cota_row(
+        f"<audio>{COTA_QUESTION}",
+        "<THINK><REASONING>So the answer is b</REASONING><SUMMARY>Light tone.</SUMMARY></THINK>"
+        "<RESPONSE>The answer is B.</RESPONSE>",
+    )
+
+    moved = 0
+    for index in range(40):
+        remapped = conv.remap_cota_options(parsed, seed=42, audio_sha=f"{index:064x}")
+        letter = remapped["letter"].lower()
+        assert f"the answer is {letter}\nSummary:" in remapped["reasoning"], remapped["reasoning"]
+        if letter != "b":
+            moved += 1
+            assert "the answer is b\nSummary:" not in remapped["reasoning"]
+    assert moved >= 20, moved
+
+
+def test_identical_waveforms_with_different_wav_metadata_share_clip_identity():
+    """Two WAV containers with identical PCM samples and rate differing only in metadata
+    chunks must yield the same clip identity so they cannot leak across train/val."""
+    conv = _convert_module()
+    tone = 0.25 * np.sin(2 * np.pi * 440 * np.arange(1600) / 16000).astype(np.float32)
+
+    buf_a = io.BytesIO()
+    soundfile.write(buf_a, tone, 16000, format="WAV", subtype="PCM_16")
+    wav_a = buf_a.getvalue()
+
+    buf_b = io.BytesIO()
+    with soundfile.SoundFile(buf_b, mode="w", samplerate=16000, channels=1, format="WAV", subtype="PCM_16") as sf_out:
+        sf_out.title = "different-metadata-tag"
+        sf_out.write(tone)
+    wav_b = buf_b.getvalue()
+
+    assert wav_a != wav_b
+    bytes_a, id_a = conv.extract_clip({"bytes": wav_a})
+    bytes_b, id_b = conv.extract_clip({"bytes": wav_b})
+    assert bytes_a == wav_a and bytes_b == wav_b
+    assert id_a == id_b
+
+
+def test_cota_empty_split_does_not_clobber_existing_shards(tmp_path):
+    """If a rerun produces an empty split, existing train/val shards must remain untouched."""
+    pyarrow = pytest.importorskip("pyarrow")
+    conv = _convert_module()
+
+    prepared = tmp_path / "prepared"
+    (prepared / "train").mkdir(parents=True)
+    (prepared / "val").mkdir(parents=True)
+    sentinel_train = prepared / "train" / "train-00000.parquet"
+    sentinel_val = prepared / "val" / "val-00000.parquet"
+    sentinel_train.write_bytes(b"old-train")
+    sentinel_val.write_bytes(b"old-val")
+
+    # Single clip cannot populate both train and val.
+    only_one = _write_parquet(
+        pyarrow,
+        [
+            {
+                "user": f"<audio>{COTA_QUESTION}",
+                "assistant": COTA_ASSISTANT,
+                "audio": {"bytes": _wav(0.2 * np.ones(1600), 16000)},
+            }
+        ],
+        tmp_path / "one.parquet",
+    )
+    with pytest.raises(SystemExit, match="no rows for split"):
+        conv.build_cota([only_one], prepared, seed=42, val_ratio=0.5)
+
+    assert sentinel_train.read_bytes() == b"old-train"
+    assert sentinel_val.read_bytes() == b"old-val"
+
+
+def test_mapping_multisource_dataset_overrides_shard_source_name(tmp_path):
+    """``build_interleave_dataset(..., datasets_type="mapping")`` must replace an
+    existing ``source_name`` column instead of failing with a duplicate column error."""
+    pyarrow = pytest.importorskip("pyarrow")
+    yaml = pytest.importorskip("yaml")
+    from veomni.data.dataset import build_interleave_dataset
+
+    conv = _convert_module()
+    records = [
+        {
+            "user": f"<audio>{COTA_QUESTION} v{index}",
+            "assistant": COTA_ASSISTANT,
+            "audio": {"bytes": _wav(0.2 * np.ones(1600 + 40 * index), 22050)},
+        }
+        for index in range(10)
+    ]
+    input_path = _write_parquet(pyarrow, records, tmp_path / "cota.parquet")
+    prepared = tmp_path / "prepared"
+    conv.build_cota([input_path], prepared, seed=42, val_ratio=0.3)
+
+    data_yaml = tmp_path / "data.yaml"
+    data_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "sources": [str(prepared / "train")],
+                "names": ["cota_choice_chat"],
+                "schedule": [{"schedule_type": "const", "weights": [1.0]}],
+            }
+        )
+    )
+    ds = build_interleave_dataset(
+        str(data_yaml),
+        datasets_type="mapping",
+        transform=process_seedomni_example,
+        seed=42,
+    )
+    sample = ds[0][0]["conversation_list"]
+    assistant = next(item for item in sample if item.role == "assistant")
+    assert assistant.value.startswith("Based on the audio")
+    assert assistant.meta["thinking_mode"] == "chat"

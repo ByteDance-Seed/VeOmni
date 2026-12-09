@@ -107,10 +107,14 @@ ShareGPT-style `from` / `value` turns with `<image>` placeholders paired with
 (`llava_video` uses the same `from` / `value` layout with `<image>` or `<video>`
 paired with `videos`; `voice_assistant` pairs `"from": "human"` turns with
 `audios`; audio QA/MCQ sources `esc50_choice`, `cota_choice`, and their `_chat`
-variants use the same `from` / `value` + `audios` layout — with optional
-`reasoning_content` on the `gpt` turn forwarded to `meta["reasoning_content"]`
-and per-turn `meta["thinking_mode"]` — and can be prepared from raw parquets
-with `scripts/multimodal/convert_data/audio_mcq_to_parquet.py`; text-only
+variants use the same `from` / `value` + `audios` layout with per-turn
+`meta["thinking_mode"]` — `cota_choice` requires `reasoning_content` on the
+`gpt` turn (forwarded to `meta["reasoning_content"]`), while `cota_choice_chat`
+folds its `Summary:` into the natural-language answer text instead of metadata
+— and can be prepared from raw parquets with
+`scripts/multimodal/convert_data/audio_mcq_to_parquet.py` (override the default
+`source_name` to a `_chat` variant via `names:` in the multisource `data.yaml`
+or `source_name=...`); text-only
 `tulu-3-sft-mixture` takes
 `"conversations": {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`.)
 

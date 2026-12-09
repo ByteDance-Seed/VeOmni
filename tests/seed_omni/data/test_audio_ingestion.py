@@ -379,3 +379,15 @@ def test_hf_audio_dict_inputs_keep_native_rate(tmp_path):
 
     with pytest.raises(ValueError, match="integer waveform"):
         load_audio({"array": [0, 12000, -12000], "sampling_rate": 16000})
+
+
+@pytest.mark.parametrize("bad_rate", [-8000, 0, True, 16000.5])
+def test_load_audio_rejects_invalid_sampling_rate(bad_rate):
+    """Negative, zero, boolean, or non-integer rates must fail instead of entering AudioMetadata."""
+    tone = np.zeros(100, dtype=np.float32)
+    with pytest.raises(ValueError, match="audio_sampling_rate"):
+        load_audio(tone, audio_sampling_rate=bad_rate)
+    # Even when a valid fallback is passed, an explicitly invalid rate on the
+    # mapping must be rejected rather than silently overridden.
+    with pytest.raises(ValueError, match="audio_sampling_rate"):
+        load_audio({"array": tone, "sampling_rate": bad_rate}, audio_sampling_rate=16000)
