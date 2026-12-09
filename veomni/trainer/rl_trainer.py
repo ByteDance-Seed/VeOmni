@@ -242,7 +242,7 @@ class VeOmniRLTrainer:
         cli_overrides: list[str] = [str(pretrain_yaml)]
         for k, v in (overrides or {}).items():
             cli_overrides.append(f"--{k}={v}")
-        args = parse_args(VeOmniArguments, args=cli_overrides)
+        args = parse_args(VeOmniArguments, argv=cli_overrides)
         rl_cfg = RLRuntimeConfig.from_yaml(rl_runtime_yaml) if rl_runtime_yaml is not None else RLRuntimeConfig()
         if role is not None:
             rl_cfg.role = role  # type: ignore[assignment]
