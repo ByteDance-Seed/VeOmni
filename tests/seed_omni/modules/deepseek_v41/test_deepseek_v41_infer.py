@@ -388,6 +388,72 @@ class TestDecodeCacheAndGenerate:
             assert (idxs_vis == 2).sum().item() == 2
             assert (idxs_vis == -1).sum().item() == 6
 
+    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton indexer kernel")
+    def test_decode_topk_triton_masks_excluded_candidates_to_minus_one(self, monkeypatch):
+        import veomni.models.seed_omni.modules.deepseek_v41.llm.decode as decode_mod
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
+
+        torch.manual_seed(4)
+        device = torch.device(get_device_type())
+        dtype = torch.bfloat16
+        cfg = _tiny_llm_config(
+            kv_source_layer_ids=[1, 3, 4],
+            index_source_layer_ids=[1, 3, 4],
+            candidate_source_layer_id=3,
+            index_n_heads=16,
+            index_head_dim=64,
+            index_topk=4,
+            ops_implementation={"moe_implementation": "fused_triton"},
+        )
+        llm = DeepseekV41Llm(cfg).to(device=device, dtype=dtype).eval()
+        attn = llm.model.layers[4].self_attn
+        assert attn.indexer is not None and attn.indexer.uses_candidates
+
+        hidden = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
+        q_res = torch.randn(1, 2, cfg.q_lora_rank, device=device, dtype=dtype)
+        index_k = torch.randn(1, 6, cfg.index_head_dim, device=device, dtype=dtype)
+        cos = torch.ones(1, 2, cfg.qk_rope_head_dim // 2, device=device, dtype=dtype)
+        sin = torch.zeros(1, 2, cfg.qk_rope_head_dim // 2, device=device, dtype=dtype)
+        shared = SharedAttentionState()
+        shared.candidates = torch.zeros(1, 2, 6, dtype=torch.bool, device=device)
+        shared.candidates[:, :, 2] = True
+
+        with torch.inference_mode():
+            triton_full = decode_mod._decode_topk(
+                attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6]
+            )
+            triton_vis = decode_mod._decode_topk(
+                attn,
+                hidden,
+                q_res,
+                index_k,
+                shared,
+                cos,
+                sin,
+                visible_counts=[3, 4],
+                prev_compress_len=2,
+                prev_pending_len=0,
+            )
+            monkeypatch.setattr(decode_mod, "_HAS_TRITON", False)
+            eager_full = decode_mod._decode_topk(attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6])
+            eager_vis = decode_mod._decode_topk(
+                attn,
+                hidden,
+                q_res,
+                index_k,
+                shared,
+                cos,
+                sin,
+                visible_counts=[3, 4],
+                prev_compress_len=2,
+                prev_pending_len=0,
+            )
+
+        assert torch.equal(triton_full, eager_full)
+        assert torch.equal(triton_vis, eager_vis)
+        assert (triton_full == 2).sum().item() == 2 and (triton_full == -1).sum().item() == 6
+        assert (triton_vis == 2).sum().item() == 2 and (triton_vis == -1).sum().item() == 6
+
     def test_ced_prefill_falls_back_when_later_kv_source_follows_split(self):
         torch.manual_seed(5)
         cfg = _tiny_llm_config(
@@ -410,6 +476,27 @@ class TestDecodeCacheAndGenerate:
                     torch.arange(6).unsqueeze(0),
                     ngram_embeds=ng,
                     capture=DeepseekV41DecodeCache.empty(cfg).layers,
+                )
+
+        # Also fall back / reject when the split layer itself carries an Engram connection.
+        cfg_engram_split = _tiny_llm_config(
+            engram_layer_ids=[3],
+            candidate_source_layer_id=3,
+            sliding_window=4,
+        )
+        llm_es = DeepseekV41Llm(cfg_engram_split).eval()
+        with torch.no_grad():
+            res_es = llm_es.generate(
+                [ConversationItem(type="text", value=torch.randn(6, cfg_engram_split.hidden_size), role="user")],
+                ngram_embeds=ng,
+            )
+            assert res_es["conversation_list"][-1].value.shape == (1, cfg_engram_split.hidden_size)
+            with pytest.raises(ValueError, match="Engram"):
+                llm_es.model.forward_ced_prefill(
+                    torch.randn(1, 6, cfg_engram_split.hidden_size),
+                    torch.arange(6).unsqueeze(0),
+                    ngram_embeds=ng,
+                    capture=DeepseekV41DecodeCache.empty(cfg_engram_split).layers,
                 )
 
     def test_speculative_verification_respects_max_new_tokens_budget(self):

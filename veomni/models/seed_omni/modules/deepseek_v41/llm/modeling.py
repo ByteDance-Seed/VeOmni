@@ -2948,6 +2948,11 @@ class DeepseekV41Backbone(nn.Module):
                 f"forward_ced_prefill requires all kv_source_layer_ids <= candidate_source_layer_id={split}, "
                 f"got {list(self.config.kv_source_layer_ids)}."
             )
+        if split in self.config.engram_layer_ids:
+            raise ValueError(
+                f"forward_ced_prefill cannot split at layer {split} because it has an Engram connection "
+                f"(engram_layer_ids={list(self.config.engram_layer_ids)})."
+            )
         if valid_len <= window:
             raise ValueError(
                 f"forward_ced_prefill needs a prompt longer than sliding_window={window}, got {valid_len}."
@@ -3627,6 +3632,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             0 < split < len(self.model.layers)
             and orig_len > window
             and not any(idx > split for idx in self.config.kv_source_layer_ids)
+            and split not in self.config.engram_layer_ids
         )
         prefill = self.model.forward_ced_prefill if can_ced else self.model
         outputs = prefill(
