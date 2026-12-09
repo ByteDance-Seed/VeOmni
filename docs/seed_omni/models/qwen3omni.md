@@ -357,7 +357,7 @@ Four things to keep in mind when editing `train/talker/modules_train.yaml`:
 * The codec is pinned to fp32 (`mixed_precision: param_dtype: float32`). It
   produces the talker's labels, and a bf16 Mimi encoder changes ~32% of the code
   indices it emits. `enable: false` would *not* do this —
-  `ModuleRuntime.build_model` reads that flag to pick the build dtype and would
+  `OmniModuleRuntime.build_model` reads that flag to pick the build dtype and would
   hand back bfloat16 weights.
 * The codec's `encode` hook all-gathers every FSDP2 unit under Mimi for the
   duration of one encode and reshards after. `encode_wav` reaches the encoder
@@ -373,7 +373,7 @@ nothing else shipped here has assistant speech at all.
 
 Producing that corpus means running the speech graph over real prompts and
 recording both halves of each reply. The `voice_assistant_talker` preprocessor
-(`veomni/data/seed_omni/preprocess.py`) consumes that shape: it requires both
+(`veomni/data/seed_omni/preprocess`) consumes that shape: it requires both
 parts of the assistant turn and pairs clips to turns by position, refusing a
 count mismatch in either direction.
 
@@ -468,4 +468,3 @@ Still unverified here: training and generation end to end, and the index-space
 agreement between Mimi's codes and Qwen's vocoder. Both need the full Qwen3-Omni
 checkpoint, not only the encoder half.
 ```
-

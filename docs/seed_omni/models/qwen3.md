@@ -67,7 +67,7 @@ the export rewrites it from the trained embedding.)
 ## 2. Prepare data
 
 `data.yaml` lists a weighted multisource mix. Each `names` entry must match a
-preprocessor key in `veomni/data/seed_omni/preprocess.py`
+preprocessor key in `veomni/data/seed_omni/preprocess`
 (`SEED_OMNI_PREPROCESSOR_REGISTRY`); `tulu-3-sft-mixture` maps each row's
 `messages` list to a `[role, ("text", content)]` conversation.
 
@@ -327,7 +327,7 @@ it sets that param group's `weight_decay` to 0 and applies the module's configur
 value (the model-level `optimizer.weight_decay` unless the module overrides it) to the
 vision rows alone, from an optimizer step pre-hook, before the update as AdamW would.
 
-`configure_optimizer(optimizer)` is called by `ModuleRuntime` immediately after the
+`configure_optimizer(optimizer)` is called by `OmniModuleRuntime` immediately after the
 module's optimizer is built, before the lr scheduler and before any checkpoint load —
 see the [Optimizer Hook contract](../mixins/configure_optimizer.md) for the general
 rules. What is specific to this recipe:

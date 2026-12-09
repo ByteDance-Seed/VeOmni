@@ -479,14 +479,13 @@ def _stream_as_rank(
     module_name: str = LLM,
 ) -> tuple[dict[str, torch.Tensor], list[str]]:
     """Stream ``llm`` or ``mtp`` off the release as EP rank ``ep_rank``; return its state and the keys it read."""
-    from veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated import DeepseekV41LlmAccelerated
-    from veomni.models.seed_omni.modules.deepseek_v41.mtp.accelerated import DeepseekV41MtpAccelerated
+    from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import DeepseekV41Llm
     from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
 
     layout = build_deepseek_v41_hf_layout(path)
     config = layout.build_module_configs(path)[module_name]
     model_cls = DeepseekV41Llm if module_name == LLM else DeepseekV41Mtp
-    accel_cls = DeepseekV41LlmAccelerated if module_name == LLM else DeepseekV41MtpAccelerated
+    accel_cls = DeepseekV41Llm if module_name == LLM else DeepseekV41Mtp
     with init_empty_weights():
         model = model_cls._from_config(config)
     # The rank-local expert slabs EP wrapping would leave on this rank.
@@ -589,7 +588,6 @@ def _add_ngram_tables(path: str, ngram_config) -> dict[str, torch.Tensor]:
 
 
 def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, torch.Tensor], list[str]]:
-    from veomni.models.seed_omni.modules.deepseek_v41.ngram.accelerated.accelerated import DeepseekV41NgramAccelerated
     from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
 
     config = build_deepseek_v41_hf_layout(path).build_module_configs(path)[NGRAM]
@@ -601,7 +599,7 @@ def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, 
             if isinstance(param, torch.nn.Parameter):
                 local = torch.empty((param.shape[0] // EP_SIZE, *param.shape[1:]), dtype=param.dtype, device="meta")
                 setattr(table, attr, torch.nn.Parameter(local, requires_grad=param.requires_grad))
-    model.get_parallel_plan = types.MethodType(DeepseekV41NgramAccelerated.get_parallel_plan, model)
+    model.get_parallel_plan = types.MethodType(DeepseekV41Ngram.get_parallel_plan, model)
     attach_hf_source_converter(model, HFSource(path=os.path.realpath(path), model_type="deepseek_v41"), NGRAM)
     monkeypatch.setattr(
         module_utils, "_ep_dim0_slice_meta", lambda _state, _group, target0: (EP_SIZE, rank, target0 * EP_SIZE)
@@ -780,7 +778,7 @@ def test_deepgemm_streams_and_dequantizes_quantized_release(tmp_path, monkeypatc
     from unittest.mock import Mock
 
     import veomni.models.seed_omni.modules.deepseek_v41.llm.modeling as quant_mod
-    from veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated import DeepseekV41LlmAccelerated
+    from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import DeepseekV41Llm
 
     path = str(tmp_path / "release_quant")
     tensors = _release(path, quantized=True)
@@ -805,7 +803,7 @@ def test_deepgemm_streams_and_dequantizes_quantized_release(tmp_path, monkeypatc
                 owner, attr = model.get_submodule(name.rsplit(".", 1)[0]), name.rsplit(".", 1)[1]
                 local = torch.empty((param.shape[0] // EP_SIZE, *param.shape[1:]), dtype=param.dtype, device="meta")
                 setattr(owner, attr, torch.nn.Parameter(local, requires_grad=param.requires_grad))
-        model.get_parallel_plan = types.MethodType(DeepseekV41LlmAccelerated.get_parallel_plan, model)
+        model.get_parallel_plan = types.MethodType(DeepseekV41Llm.get_parallel_plan, model)
         attach_hf_source_converter(model, HFSource(path=os.path.realpath(path), model_type="deepseek_v41"), LLM)
         monkeypatch.setattr(
             module_utils,

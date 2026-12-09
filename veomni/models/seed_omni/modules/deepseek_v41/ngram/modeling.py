@@ -40,11 +40,16 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed._tensor import Shard
 
 from ......distributed.emb_parallel import AllToAllEmbedding, ShardedEmbedding
+from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
 from ......utils.device import is_nvidia_cuda_device
 from .....checkpoint.convert import ConvertedCheckpointTensor
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.metric_meter_mixin import MetricMeterMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len
 from ...module_modeling_base import PretrainedOmniModule
@@ -335,6 +340,14 @@ def dequantize_rows(rows: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Gathered fp8 rows plus their block scales -> bf16, for any leading shape."""
     columns = rows.shape[-1]
     if rows.numel() == 0:
+        scale_cols = scales.shape[-1]
+        if (
+            scales.shape[:-1] != rows.shape[:-1]
+            or scale_cols == 0
+            or columns % scale_cols
+            or (columns // scale_cols) not in (32, 128)
+        ):
+            raise ValueError(f"empty fp8 rows {tuple(rows.shape)} do not match block scales {tuple(scales.shape)}")
         return torch.empty(rows.shape, dtype=torch.bfloat16, device=rows.device)
     dequantized = dequant_fp8_blockwise(rows.reshape(-1, columns), scales.reshape(-1, scales.shape[-1]))
     return dequantized.view(*rows.shape[:-1], columns)
@@ -493,8 +506,6 @@ class NgramTableDequant(NgramTablePadding):
         return f"tables.{match.group('index')}.weight_scale"
 
     def convert_rows(self, name: str, rows: torch.Tensor, companion_rows: torch.Tensor) -> torch.Tensor:
-        if rows.shape[0] == 0:
-            return torch.empty(rows.shape, dtype=torch.bfloat16)
         return dequantize_rows(rows, companion_rows)
 
     def can_handle_tensor(self, name: str, tensor: torch.Tensor) -> bool:
@@ -547,9 +558,85 @@ def padded_rows(rows: int, divisor: int) -> int:
 # ---------------------------------------------------------------------------
 # DeepseekV41Ngram OmniModule
 # ---------------------------------------------------------------------------
+class TrainingMixin(TrainingModuleMixin):
+    """Training-graph hooks.
+
+    Training is prefill-only over the whole packed sequence, so the decode
+    cache (``history`` / ``start_pos``) is never engaged here -- see
+    ``hashing.gather_lookback``. That is why this module needs no pre/post
+    forward SP branch either: it emits one row per input position, and the
+    backbone slices.
+
+    The hooks pass the carrier through untouched and hand the gathered rows to
+    the backbone as ``ngram_embeds``. Nothing is scattered back onto the
+    conversation: the rows are not a per-segment property but a per-position
+    one, and writing them onto items would make them survive into a later node
+    that has no use for ~24 KB/token of memory.
+    """
+
+    config: DeepseekV41NgramConfig
+    device: torch.device
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._conversation_carrier: list[list[ConversationItem]] | None = None
+
+    @pre_forward("forward")
+    def forward_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+
+        input_ids, token_mask, position_ids = pack_ngram_inputs(
+            conversation_list, self.device, self.config.pad_token_id
+        )
+        self._conversation_carrier = conversation_list
+        self.metric_meter_set_seqlens("forward", [int(input_ids.numel())])
+        if is_parallel_state_initialized():
+            ps = get_parallel_state()
+            if ps.cp_size > 1:
+                kwargs["cp_rank"] = ps.cp_rank
+                kwargs["cp_size"] = ps.cp_size
+        return dict(input_ids=input_ids, token_mask=token_mask, position_ids=position_ids, **kwargs)
+
+    @post_forward("forward")
+    def forward_post(self, **outputs: Any) -> dict[str, Any]:
+        conversation = self._conversation_carrier
+        self._conversation_carrier = None
+        return {
+            "conversation_list": conversation,
+            "ngram_embeds": outputs["ngram_embeds"],
+        }
 
 
-class DeepseekV41Ngram(PretrainedOmniModule):
+class MeterMixin(MetricMeterMixin):
+    """Token count only: the gather has no FLOPs worth reporting against the backbone."""
+
+    def estimate_flops(self, seqlens: list[int]) -> float:
+        del seqlens
+        return 0.0
+
+    def get_parallel_plan(self) -> ParallelPlan:
+        # fqn is module-local: the tables sit directly under ``self.tables``.
+        #
+        #
+        # A quantized table is two tensors, both indexed by row, so both shard
+        # the same way -- the lookup ships a row and its scales together and
+        # dequantizes after the gather. The scale entry is added only when the
+        # tables are quantized; a bf16 Embedding has no scale Parameter and a
+        # plan entry that resolved to nothing would look like a stale prefix.
+        quantized = quantized_storage_dtype(self.config) is not None
+        emb_plan = {}
+        for index in range(len(self.config.layer_ids)):
+            emb_plan[f"tables.{index}.weight"] = Shard(0)
+            if quantized:
+                emb_plan[f"tables.{index}.weight_scale"] = Shard(0)
+        return ParallelPlan(extra_parallel_plan={"emb": emb_plan})
+
+
+class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule):
     """Two n-gram hash tables plus the hashing that addresses them."""
 
     config_class = DeepseekV41NgramConfig

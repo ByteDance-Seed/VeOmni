@@ -27,28 +27,27 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.deepseek_v41.llm.accelerated.accelerated import DeepseekV41LlmAccelerated
 from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig, shrink_layer_schedule
 from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41Linear,
+    DeepseekV41Llm,
     DeepseekV41QuantizedExperts,
     make_grouped_linear,
     make_linear,
 )
-from veomni.models.seed_omni.modules.deepseek_v41.mtp.accelerated import DeepseekV41MtpAccelerated
 from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
-from veomni.models.seed_omni.modules.deepseek_v41.ngram.accelerated.accelerated import DeepseekV41NgramAccelerated
+from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
 from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
 from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram, pack_ngram_inputs
-from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.accelerated.accelerated import (
-    DeepseekV41TextEncoderAccelerated,
-)
 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.chat_template import DeepseekV41ChatTemplate
 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import DeepseekV41TextEncoderConfig
-from veomni.models.seed_omni.modules.deepseek_v41.vision.accelerated.accelerated import (
-    DeepseekV41VisionEncoderAccelerated,
+from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import (
+    DeepseekV41TextEncoder,
 )
 from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import DeepseekV41VisionEncoderConfig
+from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import (
+    DeepseekV41VisionEncoder,
+)
 from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import image_token_types
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.ops import VeomniOp
@@ -234,19 +233,19 @@ def build_toy_modules(
     llm_config = tiny_llm_config(**overrides) if overrides else tiny_llm_config()
     torch.manual_seed(0)
 
-    text = DeepseekV41TextEncoderAccelerated(tiny_text_config())
+    text = DeepseekV41TextEncoder(tiny_text_config())
     text._chat_template = DeepseekV41ChatTemplate
     text.loss_function = ForCausalLMLoss
 
-    llm = DeepseekV41LlmAccelerated(llm_config)
+    llm = DeepseekV41Llm(llm_config)
     llm.freeze_model()
     modules: dict = {
-        VISION: DeepseekV41VisionEncoderAccelerated(tiny_vision_config()),
+        VISION: DeepseekV41VisionEncoder(tiny_vision_config()),
         TEXT: text,
         LLM: llm,
     }
     if with_ngram:
-        ngram = DeepseekV41NgramAccelerated(tiny_ngram_config(llm_config.engram_layer_ids))
+        ngram = DeepseekV41Ngram(tiny_ngram_config(llm_config.engram_layer_ids))
         ngram.token_map.copy_(torch.arange(VOCAB) % ngram.config.compressed_vocab_size)
         ngram.freeze_model()
         modules[NGRAM] = ngram
@@ -255,7 +254,7 @@ def build_toy_modules(
             **{k: v for k, v in llm_config.to_dict().items() if k != "model_type"},
             freeze=freeze_mtp,
         )
-        mtp = DeepseekV41MtpAccelerated(mtp_cfg)
+        mtp = DeepseekV41Mtp(mtp_cfg)
         mtp.freeze_model()
         modules[MTP] = mtp
     return modules
@@ -483,6 +482,125 @@ class TestEndToEndTrainGraph:
         assert frozen and all(p.grad is None for p in frozen)
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in trained)
 
+    @pytest.mark.parametrize("detach_backbone", [True, False])
+    def test_mtp_detach_backbone_controls_gradient_flow(self, monkeypatch, detach_backbone):
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True)
+        assert modules[MTP].config.detach_backbone is True
+        modules[MTP].config.detach_backbone = detach_backbone
+        if detach_backbone:
+            modules[MTP].gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model = build_toy_omni(modules)
+        model.train()
+        user, assistant, img = toy_conversation()[0]
+        img.is_dummy = False
+        out = model({"conversation_list": [[img, user, assistant]]})
+        out["losses"][f"{TEXT}.decode.mtp_loss"].backward()
+
+        def _has_grad(mod):
+            return any(p.grad is not None and p.grad.abs().sum() > 0 for p in mod.parameters())
+
+        assert _has_grad(modules[MTP])
+        if detach_backbone:
+            assert not _has_grad(modules[LLM])
+            assert not _has_grad(modules[VISION])
+            assert modules[TEXT].embed_tokens.weight.grad is None
+            assert modules[TEXT].lm_head.weight.grad is None
+            # Also verify the zero-supervised-token fallback branch of _dspark_loss keeps lm_head detached.
+            zero_hidden = torch.randn(1, 2, HIDDEN, requires_grad=True)
+            zero_bias = torch.randn(1, 2, VOCAB, requires_grad=True)
+            zero_labels = torch.full((1, 2), -100, dtype=torch.long)
+            zero_loss, _ = modules[TEXT]._dspark_loss(zero_hidden, zero_bias, zero_labels, detach_lm_head=True)
+            zero_loss.backward()
+            assert modules[TEXT].lm_head.weight.grad is None
+        else:
+            assert _has_grad(modules[LLM])
+            assert _has_grad(modules[VISION])
+            assert modules[TEXT].embed_tokens.weight.grad is not None
+            assert modules[TEXT].lm_head.weight.grad is not None
+
+    @pytest.mark.parametrize("mode", ["eval", "frozen"])
+    def test_mtp_skipped_forward_pre_returns_non_empty_kwargs_for_fsdp2(self, monkeypatch, mode):
+        """Skipped MTP forward_pre must return non-empty kwargs for FSDP2 root pre-forward compatibility."""
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True, freeze_mtp=(mode == "frozen"))
+        mtp = modules[MTP]
+        if mode == "eval":
+            mtp.eval()
+        conversation = toy_conversation()
+
+        pre_out = mtp.forward_pre(conversation_list=conversation, dspark_inputs={"draft_hiddens": []})
+        assert pre_out == {"draft_hiddens": None}
+
+        fwd_out = mtp.forward(**pre_out)
+        assert fwd_out == {}
+        post_out = mtp.forward_post(**fwd_out)
+        assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+
+        if mode == "eval":
+            model = build_toy_omni(modules)
+            model.eval()
+            with torch.no_grad():
+                out = model({"conversation_list": toy_conversation()})
+            assert torch.isfinite(out["loss"])
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    def test_mtp_skipped_forward_through_fsdp2_root_pre_forward(self, tmp_path):
+        """FSDP2-wrapped MTP must pass skipped eval/frozen calls through ``_root_pre_forward``."""
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.tensor import DTensor
+
+        from veomni.distributed.parallel_state import clear_parallel_state
+        from veomni.distributed.utils import sort_fqn_by_submodule_first
+        from veomni.models.seed_omni.utils.dispatch import call_graph_endpoint
+        from veomni.utils.device import (
+            IS_CUDA_AVAILABLE,
+            IS_NPU_AVAILABLE,
+            get_device_type,
+            get_dist_comm_backend,
+            get_torch_device,
+        )
+
+        if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or not get_torch_device().is_available():
+            pytest.skip("needs a visible accelerator for the FSDP2 path")
+
+        get_torch_device().set_device(0)
+        dist.init_process_group(
+            backend=get_dist_comm_backend(), init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0
+        )
+        try:
+            device = f"{get_device_type()}:0"
+            mesh = init_device_mesh(get_device_type(), (1,))
+            for mode in ("eval", "frozen"):
+                mtp = build_toy_modules(with_ngram=False, dspark=True, freeze_mtp=(mode == "frozen"))[MTP].to(device)
+                if mode == "eval":
+                    mtp.eval()
+                else:
+                    mtp.train()
+                wrap_targets = set(mtp._no_split_modules)
+                by_fqn = {fqn: mod for fqn, mod in mtp.named_modules() if type(mod).__name__ in wrap_targets}
+                for fqn in sort_fqn_by_submodule_first(list(by_fqn)):
+                    fully_shard(by_fqn[fqn], mesh=mesh)
+                fully_shard(mtp, mesh=mesh)
+                assert any(isinstance(p, DTensor) for p in mtp.parameters())
+
+                conversation = toy_conversation()
+                inputs = mtp.pre_forward(
+                    method="forward", conversation_list=conversation, dspark_inputs={"draft_hiddens": []}
+                )
+                assert inputs == {"draft_hiddens": None}
+                ctx = torch.no_grad() if mode == "eval" else torch.enable_grad()
+                with ctx:
+                    fwd_out = call_graph_endpoint(mtp, mtp, method="forward", kwargs=inputs)
+                    post_out = mtp.post_forward(method="forward", **fwd_out)
+                assert fwd_out == {}
+                assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+        finally:
+            dist.destroy_process_group()
+            clear_parallel_state()
+
     def test_parallel_plans_resolve_on_llm_mtp_and_ngram(self):
         modules = build_toy_modules(with_ngram=True, dspark=True)
         llm_names = {n for n, _ in modules[LLM].named_parameters()}
@@ -527,7 +645,7 @@ class TestLinearFactoryAndOpsBinding:
                 "rotary_pos_emb_implementation": "eager",
             }
         )
-        llm = DeepseekV41LlmAccelerated(llm_cfg)
+        llm = DeepseekV41Llm(llm_cfg)
         layer0 = llm.model.layers[0]
         assert isinstance(llm.model.veomni_mhc_collapse, VeomniOp) and llm.model.veomni_mhc_collapse.impl == "eager"
         assert isinstance(layer0.attn_hc.veomni_mhc_pre, VeomniOp) and layer0.attn_hc.veomni_mhc_pre.impl == "eager"
@@ -548,7 +666,7 @@ class TestLinearFactoryAndOpsBinding:
         )
         assert isinstance(layer0.input_layernorm.veomni_rms_norm, VeomniOp)
 
-        vision = DeepseekV41VisionEncoderAccelerated(tiny_vision_config())
+        vision = DeepseekV41VisionEncoder(tiny_vision_config())
         v_block0 = vision.vision.blocks[0]
         assert isinstance(v_block0.attn.veomni_attn, VeomniOp) and v_block0.attn.veomni_attn.impl == "veomni_sdpa"
         assert isinstance(v_block0.attn.veomni_rope, VeomniOp)
@@ -556,7 +674,7 @@ class TestLinearFactoryAndOpsBinding:
 
         text_eager_cfg = tiny_text_config()
         text_eager_cfg.ops_implementation = {"cross_entropy_loss_implementation": "eager"}
-        text_eager = DeepseekV41TextEncoderAccelerated(text_eager_cfg)
+        text_eager = DeepseekV41TextEncoder(text_eager_cfg)
         assert text_eager.veomni_dspark_ce.impl == "eager"
 
     @pytest.mark.parametrize("attn_impl", ["eager", "veomni_eager"])
@@ -565,7 +683,7 @@ class TestLinearFactoryAndOpsBinding:
         cfg = tiny_vision_config(
             ops_implementation={"attn_implementation": attn_impl, "rms_norm_implementation": "eager"}
         )
-        vision = DeepseekV41VisionEncoderAccelerated(cfg)
+        vision = DeepseekV41VisionEncoder(cfg)
         attn = vision.vision.blocks[0].attn
         assert isinstance(attn.veomni_attn, VeomniOp)
         assert attn.veomni_attn.impl == "veomni_eager"
@@ -606,6 +724,58 @@ class TestNgramPackingAndCP:
         assert out["ngram_embeds"][0].shape == (1, 1, ENGRAM_HEADS * (MAX_NGRAM - 1), ENGRAM_HEAD_DIM)
         assert torch.count_nonzero(out["ngram_embeds"][0]) == 0
 
+    def test_cp_short_sequence_quantized_with_all_padding_tail_ranks_matches_unsharded(self):
+        """Short sequences under CP leave trailing ranks with empty local slices on FP8 tables."""
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
+            QUANT_BLOCK_SIZE,
+            SCALE_FMT,
+            quant_fp8_blockwise,
+        )
+
+        dim = 64
+        config = DeepseekV41NgramConfig(
+            layer_ids=[1, 14],
+            num_embeddings=[64, 64],
+            max_ngram_size=2,
+            n_heads=2,
+            head_dim=dim,
+            vocab_size=32,
+            hash_vocab_size=16,
+            compressed_vocab_size=16,
+            make_table_rows_divisible_by=8,
+            weight_quantization={"weight_block_size": [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE], "scale_fmt": SCALE_FMT},
+        )
+        model = DeepseekV41Ngram(config)
+        torch.manual_seed(7)
+        with torch.no_grad():
+            model.token_map.copy_(torch.arange(config.vocab_size) % config.compressed_vocab_size)
+            for table in model.tables:
+                packed, scale = quant_fp8_blockwise(
+                    torch.randn(table.weight.shape, dtype=torch.bfloat16), block=(1, QUANT_BLOCK_SIZE)
+                )
+                table.weight.copy_(packed)
+                table.weight_scale.copy_(scale)
+
+        # seq_len=5, cp_size=4 -> full_len=8, local_len=2: rank 2 is partial ([4, 6)), rank 3 is empty ([6, 8)).
+        seq_len, cp_size = 5, 4
+        input_ids = torch.randint(0, config.vocab_size, (1, seq_len))
+        unsharded = model(input_ids)["ngram_embeds"]
+
+        local_len = (seq_len + (-seq_len % cp_size)) // cp_size
+        per_layer_shards = [[] for _ in config.layer_ids]
+        for cp_rank in range(cp_size):
+            sharded = model(input_ids, cp_size=cp_size, cp_rank=cp_rank)["ngram_embeds"]
+            assert len(sharded) == len(config.layer_ids)
+            for layer_idx, rows in enumerate(sharded):
+                assert rows.dtype is torch.bfloat16
+                assert rows.shape[1] == local_len
+                per_layer_shards[layer_idx].append(rows)
+
+        for layer_idx, shards in enumerate(per_layer_shards):
+            stitched = torch.cat(shards, dim=1)
+            torch.testing.assert_close(stitched[:, :seq_len], unsharded[layer_idx], rtol=0, atol=0)
+            assert (stitched[:, seq_len:] == 0).all()
+
 
 class TestReviewRegressions:
     def test_vision_freeze_aligner_independent_and_forward_pre_kwargs_and_dummy_filter(self):
@@ -613,7 +783,7 @@ class TestReviewRegressions:
         cfg.freeze = False
         cfg.freeze_aligner = True
         cfg.enable_vision = True
-        vis = DeepseekV41VisionEncoderAccelerated(cfg)
+        vis = DeepseekV41VisionEncoder(cfg)
         vis.freeze_model()
         assert all(p.requires_grad for p in vis.vision.parameters())
         assert not any(p.requires_grad for p in vis.aligner.parameters())
@@ -652,7 +822,7 @@ class TestReviewRegressions:
         assert len(vis._visual_output_slots) == 1 and vis._visual_output_slots[0].item is real_item
 
     def test_reentrant_gradient_checkpointing_rejected_on_llm_and_mtp(self):
-        llm = DeepseekV41LlmAccelerated(tiny_llm_config())
+        llm = DeepseekV41Llm(tiny_llm_config())
         with pytest.raises(ValueError, match="reentrant"):
             llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -670,7 +840,7 @@ class TestReviewRegressions:
                 ).to_dict()
             )
         )
-        mtp = DeepseekV41MtpAccelerated(mtp_cfg)
+        mtp = DeepseekV41Mtp(mtp_cfg)
         with pytest.raises(ValueError, match="reentrant"):
             mtp.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         mtp.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -866,6 +1036,12 @@ class TestReviewRegressions:
         out = dequantize_rows(empty_rows, empty_scales)
         assert out.shape == (0, 128) and out.dtype == torch.bfloat16
 
+        # Empty FP8 rows still reject mismatched block scale shapes or unsupported block widths.
+        for bad_scale_cols in (3, 2):
+            bad_scales = torch.empty((0, bad_scale_cols), dtype=torch.float32)
+            with pytest.raises(ValueError, match="empty fp8 rows"):
+                dequantize_rows(empty_rows, bad_scales)
+
         # Prime bucket sum exceeding logical num_embeddings fails fast even if floor & padded rows pass.
         small_cfg = DeepseekV41NgramConfig(
             layer_ids=[0],
@@ -944,9 +1120,9 @@ class TestReviewRegressions:
         vision_cfg = tiny_vision_config()
 
         with init_empty_weights():
-            llm = DeepseekV41LlmAccelerated(llm_cfg)
-            mtp = DeepseekV41MtpAccelerated(mtp_cfg)
-            vision = DeepseekV41VisionEncoderAccelerated(vision_cfg)
+            llm = DeepseekV41Llm(llm_cfg)
+            mtp = DeepseekV41Mtp(mtp_cfg)
+            vision = DeepseekV41VisionEncoder(vision_cfg)
 
         for model in (llm, mtp, vision):
             assert all(param.is_meta for param in model.parameters())

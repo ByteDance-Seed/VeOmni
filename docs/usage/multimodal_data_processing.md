@@ -240,3 +240,19 @@ data:
     use_audio_in_video: false
     sample_rate: 16000
 ```
+
+## LeRobot Episode Export
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for `build_dataset("mapping" | "iterable", ...)` using `scripts/multimodal/convert_data/lerobot_to_parquet.py` (run in a separate `lerobot==0.4.4` environment because LeRobot and VeOmni pin different `datasets` versions):
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+- **Default episode layout**: one row per episode keeping `state`, `action`, `index`, `frame_index`, `timestamp`, `task_index` (indexing `tasks`), and extra 1D `float32` `observations` aligned on the timestep axis (single-component vectors stored as 1-element lists). Video-backed RGB cameras record `{path, start, end}` windows in `videos` (paired with `video_keys`, relative to `--root`, half-open `[start, end)` seconds on the shared MP4 timeline); image-backed RGB cameras store PNG sequences under `images`.
+- **Frame layout (`--layout frame`)**: one row per timestep with inline PNGs and original `observation.state` / `action` columns.

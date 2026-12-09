@@ -45,7 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel import (
     gather_heads_scatter_seq,
     gather_outputs,
@@ -54,7 +54,9 @@ from veomni.distributed.sequence_parallel import (
 )
 from veomni.ops import VeomniOp
 
-from ....utils.conversation import ConversationItem
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DeepseekV41VisionEncoderConfig
 from .processing import (
@@ -155,7 +157,8 @@ class DeepseekV41VisionAttention(nn.Module):
         sin_full = torch.cat([sin_half, sin_half], dim=-1)
         q, k = self.veomni_rope(q, k, cos_full, sin_full)
 
-        if get_parallel_state().sp_enabled:
+        sp_enabled = is_parallel_state_initialized() and get_parallel_state().sp_enabled
+        if sp_enabled:
             sp_group = get_parallel_state().sp_group
             q = gather_seq_scatter_heads(q, seq_dim=0, head_dim=1, group=sp_group)
             k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, group=sp_group)
@@ -184,7 +187,7 @@ class DeepseekV41VisionAttention(nn.Module):
         )
         out = out.squeeze(0)
 
-        if get_parallel_state().sp_enabled:
+        if sp_enabled:
             out = gather_heads_scatter_seq(out, head_dim=1, seq_dim=0, group=sp_group)
         return self.wo(out.reshape(n, -1).to(x.dtype))
 
@@ -301,7 +304,7 @@ def build_deepseek_v41_vit_metadata(
         sin_parts.append(sin)
     cos = torch.cat(cos_parts, dim=0).to(device)
     sin = torch.cat(sin_parts, dim=0).to(device)
-    if get_parallel_state().sp_enabled:
+    if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
         pad = -cu[-1] % get_parallel_state().sp_size
         if pad:
             cu.append(cu[-1] + pad)
@@ -351,7 +354,99 @@ def scatter_deepseek_v41_visual_embeds(
         slot.item.value = item_span
 
 
-class DeepseekV41VisionEncoder(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Graph hooks for the DeepSeek-V4.1 ViT (training path).
+
+    Every user image in the micro-batch goes through one packed forward. When a
+    micro-batch holds no image at all, the CPU worker has appended a single
+    ``is_dummy`` user-image anchor, which travels the same path -- it carries patches
+    and a grid exactly like a real one, so the FSDP collectives still fire and the
+    branch stays out of the forward.
+    """
+
+    config: DeepseekV41VisionEncoderConfig
+    device: torch.device
+    dtype: torch.dtype
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._conversation_carrier: Any = None
+        self._visual_output_slots: list[_VisualOutputSlot] | None = None
+
+    @pre_forward("forward")
+    def forward_pre(
+        self,
+        conversation_list: list[list[ConversationItem]] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        self._conversation_carrier = conversation_list
+        if not getattr(self.config, "enable_vision", True):
+            self._visual_output_slots = []
+            return {"pixel_values": None}
+        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        real_items = [item for item in image_items if not item.is_dummy]
+        # Mirror ``modality_groups``: run real images when any exist; fall back to
+        # the dummy placeholder(s) only on an all-dummy micro-batch so SP scatter
+        # and gather partition the exact same item list.
+        items = real_items if real_items else image_items
+        if not items:
+            self._visual_output_slots = []
+            return {"pixel_values": None}
+        pixel_values, grids, token_types, slots = build_deepseek_v41_vit_batch(
+            items, device=self.device, dtype=self.dtype
+        )
+        vit_metadata = build_deepseek_v41_vit_metadata(
+            grids, self.config.rope_dim, self.config.rope_theta, self.device
+        )
+        if get_parallel_state().sp_size > 1:
+            pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0)
+        self._visual_output_slots = slots
+        return {
+            "pixel_values": pixel_values,
+            "grids": grids,
+            "token_types": token_types,
+            "vit_metadata": vit_metadata,
+        }
+
+    @post_forward("forward")
+    def forward_post(self, image_embeds: torch.Tensor | None = None) -> dict[str, Any]:
+        conversation = self._conversation_carrier
+        slots = self._visual_output_slots
+        self._conversation_carrier = None
+        self._visual_output_slots = None
+        if image_embeds is not None and slots:
+            ps = get_parallel_state()
+            if ps.sp_size > 1 and ps.skip_sp_gather_between_modules:
+                scatter_deepseek_v41_visual_embeds(
+                    slots,
+                    image_embeds,
+                    sp_rank=ps.sp_rank,
+                    sp_size=ps.sp_size,
+                )
+            else:
+                scatter_deepseek_v41_visual_embeds(slots, image_embeds)
+        return {"conversation_list": conversation}
+
+    def dummy_inputs(self) -> dict[str, Any]:
+        ratio, patch = self.config.downsample_ratio, self.config.patch_size
+        grids = [[ratio, ratio]]
+        from .processing import image_token_types
+
+        pixel_values = torch.zeros(ratio * ratio, 3, patch, patch, device=self.device, dtype=self.dtype)
+        vit_metadata = build_deepseek_v41_vit_metadata(
+            grids, self.config.rope_dim, self.config.rope_theta, self.device
+        )
+        if get_parallel_state().sp_size > 1:
+            pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0)
+        return {
+            "pixel_values": pixel_values,
+            "grids": grids,
+            "token_types": [image_token_types(1, 1)],
+            "vit_metadata": vit_metadata,
+        }
+
+
+class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
     """DeepSeek-V4.1 vision tower: ViT + aligner + the three learned span delimiters."""
 
     config_class = DeepseekV41VisionEncoderConfig
@@ -464,7 +559,7 @@ class DeepseekV41VisionEncoder(PretrainedOmniModule):
                 vit_metadata["cu_seqlens"],
                 vit_metadata["max_seqlen"],
             )
-        if get_parallel_state().sp_enabled:
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             features = gather_outputs(features, gather_dim=0, group=get_parallel_state().sp_group)
         cu = vit_metadata["cu_seqlens"].tolist()
         ratio = self.config.downsample_ratio

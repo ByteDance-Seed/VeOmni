@@ -474,13 +474,13 @@
     ]
   },
   {
-    "name": "muon-offload-parallel-unit",
+    "name": "muon-offload-unit",
     "suite": "unit",
     "conditional": false,
     "args": [
       "-s",
       "-x",
-      "tests/optim/test_muon_offload_parallel.py"
+      "tests/optim/test_muon_offload.py"
     ]
   },
   {
@@ -676,6 +676,16 @@
       "-s",
       "-x",
       "tests/optim/test_swap_adamw_device.py"
+    ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
     ]
   }
 ]

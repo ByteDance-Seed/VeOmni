@@ -12,7 +12,6 @@ import torch.nn.functional as F
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.seed_omni.modules.helpers import load_from_omni, save_as_omni
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_MODEL_REGISTRY,
 )
 from veomni.models.seed_omni.modules import OMNI_CONFIG_REGISTRY
@@ -36,7 +35,7 @@ def _model_cls(model_type: str):
 
 
 def _accelerated_model_cls(model_type: str):
-    return OMNI_ACCELERATED_MODEL_REGISTRY[model_type]()
+    return OMNI_MODEL_REGISTRY[model_type]()
 
 
 def _patch_local_loss_reducer(monkeypatch):
@@ -80,21 +79,26 @@ def test_text_encoder_decode_returns_single_loss_key():
 
 
 @pytest.mark.parametrize("tie_word_embeddings", [True, False])
-def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_masked_labels(
+def test_text_encoder_decode_matches_naive_cross_entropy_with_unshifted_and_masked_labels(
     monkeypatch, tie_word_embeddings
 ):
-    """Unshifted ``labels`` (including masked prompt positions) must match native ``TextEncoder.decode``."""
+    """Unshifted ``labels`` (including masked prompt positions) must match a naive CE.
+
+    The module's ``decode`` runs the ops-selected CE with an ``fsdp_group``
+    reduction; a hand-written shift + ``F.cross_entropy`` over the same logits is
+    the independent reference, so this pins the shift/ignore/label semantics
+    rather than comparing the module with itself.
+    """
     _patch_local_loss_reducer(monkeypatch)
-    import veomni.models.seed_omni.modules.text_encoder.accelerated.accelerated as text_encoder_accelerated
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_modeling
 
     monkeypatch.setattr(
-        text_encoder_accelerated,
+        text_encoder_modeling,
         "get_parallel_state",
         lambda: SimpleNamespace(fsdp_group=None),
     )
 
-    NativeTextEncoder = _model_cls("text_encoder")
-    AccTextEncoder = _accelerated_model_cls("text_encoder")
+    TextEncoderCls = _model_cls("text_encoder")
     TextEncoderCfg = _config_cls("text_encoder")
 
     cfg = TextEncoderCfg(
@@ -104,9 +108,7 @@ def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_maske
         ops_implementation={"cross_entropy_loss_implementation": "eager"},
     )
     torch.manual_seed(0)
-    native = NativeTextEncoder(cfg)
-    acc = AccTextEncoder(cfg)
-    acc.load_state_dict(native.state_dict())
+    module = TextEncoderCls(cfg)
 
     h = torch.randn(2, 5, 16)
     labels = torch.tensor(
@@ -116,9 +118,20 @@ def test_text_encoder_accelerated_decode_matches_native_with_unshifted_and_maske
         ],
         dtype=torch.long,
     )
-    native_loss = native.decode(hidden_states=h, labels=labels)["loss"]
-    acc_loss = acc.decode(hidden_states=h, labels=labels)["loss"]
-    torch.testing.assert_close(acc_loss, native_loss)
+
+    with torch.no_grad():
+        logits = module._project(h)
+        shift_logits = logits[..., :-1, :].contiguous()
+        shift_targets = labels[..., 1:].contiguous()
+        expected = torch.nn.functional.cross_entropy(
+            shift_logits.view(-1, shift_logits.size(-1)).float(),
+            shift_targets.view(-1),
+            ignore_index=IGNORE_INDEX,
+            reduction="sum",
+        ) / (shift_targets != IGNORE_INDEX).sum().clamp(min=1)
+
+    loss = module.decode(hidden_states=h, labels=labels)["loss"]
+    torch.testing.assert_close(loss, expected)
 
 
 def test_text_encoder_decode_pre_masks_sample_boundary_labels():
@@ -209,7 +222,7 @@ def test_text_encoder_decode_inference_returns_logits_only():
 
 def test_text_encoder_decode_dispatches_pre_shifted_loss(monkeypatch):
     """Untied, bias-free heads delegate loss policy to the configured ops wrapper."""
-    import veomni.models.seed_omni.modules.text_encoder.accelerated.accelerated as text_encoder_accelerated
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_accelerated
 
     reduction_group = object()
     captured = {}
@@ -230,7 +243,7 @@ def test_text_encoder_decode_dispatches_pre_shifted_loss(monkeypatch):
     te.loss_function = fake_loss_function
     hidden_states = torch.randn(5, 16)
     shift_labels = torch.tensor([1, 2, -100, 3, -100])
-    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels)
+    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels, return_logits=False)
 
     assert out["loss"].dim() == 0
     assert out["logits"] is None
@@ -255,7 +268,7 @@ def test_text_encoder_tied_head_uses_explicit_eager_loss(monkeypatch):
     te.loss_function = unexpected_loss_function
     hidden_states = torch.randn(5, 16)
     shift_labels = torch.tensor([1, 2, -100, 3, -100])
-    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels)
+    out = te.decode(hidden_states=hidden_states, shift_labels=shift_labels, return_logits=False)
 
     assert torch.isfinite(out["loss"])
     assert out["logits"].shape == (3, 64)
@@ -272,7 +285,7 @@ def test_text_encoder_decode_all_masked_span_scores_zero(monkeypatch):
         raise AssertionError("an all-masked span must not enter the fused loss (0/0)")
 
     te.loss_function = unexpected_loss_function
-    out = te.decode(hidden_states=torch.randn(5, 16), shift_labels=torch.full((5,), -100))
+    out = te.decode(hidden_states=torch.randn(5, 16), shift_labels=torch.full((5,), -100), return_logits=False)
 
     assert float(out["loss"].detach()) == 0.0
     assert out["loss"].requires_grad
@@ -394,3 +407,68 @@ def test_text_encoder_ddp_allowed_when_ep_enabled_and_emb_disabled(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="requires fsdp_mode='fsdp2'"):
         torch_parallelize.parallelize_model_ddp(te)
+
+
+def test_text_encoder_logits_only_decode_skips_parallel_state(monkeypatch):
+    """Logits-only decode returns directly without touching ParallelState."""
+    import veomni.models.seed_omni.modules.text_encoder.modeling as text_encoder_mod
+
+    def _boom():
+        raise AssertionError("logits-only decode must not consult get_parallel_state()")
+
+    monkeypatch.setattr(text_encoder_mod, "get_parallel_state", _boom)
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=True))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16))
+    assert out["loss"] is None
+    assert out["logits"].shape == (1, 3, 32)
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [True, False])
+@pytest.mark.parametrize("label_key", ["labels", "shift_labels"])
+def test_text_encoder_standalone_labeled_decode_preserves_full_logits(monkeypatch, tie_word_embeddings, label_key):
+    """Standalone labeled decode preserves token-aligned logits without VeOmni ParallelState."""
+    import veomni.models.loss_utils.cross_entropy_loss as ce_mod
+    import veomni.models.seed_omni.modules.text_encoder.modeling as te_mod
+
+    def _boom():
+        raise AssertionError("standalone labeled decode must not call get_parallel_state() when uninitialized")
+
+    monkeypatch.setattr(te_mod, "is_parallel_state_initialized", lambda: False)
+    monkeypatch.setattr(te_mod, "get_parallel_state", _boom)
+    monkeypatch.setattr(ce_mod, "get_parallel_state", _boom)
+
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=tie_word_embeddings))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16), **{label_key: torch.tensor([[-100, 2, -100]])})
+    assert torch.isfinite(out["loss"])
+    assert out["logits"] is not None
+    assert out["logits"].shape == (1, 3, 32)
+    assert int(out["loss_tokens"].item()) == 1
+
+
+def test_text_encoder_labeled_decode_uses_fsdp_group_when_parallel_state_initialized(monkeypatch):
+    """When VeOmni ParallelState is initialized, labeled decode preserves DP-reduced loss."""
+    import veomni.models.seed_omni.modules.text_encoder.modeling as te_mod
+
+    reduction_group = object()
+    captured = {}
+    monkeypatch.setattr(te_mod, "is_parallel_state_initialized", lambda: True)
+    monkeypatch.setattr(
+        te_mod, "get_parallel_state", lambda: SimpleNamespace(fsdp_group=reduction_group, sp_enabled=False)
+    )
+
+    def fake_causal_loss(**kwargs):
+        captured.update(kwargs)
+        return kwargs["logits"].sum() * 0, kwargs["logits"], None
+
+    monkeypatch.setattr(te_mod, "ForCausalLMLoss", fake_causal_loss)
+
+    TextEncoder = _model_cls("text_encoder")
+    TextEncoderCfg = _config_cls("text_encoder")
+    te = TextEncoder(TextEncoderCfg(vocab_size=32, hidden_size=16, tie_word_embeddings=False))
+    out = te.decode(hidden_states=torch.randn(1, 3, 16), labels=torch.tensor([[-100, 2, -100]]))
+    assert out["logits"].shape == (1, 3, 32)
+    assert captured["loss_reduction_group"] is reduction_group

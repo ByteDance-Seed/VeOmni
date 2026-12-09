@@ -1,6 +1,6 @@
 # Trainer
 
-This document details the Trainer system in VeOmni. While [Basic Modules](./basic_modules.md) introduces the individual components (Dataset, Model, Parallel State, etc.), the `BaseTrainer` orchestrates these components to execute the training loop, handle distributed training complexities, and manage the training lifecycle through callbacks.
+This document details the Trainer system in VeOmni. `BaseTrainer` orchestrates the dataset, model runtime, parallel state, and optimizer to execute the training loop, handle distributed training complexities, and manage the training lifecycle through callbacks.
 
 ## Base Trainer
 
