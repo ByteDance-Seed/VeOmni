@@ -195,7 +195,10 @@ def _encode_native_wav(samples, rate) -> tuple[bytes, str]:
     mono = _to_mono_float32(samples)
     buffer = io.BytesIO()
     soundfile.write(buffer, mono, rate_int, format="WAV", subtype="PCM_16")
-    return buffer.getvalue(), _waveform_identity(mono, rate_int)
+    # Derive clip identity from the written WAV so a raw array and the WAV
+    # encoded from it always receive the exact same identity after PCM_16
+    # quantization.
+    return _validate_encoded_bytes(buffer.getvalue())
 
 
 def extract_clip(value, declared_rate: int | None = None) -> tuple[bytes, str]:

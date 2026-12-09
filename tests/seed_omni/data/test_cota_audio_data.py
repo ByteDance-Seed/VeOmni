@@ -922,6 +922,11 @@ def test_identical_waveforms_with_different_wav_metadata_share_clip_identity():
     assert bytes_a == wav_a and bytes_b == wav_b
     assert id_a == id_b
 
+    # A raw float array and the PCM_16 WAV encoded from it must also share identity.
+    wav_from_array, id_from_array = conv.extract_clip({"array": tone, "sampling_rate": 16000})
+    _, id_from_wav = conv.extract_clip({"bytes": wav_from_array})
+    assert id_from_array == id_from_wav == id_a
+
 
 def test_cota_empty_split_does_not_clobber_existing_shards(tmp_path):
     """If a rerun produces an empty split, existing train/val shards must remain untouched."""
