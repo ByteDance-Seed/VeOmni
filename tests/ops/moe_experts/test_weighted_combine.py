@@ -24,7 +24,21 @@ from veomni.utils.device import (
 )
 @pytest.mark.parametrize(
     "tokens,hidden,topk",
-    [(7, 16, 1), (7, 16, 2), (17, 48, 4), (128, 512, 8), (5, 32, 16), (2048, 2048, 8)],
+    [
+        (7, 16, 1),
+        (7, 16, 2),
+        (17, 48, 4),
+        (128, 512, 8),
+        (5, 32, 16),
+        (2048, 2048, 8),
+        pytest.param(
+            8192,
+            2048,
+            1,
+            marks=pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Exercises the Ascend forward grid limit"),
+            id="npu-forward-grid-over-limit",
+        ),
+    ],
 )
 def test_native_weighted_combine_matches_eager(tokens, hidden, topk):
     device = get_device_type()

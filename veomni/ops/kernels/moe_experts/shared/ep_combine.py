@@ -4,7 +4,10 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["count"])
+_ASCEND_CORE_DIM_LIMIT = 65535
+
+
+@triton.jit(do_not_specialize=["count", "program_offset"])
 def _alias_maps(
     logical_order,
     logical_to_physical,
@@ -13,8 +16,13 @@ def _alias_maps(
     logical_rank,
     count,
     BLOCK: tl.constexpr,
+    program_offset,
+    HAS_PROGRAM_OFFSET: tl.constexpr,
 ):
-    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    program = tl.program_id(0).to(tl.int64)
+    if HAS_PROGRAM_OFFSET:
+        program += program_offset
+    index = program * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     occurrence = tl.load(logical_order + index, index < count, other=0)
     physical = tl.load(logical_to_physical + index, index < count, other=0)
     tl.store(physical_by_occurrence + occurrence, physical, index < count)
@@ -22,12 +30,24 @@ def _alias_maps(
     tl.store(logical_rank + occurrence, index, index < count)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["program_offset"])
 def _weighted_combine_forward(
-    X, W, RANKS, MAP, Y, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr, NPU: tl.constexpr
+    X,
+    W,
+    RANKS,
+    MAP,
+    Y,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NPU: tl.constexpr,
+    program_offset,
+    HAS_PROGRAM_OFFSET: tl.constexpr,
 ):
     tiles: tl.constexpr = triton.cdiv(H, BLOCK)
     program = tl.program_id(0).to(tl.int64)
+    if HAS_PROGRAM_OFFSET:
+        program += program_offset
     token = program // tiles
     columns = (program % tiles) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     slots = tl.arange(0, TOPK)
@@ -52,7 +72,7 @@ def _weighted_combine_forward(
     tl.store(Y + token * H + columns, result.to(Y.dtype.element_ty), columns < H)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["program_offset"])
 def _weighted_combine_backward(
     X,
     W,
@@ -65,9 +85,13 @@ def _weighted_combine_backward(
     NEED_INPUT: tl.constexpr,
     NEED_WEIGHTS: tl.constexpr,
     BLOCK: tl.constexpr,
+    program_offset,
+    HAS_PROGRAM_OFFSET: tl.constexpr,
 ):
     tiles: tl.constexpr = triton.cdiv(H, BLOCK)
     program = tl.program_id(0).to(tl.int64)
+    if HAS_PROGRAM_OFFSET:
+        program += program_offset
     physical = program // tiles
     column = (program % tiles) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     occurrence = tl.load(ORDER + physical)
@@ -84,16 +108,42 @@ def _weighted_combine_backward(
         tl.store(PRODUCT + physical * H + column, product, column < H)
 
 
+def _launch_combine_kernel(kernel, programs, on_npu, *args, **kwargs):
+    if not on_npu or programs <= _ASCEND_CORE_DIM_LIMIT:
+        kernel[(programs,)](*args, program_offset=None, HAS_PROGRAM_OFFSET=False, **kwargs)
+        return
+
+    # CANN limits coreDim. Each launch covers a disjoint range of program IDs.
+    for start in range(0, programs, _ASCEND_CORE_DIM_LIMIT):
+        size = min(programs - start, _ASCEND_CORE_DIM_LIMIT)
+        kernel[(size,)](*args, program_offset=start, HAS_PROGRAM_OFFSET=True, **kwargs)
+
+
 def build_alias_maps(logical_order, logical_to_physical, direct, inverse, ranks):
     """Build the maps for weighting physical replica rows in logical order."""
     count = logical_order.numel()
-    _alias_maps[(triton.cdiv(count, 256),)](logical_order, logical_to_physical, direct, inverse, ranks, count, 256)
+    _launch_combine_kernel(
+        _alias_maps,
+        triton.cdiv(count, 256),
+        logical_order.device.type == "npu",
+        logical_order,
+        logical_to_physical,
+        direct,
+        inverse,
+        ranks,
+        count,
+        256,
+    )
 
 
 def weighted_combine_forward(value, weights, ranks, direct, output):
     """Combine weighted replica rows into the caller-provided output."""
     rows, hidden = output.shape
-    _weighted_combine_forward[(rows * triton.cdiv(hidden, 256),)](
+    on_npu = value.device.type == "npu"
+    _launch_combine_kernel(
+        _weighted_combine_forward,
+        rows * triton.cdiv(hidden, 256),
+        on_npu,
         value,
         weights,
         ranks,
@@ -102,7 +152,7 @@ def weighted_combine_forward(value, weights, ranks, direct, output):
         hidden,
         weights.shape[1],
         256,
-        value.device.type == "npu",
+        on_npu,
         num_warps=4,
         enable_fp_fusion=False,
     )
@@ -111,7 +161,10 @@ def weighted_combine_forward(value, weights, ranks, direct, output):
 def weighted_combine_backward(value, weights, gradient, inverse, dx, product):
     """Write the requested value gradients and routing-weight products."""
     rows, hidden = value.shape
-    _weighted_combine_backward[(rows * triton.cdiv(hidden, 256),)](
+    _launch_combine_kernel(
+        _weighted_combine_backward,
+        rows * triton.cdiv(hidden, 256),
+        value.device.type == "npu",
         value,
         weights,
         gradient,
