@@ -1,0 +1,3 @@
+sources:
+  - path: /path/to/your/sft_dataset
+    weight: 1.0

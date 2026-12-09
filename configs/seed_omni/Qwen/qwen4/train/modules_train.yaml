@@ -1,0 +1,20 @@
+qwen4_vision:
+  model_path: qwen4_vision
+qwen4_text_encoder:
+  model_path: qwen4_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+qwen4_ple:
+  model_path: qwen4_ple
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+qwen4_llm:
+  model_path: qwen4_llm
+  model_config:
+    return_pre_mixer_hidden_states: true
+qwen4_mtp:
+  model_path: qwen4_mtp
+  model_config:
+    detach_backbone: false
