@@ -24,6 +24,13 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 
+## DeepSeek-V4 Lightning Indexer Training
+
+Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.
+Select `triton` for both DSA indexer and attention on AMD ROCm, or `tilelang`
+for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
+`ulysses_size: 1` and `cp_size: 1`.
+
 ## DeepSeek-V4 mHC on ROCm
 
 Set `model.ops_implementation.mhc_implementation: triton` to use the ROCm

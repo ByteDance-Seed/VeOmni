@@ -6,7 +6,7 @@ Every HF-derived model lives in a single file: `veomni/models/transformers/<m>/m
 
 ```python
 # Upstream-Module: transformers.models.<m>.modeling_<m>
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 ```
 
 - Replace `PreTrainedModel` import with `from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel`.
