@@ -978,6 +978,88 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
 
+    def _forward_cached(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: Cache,
+    ) -> torch.Tensor:
+        """Vectorized causal QSA selection for cached inference (prefill and decode)."""
+        batch_size, seq_len, _ = hidden_states.shape
+        device = hidden_states.device
+        if self.index_kv_heads != 1:
+            raise ValueError(
+                f"Qwen4-Exp compact QSA currently requires one indexer KV head; got {self.index_kv_heads}."
+            )
+
+        full_cos, full_sin = position_embeddings
+        current_cos = full_cos[:, -seq_len:, :]
+        current_sin = full_sin[:, -seq_len:, :]
+
+        qk = self.index_qk_proj(hidden_states)
+        q_width = self.index_n_heads * self.index_head_dim
+        q, raw_keys = torch.split(qk, [q_width, self.index_head_dim], dim=-1)
+        q = self.q_layernorm(q.reshape(batch_size, seq_len, self.index_n_heads, self.index_head_dim))
+        q, _ = self.veomni_rope(q, q, current_cos, current_sin, unsqueeze_dim=2)
+
+        raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
+        kv_len = raw_keys.shape[1]
+        past_len = kv_len - seq_len
+        output_width = self.token_budget + self.compress_ratio - 1
+        query_positions = past_len + torch.arange(seq_len, device=device, dtype=torch.long)
+
+        num_blocks = kv_len // self.compress_ratio
+        if num_blocks > 0:
+            block_starts = torch.arange(num_blocks, device=device, dtype=torch.long) * self.compress_ratio
+            pooled_keys = (
+                raw_keys[:, : num_blocks * self.compress_ratio]
+                .view(batch_size, num_blocks, self.compress_ratio, self.index_head_dim)
+                .float()
+                .mean(dim=2)
+                .to(raw_keys.dtype)
+            )
+            pooled_keys = self.k_layernorm(pooled_keys)
+            block_cos = full_cos[:, block_starts, :]
+            block_sin = full_sin[:, block_starts, :]
+            pooled_keys, _ = self.veomni_rope(
+                pooled_keys.unsqueeze(1),
+                pooled_keys.unsqueeze(1),
+                block_cos,
+                block_sin,
+            )
+            pooled_keys = pooled_keys.squeeze(1)
+
+            top_count = min(self.block_topk, num_blocks)
+            block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=device)
+            scores = torch.einsum("blhd,bnd->blnh", q.float(), pooled_keys.float())
+            scores = torch.relu(scores).sum(dim=-1) / (self.index_head_dim**0.5)
+            visible = (block_starts[None, None, :] + self.compress_ratio - 1) <= query_positions[None, :, None]
+            top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
+            selected_starts = block_starts[top_blocks].to(torch.int32)
+            selected_local = (
+                (selected_starts[..., None] + block_offsets).masked_fill(~top_valid[..., None], -1).flatten(-2)
+            )
+        else:
+            selected_local = torch.empty(batch_size, seq_len, 0, dtype=torch.int32, device=device)
+
+        visible_count = query_positions[None, :] + 1
+        tail_count = torch.remainder(visible_count, self.compress_ratio)
+        tail_start = torch.div(visible_count, self.compress_ratio, rounding_mode="floor") * self.compress_ratio
+        tail_offsets = torch.arange(self.compress_ratio - 1, device=device)
+        tails = (tail_start[..., None] + tail_offsets).to(torch.int32)
+        tails = tails.masked_fill(tail_offsets[None, None, :] >= tail_count[..., None], -1)
+        if batch_size > 1:
+            tails = tails.expand(batch_size, -1, -1)
+
+        selected_local = torch.cat((selected_local, tails), dim=-1)
+        if selected_local.shape[-1] < output_width:
+            selected_local = torch.nn.functional.pad(
+                selected_local,
+                (0, output_width - selected_local.shape[-1]),
+                value=-1,
+            )
+        return selected_local[..., :output_width].to(torch.int32).contiguous()
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -993,10 +1075,11 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         # across the sequence-parallel group while returning local query selections.
         del attention_mask
         parallel_state = get_parallel_state()
+        sp_enabled, group, rank, world_size = _qwen4_exp_sequence_parallel_state(parallel_state)
         if past_key_values is not None:
-            raise NotImplementedError("Qwen4-Exp compact QSA does not support a KV/indexer cache.")
-
-        _, group, rank, world_size = _qwen4_exp_sequence_parallel_state(parallel_state)
+            if sp_enabled:
+                raise NotImplementedError("Qwen4-Exp compact QSA does not support a KV/indexer cache under SP/CP.")
+            return self._forward_cached(hidden_states, position_embeddings, past_key_values)
         batch_size, local_seq_len, _ = hidden_states.shape
         global_seq_len = local_seq_len * world_size
         if global_seq_len + self.compress_ratio > torch.iinfo(torch.int32).max:
@@ -1928,27 +2011,31 @@ class Qwen4ExpTextPLELayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         past_key_values: Cache | None,
         conv_mask: torch.Tensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         packed_positions: torch.Tensor | None = None,
         packed_boundary_indices: torch.Tensor | None = None,
+        ple_embeddings: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if packed_positions is not None and past_key_values is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
         # --- Patch.1: Run the PLE layer with VeOmni sequence-parallel handling. ---
         # Keep FP32 PLE master weights while casting sparse lookup results to the
         # activation dtype before the result all-to-all and downstream projections.
-        embeddings = self.ple_embedding(
-            input_ids,
-            past_key_values,
-            output_dtype=hidden_states.dtype,
-            cu_seq_lens_q=cu_seq_lens_q,
-            packed_seq_lens=packed_seq_lens,
-            packed_positions=packed_positions,
-        )
+        if ple_embeddings is not None:
+            embeddings = ple_embeddings.to(dtype=hidden_states.dtype)
+        else:
+            embeddings = self.ple_embedding(
+                input_ids,
+                past_key_values,
+                output_dtype=hidden_states.dtype,
+                cu_seq_lens_q=cu_seq_lens_q,
+                packed_seq_lens=packed_seq_lens,
+                packed_positions=packed_positions,
+            )
         # --- Patch.1 ---
         key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
         value = self.value_proj(embeddings)
@@ -2015,6 +2102,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         ple_packed_positions: torch.Tensor | None = None,
         ple_packed_boundary_indices: torch.Tensor | None = None,
         qsa_metadata: PreparedQSAMetadata | None = None,
+        ple_embeddings: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
         # --- Patch.1: Thread the packed boundaries into the PLE token mixers. ---
@@ -2034,6 +2122,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 packed_seq_lens=packed_seq_lens,
                 packed_positions=ple_packed_positions,
                 packed_boundary_indices=ple_packed_boundary_indices,
+                ple_embeddings=ple_embeddings,
             )
         # --- Patch.1 ---
 
@@ -2130,10 +2219,14 @@ class Qwen4ExpModelOutputWithPast(BaseModelOutputWithPast):
     rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
         The rope index difference between sequence length and multimodal rope.
         The attribute is deprecated and will be removed in v5.20, use `model.base_model.rope_deltas` instead.
+    pre_mixer_hidden_states (`torch.FloatTensor` of shape `(batch_size, sequence_length, hc_count * hidden_size)`, *optional*):
+        Multi-stream hyper-connection hidden states right before `hyper_connection_mixer`, populated only when
+        `return_pre_mixer_hidden_states=True`.
     """
 
     rope_deltas: torch.LongTensor | None = None
     router_logits: tuple[torch.FloatTensor] | None = None
+    pre_mixer_hidden_states: torch.FloatTensor | None = None
 
 
 # ======================================================================
@@ -2175,12 +2268,19 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
+        ple_embeddings_by_layer: dict[int, torch.Tensor] | None = None,
+        return_pre_mixer_hidden_states: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
         r"""
         ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Original token ids used by Per-Layer Embedding (PLE). This is only needed when PLE is enabled and
             `inputs_embeds` are passed instead of `input_ids`.
+        ple_embeddings_by_layer (`dict[int, torch.Tensor]`, *optional*):
+            Pre-computed PLE n-gram embeddings keyed by 0-indexed decoder layer id. When supplied for every
+            configured PLE layer, skips internal `ple_embedding` lookup and `reverse_embedding`.
+        return_pre_mixer_hidden_states (`bool`, *optional*, defaults to `False`):
+            Whether to also return the 4-stream hyper-connection hidden states before `hyper_connection_mixer`.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -2213,7 +2313,10 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
         # --- Patch.5 ---
         # CODEPATH: @ArthurZucker fix flagging for no reason here
-        if self.config.ple_layer_ids and ple_input_ids is None:
+        external_ple_complete = ple_embeddings_by_layer is not None and all(
+            (layer_id - 1) in ple_embeddings_by_layer for layer_id in (self.config.ple_layer_ids or ())
+        )
+        if self.config.ple_layer_ids and not external_ple_complete and ple_input_ids is None:
             # If we do not have input_ids but have ple, we need to revert the embeddings to find back the ids
             ple_input_ids = input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
 
@@ -2306,7 +2409,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # --- Patch.4 ---
 
         # CODEPATH: @ArthurZucker fix flagging for no reason here
-        if self.config.ple_layer_ids and conv_mask is not None:
+        if self.config.ple_layer_ids and ple_input_ids is not None and conv_mask is not None:
             eos_token_id = self.config.eos_token_id
             eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
             ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
@@ -2335,7 +2438,10 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             )
 
         # --- Patch.4: Run the patched decoder layers and restore the output layout. ---
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            layer_ple_embeddings = (
+                ple_embeddings_by_layer.get(layer_idx) if ple_embeddings_by_layer is not None else None
+            )
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -2349,15 +2455,18 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 ple_packed_positions=ple_packed_positions,
                 ple_packed_boundary_indices=ple_packed_boundary_indices,
                 qsa_metadata=qsa_metadata,
+                ple_embeddings=layer_ple_embeddings,
                 **kwargs,
             )
         # --- Patch.4 ---
 
+        pre_mixer_hidden_states = hidden_states if return_pre_mixer_hidden_states else None
         hidden_states = self.hyper_connection_mixer(hidden_states)
 
         return Qwen4ExpModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=past_key_values,
+            pre_mixer_hidden_states=pre_mixer_hidden_states,
         )
 
     def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
