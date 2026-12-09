@@ -1292,16 +1292,31 @@ def test_joint_batch_counts_each_drawn_mode():
     assert action_gradient is not None and torch.count_nonzero(action_gradient) > 0
 
 
-def test_action_recipe_shares_one_graph_and_one_modules_file():
+def test_action_recipes_share_one_graph():
     import yaml
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
-    recipe = yaml.safe_load((root / "online.yaml").read_text())
-    modules = yaml.safe_load((root / "modules_train.yaml").read_text())
-    assert recipe["data"]["mm_configs"]["mode"] == "wam"
-    assert recipe["model"]["model_config"]["modules"].endswith("modules_train.yaml")
-    assert recipe["model"]["model_config"]["train_graph"].endswith("graph_online.yaml")
-    assert modules["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
+    expected = {
+        "libero_lerobot_v3_wam.yaml": ("cosmos3_libero_lerobot_v3", "wam", "modules_train.yaml"),
+        "droid_wam.yaml": ("cosmos3_droid", "wam", "modules_droid.yaml"),
+        "droid_forward_dynamics.yaml": ("cosmos3_droid", "forward_dynamics", "modules_droid.yaml"),
+    }
+    graphs = set()
+    for name, (source, mode, modules_name) in expected.items():
+        recipe = yaml.safe_load((root / name).read_text())
+        assert recipe["data"]["source_name"] == source
+        assert recipe["data"]["mm_configs"]["mode"] == mode
+        assert recipe["model"]["model_config"]["modules"].endswith(modules_name)
+        graphs.add(recipe["model"]["model_config"]["train_graph"])
+    assert graphs == {"configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"}
+    libero = yaml.safe_load((root / "modules_train.yaml").read_text())
+    droid = yaml.safe_load((root / "modules_droid.yaml").read_text())
+    assert libero["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
+    assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
+    assert libero["cosmos3_flow_connector"]["model_config"]["resolution"] == "256"
+    assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
+    assert libero["cosmos3_vae"]["model_config"]["sample_fps"] == 20
+    assert droid["cosmos3_vae"]["model_config"]["sample_fps"] == 15
 
 
 def test_recipe_modules_choose_whether_the_action_projection_trains():
@@ -1319,6 +1334,7 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
     [
         "t2v/modules_train.yaml",
         "action/modules_train.yaml",
+        "action/modules_droid.yaml",
         "t2v/modules_offline_embedding.yaml",
     ],
 )

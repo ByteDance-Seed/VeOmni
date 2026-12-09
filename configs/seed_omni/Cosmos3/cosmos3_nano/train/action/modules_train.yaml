@@ -1,4 +1,5 @@
-# Cosmos3-Nano action modules. The action projection trains; t2v freezes it.
+# Cosmos3-Nano LIBERO action modules. The action projection trains; t2v freezes it.
+# DROID SFT uses modules_droid.yaml (15 fps, resolution 480).
 #
 # Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
 # module with decoder blocks; the others have nothing to recompute and do not support it.

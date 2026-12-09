@@ -1,0 +1,56 @@
+# Cosmos3-Nano DROID action modules. Shared by droid_wam and droid_forward_dynamics.
+# LIBERO SFT uses modules_train.yaml (20 fps, resolution 256).
+#
+# Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
+# module with decoder blocks; the others have nothing to recompute and do not support it.
+#
+# Joint training of both towers: set `train_joint_reasoner: true` on BOTH
+# cosmos3_text_encoder (releases embed_tokens) and cosmos3_mot (releases the
+# reasoner blocks).
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    train_joint_reasoner: false
+    max_sequence_length: 2048
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    # The preprocessor already cut a 17-frame, 15 fps window. Sampling at that
+    # rate keeps every frame (17 = 4k+1), so the 16 action steps stay aligned.
+    sample_fps: 15
+    min_frames: 5
+    max_frames: 117
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+  model_config:
+    train_joint_reasoner: false
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    freeze_action: false
+    # Drops the wam and inverse-dynamics video terms. A forward_dynamics sample
+    # with this 0 still counts its later video frames at the connector default, 10.
+    loss_scale: 0
+    num_train_timesteps: 1000
+    train_time_video_distribution: waver
+    resolution: "480"
+    shift:
+      "256": 3
+      "480": 5
+      "720": 10
+    conditioning_config:  # clean latent-prefix frames: 70% T2V, 20% I2V, 10% V2V
+      0: 0.7
+      1: 0.2
+      2: 0.1
+    seed: 42

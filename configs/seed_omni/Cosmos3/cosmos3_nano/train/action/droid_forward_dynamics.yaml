@@ -1,22 +1,15 @@
-# Cosmos3-Nano action training, online. One graph and one modules file.
-# data.mm_configs.mode selects the mask. The default is wam.
+# Cosmos3-Nano DROID forward-dynamics SFT. mode is forward_dynamics.
+# The 16-step window matches the official forward-dynamics chunk. DROID_mini mixes
+# success/ and failure/, which is the split this recipe trains on. Relative mp4
+# paths join data.train_path.
 #
-#   wam                latent frame 0 clean, action noised, video term dropped
-#   forward_dynamics   frame 0 and the action clean; later video frames count at 10
-#   inverse_dynamics   every latent clean, action noised, video term 0
-#   joint              each sample draws one of the three; action_mode_seed is the draw
-#
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/online.yaml \
-#     --data.mm_configs.mode forward_dynamics
-#
-# Relative mp4 paths in the shards are joined to data.train_path. The data path
-# stays the LIBERO shards until the DROID set is available.
+#   bash train.sh tasks/omni/train_omni.py \
+#     configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_train.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_droid.yaml
     train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
@@ -58,13 +51,13 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
+  train_path: /mnt/hdfs/user_dir/veomni_omni/datasets/cosmos3/DROID_mini/seedomni
   train_size: 1000000000000
   # mapping, not iterable: its sampler cursor resumes exactly. A plain iterable dataset sharded
   # over more than one dp rank saves no cursor, so a resumed run would restart the stream.
   datasets_type: mapping
   data_type: seedomni_lerobot
-  source_name: cosmos3_libero_lerobot_v3
+  source_name: cosmos3_droid
   # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
   # which the accelerator block turns on.
   max_seq_len: 45056
@@ -78,7 +71,7 @@ data:
     # those frames. A set fps would subsample them and the 16 action steps would
     # no longer line up.
     fps: null
-    mode: wam
+    mode: forward_dynamics
     action_mode_seed: 42
 
 train:
@@ -91,11 +84,11 @@ train:
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_action
+    output_dir: outputs/cosmos3_nano_droid_forward_dynamics
     save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_action
+    name: cosmos3_nano_droid_forward_dynamics
