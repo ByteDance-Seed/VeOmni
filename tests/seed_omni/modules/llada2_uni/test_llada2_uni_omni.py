@@ -22,7 +22,6 @@ from PIL import Image
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
-from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules import (
@@ -37,6 +36,7 @@ from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.processing impor
 )
 from veomni.models.seed_omni.modules.llada2_uni.llm.configuration import LLaDA2UniConfig
 from veomni.models.seed_omni.utils.conversation import ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

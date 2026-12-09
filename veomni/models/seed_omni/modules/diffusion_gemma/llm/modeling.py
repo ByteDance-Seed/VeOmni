@@ -1049,7 +1049,7 @@ def _create_encoder_masks_for_generate(
         "config": text_cfg,
         "inputs_embeds": inputs_embeds,
         "attention_mask": attention_mask,
-        "past_key_values": past_key_values,
+        "cache": past_key_values,
         "position_ids": position_ids,
     }
     if getattr(text_cfg, "use_bidirectional_attention", None) == "vision":
@@ -1874,7 +1874,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                     "config": text_cfg,
                     "inputs_embeds": inputs_embeds,
                     "attention_mask": attention_mask,
-                    "past_key_values": past_key_values,
+                    "cache": past_key_values,
                     "position_ids": position_ids,
                 }
                 with uncompiled_block_masks(text_cfg._attn_implementation in _FLEX_ATTENTION_IMPLS):

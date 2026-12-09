@@ -129,7 +129,7 @@ def bidirectional_attention_mask(
         config=config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=past_key_values,
     )
 
 

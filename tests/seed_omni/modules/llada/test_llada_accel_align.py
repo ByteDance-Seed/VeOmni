@@ -29,12 +29,12 @@ from torch.distributed.tensor import DTensor
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.llada.hf_layout import LLADA_HF_LAYOUT
 from veomni.models.seed_omni.modules.llada.llm.configuration import LLaDAConfig
 from veomni.models.seed_omni.utils.conversation import ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
