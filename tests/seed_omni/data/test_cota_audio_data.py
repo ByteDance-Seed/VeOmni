@@ -375,6 +375,97 @@ def test_bare_and_bracketed_verdicts_are_both_read():
         assert parsed["letter"] == expected, verdict
 
 
+@pytest.mark.parametrize("verdict", ["The answer is A", "The answer is B", "The answer is d"])
+def test_an_unpunctuated_verdict_inside_the_response_wrapper_is_read(verdict):
+    """CoTA does not always punctuate the verdict, so in ``<RESPONSE>The answer is
+    B</RESPONSE>`` the letter is followed by ``<`` and the "ends the verdict"
+    lookahead rejected the row — a drop for a verdict that is unambiguous once the
+    wrapper the corpus itself added is taken off."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(
+        f"<audio>{COTA_QUESTION}",
+        f"<THINK><PLANNING>p</PLANNING></THINK><RESPONSE>{verdict}</RESPONSE>",
+    )
+    assert parsed["letter"] == verdict[-1].lower()
+
+
+def test_a_bare_verdict_is_read_without_the_response_wrapper():
+    """The wrapper is optional in CoTA, so the same row without it must parse to
+    the same letter — and prose must still be rejected either way."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(f"<audio>{COTA_QUESTION}", "<THINK><PLANNING>p</PLANNING></THINK>The answer is B")
+    assert parsed["letter"] == "b"
+
+
+def test_a_verdict_outside_the_wrapper_wins_over_one_inside_it():
+    """Unwrapping is a fallback, not the first read. If a turn states its verdict
+    outside ``<RESPONSE>`` and something else inside it, the row's own verdict is
+    the one after ``</THINK>`` — taking the wrapper's instead would relabel it."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(
+        f"<audio>{COTA_QUESTION}",
+        "<THINK><PLANNING>p</PLANNING></THINK>The answer is C. <RESPONSE>The answer is B</RESPONSE>",
+    )
+    assert parsed["letter"] == "c"
+
+
+def test_an_explained_verdict_in_the_reasoning_is_rewritten_with_the_shuffle():
+    """A chain that states the answer and argues for it in one sentence — "the
+    answer is B because the voice is light" — has to follow the permutation like
+    any other reference. Holding it to the final-verdict rule left it pointing at
+    the old letter, so the row supervised two contradictory answers."""
+    prepare = _prepare_module()
+    assistant = (
+        "<THINK><PLANNING>p</PLANNING>"
+        "<REASONING>The answer is B because the voice is lighthearted.</REASONING></THINK>"
+        "<RESPONSE>The answer is B.</RESPONSE>"
+    )
+    parsed = prepare.parse_row(f"<audio>{COTA_QUESTION}", assistant)
+
+    moved = 0
+    for index in range(40):
+        remapped = prepare.remap_options(parsed, seed=42, audio_sha=f"{index:064x}")
+        letter = remapped["letter"]
+        reasoning = remapped["reasoning"]
+        assert f"answer is {letter} because" in reasoning
+        if letter != "B":
+            moved += 1
+            assert "answer is B" not in reasoning
+    assert moved >= 20, moved
+
+
+@pytest.mark.parametrize("prose", ["the answer is a dog", "the answer is an apple", "the answer is a lot lighter"])
+def test_prose_after_answer_is_is_not_rewritten(prose):
+    """Only a letter that names an option is remapped. Rewriting the article in
+    "the answer is a dog" would turn ordinary reasoning into a reference to a
+    letter the chain never mentioned."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(
+        f"<audio>{COTA_QUESTION}",
+        f"<THINK><REASONING>{prose}, so no.</REASONING></THINK><RESPONSE>The answer is B.</RESPONSE>",
+    )
+    for index in range(20):
+        remapped = prepare.remap_options(parsed, seed=7, audio_sha=f"{index:064x}")
+        assert prose in remapped["reasoning"], remapped["reasoning"]
+
+
+def test_only_an_upper_case_letter_is_a_bare_verdict_reference():
+    """CoTA spells an option in upper case and writes prose in lower case, so an
+    upper-case letter after "answer is" is the only bare form read as a reference.
+    A lower-case one is never guessed at: "the answer is a dog" is the article,
+    and a rule that also read lower case would have to decide which one it is."""
+    prepare = _prepare_module()
+    parsed = prepare.parse_row(
+        f"<audio>{COTA_QUESTION}",
+        "<THINK><REASONING>the answer is b is what a careless reader assumes.</REASONING>"
+        "</THINK><RESPONSE>The answer is B.</RESPONSE>",
+    )
+    for index in range(20):
+        remapped = prepare.remap_options(parsed, seed=11, audio_sha=f"{index:064x}")
+        # The lower-case reference is left exactly as written, whatever the answer did.
+        assert "the answer is b is" in remapped["reasoning"], remapped["reasoning"]
+
+
 def test_reasoning_outside_the_section_tags_is_kept_in_order():
     """A chain often opens with a sentence before its first section. ``findall``
     over the section pattern drops exactly that, and a chain with one tagged

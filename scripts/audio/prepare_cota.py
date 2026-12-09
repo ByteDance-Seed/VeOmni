@@ -82,10 +82,19 @@ LETTERS = "abcd"
 # ``<PLANNING>`` / ``<CAPTION>`` / ``<REASONING>`` inside it.
 SECTION_RE = re.compile(r"<(PLANNING|CAPTION|REASONING|SUMMARY)>(.*?)</\1>", re.S)
 TAG_RE = re.compile(r"<[^>]+>")
+# The optional wrapper CoTA puts around the final verdict, outside ``</THINK>``.
+RESPONSE_RE = re.compile(r"<RESPONSE>(.*?)</RESPONSE>", re.S)
 
 # "(a) option text" — the marker that separates the four options. Case
 # insensitive because a corpus that upper-cases its labels is the same corpus.
 OPTION_SPLIT_RE = re.compile(r"\(([a-dA-D])\)\s*")
+
+# What may end a letter that is meant as an option rather than as a word. A bare
+# letter followed by anything else is prose — the article in "the answer is a dog"
+# is not option A, and rewriting it would corrupt the sentence.
+VERDICT_TERMINATORS = ".,;:!?)]}"
+VERDICT_END = "[" + re.escape(VERDICT_TERMINATORS) + "]"
+_VERDICT_WORDS = r"(?i:(?P<verdict>(?:the\s+)?(?:correct\s+)?answer\s+is\s*))"
 
 # The verdict itself. A bare letter has to *end* the verdict — bracketed, or
 # followed only by punctuation or end of text. A looser pattern reads the article
@@ -97,22 +106,28 @@ VERDICT_RE = re.compile(
     r"(?i)(?:the\s+)?(?:correct\s+)?answer\s+is\s*"
     r"(?:\((?P<bracketed>[a-d])\)"
     r"|\[(?P<square>[a-d])\]"
-    r"|(?P<bare>[a-d])(?=[.,;:!?)\]}]|\s*$))"
+    r"|(?P<bare>[a-d])(?=" + VERDICT_END + r"|\s*$))"
 )
 
 # Every letter a reasoning chain can point at an option with: "(b)", "[b]",
-# "option b", and the verdict's own "answer is b". Rewritten through one pass of
+# "option b", and the verdict's own "answer is B". Rewritten through one pass of
 # this alternation rather than three successive ``sub`` calls — successive passes
 # would rescan each other's output and remap the same letter twice, which is
 # exactly the silent contradiction this rewrite exists to avoid.
+#
+# The verdict form deliberately uses a *looser* lookahead than VERDICT_RE. A
+# verdict has to be the last thing in the turn, but a reference inside the
+# reasoning is usually argued for in the same sentence — "the answer is B because
+# the voice is light" — and holding it to the verdict's rule would leave it
+# pointing at the old letter after the permutation moved the answer, which is the
+# silent contradiction this rewrite exists to prevent. Only an *upper-case* letter
+# counts here, because CoTA spells options in upper case and writes prose in lower
+# case: "the answer is a dog" is the article, not option A, so a lower-case letter
+# after "answer is" is left untouched rather than guessed at.
 OPTION_REFERENCE_RE = re.compile(
-    # A *bare* verdict letter, held to the same "must end the verdict" rule as
-    # VERDICT_RE; a bracketed one is caught by the bracket alternative below,
-    # which also runs after "answer is".
-    r"(?i)(?P<verdict>(?:the\s+)?(?:correct\s+)?answer\s+is\s*)"
-    r"(?P<verdict_letter>[a-d])(?=[.,;:!?)\]}]|\s*$)"
-    r"|(?P<bracket>[\[(])(?P<bracket_letter>[a-d])(?=[)\]])"
-    r"|(?P<word>\boption\s+)(?P<word_letter>[a-d])\b"
+    _VERDICT_WORDS + r"(?P<verdict_letter>[A-D])(?=\s|" + VERDICT_END + r"|$)"
+    r"|(?P<bracket>[\[(])(?P<bracket_letter>[a-dA-D])(?=[)\]])"
+    r"|(?i:(?P<word>\boption\s+))(?P<word_letter>[a-dA-D])\b"
 )
 
 
@@ -264,6 +279,22 @@ def split_reasoning(assistant: str) -> str:
     return "\n".join(parts)
 
 
+def _unwrap_response(tail: str) -> str:
+    """The verdict text inside CoTA's optional ``<RESPONSE>`` wrapper.
+
+    CoTA closes some rows with a bare ``The answer is B.`` and others with
+    ``<RESPONSE>The answer is B</RESPONSE>``. The wrapper is not part of the
+    verdict, and a bare letter inside it is followed by ``<``, which the verdict's
+    "ends the text" rule rejects — so an unambiguous verdict would be dropped.
+    Unwrapping is only ever a fallback (see ``parse_row``): the turn as written is
+    tried first, so a verdict outside a wrapper still wins over one inside it. An
+    unterminated tag is left alone, since removing it would invent a verdict the
+    row never closed.
+    """
+    wrapped = RESPONSE_RE.search(tail)
+    return " ".join(wrapped.group(1).split()) if wrapped else tail
+
+
 def parse_row(user: str, assistant: str) -> dict:
     """Split one CoTA row into preamble, options, reasoning, and answer letter."""
     question = user.replace("<audio>", "").strip()
@@ -282,11 +313,13 @@ def parse_row(user: str, assistant: str) -> dict:
     # instead would let a chain that merely discusses a letter become the label,
     # which is the difference between a dropped row and a mislabelled one — and
     # ``rsplit`` returns the *whole* turn when the closer is missing, so the
-    # closer is required rather than assumed.
+    # closer is required rather than assumed. The turn is read as written first,
+    # so a verdict outside a ``<RESPONSE>`` wrapper is never overridden by one
+    # inside it; unwrapping is the fallback for a bare letter the wrapper hid.
     if "</THINK>" not in assistant:
         raise ValueError("no </THINK> to close the reasoning block")
-    response = assistant.rsplit("</THINK>", 1)[-1]
-    match = VERDICT_RE.search(response)
+    tail = assistant.rsplit("</THINK>", 1)[-1]
+    match = VERDICT_RE.search(tail) or VERDICT_RE.search(_unwrap_response(tail))
     if not match:
         raise ValueError("no 'the answer is X' after </THINK>")
 
@@ -314,12 +347,17 @@ def remap_options(parsed: dict, seed: int, audio_sha: str) -> dict:
         return new.upper() if letter.isupper() else new
 
     def rewrite(match: re.Match) -> str:
-        for prefix, letter in (("verdict", "verdict_letter"), ("bracket", "bracket_letter"), ("word", "word_letter")):
-            if match.group(letter) is not None:
-                # The prefix is whatever the source wrote — "(x)", "[x]",
-                # "option x" or the verdict's own wording — so the rewrite keeps
-                # each form's spelling and only the letter moves.
-                return match.group(prefix) + remap(match.group(letter))
+        letter = match.group("verdict_letter")
+        if letter is not None:
+            # Only an upper-case letter is matched, so this is always a reference.
+            return match.group("verdict") + remap(letter)
+
+        for prefix, group in (("bracket", "bracket_letter"), ("word", "word_letter")):
+            if match.group(group) is not None:
+                # The prefix is whatever the source wrote — "(x)", "[x]" or
+                # "option x" — so the rewrite keeps each form's spelling and only
+                # the letter moves.
+                return match.group(prefix) + remap(match.group(group))
         raise AssertionError(f"unmatched option reference: {match.group(0)!r}")
 
     question = (
