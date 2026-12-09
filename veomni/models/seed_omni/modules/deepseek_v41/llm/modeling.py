@@ -3711,12 +3711,11 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         step_position = self._next_position
         should_emit_draft = self._should_emit_draft
         gen_kwargs = kwargs.get("generation_kwargs") or {}
-        max_new_tokens = gen_kwargs.get("max_new_tokens")
-        remaining_budget: int | None = None
-        if max_new_tokens is not None:
-            remaining_budget = max(1, int(max_new_tokens) - int(getattr(self, "_emitted_tokens", 0)))
+        max_new_tokens_raw = gen_kwargs.get("max_new_tokens")
+        max_new_tokens = 2048 if max_new_tokens_raw is None else int(max_new_tokens_raw)
+        remaining_budget = max(1, max_new_tokens - int(getattr(self, "_emitted_tokens", 0)))
 
-        if n_tokens == 1 or spec_ids is None or (remaining_budget is not None and remaining_budget <= 1):
+        if n_tokens == 1 or spec_ids is None or remaining_budget <= 1:
             if should_emit_draft:
                 hidden_states, draft_hiddens = step_fn(
                     self.model,

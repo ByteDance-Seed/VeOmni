@@ -456,7 +456,7 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         else:
             output_token_id = self._sample_token(hidden_states, **sampling)
         max_new_tokens_raw = None if generation_kwargs is None else generation_kwargs.get("max_new_tokens")
-        max_new_tokens = None if max_new_tokens_raw is None else int(max_new_tokens_raw)
+        max_new_tokens = 2048 if max_new_tokens_raw is None else int(max_new_tokens_raw)
         spec_rest: List[int] = []
         if self._dspark_queue:
             proposed = self._dspark_queue.pop(0)
@@ -464,11 +464,8 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
                 spec_rest = list(self._dspark_queue)
             self._dspark_queue.clear()
         self._text_token_cache.append(output_token_id)
-        if max_new_tokens is not None:
-            remaining = max(0, max_new_tokens - len(self._text_token_cache))
-            spec_rest = spec_rest[:remaining]
-        else:
-            remaining = None
+        remaining = max(0, max_new_tokens - len(self._text_token_cache))
+        spec_rest = spec_rest[:remaining]
         token_ids = [output_token_id, *spec_rest]
         input_ids = torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(0)
         inputs_embeds = self.encode(input_ids)["inputs_embeds"]
@@ -492,7 +489,7 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         )
         outputs["dspark_sampling"] = sampling
 
-        if output_token_id == self.config.eos_token_id or (remaining is not None and remaining == 0):
+        if output_token_id == self.config.eos_token_id or remaining == 0:
             outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
             outputs["generated"] = self._flush_text_generated(conversation_list)
         return outputs
@@ -511,19 +508,17 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         """Sample the DSpark block with the shared LM head plus the Markov residual."""
         outputs: Dict[str, Any] = {"conversation_list": conversation_list}
         max_new_tokens_raw = None if generation_kwargs is None else generation_kwargs.get("max_new_tokens")
-        max_new_tokens = None if max_new_tokens_raw is None else int(max_new_tokens_raw)
+        max_new_tokens = 2048 if max_new_tokens_raw is None else int(max_new_tokens_raw)
         if kwargs.get(FSM_SIGNAL_KEY) == SIGNAL_TEXT_DONE:
             self._dspark_queue.clear()
             return outputs
         if dspark_accepted_ids is not None:
             for token_id in dspark_accepted_ids.reshape(-1).tolist():
-                if max_new_tokens is not None and len(self._text_token_cache) >= max_new_tokens:
+                if len(self._text_token_cache) >= max_new_tokens:
                     break
                 token_id = int(token_id)
                 self._text_token_cache.append(token_id)
-                if token_id == self.config.eos_token_id or (
-                    max_new_tokens is not None and len(self._text_token_cache) >= max_new_tokens
-                ):
+                if token_id == self.config.eos_token_id or len(self._text_token_cache) >= max_new_tokens:
                     self._dspark_queue.clear()
                     outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
                     outputs["generated"] = self._flush_text_generated(conversation_list)

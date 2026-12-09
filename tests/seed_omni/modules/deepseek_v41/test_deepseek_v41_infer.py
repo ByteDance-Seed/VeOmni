@@ -465,6 +465,18 @@ class TestDecodeCacheAndGenerate:
         assert draft_out[FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
         assert draft_out["generated"]["meta"]["token_ids"] == [5, 7, 8]
 
+        # When max_new_tokens is omitted, enforce OmniModel._generate_fsm's default cap of 2048.
+        te.reset_global_inference_state()
+        te._prompt_encoded = True
+        te._text_token_cache = [5] * 2047
+        te._dspark_queue = [7, 8, 9]
+        conv3 = [ConversationItem(type="output", value=torch.randn(1, 16), role="assistant")]
+        conv3[-1].meta["dspark_sampled_id"] = 7
+        gen_out3 = te.generate(conv3, generation_kwargs={"do_sample": False})
+        assert "dspark_spec_ids" not in conv3[-1].meta
+        assert gen_out3[FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
+        assert len(gen_out3["generated"]["meta"]["token_ids"]) == 2048
+
     def test_mtp_draft_miss_does_not_duplicate_last_verified_kv(self):
         torch.manual_seed(7)
         cfg = _tiny_llm_config(sliding_window=8)
