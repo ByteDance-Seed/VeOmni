@@ -41,11 +41,22 @@ import sys
 from pathlib import Path
 
 
-SCAN_GLOBS = ("AGENTS.md", ".agents/**/*.md", ".cursor/rules/*")
+SCAN_GLOBS = ("AGENTS.md", ".agents/**/*.md", ".cursor/rules/*", "veomni/*/CONTRACT.md")
 
 # Ephemeral or gitignored roots: agent docs legitimately describe files that only
 # exist at runtime, or that git itself owns.
 SKIP_ROOTS = frozenset({".git", ".venv", ".pr-drafts", ".agents_workspace"})
+
+# Frozen legacy SeedOmni agent docs exempt from doc path and skill reference checks.
+FROZEN_SEED_OMNI_PREFIXES = (
+    ".agents/skills/veomni-seed-omni/",
+    ".agents/knowledge/veomni-seed-omni.md",
+)
+
+
+def _is_frozen_seed_omni(rel_posix: str) -> bool:
+    return any(rel_posix == prefix or rel_posix.startswith(prefix) for prefix in FROZEN_SEED_OMNI_PREFIXES)
+
 
 # `inline code`
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
@@ -110,6 +121,8 @@ def scan(repo_root: Path) -> list[str]:
         if not path.is_file():
             continue
         where = path.relative_to(repo_root)
+        if _is_frozen_seed_omni(where.as_posix()):
+            continue
         text = path.read_text(encoding="utf-8")
 
         for raw in sorted(collect(text)):
@@ -161,6 +174,8 @@ def scan_skill_refs(repo_root: Path) -> list[str]:
     """Flag `/skill-name` references anywhere in the tree that resolve to nothing."""
     errors: list[str] = []
     for path in tracked_text_files(repo_root):
+        if _is_frozen_seed_omni(path.relative_to(repo_root).as_posix()):
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):

@@ -154,6 +154,42 @@ def test_minimax_m3_vl_packed_attention_matches_separate_samples(layer_type):
     torch.testing.assert_close(packed_grad, torch.cat((first_grad, second_grad), dim=1))
 
 
+def test_minimax_m3_vl_dense_eager_packed_matches_separate_samples():
+    """veomni_eager causal-masks and splits packed cu_seqlens, so it matches per-sample eager."""
+    model = modeling.MiniMaxM3VLTextModel(_text_config(modeling, layer_types=["full_attention"])).eval()
+    model.config._attn_implementation = "veomni_eager"
+    reference = _upstream_text_model(model)
+    hidden_size = model.config.hidden_size
+    first = torch.randn(1, 2, hidden_size)
+    second = torch.randn(1, 3, hidden_size)
+    packed = torch.cat((first, second), dim=1)
+
+    with torch.no_grad():
+        actual = model(
+            inputs_embeds=packed,
+            position_ids=torch.tensor([[0, 1, 0, 1, 2]]),
+            cu_seq_lens_q=torch.tensor([0, 2, 5], dtype=torch.int32),
+            cu_seq_lens_k=torch.tensor([0, 2, 5], dtype=torch.int32),
+            max_length_q=3,
+            max_length_k=3,
+            use_cache=False,
+        ).last_hidden_state
+        expected = torch.cat(
+            [
+                reference(
+                    inputs_embeds=sample,
+                    attention_mask=torch.ones(1, sample.shape[1], dtype=torch.long),
+                    position_ids=torch.arange(sample.shape[1]).unsqueeze(0),
+                    use_cache=False,
+                ).last_hidden_state
+                for sample in (first, second)
+            ],
+            dim=1,
+        )
+
+    torch.testing.assert_close(actual, expected)
+
+
 def test_minimax_m3_vl_sparse_layers_never_bind_the_standard_attention():
     """Each layer binds only the operators its layer type calls."""
     model = modeling.MiniMaxM3VLTextModel(
@@ -178,16 +214,18 @@ def test_minimax_m3_vl_sparse_layers_never_bind_the_standard_attention():
 @pytest.mark.parametrize(
     ("attn_implementation", "cu_seq_lens", "ulysses_enabled", "rejected"),
     [
-        ("eager", [0, 2, 5], False, True),
+        ("eager", [0, 2, 5], False, False),
+        ("veomni_eager", [0, 2, 5], True, False),
         ("eager", [0, 5], True, True),
         ("flash_attention_2", [0, 5], True, True),
-        ("eager", [0, 5], False, True),
+        ("eager", [0, 5], False, False),
         ("sdpa", [0, 5], False, True),
         ("flash_attention_2", [0, 5], False, False),
         ("veomni_flash_attention_2", [0, 2, 5], True, False),
     ],
     ids=[
         "eager_packed",
+        "veomni_eager_ulysses",
         "eager_ulysses",
         "non_sp_varlen_ulysses",
         "eager_single_sequence",
@@ -340,6 +378,39 @@ def test_minimax_m3_vl_metadata_preserves_visual_batch_boundaries_and_isolates_s
     assert metadata["vit_video_max_seqlen"] == 8
 
 
+def _upstream_vision_rope(upstream, head_dim, merge_size):
+    """Build the upstream vision RoPE reference for a single-axis config.
+
+    transformers 5.23.0 split the old ``MiniMaxM3VL3DRotaryEmbedding`` in two and
+    switched the vision one to take a config instead of a bare ``head_dim``. The
+    math is unchanged (verified bit-exact against the VeOmni class), so the
+    reference is reconstructed here from a minimal config rather than reaching
+    for a class name that no longer exists.
+    """
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLVisionConfig
+
+    config = MiniMaxM3VLVisionConfig(
+        hidden_size=head_dim,
+        num_attention_heads=1,
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    return upstream.MiniMaxM3VLVisionRotaryEmbedding(config)
+
+
+def _reference_rope(reference, grid, dtype, positions=None, merge_size=1):
+    """Run the upstream reference over ``grid`` and return ``(cos, sin)``."""
+    probe = torch.zeros(1, dtype=torch.float32)
+    if positions is not None:
+        return reference(probe, positions)
+    # Upstream takes THW-ordered positions; the merge size controls block ordering.
+    get_vision_position_ids = importlib.import_module(
+        "transformers.models.minimax_m3_vl.modeling_minimax_m3_vl"
+    ).get_vision_position_ids
+    positions = get_vision_position_ids(grid, merge_size, include_temporal=True)
+    cos, sin = reference(probe, positions)
+    return cos.to(dtype), sin.to(dtype)
+
+
 @pytest.mark.parametrize("merge_size", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_minimax_m3_vl_vision_rope_grid_list_matches_upstream(merge_size, dtype):
@@ -347,9 +418,9 @@ def test_minimax_m3_vl_vision_rope_grid_list_matches_upstream(merge_size, dtype)
     upstream = importlib.import_module("transformers.models.minimax_m3_vl.modeling_minimax_m3_vl")
     grid_list = [[1, 2 * merge_size, 3 * merge_size], [3, 3 * merge_size, 2 * merge_size]]
     grid = torch.tensor(grid_list, dtype=torch.long)
-    reference = upstream.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=merge_size)
+    reference = _upstream_vision_rope(upstream, 80, merge_size)
     rope = modeling.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=merge_size)
-    expected = reference(grid, device="cpu", dtype=dtype)
+    expected = _reference_rope(reference, grid, dtype, merge_size=merge_size)
     actual = rope(grid, device="cpu", dtype=dtype, grid_thw_list=grid_list)
     fallback = rope(grid, device="cpu", dtype=dtype)
     for fast, slow, ref in zip(actual, fallback, expected):
@@ -362,10 +433,10 @@ def test_minimax_m3_vl_vision_rope_preserves_precomputed_positions():
     grid_list = [[2, 4, 6]]
     grid = torch.tensor(grid_list, dtype=torch.long)
     positions = upstream.get_vision_position_ids(grid, 2, include_temporal=True).flip(0)
-    reference = upstream.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=2)
+    reference = _upstream_vision_rope(upstream, 80, 2)
     rope = modeling.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=2)
     kwargs = {"position_ids": positions}
-    expected = reference(grid, "cpu", torch.float32, kwargs={"position_ids": positions})
+    expected = _reference_rope(reference, grid, torch.float32, positions=positions)
     actual = rope(grid, "cpu", torch.float32, kwargs=kwargs, grid_thw_list=grid_list)
     assert "position_ids" not in kwargs
     for result, ref in zip(actual, expected):
@@ -397,7 +468,8 @@ _ONE_MEDIUM = [[1, 2, 2]]
 @pytest.mark.parametrize(
     ("attn_implementation", "grid_thw_list", "ulysses_enabled", "rejected"),
     [
-        ("eager", _TWO_MEDIA, False, True),
+        ("eager", _TWO_MEDIA, False, False),
+        ("veomni_eager", _TWO_MEDIA, True, False),
         ("eager", _ONE_MEDIUM, True, True),
         ("flash_attention_2", _ONE_MEDIUM, True, True),
         ("eager", _ONE_MEDIUM, False, False),
@@ -406,6 +478,7 @@ _ONE_MEDIUM = [[1, 2, 2]]
     ],
     ids=[
         "eager_multiple_media",
+        "veomni_eager_ulysses",
         "eager_ulysses",
         "non_sp_varlen_ulysses",
         "eager_single_medium",

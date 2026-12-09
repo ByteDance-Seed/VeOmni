@@ -41,6 +41,21 @@ data:
     # image_min_pixels: 3136  # optional lower bound
 ```
 
+### Image Input Formats
+
+The `images` column of a sample accepts the formats produced by Hugging Face `datasets` table loaders:
+
+- path strings — `"/data/imgs/a.jpg"` (also `http(s)://` URLs);
+- raw encoded `bytes` — embedded PNG/JPEG bytes;
+- decoded `PIL.Image.Image` objects — e.g. parquet-backed datasets with an `Image` feature;
+- `datasets`-style dicts — `{"path": ..., "bytes": ...}` (embedded images) or `{"image": <PIL.Image.Image>}`.
+
+For dicts, `path` is loaded first — falling back to the embedded `bytes` when
+the path is an unavailable basename (how `datasets` stores embedded images) —
+then `bytes` when no usable path was given, and `image` for dicts holding only
+a decoded `PIL.Image.Image`. Every input is converted to RGB (`convert("RGB")`),
+so RGBA/grayscale images train identically to RGB ones.
+
 ## Video Frame Sampling
 
 Video processing has two stages: **temporal sampling** (selecting which frames to keep) and **spatial resize** (adjusting resolution per frame).
@@ -225,3 +240,19 @@ data:
     use_audio_in_video: false
     sample_rate: 16000
 ```
+
+## LeRobot Episode Export
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for `build_dataset("mapping" | "iterable", ...)` using `scripts/multimodal/convert_data/lerobot_to_parquet.py` (run in a separate `lerobot==0.4.4` environment because LeRobot and VeOmni pin different `datasets` versions):
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+- **Default episode layout**: one row per episode keeping `state`, `action`, `index`, `frame_index`, `timestamp`, `task_index` (indexing `tasks`), and extra 1D `float32` `observations` aligned on the timestep axis (single-component vectors stored as 1-element lists). Video-backed RGB cameras record `{path, start, end}` windows in `videos` (paired with `video_keys`, relative to `--root`, half-open `[start, end)` seconds on the shared MP4 timeline); image-backed RGB cameras store PNG sequences under `images`.
+- **Frame layout (`--layout frame`)**: one row per timestep with inline PNGs and original `observation.state` / `action` columns.

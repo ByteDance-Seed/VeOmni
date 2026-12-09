@@ -16,13 +16,13 @@ These modules are **not** registered with HuggingFace ``AutoConfig`` /
 ``AutoModel`` — always resolve the class via ``OMNI_*_REGISTRY`` first,
 then call ``from_pretrained`` on that class.
 
-``OMNI_ACCELERATED_MODEL_REGISTRY`` maps the same ``model_type`` to the
-VeOmni-side subclass (``modules/<family>/<sub>/accelerated/``) that mixes the
+``OMNI_MODEL_REGISTRY`` maps a ``model_type`` to the one class that defines
+that module: its weights, its ``forward`` / ``generate`` endpoints, and the
 graph hooks (:class:`BaseMixin`, :class:`TrainingModuleMixin`,
-:class:`InferenceModuleMixin`) onto the HF-native class.
-:func:`veomni.models.loader.get_model_class` builds that subclass when one is
-registered, so a :class:`ModuleRuntime` gets a graph participant while bare
-``OmniModel.from_pretrained`` keeps the plain HF class.
+:class:`InferenceModuleMixin`) a training graph dispatches to.
+:func:`veomni.models.loader.get_model_class` builds that class, so the same
+object serves bare ``OmniModel.from_pretrained`` and the
+:class:`OmniModuleRuntime` graph path.
 
 Factory functions registered on ``OMNI_*_REGISTRY`` lazy-import the
 concrete config / model / processor classes on first call — importing this
@@ -55,7 +55,6 @@ from .module_processing_base import MODULE_ASSET_ATTRS, ModulePreprocessorBase, 
 OMNI_CONFIG_REGISTRY = Registry("OmniConfig")
 OMNI_MODEL_REGISTRY = Registry("OmniModel")
 OMNI_PROCESSOR_REGISTRY = Registry("OmniProcessor")
-OMNI_ACCELERATED_MODEL_REGISTRY = Registry("OmniAcceleratedModel")
 
 
 def read_hf_model_type(model_path: str) -> str:
@@ -117,16 +116,28 @@ def read_model_type(model_path: str) -> str:
     return model_type
 
 
-# Side-effect only: attach @register factories under bagel/, base/, cosmos3/, fake_model/, janus/,
-# qwen3/, qwen3_moe/, qwen3vl/, text_encoder/. Imported after ``read_hf_model_type`` so the
-# convert_registry ↔ modules cycle resolves: each family's ``convert_model`` imports
-# ``convert_registry``, whose ``convert_checkpoint`` reads ``read_hf_model_type`` back from this module.
-from . import bagel, base, cosmos3, fake_model, janus, qwen3, qwen3_moe, qwen3vl, text_encoder  # noqa: F401  E402
+# Side-effect only: attach @register factories under bagel/, base/, cosmos3/, deepseek_v41/,
+# fake_model/, janus/, qwen3/, qwen3_moe/, qwen3omni/, qwen3vl/, text_encoder/. Imported after
+# ``read_hf_model_type`` so the convert_registry ↔ modules cycle resolves: each family's
+# ``convert_model`` imports ``convert_registry``, whose ``convert_checkpoint`` reads
+# ``read_hf_model_type`` back from this module.
+from . import (  # noqa: F401  E402
+    bagel,
+    base,
+    cosmos3,
+    deepseek_v41,
+    fake_model,
+    janus,
+    qwen3,
+    qwen3_moe,
+    qwen3omni,
+    qwen3vl,
+    text_encoder,
+)
 
 
 __all__ = [
     "MODULE_ASSET_ATTRS",
-    "OMNI_ACCELERATED_MODEL_REGISTRY",
     "OMNI_CONFIG_REGISTRY",
     "OMNI_MODEL_REGISTRY",
     "OMNI_PROCESSOR_REGISTRY",

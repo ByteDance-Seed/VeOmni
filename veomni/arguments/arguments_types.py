@@ -86,7 +86,7 @@ class OptimizerConfig:
     norms use AdamW.
     """
 
-    type: Literal["adamw", "anyprecision_adamw", "muon", "hyper_muon"] = field(
+    type: Literal["adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"] = field(
         default="adamw",
         metadata={"help": "Optimizer type. Default to adamw."},
     )
@@ -95,9 +95,10 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
-                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
-                "in host buffers and streams them to the device in batches, lowering peak device "
-                "memory (type='adamw' only)."
+                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the optimizer states "
+                "in host buffers, lowering peak device memory (supported for type='adamw' and "
+                "type='muon': both optimizers stream their state in budget-sized batches; under "
+                "type='muon' the Muon leaves stream their momentum and the AdamW leaf its moments)."
             )
         },
     )
@@ -163,8 +164,11 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
-                "used to size one streamed batch of optimizer states. It is recomputed every step; "
-                "a parameter whose states exceed it cannot be swapped in and step() raises."
+                "used to size one streamed batch of optimizer states (both leaves under type='muon'). "
+                "It is recomputed every batch. A single parameter whose state exceeds the budget cannot "
+                "be swapped in and step() raises: raise this value if the free memory is there. If a step "
+                "runs out of memory for another reason, lower it: the fraction is the headroom for the "
+                "step's own temporaries."
             )
         },
     )
@@ -297,10 +301,10 @@ class OptimizerConfig:
     )
 
     def __post_init__(self):
-        if self.type not in ("adamw", "anyprecision_adamw", "muon", "hyper_muon"):
+        if self.type not in ("adamw", "adafactor", "anyprecision_adamw", "muon", "hyper_muon"):
             raise ValueError(
                 f"Unknown model.optimizer.type: {self.type!r}. "
-                "Supported values: 'adamw', 'anyprecision_adamw', 'muon', 'hyper_muon'."
+                "Supported values: 'adamw', 'adafactor', 'anyprecision_adamw', 'muon', 'hyper_muon'."
             )
         # Annotations are not enforced for YAML values (see constraints), so the
         # literal is validated explicitly; otherwise a typo would silently fall
@@ -308,10 +312,12 @@ class OptimizerConfig:
         if self.state_offload not in ("none", "cpu"):
             raise ValueError(f"model.optimizer.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
         if self.state_offload == "cpu":
-            if self.type == "adamw":
+            if self.type in ("adamw", "muon"):
                 # YAML resolves an exponent literal without a decimal point
                 # (``8e-1``) to a string, so coerce before the range check (same
                 # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
+                # Under ``muon`` both leaves read it: the AdamW sibling
+                # (embeddings, lm_head, norms) and Muon's own budgeted batches.
                 self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
                 if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
                     raise ValueError(
@@ -320,7 +326,8 @@ class OptimizerConfig:
                     )
             else:
                 raise ValueError(
-                    f"model.optimizer.state_offload='cpu' is only supported for type='adamw'; got type={self.type!r}."
+                    "model.optimizer.state_offload='cpu' is only supported for type='adamw' or "
+                    f"'muon'; got type={self.type!r}."
                 )
 
 
@@ -735,7 +742,7 @@ class FSDPConfig:
         metadata={
             "help": (
                 "Data parallel mode. 'eager' skips every wrapper for the single-process "
-                "inference path an omni module takes via ModuleRuntime._init_eager_inference."
+                "inference path an omni module takes via OmniModuleRuntime._init_eager_inference."
             )
         },
     )
@@ -992,10 +999,10 @@ class AcceleratorConfig:
             "`conversation_list`. Global to the run: per-module overrides are ignored."
         },
     )
-    init_device: Literal["cuda", "meta", "npu", "mlu"] = field(
+    init_device: Literal["cuda", "meta", "npu", "mlu", "xpu"] = field(
         default="meta",
         metadata={
-            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU."
+            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU. 5. `xpu`: Init parameters on Intel GPU."
         },
     )
     fsdp_config: FSDPConfig = field(default_factory=FSDPConfig)
@@ -1588,6 +1595,7 @@ class OpsImplementationConfig:
             "magi_attention",
             "sage_attention",
             "native-sparse",
+            "veomni_eager",
             "veomni_flash_attention_2",
             "veomni_flash_attention_2_hub",
             "veomni_flash_attention_3",
@@ -1602,7 +1610,7 @@ class OpsImplementationConfig:
     ] = field(
         default="flash_attention_2",
         metadata={
-            "help": "Attention implementation. Short names (flash_attention_2, flex_attention, "
+            "help": "Attention implementation. Short names (eager, flash_attention_2, flex_attention, "
             "aiter, magi_attention, sage_attention, sdpa) rewrite to the matching veomni_* adapter when "
             "MODELING_BACKEND=veomni. Pass a veomni_* name to select that adapter directly."
         },
@@ -1640,7 +1648,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
-            "'qat' (SM90+, dtype='fp8') | 'torchao' (dtype='fp8', 'nvfp4', or 'mxfp4', needs the "
+            "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
+            "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
             "SiLU only, SM90/SM100) | 'eager'. "
             "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
@@ -1649,9 +1658,10 @@ class OpsImplementationConfig:
     linear_implementation: Optional[str] | OpsSelection = field(
         default=None,
         metadata={
-            "help": "Dense projection. 'qat' (fake quantization of both GEMM operands, SM90+, dtype='fp8') | "
-            "'torchao' (dynamic FP8 GEMMs or FP4 fake quantization, 'standard' variant only, needs the "
-            "'torchao' package, dtype='fp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
+            "help": "Dense projection. 'qat' (fake quantization of both GEMM operands, dtype='fp8', "
+            "SM90+ or ROCm gfx942/gfx950) | "
+            "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
+            "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
             "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
@@ -1767,12 +1777,12 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang"] = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
-            "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', or "
-            "'tilelang'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer)."
+            "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
@@ -1866,6 +1876,7 @@ class OpsImplementationConfig:
         }.get(implementation, implementation)
         if veomni_names and get_env("MODELING_BACKEND") == "veomni":
             return {
+                "eager": "veomni_eager",
                 "flash_attention_2": "veomni_flash_attention_2",
                 "flash_attention_3": "veomni_flash_attention_3",
                 "flash_attention_4": "veomni_flash_attention_4",
@@ -2189,10 +2200,18 @@ class ModelArguments(BaseModelArguments):
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
 
     def __post_init__(self):
-        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type == "anyprecision_adamw":
+        if self.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2" and self.optimizer.type in (
+            "anyprecision_adamw",
+            "adafactor",
+        ):
             raise ValueError(
-                "Hyper FSDP does not support optimizer.type='anyprecision_adamw'. "
+                f"Hyper FSDP does not support optimizer.type={self.optimizer.type!r}. "
                 "Use 'adamw', 'muon', or 'hyper_muon'."
+            )
+        if self.optimizer.type == "adafactor" and self.accelerator.fsdp_config.offload:
+            raise ValueError(
+                "model.optimizer.type='adafactor' does not support model.accelerator.fsdp_config.offload=True "
+                "(CPUOffloadPolicy keeps local shards on CPU, which is incompatible with DTensor reductions in DistributedAdafactor)."
             )
         super().__post_init__()
         # Both move training state to host; running them together would double
