@@ -17,8 +17,8 @@ per corpus:
   natural language the checkpoint emits, and a short greedy decode then misses
   the answer in its first sentence.
 
-Shards for both corpora come from ``scripts/audio/prepare_esc50.py`` and
-``scripts/audio/prepare_cota.py``.
+Shards for both corpora come from
+``scripts/multimodal/convert_data/audio_mcq_to_parquet.py``.
 """
 
 from __future__ import annotations

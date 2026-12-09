@@ -49,7 +49,7 @@ import torch
 from .media_metadata import AUDIO_METADATA_KEY, AudioMetadata
 
 
-AudioInput = Union[np.ndarray, ByteString, str]
+AudioInput = Union[np.ndarray, ByteString, str, Mapping[str, Any]]
 
 
 def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tuple[np.ndarray, int]:
@@ -57,8 +57,25 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
 
     ``audio_sampling_rate`` is *not* a resample request — it is the rate of a
     bare sample array, which carries none. A path or bytes stream states its own
-    and this argument is ignored for them.
+    and this argument is ignored for them. HF ``Audio`` feature dicts
+    (``{"bytes": ...}``, ``{"array": ..., "sampling_rate": N}``, or
+    ``{"path": ...}``) are unwrapped at their declared/native rate too.
     """
+    if isinstance(audio, Mapping):
+        if audio.get("bytes") is not None:
+            return load_audio(audio["bytes"], audio_sampling_rate=audio_sampling_rate)
+        if audio.get("array") is not None:
+            raw = np.asarray(audio["array"])
+            if np.issubdtype(raw.dtype, np.integer):
+                raise ValueError(
+                    f"load_audio: integer waveform of dtype {raw.dtype}: expected float samples in [-1, 1]"
+                )
+            rate = audio.get("sampling_rate") or audio_sampling_rate
+            return load_audio(raw, audio_sampling_rate=rate)
+        if audio.get("path"):
+            return load_audio(audio["path"], audio_sampling_rate=audio_sampling_rate)
+        raise ValueError(f"load_audio: unsupported audio dict keys: {sorted(audio)}")
+
     if isinstance(audio, np.ndarray):
         if audio_sampling_rate is None:
             raise ValueError(

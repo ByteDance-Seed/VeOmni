@@ -4,8 +4,8 @@ This guide describes the **on-disk conversation schema** used by SeedOmni
 (`data_type: seedomni`) and the multisource preprocessors under
 ``veomni/data/seed_omni/preprocess``. Preprocessors normalize each dataset's
 raw `conversations` column into a uniform `system` / `user` / `assistant` turn
-list so the same pipeline feeds understanding (I2T), generation (T2I), audio
-multiple choice, and interleaved editing / UG training.
+list so the same pipeline feeds understanding (I2T / V2T / A2T), generation
+(T2I), and interleaved editing / UG training.
 
 ## Pipeline overview
 
@@ -106,7 +106,12 @@ ShareGPT-style `from` / `value` turns with `<image>` placeholders paired with
 
 (`llava_video` uses the same `from` / `value` layout with `<image>` or `<video>`
 paired with `videos`; `voice_assistant` pairs `"from": "human"` turns with
-`audios`; text-only `tulu-3-sft-mixture` takes
+`audios`; audio QA/MCQ sources `esc50_choice`, `cota_choice`, and their `_chat`
+variants use the same `from` / `value` + `audios` layout — with optional
+`reasoning_content` on the `gpt` turn forwarded to `meta["reasoning_content"]`
+and per-turn `meta["thinking_mode"]` — and can be prepared from raw parquets
+with `scripts/multimodal/convert_data/audio_mcq_to_parquet.py`; text-only
+`tulu-3-sft-mixture` takes
 `"conversations": {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`.)
 
 ### 2. Generation (T2I — `imagenet1k`)
@@ -142,73 +147,6 @@ image (`role="assistant"`, `_img_tag="gen"`):
 
 `images[0]` pairs with the `human` source placeholder; `images[1]` pairs with
 the `gpt` target placeholder.
-
-### 4. Audio multiple choice (`esc50_choice` / `cota_choice`)
-
-One clip per row, a question with four lettered options, and the answer letter on
-the `gpt` turn. The user turn becomes the audio span followed by the question
-text, so the clip precedes the instruction it answers:
-
-```json
-{
-  "source_name": "cota_choice",
-  "conversations": [
-    {"from": "human", "value": "Which scenario fits?\n(a) Formal\n(b) Lighthearted\n(c) Somber\n(d) Heated"},
-    {"from": "gpt", "value": "B", "reasoning_content": "Planning: ...\nReasoning: ..."}
-  ],
-  "audios": ["<wav_bytes>"]
-}
-```
-
-`reasoning_content` is forwarded to `meta["reasoning_content"]` on the assistant
-text item, which is where the DeepSeek-V4.1 chat template reads the text it
-renders inside `think`. The reasoning is therefore supervised as reasoning
-rather than concatenated onto the answer, and a `cota_choice` row without it is
-refused instead of being trained as a plain MCQ.
-
-`esc50_choice` takes the same layout with a bare answer letter and no reasoning.
-Two `_chat` variants (`esc50_choice_chat`, `cota_choice_chat`) restate the answer
-as the sentence a served model emits under `thinking_mode: chat` — `"Based on the
-audio, the correct answer is **(B) dog**."` — because a bare letter shifts the
-output distribution away from natural language and a short greedy decode then
-misses the answer in its first sentence.
-
-All four pin `meta["thinking_mode"]` on the audio turn and on the answer turn, so
-each layout means one thing whatever the run config says. A chain of thought is
-supervised inside `think` only when the turn's mode is `thinking`, so
-`cota_choice` pins `thinking`; every other layout here has no chain, and training
-one of those in `thinking` mode would teach the model to open a reasoning block
-and think nothing — so `esc50_choice`, `esc50_choice_chat` and `cota_choice_chat`
-pin `chat`. The mode goes on the audio turn as well because that is the sample's
-first item, and the prompt around the sample (the system block, the
-reasoning-effort preamble) is read from it.
-
-The shards come from three scripts. All three carry the columns a training loader
-reads — `conversations`, `audios`, `audio_sha256`, `answer_letter`, `source` — and
-the evaluation shards add their own on top:
-
-| Script | Output |
-|--------|--------|
-| `scripts/audio/prepare_cota.py` | `cota_choice` — train/val split by clip hash, options rebalanced per clip, CoTA's `<THINK>` chain in `reasoning_content` |
-| `scripts/audio/prepare_esc50.py` | `esc50_choice` — train = folds 1-4, val = fold 5, four categories per question |
-| `scripts/audio/prepare_mmau.py` | `mmau_mini` — one `test` shard for out-of-domain evaluation, plus `category` / `task` |
-
-`esc50_choice` and `cota_choice` are registry keys, so they go in a `names`
-entry. The MMAU shard is evaluation-only: it carries its own `source: mmau_mini`
-column for an evaluation harness to read and has no training preprocessor.
-
-```bash
-python scripts/audio/prepare_cota.py --inputs 'cota/*/choice.parquet' --output_dir prepared/cota
-python scripts/audio/prepare_esc50.py --inputs 'esc50/*.parquet' --output_dir prepared/esc50
-python scripts/audio/prepare_mmau.py --input mmau_mini.parquet --output_dir prepared/mmau_mini/test
-```
-
-Every clip is re-encoded as mono 16 kHz PCM wav, so a clip's declared length is
-the same whichever corpus it came from. Each script writes a `manifest.json`
-beside its shards: row counts, the reason each dropped row was dropped, the
-answer-letter distribution (a shard whose letters follow the upstream corpus is
-exploitable by always answering the majority letter), and a sha256 per shard.
-`prepare_esc50.py` nests these under `splits`, since it writes one per fold set.
 
 ## After transform: `conversation_list`
 
