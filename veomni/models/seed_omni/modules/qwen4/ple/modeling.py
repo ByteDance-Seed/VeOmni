@@ -28,7 +28,10 @@ import torch.nn as nn
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import slice_input_tensor, sp_pad
-from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
+from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import (
+    Qwen4ExpTextNGramEmbedding,
+    _build_layer_multipliers,
+)
 
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
@@ -288,6 +291,18 @@ class Qwen4PLEModule(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin,
         )
         self._token_history: List[int] = []
         self.post_init()
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        super()._init_weights(module)
+        if isinstance(module, Qwen4ExpTextNGramEmbedding):
+            module.layer_multipliers.copy_(
+                _build_layer_multipliers(
+                    module.unigram_vocab_size, module.ngram_size, module.ple_layer_index, module.seed
+                )
+            )
+            module.ngram_heads_vocab_sizes.copy_(torch.tensor(module.head_vocab_sizes, dtype=torch.long))
+            module.ngram_heads_offsets.copy_(torch.tensor(module.head_offsets, dtype=torch.long))
 
     def get_parallel_plan(self):
         return get_ple_parallel_plan()

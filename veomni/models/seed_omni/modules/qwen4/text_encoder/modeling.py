@@ -360,14 +360,14 @@ class Qwen4TextEncoder(TextEncoder):
         output_token_id = self._sample_token(hidden_states, **sampling)
         self._text_token_cache.append(output_token_id)
 
-        input_ids = self._token_id_tensor(output_token_id)
-        inputs_embeds = self.encode(input_ids)["inputs_embeds"]
+        inputs_embeds = self._embed_tokens_3d([output_token_id])
 
         state = get_infer_state(conversation_list)
         state["phase"] = "ar"
         state["pending_token_ids"] = [output_token_id]
+        state["ar_input_embeds"] = inputs_embeds
 
-        tail.value = inputs_embeds
+        tail.value = inputs_embeds.squeeze(0)
         tail.meta[QWEN4_INPUT_IDS] = torch.tensor([output_token_id], dtype=torch.long)
         maybe_merge_outputs(conversation_list)
 
@@ -383,6 +383,13 @@ class Qwen4TextEncoder(TextEncoder):
         if top_p < 1.0:
             logits = self._top_p_filter(logits, top_p)
         return F.softmax(logits.float(), dim=-1)
+
+    def _embed_tokens_3d(self, token_ids: List[int]) -> torch.Tensor:
+        ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+        embeds = self.encode(ids)["inputs_embeds"]
+        if embeds.dim() == 2:
+            embeds = embeds.unsqueeze(0)
+        return embeds
 
     def verify_and_prepare_mtp(
         self,
@@ -415,7 +422,7 @@ class Qwen4TextEncoder(TextEncoder):
                 outputs["generated"] = self._flush_text_generated(conversation_list)
                 return outputs
 
-            t0_embed = self.encode(self._token_id_tensor(t0))["inputs_embeds"]  # [1, 1, H]
+            t0_embed = self._embed_tokens_3d([t0])  # [1, 1, H]
             prompt_embeds: torch.Tensor = state["prompt_input_embeds"]  # [1, P, H]
             # MTP prefill pairs pre_mixer[0..P-1] with [prompt_embeds[1..P-1], embed(t0)].
             if prompt_embeds.shape[1] > 1:
@@ -485,8 +492,7 @@ class Qwen4TextEncoder(TextEncoder):
                 outputs["generated"] = self._flush_text_generated(conversation_list)
                 return outputs
 
-            pair_ids = torch.tensor([[draft_id, t_bonus]], dtype=torch.long, device=self.device)
-            pair_embeds = self.encode(pair_ids)["inputs_embeds"]  # [1, 2, H]
+            pair_embeds = self._embed_tokens_3d([draft_id, t_bonus])  # [1, 2, H]
             state["last_emitted_token_id"] = t_bonus
             state["last_emitted_embed"] = pair_embeds[:, 1:2, :]
             state["mtp_pre_mixer_hidden"] = pre_mixer  # [1, 2, hc * H]
@@ -504,7 +510,7 @@ class Qwen4TextEncoder(TextEncoder):
             outputs["generated"] = self._flush_text_generated(conversation_list)
             return outputs
 
-        t1_embed = self.encode(self._token_id_tensor(target_t1))["inputs_embeds"]  # [1, 1, H]
+        t1_embed = self._embed_tokens_3d([target_t1])  # [1, 1, H]
         state["last_emitted_token_id"] = target_t1
         state["last_emitted_embed"] = t1_embed
         state["mtp_pre_mixer_hidden"] = pre_mixer[:, :1, :]  # [1, 1, hc * H]
@@ -539,7 +545,7 @@ class Qwen4TextEncoder(TextEncoder):
             draft_id = int(torch.multinomial(probs, num_samples=1).item())
             state["draft_probs"] = probs
 
-        draft_embed = self.encode(self._token_id_tensor(draft_id))["inputs_embeds"]  # [1, 1, H]
+        draft_embed = self._embed_tokens_3d([draft_id])  # [1, 1, H]
         last_id = int(state["last_emitted_token_id"])
         last_embed: torch.Tensor = state["last_emitted_embed"].to(draft_embed.device)
 
