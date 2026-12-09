@@ -2463,10 +2463,15 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         pre_mixer_hidden_states = hidden_states if return_pre_mixer_hidden_states else None
         hidden_states = self.hyper_connection_mixer(hidden_states)
 
+        if return_pre_mixer_hidden_states:
+            return Qwen4ExpModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                past_key_values=past_key_values,
+                pre_mixer_hidden_states=pre_mixer_hidden_states,
+            )
         return Qwen4ExpModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=past_key_values,
-            pre_mixer_hidden_states=pre_mixer_hidden_states,
         )
 
     def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:

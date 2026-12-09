@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -92,11 +93,16 @@ class Qwen4VisionPreprocessor(ModulePreprocessorBase):
     @classmethod
     def from_pretrained(cls, module_path: str, **kwargs: Any) -> Qwen4VisionPreprocessor:
         config_overrides = kwargs.get("config_overrides") or {}
-        image_processor = Qwen4VisionImageProcessor.from_pretrained(module_path)
-        video_processor = Qwen4VisionVideoProcessor.from_pretrained(module_path)
-        for key in ("min_pixels", "max_pixels"):
-            if key in config_overrides and config_overrides[key] is not None:
-                setattr(image_processor, key, config_overrides[key])
+        has_img = os.path.isfile(os.path.join(module_path, "preprocessor_config.json")) or os.path.isfile(
+            os.path.join(module_path, "processor_config.json")
+        )
+        image_processor = Qwen4VisionImageProcessor.from_pretrained(module_path) if has_img else None
+        has_vid = os.path.isfile(os.path.join(module_path, "video_preprocessor_config.json")) or has_img
+        video_processor = Qwen4VisionVideoProcessor.from_pretrained(module_path) if has_vid else None
+        if image_processor is not None:
+            for key in ("min_pixels", "max_pixels"):
+                if key in config_overrides and config_overrides[key] is not None:
+                    setattr(image_processor, key, config_overrides[key])
         spatial_merge_size = getattr(image_processor, "merge_size", 2)
         return cls(
             image_processor=image_processor,

@@ -330,7 +330,10 @@ class Qwen4TextEncoder(TextEncoder):
             part.meta.pop("labels", None)
             if part.type == "text" and isinstance(part.value, torch.Tensor):
                 part.meta[QWEN4_INPUT_IDS] = part.value.detach().clone()
-        input_ids = self._chat_template.pack_input_ids(conversation_list)
+        if self._chat_template is not None:
+            input_ids = self._chat_template.pack_input_ids(conversation_list)
+        else:
+            input_ids = [part.value for part in conversation_list if part.type == "text"]
         input_ids, batch_shape = naflatten(input_ids)
         input_ids = input_ids.to(self.device)
         inputs_embeds = self.encode(input_ids)["inputs_embeds"]

@@ -25,13 +25,12 @@ from typing import Any
 
 from ...utils.convert_registry import OMNI_CONVERT_REGISTRY
 from ...utils.hf_layout import convert_with_hf_layout
-from .hf_layout import build_qwen4_hf_layout
+from . import hf_layout as _hf_layout  # noqa: F401
 
 
 def convert_qwen4_checkpoint(model_path: str, **kwargs: Any) -> dict[str, Any]:
     """Split an upstream ``qwen4_moe`` / ``qwen4_exp`` checkpoint into 5 SeedOmni modules."""
-    layout = build_qwen4_hf_layout(model_path)
-    return convert_with_hf_layout(model_path, layout, **kwargs)
+    return convert_with_hf_layout(model_path, **kwargs)
 
 
 @OMNI_CONVERT_REGISTRY.register("qwen4_moe")

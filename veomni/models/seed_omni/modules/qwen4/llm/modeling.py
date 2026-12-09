@@ -223,7 +223,11 @@ class InferenceMixin:
             # Prefill pass over all non-dummy conversation segments.
             self._past_key_values = DynamicCache(config=self.config.text_config)
             embeds = torch.cat(
-                [item_value_2d(it).to(device=self.device, dtype=self.dtype) for it in conversation_list if not it.is_dummy],
+                [
+                    item_value_2d(it).to(device=self.device, dtype=self.dtype)
+                    for it in conversation_list
+                    if not it.is_dummy
+                ],
                 dim=0,
             ).unsqueeze(0)
             position_ids, _, end_positions = build_qwen4_position_ids(

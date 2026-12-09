@@ -1,19 +1,33 @@
 qwen4_vision:
   model_path: qwen4_vision
+  accelerator:
+    ep_size: 1
+
 qwen4_text_encoder:
   model_path: qwen4_text_encoder
   accelerator:
+    ep_size: 1
     gradient_checkpointing:
       enable: false
+
 qwen4_ple:
   model_path: qwen4_ple
+  # To shard the ~41 GB PLE n-gram tables across a 2D (ple_fsdp, ple) mesh
+  # instead of full FSDP2 replication, uncomment below (and set
+  # broadcast_model_weights_from_rank0: false, extra_parallel_stream_load: true):
+  #   extra_parallel_names: ["ple"]
+  #   extra_parallel_sizes: [8]
+  #   extra_parallel_placement_innermost: [false]
   accelerator:
+    ep_size: 1
     gradient_checkpointing:
       enable: false
+
 qwen4_llm:
   model_path: qwen4_llm
   model_config:
     return_pre_mixer_hidden_states: true
+
 qwen4_mtp:
   model_path: qwen4_mtp
   model_config:

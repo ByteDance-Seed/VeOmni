@@ -218,6 +218,18 @@ class TrainingMixin(TrainingModuleMixin):
             spatial_merge_size=merge,
         )
         self._visual_output_slots = output_slots
+        if pixel_values is None:
+            if self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled:
+                dummy_in = self.dummy_inputs()
+                pixel_values = dummy_in["pixel_values"].to(device=self.device, dtype=self.dtype)
+                grid_thw = dummy_in["image_grid_thw"].to(device=self.device)
+            else:
+                return {
+                    "pixel_values": None,
+                    "image_grid_thw": None,
+                    "vit_metadata": None,
+                    "is_dummy": True,
+                }
         vit_metadata = build_qwen4_vit_metadata(grid_thw.tolist(), merge) if grid_thw is not None else None
 
         if get_parallel_state().sp_size > 1:
@@ -251,6 +263,8 @@ class TrainingMixin(TrainingModuleMixin):
         output_slots = self._visual_output_slots
         self._conversation_carrier = None
         self._visual_output_slots = None
+        if not output_slots or image_embeds is None:
+            return {"conversation_list": conversation}
         if ps.sp_size > 1:
             if ps.skip_sp_gather_between_modules:
                 self._sp_own_len = None
@@ -369,6 +383,11 @@ class Qwen4VisionEncoder(TrainingMixin, VisionMeterMixin, BaseMixin, InferenceMi
         vit_metadata: Optional[Dict[str, Any]] = None,
         is_dummy: bool = False,
     ) -> Dict[str, Any]:
+        if pixel_values is None or image_grid_thw is None:
+            return {
+                "image_embeds": None,
+                "image_grid_thw": None,
+            }
         if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
             image_embeds = self._dummy_outputs(pixel_values, image_grid_thw)
         else:

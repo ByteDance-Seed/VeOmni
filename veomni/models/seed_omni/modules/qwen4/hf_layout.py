@@ -142,7 +142,27 @@ def _mtp_config(hf_config: Any) -> Qwen4MTPConfig:
 
 
 def _tokenizer_assets(model_path: str) -> dict[str, Any]:
-    return {"tokenizer": build_qwen4_tokenizer(model_path)}
+    if any(
+        os.path.isfile(os.path.join(model_path, fname))
+        for fname in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")
+    ) or os.path.isdir(os.path.join(model_path, "tokenizer-compat")):
+        return {"tokenizer": build_qwen4_tokenizer(model_path)}
+    return {}
+
+
+def _export_ple_state(model: Any, state_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Crop padded dim-0 rows of ``qwen4_ple`` shards back to checkpoint-native logical rows."""
+    from veomni.models.transformers.qwen4_exp.checkpoint_tensor_converter import _ple_rows_from_model
+
+    rows_by_name = _ple_rows_from_model(model)
+    exported: Dict[str, Any] = {}
+    for key, tensor in state_dict.items():
+        if key in rows_by_name:
+            logical_rows, _padded_rows = rows_by_name[key]
+            exported[key] = tensor[:logical_rows].contiguous()
+        else:
+            exported[key] = tensor
+    return exported
 
 
 def _vision_assets(model_path: str) -> dict[str, Any]:
@@ -182,6 +202,7 @@ def build_qwen4_hf_layout(source_path: str | None = None) -> OmniHFLayout:
         "qwen4_ple": OmniHFModuleLayout(
             key_prefixes=ple_prefixes,
             build_config=_ple_config,
+            export_state=_export_ple_state,
         ),
         "qwen4_llm": OmniHFModuleLayout(
             key_prefixes=(("model.language_model.", "model."),),
