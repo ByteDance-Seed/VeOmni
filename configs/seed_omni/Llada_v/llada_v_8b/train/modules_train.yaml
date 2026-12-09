@@ -1,0 +1,28 @@
+# Per-module training overrides for LLaDA-V (SeedOmni).
+#
+# Three modules split across the upstream checkpoint via `LLADA_V_HF_LAYOUT`:
+#   llada_v_vision     (SigLIP tower + mlp2x_gelu projector + image_newline + image_processor)
+#   llada_text_encoder (embed_tokens + lm_head + tokenizer, reused from `llada`)
+#   llada_v_llm        (bidirectional LLaDA-8B decoder layers + final norm)
+llada_v_vision:
+  model_path: llada_v_vision
+  ops_implementation:
+    attn_implementation: sdpa
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+llada_text_encoder:
+  model_path: llada_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+llada_v_llm:
+  model_path: llada_v_llm
+  ops_implementation:
+    attn_implementation: flash_attention_2
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false

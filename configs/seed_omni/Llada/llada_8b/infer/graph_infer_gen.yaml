@@ -1,0 +1,16 @@
+# LLaDA-8B generation FSM: low-confidence remasking across `llada_text_encoder` and `llada_llm`.
+#
+# Each pass runs `llada_text_encoder` (embeds the current row on step 0, or
+# projects the previous step's `llada_hidden_states` and commits top-k tokens)
+# followed by `llada_llm` (bidirectional pass over `inputs_embeds`, skipped once
+# `text_done` fires).
+initial: diffuse
+
+states:
+  diffuse:
+    body:
+      - { from: llada_text_encoder, to: llada_llm }
+      - { from: llada_llm,          to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
+      - { condition: { type: default }, next_state: diffuse }

@@ -1,0 +1,329 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for the LLaDA2.0-Uni SeedOmni modules, HF layout, training DAG, and inference FSM."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from PIL import Image
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
+from veomni.models.seed_omni.configuration_omni import OmniConfig
+from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules import (
+    OMNI_CONFIG_REGISTRY,
+    OMNI_MODEL_REGISTRY,
+    OMNI_PROCESSOR_REGISTRY,
+)
+from veomni.models.seed_omni.modules.llada2_uni.hf_layout import LLADA2_UNI_HF_LAYOUT
+from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.processing import (
+    LladaUniImageProcessor,
+    LladaUniImageTokenizerPreprocessor,
+)
+from veomni.models.seed_omni.modules.llada2_uni.llm.configuration import LLaDA2UniConfig
+from veomni.models.seed_omni.utils.conversation import ConversationItem
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def _tiny_llada2_uni_config() -> LLaDA2UniConfig:
+    return LLaDA2UniConfig(
+        vocab_size=157250,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        num_experts=8,
+        num_experts_per_tok=2,
+        num_shared_experts=1,
+        n_group=4,
+        topk_group=2,
+        routed_scaling_factor=2.5,
+        first_k_dense_replace=1,
+        max_position_embeddings=8192,
+        pad_token_id=156892,
+        eos_token_id=156892,
+        mask_token_id=156895,
+        image_token_offset=157184,
+        vision_config={
+            "depth": 2,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 2,
+            "patch_size": 16,
+            "image_size": 2048,
+            "in_channels": 3,
+            "attention_bias": True,
+            "spatial_merge_size": 1,
+        },
+        vq_config={
+            "embed_dim": 16,
+            "latent_channels": 32,
+            "num_embeddings": 32,
+            "in_channels": 3,
+        },
+        ops_implementation=make_eager_ops_config(),
+    )
+
+
+class _DummyTokenizer:
+    eos_token_id = 156892
+    pad_token_id = 156892
+
+    def __call__(self, text: str, add_special_tokens: bool = False):
+        del add_special_tokens
+        if text == "<|image|>":
+            return {"input_ids": [156901]}
+        if text == "<|/image|>":
+            return {"input_ids": [156902]}
+        if text == "<boi>":
+            return {"input_ids": [156904]}
+        if text.startswith("<|reserved_token_") and text.endswith("|>"):
+            n = int(text[len("<|reserved_token_") : -2])
+            return {"input_ids": [156895 + n]}
+        ids = [10 + (ord(c) % 80) for c in text] or [10]
+        return {"input_ids": ids}
+
+    def decode(self, ids, skip_special_tokens: bool = True):
+        del skip_special_tokens
+        if len(ids) == 1 and 156895 <= int(ids[0]) < 157184:
+            return f"<|reserved_token_{int(ids[0]) - 156895}|>"
+        return "".join(chr(65 + (int(i) % 26)) for i in ids)
+
+
+def test_llada2_uni_registry_hf_layout_and_image_preprocessor():
+    for model_type in (
+        "llada2_uni_image_tokenizer",
+        "llada2_uni_text_encoder",
+        "llada2_uni_llm",
+        "llada2_uni_decoder",
+    ):
+        assert model_type in OMNI_CONFIG_REGISTRY.valid_keys()
+        assert model_type in OMNI_MODEL_REGISTRY.valid_keys()
+    assert "llada2_uni_image_tokenizer" in OMNI_PROCESSOR_REGISTRY.valid_keys()
+
+    hf_cfg = _tiny_llada2_uni_config()
+    for mod_name in ("llada2_uni_image_tokenizer", "llada2_uni_text_encoder", "llada2_uni_llm"):
+        cfg = LLADA2_UNI_HF_LAYOUT.modules[mod_name].build_config(hf_cfg)
+        cfg._set_ops_implementation(make_eager_ops_config())
+        mod = OMNI_MODEL_REGISTRY[mod_name]()(cfg)
+        for mod_key in mod.state_dict():
+            src_key = LLADA2_UNI_HF_LAYOUT.source_key(mod_name, mod_key)
+            assert src_key is not None, (mod_name, mod_key)
+            assert LLADA2_UNI_HF_LAYOUT.route(src_key) == (mod_name, mod_key)
+
+    proc = LladaUniImageProcessor(
+        size={"shortest_edge": 32 * 32, "longest_edge": 64 * 64}, patch_size=16, merge_size=1
+    )
+    preprocessor = LladaUniImageTokenizerPreprocessor(proc, dtype=torch.float32)
+    img = Image.new("RGB", (48, 48), color=(128, 64, 32))
+    item = ConversationItem(type="image", value=img, role="user")
+    preprocessor(
+        {"conversation_list": [[item, ConversationItem(type="text", value="what is this?", role="user")]]},
+        inference=False,
+    )
+    grid = item.meta["_omni_grid"]
+    assert grid[0] == 1 and grid[1] % 2 == 0 and grid[2] % 2 == 0
+    assert item.value.shape[0] == grid[0] * grid[1] * grid[2]
+
+
+def test_llada2_uni_training_dag_and_generation_fsm():
+    hf_cfg = _tiny_llada2_uni_config()
+    it_cfg = LLADA2_UNI_HF_LAYOUT.modules["llada2_uni_image_tokenizer"].build_config(hf_cfg)
+    te_cfg = LLADA2_UNI_HF_LAYOUT.modules["llada2_uni_text_encoder"].build_config(hf_cfg)
+    llm_cfg = LLADA2_UNI_HF_LAYOUT.modules["llada2_uni_llm"].build_config(hf_cfg)
+    for cfg in (it_cfg, te_cfg, llm_cfg):
+        cfg._set_ops_implementation(make_eager_ops_config())
+
+    it_mod = OMNI_MODEL_REGISTRY["llada2_uni_image_tokenizer"]()(it_cfg)
+    te_mod = OMNI_MODEL_REGISTRY["llada2_uni_text_encoder"]()(te_cfg)
+    te_mod.tokenizer = _DummyTokenizer()
+    llm_mod = OMNI_MODEL_REGISTRY["llada2_uni_llm"]()(llm_cfg)
+
+    training_graphs, generation_graphs = LLADA2_UNI_HF_LAYOUT.load_graphs()
+    omni_cfg = OmniConfig(
+        _module_entries={
+            "llada2_uni_image_tokenizer": {"model_path": "llada2_uni_image_tokenizer"},
+            "llada2_uni_text_encoder": {"model_path": "llada2_uni_text_encoder"},
+            "llada2_uni_llm": {"model_path": "llada2_uni_llm"},
+        },
+        training_graphs=training_graphs,
+        generation_graphs=generation_graphs,
+        infer_type="infer_und",
+    )
+    omni = OmniModel(
+        omni_cfg,
+        {
+            "llada2_uni_image_tokenizer": it_mod,
+            "llada2_uni_text_encoder": te_mod,
+            "llada2_uni_llm": llm_mod,
+        },
+    )
+
+    patch_dim = hf_cfg.vision_config.in_channels * (hf_cfg.vision_config.patch_size**2)
+    img_item = ConversationItem(
+        type="image",
+        value=torch.zeros(4, patch_dim, dtype=torch.float32),
+        role="user",
+        meta={"_omni_grid": [1, 2, 2], "llada2_uni_image_tokenizer_pixels": True},
+    )
+    batch = {
+        "conversation_list": [
+            [
+                img_item,
+                ConversationItem(type="text", value="describe", role="user"),
+                ConversationItem(type="text", value="a cat on a mat", role="assistant"),
+            ]
+        ]
+    }
+    result = omni(batch, node_runner=TrainNodeRunner())
+    assert "loss" in result and result["loss"] is not None
+    result["loss"].backward()
+    assert te_mod.embed_tokens.weight.grad is not None
+    assert te_mod.lm_head.weight.grad is not None
+    assert any(p.grad is not None for p in llm_mod.parameters())
+    assert all(p.grad is None for p in it_mod.parameters())
+
+    # Inference FSM (i2t)
+    omni.eval()
+    img_infer = ConversationItem(
+        type="image",
+        value=torch.zeros(4, patch_dim, dtype=torch.float32),
+        role="user",
+        meta={"_omni_grid": [1, 2, 2], "llada2_uni_image_tokenizer_pixels": True},
+    )
+    omni.reset()
+    generated = omni.generate(
+        {"conversation_list": [img_infer, ConversationItem(type="text", value="hi", role="user")]},
+        generation_kwargs={"block_length": 4, "gen_length": 4, "diffusion_steps": 2, "max_new_tokens": 10},
+    )
+    assert len(generated) == 1 and generated[0]["type"] == "text"
+
+
+def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from veomni.models.seed_omni.modules.llada2_uni import convert_model as cm
+    from veomni.models.seed_omni.modules.llada2_uni.decoder.configuration import LladaUniDecoderConfig
+    from veomni.models.seed_omni.modules.llada2_uni.decoder.modeling import LladaUniDecoder
+    from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.processing import (
+        LladaUniImageProcessor,
+        LladaUniImageTokenizerPreprocessor,
+    )
+    from veomni.models.seed_omni.modules.llada2_uni.text_encoder.processing import LladaUniTextEncoderPreprocessor
+    from veomni.utils.loss_utils import scale_omni_micro_batch_loss
+
+    # 1. Parameterless LladaUniDecoder save_pretrained -> from_pretrained roundtrip (config-only)
+    dec_dir = tmp_path / "dec"
+    dec = LladaUniDecoder(
+        LladaUniDecoderConfig(image_token_offset=100, asset_dir="/tmp/assets", attn_implementation="eager")
+    )
+    dec.save_pretrained(dec_dir)
+    assert not any(dec_dir.glob("*.safetensors"))
+    reloaded = LladaUniDecoder.from_pretrained(dec_dir, attn_implementation="eager")
+    assert reloaded.config.image_token_offset == 100 and reloaded.config.asset_dir == "/tmp/assets"
+
+    # 2. convert_llada2_uni_from_raw updates result["modules"]["llada2_uni_decoder"].config.asset_dir
+    dummy_dec = SimpleNamespace(config=SimpleNamespace(asset_dir="/tmp/ephemeral"))
+    with monkeypatch.context() as mp:
+        mp.setattr(cm, "convert_checkpoint", lambda src, dst, copy_tokenizer=True: None)
+        mp.setattr(
+            cm, "convert_with_hf_layout", lambda veomni_dir, **kw: {"modules": {"llada2_uni_decoder": dummy_dec}}
+        )
+        out = cm.convert_llada2_uni_from_raw(str(tmp_path / "raw_src"))
+    assert out["modules"]["llada2_uni_decoder"].config.asset_dir == str((tmp_path / "raw_src").resolve())
+
+    # 3. Preprocessor preserves processor_config kwargs (filters HF load keys) & sets _omni_token_len
+    proc_dir = tmp_path / "img_proc"
+    proc_dir.mkdir()
+    LladaUniImageProcessor(
+        size={"shortest_edge": 64 * 64, "longest_edge": 128 * 128}, patch_size=16, merge_size=1
+    ).save_pretrained(proc_dir)
+    preproc = LladaUniImageTokenizerPreprocessor.from_pretrained(
+        str(proc_dir),
+        size={"shortest_edge": 32 * 32, "longest_edge": 64 * 64},
+        torch_dtype=torch.bfloat16,
+    )
+    assert preproc._image_processor.size == {"shortest_edge": 32 * 32, "longest_edge": 64 * 64}
+    img = Image.new("RGB", (64, 64), color=(128, 64, 32))
+    conv = [[ConversationItem(type="image", value=img, role="user", meta={})]]
+    preproc.preprocess_conversations(conv)
+    grid = conv[0][0].meta["_omni_grid"]
+    assert conv[0][0].meta["_omni_token_len"] == grid[0] * grid[1] * grid[2] + 5
+
+    # Text preprocessor also populates _omni_token_len without mutating string values
+    class _Tok:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": list(range(len(text.split())))}
+
+    te_preproc = LladaUniTextEncoderPreprocessor(_Tok())
+    tconv = [[ConversationItem(type="text", value="hello world", role="user", meta={})]]
+    te_preproc.preprocess_conversations(tconv)
+    assert tconv[0][0].value == "hello world"
+    assert tconv[0][0].meta["_omni_token_len"] > 0
+
+    # 4. Under token_mean, 1-sample and 3-sample microbatches weight samples equally across accumulation
+    l1, _ = scale_omni_micro_batch_loss(
+        torch.tensor(2.0),
+        {"te": torch.tensor(2.0)},
+        {"te": torch.tensor(1)},
+        loss_reduction="token_mean",
+        num_micro_steps=2,
+    )
+    l3, _ = scale_omni_micro_batch_loss(
+        torch.tensor(4.0),
+        {"te": torch.tensor(4.0)},
+        {"te": torch.tensor(3)},
+        loss_reduction="token_mean",
+        num_micro_steps=2,
+    )
+    assert float((l1 + l3) / 4.0) == pytest.approx((2.0 * 1 + 4.0 * 3) / 4.0)
+
+    # 5. convert_checkpoint recursively copies chat_templates/ directory without raising IsADirectoryError
+    from safetensors.torch import save_file
+
+    raw_dir = tmp_path / "raw_ckpt"
+    raw_dir.mkdir()
+    (raw_dir / "config.json").write_text(json.dumps({"model_type": "llada2_moe"}))
+    (raw_dir / "chat_templates").mkdir()
+    (raw_dir / "chat_templates" / "alt.jinja").write_text("{{ messages }}")
+    img_tok_dir = raw_dir / "image_tokenizer"
+    img_tok_dir.mkdir()
+    (img_tok_dir / "config.json").write_text(json.dumps({}))
+    (img_tok_dir / "preprocessor_config.json").write_text(
+        json.dumps({"image_processor_type": "GlmImageImageProcessor"})
+    )
+    save_file({"w": torch.zeros(1)}, str(raw_dir / "model-00001-of-00001.safetensors"))
+    (raw_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {"w": "model-00001-of-00001.safetensors"}})
+    )
+    save_file({"model.visual.w": torch.zeros(1)}, str(img_tok_dir / "model.safetensors"))
+    dst_dir = tmp_path / "dst_ckpt"
+    monkeypatch.setattr(cm, "resolve_mask_token_id", lambda src: 156895)
+    monkeypatch.setattr(
+        cm, "convert_config", lambda cfg, img_cfg, mask_id: {"model_type": "llada2_uni", "mask_token_id": mask_id}
+    )
+    cm.convert_checkpoint(str(raw_dir), str(dst_dir), copy_tokenizer=True)
+    assert (dst_dir / "chat_templates" / "alt.jinja").read_text() == "{{ messages }}"

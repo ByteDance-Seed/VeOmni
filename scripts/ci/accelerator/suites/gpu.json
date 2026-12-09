@@ -624,6 +624,16 @@
     ]
   },
   {
+    "name": "58a-dllm-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_sum_over_shards.py"
+    ]
+  },
+  {
     "name": "59a-determinism-unit",
     "suite": "unit",
     "conditional": false,

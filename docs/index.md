@@ -120,6 +120,11 @@ seed_omni/models/qwen3omni.md
 seed_omni/models/qwen3vl.md
 seed_omni/models/bagel.md
 seed_omni/models/deepseek_v41_flash.md
+seed_omni/models/llada.md
+seed_omni/models/llada_moe.md
+seed_omni/models/llada_v.md
+seed_omni/models/llada2_uni.md
+seed_omni/models/diffusion_gemma.md
 ```
 
 ---

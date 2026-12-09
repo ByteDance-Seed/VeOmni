@@ -268,6 +268,13 @@ class OmniProcessor:
                 generation_kwargs=generation_kwargs or None,
             )
 
+    def set_epoch(self, epoch: int) -> None:
+        """Propagate the training epoch to any child preprocessor that implements ``set_epoch``."""
+        for preprocessor in self._preprocessors.values():
+            hook = getattr(preprocessor, "set_epoch", None)
+            if callable(hook):
+                hook(epoch)
+
 
 __all__ = [
     "OmniProcessor",

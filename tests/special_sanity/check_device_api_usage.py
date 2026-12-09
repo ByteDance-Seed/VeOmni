@@ -48,6 +48,12 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # contexts and cuda.bindings.runtime for the per-device stack limit, which
     # has no device-agnostic equivalent.
     "veomni/ops/kernels/attention/standard/magi/",
+    # DiffusionGemma and LLaDA Triton kernels query per-SM shared memory limits
+    # (`shared_memory_per_block_optin`) and check CUDA tensor residence before
+    # launching NVIDIA Triton kernels.
+    "veomni/models/seed_omni/modules/diffusion_gemma/llm/modeling.py",
+    "veomni/ops/kernels/dllm_hole_attention/triton_kernel.py",
+    "veomni/ops/kernels/wide_varlen_attention/triton_kernel.py",
     # DeepGEMM is CUDA-only: these files select the SM90/SM100 recipe and
     # establish operand-device contexts for its device-bound JIT kernels.
     "veomni/ops/kernels/moe_experts/standard/deepgemm.py",
