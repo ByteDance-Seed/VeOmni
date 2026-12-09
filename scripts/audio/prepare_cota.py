@@ -120,15 +120,26 @@ VERDICT_RE = re.compile(
 # reasoning is usually argued for in the same sentence — "the answer is B because
 # the voice is light" — and holding it to the verdict's rule would leave it
 # pointing at the old letter after the permutation moved the answer, which is the
-# silent contradiction this rewrite exists to prevent. Only an *upper-case* letter
-# counts here, because CoTA spells options in upper case and writes prose in lower
-# case: "the answer is a dog" is the article, not option A, so a lower-case letter
-# after "answer is" is left untouched rather than guessed at.
+# silent contradiction this rewrite exists to prevent. Which matches are really
+# references is decided by ``_is_option_reference``.
 OPTION_REFERENCE_RE = re.compile(
-    _VERDICT_WORDS + r"(?P<verdict_letter>[A-D])(?=\s|" + VERDICT_END + r"|$)"
+    _VERDICT_WORDS + r"(?P<verdict_letter>[a-dA-D])(?=\s|" + VERDICT_END + r"|$)"
     r"|(?P<bracket>[\[(])(?P<bracket_letter>[a-dA-D])(?=[)\]])"
     r"|(?i:(?P<word>\boption\s+))(?P<word_letter>[a-dA-D])\b"
 )
+
+
+def _is_option_reference(letter: str, terminated: bool) -> bool:
+    """Whether a bare letter after "answer is" names an option rather than a word.
+
+    An upper-case letter is a reference wherever it appears, because that is how
+    CoTA spells an option — "the answer is B because the voice is light" states the
+    answer and argues for it in one sentence. A lower-case letter is a reference
+    only when it *ends* the verdict ("the answer is b."), which is an unambiguous
+    mention; lower case followed by prose is left alone, because deciding which
+    "answer is a ..." is an article and which is option A would mean guessing.
+    """
+    return letter.isupper() or terminated
 
 
 # The three prepare_*.py scripts are run standalone (they get copied to whichever
@@ -279,20 +290,21 @@ def split_reasoning(assistant: str) -> str:
     return "\n".join(parts)
 
 
-def _unwrap_response(tail: str) -> str:
-    """The verdict text inside CoTA's optional ``<RESPONSE>`` wrapper.
+def _outside_responses(tail: str) -> str:
+    """The turn with every complete ``<RESPONSE>`` block removed.
 
-    CoTA closes some rows with a bare ``The answer is B.`` and others with
-    ``<RESPONSE>The answer is B</RESPONSE>``. The wrapper is not part of the
-    verdict, and a bare letter inside it is followed by ``<``, which the verdict's
-    "ends the text" rule rejects — so an unambiguous verdict would be dropped.
-    Unwrapping is only ever a fallback (see ``parse_row``): the turn as written is
-    tried first, so a verdict outside a wrapper still wins over one inside it. An
-    unterminated tag is left alone, since removing it would invent a verdict the
-    row never closed.
+    Searching this first is what gives a verdict stated outside the wrapper
+    precedence: in ``<RESPONSE>The answer is B.</RESPONSE>The answer is C.`` the
+    row's own verdict is the C, and a plain search over the turn would take the B
+    that happens to come first.
     """
+    return RESPONSE_RE.sub(" ", tail)
+
+
+def _inside_response(tail: str) -> str | None:
+    """The contents of the first complete ``<RESPONSE>`` block, if there is one."""
     wrapped = RESPONSE_RE.search(tail)
-    return " ".join(wrapped.group(1).split()) if wrapped else tail
+    return " ".join(wrapped.group(1).split()) if wrapped else None
 
 
 def parse_row(user: str, assistant: str) -> dict:
@@ -313,13 +325,18 @@ def parse_row(user: str, assistant: str) -> dict:
     # instead would let a chain that merely discusses a letter become the label,
     # which is the difference between a dropped row and a mislabelled one — and
     # ``rsplit`` returns the *whole* turn when the closer is missing, so the
-    # closer is required rather than assumed. The turn is read as written first,
-    # so a verdict outside a ``<RESPONSE>`` wrapper is never overridden by one
-    # inside it; unwrapping is the fallback for a bare letter the wrapper hid.
+    # closer is required rather than assumed.
     if "</THINK>" not in assistant:
         raise ValueError("no </THINK> to close the reasoning block")
     tail = assistant.rsplit("</THINK>", 1)[-1]
-    match = VERDICT_RE.search(tail) or VERDICT_RE.search(_unwrap_response(tail))
+    # The text outside any ``<RESPONSE>`` wrapper is searched first, so a verdict
+    # the row states there wins over one inside the wrapper. Only when nothing
+    # outside matches is the wrapper read — which is the common case, and the one
+    # where a bare letter before ``</RESPONSE>`` would otherwise be rejected.
+    match = VERDICT_RE.search(_outside_responses(tail))
+    if not match:
+        inside = _inside_response(tail)
+        match = VERDICT_RE.search(inside) if inside is not None else None
     if not match:
         raise ValueError("no 'the answer is X' after </THINK>")
 
@@ -349,7 +366,12 @@ def remap_options(parsed: dict, seed: int, audio_sha: str) -> dict:
     def rewrite(match: re.Match) -> str:
         letter = match.group("verdict_letter")
         if letter is not None:
-            # Only an upper-case letter is matched, so this is always a reference.
+            # A lower-case letter followed by prose ("the answer is a dog") is not
+            # a reference; returning the match verbatim keeps the sentence as the
+            # corpus wrote it.
+            following = match.string[match.end("verdict_letter") : match.end("verdict_letter") + 1]
+            if not _is_option_reference(letter, terminated=following in ("", *VERDICT_TERMINATORS)):
+                return match.group(0)
             return match.group("verdict") + remap(letter)
 
         for prefix, group in (("bracket", "bracket_letter"), ("word", "word_letter")):
