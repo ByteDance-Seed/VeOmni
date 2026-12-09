@@ -189,6 +189,10 @@ class InferenceMixin:
         *,
         return_pre_mixer: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if ple_by_layer is not None:
+            ple_by_layer = {
+                k: v.to(device=self.device, dtype=self.dtype, non_blocking=True) for k, v in ple_by_layer.items()
+            }
         out = self.model(
             input_ids=None,
             inputs_embeds=inputs_embeds.to(device=self.device, dtype=self.dtype),
@@ -219,7 +223,7 @@ class InferenceMixin:
             # Prefill pass over all non-dummy conversation segments.
             self._past_key_values = DynamicCache(config=self.config.text_config)
             embeds = torch.cat(
-                [item_value_2d(it) for it in conversation_list if not it.is_dummy],
+                [item_value_2d(it).to(device=self.device, dtype=self.dtype) for it in conversation_list if not it.is_dummy],
                 dim=0,
             ).unsqueeze(0)
             position_ids, _, end_positions = build_qwen4_position_ids(
@@ -522,6 +526,12 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
         )
         cfg = self.config.text_config
         output_router_logits = bool(getattr(cfg, "output_router_logits", False))
+
+        if ple_embeddings_by_layer is not None:
+            ple_embeddings_by_layer = {
+                k: v.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype, non_blocking=True)
+                for k, v in ple_embeddings_by_layer.items()
+            }
 
         out = self.model(
             input_ids=None,
