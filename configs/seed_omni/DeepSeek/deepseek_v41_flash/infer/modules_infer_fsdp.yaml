@@ -6,10 +6,10 @@
 #
 #   vision          0.9 GiB   bf16, replicated (eager)
 #   text_encoder    2.5 GiB   bf16, replicated (eager) -- too small to vocab-shard
-#   ngram         188.8 GiB   fp8 rows, emb=8 + CPU offload -> 23.6 GiB host RAM a rank (0 GiB GPU VRAM)
+#   ngram         188.8 GiB   fp8 rows, emb=8 -> 23.6 GiB GPU VRAM a rank
 #   llm           275.7 GiB   fp4 experts ep=8 (33.6 GiB) + ~6.7 GiB dense replica
 #   ------------------------------------
-#   total         468   GiB   -> ~43.7 GiB GPU VRAM a rank (+ 23.6 GiB CPU RAM a rank)
+#   total         468   GiB   -> ~67.3 GiB GPU VRAM a rank
 #
 # Against 8 x H20 that is ~67 of 97 GiB, leaving room per rank for the KV
 # cache and activations. Dequantizing the llm to bf16 at load is the training
@@ -49,12 +49,11 @@ deepseek_v41_ngram:
     # Also drives `freeze_model`; without it the tables would be built with
     # grads for 196.6 B rows that are never stepped.
     freeze: true
-    cpu_offload: true
   accelerator:
-    # Row-sharded over 8 ranks -> 23.6 GiB each in host RAM (offloaded from GPU
-    # VRAM). A lookup dispatches the ids to the rank owning each row, indexes
-    # the CPU shard locally, and ships the fp8 row and its scales back in one
-    # all-to-all round-trip, so the result is bit-identical to a full-table gather.
+    # Row-sharded over 8 ranks -> 23.6 GiB each on GPU. A lookup dispatches the
+    # ids to the rank owning each row, indexes the shard locally, and ships the
+    # fp8 row and its scales back in one all-to-all round-trip, so the result is
+    # bit-identical to a full-table gather.
     extra_parallel_sizes: [8]
     extra_parallel_names: ["emb"]
     extra_parallel_placement_innermost: [false]
@@ -66,8 +65,8 @@ deepseek_v41_ngram:
       # The tables are frozen and read once per step; re-sharding them after the
       # lookup would buy back memory that was never gathered in the first place.
       reshard_after_forward: false
-      offload: true
-      offload_pin_memory: false
+      mixed_precision:
+        enable: false
     gradient_checkpointing:
       enable: false
 
@@ -95,6 +94,8 @@ deepseek_v41_llm:
       fsdp_mode: fsdp2
       extra_parallel_only: true
       reshard_after_forward: false
+      mixed_precision:
+        enable: false
     gradient_checkpointing:
       enable: false
 
@@ -113,5 +114,7 @@ deepseek_v41_mtp:
       fsdp_mode: fsdp2
       extra_parallel_only: true
       reshard_after_forward: false
+      mixed_precision:
+        enable: false
     gradient_checkpointing:
       enable: false

@@ -22,7 +22,7 @@ import pytest
 import torch
 import yaml
 
-from veomni.models.seed_omni.graphs.generation_graph import GenerationGraph
+from veomni.models.seed_omni.graphs.generation_graph import FSM_SIGNAL_KEY, GenerationGraph
 from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
     _llm_uses_bf16_gemm_ops,
     quantized_storage_dtype,
@@ -157,6 +157,16 @@ class TestInferGraphAndConfigs:
             assert mods[key]["ops_implementation"]["linear_implementation"] == "deepinfer"
             assert mods[key]["ops_implementation"]["gated_mlp_implementation"] == "deepinfer"
             assert mods[key]["ops_implementation"]["moe_implementation"] == "deepinfer"
+        for mod_name, mod_cfg in mods.items():
+            fsdp_cfg = mod_cfg.get("accelerator", {}).get("fsdp_config", {})
+            if fsdp_cfg.get("extra_parallel_only"):
+                assert not fsdp_cfg.get("offload", False), f"{mod_name}: offload conflicts with extra_parallel_only"
+                assert not mod_cfg.get("model_config", {}).get("cpu_offload", False), (
+                    f"{mod_name}: cpu_offload conflicts with extra_parallel_only"
+                )
+                assert fsdp_cfg.get("mixed_precision", {}).get("enable") is False, (
+                    f"{mod_name}: mixed_precision.enable must be False with extra_parallel_only"
+                )
 
 
 class TestNgramDecodeCache:
@@ -287,11 +297,29 @@ class TestDecodeCacheAndGenerate:
 
             step_h = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
             ng_step = [torch.randn(1, 2, 1, engram_dim, device=device, dtype=dtype)]
-            eager_blk, _ = decode_backbone_block(backbone, step_h, seq_len, dcache_e, ngram_embeds=ng_step)
+            eager_blk, eager_fin = decode_backbone_block(backbone, step_h, seq_len, dcache_e, ngram_embeds=ng_step)
+            eager_fin(1)
             runner = CUDAGraphDecodeRunner(backbone)
-            graph_blk, finalize = runner.step_backbone(step_h, seq_len, dcache_g, ngram_embeds=ng_step)
-            finalize(1)
+            graph_blk, graph_fin = runner.step_backbone(step_h, seq_len, dcache_g, ngram_embeds=ng_step)
+            graph_fin(1)
             torch.testing.assert_close(graph_blk, eager_blk, atol=1e-2, rtol=1e-2)
+
+            # Second step at advancing position with full acceptance (K=2) verifies cache commit & RoPE position.
+            step_h2 = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
+            ng_step2 = [torch.randn(1, 2, 1, engram_dim, device=device, dtype=dtype)]
+            eager_blk2, eager_fin2 = decode_backbone_block(
+                backbone, step_h2, seq_len + 1, dcache_e, ngram_embeds=ng_step2
+            )
+            eager_fin2(2)
+            graph_blk2, graph_fin2 = runner.step_backbone(step_h2, seq_len + 1, dcache_g, ngram_embeds=ng_step2)
+            graph_fin2(2)
+            torch.testing.assert_close(graph_blk2, eager_blk2, atol=1e-2, rtol=1e-2)
+            for le, lg in zip(dcache_e.layers, dcache_g.layers):
+                assert (le._window_start, le._window_end, le._compress_len) == (
+                    lg._window_start,
+                    lg._window_end,
+                    lg._compress_len,
+                )
 
             mtp_kwargs = cfg.to_dict()
             mtp_kwargs.pop("model_type", None)
@@ -305,10 +333,202 @@ class TestDecodeCacheAndGenerate:
 
             spec_in = torch.randn(1, mtp_cfg.dspark_block_size, cfg.hidden_size, device=device, dtype=dtype)
             dspark_main = h_prefill[:, -1:, :]
-            eager_spec = mtp.model.forward_spec(spec_in, seq_len - 1, c_e, dspark_main)
             spec_runner = CUDAGraphSpecRunner(mtp.model)
-            graph_spec = spec_runner.step_spec(spec_in, seq_len - 1, c_g, dspark_main)
-            torch.testing.assert_close(graph_spec, eager_spec, atol=1e-2, rtol=1e-2)
+            for offset in (0, 1):
+                eager_spec = mtp.model.forward_spec(spec_in, seq_len - 1 + offset, c_e, dspark_main)
+                graph_spec = spec_runner.step_spec(spec_in, seq_len - 1 + offset, c_g, dspark_main)
+                torch.testing.assert_close(graph_spec, eager_spec, atol=1e-2, rtol=1e-2)
+                for le, lg in zip(c_e, c_g):
+                    assert (le._window_start, le._window_end) == (lg._window_start, lg._window_end)
+
+    def test_decode_topk_masks_excluded_candidates_to_minus_one(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import _decode_topk
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
+
+        torch.manual_seed(4)
+        cfg = _tiny_llm_config(
+            kv_source_layer_ids=[1, 3, 4],
+            index_source_layer_ids=[1, 3, 4],
+            candidate_source_layer_id=3,
+            index_topk=4,
+        )
+        llm = DeepseekV41Llm(cfg).eval()
+        attn = llm.model.layers[4].self_attn
+        assert attn.indexer is not None and attn.indexer.uses_candidates
+
+        hidden = torch.randn(1, 2, cfg.hidden_size)
+        q_res = torch.randn(1, 2, cfg.q_lora_rank)
+        index_k = torch.randn(1, 6, cfg.index_head_dim)
+        cos = torch.ones(1, 2, cfg.qk_rope_head_dim // 2)
+        sin = torch.zeros(1, 2, cfg.qk_rope_head_dim // 2)
+        shared = SharedAttentionState()
+        # Only 1 candidate slot (index 2) is eligible out of 6, while index_topk=4.
+        shared.candidates = torch.zeros(1, 2, 6, dtype=torch.bool)
+        shared.candidates[:, :, 2] = True
+
+        with torch.no_grad():
+            idxs_full = _decode_topk(attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6])
+            assert idxs_full.shape == (1, 2, 4)
+            assert (idxs_full == 2).sum().item() == 2
+            assert (idxs_full == -1).sum().item() == 6
+
+            idxs_vis = _decode_topk(
+                attn,
+                hidden,
+                q_res,
+                index_k,
+                shared,
+                cos,
+                sin,
+                visible_counts=[3, 4],
+                prev_compress_len=2,
+                prev_pending_len=0,
+            )
+            assert idxs_vis.shape == (1, 2, 4)
+            assert (idxs_vis == 2).sum().item() == 2
+            assert (idxs_vis == -1).sum().item() == 6
+
+    def test_ced_prefill_falls_back_when_later_kv_source_follows_split(self):
+        torch.manual_seed(5)
+        cfg = _tiny_llm_config(
+            kv_source_layer_ids=[1, 3, 4],
+            index_source_layer_ids=[1, 3, 4],
+            candidate_source_layer_id=3,
+            sliding_window=4,
+        )
+        llm = DeepseekV41Llm(cfg).eval()
+        engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+
+        conv = [ConversationItem(type="text", value=torch.randn(6, cfg.hidden_size), role="user")]
+        ng = [torch.randn(1, 6, 1, engram_dim)]
+        with torch.no_grad():
+            res = llm.generate(conv, ngram_embeds=ng)
+            assert res["conversation_list"][-1].value.shape == (1, cfg.hidden_size)
+            with pytest.raises(ValueError, match="kv_source_layer_ids"):
+                llm.model.forward_ced_prefill(
+                    torch.randn(1, 6, cfg.hidden_size),
+                    torch.arange(6).unsqueeze(0),
+                    ngram_embeds=ng,
+                    capture=DeepseekV41DecodeCache.empty(cfg).layers,
+                )
+
+    def test_speculative_verification_respects_max_new_tokens_budget(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (
+            DeepseekV41TextEncoderConfig,
+        )
+        from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import (
+            SIGNAL_TEXT_DONE,
+            DeepseekV41TextEncoder,
+        )
+
+        torch.manual_seed(6)
+        te_cfg = DeepseekV41TextEncoderConfig(
+            vocab_size=32,
+            hidden_size=16,
+            eos_token_id=2,
+            dspark_block_size=3,
+            dspark_noise_token_id=31,
+        )
+        te = DeepseekV41TextEncoder(te_cfg).eval()
+        te._tokenizer = type(
+            "_StubTokenizer",
+            (),
+            {"decode": staticmethod(lambda ids, skip_special_tokens=True: " ".join(str(i) for i in ids))},
+        )()
+        te._prompt_encoded = True
+        te._text_token_cache = [5, 6]  # 2 tokens already emitted out of max_new_tokens=3
+        te._dspark_queue = [7, 8, 9]
+
+        conv = [ConversationItem(type="output", value=torch.randn(1, 16), role="assistant")]
+        conv[-1].meta["dspark_sampled_id"] = 7
+        gen_out = te.generate(conv, generation_kwargs={"max_new_tokens": 3, "do_sample": False})
+        # Budget reached at token 3 -> no spec_rest appended and SIGNAL_TEXT_DONE emitted immediately.
+        assert "dspark_spec_ids" not in conv[-1].meta
+        assert gen_out[FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
+        assert gen_out["generated"]["meta"]["token_ids"] == [5, 6, 7]
+
+        # When 1 token remains in budget after output_token_id, trim spec_rest to length 1 and stop on accept.
+        te.reset_global_inference_state()
+        te._prompt_encoded = True
+        te._text_token_cache = [5]  # 1 already emitted out of max_new_tokens=3
+        te._dspark_queue = [7, 8, 9]
+        conv2 = [ConversationItem(type="output", value=torch.randn(1, 16), role="assistant")]
+        conv2[-1].meta["dspark_sampled_id"] = 7
+        gen_out2 = te.generate(conv2, generation_kwargs={"max_new_tokens": 3, "do_sample": False})
+        assert FSM_SIGNAL_KEY not in gen_out2
+        assert conv2[-1].meta["dspark_spec_ids"].tolist() == [8]
+        draft_out = te.draft(
+            conv2,
+            generation_kwargs={"max_new_tokens": 3, "do_sample": False},
+            dspark_accepted_ids=torch.tensor([8, 9]),
+        )
+        assert draft_out[FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
+        assert draft_out["generated"]["meta"]["token_ids"] == [5, 7, 8]
+
+    def test_mtp_draft_miss_does_not_duplicate_last_verified_kv(self):
+        torch.manual_seed(7)
+        cfg = _tiny_llm_config(sliding_window=8)
+        mtp_kwargs = cfg.to_dict()
+        mtp_kwargs.pop("model_type", None)
+        mtp_cfg = DeepseekV41MtpConfig(**mtp_kwargs)
+        mtp = DeepseekV41Mtp(mtp_cfg).eval()
+
+        # Prefill 4 prompt tokens (positions 0..3).
+        prefill_h = [torch.randn(1, 4, cfg.hidden_size)]
+        prefill_pos = torch.arange(4).unsqueeze(0)
+        conv = [ConversationItem(type="output", value=torch.randn(1, cfg.hidden_size), role="assistant")]
+        conv[-1].meta["dspark_embeds"] = torch.randn(1, mtp_cfg.dspark_block_size, cfg.hidden_size)
+
+        with torch.no_grad():
+            mtp.generate(conv, dspark_prefill_hiddens=prefill_h, dspark_prefill_positions=prefill_pos)
+            assert mtp._dspark_caches[0].window_len == 4
+            assert mtp._dspark_last_seeded_pos == 3
+
+            # Verified block at positions 4..5 (accepted=2) seeds pos 4 and pos 5 -> window_len == 6.
+            mtp.generate(
+                conv,
+                dspark_step={
+                    "draft_hiddens": [torch.randn(1, 2, cfg.hidden_size)],
+                    "position": 4,
+                    "accepted": 2,
+                    "verified_block": True,
+                    "dspark_start_id": torch.tensor([1]),
+                    "dspark_accepted_ids": torch.tensor([2]),
+                },
+            )
+            assert mtp._dspark_caches[0].window_len == 6
+            assert mtp._dspark_last_seeded_pos == 5
+
+            # Next AR step at position 6 misses draft (verified_block=False) -> calls _run_spec(start_pos=5).
+            # Position 5 is already cached, so window_len must remain 6 (no duplicate append).
+            mtp.generate(
+                conv,
+                dspark_step={
+                    "draft_hiddens": [torch.randn(1, 1, cfg.hidden_size)],
+                    "position": 6,
+                    "accepted": 1,
+                    "verified_block": False,
+                    "dspark_start_id": torch.tensor([3]),
+                    "dspark_accepted_ids": None,
+                },
+            )
+            assert mtp._dspark_caches[0].window_len == 6
+            assert mtp._dspark_last_seeded_pos == 5
+
+            # Subsequent ordinary AR step at position 7 -> calls _run_spec(start_pos=6), which IS uncached.
+            mtp.generate(
+                conv,
+                dspark_step={
+                    "draft_hiddens": [torch.randn(1, 1, cfg.hidden_size)],
+                    "position": 7,
+                    "accepted": 1,
+                    "verified_block": False,
+                    "dspark_start_id": torch.tensor([4]),
+                    "dspark_accepted_ids": None,
+                },
+            )
+            assert mtp._dspark_caches[0].window_len == 7
+            assert mtp._dspark_last_seeded_pos == 6
 
 
 class TestDeepInferStoragePolicy:

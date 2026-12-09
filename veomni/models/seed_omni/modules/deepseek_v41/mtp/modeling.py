@@ -211,6 +211,8 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         rotary_emb: DeepseekV41RotaryEmbedding,
         cache: DeepseekV41AttentionCache,
         main_x: torch.Tensor,
+        *,
+        seed_main: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One DSpark block on a draft block, after the window has been seeded from ``main_x``."""
         mega_attn = try_sm100_mega_mhc(
@@ -227,7 +229,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
             attn_normed = self.input_layernorm(collapsed)
 
-        attn_out = self._draft_attention(attn_normed, position_ids, rotary_emb, cache, main_x)
+        attn_out = self._draft_attention(attn_normed, position_ids, rotary_emb, cache, main_x, seed_main=seed_main)
 
         mega_moe_target = self.mlp.get_sm100_mega_moe_target(attn_out)
         mega_ffn = try_sm100_mega_mhc(
@@ -260,10 +262,12 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         rotary_emb: DeepseekV41RotaryEmbedding,
         cache: DeepseekV41AttentionCache,
         main_x: torch.Tensor,
+        *,
+        seed_main: bool = True,
     ) -> torch.Tensor:
         """Window attention: queries from the draft tokens, KV = cached main + draft KV."""
         attn = self.self_attn
-        if main_x.shape[1] == 1:
+        if seed_main and main_x.shape[1] == 1:
             self.seed_window(main_x, position_ids[:, :1], rotary_emb, cache)
 
         batch, block_size, _ = hidden_states.shape
@@ -478,6 +482,8 @@ class DeepseekV41MtpBackbone(nn.Module):
         position: int,
         caches: list[DeepseekV41AttentionCache],
         main_x: torch.Tensor,
+        *,
+        seed_main: bool = True,
     ) -> torch.Tensor:
         """One DSpark block after a verified token, matching official ``forward_spec``."""
         if not self.mtp:
@@ -492,7 +498,7 @@ class DeepseekV41MtpBackbone(nn.Module):
         pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
         for stage, cache in zip(self.mtp, caches):
             hidden_streams, pre_mix = stage.forward_draft(
-                hidden_streams, pre_mix, position_ids, self.rotary_emb, cache, main_x
+                hidden_streams, pre_mix, position_ids, self.rotary_emb, cache, main_x, seed_main=seed_main
             )
         return self.mtp[-1].collapse_draft(hidden_streams, pre_mix)
 
@@ -682,6 +688,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._dspark_caches: list[DeepseekV41AttentionCache] | None = None
         self._dspark_main: torch.Tensor | None = None
         self._dspark_ready: bool = False
+        self._dspark_last_seeded_pos: int = -1
         self._cudagraph_runner: CUDAGraphSpecRunner | None = None
         self.post_init()
 
@@ -756,6 +763,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._dspark_caches = None
         self._dspark_main = None
         self._dspark_ready = False
+        self._dspark_last_seeded_pos = -1
         self._cudagraph_runner = None
 
     def _get_cudagraph_runner(self) -> CUDAGraphSpecRunner | None:
@@ -792,6 +800,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             for _ in range(len(self.model.mtp))
         ]
         self._dspark_main = None
+        self._dspark_last_seeded_pos = -1
         if dspark_prefill_hiddens and self._dspark_caches and dspark_prefill_positions is not None:
             self.model.seed_windows(
                 dspark_prefill_hiddens,
@@ -799,6 +808,8 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 self._dspark_caches,
             )
             self._dspark_main = self.model.project_main([h[:, -1:] for h in dspark_prefill_hiddens]).detach()
+            if dspark_prefill_positions.numel() > 0:
+                self._dspark_last_seeded_pos = int(dspark_prefill_positions.reshape(-1)[-1].item())
         self._dspark_ready = False
         return {
             "conversation_list": conversation_list,
@@ -840,6 +851,16 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 self._dspark_ready = True
             else:
                 if draft_hiddens:
+                    if self._dspark_main is not None and position - 1 > self._dspark_last_seeded_pos:
+                        prev_pos = torch.full(
+                            (self._dspark_main.shape[0], 1),
+                            position - 1,
+                            device=self._dspark_main.device,
+                            dtype=torch.long,
+                        )
+                        for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
+                            stage.seed_window(self._dspark_main, prev_pos, self.model.rotary_emb, dspark_cache)
+                        self._dspark_last_seeded_pos = position - 1
                     if accepted > 1:
                         pos_prefix = (
                             position + torch.arange(accepted - 1, device=draft_hiddens[0].device, dtype=torch.long)
@@ -853,6 +874,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                                     self.model.rotary_emb,
                                     dspark_cache,
                                 )
+                        self._dspark_last_seeded_pos = position + accepted - 2
                     self._dspark_main = self.model.project_main(
                         [h[:, accepted - 1 : accepted] for h in draft_hiddens]
                     ).detach()
@@ -883,20 +905,27 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         if not torch.is_tensor(embeds):
             return None
         embeds_dev = embeds.to(self.device)
+        should_seed = start_pos > self._dspark_last_seeded_pos
         runner = self._get_cudagraph_runner()
         if runner is not None and embeds_dev.is_cuda:
-            return runner.step_spec(
+            out = runner.step_spec(
                 embeds_dev,
                 start_pos,
                 self._dspark_caches,
                 self._dspark_main,
+                seed_main=should_seed,
             )
-        return self.model.forward_spec(
-            embeds_dev,
-            start_pos,
-            self._dspark_caches,
-            self._dspark_main,
-        )
+        else:
+            out = self.model.forward_spec(
+                embeds_dev,
+                start_pos,
+                self._dspark_caches,
+                self._dspark_main,
+                seed_main=should_seed,
+            )
+        if should_seed:
+            self._dspark_last_seeded_pos = start_pos
+        return out
 
 
 __all__ = [

@@ -17,8 +17,9 @@
 Attention here runs through :func:`dense_sparse_attn` (which has a fused Triton
 kernel on CUDA and a pure PyTorch fallback on CPU / non-bf16), keeping decode
 checkable against the training sparse-attention kernel and independent of SM90
-TileLang. :class:`CUDAGraphDecodeRunner` optionally captures and replays
-:func:`decode_backbone_block` inside ``torch.cuda.CUDAGraph``.
+TileLang. :class:`CUDAGraphDecodeRunner` and :class:`CUDAGraphSpecRunner`
+provide CUDA-guarded runner wrappers for :func:`decode_backbone_block` and
+DSpark speculative drafting.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from ......ops.kernels.dsa.indexer.deepseek_v41.helper import select_candidate_b
 from ......ops.kernels.linear import paired_linear
 from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.import_utils import is_package_available
+from ......utils.logging import get_logger
 from ._deepinfer_kernels import try_sm100_mega_mhc
 from .modeling import (
     CompressionPlan,
@@ -321,7 +323,11 @@ def _decode_topk(
                     ranked, range_ends, indexer.candidate_topk_blocks, indexer.candidate_block_size
                 )
             topk = min(indexer.index_topk, compressed_len)
-            return ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values.to(torch.int32)
+            selected = ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
+            if has_cand:
+                eligible = shared.candidates.gather(-1, selected)
+                return selected.to(torch.int32).masked_fill(~eligible, -1)
+            return selected.to(torch.int32)
 
         vis_ends = prev_compress_len + torch.div(
             prev_pending_len + torch.arange(1, seq_len + 1, device=ranked.device, dtype=torch.int32),
@@ -335,6 +341,8 @@ def _decode_topk(
         topk = min(indexer.index_topk, compressed_len)
         selected = ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
         reachable = selected < vis_ends.unsqueeze(-1)
+        if has_cand:
+            reachable = reachable & shared.candidates.gather(-1, selected)
         return selected.to(torch.int32).masked_fill(~reachable, -1)
 
     weights = indexer.weights_proj(hidden_states) * w_scale
@@ -360,7 +368,11 @@ def _decode_topk(
             ranked = scores.masked_fill(~shared.candidates, -torch.inf)
 
         topk = min(indexer.index_topk, compressed_len)
-        return ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values.to(torch.int32)
+        selected = ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
+        if indexer.uses_candidates:
+            eligible = shared.candidates.gather(-1, selected)
+            return selected.to(torch.int32).masked_fill(~eligible, -1)
+        return selected.to(torch.int32)
 
     vis_ends = prev_compress_len + torch.div(
         prev_pending_len + torch.arange(1, seq_len + 1, device=scores.device, dtype=torch.int32),
@@ -389,6 +401,8 @@ def _decode_topk(
     topk = min(indexer.index_topk, compressed_len)
     selected = ranked.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
     reachable = visible_mask.gather(-1, selected)
+    if indexer.uses_candidates:
+        reachable = reachable & shared.candidates.gather(-1, selected)
     return selected.to(torch.int32).masked_fill(~reachable, -1)
 
 
@@ -802,7 +816,16 @@ def decode_backbone_step(
 
 
 class CUDAGraphDecodeRunner:
-    """Capture and replay ``decode_backbone_block`` inside ``torch.cuda.CUDAGraph``."""
+    """Decode runner wrapper for ``decode_backbone_block`` on NVIDIA CUDA devices.
+
+    ``DeepseekV41AttentionCache`` tracks dynamic Python window offsets, sliding
+    bounds, and variable-length compressed KV buffers that advance on every
+    step and commit/rollback in Python. Replaying a static CUDA graph captured
+    at one ``(position, cache_state)`` would bake stale RoPE positions and KV
+    write offsets and skip Python cache commits, so ``step_backbone`` safely
+    delegates to eager ``decode_backbone_block`` until static device-indexed KV
+    slot tables are implemented.
+    """
 
     def __init__(self, backbone: DeepseekV41Backbone) -> None:
         if not IS_CUDA_AVAILABLE:
@@ -811,7 +834,10 @@ class CUDAGraphDecodeRunner:
                 "on this host. There is no CUDA-graph equivalent on other accelerators."
             )
         self.backbone = backbone
-        self._graphs: dict[tuple[int, int, bool], dict[str, Any]] = {}
+        get_logger(__name__).warning_once(
+            "CUDAGraphDecodeRunner is falling back to eager decode_backbone_block because "
+            "DeepseekV41AttentionCache uses dynamic Python window/compression offsets."
+        )
 
     def step_backbone(
         self,
@@ -823,64 +849,23 @@ class CUDAGraphDecodeRunner:
         *,
         return_draft_hiddens: bool = False,
     ):
-        key = (int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1]), bool(return_draft_hiddens))
-        entry = self._graphs.get(key)
-        if entry is None:
-            static_in = inputs_embeds.clone()
-            static_ng = None if ngram_embeds is None else [t.clone() for t in ngram_embeds]
-            static_mask = None if image_mask is None else image_mask.clone()
-            s = torch.cuda.Stream(device=inputs_embeds.device)
-            s.wait_stream(torch.cuda.current_stream(inputs_embeds.device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    res = decode_backbone_block(
-                        self.backbone,
-                        static_in,
-                        position,
-                        cache,
-                        ngram_embeds=static_ng,
-                        image_mask=static_mask,
-                        return_draft_hiddens=return_draft_hiddens,
-                    )
-                    res[1](0)
-            torch.cuda.current_stream(inputs_embeds.device).wait_stream(s)
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s):
-                res = decode_backbone_block(
-                    self.backbone,
-                    static_in,
-                    position,
-                    cache,
-                    ngram_embeds=static_ng,
-                    image_mask=static_mask,
-                    return_draft_hiddens=return_draft_hiddens,
-                )
-            res[1](0)
-            entry = {
-                "graph": g,
-                "static_in": static_in,
-                "static_ng": static_ng,
-                "static_mask": static_mask,
-                "static_out": res[0],
-                "finalize": res[1],
-                "static_draft": res[2] if return_draft_hiddens else None,
-            }
-            self._graphs[key] = entry
-
-        entry["static_in"].copy_(inputs_embeds)
-        if ngram_embeds is not None and entry["static_ng"] is not None:
-            for dst, src in zip(entry["static_ng"], ngram_embeds):
-                dst.copy_(src)
-        if image_mask is not None and entry["static_mask"] is not None:
-            entry["static_mask"].copy_(image_mask)
-        entry["graph"].replay()
-        if return_draft_hiddens:
-            return entry["static_out"], entry["finalize"], entry["static_draft"]
-        return entry["static_out"], entry["finalize"]
+        return decode_backbone_block(
+            self.backbone,
+            inputs_embeds,
+            position,
+            cache,
+            ngram_embeds=ngram_embeds,
+            image_mask=image_mask,
+            return_draft_hiddens=return_draft_hiddens,
+        )
 
 
 class CUDAGraphSpecRunner:
-    """Capture and replay ``DeepseekV41MtpBackbone.forward_spec`` inside ``torch.cuda.CUDAGraph``."""
+    """Speculative draft runner wrapper for ``DeepseekV41MtpBackbone.forward_spec`` on NVIDIA CUDA devices.
+
+    Delegates to eager ``forward_spec`` so advancing ``start_pos`` RoPE indices
+    and Python-side DSpark window cache bounds stay exact across steps.
+    """
 
     def __init__(self, backbone: Any) -> None:
         if not IS_CUDA_AVAILABLE:
@@ -889,7 +874,10 @@ class CUDAGraphSpecRunner:
                 "on this host. There is no CUDA-graph equivalent on other accelerators."
             )
         self.backbone = backbone
-        self._spec_graphs: dict[tuple[int, int], dict[str, Any]] = {}
+        get_logger(__name__).warning_once(
+            "CUDAGraphSpecRunner is falling back to eager forward_spec because "
+            "DSpark window caches use dynamic Python window offsets."
+        )
 
     def step_spec(
         self,
@@ -897,40 +885,16 @@ class CUDAGraphSpecRunner:
         start_pos: int,
         dspark_caches: list[DeepseekV41AttentionCache],
         dspark_main: torch.Tensor,
+        *,
+        seed_main: bool = True,
     ) -> torch.Tensor:
-        key = (int(spec_embeds.shape[0]), int(spec_embeds.shape[1]))
-        entry = self._spec_graphs.get(key)
-        if entry is None:
-            static_embeds = spec_embeds.clone()
-            static_main = dspark_main.clone()
-            snaps = [c.snapshot() for c in dspark_caches]
-            s = torch.cuda.Stream(device=spec_embeds.device)
-            s.wait_stream(torch.cuda.current_stream(spec_embeds.device))
-            with torch.cuda.stream(s):
-                for _ in range(3):
-                    for c, snap in zip(dspark_caches, snaps):
-                        c.restore(snap)
-                    self.backbone.forward_spec(static_embeds, start_pos, dspark_caches, static_main)
-            torch.cuda.current_stream(spec_embeds.device).wait_stream(s)
-            for c, snap in zip(dspark_caches, snaps):
-                c.restore(snap)
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s):
-                static_out = self.backbone.forward_spec(static_embeds, start_pos, dspark_caches, static_main)
-            for c, snap in zip(dspark_caches, snaps):
-                c.restore(snap)
-            entry = {
-                "graph": g,
-                "static_embeds": static_embeds,
-                "static_main": static_main,
-                "static_out": static_out,
-            }
-            self._spec_graphs[key] = entry
-
-        entry["static_embeds"].copy_(spec_embeds)
-        entry["static_main"].copy_(dspark_main)
-        entry["graph"].replay()
-        return entry["static_out"]
+        return self.backbone.forward_spec(
+            spec_embeds,
+            start_pos,
+            dspark_caches,
+            dspark_main,
+            seed_main=seed_main,
+        )
 
 
 __all__ = [

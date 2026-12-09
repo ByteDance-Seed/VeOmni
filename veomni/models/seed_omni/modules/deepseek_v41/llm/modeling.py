@@ -2943,6 +2943,11 @@ class DeepseekV41Backbone(nn.Module):
         window = int(self.config.sliding_window)
         if not (0 < split < len(self.layers)):
             raise ValueError(f"forward_ced_prefill needs 0 < candidate_source_layer_id < n_layers, got {split}.")
+        if any(idx > split for idx in self.config.kv_source_layer_ids):
+            raise ValueError(
+                f"forward_ced_prefill requires all kv_source_layer_ids <= candidate_source_layer_id={split}, "
+                f"got {list(self.config.kv_source_layer_ids)}."
+            )
         if valid_len <= window:
             raise ValueError(
                 f"forward_ced_prefill needs a prompt longer than sliding_window={window}, got {valid_len}."
@@ -3484,6 +3489,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self.model = DeepseekV41Backbone(config)
         self._decode_cache: Any = None
         self._next_position: int = 0
+        self._emitted_tokens: int = 0
         self._cudagraph_runner: Any = None
         self.post_init()
 
@@ -3574,6 +3580,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self.reset_local_inference_state()
         self._decode_cache = None
         self._next_position = 0
+        self._emitted_tokens = 0
         self._cudagraph_runner = None
 
     def _get_cudagraph_runner(self):
@@ -3612,12 +3619,16 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
 
         orig_len = int(inputs_embeds.shape[1])
         self._decode_cache = DeepseekV41DecodeCache.empty(self.config)
+        self._emitted_tokens = 0
         split = int(self.config.candidate_source_layer_id)
         window = int(self.config.sliding_window)
         should_emit_draft = self._should_emit_draft
-        prefill = (
-            self.model.forward_ced_prefill if 0 < split < len(self.model.layers) and orig_len > window else self.model
+        can_ced = (
+            0 < split < len(self.model.layers)
+            and orig_len > window
+            and not any(idx > split for idx in self.config.kv_source_layer_ids)
         )
+        prefill = self.model.forward_ced_prefill if can_ced else self.model
         outputs = prefill(
             inputs_embeds,
             position_ids,
@@ -3699,25 +3710,30 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         ngram_commit: Callable[[int], None] | None = kwargs.get("dspark_ngram_commit")
         step_position = self._next_position
         should_emit_draft = self._should_emit_draft
+        gen_kwargs = kwargs.get("generation_kwargs") or {}
+        max_new_tokens = gen_kwargs.get("max_new_tokens")
+        remaining_budget: int | None = None
+        if max_new_tokens is not None:
+            remaining_budget = max(1, int(max_new_tokens) - int(getattr(self, "_emitted_tokens", 0)))
 
-        if n_tokens == 1 or spec_ids is None:
+        if n_tokens == 1 or spec_ids is None or (remaining_budget is not None and remaining_budget <= 1):
             if should_emit_draft:
                 hidden_states, draft_hiddens = step_fn(
                     self.model,
-                    inputs_embeds,
+                    inputs_embeds[:, :1],
                     step_position,
                     self._decode_cache,
-                    ngram_embeds=ngram_embeds,
+                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
                     image_mask=None,
                     return_draft_hiddens=True,
                 )
             else:
                 hidden_states = step_fn(
                     self.model,
-                    inputs_embeds,
+                    inputs_embeds[:, :1],
                     step_position,
                     self._decode_cache,
-                    ngram_embeds=ngram_embeds,
+                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
                     image_mask=None,
                 )
                 draft_hiddens = None
@@ -3732,10 +3748,13 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 spec_ids,
                 kwargs.get("dspark_lm_head_weight"),
                 kwargs.get("dspark_sampling") or {},
+                remaining_budget=remaining_budget,
                 return_draft_hiddens=should_emit_draft,
             )
             self._fill_spec_embeds(tail, inputs_embeds, accepted)
             verified_block = True
+
+        self._emitted_tokens = int(getattr(self, "_emitted_tokens", 0)) + accepted
 
         if ngram_commit is not None:
             ngram_commit(accepted)
@@ -3770,6 +3789,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         lm_head_weight: torch.Tensor | None,
         sampling: dict[str, Any],
         *,
+        remaining_budget: int | None = None,
         return_draft_hiddens: bool = False,
     ) -> tuple:
         """Run K draft tokens in one batched backbone pass, keep the AR prefix, roll the KV back on the first miss."""
@@ -3780,6 +3800,8 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         position = self._next_position
         spec = [] if spec_ids is None else [int(token) for token in spec_ids.reshape(-1).tolist()]
         max_verify = min(n_tokens, len(spec) + 1) if (spec and lm_head_weight is not None) else 1
+        if remaining_budget is not None:
+            max_verify = min(max_verify, max(1, int(remaining_budget)))
 
         if max_verify == 1:
             if return_draft_hiddens:

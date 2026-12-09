@@ -101,6 +101,8 @@ def test_fp8_gemm_matches_its_dequantized_operands(block_size):
     exact = fp8_gemm(a, a_s, b, b_s, scale_dtype=E8M0, block_size=block_size, out_dtype=torch.float32)
     rounded = fp8_gemm(a, a_s, b, b_s, scale_dtype=E8M0, block_size=block_size)
 
+    assert exact.dtype == torch.float32
+    assert rounded.dtype == torch.bfloat16
     assert relative_error(exact, expected) < ACCUMULATION_TOLERANCE
     assert relative_error(rounded, expected) <= rounding_error(expected) * ROUNDING_SLACK
 
@@ -127,6 +129,8 @@ def test_fp4_gemm_matches_its_dequantized_operands(act_block_size):
     exact = fp4_gemm(a, a_s, b, b_s, scale_dtype=E8M0, act_block_size=act_block_size, out_dtype=torch.float32)
     rounded = fp4_gemm(a, a_s, b, b_s, scale_dtype=E8M0, act_block_size=act_block_size)
 
+    assert exact.dtype == torch.float32
+    assert rounded.dtype == torch.bfloat16
     assert relative_error(exact, expected) < ACCUMULATION_TOLERANCE
     assert relative_error(rounded, expected) <= rounding_error(expected) * ROUNDING_SLACK
 
