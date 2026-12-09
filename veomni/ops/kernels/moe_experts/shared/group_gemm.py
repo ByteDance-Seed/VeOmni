@@ -612,5 +612,8 @@ def group_gemm_same_mn(
             TRANSPOSE_A=transpose_a,
             TRANSPOSE_B=transpose_b,
             ACCUMULATE_TO_C=False,
+            # Bind the index argument explicitly for torch.compile.
+            group_indices_ptr=cumsum_K,
+            HAS_GROUP_INDICES=False,
             **_GROUP_GEMM_BLOCK,
         )
