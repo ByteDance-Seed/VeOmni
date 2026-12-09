@@ -38,7 +38,7 @@ model:
 data:
   train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
   datasets_type: mapping
-  data_type: seedomni
+  data_type: seedomni_lerobot
   source_name: cosmos3_libero_lerobot_v3
 
 train:

@@ -15,7 +15,7 @@ Reading joins the path to ``data.train_path`` after the shards sit in that
         --repo_id nvidia/LIBERO_LeRobot_v3 \\
         --local_dir /path/to/LIBERO_LeRobot_v3
 
-    python scripts/seed_omni/convert_cosmos3_libero_lerobot_v3.py \\
+    python scripts/seed_omni/data/convert_cosmos3_libero_lerobot_v3.py \\
         --local_dir /path/to/LIBERO_LeRobot_v3
 """
 

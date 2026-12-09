@@ -13,14 +13,14 @@ from veomni.data.seed_omni.preprocess.cosmos3_libero_lerobot_v3 import (
     _POLICY_ACTION_DIM,
     _POLICY_CHUNK,
     _POLICY_RAW_DIM,
-    _POLICY_VIDEO_FRAMES,
-    _THIRD_PERSON_CAMERA,
-    _WRIST_CAMERA,
+    COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA,
+    COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES,
+    COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA,
     _policy_action,
     _rot6d,
     configured_action_mode,
 )
-from veomni.data.seed_omni.seedomni_transform import _build_conversation_list, _concat_libero_policy_views
+from veomni.data.seed_omni.seedomni_transform import _build_conversation_list
 from veomni.data.seed_omni.utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
@@ -30,12 +30,13 @@ from veomni.data.seed_omni.utils.action_meta import (
     RAW_ACTION_DIM_KEY,
     WAM_ACTION_MODE,
 )
+from veomni.data.seed_omni.utils.lerobot_compose import LEROBOT_COMPOSE_KEY, compose_lerobot_views
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 
 
 def _frames(fill: int, size: int = 4) -> VideoInputs:
-    frame = torch.full((_POLICY_VIDEO_FRAMES, 3, size, size), fill, dtype=torch.uint8)
+    frame = torch.full((COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES, 3, size, size), fill, dtype=torch.uint8)
     return VideoInputs(video=frame)
 
 
@@ -46,7 +47,7 @@ def _payload() -> dict:
         "fps": 20.0,
         "episode_index": 0,
         "split": "libero_10",
-        "video_keys": [_WRIST_CAMERA, _THIRD_PERSON_CAMERA],
+        "video_keys": [COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA, COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA],
         "videos": [
             "/data/observation.images.wrist_image/chunk-000/file-000.mp4",
             "/data/observation.images.image/chunk-000/file-001.mp4",
@@ -89,9 +90,19 @@ def test_policy_action_pads_the_quantile_normalized_rot6d():
 def test_cosmos3_libero_lerobot_v3_row_cuts_one_policy_window():
     payload = _payload()
     constructed, media = conv_preprocess("cosmos3_libero_lerobot_v3", json.dumps(payload), {})
-    assert constructed[0] == ["user", ("text", "pick the mug")]
+    assert constructed[0][0] == "user"
+    assert constructed[0][1][0] == "text"
+    assert constructed[0][1][1] == "pick the mug"
+    assert constructed[0][1][2][LEROBOT_COMPOSE_KEY] == {
+        "rows": [
+            [
+                {"camera": COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, "size": [256, 256]},
+                {"camera": COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA, "size": [256, 256]},
+            ]
+        ]
+    }
     assert [turn[1][0] for turn in constructed[1:]] == ["video", "video", "action"]
-    span = _POLICY_VIDEO_FRAMES / 20.0
+    span = COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES / 20.0
     assert media["video"][0]["path"].endswith("observation.images.image/chunk-000/file-001.mp4")
     assert media["video"][0]["start"] == pytest.approx(0.0)
     assert media["video"][0]["end"] == pytest.approx(span)
@@ -106,8 +117,8 @@ def test_cosmos3_libero_lerobot_v3_row_cuts_one_policy_window():
     assert constructed[-1][1][2][ACTION_MODE_KEY] == WAM_ACTION_MODE
     assert set(constructed[1][1][2]) == {CAMERA_KEY}
     # The wrist was listed first in the shard. The turns put third-person first.
-    assert constructed[1][1][2][CAMERA_KEY] == _THIRD_PERSON_CAMERA
-    assert constructed[2][1][2][CAMERA_KEY] == _WRIST_CAMERA
+    assert constructed[1][1][2][CAMERA_KEY] == COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA
+    assert constructed[2][1][2][CAMERA_KEY] == COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA
 
 
 def test_relative_video_paths_join_the_yaml_train_path():
@@ -135,16 +146,18 @@ def test_relative_video_paths_require_train_path():
 def test_concat_puts_the_third_person_view_on_the_left():
     payload = _payload()
     constructed, _ = conv_preprocess("cosmos3_libero_lerobot_v3", payload, {})
+    for cell in constructed[0][1][2][LEROBOT_COMPOSE_KEY]["rows"][0]:
+        cell["size"] = [4, 4]
     decoded = {
         "video": [
             (_frames(3), {}),
             (_frames(9), {}),
         ]
     }
-    items = _concat_libero_policy_views(_build_conversation_list(constructed, decoded), image_size=4)
+    items = compose_lerobot_views(_build_conversation_list(constructed, decoded))
     assert [item.type for item in items] == ["text", "video", "action"]
     frames = items[1].value.video
-    assert frames.shape == (_POLICY_VIDEO_FRAMES, 3, 4, 8)
+    assert frames.shape == (COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES, 3, 4, 8)
     assert torch.all(frames[..., :4] == 3)
     assert torch.all(frames[..., 4:] == 9)
     assert CAMERA_KEY not in items[1].meta

@@ -19,18 +19,19 @@ from ..utils.action_meta import (
     RAW_ACTION_DIM_KEY,
     resolve_action_mode,
 )
+from ..utils.lerobot_compose import LEROBOT_COMPOSE_KEY
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY
 
 
 # One LIBERO action window. The stored episode stays one parquet row.
 _POLICY_CHUNK = 16
-_POLICY_VIDEO_FRAMES = _POLICY_CHUNK + 1
-_POLICY_IMAGE_SIZE = 256
+COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES = _POLICY_CHUNK + 1
+COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE = 256
 _POLICY_ACTION_DIM = 64
 _POLICY_RAW_DIM = 10
 _LIBERO_DOMAIN_ID = 5
-_THIRD_PERSON_CAMERA = "observation.images.image"
-_WRIST_CAMERA = "observation.images.wrist_image"
+COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA = "observation.images.image"
+COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA = "observation.images.wrist_image"
 
 COSMOS3_LIBERO_LEROBOT_V3_SOURCE = "cosmos3_libero_lerobot_v3"
 
@@ -75,8 +76,9 @@ def cosmos3_libero_lerobot_v3_preprocess(
     """One LIBERO episode, cut to one action window.
 
     The turns are the task, the third-person clip, the wrist clip, and the
-    padded action. The transform concatenates the two decoded clips after this
-    returns. A relative mp4 path is joined to ``data.train_path``.
+    padded action. The text item carries the camera grid: both views become a
+    256 square and sit side by side, third-person on the left. A relative mp4
+    path is joined to ``data.train_path``.
     ``window_start`` is a source-frame offset. The default is the first window
     of the episode. ``mode`` is written on the action item; ``joint`` is resolved
     here and is not itself a sample fact.
@@ -109,7 +111,26 @@ def cosmos3_libero_lerobot_v3_preprocess(
         fps=fps,
         window_start=start,
     )
-    turns: list = [["user", ("text", payload["task"])]]
+    square = [COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE, COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE]
+    turns: list = [
+        [
+            "user",
+            (
+                "text",
+                payload["task"],
+                {
+                    LEROBOT_COMPOSE_KEY: {
+                        "rows": [
+                            [
+                                {"camera": COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, "size": list(square)},
+                                {"camera": COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA, "size": list(square)},
+                            ]
+                        ]
+                    }
+                },
+            ),
+        ]
+    ]
     refs = []
     for ref, meta in views:
         turns.append(["user", ("video", None, meta)])
@@ -169,17 +190,21 @@ def _policy_video_refs(
     by_camera: dict[str, tuple[Any, float, float]] = {}
     for key, path, cam_start, cam_end in zip(keys, videos, starts, ends, strict=True):
         by_camera[str(key)] = (path, float(cam_start), float(cam_end))
-    missing = [name for name in (_THIRD_PERSON_CAMERA, _WRIST_CAMERA) if name not in by_camera]
+    missing = [
+        name
+        for name in (COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA)
+        if name not in by_camera
+    ]
     if missing:
         raise ValueError(f"LIBERO policy sample is missing camera(s) {missing}.")
-    span = _POLICY_VIDEO_FRAMES / float(fps)
+    span = COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES / float(fps)
     refs = []
-    for name in (_THIRD_PERSON_CAMERA, _WRIST_CAMERA):
+    for name in (COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA):
         path, cam_start, cam_end = by_camera[name]
         frames = int(round((cam_end - cam_start) * float(fps)))
-        if start + _POLICY_VIDEO_FRAMES > frames:
+        if start + COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES > frames:
             raise ValueError(
-                f"{name} window holds {frames} frames, the policy window needs {start + _POLICY_VIDEO_FRAMES}."
+                f"{name} window holds {frames} frames, the policy window needs {start + COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES}."
             )
         window_start_s = cam_start + start / float(fps)
         window_end_s = window_start_s + span

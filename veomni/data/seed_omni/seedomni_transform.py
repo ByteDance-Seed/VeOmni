@@ -66,8 +66,10 @@ item while the backbone reads the timeline after that. It also means a rate
 reads the same whether the sound came in as its own item or inside a clip: both
 spell it ``meta["audio_metadata"].sampling_rate``.
 
-Registered as ``data_type: seedomni`` in
-``veomni/data/data_transform.py``::
+Registered as ``data_type: seedomni`` and ``data_type: seedomni_lerobot`` in
+``veomni/data/data_transform.py``. ``seedomni_lerobot`` also stitches the camera
+grid a LeRobot preprocessor declared. ``seedomni_cached`` reads a conversation
+that was already materialized::
 
     args:
       data:
@@ -80,21 +82,11 @@ import json
 import pickle
 from typing import Any, List
 
-import torch
-import torch.nn.functional as F
-
 from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
-from .preprocess.cosmos3_libero_lerobot_v3 import (
-    _POLICY_IMAGE_SIZE,
-    _POLICY_VIDEO_FRAMES,
-    _THIRD_PERSON_CAMERA,
-    _WRIST_CAMERA,
-    COSMOS3_LIBERO_LEROBOT_V3_SOURCE,
-    configured_action_mode,
-)
-from .utils.action_meta import CAMERA_KEY
+from .preprocess.cosmos3_libero_lerobot_v3 import configured_action_mode
+from .utils.lerobot_compose import compose_lerobot_views
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 
@@ -193,66 +185,27 @@ def _build_conversation_list(
     return out
 
 
-def _concat_libero_policy_views(
-    items: list[ConversationItem], *, image_size: int = _POLICY_IMAGE_SIZE
-) -> list[ConversationItem]:
-    """Replace the two camera clips with one ``[T, 3, size, 2*size]`` clip.
-
-    Item order comes out text, video, action. The left half is the third-person
-    view even when the shard listed the wrist first.
-    """
-    from .utils.video import VideoInputs
-
-    text = [item for item in items if item.type == "text"]
-    videos = [item for item in items if item.type == "video"]
-    actions = [item for item in items if item.type == "action"]
-    if len(text) != 1 or len(videos) != 2 or len(actions) != 1:
-        raise ValueError(
-            "LIBERO policy sample needs one text, two video clips, and one action, "
-            f"got {len(text)} text, {len(videos)} video, {len(actions)} action."
+def _load_seedomni_conversation(example: dict[str, Any], **kwargs) -> list[ConversationItem]:
+    """Run the source preprocessor and pair its turns with decoded media."""
+    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
+    if source is None:
+        raise KeyError(
+            "seedomni transform: sample is missing 'source_name' (and no fallback "
+            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
+            "the right dataset preprocessor."
         )
-    by_camera = {str(item.meta.get(CAMERA_KEY)): item for item in videos}
-    missing = [name for name in (_THIRD_PERSON_CAMERA, _WRIST_CAMERA) if name not in by_camera]
-    if missing:
-        raise ValueError(f"LIBERO policy clips are missing camera(s) {missing}.")
-    left = _square_view(by_camera[_THIRD_PERSON_CAMERA], image_size)
-    right = _square_view(by_camera[_WRIST_CAMERA], image_size)
-    if tuple(left.shape) != tuple(right.shape):
-        raise ValueError(f"LIBERO policy cameras decoded to {tuple(left.shape)} and {tuple(right.shape)}.")
-    combined = torch.cat([left, right], dim=-1)
-    source = by_camera[_THIRD_PERSON_CAMERA]
-    meta = {key: value for key, value in source.meta.items() if key != CAMERA_KEY}
-    video = ConversationItem(
-        type="video",
-        value=VideoInputs(video=combined, audio=None),
-        role=source.role,
-        meta=meta,
-    )
-    return [text[0], video, actions[0]]
 
+    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
+    if isinstance(conversations, (bytes, bytearray)):
+        conversations = json.loads(conversations.decode("utf-8"))
 
-def _square_view(item: ConversationItem, image_size: int) -> torch.Tensor:
-    from .utils.video import VideoInputs
-
-    value = item.value
-    frames = value.video if isinstance(value, VideoInputs) else value
-    if not torch.is_tensor(frames) or frames.ndim != 4:
-        raise ValueError(f"LIBERO policy clip {item.meta.get(CAMERA_KEY)!r} has no (T, C, H, W) frames.")
-    if int(frames.shape[0]) != _POLICY_VIDEO_FRAMES:
-        raise ValueError(
-            f"LIBERO policy clip {item.meta.get(CAMERA_KEY)!r} has {int(frames.shape[0])} frames, "
-            f"the window is {_POLICY_VIDEO_FRAMES}."
-        )
-    if int(frames.shape[-2]) == image_size and int(frames.shape[-1]) == image_size:
-        return frames
-    flat = frames.reshape(-1, int(frames.shape[1]), int(frames.shape[-2]), int(frames.shape[-1])).float()
-    resized = F.interpolate(flat, size=(image_size, image_size), mode="bilinear", align_corners=False)
-    return (
-        resized.round()
-        .clamp(0, 255)
-        .to(torch.uint8)
-        .reshape(_POLICY_VIDEO_FRAMES, int(frames.shape[1]), image_size, image_size)
-    )
+    call_kwargs = dict(kwargs)
+    mode = configured_action_mode(source, call_kwargs.get("mode"), call_kwargs.get("modes"))
+    if mode is not None:
+        call_kwargs["mode"] = mode
+    constructed, media_refs = conv_preprocess(source, conversations, example, **call_kwargs)
+    media = fetch_media(media_refs, f"seedomni transform: preprocessor for source {source!r}", kwargs)
+    return _build_conversation_list(constructed, media)
 
 
 @DATA_TRANSFORM_REGISTRY.register("seedomni")
@@ -304,29 +257,25 @@ def process_seedomni_example(
     """
     # Non-destructive read — datasets often share dict references and a
     # subsequent ``__getitem__`` would otherwise see the key gone.
-    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
-    if source is None:
-        raise KeyError(
-            "process_seedomni_example: sample is missing 'source_name' (and no fallback "
-            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
-            "the right dataset preprocessor."
-        )
+    conversation_list = _load_seedomni_conversation(example, **kwargs)
+    if processor is not None:
+        return [processor.preprocess(conversation_list)]
+    return [{"conversation_list": conversation_list}]
 
-    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
-    if isinstance(conversations, (bytes, bytearray)):
-        conversations = json.loads(conversations.decode("utf-8"))
 
-    call_kwargs = dict(kwargs)
-    mode = configured_action_mode(source, call_kwargs.get("mode"), call_kwargs.get("modes"))
-    if mode is not None:
-        call_kwargs["mode"] = mode
-    constructed, media_refs = conv_preprocess(source, conversations, example, **call_kwargs)
+@DATA_TRANSFORM_REGISTRY.register("seedomni_lerobot")
+def process_seedomni_lerobot_example(
+    example: dict[str, Any],
+    processor: Any = None,
+    **kwargs,
+) -> list[dict[str, Any]]:
+    """SeedOmni LeRobot transform. Same as ``seedomni``, then one camera grid.
 
-    media = fetch_media(media_refs, f"process_seedomni_example: preprocessor for source {source!r}", kwargs)
-
-    conversation_list = _build_conversation_list(constructed, media)
-    if source == COSMOS3_LIBERO_LEROBOT_V3_SOURCE:
-        conversation_list = _concat_libero_policy_views(conversation_list)
+    The grid is ``lerobot_compose`` on the text item. Which cameras, and whether
+    a cell is an absolute size or a scale of the first cell, is the preprocessor's
+    decision.
+    """
+    conversation_list = compose_lerobot_views(_load_seedomni_conversation(example, **kwargs))
     if processor is not None:
         return [processor.preprocess(conversation_list)]
     return [{"conversation_list": conversation_list}]
