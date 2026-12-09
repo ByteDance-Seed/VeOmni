@@ -393,6 +393,9 @@ class TestDecodeCacheAndGenerate:
         import veomni.models.seed_omni.modules.deepseek_v41.llm.decode as decode_mod
         from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
 
+        if not decode_mod._HAS_TRITON:
+            pytest.skip("Triton required for Triton indexer kernel")
+
         torch.manual_seed(4)
         device = torch.device(get_device_type())
         dtype = torch.bfloat16
@@ -418,6 +421,17 @@ class TestDecodeCacheAndGenerate:
         shared.candidates = torch.zeros(1, 2, 6, dtype=torch.bool, device=device)
         shared.candidates[:, :, 2] = True
 
+        orig_kernel = decode_mod._triton_indexer_score_kernel
+        launches = 0
+
+        class _KernelSpy:
+            def __getitem__(self, grid):
+                nonlocal launches
+                launches += 1
+                return orig_kernel[grid]
+
+        monkeypatch.setattr(decode_mod, "_triton_indexer_score_kernel", _KernelSpy())
+
         with torch.inference_mode():
             triton_full = decode_mod._decode_topk(
                 attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6]
@@ -434,6 +448,7 @@ class TestDecodeCacheAndGenerate:
                 prev_compress_len=2,
                 prev_pending_len=0,
             )
+            assert launches == 2
             monkeypatch.setattr(decode_mod, "_HAS_TRITON", False)
             eager_full = decode_mod._decode_topk(attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6])
             eager_vis = decode_mod._decode_topk(
