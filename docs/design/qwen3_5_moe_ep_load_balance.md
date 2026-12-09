@@ -26,9 +26,9 @@ must not exceed the original expert rows per EP rank. See the
 
 - The planner gathers actual token histograms, chooses deterministic temporary
   replicas and assigns concrete occurrences without changing router weights.
-- Qwen3.5 expert modules declare replica support. The model runtime attaches
-  the controller after EP and FSDP2 wrapping. The expert module passes its
-  controller as a call argument to its selected fused implementation.
+- Qwen3.5 expert modules declare replica support. The job configuration prepares
+  an EP setup action that attaches the controllers after EP and FSDP2 wrapping.
+  Each expert module passes its controller to its selected fused implementation.
 - Dispatch restores logical order before combine and gradient reduction.
   Temporary weights return contributions to their original owners.
 - CUDA keeps ordered FP32 prefixes and the original grouped-GEMM reduction

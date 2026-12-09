@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import heapq
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -892,3 +893,13 @@ def attach_ep_load_balancers(model: nn.Module, max_replicas_per_rank: int, *, op
             buffer_pool=ReplicaBufferPool() if optimize_memory else None,
         )
     return len(expert_modules)
+
+
+def make_ep_balance_setup(max_replicas_per_rank: int, *, optimize_memory: bool) -> Callable[[nn.Module], None]:
+    """Prepare the load-balancer attachment for an already parallelized model."""
+
+    def setup(model: nn.Module) -> None:
+        if not attach_ep_load_balancers(model, max_replicas_per_rank, optimize_memory=optimize_memory):
+            raise RuntimeError("EP load balancing requires expert modules that declare replica support.")
+
+    return setup

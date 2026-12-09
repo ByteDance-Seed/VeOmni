@@ -18,11 +18,15 @@ import sys
 from dataclasses import asdict, dataclass, field
 from operator import index
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from ..ops.registry import OpsSelection
 from ..utils import logging
 from ..utils.env import get_env
+
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 logger = logging.get_logger(__name__)
@@ -1456,6 +1460,17 @@ class TrainingArguments:
                 "Make sure that `train.checkpoint.output_dir` is shared by all nodes. "
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
+
+    def _prepare_model_setup(self, model: "ModelArguments") -> Optional[Callable[["nn.Module"], None]]:
+        """Validate optional job settings and prepare setup for the wrapped model."""
+        balance = self.moe_ep_load_balance
+        balance.validate(model, load_path=self.checkpoint.load_path)
+        if not balance.enabled:
+            return None
+
+        from ..distributed.moe.ep_load_balance.replicas import make_ep_balance_setup
+
+        return make_ep_balance_setup(balance.max_replicas_per_rank, optimize_memory=balance.optimize_memory)
 
     def _derive_batch_config(self, accelerator: AcceleratorConfig):
         """Derive batch/accumulation sizes from the model's accelerator topology.

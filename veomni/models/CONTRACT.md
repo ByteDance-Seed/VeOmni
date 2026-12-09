@@ -31,6 +31,7 @@ Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
 ## Meta Init, Materialization & `VeOmniModelRuntime`
 
 - `VeOmniModelRuntime` (`veomni/models/model_runtime.py`) owns model build, freeze/LoRA, parallelization, optimizer, LR scheduler, grad clipping, and `ModelCheckpointManager` (`veomni/models/checkpoint/manager.py`). `BaseTrainer.model` is the runtime; the raw `nn.Module` is `trainer.model.model`.
+- Job arguments can prepare a model setup action with `_prepare_model_setup(model_args)` before mesh setup. The runtime calls the optional action once with the wrapped model, in its parallel state and before optimizer construction.
 - Materialize meta models through `_to_empty_preserving_nonpersistent_buffers()`, never bare `to_empty()`, so non-persistent buffers (`inv_freq`, `embed_scale`, sinusoidal tables) are preserved.
 - Implement special weight init in `_init_weights` attached to parameter-bearing leaf modules (Transformers 5.16 can skip parameterless containers during `init_weights()`).
 - Full DCP resume (`train.checkpoint.load_path` without LoRA) sets `should_skip_hf_weight_load=True`; LoRA DCP still loads the HF base weights.
