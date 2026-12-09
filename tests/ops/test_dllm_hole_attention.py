@@ -34,6 +34,25 @@ from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention, hole_att
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the hole kernel is Triton/CUDA only")
 
+
+#: The oracle is plain `torch` matmul, so it computes at whatever fp32 precision
+#: the host defaults to. The kernel's fp32 path pins `tl.dot` to `ieee`, so on a
+#: host that defaults `matmul.fp32_precision` to `tf32` -- NGC images do -- the
+#: two disagree by TF32's 10 mantissa bits (~7e-4 here) and the *oracle* is the
+#: imprecise side. Pin both to real fp32 so the comparison measures the kernel.
+@pytest.fixture(autouse=True)
+def exact_fp32_matmul():
+    if not torch.cuda.is_available():
+        yield
+        return
+    previous = torch.backends.cuda.matmul.fp32_precision
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.fp32_precision = previous
+
+
 #: fp32 runs `tl.dot` with `input_precision="ieee"`, so the only gap left is the
 #: online softmax's rescaling order. bf16 keeps ~8 mantissa bits.
 FLOAT32_TOLERANCE = 1e-5
@@ -101,6 +120,11 @@ def worst_relative(got, want):
     return ((got - want).abs().max() / scale).item()
 
 
+def tolerance_for(inputs) -> float:
+    """The tolerance a case's own precision justifies."""
+    return FLOAT32_TOLERANCE if inputs[0].dtype == torch.float32 else BFLOAT16_TOLERANCE
+
+
 SHAPES = [
     pytest.param({}, id="baseline"),
     pytest.param({"heads_q": 2, "heads_kv": 2}, id="no-gqa"),
@@ -113,7 +137,14 @@ SHAPES = [
     pytest.param({"head_dim": 128}, id="two-d-groups"),
     pytest.param({"head_dim": 48}, id="ragged-head-dim"),
     pytest.param({"head_dim": 256, "canvas_length": 64, "canvases": 2, "clean_length": 100}, id="shipped-head-dim"),
-    pytest.param({"head_dim": 512, "canvas_length": 64, "canvases": 2, "clean_length": 100}, id="widest-head-dim"),
+    pytest.param(
+        # The global-attention layer. bf16 is what the recipe runs it in
+        # (`param_dtype: bfloat16`), and it is also the only width that fits an
+        # L4: at head_dim 512 the narrowest tile is 64 KiB in fp32 against 101 KiB
+        # of opt-in shared memory, so an fp32 case here cannot launch on that card.
+        {"head_dim": 512, "canvas_length": 64, "canvases": 2, "clean_length": 100, "dtype": torch.bfloat16},
+        id="widest-head-dim",
+    ),
     # The tile sizes are picked for bf16; in fp32 the same tile is twice the
     # bytes, and this is the widest canvas/head pair that has to keep fitting.
     pytest.param({"head_dim": 128, "canvas_length": 256, "canvases": 2, "clean_length": 300}, id="shipped-canvas"),
@@ -128,10 +159,12 @@ SHAPES = [
 def test_the_kernel_matches_the_dense_oracle(overrides):
     inputs = build_case(**overrides)
     got = dllm_hole_attention(*inputs, SCALE)
-    want = hole_attention_reference(*inputs, SCALE)
+    # A bf16 case is compared against an fp32 oracle at the tolerance its own
+    # precision justifies; an fp32 case widens to itself and keeps the tight one.
+    want = hole_attention_reference(*[t.float() if t.is_floating_point() else t for t in inputs], SCALE)
 
     assert got.shape == inputs[0].shape
-    assert worst_relative(got, want) < FLOAT32_TOLERANCE
+    assert worst_relative(got.float(), want) < tolerance_for(inputs)
 
 
 @requires_cuda
@@ -140,13 +173,14 @@ def test_every_gradient_matches_the_dense_oracle(overrides):
     inputs = build_case(**overrides)
     tensors = list(inputs[:5])
     upstream = torch.randn_like(inputs[0])
+    wide = [t.float() if t.is_floating_point() else t for t in inputs]
 
     got = torch.autograd.grad(dllm_hole_attention(*inputs, SCALE), tensors, upstream)
-    want = torch.autograd.grad(hole_attention_reference(*inputs, SCALE), tensors, upstream)
+    want = torch.autograd.grad(hole_attention_reference(*wide, SCALE), wide[:5], upstream.float())
 
     names = ("query", "clean_key", "clean_value", "noise_key", "noise_value")
     for name, mine, theirs in zip(names, got, want):
-        assert worst_relative(mine, theirs) < FLOAT32_TOLERANCE, f"{name} disagrees with the oracle"
+        assert worst_relative(mine.float(), theirs) < tolerance_for(inputs), f"{name} disagrees with the oracle"
 
 
 @requires_cuda
@@ -317,7 +351,15 @@ SHIPPED = dict(batch=1, heads_q=16, canvases=1, canvas_length=256, clean_length=
 
 SHIPPED_LAYERS = [
     pytest.param(dict(SHIPPED, heads_kv=8, head_dim=256), id="sliding-layer"),
-    pytest.param(dict(SHIPPED, heads_kv=2, head_dim=512), id="global-layer"),
+    pytest.param(
+        # The recipe runs every layer at `param_dtype: bfloat16`, and for this one
+        # the width is also the only option: `head_dim` 512 in fp32 needs 64 KiB of
+        # shared memory at the narrowest tile, more than an L4's 101 KiB opt-in
+        # leaves after Triton's reserve, so an fp32 case here cannot launch on that
+        # card at all.
+        dict(SHIPPED, heads_kv=2, head_dim=512, dtype=torch.bfloat16),
+        id="global-layer",
+    ),
 ]
 
 #: What the recipe passes for `sm_scale`. `SCALE` is 0.125, where softmax is soft
@@ -345,9 +387,9 @@ class TestTheGeometryTheRecipeRuns:
     @pytest.mark.parametrize("overrides", SHIPPED_LAYERS)
     def test_the_forward_matches_the_oracle(self, overrides):
         inputs = build_case(**overrides)
-        assert worst_relative(dllm_hole_attention(*inputs, SCALE), hole_attention_reference(*inputs, SCALE)) < (
-            FLOAT32_TOLERANCE
-        )
+        wide = [t.float() if t.is_floating_point() else t for t in inputs]
+        got = dllm_hole_attention(*inputs, SCALE)
+        assert worst_relative(got.float(), hole_attention_reference(*wide, SCALE)) < tolerance_for(inputs)
 
     @requires_cuda
     @pytest.mark.parametrize("overrides", SHIPPED_LAYERS)
@@ -355,13 +397,14 @@ class TestTheGeometryTheRecipeRuns:
         inputs = build_case(**overrides)
         tensors = list(inputs[:5])
         upstream = torch.randn_like(inputs[0])
+        wide = [t.float() if t.is_floating_point() else t for t in inputs]
 
         got = torch.autograd.grad(dllm_hole_attention(*inputs, SCALE), tensors, upstream)
-        want = torch.autograd.grad(hole_attention_reference(*inputs, SCALE), tensors, upstream)
+        want = torch.autograd.grad(hole_attention_reference(*wide, SCALE), wide[:5], upstream.float())
 
         names = ("query", "clean_key", "clean_value", "noise_key", "noise_value")
         for name, mine, theirs in zip(names, got, want):
-            assert worst_relative(mine, theirs) < FLOAT32_TOLERANCE, f"{name} disagrees with the oracle"
+            assert worst_relative(mine.float(), theirs) < tolerance_for(inputs), f"{name} disagrees with the oracle"
 
     @requires_cuda
     @pytest.mark.parametrize("visible", [8, 64, 65, 221, 477])
@@ -370,7 +413,7 @@ class TestTheGeometryTheRecipeRuns:
         shape covers at this canvas length. 64 and 65 straddle a tile edge; 477
         is the whole cache, where the run ends mid-tile."""
         query, clean_key, clean_value, noise_key, noise_value, lo, hi = build_case(
-            **dict(SHIPPED, heads_kv=2, head_dim=512)
+            **dict(SHIPPED, heads_kv=2, head_dim=512, dtype=torch.bfloat16)
         )
         inputs = (
             query,
@@ -383,14 +426,15 @@ class TestTheGeometryTheRecipeRuns:
         )
         tensors = list(inputs[:5])
         upstream = torch.randn_like(query)
+        wide = [t.float() if t.is_floating_point() else t for t in inputs]
 
-        forward = worst_relative(dllm_hole_attention(*inputs, SCALE), hole_attention_reference(*inputs, SCALE))
+        forward = worst_relative(dllm_hole_attention(*inputs, SCALE).float(), hole_attention_reference(*wide, SCALE))
         got = torch.autograd.grad(dllm_hole_attention(*inputs, SCALE), tensors, upstream)
-        want = torch.autograd.grad(hole_attention_reference(*inputs, SCALE), tensors, upstream)
+        want = torch.autograd.grad(hole_attention_reference(*wide, SCALE), wide[:5], upstream.float())
 
-        assert forward < FLOAT32_TOLERANCE
+        assert forward < tolerance_for(inputs)
         for mine, theirs in zip(got, want):
-            assert worst_relative(mine, theirs) < FLOAT32_TOLERANCE
+            assert worst_relative(mine.float(), theirs) < tolerance_for(inputs)
 
 
 @requires_cuda
@@ -405,10 +449,11 @@ def test_the_shipped_softmax_scale_matches_the_oracle(overrides):
     inputs = build_case(**overrides)
     tensors = list(inputs[:5])
     upstream = torch.randn_like(inputs[0])
+    wide = [t.float() if t.is_floating_point() else t for t in inputs]
 
     got = dllm_hole_attention(*inputs, SHIPPED_SCALE)
-    want = hole_attention_reference(*inputs, SHIPPED_SCALE)
-    assert worst_relative(got, want) < FLOAT32_TOLERANCE
+    want = hole_attention_reference(*wide, SHIPPED_SCALE)
+    assert worst_relative(got.float(), want) < tolerance_for(inputs)
 
     # Measure the regime rather than asserting the scale was passed. If these
     # inputs happened to give a soft row at 1.0 the test would be a duplicate of
@@ -423,10 +468,12 @@ def test_the_shipped_softmax_scale_matches_the_oracle(overrides):
     )
 
     mine = torch.autograd.grad(dllm_hole_attention(*inputs, SHIPPED_SCALE), tensors, upstream)
-    theirs = torch.autograd.grad(hole_attention_reference(*inputs, SHIPPED_SCALE), tensors, upstream)
+    theirs = torch.autograd.grad(hole_attention_reference(*wide, SHIPPED_SCALE), wide[:5], upstream.float())
     names = ("query", "clean_key", "clean_value", "noise_key", "noise_value")
     for name, a, b in zip(names, mine, theirs):
-        assert worst_relative(a, b) < FLOAT32_TOLERANCE, f"{name} disagrees with the oracle at sm_scale 1.0"
+        assert worst_relative(a.float(), b) < tolerance_for(inputs), (
+            f"{name} disagrees with the oracle at sm_scale 1.0"
+        )
 
 
 @requires_cuda

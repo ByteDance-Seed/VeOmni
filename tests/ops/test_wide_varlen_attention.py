@@ -69,6 +69,16 @@ def build_case(lengths=(12, 20, 5), heads_q=4, heads_kv=2, head_dim=64, dtype=to
     return query, key, value, cu
 
 
+def tolerance_for(query: torch.Tensor) -> float:
+    """The tolerance a case's own precision justifies."""
+    return FLOAT32_TOLERANCE if query.dtype == torch.float32 else BFLOAT16_TOLERANCE
+
+
+def widened(*tensors):
+    """Floats to fp32, for an oracle compared against a bf16 kernel run."""
+    return [t.float() if t.is_floating_point() else t for t in tensors]
+
+
 def worst_relative(got, want):
     """Largest absolute disagreement as a fraction of the tensor's own scale."""
     if want.numel() == 0:
@@ -125,9 +135,14 @@ SHAPES = [
     pytest.param({"head_dim": 128}, id="two-d-groups"),
     pytest.param({"head_dim": 48}, id="ragged-head-dim"),
     pytest.param({"head_dim": 256, "lengths": (24, 40)}, id="shipped-sliding-head-dim"),
-    # The five layers this kernel exists for.
-    pytest.param({"head_dim": 512, "lengths": (24, 40)}, id="shipped-global-head-dim"),
-    pytest.param({"head_dim": 512, "heads_q": 16, "heads_kv": 2, "lengths": (20, 12)}, id="shipped-global-geometry"),
+    # The five layers this kernel exists for. bf16 because that is what the recipe
+    # runs (`param_dtype: bfloat16`), and because head_dim 512 in fp32 needs more
+    # shared memory at the narrowest tile than an L4 can offer.
+    pytest.param({"head_dim": 512, "lengths": (24, 40), "dtype": torch.bfloat16}, id="shipped-global-head-dim"),
+    pytest.param(
+        {"head_dim": 512, "heads_q": 16, "heads_kv": 2, "lengths": (20, 12), "dtype": torch.bfloat16},
+        id="shipped-global-geometry",
+    ),
 ]
 
 
@@ -136,11 +151,13 @@ SHAPES = [
 def test_the_kernel_matches_the_sliced_oracle(overrides):
     query, key, value, cu = build_case(**overrides)
     got = wide_varlen_attention(query, key, value, cu, sm_scale=SCALE)
-    want = wide_varlen_attention_reference(query, key, value, cu, SCALE)
+    # Compared against an fp32 oracle: a bf16 case should measure the kernel, not
+    # two bf16 reduction orders. For an fp32 case this widens to itself.
+    want = wide_varlen_attention_reference(*widened(query, key, value), cu, SCALE)
 
     assert got.shape == query.shape
     assert torch.isfinite(got).all()
-    assert worst_relative(got, want) < FLOAT32_TOLERANCE
+    assert worst_relative(got.float(), want) < tolerance_for(query)
 
 
 @requires_cuda
@@ -149,13 +166,16 @@ def test_every_gradient_matches_the_sliced_oracle(overrides):
     query, key, value, cu = build_case(**overrides)
     tensors = [query, key, value]
     upstream = torch.randn_like(query)
+    wide = widened(query, key, value)
 
     got = torch.autograd.grad(wide_varlen_attention(query, key, value, cu, sm_scale=SCALE), tensors, upstream)
-    want = torch.autograd.grad(wide_varlen_attention_reference(query, key, value, cu, SCALE), tensors, upstream)
+    want = torch.autograd.grad(wide_varlen_attention_reference(*wide, cu, SCALE), wide, upstream.float())
 
     for name, mine, theirs in zip(("query", "key", "value"), got, want):
         assert torch.isfinite(mine).all(), f"{name} came back with a non-finite entry"
-        assert worst_relative_in_group(mine, theirs, want) < FLOAT32_TOLERANCE, f"{name} disagrees with the oracle"
+        assert worst_relative_in_group(mine.float(), theirs, want) < tolerance_for(query), (
+            f"{name} disagrees with the oracle"
+        )
 
 
 def unpacked_sdpa(query, key, value, cu, scale):
@@ -189,9 +209,9 @@ def test_a_packed_row_computes_what_the_separate_rows_computed(overrides):
     """The claim the mode rests on, asserted rather than assumed."""
     query, key, value, cu = build_case(**overrides)
     got = wide_varlen_attention(query, key, value, cu, sm_scale=SCALE)
-    want = unpacked_sdpa(query, key, value, cu, SCALE)
+    want = unpacked_sdpa(*widened(query, key, value), cu, SCALE)
 
-    assert worst_relative(got, want) < FLOAT32_TOLERANCE
+    assert worst_relative(got.float(), want) < tolerance_for(query)
 
 
 @requires_cuda
@@ -200,12 +220,13 @@ def test_packed_gradients_match_the_separate_rows(overrides):
     query, key, value, cu = build_case(**overrides)
     tensors = [query, key, value]
     upstream = torch.randn_like(query)
+    wide = widened(query, key, value)
 
     got = torch.autograd.grad(wide_varlen_attention(query, key, value, cu, sm_scale=SCALE), tensors, upstream)
-    want = torch.autograd.grad(unpacked_sdpa(query, key, value, cu, SCALE), tensors, upstream)
+    want = torch.autograd.grad(unpacked_sdpa(*wide, cu, SCALE), wide, upstream.float())
 
     for name, mine, theirs in zip(("query", "key", "value"), got, want):
-        assert worst_relative_in_group(mine, theirs, want) < FLOAT32_TOLERANCE, (
+        assert worst_relative_in_group(mine.float(), theirs, want) < tolerance_for(query), (
             f"{name} disagrees with the unpacked rows"
         )
 
