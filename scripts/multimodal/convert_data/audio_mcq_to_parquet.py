@@ -276,37 +276,43 @@ def _flush_batch(writer, buffer: list[dict], schema) -> None:
 def _publish_generation(staged_to_final: list[tuple[Path, Path]], output_dir: Path) -> None:
     """Publish staged shards and manifest as one generation with rollback on failure.
 
-    Each existing target is backed up inside a private sibling directory before
-    replacement; if any step fails, all previously replaced targets are restored
-    so live shards and ``manifest.json`` never mix generations.
+    Serializes publication with an exclusive lock on ``output_dir`` and backs up
+    each existing target inside a private sibling directory before replacement;
+    if any step fails, all previously replaced targets are restored while the
+    lock is still held so live shards and ``manifest.json`` never mix generations.
     """
+    import fcntl
+
     for _, final_path in staged_to_final:
         final_path.parent.mkdir(parents=True, exist_ok=True)
 
-    backup_dir = Path(tempfile.mkdtemp(prefix=".backup-", dir=output_dir))
-    replaced: list[tuple[Path, Path | None]] = []
-    try:
-        for index, (staged_path, final_path) in enumerate(staged_to_final):
-            backup_path: Path | None = None
-            if final_path.exists():
-                backup_path = backup_dir / f"{index}-{final_path.name}"
-                os.replace(final_path, backup_path)
-            try:
-                os.replace(staged_path, final_path)
-            except BaseException:
+    with (output_dir / ".publish.lock").open("a") as lock_handle:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX)
+        backup_dir = Path(tempfile.mkdtemp(prefix=".backup-", dir=output_dir))
+        replaced: list[tuple[Path, Path | None]] = []
+        try:
+            for index, (staged_path, final_path) in enumerate(staged_to_final):
+                backup_path: Path | None = None
+                if final_path.exists():
+                    backup_path = backup_dir / f"{index}-{final_path.name}"
+                    os.replace(final_path, backup_path)
+                try:
+                    os.replace(staged_path, final_path)
+                except BaseException:
+                    if backup_path is not None and backup_path.exists():
+                        os.replace(backup_path, final_path)
+                    raise
+                replaced.append((final_path, backup_path))
+        except BaseException:
+            for final_path, backup_path in reversed(replaced):
                 if backup_path is not None and backup_path.exists():
                     os.replace(backup_path, final_path)
-                raise
-            replaced.append((final_path, backup_path))
-    except BaseException:
-        for final_path, backup_path in reversed(replaced):
-            if backup_path is not None and backup_path.exists():
-                os.replace(backup_path, final_path)
-            elif final_path.exists():
-                final_path.unlink()
-        raise
-    finally:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+                elif final_path.exists():
+                    final_path.unlink()
+            raise
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
 
 # ── CoTA ──────────────────────────────────────────────────────────────────────
