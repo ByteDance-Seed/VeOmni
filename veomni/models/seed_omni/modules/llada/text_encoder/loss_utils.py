@@ -12,17 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared dLLM loss, sample-counting, and Ulysses SP reduction utilities for SeedOmni modules."""
+"""Shared dLLM loss and sample-counting utilities for SeedOmni modules."""
 
 from __future__ import annotations
 
 from typing import Literal
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
-from ......distributed.parallel_state import get_parallel_state
 from ......utils.constants import IGNORE_INDEX
 
 
@@ -112,33 +110,8 @@ def dllm_micro_batch_mean_loss(local_weighted_sum: torch.Tensor, local_num_sampl
     return local_weighted_sum / int(local_num_samples)
 
 
-class SumOverShards(torch.autograd.Function):
-    """Report the whole SP group's sum; scale backward by ``sp_size`` to cancel FSDP averaging."""
-
-    @staticmethod
-    def forward(ctx, tensor: torch.Tensor, group, sp_size: int) -> torch.Tensor:
-        ctx.sp_size = sp_size
-        total = tensor.detach().clone()
-        dist.all_reduce(total, op=dist.ReduceOp.SUM, group=group)
-        return total
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        return grad_output * ctx.sp_size, None, None
-
-
-def sum_over_ulysses_shards(tensor: torch.Tensor) -> torch.Tensor:
-    """``SumOverShards`` over the Ulysses group; identity when Ulysses is off."""
-    state = get_parallel_state()
-    if not state.ulysses_enabled:
-        return tensor
-    return SumOverShards.apply(tensor, state.ulysses_group, state.ulysses_size)
-
-
 __all__ = [
-    "SumOverShards",
     "count_supervised_samples",
     "dllm_masked_cross_entropy",
     "dllm_micro_batch_mean_loss",
-    "sum_over_ulysses_shards",
 ]

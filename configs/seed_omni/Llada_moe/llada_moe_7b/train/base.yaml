@@ -2,21 +2,19 @@
 #   llada_text_encoder (reused from dense LLaDA) + llada_moe_llm (sparse MoE backbone).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada_moe/llada_moe_7b/train/base.yaml \
-#     --model.model_path /path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
-#     --data.train_path /path/to/train.jsonl
+#     --model.model_path LLaDA-MoE-7B-A1B-Instruct \
+#     --data.train_path data/train.jsonl
 #
-# Convert an upstream LLaDA-MoE checkpoint into SeedOmni modules first
-# (weight keys unchanged; per-expert tensors are fused at load time):
-#   python scripts/seed_omni/convert_model.py \
-#     --model_path LLaDA-MoE-7B-A1B-Instruct --output_dir LLaDA-MoE-7B-A1B-Instruct-omni
+# `model.model_path` accepts a native upstream LLaDA-MoE checkpoint directly via
+# `LLADA_MOE_HF_LAYOUT`, or a pre-split SeedOmni directory from `scripts/seed_omni/convert_model.py`.
 #
-# Same objective as the dense LLaDA module: the CPU preprocessor draws the
-# corruption (`t ~ U(1e-3, 1)`, weights `1/(t*N)`) and the module divides the
+# Same objective as the dense LLaDA module: `llada_text_encoder.encode` draws
+# per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`) and the module divides the
 # local sum by the step's global sample count. The router load-balancing term is
 # added *after* that division, because folding a per-token mean into a
 # sample-mean would rescale it with the batch composition.
 model:
-  model_path: LLaDA-MoE-7B-A1B-Instruct-VeOmni
+  model_path: LLaDA-MoE-7B-A1B-Instruct
   model_config:
     modules: configs/seed_omni/Llada_moe/llada_moe_7b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada_moe/llada_moe_7b/train/graph_train.yaml
@@ -57,7 +55,7 @@ model:
 
 data:
   data_type: seedomni
-  train_path: /mnt/hdfs/user_dir/text_diff/data/sudoku/train.jsonl
+  train_path: data/train.jsonl
   datasets_type: mapping
   source_name: tulu-3-sft-mixture
   max_seq_len: 2048
@@ -76,7 +74,7 @@ train:
   max_steps: 3
 
   checkpoint:
-    output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada_moe_7b
+    output_dir: outputs/omni_llada_moe_7b
     save_steps: 1000
     save_epochs: 0
     save_hf_weights: false
@@ -87,4 +85,4 @@ train:
     name: llada_moe_7b_omni
 
 infer:
-  output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada_moe_7b_infer
+  output_dir: outputs/omni_llada_moe_7b_infer

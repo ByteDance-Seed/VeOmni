@@ -1,22 +1,22 @@
 # LLaDA2.0-Uni-16B SeedOmni training + inference launcher.
 #
-# Launch training directly from a VeOmni-converted checkpoint (via OmniHFLayout):
+# Launch training directly from an upstream LLaDA2.0-Uni checkpoint (via OmniHFLayout):
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
-#     --model.model_path /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/LLaDA2.0-Uni-veomni
+#     --model.model_path LLaDA2.0-Uni
 #
 # Or from a split SeedOmni checkpoint:
 #   python scripts/seed_omni/convert_model.py \
-#     --model_path /mnt/hdfs/user_dir/text_diff/llada_uni/ckpt/LLaDA2.0-Uni \
-#     --output_dir /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/LLaDA2.0-Uni-omni
+#     --model_path LLaDA2.0-Uni \
+#     --output_dir LLaDA2.0-Uni-omni
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml
 #
 # Launch inference (eager single-process or FSDP2 distributed):
 #   python tasks/omni/infer_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
 #     --model.model_config.modules configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/modules_infer_eager.yaml \
-#     --infer.prompt "Describe this image." --infer.images /path/to/image.jpg
+#     --infer.prompt "Describe this image." --infer.images image.jpg
 
 model:
-  model_path: LLaDA2.0-Uni-veomni
+  model_path: LLaDA2.0-Uni
   model_config:
     modules: configs/seed_omni/Llada2_uni/llada2_uni_16b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada2_uni/llada2_uni_16b/train/graph_train.yaml

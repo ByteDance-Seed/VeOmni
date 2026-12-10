@@ -2,8 +2,8 @@
 # ({llada_v_vision, llada_text_encoder.encode} -> llada_v_llm -> llada_text_encoder.decode).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada_v/llada_v_8b/train/base.yaml \
-#     --model.model_path /path/to/LLaDA-V \
-#     --data.train_path /path/to/train.jsonl
+#     --model.model_path LLaDA-V \
+#     --data.train_path data/mm_train.jsonl
 #
 # `model.model_path` accepts a native upstream LLaDA-V checkpoint (`llava_llada`)
 # directly via `LLADA_V_HF_LAYOUT`, or a pre-split SeedOmni directory.
@@ -55,7 +55,7 @@ model:
 
 data:
   data_type: seedomni
-  train_path: /tmp/llada_v_data/train.jsonl
+  train_path: data/mm_train.jsonl
   datasets_type: mapping
   # `source_name` is the key of a `SEED_OMNI_PREPROCESSOR_REGISTRY` entry, not a
   # free-form label: it selects how the conversation and its media are split into
@@ -79,7 +79,7 @@ train:
   max_steps: 5
 
   checkpoint:
-    output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada_v_8b
+    output_dir: outputs/omni_llada_v_8b
     save_steps: 1000
     save_epochs: 0
     save_hf_weights: false
@@ -90,4 +90,4 @@ train:
     name: llada_v_8b_omni
 
 infer:
-  output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada_v_8b_infer
+  output_dir: outputs/omni_llada_v_8b_infer

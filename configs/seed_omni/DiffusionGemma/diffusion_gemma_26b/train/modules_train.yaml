@@ -11,6 +11,16 @@ diffusion_gemma_vision:
 
 diffusion_gemma_text_encoder:
   model_path: diffusion_gemma_text_encoder
+  model_config:
+    max_seq_len: 1024
+    text_keys: messages
+    canvas_length: 256
+    max_canvases: 2
+    canvas_start: 0
+    compute_all_canvas_df_loss: true
+    canvas_batching: flat_seq_pack
+    self_conditioning_prob: 0.5
+    encoder_ar_loss: true
   accelerator:
     ep_size: 1
     gradient_checkpointing:
@@ -18,6 +28,11 @@ diffusion_gemma_text_encoder:
 
 diffusion_gemma_llm:
   model_path: diffusion_gemma_llm
+  model_config:
+    canvas_length: 256
+    canvas_batching: flat_seq_pack
+    self_conditioning_prob: 0.5
+    encoder_ar_loss: true
   ops_implementation:
     attn_implementation: sdpa
     moe_implementation: fused_triton

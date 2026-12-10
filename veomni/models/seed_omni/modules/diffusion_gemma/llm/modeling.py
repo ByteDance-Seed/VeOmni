@@ -50,6 +50,7 @@ from transformers.utils.generic import maybe_autocast
 
 from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
+from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......utils import logging
@@ -58,7 +59,6 @@ from ......utils.device import get_torch_device
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
-from ...llada.text_encoder.loss_utils import SumOverShards
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import DiffusionGemmaConfig, DiffusionGemmaLlmConfig, DiffusionGemmaTextConfig
 
@@ -376,7 +376,8 @@ def sum_over_shards(loss: torch.Tensor) -> torch.Tensor:
     if not state.sp_enabled:
         return loss
     group, sp_size, _ = _ulysses(state)
-    return SumOverShards.apply(loss, group, sp_size)
+    ones = torch.ones((), dtype=loss.dtype, device=loss.device)
+    return reduce_sequence_parallel_loss(loss, ones, group=group) * sp_size
 
 
 def refuse_decoder_path_under_sequence_parallelism(what: str, why: str) -> None:

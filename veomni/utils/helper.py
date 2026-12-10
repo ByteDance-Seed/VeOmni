@@ -620,13 +620,11 @@ def enable_full_determinism(seed: int, *, strict: bool | None = None):
     kernel where one exists, which is what a bitwise-reproducible run needs. It
     costs throughput, so it stays opt-in.
 
-    On CUDA this function also disables SDPA's memory-efficient and cuDNN
-    backends: Flash rejects a non-null ``attn_mask``, so every masked attention
-    lands on one of those two (nondeterministic backward under ``warn_only=True``
-    and an error under ``warn_only=False``). Masked attention then runs on math,
-    whose transient peak grows with ``seq_len^2`` rather than ``seq_len``
-    (16 heads x head_dim 256: 80 -> 312 MiB per call at 1024 tokens,
-    249 -> 4320 MiB at 4096). Unmasked calls stay on flash.
+    Note what ``warn_only=False`` does *not* do: a masked SDPA call still has to
+    land on a backend that can run deterministically, and narrowing
+    ``torch.backends.cuda``'s SDPA backends is a separate concern this function
+    does not touch. On a path that has not narrowed them, strict mode raises
+    where the warning used to be.
     """
     if strict is None:
         raw = os.environ.get("VEOMNI_DETERMINISM_STRICT")
@@ -651,16 +649,6 @@ def enable_full_determinism(seed: int, *, strict: bool | None = None):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.enabled = False
-
-    if IS_CUDA_AVAILABLE:
-        torch.backends.cuda.enable_math_sdp(True)
-        torch.backends.cuda.enable_mem_efficient_sdp(False)
-        torch.backends.cuda.enable_cudnn_sdp(False)
-        logger.info_rank0(
-            "Full determinism disabled SDPA's memory-efficient and cuDNN backends, whose "
-            "backwards are nondeterministic. Masked attention now runs on math, at a peak "
-            "that grows with seq_len^2 rather than seq_len."
-        )
 
     if IS_NPU_AVAILABLE:
         torch.npu.manual_seed(seed)

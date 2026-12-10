@@ -2,19 +2,18 @@
 #   llada_text_encoder (wte + lm_head + tokenizer) + llada_llm (bidirectional layers).
 #
 #   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada/llada_8b/train/base.yaml \
-#     --model.model_path /path/to/LLaDA-8B-Instruct-veomni \
-#     --data.train_path /path/to/train.jsonl
+#     --model.model_path LLaDA-8B-Instruct \
+#     --data.train_path data/train.jsonl
 #
-# Convert an upstream LLaDA checkpoint into SeedOmni modules first:
-#   python scripts/seed_omni/convert_model.py \
-#     --model_path LLaDA-8B-Instruct --output_dir LLaDA-8B-Instruct-omni
+# `model.model_path` accepts a native upstream LLaDA checkpoint directly via
+# `LLADA_HF_LAYOUT`, or a pre-split SeedOmni directory from `scripts/seed_omni/convert_model.py`.
 #
 # Training DAG: `llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end`.
-# The CPU preprocessor draws the corruption (`t ~ U(1e-3, 1)` per sample, weights `1/(t*N)`)
+# `llada_text_encoder.encode` draws per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`)
 # and `llada_text_encoder.decode` divides the local sum by the step's sample count --
 # the `Eq. 13` normalization the objective defines.
 model:
-  model_path: LLaDA-8B-Instruct-veomni
+  model_path: LLaDA-8B-Instruct
   model_config:
     modules: configs/seed_omni/Llada/llada_8b/train/modules_train.yaml
     train_graph: configs/seed_omni/Llada/llada_8b/train/graph_train.yaml
@@ -55,7 +54,7 @@ model:
 
 data:
   data_type: seedomni
-  train_path: /mnt/hdfs/user_dir/text_diff/data/sudoku/train.jsonl
+  train_path: data/train.jsonl
   datasets_type: mapping
   source_name: tulu-3-sft-mixture
   max_seq_len: 2048
@@ -74,7 +73,7 @@ train:
   max_steps: 3
 
   checkpoint:
-    output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada8b
+    output_dir: outputs/omni_llada8b
     save_steps: 1000
     save_epochs: 0
     save_hf_weights: false
@@ -85,4 +84,4 @@ train:
     name: llada8b_omni
 
 infer:
-  output_dir: /mnt/hdfs/user_dir/text_diff/dllm_trainer/ckpt/omni_llada8b_infer
+  output_dir: outputs/omni_llada8b_infer

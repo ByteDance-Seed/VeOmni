@@ -31,8 +31,8 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 
 | File | Role |
 |------|------|
-| `train/base.yaml` | Launcher: `model` (incl. canvas geometry, `self_conditioning_prob`, `ep_size: 8`), `data`, `train`, and `infer` blocks. |
-| `train/modules_train.yaml` | Per-module training overrides (`diffusion_gemma_vision`, `diffusion_gemma_text_encoder`, `diffusion_gemma_llm`). |
+| `train/base.yaml` | Launcher: `model` (`ep_size: 8`, FSDP2, optimizer), `data`, `train`, and `infer` blocks. |
+| `train/modules_train.yaml` | Per-module training overrides (`diffusion_gemma_vision`, `diffusion_gemma_text_encoder` incl. canvas geometry & `self_conditioning_prob`, `diffusion_gemma_llm`). |
 | `train/graph_train.yaml` | 6-edge multi-endpoint training DAG. |
 | `infer/base.yaml` | Single-device eager inference launcher for `tasks/omni/infer_omni.py`. |
 | `infer/modules_infer.yaml` | Per-module inference overrides. |
@@ -94,14 +94,14 @@ bash train.sh tasks/omni/train_omni.py \
   --data.train_path /abs/path/to/train.jsonl
 ```
 
-Key knobs (override on the CLI):
+Key knobs (in `train/base.yaml` or per-module `train/modules_train.yaml`):
 
 - `--model.model_path` — upstream HF root or split SeedOmni root.
 - `--model.accelerator.ep_size` — Expert Parallel degree (`8` by default for 26B on 8×80 GB GPUs).
-- `--model.model_config.canvas_length` / `--model.model_config.max_canvases` — canvas block geometry (`256` / `2` by default).
-- `--model.model_config.canvas_batching` — `flat_seq_pack` (default for text-only), `flat_seq` (multimodal vision), or `flat_batch`.
-- `--model.model_config.self_conditioning_prob` — probability of running the 2-pass self-conditioning branch (`0.5` by default).
-- `--model.model_config.encoder_ar_loss` — enable the auxiliary encoder autoregressive loss (`true` by default).
+- `canvas_length` / `max_canvases` (in `train/modules_train.yaml`) — canvas block geometry (`256` / `2` by default).
+- `canvas_batching` (in `train/modules_train.yaml`) — `flat_seq_pack` (default for text-only), `flat_seq` (multimodal vision), or `flat_batch`.
+- `self_conditioning_prob` (in `train/modules_train.yaml`) — probability of running the 2-pass self-conditioning branch (`0.5` by default).
+- `encoder_ar_loss` (in `train/modules_train.yaml`) — enable the auxiliary encoder autoregressive loss (`true` by default).
 - `--train.global_batch_size` / `--train.micro_batch_size` — global vs. per-step micro batch.
 
 ### Memory, kernels & parallelism notes

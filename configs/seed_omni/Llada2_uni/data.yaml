@@ -1,6 +1,9 @@
+# `sources` are placeholders: replace each entry with a local path or `hdfs://`
+# URL this job can read. `names` are preprocessor keys in
+# `veomni/data/seed_omni/preprocess.py` — leave them as they are.
 sources:
-  - /mnt/hdfs/veomni/datasets/sharegpt4v_cap_100k
-  - /mnt/hdfs/veomni/datasets/tulu-3-sft-mixture/data
+  - sharegpt4v_cap_100k
+  - tulu-3-sft-mixture
 names:
   - sharegpt4v_cap_100k
   - tulu-3-sft-mixture

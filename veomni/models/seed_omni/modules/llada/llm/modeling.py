@@ -47,6 +47,7 @@ from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
 from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
+from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from ......ops import VeomniOp
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from .....checkpoint.convert import ConvertedCheckpointTensor
@@ -59,7 +60,6 @@ from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
-from ..text_encoder.loss_utils import SumOverShards
 from .configuration import LLaDAConfig, LladaLlmConfig
 
 
@@ -796,9 +796,10 @@ def ulysses_load_balancing_loss(
         counts[num_experts] += layer_logits.shape[0]
         router_prob_sum = router_prob_sum + probs.sum(dim=0)
     dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=state.ulysses_group)
-    router_prob_sum = SumOverShards.apply(router_prob_sum, state.ulysses_group, state.ulysses_size)
     expert_count, num_tokens = counts[:num_experts], counts[num_experts]
-    return torch.dot(expert_count, router_prob_sum) * (num_experts / (num_tokens * num_tokens))
+    local_aux = torch.dot(expert_count, router_prob_sum) * (num_experts / (num_tokens * num_tokens))
+    ones = torch.ones((), dtype=local_aux.dtype, device=local_aux.device)
+    return reduce_sequence_parallel_loss(local_aux, ones, group=state.ulysses_group) * state.ulysses_size
 
 
 def load_balancing_loss_func(

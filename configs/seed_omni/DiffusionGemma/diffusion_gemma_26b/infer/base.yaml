@@ -1,7 +1,7 @@
 # DiffusionGemma-26B-A4B inference: 3-module block diffusion (`vision` + `text_encoder` + `llm`).
 #
 #   bash train.sh tasks/omni/infer_omni.py configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/base.yaml \
-#     --model.model_path /path/to/diffusiongemma-26B-A4B-it \
+#     --model.model_path diffusiongemma-26B-A4B-it \
 #     --infer.prompt "What is the capital of France? Answer in one sentence."
 #
 # The sampler's budgets live under `infer.generation_kwargs`, not the trainer's:
@@ -34,7 +34,7 @@ model:
 # nothing under it is read on this path.
 data:
   data_type: seedomni
-  train_path: /mnt/hdfs/user_dir/text_diff/data/sudoku/train.jsonl
+  train_path: data/train.jsonl
   datasets_type: mapping
   source_name: tulu-3-sft-mixture
   max_seq_len: 1024
@@ -43,7 +43,7 @@ data:
     num_workers: 0
 
 infer:
-  output_dir: /tmp/omni_diffusion_gemma_infer
+  output_dir: outputs/omni_diffusion_gemma_infer
   generation_kwargs:
     num_steps: 48
     entropy_budget: 0.1
