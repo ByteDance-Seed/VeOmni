@@ -37,8 +37,11 @@ def wrapper(hidden_streams: Tensor, pre: Tensor) -> Tensor:
         not IS_CUDA_AVAILABLE
         or not _HAS_TRITON
         or not hidden_streams.is_cuda
+        or not pre.is_cuda
+        or pre.device != hidden_streams.device
         or hidden_streams.ndim != 4
         or hidden_streams.shape[2] != 4
+        or pre.shape != (hidden_streams.shape[0], hidden_streams.shape[1], 4)
         or hidden_streams.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
         return eager.wrapper(hidden_streams, pre)

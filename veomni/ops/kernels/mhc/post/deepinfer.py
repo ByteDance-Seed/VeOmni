@@ -39,8 +39,17 @@ def wrapper(output: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Ten
         not IS_CUDA_AVAILABLE
         or not _HAS_TRITON
         or not residual.is_cuda
+        or not output.is_cuda
+        or not post.is_cuda
+        or not comb.is_cuda
+        or output.device != residual.device
+        or post.device != residual.device
+        or comb.device != residual.device
         or residual.ndim != 4
         or residual.shape[2] != 4
+        or output.shape != (residual.shape[0], residual.shape[1], residual.shape[3])
+        or post.shape != (residual.shape[0], residual.shape[1], 4)
+        or comb.shape != (residual.shape[0], residual.shape[1], 4, 4)
         or residual.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
         return eager.wrapper(output, residual, post, comb)

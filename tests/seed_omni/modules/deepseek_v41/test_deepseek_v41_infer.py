@@ -1148,6 +1148,10 @@ class TestGenerateCallsForwardAndDeepInferOps:
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for deepinfer op edge-case tests")
     def test_deepinfer_ops_edge_cases_cuda(self):
         from veomni.ops import VeomniOp
+        from veomni.ops.kernels.linear.shared.deepinfer import act_quant_ue8m0, has_triton
+
+        if not has_triton():
+            pytest.skip("Triton required for deepinfer op edge-case tests")
 
         torch.manual_seed(12)
         device = torch.device(get_device_type())
@@ -1244,3 +1248,64 @@ class TestGenerateCallsForwardAndDeepInferOps:
                     compress_ratio=2,
                     topk_idxs=torch.zeros(3, 3, 4, device=device, dtype=torch.int32),
                 )
+
+            # Fully masked row with very negative finite sink must return zero, not NaN.
+            q_1 = torch.randn(1, 1, 16, 64, device=device, dtype=torch.bfloat16)
+            kv_1 = torch.randn(1, 2, 64, device=device, dtype=torch.bfloat16)
+            sink_neg = torch.full((16,), -2e9, device=device, dtype=torch.float32)
+            out_mask = op_att_d(
+                q_1,
+                kv_1,
+                None,
+                sink_neg,
+                torch.zeros(1, 1, device=device, dtype=torch.long),
+                sliding_window=4,
+                compress_ratio=2,
+                topk_idxs=torch.full((1, 1, 1), -1, device=device, dtype=torch.int32),
+            )
+            assert torch.isfinite(out_mask).all() and (out_mask == 0).all()
+
+            # Shared [1, 3] position_ids with [2, 3] compressed candidate ranges.
+            from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
+
+            cmp_b2 = torch.randn(2, 2, 64, device=device, dtype=torch.bfloat16)
+            cands = CompressedCandidates(
+                range_starts=torch.zeros(2, 3, device=device, dtype=torch.int32),
+                range_ends=torch.ones(2, 3, device=device, dtype=torch.int32),
+            )
+            out_ce = op_att_e(
+                q_b2,
+                kv_b2,
+                cmp_b2,
+                sink_16,
+                pos_shared.expand(2, -1),
+                sliding_window=4,
+                compress_ratio=2,
+                candidates=cands,
+            )
+            out_cd = op_att_d(
+                q_b2, kv_b2, cmp_b2, sink_16, pos_shared, sliding_window=4, compress_ratio=2, candidates=cands
+            )
+            torch.testing.assert_close(out_cd, out_ce, atol=2e-2, rtol=2e-2)
+
+        # 5. mhc/collapse: broadcast gate shape [1, 1, 4] for [2, 1, 4, 64]
+        op_col_e = VeomniOp("mhc", "collapse", "eager")
+        op_col_d = VeomniOp("mhc", "collapse", "deepinfer")
+        with torch.inference_mode():
+            hs_b2 = torch.randn(2, 1, 4, 64, device=device, dtype=torch.bfloat16)
+            pre_b1 = torch.randn(1, 1, 4, device=device, dtype=torch.float32)
+            torch.testing.assert_close(op_col_d(hs_b2, pre_b1), op_col_e(hs_b2, pre_b1), atol=1e-2, rtol=1e-2)
+
+        # 6. rms_norm/deepseek_v4 fused FP8 quant matches standalone quantize_act_fp8_1x32 bit-for-bit
+        from veomni.utils.device import get_gpu_compute_capability
+
+        if get_gpu_compute_capability(device) >= 89:
+            with torch.inference_mode():
+                x_bf16 = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
+                w_bf16 = torch.randn(128, device=device, dtype=torch.bfloat16)
+                w_bf16[:32] = 2.0**-20  # exercise 1e-4 amax floor parity
+                y_fused = op_rms_d(x_bf16, w_bf16, eps=1e-6, fuse_fp8_quant=True)
+                q_fused, s_fused = y_fused._fp8_quant_cache
+                q_ref, s_ref = act_quant_ue8m0(y_fused.view(-1, 128))
+                assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
+                assert torch.equal(s_fused.view(torch.uint8), s_ref.view(torch.uint8))

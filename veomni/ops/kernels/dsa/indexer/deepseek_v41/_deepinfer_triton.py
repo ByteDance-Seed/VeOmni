@@ -52,7 +52,7 @@ def _triton_indexer_score_kernel(
     k = tl.load(K_ptr + b * (N_k * D) + n_offs[:, None] * D + d_offs[None, :], mask=vis[:, None], other=0.0)
     w = tl.load(W_ptr + bs * H + h_offs).to(tl.float32)
 
-    dots = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
+    dots = tl.dot(q, tl.trans(k), out_dtype=tl.float32).to(q.dtype).to(tl.float32)
     rel = tl.maximum(dots, 0.0)
     scores = tl.sum(rel * w[:, None], axis=0)
     scores = tl.where(vis, scores, float("-inf"))

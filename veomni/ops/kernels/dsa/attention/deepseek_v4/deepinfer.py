@@ -65,9 +65,15 @@ def wrapper(
     if sm_scale is None:
         sm_scale = q.shape[-1] ** -0.5
 
+    b, s = q.shape[0], q.shape[1]
     if topk_idxs is None:
+        pos_ids = (
+            position_ids.expand(b, -1)
+            if (position_ids.ndim == 2 and position_ids.shape[0] == 1 and b > 1)
+            else position_ids
+        )
         topk_idxs = build_sparse_attention_indices(
-            position_ids=position_ids,
+            position_ids=pos_ids,
             sliding_window=sliding_window,
             kv_len=ori_kv.shape[1],
             compressed_len=0 if cmp_kv is None else cmp_kv.shape[1],
@@ -76,7 +82,6 @@ def wrapper(
             attention_mask=attention_mask,
         )
 
-    b, s = q.shape[0], q.shape[1]
     if topk_idxs.ndim != 3 or topk_idxs.shape[1] != s or topk_idxs.shape[0] not in (1, b):
         raise ValueError(
             f"{op_label} expects topk_idxs shape ({b}, {s}, K) or (1, {s}, K), got {tuple(topk_idxs.shape)}."

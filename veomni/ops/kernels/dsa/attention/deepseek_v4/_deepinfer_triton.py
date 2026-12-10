@@ -92,7 +92,7 @@ def _triton_sparse_mqa_fwd_kernel(
             )
 
         qk = tl.dot(q, tl.trans(kv), out_dtype=tl.float32) * sm_scale
-        qk = tl.where(valid[None, :], qk, -1e9)
+        qk = tl.where(valid[None, :], qk, float("-inf"))
 
         m_blk = tl.max(qk, axis=1)
         m_new = tl.maximum(m_i, m_blk)
