@@ -14,9 +14,9 @@ VeOmni's runtime `CheckpointTensorConverter` folds the per-expert HF
 safetensor keys (`experts.{j}.gate_proj.weight`, …) into VeOmni's fused
 `gate_up_proj` / `down_proj` layout at load time. The stock HF checkpoint
 can be passed straight to training — no offline merge step is required.
-See `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the
-full format matrix and how to convert a VeOmni-format training checkpoint
-back to per-expert HF keys for inference engines.
+See [Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to
+convert a VeOmni-format training checkpoint back to per-expert HF keys for
+inference engines.
 
 `scripts/moe_ckpt_merge/moe_merge.py` is deprecated. It still works and
 may be useful as a one-time optimization for very large checkpoints
@@ -106,7 +106,7 @@ class Qwen3MoeExperts(nn.Module):
         )
 ```
 
-See `veomni/models/transformers/qwen3_moe/qwen3_moe_gpu_patch_gen_config.py` for the live patch. Selection comes from `model.ops_implementation.moe_implementation`.
+See `veomni/models/transformers/qwen3_moe/modeling_qwen3_moe.py` for the live implementation. Selection comes from `model.ops_implementation.moe_implementation`.
 
 3. Train qwen3 moe model
 ```

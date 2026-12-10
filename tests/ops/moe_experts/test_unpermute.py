@@ -82,6 +82,7 @@ def test_unpermute_strided_inputs_and_router_only_gradients():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
+    """Both ``triton`` and ``eager`` are atomic-free and deterministic, so NVIDIA CUDA uses ``triton`` in both modes."""
     import veomni.ops as ops
     import veomni.utils.device as device
     from veomni.distributed.moe.moe_utils import unpermute
@@ -94,10 +95,14 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
         ops, "VeomniOp", lambda op, variant, impl: lambda *args, **kwargs: (selected.append(impl), args[0])[1]
     )
     x, weights, mapping, mask = torch.empty(2, 3), torch.ones(2, 1), torch.arange(2), torch.ones(1, 2)
-    for deterministic, expected in [(False, "triton"), (True, "eager")]:
+    for deterministic in (False, True):
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda enabled=deterministic: enabled)
         unpermute(x, weights, x.shape, mapping, mask)
-        assert selected[-1] == expected
+        assert selected[-1] == "triton"
+
+    monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", False)
+    unpermute(x, weights, x.shape, mapping, mask)
+    assert selected[-1] == "eager"
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

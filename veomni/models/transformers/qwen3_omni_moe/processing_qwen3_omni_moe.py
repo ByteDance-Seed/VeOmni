@@ -56,11 +56,22 @@ class Qwen3OmniMoeProcessor(_Qwen3OmniMoeProcessor):
             **kwargs,
         )
 
-        seconds_per_chunk = output_kwargs["videos_kwargs"].pop("seconds_per_chunk")
-        position_id_per_seconds = output_kwargs["videos_kwargs"].pop("position_id_per_seconds")
+        # transformers 5.23.0 moved these out of `videos_kwargs` into top-level
+        # processor kwargs (per-modality use is deprecated, removed in 5.29).
+        # Read the legacy `videos_kwargs` location when it is still used, then the
+        # merged top-level value, which `_merge_kwargs` has already filled from the
+        # processor class attribute — so the family default (13 for qwen3-omni, 25
+        # for qwen2.5-omni) comes from the class, never from a literal here. The
+        # modeling side reads the config value, so a hard-coded fallback would
+        # silently desynchronise position ids from the RoPE.
+        legacy_videos_kwargs = output_kwargs["videos_kwargs"]
+        seconds_per_chunk = legacy_videos_kwargs.pop("seconds_per_chunk", output_kwargs["seconds_per_chunk"])
+        position_id_per_seconds = legacy_videos_kwargs.pop(
+            "position_id_per_seconds", output_kwargs["position_id_per_seconds"]
+        )
 
         # --- Patch.2 ---
-        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video")
+        _ = output_kwargs["videos_kwargs"].pop("use_audio_in_video", None)
         # --- Patch.2 ---
 
         # Modification: use truthy check instead of `is not None`
