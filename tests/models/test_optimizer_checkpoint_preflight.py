@@ -111,9 +111,9 @@ def test_canonical_layout_requires_only_an_active_extra_parallel_plan(monkeypatc
 
 
 def test_omni_composed_wrap_rejects_async_multi_optimizer_before_checkpoint(monkeypatch):
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
-    runtime = ModuleRuntime.__new__(ModuleRuntime)
+    runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
     runtime.model_name = "llm"
     runtime.model = torch.nn.Linear(2, 2)
     runtime.train_args = SimpleNamespace(checkpoint=SimpleNamespace(save_async=True))
@@ -132,21 +132,21 @@ def test_omni_composed_wrap_rejects_async_multi_optimizer_before_checkpoint(monk
 @pytest.mark.parametrize("multi", [None, False, True])
 def test_omni_module_scope_checks_async_before_checkpoint(monkeypatch, multi):
     from veomni.arguments import MixedPrecisionConfig
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
-    monkeypatch.setattr(ModuleRuntime, "setup", lambda self: None)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
-    monkeypatch.setattr(ModuleRuntime, "_build_model", lambda self: setattr(self, "model", torch.nn.Linear(2, 2)))
-    monkeypatch.setattr(ModuleRuntime, "_build_model_assets", lambda self: None)
-    monkeypatch.setattr(ModuleRuntime, "_freeze_model_module", lambda self: None)
-    monkeypatch.setattr(ModuleRuntime, "_build_parallelized_model", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "setup", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", torch.nn.Linear(2, 2)))
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_freeze_model_module", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", lambda self: None)
     monkeypatch.setattr(
-        ModuleRuntime,
+        OmniModuleRuntime,
         "_build_optimizer",
         lambda self: setattr(self, "optimizer", None if multi is None else SimpleNamespace(_is_multi_optimizer=multi)),
     )
     reached_checkpoint = []
-    monkeypatch.setattr(ModuleRuntime, "build_checkpoint", lambda self: reached_checkpoint.append(True))
+    monkeypatch.setattr(OmniModuleRuntime, "build_checkpoint", lambda self: reached_checkpoint.append(True))
     accelerator = SimpleNamespace(
         fsdp_config=SimpleNamespace(
             fsdp_scope="module", fsdp_mode="fsdp2", mixed_precision=MixedPrecisionConfig(enable=False)
@@ -156,10 +156,10 @@ def test_omni_module_scope_checks_async_before_checkpoint(monkeypatch, multi):
     kwargs = dict(module_config=SimpleNamespace(), global_accelerator=accelerator, train_args=train)
     if multi:
         with pytest.raises(RuntimeError, match="synchronous"):
-            ModuleRuntime(SimpleNamespace(accelerator=accelerator), "llm", **kwargs)
+            OmniModuleRuntime(SimpleNamespace(accelerator=accelerator), "llm", **kwargs)
         assert not reached_checkpoint
     else:
-        ModuleRuntime(SimpleNamespace(accelerator=accelerator), "llm", **kwargs)
+        OmniModuleRuntime(SimpleNamespace(accelerator=accelerator), "llm", **kwargs)
         assert reached_checkpoint == [True]
 
 

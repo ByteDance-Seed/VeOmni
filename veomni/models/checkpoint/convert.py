@@ -315,12 +315,31 @@ def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, 
     return {fqn: shard_index_from_filename(filename) for fqn, filename in weight_map.items()}
 
 
+def _step_unwrap_model(
+    model: Union["nn.Module", "PreTrainedModel"],
+) -> Optional[Union["nn.Module", "PreTrainedModel"]]:
+    """Return one level inside a DDP ``.module`` or PEFT ``.get_base_model()`` wrapper, if any."""
+    inner = getattr(model, "module", None)
+    if isinstance(inner, nn.Module):
+        return inner
+    if hasattr(model, "get_base_model"):
+        base = model.get_base_model()
+        if base is not model:
+            return base
+    return None
+
+
 def _unwrap_model_for_fqn_mapping(
     model: Union["nn.Module", "PreTrainedModel"],
 ) -> Union["nn.Module", "PreTrainedModel"]:
-    """Unwrap PEFT wrappers so class-level converters registered on the base model are found."""
-    if hasattr(model, "get_base_model"):
-        return model.get_base_model()
+    """Unwrap DDP/module and PEFT wrappers so class-level converters on the base model are found."""
+    seen: set[int] = set()
+    while id(model) not in seen:
+        seen.add(id(model))
+        nxt = _step_unwrap_model(model)
+        if nxt is None:
+            break
+        model = nxt
     return model
 
 
@@ -348,16 +367,17 @@ def maybe_convert_fqn_to_index_mapping(
     if converter is None:
         return fqn_to_index_mapping
 
+    base_model = _unwrap_model_for_fqn_mapping(model)
     original_size = len(fqn_to_index_mapping)
     try:
         params = inspect.signature(converter).parameters
         accepts_model = "model" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         accepts_model = False
-    converted = converter(fqn_to_index_mapping, model=model) if accepts_model else converter(fqn_to_index_mapping)
+    converted = converter(fqn_to_index_mapping, model=base_model) if accepts_model else converter(fqn_to_index_mapping)
     if len(converted) != original_size:
         logger.info_rank0(
-            f"Converted fqn_to_index_mapping for {type(model).__name__} ({original_size} -> {len(converted)} entries)."
+            f"Converted fqn_to_index_mapping for {type(base_model).__name__} ({original_size} -> {len(converted)} entries)."
         )
     return converted
 
@@ -379,10 +399,14 @@ def resolve_fqn_to_index_mapping_for_save(
     fqn_to_index_mapping: Optional[Dict[str, int]],
 ) -> Optional[Dict[str, int]]:
     """Resolve mapping for HF safetensor save: use cache from load, else convert now."""
-    if model is not None:
-        cached = getattr(model, "_veomni_prepared_fqn_to_index_mapping", None)
+    cur = model
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cached = getattr(cur, "_veomni_prepared_fqn_to_index_mapping", None)
         if cached is not None:
             return cached
+        cur = _step_unwrap_model(cur)
     return maybe_convert_fqn_to_index_mapping(fqn_to_index_mapping, model)
 
 

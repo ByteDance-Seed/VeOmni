@@ -591,9 +591,9 @@ _MODEL_CASES = (
         eager_ops=(
             ("thinker.veomni_ce", "cross_entropy_loss"),
             ("thinker.veomni_lb", "load_balancing_loss"),
-            ("thinker.model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
+            ("thinker.model.language_model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
         ),
-        isolation_op_path="thinker.model.layers.0.mlp.experts.veomni_moe",
+        isolation_op_path="thinker.model.language_model.layers.0.mlp.experts.veomni_moe",
         config_factory=_tiny_qwen3_omni_moe_config,
         architectures=("Qwen3OmniMoeForConditionalGeneration",),
         has_registered_config=True,
@@ -604,9 +604,9 @@ _MODEL_CASES = (
         eager_ops=(
             ("veomni_ce", "cross_entropy_loss"),
             ("veomni_lb", "load_balancing_loss"),
-            ("model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
+            ("model.language_model.layers.0.mlp.experts.veomni_moe", "moe_experts"),
         ),
-        isolation_op_path="model.layers.0.mlp.experts.veomni_moe",
+        isolation_op_path="model.language_model.layers.0.mlp.experts.veomni_moe",
         config_factory=_tiny_qwen3_omni_moe_thinker_config,
         architectures=("Qwen3OmniMoeThinkerForConditionalGeneration",),
     ),

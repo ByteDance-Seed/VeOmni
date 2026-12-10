@@ -112,7 +112,10 @@ class TrainingMixin(TrainingModuleMixin):
             items = real_items
         self._audio_items = items
         if not items:
-            return {}
+            # PyTorch FSDP2's ``_root_pre_forward`` calls ``_to_kwargs(args, kwargs, ...)``
+            # on CUDA and indexes ``args_tuple[0]``, which raises ``IndexError`` when both
+            # ``args`` and ``kwargs`` are empty. Pass a non-empty sentinel for the no-op forward.
+            return {"input_features": None}
         feature_lens = torch.tensor(
             [int(item.meta[_OMNI_MEL_LEN]) for item in items],
             dtype=torch.long,

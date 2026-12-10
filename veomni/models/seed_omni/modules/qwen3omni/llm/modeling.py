@@ -920,8 +920,10 @@ def _create_qwen3omni_llm_checkpoint_tensor_converter(model: "Qwen3OmniLlm"):
     """Per-expert -> fused experts converter for the omni backbone.
 
     An upstream checkpoint stores experts per expert
-    (``thinker.model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight``); the
-    v5 modeling holds one stacked ``experts.gate_up_proj`` / ``experts.down_proj``.
+    (``thinker.model.language_model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight``,
+    or ``thinker.model.layers.N...`` before transformers 5.23.0 inserted the
+    ``*ThinkerModel`` hop); the v5 modeling holds one stacked
+    ``experts.gate_up_proj`` / ``experts.down_proj``.
     HF ``from_pretrained`` fuses natively, but the VeOmni meta-init / FSDP loader
     needs the converter explicitly — without it those keys match no parameter and
     the experts keep their fused-shape *initialisation*, so a direct upstream-root
