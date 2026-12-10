@@ -28,7 +28,9 @@ docker pull --platform=amd64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1
 
 ## Step 2: Build the Custom Image
 
-Build the GDN-ready VeOmni Atlas A2 training products image using
+Run the build commands from the VeOmni repository root.
+
+Build the VeOmni Atlas A2 training products image using
 `Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86` for x86 or
 `Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm` for ARM64. These Dockerfiles include
 `torch-npu==2.10.0.post2`, `triton-ascend`, and `fla_npu`.
@@ -36,7 +38,7 @@ Build the GDN-ready VeOmni Atlas A2 training products image using
 The existing `Dockerfile.ascend_9.0.0_a2.x86` and `Dockerfile.ascend_9.0.0_a2.arm` remain available for
 general-purpose images.
 
-**Note:** Proxy settings are optional and only needed if your server requires proxy access to the internet. Remove the proxy arguments if not needed.
+**Note:** The optional `--build-arg http_proxy` and `--build-arg https_proxy` flags use the values exported in your shell.
 
 The x86 Dockerfile also accepts `APT_SOURCE` and `PIP_INDEX` build arguments. The ARM64 Dockerfile accepts `PIP_INDEX`.
 
@@ -45,8 +47,8 @@ The x86 Dockerfile also accepts `APT_SOURCE` and `PIP_INDEX` build arguments. Th
 ```bash
 # Optional proxy settings (remove if not needed)
 docker build \
-  --build-arg http_proxy=http://<user>:<pass>@<host>:<port> \
-  --build-arg https_proxy=http://<user>:<pass>@<host>:<port> \
+  --build-arg http_proxy \
+  --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a2-env:v1 \
   -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86 \
@@ -58,8 +60,8 @@ docker build \
 ```bash
 # Optional proxy settings (remove if not needed)
 docker build \
-  --build-arg http_proxy=http://<user>:<pass>@<host>:<port> \
-  --build-arg https_proxy=http://<user>:<pass>@<host>:<port> \
+  --build-arg http_proxy \
+  --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a2-env:v1 \
   -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm \
@@ -89,20 +91,20 @@ The built image includes:
 - Ubuntu 22.04 with Python 3.12
 - Ascend CANN 9.1.0 runtime
 - VeOmni framework with NPU support
-- torch-npu 2.10.0.post2, triton-ascend, and fla_npu for GDN
+- torch-npu 2.10.0.post2, triton-ascend, and the legacy fla_npu build
 - TorchCodec for efficient video processing
 - All necessary development tools and dependencies
 
 ## Step 3: Run the Container
 
 ### Basic Container Start
-Start the container with Ascend device access. The example below uses a wildcard to include all Ascend cards, but you can also specify individual devices if needed:
+This example exposes one NPU. Add a separate `--device` argument for each additional card.
 
 ```bash
 docker run --runtime=runc -it \
   --ulimit nproc=65535 \
   --ulimit nofile=65535 \
-  --device=/dev/davinci* \
+  --device=/dev/davinci0 \
   --device=/dev/davinci_manager \
   --device=/dev/devmm_svm \
   --device=/dev/hisi_hdc \
@@ -117,15 +119,7 @@ docker run --runtime=runc -it \
 ### Advanced Configuration Options
 You can enhance the basic command with the following optional configurations:
 
-1. **Add more Ascend devices** by either listing them individually or using a wildcard to include all cards matching the naming pattern:
-   ```bash
-   # Option 1: List individual devices
-   --device=/dev/davinci1 \
-   --device=/dev/davinci2 \
-
-   # Option 2: Use wildcard to include all davinci devices
-   --device=/dev/davinci* \
-   ```
+1. **Add more Ascend devices** by listing them individually. For example, add `--device=/dev/davinci1` for a second card.
 
 2. **Increase shared memory** (recommended for larger models):
    ```bash
@@ -157,7 +151,7 @@ Here's an example combining all these options:
 docker run --runtime=runc -it \
   --ulimit nproc=65535 \
   --ulimit nofile=65535 \
-  --device=/dev/davinci* \
+  --device=/dev/davinci0 \
   --device=/dev/davinci_manager \
   --device=/dev/devmm_svm \
   --device=/dev/hisi_hdc \
@@ -167,12 +161,17 @@ docker run --runtime=runc -it \
   -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro \
   -v /path/to/your/checkpoints:/app/ckpt/:ro \
   -v /path/to/your/dataset:/app/dataset/:ro \
+  -v /path/to/your/outputs:/app/outputs \
   --name ascend-a2-container \
   ascend-a2-env:v1 \
   /bin/bash
 ```
 
 ## Step 4: Run Training Inside the Container
+
+The examples use the mounts in the advanced command. Keep the input checkpoints
+and data read-only and mount a writable host directory at `/app/outputs`.
+Use paths inside the container for the images referenced in the dataset.
 
 ### Environment Activation (x86 Architecture Only)
 
@@ -191,9 +190,11 @@ After starting the container with appropriate mounts (and activating the environ
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml \
     --model.model_path /app/ckpt/your-model-checkpoint \
     --data.train_path /app/dataset/your-dataset.json \
+    --data.dataloader.type native \
     --data.datasets_type iterable \
     --data.source_name sharegpt4v_sft \
     --data.max_seq_len 1024 \
+    --train.checkpoint.output_dir /app/outputs/qwen3-vl \
     --train.global_batch_size 8
 ```
 
@@ -201,24 +202,28 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml
 
 ### Qwen3.5 GDN Training Example
 
-The GDN-ready image includes `triton-ascend` and `fla_npu`. Select the NPU
-implementations explicitly when running Qwen3.5:
+The CANN 9.1.0 image above bundles an older `fla_npu` build. Use the
+`triton` backend for `causal_conv1d` and `chunk_gated_delta_rule` in this example.
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
     --model.model_path /app/ckpt/Qwen3.5-9B \
-    --data.train_path ./configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml \
+    --data.train_path /app/dataset/your-dataset.json \
+    --data.dataloader.type native \
+    --data.datasets_type iterable \
+    --data.source_name sharegpt4v_sft \
     --model.ops_implementation.rms_norm_gated_implementation torch_npu \
     --model.ops_implementation.causal_conv1d_implementation triton \
-    --model.ops_implementation.chunk_gated_delta_rule_implementation fla_npu \
+    --model.ops_implementation.chunk_gated_delta_rule_implementation triton \
+    --train.checkpoint.output_dir /app/outputs/qwen3-5 \
     --train.max_steps 20
 ```
 
-See the [Qwen3.5 training guide](../../examples/qwen3_5.md#start-training-on-npu)
+See the [Qwen3.5 training guide](../../../examples/qwen3_5.md#start-training-on-npu)
 for backend details and the Qwen3.5 MoE example.
 
 ## Step 5: Stop and Remove the Container
-When you're done, stop and remove the container:
+Before removing the container, verify that the checkpoints you need are on the host. Run these commands on the host:
 
 ```bash
 docker stop ascend-a2-container && docker rm ascend-a2-container
@@ -236,7 +241,7 @@ docker stop ascend-a2-container && docker rm ascend-a2-container
 | Installation Command | `uv sync --system-certs --python 3.12 --locked --extra npu` | `pip install -e .[npu_aarch64]` |
 
 ### Device Access
-The container requires access to all Ascend devices for proper functionality. The `--device` flags in the run command grant access to these devices.
+Expose only the NPUs allocated to your job, along with the management devices shown in the launch command.
 
 ### Mounts
 - **Driver directories**: Required for Ascend runtime functionality
@@ -285,7 +290,4 @@ Update the proxy settings in both the build and run commands to match your envir
 - Verify the virtual environment directory exists at `/app/.venv/`
 
 ## Support
-For additional help, please refer to:
-- VeOmni documentation
-- Ascend CANN documentation
-- Docker documentation for container management
+See the [Ascend FAQ](../FAQ.md) for device visibility, multi-node training and operator configuration.

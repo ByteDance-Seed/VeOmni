@@ -3,8 +3,8 @@
 ## Required Environment
 
 Use a CANN installation compatible with the selected hardware and
-`torch-npu==2.10.0`. VeOmni provides repository images for CANN 8.3.RC2 and
-9.0.0; see the [NPU version compatibility table](../../hardware_support/get_started_npu.md#version-compatibility).
+`torch-npu==2.10.0`. For prebuilt images, see the
+[Ascend Docker overview](../../hardware_support/ascend_npu/AscendDockerUsage/overview.md).
 
 ## Prepare CANN
 
@@ -24,8 +24,8 @@ Choose one of the following methods to use CANN:
 git clone https://github.com/ByteDance-Seed/VeOmni.git
 cd VeOmni
 
-# use the frozen uv env
-uv sync --frozen  --extra npu_aarch64
+# use the locked uv env
+uv sync --locked --extra npu_aarch64
 source .venv/bin/activate
 ```
 
@@ -46,34 +46,21 @@ source .venv/bin/activate
 git clone https://github.com/ByteDance-Seed/VeOmni.git
 cd VeOmni
 
-pip install -e .[npu_aarch64]
-pip install transformers==5.16.1
-pip install datasets==2.21.0
+pip install -e ".[npu_aarch64]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0"
 ```
 
 ### Set up CANN environment before installing torchcodec
-Make sure CANN_path is set to your CANN installation directory, e.g., export CANN_path=/usr/local/Ascend
+Set `CANN_path` to your CANN installation directory.
+
 ```bash
-source $CANN_path/ascend-toolkit/set_env.sh
+export CANN_path=/usr/local/Ascend
+source "$CANN_path/ascend-toolkit/set_env.sh"
 ```
-
-To enable the NPU chunked cross-entropy loss, set
-`model.ops_implementation.cross_entropy_loss_implementation: chunk_loss` in your training YAML
-(replaces the legacy `VEOMNI_ENABLE_CHUNK_LOSS` environment variable).
-
-> **Note:** The NPU chunked cross-entropy backs both `ForCausalLM` and
-> `ForConditionalGeneration` (VLMs) — chunk_loss now does the SP reduction
-> itself, so VLMs with Ulysses SP enabled get the correct loss. Only
-> `ForSequenceClassification` stays on the eager wrapper: chunk_loss
-> hard-codes the causal `labels[..., 1:]` shift, which is incompatible
-> with the token-level (no-shift) labels that
-> `ForSequenceClassificationLoss` expects. A `warning_rank0` is logged at
-> install time; expect eager-level numbers for sequence-classification
-> losses during profiling.
 
 ### Video/Audio Processing Dependencies (Optional)
 
-For video/audio processing capabilities, you need to install torchcodec separately. Follow these steps:
+The build script uses `pip`. If you created the environment with `uv`, run
+`uv pip install pip` in the active VeOmni environment before building TorchCodec.
 
 ```bash
 # Clone the torchcodec repository

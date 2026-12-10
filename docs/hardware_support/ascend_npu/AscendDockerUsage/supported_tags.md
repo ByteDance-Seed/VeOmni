@@ -1,18 +1,14 @@
 # Ascend Docker Supported Tags
 
-A full list of tags published at
-[quay.io/ascend/veomni](https://quay.io/repository/ascend/veomni?tab=tags).
+Check [quay.io/ascend/veomni](https://quay.io/repository/ascend/veomni?tab=tags)
+for the current list of published images. The tables below include historical
+releases.
 
 ## Tag Naming Schemes
 
-Two tag schemes coexist on quay.io:
-
-- **Product-based** (current): `<veomni_version>-cann<CANN>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni`
-- **Legacy**: `veomni-<cann>-<chip_series>-<os>-py<python>[-torch<torch>][-<suffix>]`
-
-> Product-based tags use dedicated CANN / torch-npu Dockerfiles that include the
-> triton-ascend and fla_npu GDN stack. General-purpose Dockerfiles remain
-> available for the legacy tags.
+- Release tags such as `veomni-9.2.1-910b-ubuntu22.04-py3.12-v0.1.15` and `veomni-9.2.1-a3-ubuntu22.04-py3.12-v0.1.14` include the base image tag and VeOmni release.
+- Product-based tags use `<veomni_version>-cann<CANN>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni`.
+- Older tags use `veomni-<cann>-<chip_series>-<os>-py<python>[-torch<torch>][-<suffix>]`.
 
 ## CANN 9.2.1
 

@@ -35,61 +35,12 @@ Versions of transformers, triton, flash-attn, and related Ascend toolkits can si
 
 Ensure complete alignment of training and distributed configuration parameters between GPU and NPU training scripts.
 
-### Unensured Deterministic Computation
+### Reproducibility
 
-#### Enable Deterministic Computation
-
-Enable deterministic computation on NPUs to ensure consistent tensor outputs for the same input across multiple runs.
-
-##### Common Ways to Enable Deterministic Computation in VeOmni
-
-1. Install the mindstudio-probe tool library:
-
-```bash
-pip install mindstudio-probe
-```
-
-2. Add the following code to the main program:
-
-```python
-from msprobe.pytorch import seed_all
-seed_all(mode=True)
-```
-
-Or use this custom implementation:
-
-```python
-# def main():
-#     pass
-
-def seed_all(seed=42, mode=True, is_gpu=False):
-    print("======================seed_all=============================")
-    import random
-    import numpy as np
-    import torch
-    random.seed(seed)
-    os.environ['PYTHONHASHSEED'] = str(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.use_deterministic_algorithms(mode)
-    if is_gpu:
-        torch.cuda.manual_seed_all(seed)
-        torch.cuda.manual_seed(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.enable = False
-        torch.backends.cudnn.benchmark = False
-    else:
-        import torch_npu
-        torch_npu.npu.manual_seed_all(seed)
-        torch_npu.npu.manual_seed(seed)
-
-if __name__ == "__main__":
-    import os
-    seed_all(mode=os.environ.get('DETERM_COMP', "true") == "true")
-    main()
-```
-
-3. **Fixed Data Order**: Ensure DataLoader has `shuffle=False` (`data.dataloader.shuffle: false` in VeOmni configs) and `num_workers=0` (or fix worker initialization seeds) to guarantee identical batch data reading on both NPU and GPU.
+1. **Fixed Seed**: Use the same `train.seed`, checkpoint and batch on both devices.
+2. **Deterministic Computation**: Set `train.enable_full_determinism: true`.
+   See [Reproducibility](../../usage/arguments.md#reproducibility) for strict mode and limitations.
+3. **Fixed Data Order**: Ensure DataLoader has `shuffle=False` (`data.dataloader.shuffle: false` in VeOmni configs) and `num_workers=0` (or fix worker initialization seeds) and compare the batches read on NPU and GPU.
 
 4. **Fixed Random Noise**: For generative models, ensure Noise Tensors generated on NPU and GPU are identical (you can generate and save them on GPU first as .pt files, then load them directly on NPU).
 
@@ -100,7 +51,7 @@ if __name__ == "__main__":
 Compare the Loss curves between NPU and GPU.
 
 **Judgment Criteria**:
-- If the Loss difference is within an acceptable range (e.g., <1%), precision is basically up to standard.
+- If the Loss difference is within the tolerance for your model, precision is basically up to standard.
 - If the Loss difference is large, fails to meet precision metrics, or NaN appears, proceed to the following troubleshooting steps.
 
 ### Middle Layer Tensor Dump (Binary Search Method)
@@ -129,79 +80,12 @@ After identifying the problematic operator, conduct isolated testing.
 
 ## Tool for Locating Precision Issues - MindStudio
 
-Use the `mindstudio-probe` tool for precision data collection. This document provides examples; for details, please refer to the [Ascend Tool Official Documentation](https://gitcode.com/Ascend/msprobe/).
+Use [MindStudio msProbe](https://github.com/Ascend/msprobe/blob/master/docs/en/quick_start/pytorch_quick_start.md)
+to collect statistics for the same inputs, step and rank on NPU and GPU.
+Follow the PyTorch quick start for the debugger configuration and comparison
+command matching the installed version.
 
-### Localization Process
-
-#### Confirm Problem Reproduction
-
-Before using tools for analysis and localization, ensure the problem is reproducible. Fix randomness and repeat training to fix the phenomenon as much as possible, ensuring it's an operator-induced problem.
-
-#### Install the Tool
-
-```bash
-pip install mindstudio-probe
-```
-
-#### Edit Debugger Configuration File
-
-For most cases, using "statistics" as the task is sufficient:
-
-```json
-{
-    "task": "statistics",
-    "dump_path": "/data_dump",
-    "rank": [],
-    "step": [],
-    "level": "L1",
-    "async_dump": false,
-
-    "statistics": {
-        "scope": [],
-        "list": [],
-        "data_mode": ["all"],
-        "summary_mode": "statistics"
-    }
-}
-```
-
-#### Add Debugger Code
-
-```python
-from mindstudio_probe import Debugger
-debugger = Debugger(config_path="path/to/config.json")
-
-# Simulated training code
-for step, (inputs, labels) in enumerate(train_loader):
-    outputs = model(inputs)
-    loss = criterion(outputs, labels)
-    debugger.step(step)
-```
-
-#### Collect Data
-
-Run the training script until the specified step is completed to obtain the input/output states of each API. Repeat the same operation on GPU to get data from both NPU and GPU.
-
-#### Precision Data Comparison
-
-Configure compare.json:
-
-```json
-{
-  "npu_path": "./npu_data_dump/step0/rank0/dump.json",
-  "bench_path": "./gpu_data_dump/step0/rank0/dump.json",
-  "stack_path": "./npu_data_dump/step0/rank0/stack.json",
-  "is_print_compare_log": true
-}
-```
-
-Perform precision comparison:
-
-```bash
-msprobe -f pytorch compare -i ./compare.json -o ./output -s
-```
-
-#### Locate Error Root Cause
+### Locate Error Root Cause
 
 - **Small Comparison Result Error**: Troubleshoot pre-processing and post-processing procedures to determine if it's an accumulated error issue.
 - **Large Comparison Result Error**: Find the first operator that doesn't meet precision standards and analyze the error root cause. If it's confirmed to be an operator implementation issue, contact technical engineers for further support.

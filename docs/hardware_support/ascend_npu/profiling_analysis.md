@@ -1,10 +1,8 @@
-# Model Optimization - Profiling Collection, Analysis and Optimization Ideas
-
-Performance optimization is a critical step when training models on Ascend NPUs. Performance analysis (Profiling) can effectively identify performance bottlenecks and optimize model training efficiency. This guide will detail how to collect and analyze profiling data, including relevant configurations, tool usage, and typical performance problem analysis methods.
+# Profiling with MindStudio Insight
 
 ## Profiling Collection Configuration and Description
 
-VeOmni's profiling configuration is located under the `train.profile.*` namespace, defined by the `ProfileConfig` class in `veomni/arguments/arguments_types.py` .
+VeOmni's profiling configuration is located under the `train.profile.*` namespace, defined by the `ProfileConfig` class in [`veomni/arguments/arguments_types.py`](../../../veomni/arguments/arguments_types.py).
 
 ### Configuration Item Description
 
@@ -26,7 +24,6 @@ The following configuration items will impact training performance and need to b
 
 - **record_shapes**: Recording tensor shapes increases profiling overhead
 - **profile_memory**: Enabling memory profiling adds additional overhead
-- **CUDA memory snapshots**: The `.pkl` snapshot retains allocation and free events, plus stack traces for allocations that are still live. It omits per-event stack traces to avoid profiler failures during activation checkpoint recomputation.
 - **with_stack**: Recording stack traces significantly increases profiling overhead
 - **rank0_only**: When set to False, all ranks will be profiled, generating a large number of files and consuming significant disk space and time
 
@@ -44,9 +41,13 @@ train:
         trace_dir: ./profiling
 ```
 
+The example records step 5. Run through step 6 to finish the trace.
+Set `rank0_only: false` to compare ranks over the same steps.
+
 ## Profiling Analysis Tool - MindStudio Insight
 
-After configuring the collection script, start the training script to begin performance data collection. Results are output to the specified folder. MindStudio is typically used for visual analysis of profiling data.
+Find the trace directory in the `Profiling result saved at` log entry.
+Open `ASCEND_PROFILER_OUTPUT/trace_view.json` in MindStudio Insight.
 
 Use MindStudio Insight's visualization tools for performance analysis, viewing operator execution time, communication time, memory usage, etc. For details, refer to the [Ascend Tool Official Documentation](https://www.hiascend.com/document/detail/zh/mindstudio/2600/GUI_baseddevelopmenttool/MindStudioInsight/docs/zh/user_guide/overview.md).
 

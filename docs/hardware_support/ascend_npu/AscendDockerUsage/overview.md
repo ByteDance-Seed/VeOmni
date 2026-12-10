@@ -1,5 +1,14 @@
 # Ascend Docker Overview
 
+```{toctree}
+:maxdepth: 1
+
+Supported tags <supported_tags.md>
+Atlas A2 <build_a2_docker.md>
+Atlas A3 <build_a3_docker.md>
+Ascend 950PR/950DT (A5) <build_a5_docker.md>
+```
+
 ## Quick Reference
 
 - VeOmni is maintained by [ByteDance Seed](https://github.com/ByteDance-Seed/VeOmni).
@@ -21,7 +30,7 @@ The VeOmni Ascend images build on Huawei's [CANN (Compute Architecture for Neura
 
 ### Tag Naming Rules
 
-All image tags follow this pattern:
+The product-based tags in the examples below follow this pattern:
 
 ```
 <veomni_version>-cann<CANN>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni
@@ -37,7 +46,7 @@ All image tags follow this pattern:
 | `python` | `py3.12` | Python version |
 | `veomni` | `-veomni` | Marks the image as built by VeOmni |
 
-> Note: Tags are mutable — rebuilding on the same release tag overwrites the image of the same name.
+> Check [Quay](https://quay.io/repository/ascend/veomni?tab=tags) for available tags. Pin an image digest for reproducible builds.
 
 ### Image List
 
@@ -47,14 +56,14 @@ All image tags follow this pattern:
 | Atlas A3 training products | arm64 | `v0.1.12-cann9.2.1-torch_npu2.10.0.post7-a3-ubuntu22.04-py3.12-veomni` | [Atlas A3 training products](https://github.com/ByteDance-Seed/VeOmni/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a3) |
 | Ascend 950PR&950DT products | arm64 | `v0.1.12-cann9.2.1-torch_npu2.10.0.post7-a5-ubuntu22.04-py3.12-veomni` | [Ascend 950PR&950DT products](https://github.com/ByteDance-Seed/VeOmni/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a5) |
 
-For the complete list of published image tags, see [Ascend Docker Supported Tags](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/supported_tags.md).
+For other tag formats and release examples, see [Ascend Docker Supported Tags](supported_tags.md).
 
 Notes:
 
 - **Atlas A2 training products** ships two Dockerfiles (x86 and arm64); CI merges them into a single multi-arch image sharing one tag.
 - **Atlas A3 training products** is arm64 only.
 - **Ascend 950PR&950DT products** is arm64 only, using CANN 9.2.1.
-- The historical `8.3.rc2` Dockerfiles (`Dockerfile.ascend_8.3.rc2_a2.x86/.arm/a3`) remain in the repo but are no longer published.
+- See [supported tags](supported_tags.md) for historical CANN releases.
 
 ---
 
@@ -79,7 +88,7 @@ docker pull quay.io/ascend/veomni:v0.1.12-cann9.2.1-torch_npu2.10.0.post7-a3-ubu
 docker pull quay.io/ascend/veomni:v0.1.12-cann9.2.1-torch_npu2.10.0.post7-a5-ubuntu22.04-py3.12-veomni
 ```
 
-The following command starts the A2 image with one NPU device. For A3, replace the image tag with the A3 tag you pulled above. For A5, use the launch command in the [A5 build guide](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a5_docker.md), keeping its device mappings and replacing `ascend-a5-env:v1` with the full image reference from the A5 `docker pull` command above.
+The following command starts the A2 image with one NPU device. For A3, replace the image tag with the A3 tag you pulled above. For A5, use the launch command in the [A5 build guide](build_a5_docker.md), keeping its device mappings and replacing `ascend-a5-env:v1` with the full image reference from the A5 `docker pull` command above.
 
 To expose more NPUs, add a separate device argument for each one, for example `--device=/dev/davinci1` for a second device.
 
@@ -99,21 +108,13 @@ docker run --runtime=runc -it \
   /bin/bash
 ```
 
-For complete, advanced mount and training configuration (checkpoint / dataset mounts, training command examples) per platform, see:
-
-- [build_a2_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a2_docker.md) — Atlas A2 training products build and usage
-- [build_a3_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a3_docker.md) — Atlas A3 training products build and usage
-- [build_a5_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a5_docker.md) — Ascend 950PR&950DT products build and usage
-
----
-
 ## How to Build Locally
 
 Starting from a CANN base image, build locally with the in-repo Dockerfiles. For build commands, proxy configuration, and per-platform details, see:
 
-- [build_a2_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a2_docker.md) (x86 uses uv, arm uses pip — two environments)
-- [build_a3_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a3_docker.md)
-- [build_a5_docker.md](https://github.com/ByteDance-Seed/VeOmni/blob/main/docs/hardware_support/AscendDockerUsage/build_a5_docker.md)
+- [Atlas A2](build_a2_docker.md) (CANN 9.1.0, x86 and ARM64)
+- [Atlas A3](build_a3_docker.md)
+- [Ascend 950PR/950DT (A5)](build_a5_docker.md)
 
 ---
 
@@ -124,10 +125,7 @@ Use the VeOmni image as the base image and add your own software:
 ```dockerfile
 FROM quay.io/ascend/veomni:v0.1.12-cann9.2.1-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12-veomni
 
-RUN apt update -y && \
-    apt install gcc ...
-
-...
+RUN apt-get update && apt-get install -y --no-install-recommends gcc
 ```
 
 ---

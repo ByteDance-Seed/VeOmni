@@ -40,17 +40,6 @@ usage/hdfs_fuse_patch.md
 :caption: Hardware Support
 
 hardware_support/ascend_npu.md
-hardware_support/get_started_npu.md
-hardware_support/typical_usage.md
-hardware_support/npu_variables.md
-hardware_support/precision_analysis.md
-hardware_support/profiling_analysis.md
-hardware_support/AscendDockerUsage/build_a2_docker.md
-hardware_support/AscendDockerUsage/build_a3_docker.md
-hardware_support/AscendDockerUsage/build_a5_docker.md
-hardware_support/AscendDockerUsage/overview.md
-hardware_support/AscendDockerUsage/supported_tags.md
-hardware_support/FAQ.md
 hardware_support/rocm.md
 hardware_support/mlu.md
 hardware_support/xpu.md

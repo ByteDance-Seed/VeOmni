@@ -4,44 +4,33 @@ This document addresses frequently asked questions and common issues encountered
 
 ## Q: How to resolve memory fragmentation issues on NPU?
 
-### A: Set the multi-stream memory reuse environment variable
+### A: Check the allocator and multi-stream settings
 
-```bash
-# Enable NPU multi-stream memory reuse
-export MULTI_STREAM_MEMORY_REUSE=2
-```
-
-This enables the NPU's multi-stream memory reuse feature, which reduces memory fragmentation and improves utilization. Recommended value: 2.
-
-> **Note**: This environment variable is already set by default in `train.sh`
+Check the [Ascend environment variables](npu_variables.md) before overriding
+`PYTORCH_NPU_ALLOC_CONF` or `MULTI_STREAM_MEMORY_REUSE`. The NPU launch
+script already sets both when they are unset.
 
 ## Q: How to configure multi-node training?
 
-### A: Modify environment variables in train.sh
+### A: Export the launch parameters before running `train.sh`
 
-Below is a **2-node example** (adjust according to your cluster size):
+Below is a **2-node example**. Set `NODE_RANK=1` on the second node and
+use the same reachable address and port on both nodes.
 
 ```bash
-# Number of nodes (2 nodes in this example)
-NNODES=${NNODES:=2}
-# Current node rank (0 to 1 for 2 nodes - must be different for each machine)
-NODE_RANK=${NODE_RANK:=0}
-# Master node address (IP address - must be the same across all machines)
-MASTER_ADDR=${MASTER_ADDR:=192.168.1.100}
-# Master node port (default works for most cases)
-MASTER_PORT=${MASTER_PORT:=12345}
-# Number of NPUs per node (Atlas A2 training products: max 8, Atlas A3 training products: max 16)
-NPROC_PER_NODE=${NPROC_PER_NODE:=8}
+export NNODES=2
+export NODE_RANK=0
+export MASTER_ADDR=192.168.1.100
+export MASTER_PORT=12345
+export NPROC_PER_NODE=8
 ```
-
-> **Configuration Location**: These parameters are defined near the top of `train.sh`.
 
 **Parameter Explanations**:
 - `NNODES`: Total number of nodes in your cluster
 - `NODE_RANK`: Unique identifier for each node (0 to NNODES-1)
 - `MASTER_ADDR`: IP address of the master node (same for all machines)
 - `MASTER_PORT`: Communication port (default: 12345)
-- `NPROC_PER_NODE`: NPUs per node (Atlas A2 training products: max 8, Atlas A3 training products: max 16)
+- `NPROC_PER_NODE`: Number of processes per node, one per allocated NPU
 
 **Important Notes**:
 - All nodes must communicate via `MASTER_ADDR:MASTER_PORT`
@@ -64,7 +53,7 @@ model:
     moe_implementation: "fused_npu"
 ```
 
-> **Configuration Location**: See the [operator implementation arguments](../usage/arguments.md#opsimplementationconfig).
+> **Configuration Location**: See the [operator implementation arguments](../../usage/ops.md).
 
 **NPU Optimized Operators**:
 General operator settings left unset resolve to NPU-compatible implementations on NPU:
@@ -76,9 +65,8 @@ General operator settings left unset resolve to NPU-compatible implementations o
 **Note**: Only unset fields take the NPU default. Explicit values are preserved and rejected
 if unsupported, so remove or replace GPU-only values such as `liger_kernel` and `fused_triton`
 when reusing a GPU YAML. Attention continues to use
-the configured HuggingFace attention backend. Qwen3.5's `rms_norm_gated`, `causal_conv1d`,
-and `chunk_gated_delta_rule` fields are model-specific and must be set to their Ascend values
-(`torch_npu`, `triton`, or `fla_npu`) explicitly.
+the configured HuggingFace attention backend. For Qwen3.5, follow the
+[GatedDeltaNet NPU instructions](../../examples/qwen3_5.md#start-training-on-npu).
 
 ## Q: How to resolve "'global batch size' should be a multiple of 8/16/32" error?
 
@@ -92,7 +80,7 @@ global_batch_size = micro_batch_size × data_parallel_size × gradient_accumulat
 
 **Important Notes**:
 - If `global_batch_size` is not set, the system automatically calculates it as `micro_batch_size × dp_size`
-- Ensure `global_batch_size` can be divided by all parallel dimensions
+- Ensure `global_batch_size` is divisible by `micro_batch_size × data_parallel_size`.
 
 ## Q: How to set NPU device visibility?
 
@@ -103,15 +91,8 @@ global_batch_size = micro_batch_size × data_parallel_size × gradient_accumulat
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 ```
 
-**Automatic Detection**:
-If not set, the system automatically detects all available NPU devices:
-
-```bash
-# Automatically detect number of available NPUs
-NPROC_PER_NODE=$(ls -l /dev/davinci* | grep -v "davinci_manager" | wc -l)
-```
-
-**Note**: Similar to CUDA's `CUDA_VISIBLE_DEVICES`, this controls which NPU devices are visible to processes.
+Unless you set `NPROC_PER_NODE`, `train.sh` counts the IDs in
+`ASCEND_RT_VISIBLE_DEVICES` or detects the available devices if it is unset.
 
 ## Q: How to resolve Transformers version incompatibility issues?
 
@@ -122,14 +103,8 @@ Ensure you're using a compatible Transformers version:
 ```bash
 # Check current Transformers version
 python -c "import transformers; print(transformers.__version__)"
-
-# Install using uv
-uv sync --locked --extra npu --group dev
-
-# Or install using pip
-pip install transformers==5.16.1
 ```
 
-**Version Recommendations**:
-- VeOmni pins Transformers `5.16.1` (see `pyproject.toml`). Other v5 minor
-  versions may work but are not exercised in CI.
+Follow the [x86](../../get_started/installation/install_ascend_x86.md) or
+[ARM](../../get_started/installation/install_ascend_arm.md) instructions
+to reinstall the dependencies for your checkout.

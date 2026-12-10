@@ -4,8 +4,8 @@ This document provides a complete step-by-step guide for training the Qwen3-VL 8
 
 ## Prerequisites
 
-- Ascend NPU environment with CANN 9.0.0 installed
-- VeOmni framework installed (see [Installation](get_started_npu.md#installation) section)
+- Ascend NPU environment with a compatible CANN installation
+- VeOmni framework installed (see [Installation](../ascend_npu.md#installation) section)
 - Sufficient storage space for dataset and model weights
 
 ## Step 1: Download Dataset
@@ -48,44 +48,17 @@ Download the Qwen3-VL-8B-Instruct model weights:
 ```bash
 python3 scripts/download_hf_model.py \
     --repo_id Qwen/Qwen3-VL-8B-Instruct \
-    --local_dir ./Qwen3-VL-8B-Instruct
+    --local_dir .
 ```
 
 ## Step 4: Configure Training
 
 VeOmni uses YAML configuration files for training. You can directly modify the configuration file at `configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml` to adjust parameters like batch size, learning rate, and other hyperparameters according to your needs.
 
-### NPU-Friendly Operator Configurations
-
-**Important**: The default configuration files are optimized for GPU environments. When running on Ascend NPUs, we recommend adding the following **minimal NPU-friendly operator configurations** to your model's YAML file. These settings optimize operator implementations specifically for NPU hardware and are generally applicable to most models in the repository:
-
-```yaml
-model:
-  ops_implementation:
-    attn_implementation: flash_attention_2
-    moe_implementation: fused_npu
-    cross_entropy_loss_implementation: chunk_loss
-    rms_norm_implementation: torch_npu
-    rotary_pos_emb_implementation: torch_npu
-    gated_mlp_implementation: eager           # no NPU backend available
-    load_balancing_loss_implementation: eager  # current NPU config normalization selects eager
-    # Qwen3.5 GatedDeltaNet trio — for both dense and MoE Qwen3.5 models;
-    # select the NPU kernels explicitly; the default `fla` backend is GPU-only:
-    rms_norm_gated_implementation: torch_npu
-    causal_conv1d_implementation: triton
-    chunk_gated_delta_rule_implementation: triton
-```
-
-These configurations specify the optimal implementation for each operator type when running on NPUs:
-- Use NPU-optimized implementations where available (rms_norm_implementation: npu)
-- Fall back to compatible implementations for operations without NPU support (`eager`)
-- Configure specialized settings for model-specific components (Qwen3.5 GatedDeltaNet)
-
-The Qwen3.5 GatedDeltaNet NPU kernels require `triton-ascend`. Do not use
-`eager` for dynamic batching: its causal-convolution and gated-delta-rule
-fallbacks do not accept `cu_seqlens`.
-
-**Note**: Some models with structurally-incompatible kernels (e.g., Wan rope_apply, Qwen2-VL multimodal RoPE) already include these NPU-friendly configurations in their default YAML files.
+The dense Qwen3-VL configuration uses `flash_attention_2`. Leave the other
+operators unset to use the [NPU defaults](../ascend_npu.md#model--op-defaults-on-npu).
+If you are adapting a GPU configuration, remove explicit GPU-only overrides
+such as `liger_kernel`.
 
 ## Step 5: Start Training
 
@@ -108,7 +81,7 @@ VeOmni automatically saves checkpoints during training. You can configure the ch
 train:
   checkpoint:
     output_dir: ./checkpoints
-    save_steps: 1000
+    save_steps: 100
     save_epochs: 1
     save_hf_weights: true
 ```
@@ -117,6 +90,6 @@ Key checkpoint configuration parameters:
 - `output_dir`: Directory to save checkpoints
 - `save_steps`: Number of steps between checkpoint saves
 - `save_epochs`: Number of epochs between checkpoint saves
-- `save_hf_weights`: Whether to save Hugging Face model weights in addition to the VeOmni checkpoint format (only in the last checkpoint directory)
+- `save_hf_weights`: Whether to save Hugging Face model weights in addition to the VeOmni checkpoint format
 
-On-disk files under `output_dir`: [Checkpoint layout](../usage/checkpoint.md).
+On-disk files under `output_dir`: [Checkpoint layout](../../usage/checkpoint.md).

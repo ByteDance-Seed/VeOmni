@@ -19,17 +19,19 @@ docker pull --platform=arm64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2
 ```
 
 ## Step 2: Build the Custom Image
+
+Run the build commands from the VeOmni repository root.
 Build the GDN-ready VeOmni Ascend 950PR&950DT products image using the provided Dockerfile. It includes `torch-npu==2.10.0.post7`, `triton-ascend`, and `fla_npu`. This ARM64 image uses pip and system Python; no virtual environment activation is required.
 
-**Note:** Proxy settings are optional and only needed if your server requires proxy access to the internet. Remove the proxy arguments if not needed.
+**Note:** The optional `--build-arg http_proxy` and `--build-arg https_proxy` flags use the values exported in your shell.
 
 The GDN-ready Dockerfile also accepts `PIP_INDEX` and `APT_SOURCE` build arguments. `APT_SOURCE` must point to an Ubuntu Ports mirror.
 
 ```bash
 # Optional proxy settings (remove if not needed)
 docker build \
-  --build-arg http_proxy=http://<user>:<pass>@<host>:<port> \
-  --build-arg https_proxy=http://<user>:<pass>@<host>:<port> \
+  --build-arg http_proxy \
+  --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a5-env:v1 \
   -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a5 \
@@ -52,7 +54,7 @@ The built image includes:
 - PyTorch 2.10.0 and torch-npu 2.10.0.post7
 - Triton 3.6.0 and Triton Ascend 3.6.0 (base installed before the Ascend overlay)
 - Ascend 950PR&950DT products FLA wheel built with `FLA_NPU_SOC=ascend950` from revision `a7c608f2e3f828779ceeec1fcf155a6e37ede83c`
-- Transformers 5.16.1; PyArrow 21.0.0; pandas 2.3.2
+- Transformers 5.24.1; PyArrow 21.0.0; pandas 2.3.2
 - TorchCodec built from v0.10.0; uv 0.11.16 available for separate CI environments
 - TorchCodec for efficient video processing
 - All necessary development tools and dependencies
@@ -195,6 +197,7 @@ docker run --runtime=runc -it --net=host --ipc=host \
   -v /etc/hccn.conf:/etc/hccn.conf:ro \
   -v /path/to/your/checkpoints:/app/ckpt:ro \
   -v /path/to/your/dataset:/app/dataset:ro \
+  -v /path/to/your/outputs:/app/outputs \
   --name ascend-a5-container \
   ascend-a5-env:v1 /bin/bash
 ```
@@ -203,6 +206,10 @@ The basic and advanced commands are alternatives; do not create both using the
 same container name. The device and library paths follow the Ascend 950PR&950DT products host setup used by the experiment.
 
 ## Step 4: Run Training Inside the Container
+
+The examples use the mounts in the advanced command. Keep the input checkpoints
+and data read-only and mount a writable host directory at `/app/outputs`.
+Use paths inside the container for the images referenced in the dataset.
 
 Initialize CANN before running Python or training:
 
@@ -220,9 +227,11 @@ After starting the container with appropriate mounts, you can run training comma
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml \
     --model.model_path /app/ckpt/your-model-checkpoint \
     --data.train_path /app/dataset/your-dataset.json \
+    --data.dataloader.type native \
     --data.datasets_type iterable \
     --data.source_name sharegpt4v_sft \
     --data.max_seq_len 1024 \
+    --train.checkpoint.output_dir /app/outputs/qwen3-vl \
     --train.global_batch_size 8
 ```
 
@@ -236,18 +245,22 @@ implementations explicitly when running Qwen3.5:
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
     --model.model_path /app/ckpt/Qwen3.5-9B \
-    --data.train_path ./configs/multimodal/data/tulu_sharegpt4v_llavavideo.yaml \
+    --data.train_path /app/dataset/your-dataset.json \
+    --data.dataloader.type native \
+    --data.datasets_type iterable \
+    --data.source_name sharegpt4v_sft \
     --model.ops_implementation.rms_norm_gated_implementation torch_npu \
     --model.ops_implementation.causal_conv1d_implementation triton \
     --model.ops_implementation.chunk_gated_delta_rule_implementation fla_npu \
+    --train.checkpoint.output_dir /app/outputs/qwen3-5 \
     --train.max_steps 20
 ```
 
-See the [Qwen3.5 training guide](../../examples/qwen3_5.md#start-training-on-npu)
+See the [Qwen3.5 training guide](../../../examples/qwen3_5.md#start-training-on-npu)
 for backend details and the Qwen3.5 MoE example.
 
 ## Step 5: Stop and Remove the Container
-When you're done, stop and remove the container:
+Before removing the container, verify that the checkpoints you need are on the host. Run these commands on the host:
 
 ```bash
 docker stop ascend-a5-container && docker rm ascend-a5-container
@@ -256,7 +269,7 @@ docker stop ascend-a5-container && docker rm ascend-a5-container
 ## Important Notes
 
 ### Device Access
-The container requires access to all Ascend devices for proper functionality. The `--device` flags in the run command grant access to these devices.
+Expose only the NPUs allocated to your job, along with the management devices shown in the launch command.
 
 ### Mounts
 - **Driver directories**: Required for Ascend runtime functionality
@@ -293,7 +306,4 @@ The Dockerfile performs the following operations:
 - Review the full build log for specific error messages
 
 ## Support
-For additional help, please refer to:
-- VeOmni documentation
-- Ascend CANN documentation
-- Docker documentation for container management
+See the [Ascend FAQ](../FAQ.md) for device visibility, multi-node training and operator configuration.
