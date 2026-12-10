@@ -2765,7 +2765,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             logits = self.lm_head(hidden_states)
 
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
+        if output_router_logits:
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.num_experts,
@@ -2773,7 +2773,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
                 attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
-                loss += self.config.router_aux_loss_coef * aux_loss.to(loss.device)
+                loss = loss + self.config.router_aux_loss_coef * aux_loss.to(loss.device)
 
         return MoeCausalLMOutputWithLogProbs(
             loss=loss,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeConfig,
@@ -110,6 +111,7 @@ def test_qwen3_vl_moe_eager_matches_hf_image_and_text():
 def test_qwen3_vl_moe_eager_matches_hf_aux_loss():
     torch.manual_seed(0)
     config = _tiny_config()
+    config.text_config.output_router_logits = False
     hf = HFQwen3VLMoeForConditionalGeneration(config)
     ours = _build_ours(config)
     ours.load_state_dict(hf.state_dict())
@@ -124,6 +126,57 @@ def test_qwen3_vl_moe_eager_matches_hf_aux_loss():
     assert hf_out.aux_loss is not None
     torch.testing.assert_close(ours_out.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(ours_out.loss, hf_out.loss, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("with_labels", [True, False], ids=["with-labels", "without-labels"])
+@pytest.mark.parametrize(
+    "router_kwargs",
+    [pytest.param({}, id="omitted"), pytest.param({"output_router_logits": None}, id="explicit-none")],
+)
+def test_qwen3_vl_moe_aux_loss_defaults_to_text_config(with_labels, router_kwargs):
+    torch.manual_seed(0)
+    config = _tiny_config()
+    config.text_config.output_router_logits = True
+    config.text_config.num_hidden_layers = 1
+    hf = HFQwen3VLMoeForConditionalGeneration(config)
+    ours = _build_ours(config)
+    ours.load_state_dict(hf.state_dict())
+    pin_eager_attn_implementation(hf)
+    pin_eager_attn_implementation(ours)
+
+    # Seven tokens routed to two of four experts cannot give equal expert counts.
+    input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
+    labels = input_ids.clone() if with_labels else None
+    inputs = dict(input_ids=input_ids, labels=labels, use_cache=False)
+    with torch.no_grad():
+        hf_out = hf(**inputs, **router_kwargs)
+        disabled_out = ours(**inputs, output_router_logits=False)
+    ours_out = ours(**inputs, **router_kwargs)
+
+    assert disabled_out.router_logits is None
+    assert disabled_out.aux_loss is None
+    assert ours_out.router_logits is not None
+    assert ours_out.aux_loss is not None
+    torch.testing.assert_close(ours_out.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ours_out.router_logits, hf_out.router_logits, atol=1e-6, rtol=1e-6)
+
+    if with_labels:
+        torch.testing.assert_close(ours_out.loss, hf_out.loss, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            ours_out.loss,
+            disabled_out.loss + config.text_config.router_aux_loss_coef * ours_out.aux_loss,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+    else:
+        assert ours_out.loss is None
+        assert hf_out.loss is None
+        assert disabled_out.loss is None
+        ours_out.aux_loss.backward()
+        router_grad = ours.model.language_model.layers[0].mlp.gate.weight.grad
+        assert router_grad is not None
+        assert torch.isfinite(router_grad).all()
+        assert (router_grad != 0).any()
 
 
 def test_qwen3_vl_moe_npu_generated_attention_binds_ops_and_runs_eager_forward(monkeypatch):

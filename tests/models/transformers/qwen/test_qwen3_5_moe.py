@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -157,6 +158,71 @@ def test_qwen3_5_moe_eager_matches_hf_full_attention():
         fwd_kwargs={"cu_seq_lens_q": torch.tensor([0, 8], dtype=torch.int32)},
         logits_equal=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("config_flag", "enabled_flag", "disabled_flag"),
+    [
+        pytest.param(False, True, None, id="explicit-true"),
+        pytest.param(True, None, False, id="config-fallback"),
+    ],
+)
+@pytest.mark.parametrize("with_labels", [True, False], ids=["with-labels", "without-labels"])
+@torch.no_grad()
+def test_qwen3_5_moe_causal_aux_loss_matches_hf(config_flag, enabled_flag, disabled_flag, with_labels):
+    torch.manual_seed(0)
+    config = _tiny_text_config(layer_types=["full_attention"])
+    config.output_router_logits = config_flag
+    hf = HFQwen3_5MoeForCausalLM(config)
+    ours = _build_causal(config)
+    ours.load_state_dict(hf.state_dict())
+    pin_eager_attn_implementation(hf)
+    pin_eager_attn_implementation(ours)
+
+    input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
+    inputs = dict(input_ids=input_ids, labels=input_ids if with_labels else None, use_cache=False)
+    cu_seq_lens_q = torch.tensor([0, input_ids.numel()], dtype=torch.int32)
+    hf_disabled = hf(**inputs, output_router_logits=disabled_flag)
+    ours_disabled = ours(**inputs, output_router_logits=disabled_flag, cu_seq_lens_q=cu_seq_lens_q)
+    assert ours_disabled.router_logits is hf_disabled.router_logits is None
+    assert ours_disabled.aux_loss is hf_disabled.aux_loss is None
+    torch.testing.assert_close(ours_disabled.loss, hf_disabled.loss, atol=1e-6, rtol=1e-6)
+
+    hf_enabled = hf(**inputs, output_router_logits=enabled_flag)
+    ours_enabled = ours(**inputs, output_router_logits=enabled_flag, cu_seq_lens_q=cu_seq_lens_q)
+    assert ours_enabled.router_logits is not None
+    assert ours_enabled.aux_loss is not None
+    assert hf_enabled.aux_loss is not None
+    torch.testing.assert_close(ours_enabled.aux_loss, hf_enabled.aux_loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ours_enabled.router_logits, hf_enabled.router_logits, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ours_enabled.loss, hf_enabled.loss, atol=1e-6, rtol=1e-6)
+
+
+def test_qwen3_5_moe_causal_aux_loss_backpropagates_to_router(monkeypatch):
+    torch.manual_seed(0)
+    config = _tiny_text_config(layer_types=["full_attention"])
+    model = _build_causal(config)
+    # Keep the language-model loss differentiable and independent of the router.
+    base_loss = torch.tensor(1.0, requires_grad=True)
+    monkeypatch.setattr(model, "loss_function", lambda **_: (base_loss, None, None))
+    # Routing seven tokens to two of four experts gives unequal expert counts.
+    input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
+    out = model(
+        input_ids=input_ids,
+        labels=input_ids,
+        use_cache=False,
+        output_router_logits=True,
+        cu_seq_lens_q=torch.tensor([0, input_ids.numel()], dtype=torch.int32),
+    )
+
+    assert out.aux_loss is not None
+    assert base_loss.detach() == 1.0
+    torch.testing.assert_close(out.loss, base_loss + config.router_aux_loss_coef * out.aux_loss)
+    out.loss.backward()
+    router_grad = model.model.layers[0].mlp.gate.weight.grad
+    assert router_grad is not None
+    assert torch.isfinite(router_grad).all()
+    assert torch.count_nonzero(router_grad) > 0
 
 
 def test_qwen3_5_moe_eager_matches_hf_linear_attention(monkeypatch):
