@@ -1546,6 +1546,13 @@ class Glm5NextTextAttention(nn.Module):
         self.q_lora_rank = config.q_lora_rank
         if self.q_lora_rank is None:
             raise ValueError("Glm5NextTextAttention requires config.q_lora_rank to be set.")
+        attn_impl = getattr(getattr(config, "ops_config", None), "attn_implementation", None) or getattr(
+            config, "_attn_implementation", None
+        )
+        if attn_impl is not None and attn_impl not in {"eager", "sdpa", "veomni_eager"}:
+            raise ValueError(
+                f"Glm5NextTextAttention (DSA) only supports eager/sdpa attention backends, got {attn_impl!r}."
+            )
         self.qk_rope_head_dim = config.qk_rope_head_dim
         self.kv_lora_rank = config.kv_lora_rank
         self.v_head_dim = config.v_head_dim
@@ -3335,5 +3342,6 @@ __all__ = [
     "Glm5NextTextModel",
     "Glm5NextVisionModel",
     "Glm5NextModel",
+    "Glm5NextForCausalLM",
     "Glm5NextForConditionalGeneration",
 ]

@@ -645,7 +645,12 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
         def forward(self, *, inputs_embeds=None, attention_mask=None, **kwargs):
             self.seen_embeds_shape = tuple(inputs_embeds.shape)
             self.seen_mask = attention_mask
-            return SimpleNamespace(last_hidden_state=inputs_embeds)
+            return SimpleNamespace(
+                last_hidden_state=inputs_embeds,
+                past_key_values=None,
+                hidden_states=None,
+                attentions=None,
+            )
 
     class _FakeModel(torch.nn.Module):
         def __init__(self):
@@ -657,8 +662,10 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
         def get_input_embeddings(self):
             return self.embed
 
-        def get_rope_index(self, *args, **kwargs):
-            return torch.zeros(3, 1, 8, dtype=torch.long), torch.zeros(1, 1, dtype=torch.long)
+        def get_placeholder_mask(self, input_ids, inputs_embeds=None):
+            shape = input_ids.shape if input_ids is not None else inputs_embeds.shape[:2]
+            empty = torch.zeros(shape, dtype=torch.bool)
+            return empty, empty
 
     fake_model = _FakeModel()
     fake_ps = SimpleNamespace(

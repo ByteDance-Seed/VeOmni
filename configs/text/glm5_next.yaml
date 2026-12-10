@@ -33,9 +33,9 @@ model:
   # the text loader (use nested overrides only on multimodal configs).
   # Keep layer_types / mlp_layer_types / indexer_types length == num_hidden_layers.
   # Random/meta init only — do not pair this with a full-size checkpoint.
-  # Note: under random init, index_kpool_compress_ape/gate stay zero-initialized
-  # and frozen, so k-pool compression reduces to uniform window averaging
-  # (structural validation only, not pretrained indexer numerics).
+  # Note: under random init, index_kpool_compress_ape (zeros) and
+  # index_kpool_compress_gate (ones) are frozen untrained projections, so this
+  # validates structure only, not pretrained indexer numerics.
   # model_config:
   #   num_hidden_layers: 4
   #   layer_types: [linear_attention, linear_attention, linear_attention, indexed_attention]
