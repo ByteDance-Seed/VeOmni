@@ -4,6 +4,8 @@ VeOmni is a modular distributed training framework for multi-modality models (te
 
 ## Setup & Commands
 
+Choose exactly one accelerator-specific sync command, then activate the venv:
+
 ```bash
 uv sync --extra gpu --dev                              # NVIDIA GPU
 uv sync --extra rocm --dev                             # AMD ROCm (gfx942 / gfx950)
