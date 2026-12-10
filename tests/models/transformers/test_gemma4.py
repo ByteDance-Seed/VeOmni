@@ -291,3 +291,91 @@ def test_gemma4_softcap_accepts_logits_cross_entropy():
     config = _tiny_config(final_logit_softcapping=30.0)
     ours = _build_ours(config, eager_ops_config())
     assert ours.veomni_ce.impl == "eager"
+
+
+def test_gemma4_derive_layer_types_matches_released_layout():
+    """The 5:1 rule must reproduce the released 30-layer checkpoint's layer types.
+
+    ``google/gemma-4-26B-A4B`` ships an explicit 30-entry ``layer_types`` whose
+    full-attention layers are exactly 5, 11, 17, 23 and 29. A reduction to a
+    shorter depth is only faithful if it uses the same rule, so the rule itself is
+    pinned here rather than trusted.
+    """
+    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+
+    released = derive_layer_types(30)
+    assert len(released) == 30
+    assert [index for index, kind in enumerate(released) if kind == "full_attention"] == [5, 11, 17, 23, 29]
+    # 6 layers keeps exactly one full-attention layer, the last one.
+    assert derive_layer_types(6) == ["sliding_attention"] * 5 + ["full_attention"]
+
+
+def _registered_config_class():
+    """The class ``get_model_config`` actually uses for a released Gemma 4 text config.
+
+    ``get_veomni_config_class`` (what ``tiny_gemma4_text_config`` goes through)
+    builds an ad-hoc subclass whose ``__init__`` is the upstream one, so it does
+    not see this module's ``from_dict`` override. Asserting against the registry
+    entry is what pins the *training* path, which is the one that matters.
+
+    ``MODEL_CONFIG_REGISTRY[key]`` is a factory, so the extra call yields the
+    class itself -- the same value ``get_model_config`` assigns to ``config_class``.
+    """
+    from veomni.models.registry import MODEL_CONFIG_REGISTRY
+
+    return MODEL_CONFIG_REGISTRY["gemma4_text"]()
+
+
+def test_gemma4_registry_maps_released_text_config_to_local_class():
+    """A config dir declaring ``gemma4_text`` must resolve to the class with the override."""
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    assert _registered_config_class() is Gemma4TextConfig
+
+
+def test_gemma4_config_depth_override_rebuilds_per_depth_state():
+    """Overriding ``num_hidden_layers`` must rebuild ``layer_types`` and the per-layer geometry.
+
+    Without ``from_dict`` folding the override into the constructor, the released
+    30-entry list survives a 6-layer override and upstream raises
+    ``ValueError: per_layer_config keys must be integer layer indices in the range
+    [0, 6); got [11, 17, 23, 29]`` when the per-layer view is built.
+    """
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as HFGemma4TextConfig
+
+    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+
+    released = _tiny_config(layer_types=derive_layer_types(30))
+    assert released.num_hidden_layers == 30
+    payload = released.to_dict()
+
+    # Baseline: the upstream class validates derived per-layer indices against the
+    # depth at construction time, so the stale released list is rejected outright.
+    with pytest.raises(ValueError, match="keys must be integer layer indices"):
+        HFGemma4TextConfig(**{**payload, "num_hidden_layers": 6})
+
+    config = _registered_config_class().from_dict(payload, num_hidden_layers=6)
+
+    assert config.num_hidden_layers == 6
+    assert config.layer_types == derive_layer_types(6)
+    assert len(config.layer_types) == 6
+    # The per-layer view is rebuilt for the new depth, and the full-attention
+    # layer still carries *this* model's wide geometry (32), not the 26B class
+    # default (512): the geometry only exists inside the serialized
+    # ``per_layer_config`` after ``to_dict()``, so re-deriving without carrying
+    # it over would silently build a model with a different attention width.
+    assert [index for index in range(6) if config.per_layer_config[index].head_dim == 32] == [5]
+    assert config.per_layer_config[0].head_dim == 16
+    assert config.per_layer_config[5].num_key_value_heads == 1
+
+
+def test_gemma4_config_override_keeps_explicit_layer_types():
+    """An explicit list of matching length is a deliberate layout, not a stale one."""
+    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+
+    released = _tiny_config(layer_types=derive_layer_types(6))
+    explicit = ["full_attention"] + ["sliding_attention"] * 5
+
+    config = _registered_config_class().from_dict(released.to_dict(), layer_types=explicit, num_hidden_layers=6)
+
+    assert config.layer_types == explicit

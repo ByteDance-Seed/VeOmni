@@ -16,10 +16,17 @@
 
 Only the text stack is ported today. The multimodal ``Gemma4Config``
 (``model_type="gemma4"``) is registered once its vision/audio towers are wired;
-``gemma4_text`` is what the T1 parity tests exercise.
+``gemma4_text`` is what the T1/T2 parity tests exercise.
 """
 
-from veomni.models.registry import MODELING_REGISTRY
+from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
+
+from .configuration_gemma4 import Gemma4TextConfig
+
+
+@MODEL_CONFIG_REGISTRY.register("gemma4_text")
+def register_gemma4_text_config():
+    return Gemma4TextConfig
 
 
 @MODELING_REGISTRY.register("gemma4_text")
