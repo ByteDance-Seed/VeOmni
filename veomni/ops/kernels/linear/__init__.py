@@ -169,28 +169,36 @@ def paired_linear(x, linear_a, linear_b, *, op_a=None, op_b=None):
             op_a.impl == "deepgemm"
             and op_a.kwargs.get("dtype", "fp8") == "fp8"
             and op_a.kwargs.get("block_size", 128) == 128
-            and linear_a.bias is None
-            and linear_b.bias is None
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
-            and linear_a.weight.dtype == torch.bfloat16
-            and linear_b.weight.dtype == torch.bfloat16
-            and linear_a.weight.shape[0] % 128 == 0
-            and linear_b.weight.shape[0] % 128 == 0
-            and linear_a.weight.shape[1] % 128 == 0
         ):
-            from ..moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
+            from ._module import resolve_projection
 
-            in_shape = x.shape
-            hidden = in_shape[-1]
-            out_a = linear_a.weight.shape[0]
-            out_b = linear_b.weight.shape[0]
-            x_2d = x.reshape(-1, hidden)
-            layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
-            w_cat = torch.cat((linear_a.weight, linear_b.weight), dim=0).unsqueeze(0).contiguous()
-            out_cat = GroupedLinear.apply(x_2d, w_cat, layout, False)
-            res_a, res_b = out_cat.split([out_a, out_b], dim=-1)
-            return res_a.reshape(*in_shape[:-1], out_a), res_b.reshape(*in_shape[:-1], out_b)
+            weight_a, _ = resolve_projection("deepgemm", linear_a, x)
+            weight_b, _ = resolve_projection("deepgemm", linear_b, x)
+            if (
+                weight_a is not None
+                and weight_b is not None
+                and linear_a.bias is None
+                and linear_b.bias is None
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and weight_a.dtype == torch.bfloat16
+                and weight_b.dtype == torch.bfloat16
+                and weight_a.shape[0] % 128 == 0
+                and weight_b.shape[0] % 128 == 0
+                and weight_a.shape[1] % 128 == 0
+            ):
+                from ..moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
+
+                in_shape = x.shape
+                hidden = in_shape[-1]
+                out_a = weight_a.shape[0]
+                out_b = weight_b.shape[0]
+                x_2d = x.reshape(-1, hidden)
+                layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
+                w_cat = torch.cat((weight_a, weight_b), dim=0).unsqueeze(0).contiguous()
+                out_cat = GroupedLinear.apply(x_2d, w_cat, layout, False)
+                res_a, res_b = out_cat.split([out_a, out_b], dim=-1)
+                return res_a.reshape(*in_shape[:-1], out_a), res_b.reshape(*in_shape[:-1], out_b)
 
     out_a = op_a(linear_a, x) if op_a is not None else linear_a(x)
     out_b = op_b(linear_b, x) if op_b is not None else linear_b(x)

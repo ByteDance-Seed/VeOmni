@@ -665,3 +665,25 @@ def test_linear_deepinfer_and_non_deepinfer_fail_fast_contracts():
     for impl in sorted(QUANTIZING_IMPLS):
         with pytest.raises(ValueError, match="linear_implementation='deepinfer'"):
             resolve_projection(impl, quant, x)
+
+
+def test_paired_linear_deepgemm_refuses_wrapped_projections():
+    """``paired_linear`` validates wrapped projections (e.g. LoRA) with ``ValueError`` before accessing ``bias``."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.ops.kernels.linear import paired_linear
+
+    class _WrappedLinear(nn.Module):
+        def __init__(self, base: nn.Linear) -> None:
+            super().__init__()
+            self.base_layer = base
+
+    wrapped = _WrappedLinear(nn.Linear(128, 128, bias=False, dtype=torch.bfloat16))
+    plain = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
+    fake_handle = SimpleNamespace(impl="deepgemm", kwargs={})
+    x = torch.randn(2, 128, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="linear_implementation='eager'"):
+        paired_linear(x, wrapped, plain, op_a=fake_handle, op_b=fake_handle)
