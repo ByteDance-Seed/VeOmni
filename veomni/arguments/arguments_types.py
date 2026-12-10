@@ -1806,7 +1806,8 @@ class OpsImplementationConfig:
             "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path with a PyTorch final-head collapse "
-            "(requires NPU BF16 and cann_ops_transformer); 'deepinfer' enables inference-only Triton kernels; "
+            "(requires NPU BF16 and cann_ops_transformer); 'deepinfer' enables DeepSeek-V4.1 inference-only "
+            "Triton kernels ('pre', 'collapse', 'post'; no DeepSeek-V4 'head' impl); "
             "'eager' uses PyTorch."
         },
     )

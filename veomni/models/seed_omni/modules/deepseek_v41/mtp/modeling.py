@@ -708,6 +708,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         factored_markov: bool = False,
         dspark_caches: list[DeepseekV41AttentionCache] | None = None,
         dspark_main: torch.Tensor | None = None,
+        dspark_start_pos: int | None = None,
         seed_main: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -715,11 +716,14 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         if dspark_caches is not None:
             if inputs_embeds is None:
                 raise ValueError("deepseek_v41_mtp speculative forward requires inputs_embeds.")
-            if position_ids is None:
-                raise ValueError("deepseek_v41_mtp speculative forward requires position_ids.")
             if dspark_main is None:
                 raise ValueError("deepseek_v41_mtp speculative forward requires dspark_main.")
-            start_pos = int(position_ids.reshape(-1)[0].item())
+            if dspark_start_pos is None:
+                if position_ids is None:
+                    raise ValueError("deepseek_v41_mtp speculative forward requires dspark_start_pos or position_ids.")
+                start_pos = int(position_ids.reshape(-1)[0].item())
+            else:
+                start_pos = int(dspark_start_pos)
             out = self.model.forward_spec(
                 inputs_embeds,
                 start_pos,
@@ -895,12 +899,11 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return None
         embeds_dev = embeds.to(self.device)
         should_seed = start_pos > self._dspark_last_seeded_pos
-        pos_tensor = torch.tensor([[start_pos]], dtype=torch.long, device=self.device)
         out = self.forward(
             inputs_embeds=embeds_dev,
-            position_ids=pos_tensor,
             dspark_caches=self._dspark_caches,
             dspark_main=self._dspark_main,
+            dspark_start_pos=start_pos,
             seed_main=should_seed,
         )["dspark_hidden_states"]
         if should_seed:

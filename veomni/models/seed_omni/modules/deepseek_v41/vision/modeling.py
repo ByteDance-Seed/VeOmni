@@ -139,6 +139,11 @@ class DeepseekV41VisionAttention(nn.Module):
             "attn_implementation",
             getattr(config, "_attn_implementation", None),
         )
+        if attn_impl in ("flash_attention_2", "veomni_flash_attention_2"):
+            from veomni.ops.registry import OP_REGISTRY
+
+            if attn_impl not in OP_REGISTRY.list_available("attention", "standard"):
+                attn_impl = "veomni_sdpa" if attn_impl.startswith("veomni_") else "sdpa"
         self.veomni_attn = VeomniOp("attention", "standard", attn_impl or "sdpa")
 
     def forward(

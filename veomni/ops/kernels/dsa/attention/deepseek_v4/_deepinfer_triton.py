@@ -44,12 +44,12 @@ def _triton_sparse_mqa_fwd_kernel(
     HAS_KV2: tl.constexpr,
     WRITE_LSE: tl.constexpr,
 ):
-    bs = tl.program_id(0)
-    h_blk = tl.program_id(1)
+    bs = tl.program_id(0).to(tl.int64)
+    h_blk = tl.program_id(1).to(tl.int64)
     b = bs // S_q
-    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
     h_mask = h_offs < H
-    d_offs = tl.arange(0, D)
+    d_offs = tl.arange(0, D).to(tl.int64)
 
     q_base = bs * q_stride_bs
     q = tl.load(Q_ptr + q_base + h_offs[:, None] * D + d_offs[None, :], mask=h_mask[:, None], other=0.0)
@@ -64,14 +64,14 @@ def _triton_sparse_mqa_fwd_kernel(
     kv2_b_base = b * kv2_stride_b
 
     for k_start in range(0, K_len, BLOCK_K):
-        k_offs = k_start + tl.arange(0, BLOCK_K)
+        k_offs = k_start + tl.arange(0, BLOCK_K).to(tl.int64)
         k_mask = k_offs < K_len
         idx = tl.load(Idx_ptr + idx_base + k_offs, mask=k_mask, other=-1)
         valid = k_mask & (idx >= 0) & (idx < S_kv_total)
         if HAS_KV2:
             in_kv1 = idx < S_kv1
-            safe1 = tl.where(valid & in_kv1, idx, 0)
-            safe2 = tl.where(valid & (~in_kv1), idx - S_kv1, 0)
+            safe1 = tl.where(valid & in_kv1, idx, 0).to(tl.int64)
+            safe2 = tl.where(valid & (~in_kv1), idx - S_kv1, 0).to(tl.int64)
             kv1 = tl.load(
                 KV_ptr + kv1_b_base + safe1[:, None] * D + d_offs[None, :],
                 mask=(valid & in_kv1)[:, None],
@@ -84,7 +84,7 @@ def _triton_sparse_mqa_fwd_kernel(
             )
             kv = tl.where(in_kv1[:, None], kv1, kv2)
         else:
-            safe1 = tl.where(valid, idx, 0)
+            safe1 = tl.where(valid, idx, 0).to(tl.int64)
             kv = tl.load(
                 KV_ptr + kv1_b_base + safe1[:, None] * D + d_offs[None, :],
                 mask=valid[:, None],

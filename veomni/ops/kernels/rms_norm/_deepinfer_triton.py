@@ -30,8 +30,8 @@ def _triton_deepseek_rmsnorm_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_D)
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     x = tl.load(X_ptr + row * x_stride_row + offs, mask=mask, other=0.0).to(tl.float32)
     w = tl.load(W_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -55,12 +55,12 @@ def _triton_deepseek_rmsnorm_and_fp8_quant_kernel(
     D: tl.constexpr,
     BLOCK_PACKS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     n_packs: tl.constexpr = D // 128
-    pack_idx = tl.arange(0, BLOCK_PACKS)
+    pack_idx = tl.arange(0, BLOCK_PACKS).to(tl.int64)
     pack_mask = pack_idx < n_packs
     base = pack_idx[:, None] * 128
-    c = tl.arange(0, 32)[None, :]
+    c = tl.arange(0, 32).to(tl.int64)[None, :]
 
     x0 = tl.load(X_ptr + row * x_stride_row + base + c, mask=pack_mask[:, None], other=0.0).to(tl.float32)
     x1 = tl.load(X_ptr + row * x_stride_row + base + 32 + c, mask=pack_mask[:, None], other=0.0).to(tl.float32)
@@ -128,10 +128,11 @@ def _triton_unweighted_rmsnorm_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_D)
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
-    x = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+    x_raw = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0)
+    x = x_raw.to(tl.float32)
     mean_sq = tl.sum(x * x, axis=0) / D
-    rstd = tl.math.rsqrt(mean_sq + EPS)
-    tl.store(Y_ptr + row * D + offs, x * rstd, mask=mask)
+    rstd = tl.math.rsqrt(mean_sq + EPS).to(x_raw.dtype)
+    tl.store(Y_ptr + row * D + offs, x_raw * rstd, mask=mask)

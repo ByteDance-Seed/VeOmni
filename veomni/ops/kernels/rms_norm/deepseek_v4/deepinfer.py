@@ -45,6 +45,12 @@ def wrapper(
         or not IS_CUDA_AVAILABLE
         or not _HAS_TRITON
         or not x.is_cuda
+        or not weight.is_cuda
+        or weight.device != x.device
+        or x.numel() == 0
+        or x.shape[-1] == 0
+        or weight.ndim != 1
+        or weight.shape[0] != x.shape[-1]
         or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
@@ -60,7 +66,14 @@ def wrapper(
     d = x.shape[-1]
     m = x.numel() // d
     can_strided_row = x.stride(-1) == 1 and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
-    if m > 0 and fuse_fp8_quant and d % 128 == 0 and d <= 8192 and get_gpu_compute_capability(x.device) >= 89:
+    if (
+        m > 0
+        and fuse_fp8_quant
+        and x.dtype == torch.bfloat16
+        and d % 128 == 0
+        and d <= 8192
+        and get_gpu_compute_capability(x.device) >= 89
+    ):
         x_in = x if can_strided_row else x.contiguous()
         x_stride_row = x_in.stride(-2) if m > 1 else d
         w_c = weight if weight.is_contiguous() else weight.contiguous()

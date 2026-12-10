@@ -936,11 +936,14 @@ class DeepseekV41AttentionCache:
             return
         if self._window_end + n_new <= self._window_buf.shape[1]:
             return
-        if cur_len > 0:
+        if cur_len + n_new > self._window_buf.shape[1]:
+            cap = max(self.sliding_window * 2, cur_len + n_new + 64)
+            new_buf = sample.new_empty((sample.shape[0], cap, *sample.shape[2:]))
+            if cur_len > 0:
+                new_buf[:, :cur_len].copy_(self._window_buf[:, self._window_start : self._window_end])
+            self._window_buf = new_buf
+        elif cur_len > 0:
             tmp = self._window_buf[:, self._window_start : self._window_end].clone()
-            if cur_len + n_new > self._window_buf.shape[1]:
-                cap = max(self.sliding_window * 2, cur_len + n_new + 64)
-                self._window_buf = sample.new_empty((sample.shape[0], cap, *sample.shape[2:]))
             self._window_buf[:, :cur_len].copy_(tmp)
         self._window_start = 0
         self._window_end = cur_len
@@ -1567,6 +1570,7 @@ class DeepseekV41Attention(nn.Module):
         compress_position_ids: torch.Tensor | None = None,
         shard: SequenceShard | None = None,
         decode_cache: DeepseekV41AttentionCache | None = None,
+        decode_position: int | None = None,
         rollback_out: list[Callable[[int], None]] | None = None,
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
         if shard is not None and (capture is not None or compress_hidden is not None or decode_cache is not None):
@@ -1615,6 +1619,7 @@ class DeepseekV41Attention(nn.Module):
                 shared,
                 decode_cache,
                 can_inplace=can_inplace,
+                position=decode_position,
             )
             if rollback_out is not None:
                 rollback_out.append(rollback_layer)
@@ -2032,6 +2037,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         token_mask: torch.Tensor | None = None,
         capture_draft_input: bool = False,
         decode_cache: DeepseekV41AttentionCache | None = None,
+        decode_position: int | None = None,
         rollback_out: list[Callable[[int], None]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, IndexerLossTerms | None, torch.Tensor | None]:
         require_fp32_pre_mix(pre_mix)
@@ -2053,6 +2059,7 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             compress_position_ids=compress_position_ids,
             shard=shard,
             decode_cache=decode_cache,
+            decode_position=decode_position,
             rollback_out=rollback_out,
         )
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
@@ -2094,6 +2101,7 @@ class DeepseekV41Backbone(nn.Module):
         return_draft_hiddens: bool = False,
         shard: SequenceShard | None = None,
         decode_cache: Any = None,
+        decode_position: int | None = None,
         return_rollback: bool = False,
         use_ced_prefill: bool = False,
     ) -> dict[str, Any]:
@@ -2157,6 +2165,9 @@ class DeepseekV41Backbone(nn.Module):
         draft_targets = set(self.config.dspark_target_layer_ids)
         draft_inputs: dict[int, torch.Tensor] = {}
         rollbacks: list[Callable[[int], None]] | None = [] if decode_cache is not None else None
+        start_pos: int | None = None
+        if decode_cache is not None:
+            start_pos = int(position_ids[0, 0].item()) if decode_position is None else int(decode_position)
 
         for layer_idx, layer in enumerate(self.layers):
             layer_ngram = None if layer.engram is None else ngram_embeds[layer.engram.layer_hash_index]
@@ -2178,6 +2189,7 @@ class DeepseekV41Backbone(nn.Module):
                 token_mask=token_mask if layer_ngram is not None else None,
                 capture_draft_input=capture_draft,
                 decode_cache=None if decode_cache is None else decode_cache.layers[layer_idx],
+                decode_position=start_pos,
                 rollback_out=rollbacks,
             )
             if capture_draft:
@@ -2200,7 +2212,7 @@ class DeepseekV41Backbone(nn.Module):
             "router_logits": router_logits,
         }
         if decode_cache is not None:
-            start_pos = int(position_ids[0, 0].item())
+            assert start_pos is not None
             seq_len = int(inputs_embeds.shape[1])
             if return_rollback:
                 assert rollbacks is not None
@@ -2875,6 +2887,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         capture: list[DeepseekV41AttentionCache] | None = None,
         capture_seq_len: int | None = None,
         decode_cache: Any = None,
+        decode_position: int | None = None,
         return_rollback: bool = False,
         use_ced_prefill: bool = False,
         **kwargs: Any,
@@ -2903,6 +2916,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return_draft_hiddens=return_draft_hiddens,
             shard=sequence_shard,
             decode_cache=decode_cache,
+            decode_position=decode_position,
             return_rollback=return_rollback,
             use_ced_prefill=use_ced_prefill,
         )
@@ -2940,26 +2954,19 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         image_mask = build_packed_image_mask([conversation_list], self.device)
 
         orig_len = int(inputs_embeds.shape[1])
-        self._decode_cache = DeepseekV41DecodeCache.empty(self.config)
-        self._emitted_tokens = 0
-        split = int(self.config.candidate_source_layer_id)
-        window = int(self.config.sliding_window)
+        decode_cache = DeepseekV41DecodeCache.empty(self.config)
         should_emit_draft = self._should_emit_draft
-        can_ced = (
-            0 < split < len(self.model.layers)
-            and orig_len > window
-            and not any(idx > split for idx in self.config.kv_source_layer_ids)
-            and split not in self.config.engram_layer_ids
-        )
+        # Always run full-prompt prefill so every retained query in decoder layers keeps its
+        # full causal sliding window and subsequent decode matches full-prompt reference prefill.
         outputs = self.forward(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             ngram_embeds=ngram_embeds,
             image_mask=image_mask,
             return_draft_hiddens=should_emit_draft,
-            capture=self._decode_cache.layers,
+            capture=decode_cache.layers,
             capture_seq_len=orig_len,
-            use_ced_prefill=can_ced,
+            use_ced_prefill=False,
         )
         hidden_states = outputs["hidden_states"][:, :orig_len]
         if hidden_states.numel() and not torch.isfinite(hidden_states).all():
@@ -2972,6 +2979,9 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         if draft_hiddens:
             seed_width = int(draft_hiddens[0].shape[1])
             prefill_positions = position_ids[:, -seed_width:]
+        decode_cache.position = orig_len
+        self._decode_cache = decode_cache
+        self._emitted_tokens = 0
         self._next_position = orig_len
         emitted = self._emit(conversation_list, hidden_states)
         emitted["dspark_prefill_hiddens"] = draft_hiddens
@@ -2993,7 +3003,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         inputs_embeds, _, _, _ = pack_llm_conversations_for_forward([conversation_list], self.device)
         image_mask = build_packed_image_mask([conversation_list], self.device)
 
-        self._decode_cache = DeepseekV41DecodeCache.empty(self.config)
+        decode_cache = DeepseekV41DecodeCache.empty(self.config)
         hidden_states = None
         batch = inputs_embeds.shape[0]
         for position in range(inputs_embeds.shape[1]):
@@ -3004,12 +3014,15 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 ngram_embeds=None if ngram_embeds is None else [e[:, position : position + 1] for e in ngram_embeds],
                 image_mask=None if image_mask is None else image_mask[:, position : position + 1],
                 return_draft_hiddens=False,
-                decode_cache=self._decode_cache,
+                decode_cache=decode_cache,
+                decode_position=position,
                 return_rollback=False,
             )
             hidden_states = outputs["hidden_states"]
         if hidden_states is None:
             raise ValueError("deepseek_v41_llm was asked to prefill an empty conversation.")
+        self._decode_cache = decode_cache
+        self._emitted_tokens = 0
         self._next_position = int(inputs_embeds.shape[1])
         return self._emit(conversation_list, hidden_states)
 
@@ -3049,6 +3062,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 image_mask=None,
                 return_draft_hiddens=should_emit_draft,
                 decode_cache=self._decode_cache,
+                decode_position=step_position,
                 return_rollback=False,
             )
             hidden_states = fwd_out["hidden_states"]
@@ -3125,6 +3139,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 image_mask=None,
                 return_draft_hiddens=return_draft_hiddens,
                 decode_cache=self._decode_cache,
+                decode_position=position,
                 return_rollback=False,
             )
             hidden = fwd_out["hidden_states"]
@@ -3146,6 +3161,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             image_mask=None,
             return_draft_hiddens=return_draft_hiddens,
             decode_cache=self._decode_cache,
+            decode_position=position,
             return_rollback=True,
         )
         all_hiddens = fwd_out["hidden_states"]

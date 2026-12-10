@@ -76,6 +76,14 @@ def wrapper(
             attention_mask=attention_mask,
         )
 
+    b, s = q.shape[0], q.shape[1]
+    if topk_idxs.ndim != 3 or topk_idxs.shape[1] != s or topk_idxs.shape[0] not in (1, b):
+        raise ValueError(
+            f"{op_label} expects topk_idxs shape ({b}, {s}, K) or (1, {s}, K), got {tuple(topk_idxs.shape)}."
+        )
+    if topk_idxs.shape[0] == 1 and b > 1:
+        topk_idxs = topk_idxs.expand(b, s, topk_idxs.shape[2])
+
     has_kv2 = cmp_kv is not None and cmp_kv.shape[1] > 0
     s_kv1 = ori_kv.shape[1]
     s_kv2 = cmp_kv.shape[1] if has_kv2 else 0
@@ -99,7 +107,12 @@ def wrapper(
         k = topk_idxs.shape[2]
         can_strided_q = q.stride(-1) == 1 and q.stride(-2) == d and (b == 1 or q.is_contiguous())
         q_c = q if can_strided_q else q.contiguous()
-        q_stride_bs = q_c.stride(1) if (b * s > 1) else h * d
+        if b > 1 and s == 1:
+            q_stride_bs = q_c.stride(0)
+        elif s > 1:
+            q_stride_bs = q_c.stride(1)
+        else:
+            q_stride_bs = h * d
         kv_c = ori_kv if (ori_kv.stride(-1) == 1 and ori_kv.stride(-2) == d) else ori_kv.contiguous()
         kv2_c = (
             (cmp_kv if (cmp_kv.stride(-1) == 1 and cmp_kv.stride(-2) == d) else cmp_kv.contiguous())

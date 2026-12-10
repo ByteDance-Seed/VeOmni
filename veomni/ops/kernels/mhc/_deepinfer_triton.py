@@ -28,8 +28,8 @@ def _triton_unweighted_rmsnorm_fp32_out_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_D)
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     x = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
     mean_sq = tl.sum(x * x, axis=0) / D
@@ -50,7 +50,7 @@ def _triton_mhc_mix_sinkhorn_kernel(
     HC_EPS: tl.constexpr,
     POST_MULT: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     mix: tl.constexpr = (2 + HC) * HC
     s0 = tl.load(Scale_ptr + 0).to(tl.float32)
     s1 = tl.load(Scale_ptr + 1).to(tl.float32)
@@ -91,9 +91,9 @@ def _triton_mhc_collapse4_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    blk = tl.program_id(1)
-    offs = blk * BLOCK_D + tl.arange(0, BLOCK_D)
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    offs = blk * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     p0 = tl.load(Pre_ptr + row * 4 + 0).to(tl.float32)
     p1 = tl.load(Pre_ptr + row * 4 + 1).to(tl.float32)
@@ -118,9 +118,9 @@ def _triton_mhc_expand4_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    blk = tl.program_id(1)
-    offs = blk * BLOCK_D + tl.arange(0, BLOCK_D)
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1).to(tl.int64)
+    offs = blk * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     base = row * (4 * D)
     o = tl.load(Out_sub_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)

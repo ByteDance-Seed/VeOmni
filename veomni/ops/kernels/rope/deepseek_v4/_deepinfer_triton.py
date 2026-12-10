@@ -25,21 +25,25 @@ def _triton_interleaved_rope_inplace_kernel(
     X_ptr,
     Cos_ptr,
     Sin_ptr,
-    stride_m,
-    H,
+    S,
+    stride_b,
+    stride_s,
+    stride_h,
     D: tl.constexpr,
     ROPE_HALF: tl.constexpr,
     CONJUGATE: tl.constexpr,
 ):
-    m_idx = tl.program_id(0)
-    h_idx = tl.program_id(1)
-    offs = tl.arange(0, ROPE_HALF)
+    m_idx = tl.program_id(0).to(tl.int64)
+    h_idx = tl.program_id(1).to(tl.int64)
+    b_idx = m_idx // S
+    s_idx = m_idx - b_idx * S
+    offs = tl.arange(0, ROPE_HALF).to(tl.int64)
     cs_base = m_idx * ROPE_HALF
     c = tl.load(Cos_ptr + cs_base + offs).to(tl.float32)
     s = tl.load(Sin_ptr + cs_base + offs).to(tl.float32)
     if CONJUGATE:
         s = -s
-    row_base = m_idx * stride_m + h_idx * D + (D - 2 * ROPE_HALF)
+    row_base = b_idx * stride_b + s_idx * stride_s + h_idx * stride_h + (D - 2 * ROPE_HALF)
     even_ptr = X_ptr + row_base + 2 * offs
     odd_ptr = even_ptr + 1
     x0 = tl.load(even_ptr).to(tl.float32)

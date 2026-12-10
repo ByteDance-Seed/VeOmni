@@ -34,19 +34,19 @@ def _triton_indexer_score_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    bs = tl.program_id(0)
-    n_blk = tl.program_id(1)
+    bs = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
     b = bs // S_q
     s_idx = bs % S_q
-    n_offs = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_offs = n_blk * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
     n_mask = n_offs < N_k
 
     r_start = tl.load(RS_ptr + s_idx)
     r_end = tl.load(RE_ptr + s_idx)
     vis = n_mask & (n_offs >= r_start) & (n_offs < r_end)
 
-    h_offs = tl.arange(0, H)
-    d_offs = tl.arange(0, D)
+    h_offs = tl.arange(0, H).to(tl.int64)
+    d_offs = tl.arange(0, D).to(tl.int64)
 
     q = tl.load(Q_ptr + bs * (H * D) + h_offs[:, None] * D + d_offs[None, :])
     k = tl.load(K_ptr + b * (N_k * D) + n_offs[:, None] * D + d_offs[None, :], mask=vis[:, None], other=0.0)

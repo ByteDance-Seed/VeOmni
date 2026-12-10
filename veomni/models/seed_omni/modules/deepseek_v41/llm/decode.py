@@ -181,11 +181,13 @@ def update_decode_cache_and_indices(
     cache: DeepseekV41AttentionCache,
     *,
     can_inplace: bool,
+    position: int | None = None,
 ):
     """Update window + compressed caches for ``S >= 1`` decode tokens and return ``(ori_kv, cmp_kv, topk_idxs, rollback)``."""
     batch, seq_len, _ = hidden_states.shape
     device = hidden_states.device
-    position = int(position_ids[0, 0].item())
+    if position is None:
+        position = int(position_ids[0, 0].item())
 
     cache._ensure_window_room(seq_len, kv)
     assert cache._window_buf is not None
@@ -301,6 +303,7 @@ def decode_backbone_block(
         ngram_embeds=ngram_embeds,
         image_mask=image_mask,
         decode_cache=cache,
+        decode_position=position,
         return_draft_hiddens=return_draft_hiddens,
         return_rollback=True,
     )
@@ -330,6 +333,7 @@ def decode_backbone_step(
         ngram_embeds=ngram_embeds,
         image_mask=image_mask,
         decode_cache=cache,
+        decode_position=position,
         return_draft_hiddens=return_draft_hiddens,
         return_rollback=False,
     )

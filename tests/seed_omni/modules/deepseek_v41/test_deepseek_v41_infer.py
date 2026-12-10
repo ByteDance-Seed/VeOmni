@@ -331,11 +331,11 @@ class TestDecodeCacheAndGenerate:
 
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton sparse-MQA decode rollback test")
     def test_cuda_decode_block_triton_sparse_mqa_head_dim_64(self, monkeypatch):
-        from veomni.ops.kernels.dsa.attention.deepseek_v4 import _deepinfer_triton as dsa_attn_triton
         from veomni.ops.kernels.linear.shared.deepinfer import has_triton
 
         if not has_triton():
             pytest.skip("Triton required for _triton_sparse_mqa_fwd_kernel")
+        from veomni.ops.kernels.dsa.attention.deepseek_v4 import _deepinfer_triton as dsa_attn_triton
 
         torch.manual_seed(4)
         device = torch.device(get_device_type())
@@ -1058,3 +1058,189 @@ class TestGenerateCallsForwardAndDeepInferOps:
             assert torch.equal(idx_d, idx_e)
         with pytest.raises(RuntimeError, match="inference-only"):
             op_idx_d(q_i.clone().requires_grad_(True), k_i, w_i, rs, re, 4)
+
+    def test_vision_fa2_falls_back_to_sdpa_when_unavailable(self, monkeypatch):
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import (
+            DeepseekV41VisionEncoderConfig,
+        )
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionEncoder
+        from veomni.ops.registry import OP_REGISTRY
+
+        orig_list = OP_REGISTRY.list_available
+        monkeypatch.setattr(
+            OP_REGISTRY,
+            "list_available",
+            lambda op, variant: [
+                x
+                for x in orig_list(op, variant)
+                if not (op == "attention" and variant == "standard" and "flash_attention_2" in x)
+            ],
+        )
+        cfg = DeepseekV41VisionEncoderConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            patch_size=4,
+            projector_hidden_size=16,
+            ops_implementation={"attn_implementation": "flash_attention_2", "rms_norm_implementation": "eager"},
+        )
+        vision = DeepseekV41VisionEncoder(cfg).eval()
+        assert vision.vision.blocks[0].attn.veomni_attn.impl in ("sdpa", "veomni_sdpa")
+
+    def test_prefill_failure_retry_and_batched_decode_parity_long_prompt(self):
+        torch.manual_seed(11)
+        cfg = _tiny_llm_config(
+            kv_source_layer_ids=[1, 3],
+            index_source_layer_ids=[1, 3],
+            candidate_source_layer_id=3,
+            sliding_window=4,
+            engram_layer_ids=[1],
+        )
+        engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+        prompt_embeds = torch.randn(6, cfg.hidden_size)
+        ng = [torch.randn(1, 6, 1, engram_dim)]
+
+        # 1. Failed prefill (missing ngram_embeds) must not publish a stale decode cache.
+        llm = DeepseekV41Llm(cfg).eval()
+        conv = [ConversationItem(type="text", value=prompt_embeds, role="user")]
+        with torch.no_grad():
+            with pytest.raises(ValueError, match="ngram_embeds"):
+                llm.generate(conv, ngram_embeds=None)
+            assert llm._decode_cache is None
+            res = llm.generate(conv, ngram_embeds=ng)
+            assert llm._decode_cache is not None
+            assert llm._next_position == 6
+
+        # 2. Batched prefill + subsequent decode must match per-position reference prefill + decode
+        #    even when orig_len (6) > sliding_window (4).
+        llm_ref = DeepseekV41Llm(cfg).eval()
+        llm_ref.load_state_dict(llm.state_dict())
+        conv_ref = [ConversationItem(type="text", value=prompt_embeds, role="user")]
+        with torch.no_grad():
+            ref_pre = llm_ref._prefill_per_position(conv_ref, ngram_embeds=ng)
+            torch.testing.assert_close(
+                res["conversation_list"][-1].value,
+                ref_pre["conversation_list"][-1].value,
+                atol=1e-4,
+                rtol=1e-4,
+            )
+            step_tok = torch.randn(1, cfg.hidden_size)
+            step_ng = [torch.randn(1, 1, 1, engram_dim)]
+            step_conv = [ConversationItem(type="output", value=step_tok, role="assistant")]
+            step_conv_ref = [ConversationItem(type="output", value=step_tok, role="assistant")]
+            batched_step = llm.generate(step_conv, ngram_embeds=step_ng)
+            ref_step = llm_ref.generate(step_conv_ref, ngram_embeds=step_ng)
+            torch.testing.assert_close(
+                batched_step["conversation_list"][-1].value,
+                ref_step["conversation_list"][-1].value,
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+        # 3. _ensure_window_room must grow an allocated 0-row buffer when n_new > cap.
+        cache = DeepseekV41AttentionCache(sliding_window=4)
+        cache.window = torch.empty((1, 0, cfg.head_dim))
+        assert cache._window_buf is not None and cache._window_buf.shape[1] == 68
+        cache._ensure_window_room(69, torch.empty((1, 69, cfg.head_dim)))
+        assert cache._window_buf.shape[1] >= 69
+
+    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for deepinfer op edge-case tests")
+    def test_deepinfer_ops_edge_cases_cuda(self):
+        from veomni.ops import VeomniOp
+
+        torch.manual_seed(12)
+        device = torch.device(get_device_type())
+
+        # 1. rms_norm/deepseek_v4: broadcast weight [1], empty [2, 0], FP32 fuse_fp8_quant=True
+        op_rms_e = VeomniOp("rms_norm", "deepseek_v4", "eager")
+        op_rms_d = VeomniOp("rms_norm", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            x_128 = torch.randn(1, 128, device=device, dtype=torch.bfloat16)
+            w_1 = torch.ones(1, device=device, dtype=torch.bfloat16) * 2.0
+            torch.testing.assert_close(op_rms_d(x_128, w_1, eps=1e-6), op_rms_e(x_128, w_1, eps=1e-6))
+
+            x_empty = torch.empty(2, 0, device=device, dtype=torch.bfloat16)
+            w_empty = torch.empty(0, device=device, dtype=torch.bfloat16)
+            assert op_rms_d(x_empty, w_empty, eps=1e-6).shape == (2, 0)
+
+            x_fp32 = torch.ones(1, 128, device=device, dtype=torch.float32)
+            w_fp32 = torch.full((128,), 1.063, device=device, dtype=torch.float32)
+            y_fp32 = op_rms_d(x_fp32, w_fp32, eps=0.0, fuse_fp8_quant=True)
+            assert not hasattr(y_fp32, "_fp8_quant_cache")
+            torch.testing.assert_close(y_fp32, op_rms_e(x_fp32, w_fp32, eps=0.0), atol=1e-5, rtol=1e-5)
+
+        # 2. rms_norm/unweighted: BF16 rounding order matches eager on [1, 6], eps=0
+        op_urms_e = VeomniOp("rms_norm", "unweighted", "eager")
+        op_urms_d = VeomniOp("rms_norm", "unweighted", "deepinfer")
+        with torch.inference_mode():
+            x_pair = torch.tensor([[1.0, 6.0]], device=device, dtype=torch.bfloat16)
+            assert torch.equal(op_urms_d(x_pair, eps=0.0), op_urms_e(x_pair, eps=0.0))
+
+        # 3. rope/deepseek_v4: HF layout inplace, empty h=0, overlapping rows, non-pow2 fallback
+        op_rope_e = VeomniOp("rope", "deepseek_v4", "eager")
+        op_rope_d = VeomniOp("rope", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            x_hf = torch.randn(2, 4, 3, 64, device=device, dtype=torch.bfloat16)
+            cos_hf = torch.randn(2, 3, 16, device=device, dtype=torch.bfloat16)
+            sin_hf = torch.randn(2, 3, 16, device=device, dtype=torch.bfloat16)
+            ref_hf = op_rope_e(x_hf, cos_hf, sin_hf, unsqueeze_dim=1)
+            x_hf_in = x_hf.clone()
+            got_hf = op_rope_d(x_hf_in, cos_hf, sin_hf, unsqueeze_dim=1, inplace=True)
+            assert got_hf is x_hf_in
+            torch.testing.assert_close(x_hf_in, ref_hf, atol=2e-2, rtol=2e-2)
+
+            x_zero_h = torch.empty(1, 4, 0, 64, device=device, dtype=torch.bfloat16)
+            cos_4 = torch.randn(1, 4, 16, device=device, dtype=torch.bfloat16)
+            sin_4 = torch.randn(1, 4, 16, device=device, dtype=torch.bfloat16)
+            assert op_rope_d(x_zero_h, cos_4, sin_4, unsqueeze_dim=2).shape == (1, 4, 0, 64)
+
+            base_row = torch.randn(1, 64, device=device, dtype=torch.bfloat16)
+            base_snap = base_row.clone()
+            exp_rows = base_row.expand(2, 64)
+            cos_2 = torch.randn(2, 16, device=device, dtype=torch.bfloat16)
+            sin_2 = torch.randn(2, 16, device=device, dtype=torch.bfloat16)
+            got_exp = op_rope_d(exp_rows, cos_2, sin_2, inplace=True)
+            assert torch.equal(base_row, base_snap)  # overlapping storage was not corrupted
+            ref_exp = op_rope_e(
+                exp_rows.contiguous().unsqueeze(0).unsqueeze(1), cos_2.unsqueeze(0), sin_2.unsqueeze(0)
+            )
+            torch.testing.assert_close(got_exp, ref_exp.squeeze(0).squeeze(0), atol=2e-2, rtol=2e-2)
+
+            x_np2 = torch.randn(1, 4, 8, 64, device=device, dtype=torch.bfloat16)
+            cos_12 = torch.randn(1, 4, 12, device=device, dtype=torch.bfloat16)
+            sin_12 = torch.randn(1, 4, 12, device=device, dtype=torch.bfloat16)
+            ref_np2 = op_rope_e(x_np2.transpose(1, 2), cos_12, sin_12, unsqueeze_dim=1).transpose(1, 2)
+            got_np2 = op_rope_d(x_np2, cos_12, sin_12, unsqueeze_dim=2)
+            torch.testing.assert_close(got_np2, ref_np2, atol=2e-2, rtol=2e-2)
+
+        # 4. dsa_attention/deepseek_v4: shared position batch expansion & transposed [2, 1, 16, 64] stride
+        op_att_e = VeomniOp("dsa_attention", "deepseek_v4", "eager")
+        op_att_d = VeomniOp("dsa_attention", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            q_b2 = torch.randn(2, 3, 16, 64, device=device, dtype=torch.bfloat16)
+            kv_b2 = torch.randn(2, 4, 64, device=device, dtype=torch.bfloat16)
+            sink_16 = torch.randn(16, device=device, dtype=torch.float32)
+            pos_shared = torch.arange(3, device=device).unsqueeze(0)  # [1, 3] shared across B=2
+            out_e = op_att_e(q_b2, kv_b2, None, sink_16, pos_shared, sliding_window=4, compress_ratio=2)
+            out_d = op_att_d(q_b2, kv_b2, None, sink_16, pos_shared, sliding_window=4, compress_ratio=2)
+            torch.testing.assert_close(out_d, out_e, atol=2e-2, rtol=2e-2)
+
+            q_t = torch.randn(1, 2, 16, 64, device=device, dtype=torch.bfloat16).transpose(0, 1)  # [2, 1, 16, 64]
+            assert q_t.is_contiguous() and q_t.stride(0) != q_t.stride(1)
+            pos_t = torch.zeros(2, 1, device=device, dtype=torch.long)
+            out_te = op_att_e(q_t, kv_b2, None, sink_16, pos_t, sliding_window=4, compress_ratio=2)
+            out_td = op_att_d(q_t, kv_b2, None, sink_16, pos_t, sliding_window=4, compress_ratio=2)
+            torch.testing.assert_close(out_td, out_te, atol=2e-2, rtol=2e-2)
+
+            with pytest.raises(ValueError, match="topk_idxs"):
+                op_att_d(
+                    q_b2,
+                    kv_b2,
+                    None,
+                    sink_16,
+                    pos_shared,
+                    sliding_window=4,
+                    compress_ratio=2,
+                    topk_idxs=torch.zeros(3, 3, 4, device=device, dtype=torch.int32),
+                )
