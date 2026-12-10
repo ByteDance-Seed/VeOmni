@@ -36,7 +36,13 @@ from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len, item_value_2d
-from ...base.sp_shard import pad_sp_shard, sp_valid_in_window, split_sp_sharded_tensor
+from ...base.sp_shard import (
+    gather_sp_sharded_groups,
+    modality_groups,
+    pad_sp_shard,
+    single_modality_shard_batch,
+    split_sp_sharded_tensor,
+)
 from ...module_modeling_base import PretrainedOmniModule
 from ..carrier import (
     QWEN4_MTP_CTX,
@@ -353,8 +359,14 @@ class TrainingMixin(TrainingModuleMixin):
         self._part_lengths = [item_token_len(item) for item in non_dummy_items]
         total_len = sum(self._part_lengths)
 
+        direct_sharded_input = sp_sharded_handoff and single_modality_shard_batch(conversation_list)
+        if sp_sharded_handoff and not direct_sharded_input:
+            # Mixed-modality batches have separate per-producer SP windows; gather
+            # each producer back onto its items before assembling carrier order.
+            gather_sp_sharded_groups(modality_groups(conversation_list), ps.sp_group)
+
         values = [item_value_2d(item).to(device=self.device, dtype=self.dtype) for item in non_dummy_items]
-        if sp_sharded_handoff:
+        if direct_sharded_input:
             embeds = pad_sp_shard(torch.cat(values, dim=0), total_len, ps.sp_size).unsqueeze(0)
         else:
             embeds = torch.cat(values, dim=0).unsqueeze(0)
@@ -371,7 +383,7 @@ class TrainingMixin(TrainingModuleMixin):
 
         if sp_enabled:
             self._sp_own_len = total_len
-            if not sp_sharded_handoff:
+            if not direct_sharded_input:
                 embeds = sp_pad(embeds, dim=1, pad_value=0.0)
                 embeds = slice_input_tensor(embeds, dim=1, padding=False, group=ps.sp_group)
             position_ids = sp_pad(position_ids, dim=2, pad_value=0)
@@ -442,8 +454,7 @@ class TrainingMixin(TrainingModuleMixin):
 
         non_dummy_items = [item for sample in conversation for item in sample if not item.is_dummy]
         if sp_sharded_handoff:
-            valid_rows = sp_valid_in_window(sp_own_len, ps.sp_rank, ps.sp_size)
-            splits = split_sp_sharded_tensor(flat_hidden[:valid_rows], part_lengths, ps.sp_rank, ps.sp_size)
+            splits = split_sp_sharded_tensor(flat_hidden, part_lengths, ps.sp_rank, ps.sp_size)
         else:
             splits = torch.split(flat_hidden, part_lengths, dim=0)
 

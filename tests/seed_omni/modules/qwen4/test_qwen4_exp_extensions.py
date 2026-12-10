@@ -153,3 +153,56 @@ def test_prefill_and_decode_cache_parity():
             decode_steps.append(step_out)
         decoded = torch.cat(decode_steps, dim=1)
         assert torch.allclose(decoded, full_out[:, 6:], atol=1e-4, rtol=1e-4)
+
+
+def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_grad():
+    import pytest
+
+    cfg = _tiny_qwen4_text_config()
+    model = _init_deterministic_model(cfg)
+    model.train()
+
+    # 1. Batched (B=2) cached QSA prefill + decode matches uncached forward once compression blocks are complete.
+    input_ids_b2 = torch.tensor(
+        [[11, 22, 33, 44, 55, 66, 77, 88], [15, 25, 35, 45, 55, 65, 75, 85]],
+        dtype=torch.long,
+    )
+    with torch.no_grad():
+        full_b2 = model(input_ids=input_ids_b2, use_cache=False).last_hidden_state
+        cache_b2 = DynamicCache(config=cfg)
+        prefill_b2 = model(input_ids=input_ids_b2[:, :6], past_key_values=cache_b2, use_cache=True).last_hidden_state
+        dec1_b2 = model(input_ids=input_ids_b2[:, 6:7], past_key_values=cache_b2, use_cache=True).last_hidden_state
+        dec2_b2 = model(input_ids=input_ids_b2[:, 7:8], past_key_values=cache_b2, use_cache=True).last_hidden_state
+        assert torch.allclose(torch.cat([prefill_b2, dec1_b2, dec2_b2], dim=1), full_b2, atol=1e-4, rtol=1e-4)
+
+    # 2. Packed multi-segment cached QSA request raises NotImplementedError before mutating cache.
+    qsa_layer = next(layer.self_attn for layer in model.layers if hasattr(layer, "self_attn"))
+    packed_cache = DynamicCache(config=cfg)
+    h = torch.randn(1, 4, cfg.hidden_size)
+    pos = torch.arange(4, dtype=torch.long).view(1, 1, 4).expand(3, 1, 4)
+    pos_emb = model.rotary_emb(h, pos)
+    with pytest.raises(NotImplementedError, match="packed multi-segment"):
+        qsa_layer.indexer(
+            h,
+            position_embeddings=pos_emb,
+            attention_mask=None,
+            past_key_values=packed_cache,
+            packed_seq_lens=[2, 2],
+        )
+
+    # 3. Switching between external and internal PLE sources on the same cache is rejected.
+    ple_layer = model.layers[1].ple
+    ple_cache = DynamicCache(config=cfg)
+    ext = torch.zeros(1, 4, cfg.ple_embed_dim)
+    ple_h = torch.zeros(1, 4, cfg.hc_count * cfg.hidden_size)
+    with torch.no_grad():
+        ple_layer(ple_h, input_ids=None, past_key_values=ple_cache, ple_embeddings=ext)
+    with pytest.raises(ValueError, match="cannot switch between 'external' and 'internal'"):
+        ple_layer(ple_h, input_ids=input_ids_b2[:1, :4], past_key_values=ple_cache, ple_embeddings=None)
+
+    # 4. Empty local lookup on a trainable PLE table retains a zero-valued autograd edge.
+    ngram_mod = ple_layer.ple_embedding
+    empty_ids = torch.empty(0, dtype=torch.long)
+    out_empty = ngram_mod._lookup_local_rows(empty_ids, empty_ids)
+    assert out_empty.shape == (0, ngram_mod.ngram_embedding["shard_0"].weight.shape[1])
+    assert out_empty.requires_grad

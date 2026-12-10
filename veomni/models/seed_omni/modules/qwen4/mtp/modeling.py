@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 import torch
-import torch.distributed as dist
+import torch.distributed.nn.functional as dist_nn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._tensor import Shard
@@ -77,9 +77,14 @@ def _shift_embeds_left_one(
 
     if sp_enabled and sp_size > 1:
         first_tok = inputs_embeds[:, :1, :].contiguous()
-        gathered = [torch.empty_like(first_tok) for _ in range(sp_size)]
-        dist.all_gather(gathered, first_tok, group=sp_group)
-        next_boundary = gathered[sp_rank + 1] if sp_rank + 1 < sp_size else torch.zeros_like(first_tok)
+        gathered = dist_nn.all_gather(first_tok, group=sp_group)
+        if sp_rank + 1 < sp_size:
+            next_boundary = gathered[sp_rank + 1]
+        else:
+            # Keep every rank's autograd graph anchored to the collective so
+            # backward all-gather never deadlocks when the last rank uses zeros.
+            zero_anchor = sum(t.sum() for t in gathered) * 0.0
+            next_boundary = torch.zeros_like(first_tok) + zero_anchor
         shifted = torch.cat([inputs_embeds[:, 1:, :], next_boundary], dim=1)
     else:
         shifted = F.pad(inputs_embeds[:, 1:, :], (0, 0, 0, 1))

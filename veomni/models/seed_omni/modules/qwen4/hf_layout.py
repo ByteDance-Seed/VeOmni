@@ -36,6 +36,10 @@ import os
 from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 
+import torch
+import torch.distributed as dist
+from torch.distributed.tensor import DTensor, Shard
+
 from ...utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY, OmniHFLayout, OmniHFModuleLayout
 from .llm.configuration import Qwen4LLMConfig
 from .mtp.configuration import Qwen4MTPConfig
@@ -80,7 +84,7 @@ def _read_ple_layer_ids(source_path: str | None) -> List[int]:
     with open(cfg_path, encoding="utf-8") as f:
         raw = json.load(f)
     tc = raw.get("text_config", raw)
-    return [int(i) for i in tc.get("ple_layer_ids", [2])]
+    return sorted({int(i) for i in tc.get("ple_layer_ids", [2])})
 
 
 def _vision_config(hf_config: Any) -> Qwen4VisionEncoderConfig:
@@ -150,6 +154,92 @@ def _tokenizer_assets(model_path: str) -> dict[str, Any]:
     return {}
 
 
+def _contiguous_stride(shape: Tuple[int, ...]) -> Tuple[int, ...]:
+    stride = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        stride[i] = stride[i + 1] * max(shape[i + 1], 1)
+    return tuple(stride)
+
+
+def _crop_ple_tensor_dim0(tensor: torch.Tensor, logical_rows: int) -> torch.Tensor:
+    """Crop trailing dim-0 padding while preserving DTensor row/col sharding."""
+    padded_rows = int(tensor.shape[0])
+    if padded_rows == logical_rows:
+        return tensor
+    if padded_rows < logical_rows:
+        raise ValueError(f"PLE export rows {padded_rows} are shorter than logical rows {logical_rows}.")
+
+    if not isinstance(tensor, DTensor):
+        return tensor[:logical_rows].contiguous()
+
+    row_mesh_dims = [i for i, p in enumerate(tensor.placements) if p == Shard(0)]
+    if not row_mesh_dims:
+        # Dim 0 is unsharded (e.g. col-only sharded or replicated); local dim-0 slice
+        # preserves every existing placement without gathering.
+        new_local = tensor.to_local()[:logical_rows].contiguous()
+        new_shape = torch.Size((logical_rows, *tensor.shape[1:]))
+        return DTensor.from_local(
+            new_local,
+            device_mesh=tensor.device_mesh,
+            placements=tensor.placements,
+            run_check=False,
+            shape=new_shape,
+            stride=_contiguous_stride(tuple(new_shape)),
+        )
+
+    if len(row_mesh_dims) != 1:
+        raise NotImplementedError(f"Unsupported multi-dim Shard(0) placement on PLE export: {tensor.placements}")
+
+    row_dim = row_mesh_dims[0]
+    mesh = tensor.device_mesh
+    row_size = mesh.size(row_dim)
+    row_rank = mesh.get_local_rank(row_dim)
+    local = tensor.to_local()
+
+    old_chunk = (padded_rows + row_size - 1) // row_size
+    new_chunk = (logical_rows + row_size - 1) // row_size
+    old_start = row_rank * old_chunk
+    old_end = min(old_start + int(local.shape[0]), padded_rows)
+
+    if old_chunk == new_chunk:
+        keep = max(0, min(int(local.shape[0]), logical_rows - old_start))
+        new_local = local[:keep].contiguous()
+    else:
+        # Redistribute only the boundary rows along the row mesh dim so dim 0 is never
+        # unsharded while matching canonical DTensor Shard(0) chunk boundaries.
+        row_group = mesh.get_group(row_dim)
+        new_start = min(row_rank * new_chunk, logical_rows)
+        new_end = min(new_start + new_chunk, logical_rows)
+
+        send_splits: List[int] = []
+        for dst in range(row_size):
+            dst_lo = min(dst * new_chunk, logical_rows)
+            dst_hi = min(dst_lo + new_chunk, logical_rows)
+            send_splits.append(max(0, min(old_end, dst_hi) - max(old_start, dst_lo)))
+
+        recv_splits: List[int] = []
+        for src in range(row_size):
+            src_lo = min(src * old_chunk, padded_rows)
+            src_hi = min(src_lo + old_chunk, padded_rows)
+            recv_splits.append(max(0, min(src_hi, new_end) - max(src_lo, new_start)))
+
+        keep_send = sum(send_splits)
+        send_buf = local[:keep_send].contiguous()
+        recv_buf = local.new_empty((new_end - new_start, *local.shape[1:]))
+        dist.all_to_all_single(recv_buf, send_buf, recv_splits, send_splits, group=row_group)
+        new_local = recv_buf
+
+    new_shape = torch.Size((logical_rows, *tensor.shape[1:]))
+    return DTensor.from_local(
+        new_local,
+        device_mesh=mesh,
+        placements=tensor.placements,
+        run_check=False,
+        shape=new_shape,
+        stride=_contiguous_stride(tuple(new_shape)),
+    )
+
+
 def _export_ple_state(model: Any, state_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Crop padded dim-0 rows of ``qwen4_ple`` shards back to checkpoint-native logical rows."""
     from veomni.models.transformers.qwen4_exp.checkpoint_tensor_converter import _ple_rows_from_model
@@ -159,7 +249,7 @@ def _export_ple_state(model: Any, state_dict: Dict[str, Any]) -> Dict[str, Any]:
     for key, tensor in state_dict.items():
         if key in rows_by_name:
             logical_rows, _padded_rows = rows_by_name[key]
-            exported[key] = tensor[:logical_rows].contiguous()
+            exported[key] = _crop_ple_tensor_dim0(tensor, logical_rows)
         else:
             exported[key] = tensor
     return exported
@@ -223,6 +313,7 @@ def build_qwen4_hf_layout(source_path: str | None = None) -> OmniHFLayout:
             "vision_understanding_mtp": "infer/graph_infer_mtp.yaml",
         },
         infer_type="vision_understanding",
+        tied_source_keys={"lm_head.weight": "model.language_model.embed_tokens.weight"},
         load_hf_config=_load_qwen4_hf_config,
     )
 

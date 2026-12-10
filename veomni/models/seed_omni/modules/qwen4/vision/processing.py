@@ -111,6 +111,21 @@ class Qwen4VisionPreprocessor(ModulePreprocessorBase):
             spatial_merge_size=int(spatial_merge_size),
         )
 
+    def bind_dummy_inputs(self, config: Any, dtype: torch.dtype | None = None) -> None:
+        """Training-only FSDP-anchor dummy derived from ``config.vision_config``."""
+        cfg = getattr(config, "vision_config", config)
+        merge = int(getattr(cfg, "spatial_merge_size", self._spatial_merge_size))
+        in_channels = int(getattr(cfg, "in_channels", 3))
+        temporal_patch_size = int(getattr(cfg, "temporal_patch_size", 2))
+        patch_size = int(getattr(cfg, "patch_size", 16))
+        t, h, w = 1, 2 * merge, 2 * merge
+        pixel_row = in_channels * temporal_patch_size * patch_size * patch_size
+        resolved_dtype = dtype or self._dtype or torch.bfloat16
+        self._dtype = resolved_dtype
+        self._spatial_merge_size = merge
+        self._dummy_pixel_values = torch.zeros(t * h * w, pixel_row, dtype=resolved_dtype)
+        self._dummy_grid = [t, h, w]
+
     def set_dummy_inputs(self, dummy_inputs: dict[str, Any] | None) -> None:
         if not dummy_inputs:
             return

@@ -1,3 +1,13 @@
+# `sources` are placeholders: replace each entry with an absolute path (or an
+# `hdfs://` URL) this job can read. `names` are preprocessor keys in
+# veomni/data/seed_omni/preprocess.py — not paths, leave them as they are.
 sources:
-  - path: /path/to/your/sft_dataset
-    weight: 1.0
+  - /path/to/your/sft_dataset
+names:
+  - sharegpt4v_cap_100k
+schedule:
+  - schedule_type: const
+    weights: [1.0]
+level: token
+stopping_strategy: all_exhausted
+upstream_sharded: true

@@ -1031,14 +1031,27 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
 
             top_count = min(self.block_topk, num_blocks)
             block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=device)
-            scores = torch.einsum("blhd,bnd->blnh", q.float(), pooled_keys.float())
-            scores = torch.relu(scores).sum(dim=-1) / (self.index_head_dim**0.5)
-            visible = (block_starts[None, None, :] + self.compress_ratio - 1) <= query_positions[None, :, None]
-            top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
-            selected_starts = block_starts[top_blocks].to(torch.int32)
-            selected_local = (
-                (selected_starts[..., None] + block_offsets).masked_fill(~top_valid[..., None], -1).flatten(-2)
-            )
+            elements_per_query = max(1, batch_size * num_blocks * self.index_n_heads)
+            query_chunk_size = max(1, min(seq_len, 16 * 1024 * 1024 // elements_per_query))
+            selected_chunks = []
+            for query_start in range(0, seq_len, query_chunk_size):
+                query_end = min(query_start + query_chunk_size, seq_len)
+                scores = torch.einsum(
+                    "blhd,bnd->blnh",
+                    q[:, query_start:query_end].float(),
+                    pooled_keys.float(),
+                )
+                scores = torch.relu(scores).sum(dim=-1) / (self.index_head_dim**0.5)
+                visible = (
+                    (block_starts[None, None, :] + self.compress_ratio - 1)
+                    <= query_positions[None, query_start:query_end, None]
+                ).expand(batch_size, -1, -1)
+                top_blocks, top_valid = self.veomni_qsa_indexer(scores, visible, top_count)
+                selected_starts = block_starts[top_blocks].to(torch.int32)
+                selected_chunks.append(
+                    (selected_starts[..., None] + block_offsets).masked_fill(~top_valid[..., None], -1).flatten(-2)
+                )
+            selected_local = torch.cat(selected_chunks, dim=1)
         else:
             selected_local = torch.empty(batch_size, seq_len, 0, dtype=torch.int32, device=device)
 
@@ -1079,6 +1092,12 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         if past_key_values is not None:
             if sp_enabled:
                 raise NotImplementedError("Qwen4-Exp compact QSA does not support a KV/indexer cache under SP/CP.")
+            if (packed_seq_lens is not None and len(packed_seq_lens) > 1) or (
+                cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2
+            ):
+                raise NotImplementedError(
+                    "Qwen4-Exp compact QSA does not support packed multi-segment inputs with a KV/indexer cache."
+                )
             return self._forward_cached(hidden_states, position_embeddings, past_key_values)
         batch_size, local_seq_len, _ = hidden_states.shape
         global_seq_len = local_seq_len * world_size
@@ -1665,6 +1684,12 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             (shard_ids.numel(), first_weight.shape[1]),
             dtype=output_dtype or first_weight.dtype,
         )
+        if shard_ids.numel() == 0:
+            if first_weight.requires_grad and first_weight.numel() > 0:
+                # Keep a zero-valued autograd edge on trainable owners that receive no
+                # routed requests so distributed all-to-all backward never deadlocks.
+                output = output + (first_weight.reshape(-1)[0] * 0).to(output.dtype)
+            return output
         # --- Patch.7: Sort once and take a single host sync for the per-shard
         # split sizes. The previous ``torch.where(shard_ids == shard_idx)[0]``
         # nonzero-synced the match count to the host once per shard per lookup,
@@ -2022,6 +2047,19 @@ class Qwen4ExpTextPLELayer(nn.Module):
     ) -> torch.Tensor:
         if packed_positions is not None and past_key_values is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
+        if past_key_values is not None:
+            ple_sources = getattr(past_key_values, "_qwen4_ple_sources", None)
+            if ple_sources is None:
+                ple_sources = {}
+                past_key_values._qwen4_ple_sources = ple_sources
+            source_mode = "external" if ple_embeddings is not None else "internal"
+            prev_mode = ple_sources.get(self.layer_idx)
+            if prev_mode is not None and prev_mode != source_mode:
+                raise ValueError(
+                    f"Qwen4-Exp PLE layer {self.layer_idx} cannot switch between {prev_mode!r} and {source_mode!r} "
+                    "PLE sources on the same cache without stale n-gram history."
+                )
+            ple_sources[self.layer_idx] = source_mode
         # --- Patch.1: Run the PLE layer with VeOmni sequence-parallel handling. ---
         # Keep FP32 PLE master weights while casting sparse lookup results to the
         # activation dtype before the result all-to-all and downstream projections.

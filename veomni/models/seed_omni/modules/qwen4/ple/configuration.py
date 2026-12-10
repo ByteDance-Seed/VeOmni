@@ -47,7 +47,7 @@ class Qwen4PLEConfig(OmniModuleConfig):
         self.vocab_size = int(vocab_size)
         self.hidden_size = int(hidden_size)
         self.ple_embed_dim = int(ple_embed_dim)
-        self.ple_layer_ids = list(ple_layer_ids) if ple_layer_ids is not None else [2]
+        self.ple_layer_ids = sorted({int(idx) for idx in ple_layer_ids}) if ple_layer_ids is not None else [2]
         self.ngram_size = int(ngram_size)
         self.heads_per_ngram = int(heads_per_ngram)
         self.ngram_vocab_size_base = int(ngram_vocab_size_base)

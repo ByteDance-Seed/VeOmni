@@ -176,3 +176,65 @@ def test_generation_graph_fsm_executes_both_ar_and_mtp_yaml_with_parity():
     n = min(len(ar_tokens), len(mtp_tokens))
     assert n >= 4
     assert ar_tokens[:n] == mtp_tokens[:n], f"FSM AR vs MTP diverged: {ar_tokens[:n]} != {mtp_tokens[:n]}"
+
+    # Verify MTP enforces max_new_tokens strictly on emitted tokens (including prefill token).
+    for budget in (1, 2, 3):
+        with open(os.path.join(_CONFIG_DIR, "infer/graph_infer_mtp.yaml"), encoding="utf-8") as f:
+            spec = yaml.safe_load(f)
+        fsm = GenerationGraph(spec)
+        fsm.reset()
+        for m in modules.values():
+            m.reset_global_inference_state()
+        ctx = {
+            "conversation_list": [ConversationItem(type="text", value=prompt_ids.clone(), role="user")],
+            "generation_kwargs": {"do_sample": False, "max_new_tokens": budget},
+        }
+        with torch.no_grad():
+            for _ in range(10):
+                if fsm.is_done():
+                    break
+                for node in fsm.iter_nodes(ctx):
+                    fn = getattr(modules[node.module], node.method)
+                    out = fn(**ctx)
+                    if isinstance(out, dict):
+                        ctx.update(out)
+                fsm.maybe_transition(ctx)
+        assert fsm.is_done(), f"MTP FSM did not finish within max_new_tokens={budget}"
+        emitted = list(ctx["generated"]["meta"]["token_ids"])
+        assert len(emitted) == budget, f"Expected {budget} emitted tokens, got {len(emitted)}: {emitted}"
+        assert emitted == ar_tokens[:budget]
+
+
+def test_review_guards_layout_ple_config_vision_dummy_and_data_yaml():
+    import torch
+
+    from veomni.models.seed_omni.modules.qwen4.hf_layout import build_qwen4_hf_layout
+    from veomni.models.seed_omni.modules.qwen4.ple.configuration import Qwen4PLEConfig
+    from veomni.models.seed_omni.modules.qwen4.vision.configuration import Qwen4VisionEncoderConfig
+    from veomni.models.seed_omni.modules.qwen4.vision.processing import Qwen4VisionPreprocessor
+
+    # Tied LM-head source alias declared on layout
+    layout = build_qwen4_hf_layout()
+    assert layout.tied_source_keys.get("lm_head.weight") == "model.language_model.embed_tokens.weight"
+
+    # Canonical sorted unique ple_layer_ids
+    ple_cfg = Qwen4PLEConfig(ple_layer_ids=[3, 2, 3])
+    assert ple_cfg.ple_layer_ids == [2, 3]
+    assert ple_cfg.zero_indexed_ple_layer_ids == [1, 2]
+
+    # bind_dummy_inputs matches custom patch_size from vision_config
+    vis_cfg = Qwen4VisionEncoderConfig(
+        vision_config={"patch_size": 4, "temporal_patch_size": 2, "in_channels": 3, "spatial_merge_size": 2}
+    )
+    proc = Qwen4VisionPreprocessor(image_processor=None, video_processor=None)
+    proc.bind_dummy_inputs(vis_cfg, dtype=torch.float32)
+    dummy = proc._make_dummy_image_item()
+    assert dummy.value.shape == (16, 3 * 2 * 4 * 4)
+    assert dummy.value.dtype == torch.float32
+
+    # data.yaml matches veomni_weighted_multisource schema
+    with open(os.path.join(_CONFIG_DIR, "data.yaml"), encoding="utf-8") as f:
+        data_cfg = yaml.safe_load(f)
+    assert isinstance(data_cfg["sources"], list) and all(isinstance(s, str) for s in data_cfg["sources"])
+    assert isinstance(data_cfg["names"], list) and len(data_cfg["names"]) == len(data_cfg["sources"])
+    assert isinstance(data_cfg["schedule"], list) and data_cfg["schedule"][0]["schedule_type"] == "const"

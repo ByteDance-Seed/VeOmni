@@ -411,6 +411,20 @@ class Qwen4TextEncoder(TextEncoder):
         do_sample = bool(sampling.get("do_sample", True))
         temperature = float(sampling.get("temperature", 1.0))
         top_p = float(sampling.get("top_p", 1.0))
+        raw_max_new = (generation_kwargs or {}).get("max_new_tokens")
+        max_new_tokens = int(raw_max_new) if raw_max_new is not None else None
+
+        def _finish() -> Dict[str, Any]:
+            state["text_done"] = True
+            outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
+            outputs["generated"] = self._flush_text_generated(conversation_list)
+            return outputs
+
+        def _budget_exhausted() -> bool:
+            return max_new_tokens is not None and len(self._text_token_cache) >= max_new_tokens
+
+        if _budget_exhausted():
+            return _finish()
 
         target_hidden: torch.Tensor = state["target_hidden"].to(self.device)
         pre_mixer: torch.Tensor = state["pre_mixer_hidden"]
@@ -419,11 +433,8 @@ class Qwen4TextEncoder(TextEncoder):
             # Prefill produced H[0..P-1]; sample first token t_0 from H[P-1].
             t0 = self._sample_token(target_hidden[:, -1:, :], **sampling)
             self._text_token_cache.append(t0)
-            if self._is_stop_token(t0):
-                state["text_done"] = True
-                outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
-                outputs["generated"] = self._flush_text_generated(conversation_list)
-                return outputs
+            if self._is_stop_token(t0) or _budget_exhausted():
+                return _finish()
 
             t0_embed = self._embed_tokens_3d([t0])  # [1, 1, H]
             prompt_embeds: torch.Tensor = state["prompt_input_embeds"]  # [1, P, H]
@@ -476,11 +487,8 @@ class Qwen4TextEncoder(TextEncoder):
             state["accepted_draft"] = True
             state["rollback_tokens"] = 0
             self._text_token_cache.append(draft_id)
-            if self._is_stop_token(draft_id):
-                state["text_done"] = True
-                outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
-                outputs["generated"] = self._flush_text_generated(conversation_list)
-                return outputs
+            if self._is_stop_token(draft_id) or _budget_exhausted():
+                return _finish()
 
             # Bonus token from position 1!
             if not do_sample:
@@ -489,11 +497,8 @@ class Qwen4TextEncoder(TextEncoder):
                 p_bonus = self._logits_to_probs(logits_1, temperature=temperature, top_p=top_p)
                 t_bonus = int(torch.multinomial(p_bonus, num_samples=1).item())
             self._text_token_cache.append(t_bonus)
-            if self._is_stop_token(t_bonus):
-                state["text_done"] = True
-                outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
-                outputs["generated"] = self._flush_text_generated(conversation_list)
-                return outputs
+            if self._is_stop_token(t_bonus) or _budget_exhausted():
+                return _finish()
 
             pair_embeds = self._embed_tokens_3d([draft_id, t_bonus])  # [1, 2, H]
             state["last_emitted_token_id"] = t_bonus
@@ -507,11 +512,8 @@ class Qwen4TextEncoder(TextEncoder):
         state["accepted_draft"] = False
         state["rollback_tokens"] = 1
         self._text_token_cache.append(target_t1)
-        if self._is_stop_token(target_t1):
-            state["text_done"] = True
-            outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
-            outputs["generated"] = self._flush_text_generated(conversation_list)
-            return outputs
+        if self._is_stop_token(target_t1) or _budget_exhausted():
+            return _finish()
 
         t1_embed = self._embed_tokens_3d([target_t1])  # [1, 1, H]
         state["last_emitted_token_id"] = target_t1
