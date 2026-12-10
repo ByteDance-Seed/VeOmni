@@ -30,7 +30,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_qwen_image_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_qwen_image_config as _tiny_config
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability, get_torch_device
 
 
 _OFFICIAL_FORWARD = OfficialQwenImageTransformer2DModel.forward
@@ -427,11 +427,50 @@ def _spy_flash_attn_varlen():
             fa_utils.lazy_import_flash_attention(prev_loaded)
 
 
+def _has_fa2_cuda_devices(count: int = 1) -> bool:
+    """Return whether ``count`` visible CUDA devices satisfy the FA2 row's hardware requirement."""
+    if not IS_CUDA_AVAILABLE or runner_device_count() < count:
+        return False
+    if torch.version.hip is not None:
+        return True
+    accelerator = get_torch_device()
+    if accelerator.device_count() < count:
+        return False
+    return all(get_gpu_compute_capability(idx) >= 80 for idx in range(count))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_qwen_image_forward_with_zero_layers_skips_mask_preparation():
+    """A zero-block model should skip block mask preparation instead of indexing an empty ModuleList."""
+    from veomni.models import get_model_class
+    from veomni.models.diffusers.qwen_image.qwen_image_transformer import modeling_qwen_image_transformer as modeling
+
+    config = _tiny_config(num_layers=0)
+    config._set_ops_implementation(_sdpa_ops_config())
+    model = get_model_class(config)(config)
+    height, width, text_len = 2, 2, 3
+    out = modeling.QwenImageTransformer2DModel_forward(
+        model,
+        hidden_states=torch.randn(1, height * width, 16),
+        encoder_hidden_states=torch.randn(1, text_len, 32),
+        encoder_hidden_states_mask=torch.tensor([[True, False, True]]),
+        timestep=torch.tensor([0.5]),
+        img_shapes=[[(1, height, width)]],
+        return_dict=False,
+    )[0]
+    assert out.shape == (1, height * width, 16)
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Real FlashAttention-2 varlen test requires CUDA")
+@pytest.mark.skipif(
+    not _has_fa2_cuda_devices(1),
+    reason="Real FlashAttention-2 varlen test requires an SM80+ CUDA (or ROCm) GPU",
+)
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_qwen_image_real_fa2_varlen_matches_sdpa_on_cuda(checkpointing):
     """Exercise the real CUDA FlashAttention-2 varlen kernel with middle text padding."""
+    if not _has_fa2_cuda_devices(1):
+        pytest.skip("Real FlashAttention-2 varlen test requires an SM80+ CUDA (or ROCm) GPU")
     try:
         __import__("flash_attn")
     except Exception as exc:
@@ -595,11 +634,13 @@ def _qwen_image_fa2_sp2_worker():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2))
 @pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or runner_device_count() < 2,
-    reason="Two accessible CUDA GPUs are required",
+    not _has_fa2_cuda_devices(2),
+    reason="Two accessible SM80+ CUDA (or ROCm) GPUs are required",
 )
 def test_qwen_image_real_fa2_varlen_sp2_matches_sp1_on_cuda():
     """Verify real CUDA FA2 varlen under Ulysses SP2 with non-divisible sequence lengths."""
+    if not _has_fa2_cuda_devices(2):
+        pytest.skip("Two accessible SM80+ CUDA (or ROCm) GPUs are required")
     try:
         __import__("flash_attn")
     except Exception as exc:
@@ -607,9 +648,6 @@ def test_qwen_image_real_fa2_varlen_sp2_matches_sp1_on_cuda():
 
     from tests.tools.launch_utils import torchrun
 
-    accelerator = get_torch_device()
-    if not accelerator.is_available() or accelerator.device_count() < 2:
-        pytest.skip("Two accessible CUDA GPUs are required")
     torchrun(_qwen_image_fa2_sp2_worker, world_size=2)
 
 

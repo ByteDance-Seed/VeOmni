@@ -496,7 +496,11 @@ def QwenImageTransformer2DModel_forward(
             block_attention_kwargs["attention_mask"] = joint_mask
 
     # This forward is also patched onto the diffusers class, so consult the installed processor.
-    if "attention_mask" in block_attention_kwargs and block_attention_kwargs["attention_mask"] is not None:
+    if (
+        self.transformer_blocks
+        and "attention_mask" in block_attention_kwargs
+        and block_attention_kwargs["attention_mask"] is not None
+    ):
         joint_sequence_length = hidden_states.shape[1] + encoder_hidden_states.shape[1]
         if sp_enabled:
             joint_sequence_length *= sp_size
