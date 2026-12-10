@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_vl.modeling_qwen3_vl
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import copy
 import itertools
@@ -34,7 +34,7 @@ from transformers.generation import GenerationMixin
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 from transformers.processing_utils import Unpack
@@ -62,7 +62,6 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask
 from veomni.ops import VeomniOp
 from veomni.utils.constants import IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
-from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import (  # noqa: F401  surfaced for forward log_probs path
     FusedLinearAuxOutput,
     FusedLinearAuxOutputMixin,
@@ -364,43 +363,6 @@ class Qwen3VLVisionPatchMerger(nn.Module):
         x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
         x = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
         return x
-
-
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
 
 
 # ======================================================================
@@ -1011,8 +973,7 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
     #    so the padded tokens belong to a valid attention window
     # 4. precompute max_seqlen once here (single CPU-GPU sync hoisted out
     #    of the attention layer loop) and thread it into each block
-    # 5. on NPU, move cu_seqlens to CPU — NPU FA2 varlen path requires it
-    # 6. return BaseModelOutputWithDeepstackFeatures (v5 contract: the v4
+    # 5. return BaseModelOutputWithDeepstackFeatures (v5 contract: the v4
     #    path returned `(merged, deepstack_list)` as a bare tuple)
     # ================================================================
     @merge_with_config_defaults
@@ -1123,11 +1084,6 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
                 max_seqlen = max(max_seqlen, sp_pad_seq_len)
         # --- Patch.4 ---
 
-        # --- Patch.5 ---
-        if IS_NPU_AVAILABLE:
-            cu_seqlens = cu_seqlens.cpu()
-        # --- Patch.5 ---
-
         for layer_num, blk in enumerate(self.blocks):
             hidden_states = blk(
                 hidden_states,
@@ -1146,13 +1102,13 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
 
         merged_hidden_states = self.merger(hidden_states)
 
-        # --- Patch.6 ---
+        # --- Patch.5 ---
         return BaseModelOutputWithDeepstackFeatures(
             last_hidden_state=hidden_states,
             pooler_output=merged_hidden_states,
             deepstack_features=deepstack_feature_lists,
         )
-        # --- Patch.6 ---
+        # --- Patch.5 ---
 
     # ================================================================
     # Patch: Qwen3VLVisionModel.dummy_forward (new)
@@ -1967,18 +1923,6 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
             attentions=outputs.attentions,
             rope_deltas=self.rope_deltas,
         )
-
-
-@auto_docstring
-@dataclass
-class Qwen3VLCausalLMOutputWithPast(CausalLMOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The rope index difference between sequence length and multimodal rope.
-        The attribute is deprecated and will be removed in v5.20, use `model.base_model.rope_deltas` instead.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
 
 
 # ======================================================================

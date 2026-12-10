@@ -13,9 +13,10 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.deepseek_v4.modeling_deepseek_v4
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 from functools import partial
+from types import SimpleNamespace
 from typing import Optional
 
 import torch
@@ -74,7 +75,6 @@ from veomni.models.transformers.deepseek_v4.packed_utils import (
 )
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.dsa.sparse_mqa_target import sparse_mqa_target_fwd
-from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs, MoeModelOutputWithIndexerKL
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
@@ -421,8 +421,8 @@ class DeepseekV4HCACompressor(nn.Module):
         self.position_bias = nn.Parameter(torch.empty(self.compress_rate, self.head_dim))
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
-        if IS_NPU_AVAILABLE:
-            self.position_bias._veomni_fsdp_shard_dim = 1
+        # compress_rate can be smaller than the FSDP world; shard the long dim.
+        self.position_bias._veomni_fsdp_shard_dim = 1
         self.veomni_rope = VeomniOp("rope", "deepseek_v4", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_kv_round = VeomniOp(
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.hca_kv"
@@ -444,6 +444,7 @@ class DeepseekV4HCACompressor(nn.Module):
         # compressor called directly is unaffected.
         build_indexer_loss: bool = False,
     ) -> tuple[torch.Tensor, CompressedCandidates]:
+        del build_indexer_loss
         if (packed_sequence_slices is None) != (packed_compression_metadata is None):
             raise ValueError("Packed sequence slices and compression metadata must be provided together")
         batch, _, _ = hidden_states.shape
@@ -506,10 +507,8 @@ class DeepseekV4HCACompressor(nn.Module):
                 rate_metadata,
                 overlap=False,
                 apply_rope=self.veomni_rope,
+                anchor_empty=True,
             )
-            if IS_NPU_AVAILABLE and compressed.shape[1] == 0:
-                anchor = (self.kv_norm(kv[..., : self.head_dim]).sum() + gate.sum() + self.position_bias.sum()) * 0.0
-                compressed = compressed + anchor.to(compressed.dtype)
             if cp_enabled:
                 compressed = all_gather_compressed_rows(compressed, shard.counts, cp_group)
             compressed = self.veomni_kv_round(compressed, rope_features=self.rotary_emb.config.qk_rope_head_dim)
@@ -652,8 +651,8 @@ class DeepseekV4Indexer(nn.Module):
         )
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
         self.scorer = DeepseekV4IndexerScorer(config)
-        if IS_NPU_AVAILABLE:
-            self.position_bias._veomni_fsdp_shard_dim = 1
+        # compress_rate can be smaller than the FSDP world; shard the long dim.
+        self.position_bias._veomni_fsdp_shard_dim = 1
         self.veomni_dsa_indexer = VeomniOp(
             "dsa_indexer",
             "deepseek_v4",
@@ -704,18 +703,14 @@ class DeepseekV4Indexer(nn.Module):
         # replicated. So the compressed *keys* have to stay global, and the indexer
         # runs the same own-your-windows-then-all-gather compression its compressor
         # does -- it cannot reuse that result, because it summarises the same windows
-        # through its own projections at ``index_head_dim``. Only the query axis is
-        # local, and ``query_offset`` is what keeps a local query row addressing its
-        # absolute position.
+        # through its own projections at ``index_head_dim``.
         parallel_state = get_parallel_state()
         cp_enabled = parallel_state.cp_enabled and cache_layer is None
-        query_offset = 0
         if cp_enabled:
             cp_group = parallel_state.cp_group
             cp_rank = parallel_state.cp_rank
             local_seq_len = seq_len
             rate = self.compress_rate
-            query_offset = cp_rank * local_seq_len
             shard = plan_compressor_shard(
                 role="DeepSeek V4 Lightning Indexer",
                 rate=rate,
@@ -852,25 +847,9 @@ class DeepseekV4Indexer(nn.Module):
         query_weights = weights.transpose(0, 1)
         query_range_starts = None if packed_ranges is None else packed_ranges[0]
         query_range_ends = None if packed_ranges is None else packed_ranges[1]
-        # A local query row ``i`` is global row ``query_offset + i``; off the context
-        # parallel path ``query_offset`` is zero and this is the arange it always was.
-        # Only the CANN indexer kernel switches layout when ``query_range_starts`` is
-        # ``None``; ``eager`` and ``tilelang`` always construct causal ranges when none
-        # are passed, so computing them directly from ``position_ids`` avoids a
-        # data-dependent ``torch.equal`` check (host sync + ``torch.compile`` graph break).
-        if query_range_starts is None:
-            if cp_enabled or getattr(self.veomni_dsa_indexer, "impl", None) != "cann":
-                query_range_starts = torch.zeros(seq_len, device=q.device, dtype=torch.int32)
-                query_range_ends = ((position_ids[0] + 1) // self.compress_rate).to(torch.int32)
-            else:
-                canonical_positions = (
-                    (torch.arange(seq_len, device=position_ids.device) + query_offset)
-                    .unsqueeze(0)
-                    .expand_as(position_ids)
-                )
-                if not torch.equal(position_ids, canonical_positions):
-                    query_range_starts = torch.zeros(seq_len, device=q.device, dtype=torch.int32)
-                    query_range_ends = ((position_ids[0] + 1) // self.compress_rate).to(torch.int32)
+        if query_range_starts is None and cp_enabled:
+            query_range_starts = torch.zeros(seq_len, device=q.device, dtype=torch.int32)
+            query_range_ends = ((position_ids[0] + 1) // self.compress_rate).to(torch.int32)
         # Ulysses partitions the full-sequence queries here and stitches the
         # selection back together below; CP received them already partitioned and
         # wants the result per shard, so both halves fall away together. One flag
@@ -879,8 +858,7 @@ class DeepseekV4Indexer(nn.Module):
         if ulysses_query_partition:
             if query_range_starts is None and query_range_ends is None:
                 query_range_starts = torch.zeros(seq_len, device=q.device, dtype=torch.int32)
-                query_positions = torch.arange(seq_len, device=q.device, dtype=torch.int32)
-                query_range_ends = (query_positions + 1) // self.compress_rate
+                query_range_ends = ((position_ids[0] + 1) // self.compress_rate).to(torch.int32)
             if seq_len % parallel_state.ulysses_size != 0:
                 raise ValueError(
                     f"DeepSeek-V4 indexer sequence length ({seq_len}) must be divisible by "
@@ -895,6 +873,19 @@ class DeepseekV4Indexer(nn.Module):
                 query_range_starts = query_range_starts[query_start:query_end]
                 query_range_ends = query_range_ends[query_start:query_end]
 
+        # Packed, CP, and Ulysses already pass ranges. On the plain path the CANN
+        # kernel selects by query row and never reads ``position_ids``. Attention
+        # has already appended this step, so the cache length is the KV buffer.
+        # Queries that fill it are ``0..S-1``, including an empty-cache prefill.
+        # A shorter query is decode. The length is a Python int from the cache
+        # shape, so this does not sync the position values.
+        cann_kwargs: dict[str, bool] = {}
+        if query_range_starts is None and self.veomni_dsa_indexer.impl == "cann":
+            if past_key_values is None:
+                queries_fill_kv = True
+            else:
+                queries_fill_kv = past_key_values.get_seq_length(layer_idx) == seq_len
+            cann_kwargs["positions_are_canonical"] = queries_fill_kv
         index_score, top_k_indices = self.veomni_dsa_indexer(
             query,
             compressed_kv.transpose(0, 1),
@@ -904,6 +895,9 @@ class DeepseekV4Indexer(nn.Module):
             cu_seqlen_ks=query_range_starts,
             cu_seqlen_ke=query_range_ends,
             packed_sequence_slices=packed_sequence_slices,
+            position_ids=position_ids if query_range_starts is None else None,
+            require_score_grad=build_indexer_loss,
+            **cann_kwargs,
         )
         if ulysses_query_partition:
             top_k_indices = gather_outputs(
@@ -960,8 +954,8 @@ class DeepseekV4CSACompressor(nn.Module):
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
         self.indexer = DeepseekV4Indexer(config, layer_idx)
-        if IS_NPU_AVAILABLE:
-            self.position_bias._veomni_fsdp_shard_dim = 1
+        # compress_rate can be smaller than the FSDP world; shard the long dim.
+        self.position_bias._veomni_fsdp_shard_dim = 1
         self.veomni_rope = VeomniOp("rope", "deepseek_v4", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_kv_round = VeomniOp(
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.csa_kv"
@@ -980,12 +974,6 @@ class DeepseekV4CSACompressor(nn.Module):
     ) -> tuple[torch.Tensor, CompressedCandidates]:
         if (packed_sequence_slices is None) != (packed_compression_metadata is None):
             raise ValueError("Packed sequence slices and compression metadata must be provided together")
-        if IS_NPU_AVAILABLE and build_indexer_loss:
-            raise NotImplementedError(
-                "dsa_indexer_loss is not implemented on NPU: the objective's student "
-                "distribution is the TileLang Lightning Indexer's per-slot scores, and that "
-                "kernel is CUDA-only. Set dsa_indexer_loss: false under model.model_config."
-            )
         batch = hidden_states.shape[0]
         cache_layer: DeepseekV4CSACache = past_key_values.layers[layer_idx] if past_key_values is not None else None
         kv = self.kv_proj(hidden_states)
@@ -1040,10 +1028,8 @@ class DeepseekV4CSACompressor(nn.Module):
                 rate_metadata,
                 overlap=True,
                 apply_rope=self.veomni_rope,
+                anchor_empty=True,
             )
-            if IS_NPU_AVAILABLE and compressed.shape[1] == 0:
-                anchor = (self.kv_norm(kv[..., : self.head_dim]).sum() + gate.sum() + self.position_bias.sum()) * 0.0
-                compressed = compressed + anchor.to(compressed.dtype)
             if cp_enabled:
                 compressed = all_gather_compressed_rows(compressed, shard.counts, cp_group)
             compressed = self.veomni_kv_round(compressed, rope_features=self.rotary_emb.config.qk_rope_head_dim)
@@ -1142,102 +1128,6 @@ class DeepseekV4CSACompressor(nn.Module):
         return compressed_kv, CompressedCandidates(topk_indices=top_k_indices, indexer_scores=indexer_scores)
 
 
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-# ======================================================================
-# [PATCHED FUNCTION] eager_attention_forward
-# Reason: Always call the local dsa_attention deepseek_v4 VeomniOp
-# ======================================================================
-# ================================================================
-# Patch: eager_attention_forward
-# Hand the local dsa_attention deepseek_v4 VeomniOp the structured sparse
-# contract that DeepseekV4Attention.forward assembled, translated out of the
-# Transformers attention-interface call face.
-# ================================================================
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float | int = 0.0,
-    **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    del value
-    output_attentions = bool(kwargs.get("output_attentions", False)) or bool(
-        getattr(module.config, "output_attentions", False)
-    )
-    compressed_kv = kwargs.get("dsa_compressed_kv")
-    # ``[B, S_kv, D]`` rows: MQA, so the single KV head is squeezed out rather
-    # than carried through the op and squeezed by each implementation.
-    compressed_rows = None if compressed_kv is None else compressed_kv[:, 0]
-    candidates = kwargs.get("dsa_compressed_candidates")
-    # ``indexer_target_width`` is how ``DeepseekV4Attention.forward`` asks for the
-    # indexer loss's teacher distribution: the width of the compressed slice it
-    # wants scored, and the signal that this call returns three values instead of
-    # two. Only that forward sets it, and only when its own gate is on.
-    target_width = kwargs.get("indexer_target_width")
-    query_rows = query.transpose(1, 2)
-    attn_result = module.veomni_dsa_attention(
-        query_rows,
-        key[:, 0],
-        compressed_rows,
-        kwargs.get("s_aux", module.sinks),
-        kwargs["dsa_position_ids"],
-        sliding_window=module.sliding_window,
-        compress_ratio=getattr(module.compressor, "compress_rate", 1),
-        candidates=candidates,
-        packed_sequence_slices=kwargs.get("packed_sequence_slices"),
-        query_offset=kwargs.get("dsa_query_offset", 0),
-        attention_mask=attention_mask,
-        sm_scale=scaling,
-        return_lse=target_width is not None,
-        dropout=dropout,
-        return_attn_weights=output_attentions,
-    )
-    if target_width is not None:
-        attn_output, lse = attn_result
-        # One forward, and the teacher reads *its* LSE. That LSE is the true CSA
-        # denominator only because the attention above scored the sliding window
-        # as well as the compressed entries and folded the sink into the same
-        # sumexp. A second forward over the compressed slice alone would produce a
-        # plausible, decreasing loss that trains the indexer toward the wrong
-        # distribution.
-        target = sparse_mqa_target_fwd(
-            query_rows.contiguous(),
-            compressed_rows.contiguous(),
-            candidates.topk_indices.to(torch.int32).contiguous(),
-            lse,
-            scaling,
-        )
-        # A row the teacher gave no mass at all goes out as exactly zero rather
-        # than as ``0 / tiny``. The two differ: dividing by the clamp raises the
-        # denominator instead of the numerator, so a row whose mass is denormal
-        # rather than zero comes back summing to something in (0, 1) -- neither a
-        # distribution nor an absence of one, and ``indexer_kl_terms`` weights it
-        # as though it were the former. Zero is the case that says "nothing to
-        # learn from this row", and the KL excludes it from both of its terms.
-        target_mass = target.sum(-1, keepdim=True)
-        tiny = torch.finfo(torch.float32).tiny
-        target = torch.where(target_mass > tiny, target / target_mass.clamp_min(tiny), 0.0)
-        return attn_output, None, target
-    if output_attentions:
-        attn_output, attn_weights = attn_result
-        return attn_output, attn_weights
-    return attn_result, None
-
-
 COMPRESSOR_CLASSES = {
     "sliding_attention": None,
     "compressed_sparse_attention": DeepseekV4CSACompressor,
@@ -1315,7 +1205,6 @@ class DeepseekV4Attention(nn.Module):
             "deepseek_v4",
             config.ops_config.dsa_attention_implementation,
         )
-        self.veomni_attn = VeomniOp("attention", "standard", config.ops_config.attn_implementation)
         self.veomni_rope = VeomniOp("rope", "deepseek_v4", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_kv_round = VeomniOp(
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.window_kv"
@@ -1435,18 +1324,6 @@ class DeepseekV4Attention(nn.Module):
                 build_indexer_loss=build_indexer_loss,
             )
 
-        attention_interface = self.veomni_attn
-        kwargs = {key: value for key, value in kwargs.items() if key != "s_aux"}
-        # What a query may read, in the terms the kernels are specified in: a sliding
-        # window over the full-resolution rows plus the compressor's own selection.
-        # Which of those an implementation expands into an explicit candidate list is
-        # the implementation's business, so none of it is decided here.
-        kwargs["dsa_compressed_kv"] = compressed_kv
-        kwargs["dsa_compressed_candidates"] = compressed_candidates
-        kwargs["dsa_position_ids"] = compressor_position_ids
-        # Query rows and KV rows coincide off the CP and decode paths; where they do
-        # not, this is what rebases a query onto its absolute full-resolution row.
-        kwargs["dsa_query_offset"] = query_offset
         if build_indexer_loss:
             index_score = compressed_candidates.indexer_scores if compressed_candidates is not None else None
             if index_score is None:
@@ -1458,35 +1335,79 @@ class DeepseekV4Attention(nn.Module):
             # The width of the compressed slice the teacher is asked for, read off the
             # *scores* so that the KL pairs slot ``j`` of the teacher with the score
             # ``index_score[..., j]``.
-            kwargs["indexer_target_width"] = index_score.shape[-1]
-            if kwargs["indexer_target_width"] != compressed_candidates.topk_indices.shape[-1]:
+            indexer_target_width = index_score.shape[-1]
+            if indexer_target_width != compressed_candidates.topk_indices.shape[-1]:
                 raise RuntimeError(
-                    f"the indexer scored {kwargs['indexer_target_width']} slots while the compressor selected "
+                    f"the indexer scored {indexer_target_width} slots while the compressor selected "
                     f"{compressed_candidates.topk_indices.shape[-1]}: the KL pairs slot j of the teacher with "
                     "index_score[..., j], so the two must be the same width"
                 )
-        attention_outputs = attention_interface(
-            self,
-            q,
-            kv,
-            kv,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
+
+        output_attentions = bool(kwargs.get("output_attentions", False)) or bool(
+            getattr(self.config, "output_attentions", False)
+        )
+        # ``[B, S_kv, D]`` rows: MQA, so the single KV head is squeezed out rather
+        # than carried through the op and squeezed by each implementation.
+        compressed_rows = None if compressed_kv is None else compressed_kv[:, 0]
+        query_rows = q.transpose(1, 2)
+        # Hand the local ``dsa_attention`` / ``deepseek_v4`` op the structured sparse
+        # contract directly: a sliding window over full-resolution rows plus the
+        # compressor's own selection. Query rows and KV rows coincide off the CP and
+        # decode paths; where they do not, ``query_offset`` rebases a query onto its
+        # absolute full-resolution row.
+        attn_result = self.veomni_dsa_attention(
+            query_rows,
+            kv[:, 0],
+            compressed_rows,
+            s_aux,
+            compressor_position_ids,
             sliding_window=self.sliding_window,
-            s_aux=s_aux,
-            **kwargs,
+            compress_ratio=getattr(self.compressor, "compress_rate", 1),
+            candidates=compressed_candidates,
+            packed_sequence_slices=kwargs.get("packed_sequence_slices"),
+            query_offset=query_offset,
+            attention_mask=attention_mask,
+            sm_scale=self.scaling,
+            return_lse=build_indexer_loss,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            return_attn_weights=output_attentions,
         )
         if build_indexer_loss:
-            attn_output, attn_weights, target = attention_outputs
+            attn_output, lse = attn_result
+            attn_weights = None
+            # One forward, and the teacher reads *its* LSE. That LSE is the true CSA
+            # denominator only because the attention above scored the sliding window
+            # as well as the compressed entries and folded the sink into the same
+            # sumexp. A second forward over the compressed slice alone would produce a
+            # plausible, decreasing loss that trains the indexer toward the wrong
+            # distribution.
+            target = sparse_mqa_target_fwd(
+                query_rows.contiguous(),
+                compressed_rows.contiguous(),
+                compressed_candidates.topk_indices.to(torch.int32).contiguous(),
+                lse,
+                self.scaling,
+            )
+            # A row the teacher gave no mass at all goes out as exactly zero rather
+            # than as ``0 / tiny``. The two differ: dividing by the clamp raises the
+            # denominator instead of the numerator, so a row whose mass is denormal
+            # rather than zero comes back summing to something in (0, 1) -- neither a
+            # distribution nor an absence of one, and ``indexer_kl_terms`` weights it
+            # as though it were the former. Zero is the case that says "nothing to
+            # learn from this row", and the KL excludes it from both of its terms.
+            target_mass = target.sum(-1, keepdim=True)
+            tiny = torch.finfo(torch.float32).tiny
+            target = torch.where(target_mass > tiny, target / target_mass.clamp_min(tiny), 0.0)
             kl_terms, uniform_terms = indexer_kl_terms(index_score, target)
             indexer_kl = kl_terms.sum()
             # Summed over exactly the rows the KL is summed over, so the two travel the
             # whole way to the metric through the same denominators and the ratio taken at
             # the end is a ratio of means.
             indexer_uniform = uniform_terms.sum()
+        elif output_attentions:
+            attn_output, attn_weights = attn_result
         else:
-            attn_output, attn_weights = attention_outputs
+            attn_output, attn_weights = attn_result, None
 
         if ulysses_enabled and not cp_enabled:
             # eager/TileLang return [B, S_full, H_local, D]; restore local seq + full heads.
@@ -2193,8 +2114,17 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                 # the wrong rows.
                 mask_embeds = inputs_embeds.new_empty(inputs_embeds.shape[0], full_seq_len, inputs_embeds.shape[-1])
                 mask_position_ids = full_position_ids
+            # ``DeepseekV4Model`` already constructs full-sequence ``mask_embeds`` when
+            # SP is enabled because ``veomni_dsa_attention`` consumes the full-width 4D
+            # additive mask directly; pin the mask builder to ``"eager"`` so Ulysses SP
+            # does not scale ``q_length``/``kv_length`` a second time.
+            mask_config = SimpleNamespace(
+                _attn_implementation="eager",
+                sliding_window=self.config.sliding_window,
+                is_causal=getattr(self.config, "is_causal", True),
+            )
             causal_mask = create_sliding_window_causal_mask(
-                config=self.config,
+                config=mask_config,
                 inputs_embeds=mask_embeds,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,

@@ -32,12 +32,12 @@ three management devices (`davinci_manager` / `devmm_svm` / `hisi_hdc`) in
 addition to `ASCEND_VISIBLE_DEVICES`. A plain runc container with raw
 `/dev/davinci*` mounts enumerates devices but every aclnn op fails with
 `SpaceRegistry is nullptr`. See
-[Ascend Docker usage](../hardware_support/AscendDockerUsage/overview.md) for details.
+[Ascend NPU support](../hardware_support/ascend_npu.md) for details.
 
 K3-specific operators need extra packages (inside the container):
 
 ```bash
-pip install transformers==5.16.1
+pip install transformers==5.24.1
 pip install ruff==0.13.2 pytest expecttest rich
 # KDA AscendC kernels (chunked KDA fwd/bwd): local build of fla-npu; its
 # setup.py also builds and installs the AscendC OPP custom-op pack (needs
@@ -267,7 +267,8 @@ performance.
 
 Table provenance — NPU: CANN 9.1.0, torch_npu 2.10.0.post2,
 `flash-linear-attention-npu-a2 26.10.0+main.dev3f4c016`; GPU: an offline
-environment (torch 2.11.0+cu130, transformers 5.16.1, tokenizers 0.23.3),
+environment (torch 2.11.0+cu130, transformers 5.16.1 at the time of measurement,
+now 5.24.1, tokenizers 0.23.3),
 KDA pinned to the eager reference. Cross-machine data identity is
 enforced by a fingerprint protocol (dataset manifest hashes,
 order-critical library pins, and a first-batch `input_ids` diff), so a

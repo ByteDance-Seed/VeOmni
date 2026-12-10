@@ -170,6 +170,18 @@ def test_deepseek_v4_ops_overrides_follow_active_device(monkeypatch, device_type
     assert f"--model.ops_implementation.moe_implementation={expected_moe}" in overrides
 
 
+@pytest.mark.parametrize(
+    ("model_name", "expected_attn"), [(None, "sdpa"), ("qwen3", "sdpa"), ("deepseek_v4", "eager")]
+)
+def test_xpu_ops_overrides_pin_attention_only(monkeypatch, model_name, expected_attn):
+    monkeypatch.setattr(training_utils, "get_device_type", lambda: "xpu")
+
+    # The fused kernels the GPU table names for DeepSeek-V4 are left unset.
+    assert training_utils.resolve_ops_overrides(model_name) == [
+        f"--model.ops_implementation.attn_implementation={expected_attn}"
+    ]
+
+
 def test_deepseek_v3_gpu_keeps_default_moe(monkeypatch):
     monkeypatch.setattr(training_utils, "get_device_type", lambda: MOE_TRITON_DEVICE_TYPES[0])
 
@@ -187,5 +199,10 @@ def test_make_eager_ops_config_covers_every_kernel_field():
     for field in fields(OpsImplementationConfig):
         # `eager` is not "off" for kv_round: it is a real row that rounds stored
         # tensors, so the eager config names the `none` row instead.
-        expected = "none" if field.name == "kv_round_implementation" else "eager"
+        if field.name == "kv_round_implementation":
+            expected = "none"
+        elif field.name == "attn_implementation":
+            expected = OpsImplementationConfig.normalize_attention_backend("eager")
+        else:
+            expected = "eager"
         assert getattr(selection, field.name) == expected, field.name

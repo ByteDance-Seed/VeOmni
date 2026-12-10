@@ -29,6 +29,7 @@ from torch.utils.checkpoint import noop_context_fn
 
 from ..arguments import MixedPrecisionConfig
 from ..arguments.arguments_types import (
+    DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     validate_expert_fsdp_shard_dim,
     validate_low_precision_reduce_scatter_comm,
 )
@@ -533,18 +534,70 @@ def _divide_extra_parallel_grads_like_fsdp(model: "nn.Module", parallel_state, f
             param.register_hook(lambda grad, factor=factor: grad / factor)
 
 
+def _fsdp_reduce_scatter_size(mesh) -> int:
+    """Size of the FSDP reduce-scatter axis (innermost dim on 2D HSDP, sole dim on 1D)."""
+    if mesh is None:
+        return 1
+    ndim = getattr(mesh, "ndim", 1)
+    return int(mesh.size(ndim - 1) if ndim > 1 else mesh.size())
+
+
+def _configure_extra_parallel_reduce_scatter(
+    module: FSDPModule,
+    gradient_divide_factor: float,
+    *,
+    reduce_scatter_size: int,
+    mixed_precision: Optional[MixedPrecisionConfig] = None,
+) -> None:
+    """Use ``ReduceOp.SUM`` + local post-divide for multi-rank ExtraParallel FSDP2 units.
+
+    When ``gradient_divide_factor != reduce_scatter_size`` (true whenever ``para_size > 1``),
+    PyTorch defaults to ``_make_nccl_premul_sum(1 / factor)``, which silently zeroes BF16
+    gradients on NCCL (``ncclRedOpCreatePreMulSum`` copies the low 2 bytes of the host FP32
+    scalar, i.e. ``0x0000`` for every ``1 / 2^k``), disables NVLS, and fails on Gloo.
+    Enabling ``set_force_sum_reduction_for_comms(True)`` switches to ``ReduceOp.SUM`` +
+    ATen post-division. Must stay gated on ``reduce_scatter_size > 1``: singleton groups
+    already divide in PyTorch's singleton copy branch and would otherwise divide twice.
+    """
+    module.set_gradient_divide_factor(gradient_divide_factor)
+    if reduce_scatter_size <= 1:
+        return
+    if hasattr(module, "set_force_sum_reduction_for_comms"):
+        module.set_force_sum_reduction_for_comms(True)
+    elif (
+        mixed_precision is not None
+        and mixed_precision.enable
+        and (mixed_precision.reduce_dtype or mixed_precision.param_dtype) == "bfloat16"
+    ):
+        from ..utils.device import IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
+
+        if not (IS_NPU_AVAILABLE or IS_MLU_AVAILABLE):
+            raise RuntimeError(
+                "BF16 gradient reduction over a multi-rank ExtraParallel reduce-scatter group "
+                "requires FSDPModule.set_force_sum_reduction_for_comms (to avoid NCCL PreMulSum "
+                "silently zeroing gradients). Upgrade PyTorch or set reduce_dtype='float32'."
+            )
+
+
 def _configure_fsdp_gradient_reduction(
     module: FSDPModule,
     *,
     gradient_divide_factor: float,
+    reduce_scatter_size: int,
     use_low_precision_transport: bool,
     transport_reduction_scales: dict[nn.Module, float],
+    mixed_precision: Optional[MixedPrecisionConfig] = None,
 ) -> None:
     if use_low_precision_transport:
         transport_reduction_scales[module] = 1.0 / gradient_divide_factor
     else:
         # Singleton, cross-node and unknown-placement groups keep native scaling.
-        module.set_gradient_divide_factor(gradient_divide_factor)
+        _configure_extra_parallel_reduce_scatter(
+            module,
+            gradient_divide_factor,
+            reduce_scatter_size=reduce_scatter_size,
+            mixed_precision=mixed_precision,
+        )
 
 
 def parallelize_model_fsdp2(
@@ -560,6 +613,8 @@ def parallelize_model_fsdp2(
     expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
+    *,
+    low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
 ) -> "nn.Module":
     """
@@ -613,11 +668,14 @@ def parallelize_model_fsdp2(
         )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim)
     use_low_precision_transport = validate_low_precision_reduce_scatter_comm(
-        low_precision_reduce_scatter_comm, mixed_precision
+        low_precision_reduce_scatter_comm, mixed_precision, hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes
     )
     if use_low_precision_transport:
-        if get_device_type() != "cuda":
-            raise RuntimeError("Low-precision ReduceScatter transport is only supported on CUDA/NCCL.")
+        device_type = get_device_type()
+        if device_type not in ("cuda", "npu"):
+            raise RuntimeError("Low-precision ReduceScatter transport requires CUDA/NCCL or Ascend/HCCL.")
+        if device_type == "npu" and (mixed_precision.param_dtype != "bfloat16" or parallel_state.dp_replicate_enabled):
+            raise ValueError("Ascend/HCCL low-precision ReduceScatter requires BF16 transport without HSDP replicas.")
     elif low_precision_reduce_scatter_comm:
         logger.info_rank0("Parameter dtype matches reduce dtype; using the native PyTorch collective.")
 
@@ -971,18 +1029,27 @@ def parallelize_model_fsdp2(
                 # experts_mod.set_gradient_divide_factor(parallel_state.ep_size)
                 # but for torch 2.7 we still use set_reduce_scatter_divide_factor(parallel_state.ep_size)
                 gradient_divide_factor = parallel_state.extra_parallel_gradient_divide_factor(para)
+                para_rs_size = _fsdp_reduce_scatter_size(extra_parallel_fsdp_kwargs[para]["mesh"])
                 logger.info(f"setting grad divide factor for {para} module to {gradient_divide_factor}")
-                if IS_NPU_AVAILABLE:
-                    # NPU is using torch 2.7
+                if IS_NPU_AVAILABLE and (
+                    transport_reduction_scales is None or not extra_parallel_transport_enabled[para]
+                ):
                     _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
                 elif transport_reduction_scales is None:
-                    _para_mod.set_gradient_divide_factor(gradient_divide_factor)
+                    _configure_extra_parallel_reduce_scatter(
+                        _para_mod,
+                        gradient_divide_factor,
+                        reduce_scatter_size=para_rs_size,
+                        mixed_precision=mixed_precision,
+                    )
                 else:
                     _configure_fsdp_gradient_reduction(
                         _para_mod,
                         gradient_divide_factor=gradient_divide_factor,
+                        reduce_scatter_size=para_rs_size,
                         use_low_precision_transport=extra_parallel_transport_enabled[para],
                         transport_reduction_scales=transport_reduction_scales,
+                        mixed_precision=mixed_precision,
                     )
                 layer_mod._fsdp_modules.append(_para_mod)
 
@@ -1033,10 +1100,14 @@ def parallelize_model_fsdp2(
             model,
             transport_dtype=getattr(torch, mixed_precision.param_dtype),
             reduction_scales=transport_reduction_scales,
+            hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes if device_type == "npu" else None,
+        )
+        threshold = (
+            f" for buckets of at least {low_precision_reduce_scatter_min_bytes} bytes" if device_type == "npu" else ""
         )
         logger.info_rank0(
             f"Registered {mixed_precision.param_dtype} ReduceScatter transport with FP32 output on "
-            f"{registered} FSDP module{'s' if registered != 1 else ''}."
+            f"{registered} FSDP module{'s' if registered != 1 else ''}{threshold}."
         )
 
     # configure manual prefetching when needed
@@ -1045,8 +1116,9 @@ def parallelize_model_fsdp2(
     ) and kwargs.pop("enable_forward_prefetch", True)
     if need_manual_prefetch:
         # Group target modules by their parent container prefix (e.g. "model.layers"
-        # vs "model.engram") so sidecar module groups registered after the main
-        # decoder stack do not chain into or out of the decoder layers' prefetch list.
+        # vs standalone targets such as "model.embed_tokens" / "decoder.embed_tokens",
+        # or separate block stacks) so modules outside a sequential block stack do
+        # not chain into or out of its prefetch list.
         # Additionally, in backward, only attach explicit prefetch to the inner
         # FSDP module (or single-module block) so that when gradient checkpointing
         # is enabled, layer L's outer pre_backward does not prefetch layer L-1's
@@ -1221,6 +1293,8 @@ def build_parallelize_model(
     should_skip_hf_weight_load: bool = False,
     freeze_ple_embeddings: bool = False,
     frozen_ple_dtype: Optional[str] = None,
+    *,
+    low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
@@ -1265,14 +1339,17 @@ def build_parallelize_model(
     if low_precision_reduce_scatter_comm is not False:
         # Only literal False bypasses validation; false-like non-booleans must still raise.
         validate_low_precision_reduce_scatter_comm(
-            low_precision_reduce_scatter_comm, mixed_precision, fsdp_mode=parallel_state.dp_mode
+            low_precision_reduce_scatter_comm,
+            mixed_precision,
+            fsdp_mode=parallel_state.dp_mode,
+            hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes,
         )
     compile_config = compile_config or CompileConfig()
     if expert_weight_fp8_all_gather and compile_config.enable:
         raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     if not parallel_state.fsdp_enabled:
-        if kwargs.get("init_device") not in ["cuda", "npu", "mlu"]:
+        if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
             raise ValueError("Only FSDP training supports `init_device=meta`.")
 
     if parallel_state.dp_mode == "fsdp2" and extra_parallel_only and mixed_precision.enable:
@@ -1357,6 +1434,7 @@ def build_parallelize_model(
                 basic_modules=basic_modules,
                 muon_expert_zero_comm=muon_expert_zero_comm,
                 low_precision_reduce_scatter_comm=low_precision_reduce_scatter_comm,
+                low_precision_reduce_scatter_min_bytes=low_precision_reduce_scatter_min_bytes,
                 expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
                 expert_fsdp_shard_dim=expert_fsdp_shard_dim,
                 compile_config=compile_config,

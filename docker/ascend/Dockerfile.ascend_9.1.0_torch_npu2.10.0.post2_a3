@@ -50,10 +50,10 @@ WORKDIR /app
 
 COPY . .
 
-# pyproject.toml pins transformers==5.16.1 in the transformers-stable uv default
+# pyproject.toml pins transformers==5.24.1 in the transformers-stable uv default
 # group. pip install -e does not install uv dependency groups, so pin and verify it here.
-RUN pip install -e ".[npu_aarch64]" "transformers==5.16.1" && \
-    python -c "import transformers; assert transformers.__version__ == '5.16.1'"
+RUN pip install -e ".[npu_aarch64]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" && \
+    python -c "import transformers; assert transformers.__version__ == '5.24.1'"
 
 # Align the parquet/data stack with the uv lockfile. pip install -e (unlike x86's
 # uv sync --locked) ignores the lockfile and floats pyarrow/pandas to latest; pyarrow
@@ -89,7 +89,8 @@ RUN (pip uninstall -y triton triton-ascend || true) && \
     python -c "from triton._C.libtriton import ascend"
 
 # ONE RUN so the CANN env from set_env.sh persists. The ascend910_93 SOC target was
-# validated by building and running GDN on physical A3 hardware (x86/a2 uses ascend910b).
+# validated by building and running GDN on physical Atlas A3 training products.
+# The x86 builds for Atlas A2 training products use ascend910b.
 # torch binding wheel is force-reinstalled with --no-deps (else pip pulls a CUDA torch).
 RUN git clone https://github.com/flashserve/flash-linear-attention-npu /tmp/fla-npu && \
     cd /tmp/fla-npu && git checkout c2e3d83f && \

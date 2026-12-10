@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +22,8 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-from scripts.ci.accelerator.launch_plan import LaunchSpec
+from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_capabilities
+from tests.ops.tol import GDN_NPU_ATOL, GDN_NPU_RTOL
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
@@ -96,14 +99,14 @@ class _RecordingGdnOp:
         return value + (query.sum() + key.sum() + g.sum() + beta.sum()) * 0, state
 
 
-def _make_config(model_name: str):
+def _make_config(model_name: str, *, value_heads: int = 16):
     common = dict(
         hidden_size=64,
         intermediate_size=128,
         num_hidden_layers=1,
         layer_types=["linear_attention"],
         linear_num_key_heads=4,
-        linear_num_value_heads=16,
+        linear_num_value_heads=value_heads,
         linear_key_head_dim=8,
         linear_value_head_dim=8,
         linear_conv_kernel_dim=4,
@@ -117,10 +120,10 @@ def _make_config(model_name: str):
     raise ValueError(f"Unsupported model_name={model_name!r}")
 
 
-def _build_layer(model_name: str, impl: str, calls: list[dict[str, object]]):
+def _build_layer(model_name: str, impl: str, calls: list[dict[str, object]], *, value_heads: int = 16):
     from tests.models.compare import eager_ops_config
 
-    config = _make_config(model_name)
+    config = _make_config(model_name, value_heads=value_heads)
     as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
     if model_name == "qwen3_5":
         layer = Qwen3_5GatedDeltaNet(config, layer_idx=0)
@@ -263,6 +266,110 @@ def test_gdn_grouped_heads_dispatch_contract(
         assert call["v_contiguous"] is True
         assert call["g_shape"] == (1, expected_seq_len, local_v_heads)
         assert call["beta_shape"] == (1, expected_seq_len, local_v_heads)
+
+
+@pytest.mark.parametrize("ratio", [2, 4, 5, 8])
+def test_qwen4_fla_npu_expands_unsupported_grouped_ratios(ratio):
+    calls: list[dict[str, object]] = []
+    layer = _build_layer("qwen4_exp", "fla_npu", calls, value_heads=4 * ratio)
+    output = layer(torch.randn(1, 6, 64, requires_grad=True))
+    output.sum().backward()
+    assert len(calls) == 1
+    expected_heads = 4 if ratio <= 4 else 4 * ratio
+    assert calls[0]["q_shape"] == (1, 6, expected_heads, 8)
+    assert calls[0]["k_shape"] == (1, 6, expected_heads, 8)
+    assert calls[0]["v_shape"] == (1, 6, 4 * ratio, 8)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("ratio", [5, 8])
+def test_qwen4_fla_npu_expanded_ratio_preserves_outputs_and_gradients(ratio, packed):
+    class DifferentiableGdn:
+        def __init__(self, impl):
+            self.impl = impl
+            self.query = None
+            self.key = None
+
+        def __call__(self, query, key, value, g, beta, *args, **kwargs):
+            assert query.shape == key.shape == value.shape
+            query.retain_grad()
+            key.retain_grad()
+            self.query, self.key = query, key
+            return value + query * key + (g + beta).unsqueeze(-1), None
+
+    candidate = _build_layer("qwen4_exp", "fla_npu", [], value_heads=4 * ratio)
+    reference = _build_layer("qwen4_exp", "fla", [], value_heads=4 * ratio)
+    reference.load_state_dict(candidate.state_dict())
+    candidate.veomni_chunk_gated_delta_rule = DifferentiableGdn("fla_npu")
+    reference.veomni_chunk_gated_delta_rule = DifferentiableGdn("fla")
+    x = torch.randn(1, 6, 64)
+    inputs = [x.clone().requires_grad_(), x.clone().requires_grad_()]
+    boundaries = torch.tensor([0, 3, 6], dtype=torch.int32) if packed else None
+    outputs = [layer(value, cu_seq_lens_q=boundaries) for layer, value in zip((candidate, reference), inputs)]
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+    for output in outputs:
+        output.square().sum().backward()
+    torch.testing.assert_close(inputs[0].grad, inputs[1].grad, atol=0, rtol=0)
+    for actual, expected in zip(candidate.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, atol=0, rtol=0)
+    assert candidate.veomni_chunk_gated_delta_rule.query.grad.abs().sum() > 0
+    assert candidate.veomni_chunk_gated_delta_rule.key.grad.abs().sum() > 0
+
+
+@pytest.mark.launch_plan(
+    provider=lambda context: LaunchSpec(device="accelerator" if context.capabilities.backend == "npu" else "cpu")
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_qwen4_native_fla_npu_expands_unsupported_ratio(packed):
+    from tests.models.compare import eager_ops_config
+
+    caps = runner_capabilities()
+    if caps.backend != "npu" or not caps.devices:
+        if os.environ.get("VEOMNI_REQUIRE_NPU_TESTS") == "1":
+            pytest.fail("Qwen4-Exp fla_npu dispatch requires an Ascend NPU")
+        pytest.skip("requires an Ascend NPU")
+    if os.environ.get("VEOMNI_REQUIRE_NPU_TESTS") == "1":
+        import fla_npu  # noqa: F401
+    else:
+        pytest.importorskip("fla_npu")
+
+    torch.manual_seed(0)
+    config = _make_config("qwen4_exp", value_heads=10)
+    config.linear_num_key_heads = 2
+    config.linear_key_head_dim = config.linear_value_head_dim = 128
+    ops = eager_ops_config()
+    ops.chunk_gated_delta_rule_implementation = "fla_npu"
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
+    candidate = Qwen4ExpTextGatedDeltaNet(config, layer_idx=0).to("npu", dtype=torch.bfloat16)
+    reference = deepcopy(candidate)
+    native_op = candidate.veomni_chunk_gated_delta_rule
+
+    class ExpandedReference:
+        # Select the grouped modeling branch, then expand Q/K independently
+        # before invoking the same real kernel as the candidate.
+        impl = "flash_qla"
+
+        def __call__(self, query, key, *args, **kwargs):
+            assert query.shape[2] == key.shape[2] == 2
+            expanded = [tensor.unsqueeze(3).expand(-1, -1, -1, 5, -1).flatten(2, 3) for tensor in (query, key)]
+            return native_op(*expanded, *args, **kwargs)
+
+    reference.veomni_chunk_gated_delta_rule = ExpandedReference()
+    boundaries = torch.tensor([0, 128, 224], dtype=torch.int32, device="npu") if packed else None
+    x = torch.randn(1, 224, config.hidden_size, dtype=torch.bfloat16, device="npu")
+    x_candidate, x_reference = (x.clone().requires_grad_() for _ in range(2))
+    actual = candidate(x_candidate, cu_seq_lens_q=boundaries)
+    expected = reference(x_reference, cu_seq_lens_q=boundaries)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    grad = torch.randn_like(actual)
+    actual.backward(grad)
+    expected.backward(grad)
+    torch.testing.assert_close(x_candidate.grad, x_reference.grad, atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
+    for param, ref_param in zip(candidate.parameters(), reference.parameters(), strict=True):
+        assert param.grad is not None and ref_param.grad is not None
+        torch.testing.assert_close(param.grad, ref_param.grad, atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
+    for grad in candidate.in_proj_qkv.weight.grad[: 2 * candidate.key_dim].split(candidate.key_dim):
+        assert torch.count_nonzero(grad) > 0
 
 
 def test_gdn_precomputed_states_always_expand_qk_heads(
