@@ -216,7 +216,9 @@ def convert_sparse_config(src_cfg: dict) -> dict[str, Any]:
 def _copy_aux_files(src: str, dst: str) -> None:
     """Copy the tokenizer / generation sidecars a module binds at load time."""
     for name in os.listdir(src):
-        if not name.startswith(("tokenizer", "special_tokens", "generation_config", "vocab", "merges", "chat_template")):
+        if not name.startswith(
+            ("tokenizer", "special_tokens", "generation_config", "vocab", "merges", "chat_template")
+        ):
             continue
         src_entry = os.path.join(src, name)
         dst_entry = os.path.join(dst, name)

@@ -434,7 +434,11 @@ class LLaDADecoderLayer(GradientCheckpointingLayer):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.self_attn = LLaDAAttention(config=config, layer_idx=layer_idx)
-        if config.is_moe and (layer_idx not in config.mlp_only_layers) and (layer_idx + 1) % config.decoder_sparse_step == 0:
+        if (
+            config.is_moe
+            and (layer_idx not in config.mlp_only_layers)
+            and (layer_idx + 1) % config.decoder_sparse_step == 0
+        ):
             self.mlp = LLaDASparseMoeBlock(config)
         else:
             self.mlp = LLaDAMLP(config, intermediate_size=config.intermediate_size if config.is_moe else None)

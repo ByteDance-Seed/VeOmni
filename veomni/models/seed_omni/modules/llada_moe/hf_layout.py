@@ -57,5 +57,6 @@ __all__ = [
     "LLADA_MOE_HF_LAYOUT",
     "LladaMoeHFLayout",
     "SPARSE_LLM_MODULE",
+    "_split_fused_experts",
     "build_llada_moe_layout",
 ]

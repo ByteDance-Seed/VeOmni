@@ -618,4 +618,3 @@ def test_llada_convert_from_raw_dense_sparse_and_idempotent(tmp_path: Path):
         out_sparse = sparse_mod(inputs_embeds=x)
     assert out_dense["hidden_states"].shape == (1, 4, 32) and "aux_loss" not in out_dense
     assert out_sparse["hidden_states"].shape == (1, 4, 32) and torch.isfinite(out_sparse["hidden_states"]).all()
-
