@@ -652,10 +652,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             "standard",
             config.ops_config.causal_conv1d_implementation,
         )
+        conv_update_impl = "fla" if config.ops_config.causal_conv1d_implementation == "fla" else "eager"
         self.veomni_causal_conv1d_update = VeomniOp(
             "causal_conv1d_update",
             "standard",
-            config.ops_config.causal_conv1d_implementation,
+            conv_update_impl,
         )
         self.veomni_chunk_gated_delta_rule = VeomniOp(
             "chunk_gated_delta_rule",

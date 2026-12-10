@@ -374,7 +374,11 @@ class Qwen4TextEncoder(TextEncoder):
         tail.meta[QWEN4_INPUT_IDS] = torch.tensor([output_token_id], dtype=torch.long)
         maybe_merge_outputs(conversation_list)
 
-        if self._is_stop_token(output_token_id):
+        raw_max_new = (generation_kwargs or {}).get("max_new_tokens")
+        max_new_tokens = int(raw_max_new) if raw_max_new is not None else None
+        if self._is_stop_token(output_token_id) or (
+            max_new_tokens is not None and len(self._text_token_cache) >= max_new_tokens
+        ):
             state["text_done"] = True
             outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
             outputs["generated"] = self._flush_text_generated(conversation_list)

@@ -166,9 +166,10 @@ def build_tiny_qwen4_suite(
     detach_backbone: bool = False,
     detach_lm_head: bool = False,
     mtp_loss_weight: float = 0.3,
+    text_overrides: Dict[str, Any] | None = None,
 ) -> Dict[str, torch.nn.Module]:
     torch.manual_seed(seed)
-    text_cfg = tiny_qwen4_text_config()
+    text_cfg = tiny_qwen4_text_config(**(text_overrides or {}))
     text_dict = text_cfg.to_dict()
     text_dict["mtp"] = {"num_hidden_layers": 1, "layer_types": ["full_attention"], "rope_theta": 10000000}
     ops = eager_ops_config()

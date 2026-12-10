@@ -1151,3 +1151,73 @@ def test_recurrent_gated_delta_rule_eager_matches_chunk_eager():
 
     with pytest.raises(ValueError, match="cu_seqlens"):
         rec_op(q[:, :1], k[:, :1], v[:, :1], g[:, :1], beta[:, :1], None, torch.tensor([0, 1]))
+
+
+@pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_causal_conv1d_update_fla_matches_eager(device: str, dtype: torch.dtype):
+    pytest.importorskip("fla")
+    torch.manual_seed(0)
+    batch, seq_len, dim, width = 2, 6, 32, 4
+    x = torch.randn(batch, seq_len, dim, device=device, dtype=dtype)
+    weight = torch.randn(dim, width, device=device, dtype=dtype)
+    bias = torch.randn(dim, device=device, dtype=dtype)
+
+    eager_op = resolve_op("causal_conv1d_update", "standard", "eager").wrapper
+    fla_op = resolve_op("causal_conv1d_update", "standard", "fla").wrapper
+
+    state_eager = torch.zeros(batch, dim, width, device=device, dtype=dtype)
+    state_fla = torch.zeros_like(state_eager)
+    outs_eager = [eager_op(x[:, t : t + 1], state_eager, weight, bias, activation="silu") for t in range(seq_len)]
+    outs_fla = [fla_op(x[:, t : t + 1], state_fla, weight, bias, activation="silu") for t in range(seq_len)]
+
+    atol, rtol = (GDN_FUSED_ATOL, GDN_FUSED_RTOL) if dtype == torch.bfloat16 else (EAGER_ATOL, EAGER_RTOL)
+    torch.testing.assert_close(torch.cat(outs_fla, dim=1), torch.cat(outs_eager, dim=1), atol=atol, rtol=rtol)
+    torch.testing.assert_close(state_fla, state_eager, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("device", _FLA_DEVICE_CASES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_recurrent_gated_delta_rule_fla_matches_eager(device: str, dtype: torch.dtype):
+    pytest.importorskip("fla")
+    torch.manual_seed(0)
+    batch, seq_len, heads, k_dim, v_dim = 2, 6, 4, 32, 32
+    q = torch.randn(batch, seq_len, heads, k_dim, device=device, dtype=dtype)
+    k = torch.randn(batch, seq_len, heads, k_dim, device=device, dtype=dtype)
+    v = torch.randn(batch, seq_len, heads, v_dim, device=device, dtype=dtype)
+    g = -F.softplus(torch.randn(batch, seq_len, heads, device=device, dtype=torch.float32))
+    beta = torch.sigmoid(torch.randn(batch, seq_len, heads, device=device, dtype=dtype))
+
+    eager_op = resolve_op("recurrent_gated_delta_rule", "standard", "eager").wrapper
+    fla_op = resolve_op("recurrent_gated_delta_rule", "standard", "fla").wrapper
+
+    state_eager = None
+    state_fla = None
+    outs_eager, outs_fla = [], []
+    for t in range(seq_len):
+        oe, state_eager = eager_op(
+            q[:, t : t + 1],
+            k[:, t : t + 1],
+            v[:, t : t + 1],
+            g[:, t : t + 1],
+            beta[:, t : t + 1],
+            state_eager,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        of, state_fla = fla_op(
+            q[:, t : t + 1],
+            k[:, t : t + 1],
+            v[:, t : t + 1],
+            g[:, t : t + 1],
+            beta[:, t : t + 1],
+            state_fla,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        outs_eager.append(oe)
+        outs_fla.append(of)
+
+    atol, rtol = (GDN_FUSED_ATOL, GDN_FUSED_RTOL) if dtype == torch.bfloat16 else (GDN_CHUNK_ATOL, GDN_CHUNK_RTOL)
+    torch.testing.assert_close(torch.cat(outs_fla, dim=1), torch.cat(outs_eager, dim=1), atol=atol, rtol=rtol)
+    torch.testing.assert_close(state_fla.float(), state_eager.float(), atol=atol, rtol=rtol)

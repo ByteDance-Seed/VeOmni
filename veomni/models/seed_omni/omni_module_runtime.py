@@ -468,6 +468,13 @@ class OmniModuleRuntime(VeOmniModelRuntime):
             )
             return
         super()._build_parallelized_model()
+        self._post_parallelize_model()
+
+    def _post_parallelize_model(self) -> None:
+        """Run optional module post-parallelization hook (e.g., reapplying frozen storage dtype)."""
+        post_hook = getattr(unwrap_module_chain(self.model), "post_parallelize_model", None)
+        if callable(post_hook):
+            post_hook()
 
     def _compile_config(self):
         """This module's compile settings, or everything off if it did not opt in.
@@ -494,6 +501,7 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         none of them.
         """
         with self._scoped():
+            self._post_parallelize_model()
             self._apply_recompute_policy()
             self._build_optimizer()
             self.build_checkpoint()

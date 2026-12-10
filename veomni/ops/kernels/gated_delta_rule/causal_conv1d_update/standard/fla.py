@@ -46,7 +46,7 @@ def wrapper(
 
     from fla.modules.convolution import causal_conv1d_update
 
-    output, _cache = causal_conv1d_update(
+    output, updated_cache = causal_conv1d_update(
         x=x,
         cache=conv_state,
         residual=None,
@@ -54,4 +54,6 @@ def wrapper(
         bias=optional_tensor(bias),
         activation=activation,
     )
+    if updated_cache is not None and updated_cache.data_ptr() != conv_state.data_ptr():
+        conv_state.copy_(updated_cache)
     return output

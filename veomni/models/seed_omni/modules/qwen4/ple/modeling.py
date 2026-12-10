@@ -309,21 +309,30 @@ class Qwen4PLEModule(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin,
     def _create_checkpoint_tensor_converter(model: PretrainedOmniModule):
         return create_qwen4_ple_checkpoint_tensor_converter(model)
 
+    def apply_frozen_dtype(self) -> None:
+        """Apply ``config.frozen_dtype`` to frozen PLE parameters (safe after ``model.float()`` and on DTensors)."""
+        if not self.config.freeze or self.config.frozen_dtype is None:
+            return
+        target = getattr(torch, self.config.frozen_dtype)
+        for param in self.parameters():
+            if param.dtype != target:
+                # Swap implementation so DTensor local shards also adopt the target dtype.
+                converted = torch.nn.Parameter(param.to(dtype=target), requires_grad=False)
+                if hasattr(param, "spec_info"):
+                    converted.spec_info = param.spec_info
+                torch.utils.swap_tensors(param, converted)
+
     def freeze_model(self) -> None:
         if not self.config.freeze:
             return
         self.requires_grad_(False)
         for param in self.parameters():
             param.grad = None
-        if self.config.frozen_dtype is not None:
-            target = getattr(torch, self.config.frozen_dtype)
-            for param in self.parameters():
-                if param.dtype != target:
-                    # Swap implementation so DTensor local shards also adopt the target dtype.
-                    converted = torch.nn.Parameter(param.to(dtype=target), requires_grad=False)
-                    if hasattr(param, "spec_info"):
-                        converted.spec_info = param.spec_info
-                    torch.utils.swap_tensors(param, converted)
+        self.apply_frozen_dtype()
+
+    def post_parallelize_model(self) -> None:
+        """Reapply ``frozen_dtype`` after parallelization/loading in case mixed precision upcast to FP32."""
+        self.apply_frozen_dtype()
 
     def estimate_flops(self, seqlens: List[int]) -> float:
         # Pure table lookup; negligible FLOPs compared to backbone matmuls.

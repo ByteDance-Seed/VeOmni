@@ -41,7 +41,6 @@ from .causal_conv1d.standard import fla as conv_fla
 from .causal_conv1d.standard import triton as conv_triton
 from .causal_conv1d_update.standard import eager as conv_update_eager
 from .causal_conv1d_update.standard import fla as conv_update_fla
-from .causal_conv1d_update.standard import triton as conv_update_triton
 from .chunk_gated_delta_rule.standard import eager as chunk_eager
 from .chunk_gated_delta_rule.standard import fla as chunk_fla
 from .chunk_gated_delta_rule.standard import fla_npu as chunk_fla_npu
@@ -198,16 +197,6 @@ register_op(
     wrapper=conv_update_fla.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("fla",),
-)
-
-register_op(
-    "causal_conv1d_update",
-    "standard",
-    "triton",
-    description="Vendored Triton-Ascend cached depthwise causal convolution decode step",
-    wrapper=conv_update_triton.wrapper,
-    requirement=NpuKernelRequirement(),
-    requires=("triton",),
 )
 
 register_op(

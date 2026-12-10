@@ -36,7 +36,7 @@ from tests.seed_omni.modules.qwen4.test_qwen4_modules import (
     build_tiny_qwen4_suite,
 )
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.qwen4.hf_layout import _export_ple_state, build_qwen4_hf_layout
+from veomni.models.seed_omni.modules.qwen4.hf_layout import build_qwen4_hf_layout
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import get_hf_layout, read_hf_source, save_hf_source_checkpoint
 
@@ -81,9 +81,14 @@ def _save_synthetic_assets(root: Path) -> None:
 def _write_synthetic_qwen4_hf_checkpoint(root: Path) -> Dict[str, torch.Tensor]:
     """Create a tiny valid HF qwen4_moe checkpoint on disk (including unpadded PLE shards + MTP)."""
     root.mkdir(parents=True, exist_ok=True)
-    modules = build_tiny_qwen4_suite()
+    # Use make_ngram_vocab_size_divisible_by=16 with split_ngram_parts=2 so
+    # padded_rows_per_shard (96) strictly exceeds rows_per_checkpoint_shard (88),
+    # guaranteeing that both load-time padding and export-time cropping run.
+    modules = build_tiny_qwen4_suite(text_overrides={"make_ngram_vocab_size_divisible_by": 16})
     text_cfg = modules[QWEN4_LLM].config.text_config
     vis_cfg = modules[QWEN4_VISION].config.vision_config
+    ple_table = modules[QWEN4_PLE].ple_embeddings["1"]
+    assert ple_table.padded_rows_per_shard > ple_table.rows_per_checkpoint_shard
 
     hf_cfg = {
         "model_type": "qwen4_moe",
@@ -109,11 +114,14 @@ def _write_synthetic_qwen4_hf_checkpoint(root: Path) -> Dict[str, torch.Tensor]:
             hf_tensors[f"model.language_model.{k}"] = v.detach().to(torch.bfloat16).clone()
         else:
             hf_tensors[k] = v.detach().to(torch.bfloat16).clone()
-    ple_exported = _export_ple_state(modules[QWEN4_PLE], modules[QWEN4_PLE].state_dict())
-    for k, v in ple_exported.items():
+    # Construct unpadded PLE checkpoint rows directly (independent of _export_ple_state).
+    logical_rows = ple_table.rows_per_checkpoint_shard
+    for k, v in modules[QWEN4_PLE].state_dict().items():
         parts = k.split(".", 2)
         src_key = f"model.language_model.layers.{parts[1]}.ple.ple_embedding.{parts[2]}"
         t = v.detach().clone()
+        if ".ngram_embedding.shard_" in src_key and src_key.endswith(".weight"):
+            t = t[:logical_rows].contiguous()
         if t.is_floating_point():
             t = t.to(torch.bfloat16)
         hf_tensors[src_key] = t
@@ -193,6 +201,9 @@ def test_hf_load_export_and_offline_convert_roundtrip(tmp_path):
 
     ple = model.modules_dict[QWEN4_PLE]
     mtp = model.modules_dict[QWEN4_MTP]
+    mutated_ple_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    # Verify load-time padding actually enlarged the PLE shard beyond the unpadded HF checkpoint rows.
+    assert ple.ple_embeddings["1"].ngram_embedding.shard_0.weight.shape[0] > orig_tensors[mutated_ple_key].shape[0]
     with torch.no_grad():
         ple.ple_embeddings["1"].ngram_embedding.shard_0.weight.add_(0.25)
         mtp.fc_hidden.weight.add_(0.5)
@@ -209,7 +220,6 @@ def test_hf_load_export_and_offline_convert_roundtrip(tmp_path):
         exported.update(load_file(str(sf)))
 
     assert set(exported.keys()) == set(orig_tensors.keys())
-    mutated_ple_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
     mutated_mtp_key = "mtp.fc_hidden.weight"
     for k, orig in orig_tensors.items():
         assert exported[k].shape == orig.shape
