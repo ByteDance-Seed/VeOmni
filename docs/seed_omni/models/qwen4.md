@@ -8,7 +8,7 @@ Qwen4 is supported in SeedOmni as a **5-module** decomposition that loads direct
 |---|---|---|---|
 | Vision tower | `qwen4_vision` | `model.visual.*` | FSDP2, Ulysses SP |
 | Text encoder + LM head | `qwen4_text_encoder` | `model.language_model.embed_tokens.*`, `lm_head.*` | FSDP2, `ShardedEmbedding`, Ulysses SP |
-| PLE n-gram tables | `qwen4_ple` | `model.language_model.layers.{i}.ple.ple_embedding.*` (128 shards) | Persistent 2D `ple_fsdp × ple`, optional `freeze: true` |
+| PLE n-gram tables | `qwen4_ple` | `model.language_model.layers.{i}.ple.ple_embedding.*` (128 shards) | Persistent 2D `ple_fsdp × ple`, optional `freeze: true` + `frozen_dtype` (`"float32"` / `"bfloat16"`, preserved after parallelization via `post_parallelize_model()`) |
 | Hybrid GDN + QSA + MoE + mHC backbone | `qwen4_llm` | Remaining `model.language_model.*` (40 layers + layer-1 PLE fusion) | FSDP2, EP (`ep_size`), Ulysses SP |
 | Multi-Token Prediction | `qwen4_mtp` | `mtp.*` (1-layer QSA + 256-expert MoE + mHC) | FSDP2, EP (`ep_size`), Ulysses SP, optional `detach_backbone: true` |
 
