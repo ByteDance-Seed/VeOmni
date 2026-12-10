@@ -365,6 +365,7 @@ def test_text_model_past_key_values_raises_not_implemented(monkeypatch):
 
 def test_npu_gated_delta_rule_eager_raises_runtime_error():
     """NPU GatedDeltaNet with eager implementation must raise RuntimeError under shared-prefix training."""
+    import inspect
     from unittest.mock import MagicMock
 
     from veomni.models.transformers.qwen3_5.modeling_qwen3_5 import (
@@ -398,7 +399,7 @@ def test_npu_gated_delta_rule_eager_raises_runtime_error():
     hidden_states = torch.randn(1, 4, 64)
 
     with pytest.raises(RuntimeError, match="Shared-prefix training requires a varlen-capable chunk_gated_delta_rule"):
-        Qwen3_5GatedDeltaNet.forward(
+        inspect.unwrap(Qwen3_5GatedDeltaNet.forward)(
             mock_self,
             hidden_states=hidden_states,
             shared_prefix_plan=mock_plan,
