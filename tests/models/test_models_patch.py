@@ -40,6 +40,7 @@ from rich.table import Table
 from transformers import set_seed
 
 from tests.tools.common_utils import print_device_mem_info
+from tests.tools.gdn_reference import pin_hf_gdn_module_globals
 from tests.tools.launch_utils import find_free_port
 from tests.tools.training_utils import make_eager_ops_config, release_device_memory
 from veomni.arguments import (
@@ -141,7 +142,7 @@ class ModelMode:
 
 _KERNEL_FIELDS = (
     "rms_norm_implementation",
-    "swiglu_mlp_implementation",
+    "gated_mlp_implementation",
     "rotary_pos_emb_implementation",
     "rotary_pos_emb_vision_implementation",
     "cross_entropy_loss_implementation",
@@ -151,9 +152,6 @@ _USE_KERNELS = [True, False] if IS_NPU_AVAILABLE or is_liger_kernel_available() 
 # The Triton load-balancing-loss row is CUDA-only.
 _LOAD_BALANCING_LOSS_IMPL = "triton" if IS_CUDA_AVAILABLE and is_package_available("triton") else "eager"
 _FUSED_MOE_IMPL = "fused_npu" if IS_NPU_AVAILABLE else "fused_triton"
-
-_HF_ATTN = ("flash_attention_2", "flash_attention_3")
-_VEOMNI_ATTN = ("veomni_flash_attention_2", "veomni_flash_attention_3")
 
 
 def _kernel_ops(model_type: str) -> dict[str, str]:
@@ -183,16 +181,40 @@ def _skip_fa3(attn_impl: str) -> bool:
     return IS_NPU_AVAILABLE or not is_sm90_or_above()
 
 
-def prepare_model_modes(is_moe: bool) -> tuple[list[ModelMode], list[ModelMode]]:
-    hf_modes = [ModelMode("hf", attn) for attn in _HF_ATTN if not _skip_fa3(attn)]
-    moe_impls = ("eager", _FUSED_MOE_IMPL) if is_moe else ("eager",)
+_FA3_REPRESENTATIVE_CASES = {"llama3_1", "qwen3_vl", "deepseek_v3"}
+_FALLBACK_REPRESENTATIVE_CASES = {"llama3_1", "qwen3_vl_moe"}
+
+
+def prepare_model_modes(is_moe: bool, *, include_fa3: bool = False) -> tuple[list[ModelMode], list[ModelMode]]:
+    """Build HF baseline and VeOmni production modes.
+
+    Family parity covers eager FP32, while the low-precision oracle covers CUDA
+    and text backward. Keep BF16 packed fallback training comparisons in
+    ``_case_modes`` for representative dense and multimodal MoE models on both
+    GPU and NPU, alongside the production modes built here.
+    """
+    use_kernels_default = bool(IS_NPU_AVAILABLE or is_liger_kernel_available())
+    moe_impl = _FUSED_MOE_IMPL if is_moe else "eager"
+
+    hf_modes = [ModelMode("hf", "flash_attention_2")]
     veomni_modes = [
-        ModelMode("veomni", attn, moe_implementation=moe_impl, use_kernels=use_kernels)
-        for moe_impl in moe_impls
-        for attn in _VEOMNI_ATTN
-        if not _skip_fa3(attn)
-        for use_kernels in _USE_KERNELS
+        ModelMode(
+            "veomni",
+            "veomni_flash_attention_2",
+            moe_implementation=moe_impl,
+            use_kernels=use_kernels_default,
+        )
     ]
+    if include_fa3 and not _skip_fa3("veomni_flash_attention_3"):
+        hf_modes.append(ModelMode("hf", "flash_attention_3"))
+        veomni_modes.append(
+            ModelMode(
+                "veomni",
+                "veomni_flash_attention_3",
+                moe_implementation=moe_impl,
+                use_kernels=use_kernels_default,
+            )
+        )
     return hf_modes, veomni_modes
 
 
@@ -200,7 +222,7 @@ def prepare_model_modes(is_moe: bool) -> tuple[list[ModelMode], list[ModelMode]]
 
 _KERNEL_OP_FIELDS = {
     "rms_norm": ("rms_norm_implementation",),
-    "swiglu_mlp": ("swiglu_mlp_implementation",),
+    "gated_mlp": ("gated_mlp_implementation",),
     "rope": ("rotary_pos_emb_implementation", "rotary_pos_emb_vision_implementation"),
     "cross_entropy_loss": ("cross_entropy_loss_implementation",),
 }
@@ -241,10 +263,17 @@ def _verify_selected_ops(model: torch.nn.Module, mode: ModelMode, config: OpsImp
         assert moe_impls == [mode.moe_implementation], (
             f"[{mode}] moe_experts should use {mode.moe_implementation!r}, got {moe_impls}"
         )
-    attn_impls = {handle.impl for handle in handles["attention"]}
-    assert mode.attn_implementation in attn_impls, (
-        f"[{mode}] no attention handle uses {mode.attn_implementation!r}, got {sorted(attn_impls)}"
-    )
+    assert handles["attention"] or handles["dsa_attention"], f"[{mode}] model holds no attention handles"
+    if handles["attention"]:
+        attn_impls = {handle.impl for handle in handles["attention"]}
+        assert config.attn_implementation in attn_impls, (
+            f"[{mode}] no attention handle uses {config.attn_implementation!r}, got {sorted(attn_impls)}"
+        )
+    if handles["dsa_attention"]:
+        dsa_impls = {handle.impl for handle in handles["dsa_attention"]}
+        assert config.dsa_attention_implementation in dsa_impls, (
+            f"[{mode}] no dsa_attention handle uses {config.dsa_attention_implementation!r}, got {sorted(dsa_impls)}"
+        )
 
 
 # --- Data and comparison -----------------------------------------------------------
@@ -258,6 +287,7 @@ MODEL_TO_DATASET = {
     "qwen2_5_vl": "qwen2vl",
     "qwen2_5_omni": "qwen2omni",
     "qwen3_omni_moe": "qwen3omni",
+    "minimax_m3_vl": "minimax_m3_vl",
 }
 
 
@@ -446,7 +476,7 @@ class TrainerTest(BaseTrainer):
         print_device_mem_info(f"[Memory Info] after model {model_type} train_one_step:")
 
         result_metrics = {key: value.item() for key, value in loss_dict.items()}
-        result_metrics["gnorm"] = grad_norm
+        result_metrics["gnorm"] = grad_norm.item() if hasattr(grad_norm, "item") else float(grad_norm)
         return result_metrics
 
 
@@ -473,17 +503,23 @@ TEST_CASES = [
     pytest.param("deepseek_v3_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="deepseek_v3"),
     pytest.param("glm_moe_dsa_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="glm_moe_dsa"),
     pytest.param("deepseek_v4_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="deepseek_v4"),
+    pytest.param("minimax_m3_vl_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="minimax_m3_vl"),
 ]
 
 
 def _case_modes(case_id: str, is_moe: bool) -> tuple[list[ModelMode], list[ModelMode]]:
-    hf_modes, veomni_modes = prepare_model_modes(is_moe=is_moe)
+    hf_modes, veomni_modes = prepare_model_modes(
+        is_moe=is_moe,
+        include_fa3=(case_id in _FA3_REPRESENTATIVE_CASES),
+    )
+    if case_id in _FALLBACK_REPRESENTATIVE_CASES:
+        fallback_mode = ModelMode("veomni", "veomni_flash_attention_2")
+        if fallback_mode not in veomni_modes:
+            veomni_modes.append(fallback_mode)
 
     if case_id == "qwen2_5_omni":
         if IS_NPU_AVAILABLE:
             pytest.skip("torch.kaiser_window in Token2WavBigVGANModel init is unsupported on NPU")
-        # Upstream qwen2_5_omni fails under FA3.
-        hf_modes = [mode for mode in hf_modes if mode.attn_implementation != "flash_attention_3"]
 
     if case_id == "deepseek_v4":
         # DeepSeek-V4 attention is eager-only (head_dim=512 exceeds FA's cap, SDPA has
@@ -509,11 +545,17 @@ def _case_modes(case_id: str, is_moe: bool) -> tuple[list[ModelMode], list[Model
             ModelMode("veomni", "eager", moe_implementation=_FUSED_MOE_IMPL),
         ]
 
+    if case_id == "minimax_m3_vl":
+        # Upstream MiniMax M3 VL runs Flash Attention only through MiniMax's own
+        # Hub kernel and does not pack sequences, so the HF reference runs eager
+        # attention. VeOmni runs the dense language layers and the ViT on the
+        # selected varlen backend and the sparse layers on the packed MiniMax
+        # sparse attention ops, so the default VeOmni mode grid still applies.
+        hf_modes = [ModelMode("hf", "eager")]
+
     if case_id in ("qwen3_5", "qwen3_5_moe"):
         if IS_NPU_AVAILABLE:
             pytest.skip("Qwen3.5 GatedDeltaNet keeps the fla default, which this case does not run on NPU")
-        hf_modes = [mode for mode in hf_modes if mode.attn_implementation != "flash_attention_3"]
-        veomni_modes = [mode for mode in veomni_modes if mode.attn_implementation != "veomni_flash_attention_3"]
 
     return hf_modes, veomni_modes
 
@@ -521,10 +563,25 @@ def _case_modes(case_id: str, is_moe: bool) -> tuple[list[ModelMode], list[Model
 @pytest.mark.usefixtures("single_process_trainer_env")
 @pytest.mark.parametrize("toy_config, is_moe, rtol, atol", TEST_CASES)
 def test_models_patch_fwd_bwd(
-    request: pytest.FixtureRequest, tmp_path: Path, toy_config: str, is_moe: bool, rtol: float, atol: float
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    toy_config: str,
+    is_moe: bool,
+    rtol: float,
+    atol: float,
 ):
     case_id = request.node.callspec.id
     hf_modes, veomni_modes = _case_modes(case_id, is_moe)
+
+    if case_id in ("qwen3_5", "qwen3_5_moe"):
+        # Upstream transformers 5.22+ resolves `torch_chunk_gated_delta_rule` to
+        # `fla.ops.gated_delta_rule.chunk_gated_delta_rule`, while HF's GatedDeltaNet
+        # passes un-repeated GQA q/k (num_k_heads < num_v_heads) directly into it,
+        # which produces NaNs in FLA's Triton kernels. Pin only the HF reference module
+        # to HF's pure-torch GDN implementation; VeOmni repeats q/k before calling FLA.
+        hf_gdn_module = importlib.import_module(f"transformers.models.{case_id}.modeling_{case_id}")
+        pin_hf_gdn_module_globals(hf_gdn_module, monkeypatch)
 
     # The ops config consumed per mode is rebuilt in ``forward_backward_step``;
     # this one only has to validate on every device for the first build.
@@ -551,9 +608,11 @@ def test_models_patch_fwd_bwd(
     built_config = trainer.model.model_config
     trainer._release_model()
 
-    # Upstream DeepSeek-V4 eager attention ignores packed cu-seqlens, so two packed
-    # samples would compare different attention semantics; keep V4 to one sequence.
-    num_samples = 1 if case_id == "deepseek_v4" else 2
+    # Upstream DeepSeek-V4 and MiniMax M3 VL eager attention ignore packed cu-seqlens,
+    # so two packed samples would compare different attention semantics; keep them to
+    # one sequence. MiniMax per-sample isolation is covered by
+    # ``test_minimax_m3_vl_packed_attention_matches_separate_samples``.
+    num_samples = 1 if case_id in ("deepseek_v4", "minimax_m3_vl") else 2
     features = prepare_data(case_id, max_seq_len=1024, model_config=built_config, num_samples=num_samples)
 
     results: dict[ModelMode, dict[str, Any]] = {}

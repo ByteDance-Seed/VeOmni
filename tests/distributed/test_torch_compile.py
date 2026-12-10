@@ -1,16 +1,21 @@
 import copy
-from contextlib import nullcontext
+import os
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.arguments_types import (
     AcceleratorConfig,
     DataArguments,
@@ -23,7 +28,7 @@ from veomni.arguments.arguments_types import (
 from veomni.arguments.arguments_types import (
     TorchCompileConfig as ArgumentsTorchCompileConfig,
 )
-from veomni.distributed.parallel_state import use_parallel_state
+from veomni.distributed.parallel_state import ParallelState, use_parallel_state
 from veomni.distributed.torch_compile import (
     CompileConfig,
     compile_decoder_blocks,
@@ -31,7 +36,130 @@ from veomni.distributed.torch_compile import (
     validate_compile_config_for_fsdp2,
     validate_compile_runtime,
 )
+from veomni.models.configuration_base import as_veomni_config
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+
+
+def _run_merged_swiglu_compiled_first_case(entrypoint, dtype_name, swiglu_limit):
+    """Exercise a cold fused activation in a fresh interpreter, before any eager call."""
+    from veomni.ops import resolve_op
+    from veomni.ops.kernels.moe_experts.shared import swiglu
+    from veomni.ops.kernels.moe_experts.shared.ep import EPMergedFc1GroupGemm
+    from veomni.ops.kernels.moe_experts.standard.triton import MergedFc1TritonFusedMoeExpertFunction
+
+    assert "veomni.ops.kernels.moe_experts.shared._triton_swiglu" not in sys.modules
+    torch.manual_seed(31)
+    device = get_device_type()
+    dtype = getattr(torch, dtype_name)
+    tokens, experts, hidden, intermediate, top_k = 23, 4, 64, 128, 2
+
+    if entrypoint == "helper":
+        merged = torch.randn(tokens, 2 * intermediate, device=device, dtype=dtype)
+        gate, up = merged.chunk(2, dim=-1)
+        gate, up, _, _ = swiglu.apply_swiglu_clamp(gate, up, swiglu_limit)
+        gate_before, up_before = gate.clone(), up.clone()
+        compiled = torch.compile(swiglu.merged_swiglu_forward, backend="inductor", fullgraph=True)
+        actual = compiled(gate, up)
+        expected = torch.ops.aten.silu(gate) * up
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(gate, gate_before, rtol=0, atol=0)
+        torch.testing.assert_close(up, up_before, rtol=0, atol=0)
+    else:
+        x = 0.4 * torch.randn(tokens, hidden, device=device, dtype=dtype)
+        w1 = 0.4 * torch.randn(experts, 2 * intermediate, hidden, device=device, dtype=dtype)
+        w2 = 0.1 * torch.randn(experts, hidden, intermediate, device=device, dtype=dtype)
+        if entrypoint == "ep":
+            cumsum = torch.tensor([6, 12, 18, tokens], device=device, dtype=torch.int32)
+            values = (x, w1, w2)
+
+            def forward(hidden_states, fc1, fc2):
+                return EPMergedFc1GroupGemm.apply(hidden_states, cumsum, fc1, fc2, swiglu_limit)
+
+        else:
+            logits = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+            routing, selected = torch.topk(torch.softmax(logits, dim=-1), top_k, dim=-1)
+            values = (x, routing.to(dtype), w1, w2)
+            if entrypoint == "registry":
+                wrapper = resolve_op("moe_experts", "standard", "fused_triton").wrapper
+                empty = torch.empty(0, device=device, dtype=dtype)
+
+                def forward(hidden_states, weights, fc1, fc2):
+                    return wrapper(
+                        hidden_states,
+                        weights,
+                        selected,
+                        empty,
+                        empty,
+                        fc2,
+                        fc1,
+                        num_experts=experts,
+                        swiglu_limit=swiglu_limit,
+                    )
+
+            else:
+
+                def forward(hidden_states, weights, fc1, fc2):
+                    return MergedFc1TritonFusedMoeExpertFunction.apply(
+                        experts, weights, selected, hidden_states, fc1, fc2, swiglu_limit
+                    )
+
+        inputs = [value.detach().clone().requires_grad_() for value in values]
+        reference_inputs = [value.detach().clone() for value in values]
+        state = SimpleNamespace(ep_enabled=False, async_enabled=False)
+        with use_parallel_state(state):
+            compiled = torch.compile(forward, backend="inductor", fullgraph=True)
+            actual = compiled(*inputs)
+            grad_output = torch.randn_like(actual)
+            actual_grads = torch.autograd.grad(actual, inputs, grad_output)
+
+            # Run the reference only after compiled forward and backward finish.
+            original = swiglu.merged_swiglu_forward
+            swiglu.merged_swiglu_forward = lambda gate, up, alpha=None: torch.ops.aten.silu(gate) * up
+            try:
+                expected = forward(*reference_inputs)
+            finally:
+                swiglu.merged_swiglu_forward = original
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+        assert torch.isfinite(actual).all()
+        # This regression covers cold initialization and backward execution.
+        # test_deepseek_v4_inductor_fixed_route_expert_vjp_matches_fp32_reference
+        # supplies the compiled numerical gradient oracle.
+        for grad, value in zip(actual_grads, inputs, strict=True):
+            assert grad.shape == value.shape and grad.dtype == value.dtype and grad.device == value.device
+            assert torch.isfinite(grad).all()
+            assert torch.count_nonzero(grad) > 0
+
+    assert "veomni.ops.kernels.moe_experts.shared._triton_swiglu" in sys.modules
+
+
+@pytest.mark.parametrize("entrypoint", ["helper", "non_ep", "ep", "registry"])
+@pytest.mark.parametrize("dtype_name,swiglu_limit", [("bfloat16", None), ("float16", 1.0)])
+def test_merged_swiglu_compiled_first_in_fresh_process(tmp_path, entrypoint, dtype_name, swiglu_limit):
+    """A first compiled call must work without an earlier eager kernel initialization."""
+    from tests.ops.utils import require_nvidia_cuda
+
+    require_nvidia_cuda("triton")
+    script = (
+        "import sys; "
+        "from tests.distributed.test_torch_compile import _run_merged_swiglu_compiled_first_case; "
+        "_run_merged_swiglu_compiled_first_case(sys.argv[1], sys.argv[2], "
+        "None if sys.argv[3] == 'None' else float(sys.argv[3]))"
+    )
+    env = os.environ.copy()
+    env["TORCHINDUCTOR_CACHE_DIR"] = str(tmp_path / "inductor")
+    env["TRITON_CACHE_DIR"] = str(tmp_path / "triton")
+    subprocess.run(
+        [sys.executable, "-c", script, entrypoint, dtype_name, str(swiglu_limit)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        check=True,
+        timeout=300,
+    )
+
+
+def _non_sp_parallel_state() -> ParallelState:
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    return ParallelState(dp_size=world_size, dp_shard_size=world_size)
 
 
 def _model_args(**kwargs) -> ModelArguments:
@@ -138,87 +266,93 @@ def test_compile_decoder_blocks_uses_no_split_modules(monkeypatch):
     assert compiled == 1
     assert getattr(model.selected, "_veomni_forward_compiled", False)
     assert not getattr(model.unselected, "_veomni_forward_compiled", False)
-    assert calls == [{"fullgraph": True, "dynamic": False, "backend": "inductor"}]
+    assert calls == [{"fullgraph": True, "dynamic": None, "backend": "inductor"}]
 
 
-def test_compile_decoder_blocks_rejects_unvalidated_multimodal_model(monkeypatch):
-    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+def test_compile_decoder_blocks_matches_a_scoped_no_split_entry(monkeypatch):
+    """A SeedOmni composed model scopes each entry to its child (``child.Class``).
 
-    model = ToyModel()
-    model.config = SimpleNamespace(model_type="qwen2_vl", vision_config=SimpleNamespace())
-    model.input_modalities = ("image", "text")
+    ``_scoped_no_split_modules`` rewrites the composed ``OmniModel``'s
+    ``_no_split_modules`` to ``{child}.{ClassName}``, so the entry no longer
+    equals ``type(module).__name__``.
+    """
 
-    with pytest.raises(RuntimeError, match="only for dense Qwen3-VL"):
-        compile_decoder_blocks(model, CompileConfig())
+    class ComposedModel(nn.Module):
+        _no_split_modules = ["llama.ToyDecoderLayer"]
 
-
-def test_compile_decoder_blocks_rejects_qwen3_vl_dynamic_shapes(monkeypatch):
-    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
-
-    with pytest.raises(RuntimeError, match="model.accelerator.torch_compile.dynamic=False"):
-        compile_decoder_blocks(
-            ToyQwen3VLModel(ToyDecoderLayer()),
-            CompileConfig(dynamic=True),
-        )
-
-
-@pytest.mark.parametrize(
-    "compile_config",
-    [CompileConfig(backend="inductor", mode="reduce-overhead"), CompileConfig(backend="cudagraphs")],
-    ids=["reduce-overhead", "cudagraphs-backend"],
-)
-def test_compile_decoder_blocks_rejects_qwen3_vl_cuda_graphs(monkeypatch, compile_config):
-    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
-
-    with pytest.raises(RuntimeError, match="does not support CUDA Graph replay"):
-        compile_decoder_blocks(ToyQwen3VLModel(ToyDecoderLayer()), compile_config)
-
-
-@pytest.mark.parametrize(
-    ("sequence_parallel_enabled", "async_enabled"),
-    [(True, False), (False, True)],
-    ids=["sequence-or-context-parallel", "async-ulysses"],
-)
-def test_compile_decoder_blocks_rejects_qwen3_vl_parallel_attention_paths(
-    monkeypatch,
-    sequence_parallel_enabled,
-    async_enabled,
-):
-    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
-
-    with pytest.raises(RuntimeError, match="ulysses_size=1.*cp_size=1.*enable_async=False"):
-        compile_decoder_blocks(
-            ToyQwen3VLModel(ToyDecoderLayer()),
-            CompileConfig(),
-            sequence_parallel_enabled=sequence_parallel_enabled,
-            async_enabled=async_enabled,
-        )
-
-
-def test_compile_decoder_blocks_targets_qwen3_vl_text_layers_only(monkeypatch):
-    from veomni.models import build_foundation_model
-
-    from ..tools.training_utils import make_eager_ops_config
+        def __init__(self):
+            super().__init__()
+            self.llama = nn.Module()
+            self.llama.layers = nn.ModuleList([ToyDecoderLayer(), ToyDecoderLayer()])
 
     monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
-    model = build_foundation_model(
-        config_path="tests/toy_config/qwen3vl_toy/config.json",
-        weights_path=None,
-        torch_dtype="float32",
-        init_device="meta",
-        ops_implementation=make_eager_ops_config(),
-    )
 
-    compiled = compile_decoder_blocks(model, CompileConfig())
-
-    assert compiled == len(model.model.language_model.layers) == 2
-    assert all(layer._veomni_forward_compiled for layer in model.model.language_model.layers)
-    assert all(not getattr(block, "_veomni_forward_compiled", False) for block in model.model.visual.blocks)
+    model = ComposedModel()
+    assert compile_decoder_blocks(model, CompileConfig()) == 2
 
 
+def test_compile_decoder_blocks_compiles_every_no_split_module(monkeypatch):
+    """Every entry in ``_no_split_modules`` compiles, whatever its class is called.
+
+    That list is what FSDP wraps, so compiling it verbatim keeps the compiled set
+    and the sharded set identical — the whole model, not a name-selected subset.
+    """
+
+    class SomeVisionBlock(nn.Module):
+        def forward(self, x):
+            return x
+
+    class MixedModel(nn.Module):
+        _no_split_modules = ["ToyDecoderLayer", "SomeVisionBlock"]
+
+        def __init__(self):
+            super().__init__()
+            self.decoder = ToyDecoderLayer()
+            self.vision = SomeVisionBlock()
+
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+    model = MixedModel()
+
+    assert compile_decoder_blocks(model, CompileConfig(enable=True)) == 2
+    assert model.decoder._veomni_forward_compiled
+    assert model.vision._veomni_forward_compiled
+
+
+def test_compile_decoder_blocks_allows_a_seedomni_module_tower(monkeypatch):
+    """A SeedOmni module that carries a ``vision_config`` is compiled like any other.
+
+    ``janus_siglip`` / ``qwen3vl_vision`` carry ``vision_config`` because that is how
+    their own config is shaped. ``compile_decoder_blocks`` asks nothing about the
+    model, so a module contributes exactly the blocks its own
+    ``_no_split_modules`` names.
+    """
+    from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
+
+    class TowerConfig:
+        model_type = "qwen3_vl"
+        vision_config = object()
+        sub_configs = {}
+
+    class Tower(PretrainedOmniModule):
+        _no_split_modules = ["ToyDecoderLayer"]
+        config_class = TowerConfig
+
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.config = TowerConfig()
+            self.blocks = nn.ModuleList([ToyDecoderLayer()])
+
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+
+    tower = Tower()
+    assert compile_decoder_blocks(tower, CompileConfig(enable=True, dynamic=True)) == 1
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("use_checkpoint", [False, True])
 def test_qwen3_vl_decoder_traces_under_fullgraph(use_checkpoint):
-    from veomni.models.transformers.qwen3_vl.generated.patched_modeling_qwen3_vl_gpu import (
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.transformers.qwen3_vl.modeling_qwen3_vl import (
         Qwen3VLTextConfig,
         Qwen3VLTextDecoderLayer,
         Qwen3VLTextRotaryEmbedding,
@@ -240,7 +374,7 @@ def test_qwen3_vl_decoder_traces_under_fullgraph(use_checkpoint):
         hidden_act="silu",
         rope_theta=10000,
     )
-    config._attn_implementation = "eager"
+    as_veomni_config(config, validate=False)._set_ops_implementation(make_eager_ops_config())
 
     eager_layer = Qwen3VLTextDecoderLayer(config, layer_idx=0)
     compiled_layer = Qwen3VLTextDecoderLayer(config, layer_idx=0)
@@ -258,13 +392,15 @@ def test_qwen3_vl_decoder_traces_under_fullgraph(use_checkpoint):
     position_embeddings = rotary_emb(hidden_states_eager, position_ids)
 
     # An explicit state avoids the logging fallback in get_parallel_state(), which Dynamo cannot trace fullgraph.
-    with use_parallel_state(SimpleNamespace(async_enabled=False)):
+    with use_parallel_state(_non_sp_parallel_state()):
+        # Both entries in `_no_split_modules` compile — the text decoder and the toy
+        # vision block. The assertions below only concern the decoder's numerics.
         assert (
             compile_decoder_blocks(
                 compiled_model,
                 CompileConfig(enable=True, backend="eager", fullgraph=True, dynamic=False),
             )
-            == 1
+            == 2
         )
         eager_output = eager_layer(hidden_states_eager, position_embeddings=position_embeddings)
         compiled_output = compiled_layer(hidden_states_compiled, position_embeddings=position_embeddings)
@@ -281,8 +417,9 @@ def test_qwen3_vl_decoder_traces_under_fullgraph(use_checkpoint):
 def test_qwen3_vl_compiled_decoder_matches_eager_packed_flash_attention():
     pytest.importorskip("flash_attn")
 
+    from tests.tools.training_utils import make_eager_ops_config
     from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
-    from veomni.models.transformers.qwen3_vl.generated.patched_modeling_qwen3_vl_gpu import (
+    from veomni.models.transformers.qwen3_vl.modeling_qwen3_vl import (
         Qwen3VLTextConfig,
         Qwen3VLTextDecoderLayer,
         Qwen3VLTextRotaryEmbedding,
@@ -306,7 +443,9 @@ def test_qwen3_vl_compiled_decoder_matches_eager_packed_flash_attention():
         hidden_act="silu",
         rope_theta=10000,
     )
-    config._attn_implementation = "flash_attention_2"
+    as_veomni_config(config, validate=False)._set_ops_implementation(
+        make_eager_ops_config(attn_implementation="flash_attention_2")
+    )
 
     eager_layer = Qwen3VLTextDecoderLayer(config, layer_idx=0).to(device=device, dtype=dtype)
     compiled_layer = Qwen3VLTextDecoderLayer(config, layer_idx=0).to(device=device, dtype=dtype)
@@ -324,13 +463,15 @@ def test_qwen3_vl_compiled_decoder_matches_eager_packed_flash_attention():
     }
 
     # An explicit state avoids the logging fallback in get_parallel_state(), which Dynamo cannot trace fullgraph.
-    with use_parallel_state(SimpleNamespace(async_enabled=False)):
+    with use_parallel_state(_non_sp_parallel_state()):
+        # Both `_no_split_modules` entries compile (decoder + toy vision block); the
+        # assertions below only compare the decoder's numerics.
         assert (
             compile_decoder_blocks(
                 compiled_model,
                 CompileConfig(enable=True, backend="inductor", fullgraph=True, dynamic=False),
             )
-            == 1
+            == 2
         )
         eager_output = eager_layer(
             hidden_states_eager,
@@ -467,43 +608,6 @@ def test_vlm_train_step_marks_each_compile_micro_batch(monkeypatch):
     assert marks == [True, True]
 
 
-def test_vlm_runtime_rejects_unsupported_compile_model_while_building(monkeypatch):
-    # The rejection has to land during the model build, which the runtime does on
-    # construction — i.e. before the trainer touches data.
-    from veomni.trainer.vlm_trainer import VLMModelRuntime
-
-    calls = []
-
-    def build_unsupported_model(runtime):
-        calls.append("_build_model")
-        runtime.model = ToyModel()
-        runtime.model.config = SimpleNamespace(model_type="qwen2_5_vl", vision_config=SimpleNamespace())
-        runtime.model.input_modalities = ("image", "text")
-        runtime.model_config = runtime.model.config
-        runtime._validate_torch_compile()
-
-    # No mesh is registered here, and none is needed: the rejection happens
-    # before anything reads one. Stubbing ``setup`` alone would leave the
-    # build's own scope looking for a state that was never registered.
-    monkeypatch.setattr(VLMModelRuntime, "setup", lambda _: None)
-    monkeypatch.setattr("veomni.models.model_runtime.use_parallel_state", lambda _name: nullcontext())
-    monkeypatch.setattr(VLMModelRuntime, "_build_model", build_unsupported_model)
-    monkeypatch.setattr(VLMModelRuntime, "_freeze_model_module", lambda _: calls.append("_freeze_model_module"))
-
-    args = SimpleNamespace(
-        accelerator=SimpleNamespace(
-            torch_compile=ArgumentsTorchCompileConfig(enable=True),
-            ulysses_size=1,
-            cp_size=1,
-            enable_async=False,
-        ),
-    )
-    with pytest.raises(RuntimeError, match="only for dense Qwen3-VL"):
-        VLMModelRuntime(args, train=SimpleNamespace())
-
-    assert calls == ["_build_model"]
-
-
 def test_compile_config_detects_cuda_graphs():
     assert CompileConfig(backend="inductor", mode=None).uses_cuda_graphs() is False
     assert CompileConfig(backend="inductor", mode="reduce-overhead").uses_cuda_graphs() is True
@@ -539,6 +643,11 @@ def test_validate_compile_config_accepts_cuda_graphs_without_forward_reshard():
         ({"fsdp_enabled": False}, "requires FSDP2"),
         ({"fsdp_mode": "ddp"}, "fsdp_mode='fsdp2'"),
         ({"any_extra_parallel_enabled": True}, "does not support ExtraParallel"),
+        # The single-model path has to refuse these too: `validate_compile_model`
+        # used to hold them and it is gone, so SeedOmni's parse-time check is no
+        # longer the only guard a run passes through.
+        ({"sequence_parallel_enabled": True}, "does not support sequence parallelism"),
+        ({"async_parallel_enabled": True}, "does not support async Ulysses"),
     ],
 )
 def test_validate_compile_runtime_rejects_unsupported_contracts(monkeypatch, overrides, error):
@@ -592,7 +701,10 @@ def test_torch_compile_config_defaults():
     assert cfg.backend == "inductor"
     assert cfg.mode is None
     assert cfg.fullgraph is True
-    assert cfg.dynamic is False
+    # Unset by default: torch compiles a static first graph and promotes it on a
+    # shape change. `False` would make a shape change a hard failure under
+    # `fullgraph=True`; `True` would pay symbolic tracing on the first call.
+    assert cfg.dynamic is None
 
 
 def test_enable_compile_requires_dynamic_batching():
@@ -702,20 +814,17 @@ def _deepseek_v4_fused_moe_ops_config():
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek V4 fused MoE kernel requires CUDA")
 @pytest.mark.parametrize("compile_backend", ["eager"])
 def test_deepseek_v4_fused_decoder_fullgraph_forward_backward_matches_eager(compile_backend):
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4ForCausalLM,
     )
-
-    from ..models.compare import ops_config_scope
 
     torch.manual_seed(0)
     device = torch.device(get_device_type())
     config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
-    config._attn_implementation = "eager"
+    as_veomni_config(config, validate=False)._set_ops_implementation(_deepseek_v4_fused_moe_ops_config())
 
-    with ops_config_scope(_deepseek_v4_fused_moe_ops_config()):
-        eager_model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
-        compiled_model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    eager_model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    compiled_model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
     compiled_model.load_state_dict(eager_model.state_dict())
 
     inputs = torch.randint(0, config.vocab_size, (2, 16), device=device)
@@ -754,19 +863,16 @@ def test_deepseek_v4_fused_decoder_fullgraph_forward_backward_matches_eager(comp
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek V4 fused MoE kernel requires CUDA")
 def test_deepseek_v4_inductor_fullgraph_executes_finite_optimizer_step():
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4ForCausalLM,
     )
-
-    from ..models.compare import ops_config_scope
 
     torch.manual_seed(0)
     device = torch.device(get_device_type())
     config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
-    config._attn_implementation = "eager"
+    as_veomni_config(config, validate=False)._set_ops_implementation(_deepseek_v4_fused_moe_ops_config())
 
-    with ops_config_scope(_deepseek_v4_fused_moe_ops_config()):
-        model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
     batches = [
@@ -807,19 +913,17 @@ def test_deepseek_v4_inductor_fullgraph_executes_finite_optimizer_step():
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek V4 fused MoE kernel requires CUDA")
 @pytest.mark.parametrize("seed", [1, 2, 3])
 def test_deepseek_v4_inductor_fixed_route_expert_vjp_matches_fp32_reference(seed):
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4ForCausalLM,
     )
     from veomni.ops import VeomniOp
 
-    from ..models.compare import ops_config_scope
-
     torch.manual_seed(seed)
     device = torch.device(get_device_type())
     config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
+    as_veomni_config(config, validate=False)._set_ops_implementation(_deepseek_v4_fused_moe_ops_config())
 
-    with ops_config_scope(_deepseek_v4_fused_moe_ops_config()):
-        model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
     experts = model.model.layers[2].mlp.experts
 
     num_tokens = 12
@@ -887,20 +991,19 @@ def test_deepseek_v4_inductor_fixed_route_expert_vjp_matches_fp32_reference(seed
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek V4 fused MoE kernel requires CUDA")
 @pytest.mark.parametrize("seed", [1, 2])
 def test_deepseek_v4_compiled_decoder_gradients_track_the_fp32_oracle(seed):
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4ForCausalLM,
     )
     from veomni.ops.batch_invariant import set_batch_invariant_mode
 
-    from ..models.compare import eager_ops_config, ops_config_scope
+    from ..models.compare import eager_ops_config
 
     torch.manual_seed(seed)
     device = torch.device(get_device_type())
     config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
-    config._attn_implementation = "eager"
+    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
 
-    with ops_config_scope(eager_ops_config()):
-        oracle = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.float32)
+    oracle = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.float32)
     with torch.no_grad():
         for module in oracle.modules():
             if hasattr(module, "tid2eid"):
@@ -911,8 +1014,8 @@ def test_deepseek_v4_compiled_decoder_gradients_track_the_fp32_oracle(seed):
     base_state = {name: value.detach().cpu() for name, value in oracle.state_dict().items()}
 
     def build_bf16_model():
-        with ops_config_scope(_deepseek_v4_fused_moe_ops_config()):
-            model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+        as_veomni_config(config, validate=False)._set_ops_implementation(_deepseek_v4_fused_moe_ops_config())
+        model = DeepseekV4ForCausalLM(config).to(device=device, dtype=torch.bfloat16)
         model.load_state_dict(
             {
                 name: value.to(device=device, dtype=torch.bfloat16 if value.is_floating_point() else value.dtype)
@@ -1015,16 +1118,17 @@ def test_deepseek_v4_compiled_decoder_gradients_track_the_fp32_oracle(seed):
 
 @pytest.mark.parametrize("compile_backend", ["eager", "inductor"])
 def test_deepseek_v4_rms_norm_compiled_backward_matches_eager(compile_backend):
-    from veomni.models.transformers.deepseek_v4.generated.patched_modeling_deepseek_v4_gpu import (
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
         DeepseekV4RMSNorm,
     )
 
-    from ..models.compare import eager_ops_config, ops_config_scope
+    from ..models.compare import eager_ops_config
 
     torch.manual_seed(0)
-    with ops_config_scope(eager_ops_config()):
-        eager_norm = DeepseekV4RMSNorm(64)
-        compiled_norm = copy.deepcopy(eager_norm)
+    config = AutoConfig.from_pretrained("tests/toy_config/deepseek_v4_toy")
+    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
+    eager_norm = DeepseekV4RMSNorm(64, config=config)
+    compiled_norm = copy.deepcopy(eager_norm)
 
     x_eager = torch.randn(2, 16, 64, dtype=torch.float32, requires_grad=True)
     x_compiled = x_eager.detach().clone().requires_grad_(True)
@@ -1038,3 +1142,201 @@ def test_deepseek_v4_rms_norm_compiled_backward_matches_eager(compile_backend):
     torch.testing.assert_close(compiled_out, eager_out, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(x_compiled.grad, x_eager.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(compiled_norm.weight.grad, eager_norm.weight.grad, rtol=1e-5, atol=1e-5)
+
+
+def _model_with_ops(**ops_fields) -> nn.Module:
+    """A model whose config carries the given ops selections, as the registry reads them."""
+    ops = SimpleNamespace(**{"linear_implementation": None, "gated_mlp_implementation": None, **ops_fields})
+    model = nn.Linear(2, 2)
+    model.config = SimpleNamespace(ops_config=ops, sub_configs={})
+    return model
+
+
+@pytest.mark.parametrize(
+    ("field", "dtype"),
+    [("linear_implementation", "mxfp4"), ("gated_mlp_implementation", "mxfp4"), ("gated_mlp_implementation", "mxfp8")],
+)
+def test_compile_rejects_torchao_mx_formats(field, dtype):
+    """Fallback config checks recognize incompatible base selections and merged overrides."""
+    from veomni.distributed.torch_compile import _reject_incompatible_ops
+    from veomni.ops import OpsSelection, SiteOverride
+
+    selection = OpsSelection(name="torchao", kwargs={"dtype": dtype})
+    with pytest.raises(RuntimeError, match=rf"{field}=torchao\(dtype='{dtype}'\)"):
+        _reject_incompatible_ops(_model_with_ops(**{field: selection}))
+
+    chained_override = OpsSelection(
+        name="eager",
+        overrides=[
+            SiteOverride(site=r"layers\.0\.q_proj", name="torchao"),
+            SiteOverride(site=r"layers\.0\.q_proj", kwargs={"dtype": dtype}),
+        ],
+    )
+    with pytest.raises(RuntimeError, match=rf"{field}=torchao\(dtype='{dtype}'\)"):
+        _reject_incompatible_ops(_model_with_ops(**{field: chained_override}), backend=None)
+
+
+@pytest.mark.parametrize(("op", "dtype"), [("linear", "mxfp4"), ("gated_mlp", "mxfp8")])
+def test_compile_checks_bound_handles_for_unmatched_mx_override(monkeypatch, op, dtype):
+    """An unmatched MX override on a real model with bound eager handles does not block compile."""
+    from veomni.distributed.torch_compile import _reject_incompatible_ops
+    from veomni.ops import OpsSelection, SiteOverride, VeomniOp
+    from veomni.ops import registry as ops_registry
+
+    monkeypatch.setattr(ops_registry, "is_package_available", lambda _pkg: True)
+    monkeypatch.setattr(VeomniOp, "_intern", dict(VeomniOp._intern))
+
+    selection = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.99\.q_proj", name="torchao", kwargs={"dtype": dtype})],
+    )
+    model = _model_with_ops(**{f"{op}_implementation": selection})
+    model.handle = VeomniOp(op, "standard", selection, site="layers.0.q_proj")
+    _reject_incompatible_ops(model)
+
+    model.handle = VeomniOp(op, "standard", selection, site="layers.99.q_proj")
+    with pytest.raises(RuntimeError, match=rf"{op}_implementation=torchao\(dtype='{dtype}'\)"):
+        _reject_incompatible_ops(model)
+
+    # Concrete model that binds gated_mlp (like Gemma3) but no linear handles:
+    # an unused linear_implementation MX selection must not block compile.
+    no_linear_model = _model_with_ops(linear_implementation=selection, gated_mlp_implementation="eager")
+    no_linear_model.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", "eager")
+    _reject_incompatible_ops(no_linear_model)
+
+
+@pytest.mark.parametrize(
+    "ops_fields",
+    [
+        {},
+        {"linear_implementation": "eager"},
+        {"linear_implementation": "qat"},
+        {"linear_implementation": "torchao"},
+        {"gated_mlp_implementation": "torchao"},
+    ],
+)
+def test_compile_allows_other_rows(ops_fields):
+    """NVFP4's scales are a dtype Inductor knows, so only MXFP4 is refused."""
+    from veomni.distributed.torch_compile import _reject_incompatible_ops
+
+    _reject_incompatible_ops(_model_with_ops(**ops_fields))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("backend", [None, "inductor"])
+@pytest.mark.parametrize("emulated", [False, True])
+def test_compile_rejects_mxfp8_gated_inductor(backend, emulated):
+    from veomni.ops import OpsSelection
+
+    selection = OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": emulated})
+    with pytest.raises(RuntimeError, match="down-projection weight gradient"):
+        compile_decoder_blocks(_model_with_ops(gated_mlp_implementation=selection), CompileConfig(backend=backend))
+
+
+class _MXFP8Block(nn.Module):
+    """Small decoder block using the same bound projection rows as a model."""
+
+    def __init__(self, family, emulated):
+        super().__init__()
+        from veomni.ops import OpsSelection, VeomniOp
+
+        selection = OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": emulated})
+        if family == "linear":
+            self.q_proj = nn.Linear(64, 64)
+            self.veomni_q_proj = VeomniOp("linear", "standard", selection)
+        else:
+            self.gate_proj = nn.Linear(64, 128)
+            self.up_proj = nn.Linear(64, 128, bias=False)
+            self.down_proj = nn.Linear(128, 64)
+            self.veomni_gated_mlp = VeomniOp("gated_mlp", "standard", selection)
+
+    def forward(self, x):
+        if hasattr(self, "q_proj"):
+            return self.veomni_q_proj(self.q_proj, x)
+        return self.veomni_gated_mlp(self, x, swiglu_limit=2.0, activation="silu")
+
+
+def _mxfp8_training_result(model, x, dy):
+    x = x.detach().requires_grad_()
+    output = model(x)
+    parameters = dict(model.named_parameters())
+    dx, *grads = torch.autograd.grad(output, (x, *parameters.values()), dy)
+    return {"output": output.detach(), "input gradient": dx, **dict(zip(parameters, grads, strict=True))}
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("family", ["linear", "gated_mlp"])
+def test_mxfp8_aot_eager_training(family):
+    pytest.importorskip("torchao")
+    torch.manual_seed(73)
+    model = nn.Sequential(*(_MXFP8Block(family, emulated=True) for _ in range(2)))
+    model._no_split_modules = ["_MXFP8Block"]
+    x, dy = torch.randn(2, 33, 64, dtype=torch.bfloat16).unbind()
+    expected = _mxfp8_training_result(model, x, dy)
+
+    assert compile_decoder_blocks(model, CompileConfig(backend="aot_eager", fullgraph=True)) == 2
+    for name, tensor in _mxfp8_training_result(model, x, dy).items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_native_mxfp8_inductor_linear():
+    from tests.ops.utils import require_nvidia_cuda
+
+    require_nvidia_cuda("torchao", min_cc=100)
+    torch.manual_seed(73)
+    model = nn.Sequential(_MXFP8Block("linear", emulated=False)).to(get_device_type())
+    model._no_split_modules = ["_MXFP8Block"]
+    x, dy = torch.randn(2, 33, 64, device=get_device_type(), dtype=torch.bfloat16).unbind()
+    expected = _mxfp8_training_result(model, x, dy)
+
+    assert compile_decoder_blocks(model, CompileConfig(backend="inductor", fullgraph=True)) == 1
+    # Inductor can round the fused bias addition differently from eager BF16.
+    for name, tensor in _mxfp8_training_result(model, x, dy).items():
+        ref = expected[name].float()
+        relative_l2 = (tensor.float() - ref).norm() / ref.norm()
+        assert relative_l2 < 0.005, f"{name}: relative L2 = {relative_l2.item():.4%}"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("emulated", [False, True], ids=["native", "emulated"])
+def test_mxfp8_gated_inductor_down_gradient(emulated):
+    """Reproduce the unsupported backend directly to track when its gradient matches."""
+    from tests.ops.utils import require_nvidia_cuda
+
+    require_nvidia_cuda("torchao", min_cc=100)
+    torch.manual_seed(73)
+    model = _MXFP8Block("gated_mlp", emulated).to(get_device_type())
+    for proj in (model.gate_proj, model.up_proj, model.down_proj):
+        proj.bias = None
+    x, dy = torch.randn(2, 33, 64, device=get_device_type(), dtype=torch.bfloat16).unbind()
+    expected = _mxfp8_training_result(model, x, dy)["down_proj.weight"]
+    # VeOmni rejects this combination before compilation; deliberately bypass that check.
+    model.compile(backend="inductor", fullgraph=True)
+    actual = _mxfp8_training_result(model, x, dy)["down_proj.weight"]
+    relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert torch.isfinite(relative_l2)
+    if relative_l2 > 0.005:
+        pytest.xfail(f"Inductor MXFP8 down-projection gradient: relative L2 = {relative_l2.item():.4%}")
+
+
+def test_compile_rejection_is_skipped_without_an_ops_config():
+    """A model with no ops config has nothing to reject and must not crash the build."""
+    from veomni.distributed.torch_compile import _reject_incompatible_ops
+
+    _reject_incompatible_ops(nn.Linear(4, 4))
+
+
+def test_compile_rejection_walks_sub_configs():
+    """A multimodal root carries its text tower's ops one level down, so the path is reported."""
+    from veomni.distributed.torch_compile import _uncompilable_at
+    from veomni.ops import OpsSelection
+
+    def ops(lin=None):
+        return SimpleNamespace(linear_implementation=lin, gated_mlp_implementation=None)
+
+    mxfp4 = OpsSelection(name="torchao", kwargs={"dtype": "mxfp4"})
+    child_only = SimpleNamespace(ops_config=ops(lin=mxfp4), sub_configs={})
+    root = SimpleNamespace(ops_config=ops(lin="eager"), sub_configs={"text_config": None}, text_config=child_only)
+
+    assert _uncompilable_at(root, prefix="") == ["text_config.linear_implementation=torchao(dtype='mxfp4')"]

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from transformers import PretrainedConfig
 
+from veomni.models.configuration_base import get_veomni_config_class
+
 
 IMAGE_TOKEN_ID = 120
 VIDEO_TOKEN_ID = 121
@@ -30,6 +32,8 @@ AUDIO_START_TOKEN_ID = 125
 def tiny_deepseek_v3_config(architecture: str = "DeepseekV3ForCausalLM") -> PretrainedConfig:
     """Build a four-layer toy that retains the official dense-to-MoE schedule."""
     from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
+
+    DeepseekV3Config = get_veomni_config_class(DeepseekV3Config)
 
     return DeepseekV3Config(
         vocab_size=128,
@@ -107,6 +111,8 @@ def tiny_glm_moe_dsa_config(architecture: str = "GlmMoeDsaForCausalLM") -> Pretr
     """Build a four-layer toy that retains GLM's dense-to-MoE schedule."""
     from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
+    GlmMoeDsaConfig = get_veomni_config_class(GlmMoeDsaConfig)
+
     return GlmMoeDsaConfig(
         vocab_size=128,
         hidden_size=64,
@@ -142,6 +148,8 @@ def tiny_gemma3_text_config(
 ) -> PretrainedConfig:
     from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
 
+    Gemma3TextConfig = get_veomni_config_class(Gemma3TextConfig)
+
     if layer_types is None:
         layer_types = ["sliding_attention", "sliding_attention", "full_attention"]
     return Gemma3TextConfig(
@@ -175,6 +183,8 @@ def tiny_gemma3_text_config(
 def tiny_gpt_oss_config(architecture: str = "GptOssForCausalLM") -> PretrainedConfig:
     from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 
+    GptOssConfig = get_veomni_config_class(GptOssConfig)
+
     return GptOssConfig(
         vocab_size=128,
         hidden_size=64,
@@ -207,6 +217,8 @@ def tiny_gpt_oss_config(architecture: str = "GptOssForCausalLM") -> PretrainedCo
 def tiny_llama_config(architecture: str = "LlamaForCausalLM", **overrides) -> PretrainedConfig:
     from transformers.models.llama.configuration_llama import LlamaConfig
 
+    LlamaConfig = get_veomni_config_class(LlamaConfig)
+
     kwargs = {
         "vocab_size": 128,
         "hidden_size": 64,
@@ -229,6 +241,59 @@ def tiny_llama_config(architecture: str = "LlamaForCausalLM", **overrides) -> Pr
     }
     kwargs.update(overrides)
     return LlamaConfig(**kwargs)
+
+
+def tiny_minimax_m3_vl_config(architecture: str = "MiniMaxM3SparseForConditionalGeneration") -> PretrainedConfig:
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import (
+        MiniMaxM3VLConfig,
+        MiniMaxM3VLTextConfig,
+        MiniMaxM3VLVisionConfig,
+    )
+
+    MiniMaxM3VLConfig = get_veomni_config_class(MiniMaxM3VLConfig)
+    MiniMaxM3VLTextConfig = get_veomni_config_class(MiniMaxM3VLTextConfig)
+    MiniMaxM3VLVisionConfig = get_veomni_config_class(MiniMaxM3VLVisionConfig)
+
+    text = MiniMaxM3VLTextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=16,
+        dense_intermediate_size=64,
+        shared_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        index_n_heads=1,
+        index_head_dim=8,
+        head_dim=8,
+        rotary_dim=8,
+        num_local_experts=4,
+        num_experts_per_tok=1,
+        layer_types=["minimax_m3_sparse", "full_attention"],
+        mlp_layer_types=["sparse", "dense"],
+        max_position_embeddings=64,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    vision = MiniMaxM3VLVisionConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_channels=3,
+        patch_size=14,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+    )
+    return MiniMaxM3VLConfig(
+        text_config=text.to_dict(),
+        vision_config=vision.to_dict(),
+        image_token_index=IMAGE_TOKEN_ID,
+        video_token_index=VIDEO_TOKEN_ID,
+        projector_hidden_size=32,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
 
 
 def tiny_movqgan_config(architecture: str = "MoVQGAN") -> PretrainedConfig:
@@ -254,6 +319,8 @@ def tiny_movqgan_config(architecture: str = "MoVQGAN") -> PretrainedConfig:
 
 def tiny_seed_oss_config(architecture: str = "SeedOssForCausalLM") -> PretrainedConfig:
     from transformers.models.seed_oss.configuration_seed_oss import SeedOssConfig
+
+    SeedOssConfig = get_veomni_config_class(SeedOssConfig)
 
     return SeedOssConfig(
         vocab_size=128,
@@ -436,6 +503,32 @@ def tiny_minimax_h3_condition_config(architecture: str = "MiniMaxH3ConditionMode
     return MiniMaxH3ConditionModelConfig(**kwargs)
 
 
+def tiny_minimax_h3_image_config(architecture: str = "MiniMaxH3DiTModel", **overrides) -> PretrainedConfig:
+    return tiny_minimax_h3_config(
+        architecture=architecture,
+        audio_enabled=False,
+        num_pdd_heads=2,
+        **overrides,
+    )
+
+
+def tiny_minimax_h3_image_condition_config(
+    architecture: str = "MiniMaxH3ImageConditionModel", **overrides
+) -> PretrainedConfig:
+    from veomni.models.diffusers.minimax_h3_image.minimax_h3_image_condition.configuration_minimax_h3_image_condition import (
+        MiniMaxH3ImageConditionModelConfig,
+    )
+
+    kwargs = {
+        "base_model_path": "",
+        "skip_encoder_load": True,
+        "architectures": [architecture],
+        "tie_word_embeddings": False,
+    }
+    kwargs.update(overrides)
+    return MiniMaxH3ImageConditionModelConfig(**kwargs)
+
+
 def tiny_qwen_image_config(architecture: str = "QwenImageTransformer2DModel", **overrides) -> PretrainedConfig:
     from veomni.models.diffusers.qwen_image.qwen_image_transformer.configuration_qwen_image_transformer import (
         QwenImageTransformer2DModelConfig,
@@ -482,6 +575,8 @@ def tiny_qwen_image_condition_config(architecture: str = "QwenImageConditionMode
 def tiny_qwen2_config(architecture: str = "Qwen2ForCausalLM", **overrides) -> PretrainedConfig:
     from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 
+    Qwen2Config = get_veomni_config_class(Qwen2Config)
+
     kwargs = {
         "vocab_size": 128,
         "hidden_size": 64,
@@ -511,6 +606,10 @@ def tiny_qwen2_vl_config(architecture: str = "Qwen2VLForConditionalGeneration") 
         Qwen2VLTextConfig,
         Qwen2VLVisionConfig,
     )
+
+    Qwen2VLConfig = get_veomni_config_class(Qwen2VLConfig)
+    Qwen2VLTextConfig = get_veomni_config_class(Qwen2VLTextConfig)
+    Qwen2VLVisionConfig = get_veomni_config_class(Qwen2VLVisionConfig)
 
     text = Qwen2VLTextConfig(
         vocab_size=128,
@@ -548,6 +647,7 @@ def tiny_qwen2_vl_config(architecture: str = "Qwen2VLForConditionalGeneration") 
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -557,6 +657,10 @@ def tiny_qwen2_5_vl_config(architecture: str = "Qwen2_5_VLForConditionalGenerati
         Qwen2_5_VLTextConfig,
         Qwen2_5_VLVisionConfig,
     )
+
+    Qwen2_5_VLConfig = get_veomni_config_class(Qwen2_5_VLConfig)
+    Qwen2_5_VLTextConfig = get_veomni_config_class(Qwen2_5_VLTextConfig)
+    Qwen2_5_VLVisionConfig = get_veomni_config_class(Qwen2_5_VLVisionConfig)
 
     text = Qwen2_5_VLTextConfig(
         vocab_size=128,
@@ -596,6 +700,7 @@ def tiny_qwen2_5_vl_config(architecture: str = "Qwen2_5_VLForConditionalGenerati
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -603,6 +708,8 @@ def tiny_qwen2_5_omni_text_config(
     architecture: str = "Qwen2_5OmniThinkerTextModel",
 ) -> PretrainedConfig:
     from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniTextConfig
+
+    Qwen2_5OmniTextConfig = get_veomni_config_class(Qwen2_5OmniTextConfig)
 
     return Qwen2_5OmniTextConfig(
         vocab_size=128,
@@ -633,6 +740,10 @@ def tiny_qwen2_5_omni_thinker_config(
         Qwen2_5OmniThinkerConfig,
         Qwen2_5OmniVisionEncoderConfig,
     )
+
+    Qwen2_5OmniAudioEncoderConfig = get_veomni_config_class(Qwen2_5OmniAudioEncoderConfig)
+    Qwen2_5OmniThinkerConfig = get_veomni_config_class(Qwen2_5OmniThinkerConfig)
+    Qwen2_5OmniVisionEncoderConfig = get_veomni_config_class(Qwen2_5OmniVisionEncoderConfig)
 
     text = tiny_qwen2_5_omni_text_config()
     vision = Qwen2_5OmniVisionEncoderConfig(
@@ -670,6 +781,7 @@ def tiny_qwen2_5_omni_thinker_config(
         vision_end_token_id=VISION_END_TOKEN_ID,
         audio_start_token_id=AUDIO_START_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -683,11 +795,14 @@ def tiny_qwen2_5_omni_config(
         thinker_config=thinker.to_dict(),
         enable_audio_output=False,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
 def tiny_qwen3_config(architecture: str = "Qwen3ForCausalLM", **overrides) -> PretrainedConfig:
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+    Qwen3Config = get_veomni_config_class(Qwen3Config)
 
     kwargs = {
         "vocab_size": 128,
@@ -719,6 +834,8 @@ def tiny_qwen3_5_text_config(
     layer_types: list[str] | None = None,
 ) -> PretrainedConfig:
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    Qwen3_5TextConfig = get_veomni_config_class(Qwen3_5TextConfig)
 
     layer_types = ["linear_attention"] if layer_types is None else layer_types
     return Qwen3_5TextConfig(
@@ -755,6 +872,9 @@ def tiny_qwen3_5_config(
 ) -> PretrainedConfig:
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5VisionConfig
 
+    Qwen3_5Config = get_veomni_config_class(Qwen3_5Config)
+    Qwen3_5VisionConfig = get_veomni_config_class(Qwen3_5VisionConfig)
+
     text = tiny_qwen3_5_text_config(layer_types=layer_types)
     vision = Qwen3_5VisionConfig(
         depth=2,
@@ -775,6 +895,7 @@ def tiny_qwen3_5_config(
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -784,6 +905,8 @@ def tiny_qwen3_5_moe_text_config(
     layer_types: list[str] | None = None,
 ) -> PretrainedConfig:
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+
+    Qwen3_5MoeTextConfig = get_veomni_config_class(Qwen3_5MoeTextConfig)
 
     layer_types = ["linear_attention"] if layer_types is None else layer_types
     return Qwen3_5MoeTextConfig(
@@ -826,6 +949,9 @@ def tiny_qwen3_5_moe_config(
 ) -> PretrainedConfig:
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeVisionConfig
 
+    Qwen3_5MoeConfig = get_veomni_config_class(Qwen3_5MoeConfig)
+    Qwen3_5MoeVisionConfig = get_veomni_config_class(Qwen3_5MoeVisionConfig)
+
     text = tiny_qwen3_5_moe_text_config(layer_types=layer_types)
     vision = Qwen3_5MoeVisionConfig(
         depth=2,
@@ -846,6 +972,7 @@ def tiny_qwen3_5_moe_config(
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
     config._experts_implementation = "eager"
     config.text_config._experts_implementation = "eager"
@@ -854,6 +981,8 @@ def tiny_qwen3_5_moe_config(
 
 def tiny_qwen3_moe_config(architecture: str = "Qwen3MoeForCausalLM", **overrides) -> PretrainedConfig:
     from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+
+    Qwen3MoeConfig = get_veomni_config_class(Qwen3MoeConfig)
 
     kwargs = {
         "vocab_size": 128,
@@ -890,6 +1019,8 @@ def tiny_qwen3_omni_moe_text_config(
     architecture: str = "Qwen3OmniMoeThinkerTextModel",
 ) -> PretrainedConfig:
     from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeTextConfig
+
+    Qwen3OmniMoeTextConfig = get_veomni_config_class(Qwen3OmniMoeTextConfig)
 
     config = Qwen3OmniMoeTextConfig(
         vocab_size=128,
@@ -928,6 +1059,10 @@ def tiny_qwen3_omni_moe_thinker_config(
         Qwen3OmniMoeVisionEncoderConfig,
     )
 
+    Qwen3OmniMoeAudioEncoderConfig = get_veomni_config_class(Qwen3OmniMoeAudioEncoderConfig)
+    Qwen3OmniMoeThinkerConfig = get_veomni_config_class(Qwen3OmniMoeThinkerConfig)
+    Qwen3OmniMoeVisionEncoderConfig = get_veomni_config_class(Qwen3OmniMoeVisionEncoderConfig)
+
     text = tiny_qwen3_omni_moe_text_config()
     vision = Qwen3OmniMoeVisionEncoderConfig(
         depth=2,
@@ -965,6 +1100,7 @@ def tiny_qwen3_omni_moe_thinker_config(
         vision_end_token_id=VISION_END_TOKEN_ID,
         audio_start_token_id=AUDIO_START_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -980,6 +1116,7 @@ def tiny_qwen3_omni_moe_config(
         thinker_config=thinker.to_dict(),
         enable_audio_output=False,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -989,6 +1126,10 @@ def tiny_qwen3_vl_config(architecture: str = "Qwen3VLForConditionalGeneration") 
         Qwen3VLTextConfig,
         Qwen3VLVisionConfig,
     )
+
+    Qwen3VLConfig = get_veomni_config_class(Qwen3VLConfig)
+    Qwen3VLTextConfig = get_veomni_config_class(Qwen3VLTextConfig)
+    Qwen3VLVisionConfig = get_veomni_config_class(Qwen3VLVisionConfig)
 
     text = Qwen3VLTextConfig(
         vocab_size=128,
@@ -1029,6 +1170,7 @@ def tiny_qwen3_vl_config(architecture: str = "Qwen3VLForConditionalGeneration") 
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
 
 
@@ -1040,6 +1182,10 @@ def tiny_qwen3_vl_moe_config(
         Qwen3VLMoeTextConfig,
         Qwen3VLMoeVisionConfig,
     )
+
+    Qwen3VLMoeConfig = get_veomni_config_class(Qwen3VLMoeConfig)
+    Qwen3VLMoeTextConfig = get_veomni_config_class(Qwen3VLMoeTextConfig)
+    Qwen3VLMoeVisionConfig = get_veomni_config_class(Qwen3VLMoeVisionConfig)
 
     text = Qwen3VLMoeTextConfig(
         vocab_size=128,
@@ -1086,4 +1232,29 @@ def tiny_qwen3_vl_moe_config(
         image_token_id=IMAGE_TOKEN_ID,
         video_token_id=VIDEO_TOKEN_ID,
         architectures=[architecture],
+        attn_implementation="eager",
     )
+
+
+def tiny_kimi_k3_config(architecture: str = "KimiK3ForConditionalGeneration") -> PretrainedConfig:
+    """Load the Kimi K3 VLM toy config (``tests/toy_config/kimi_k3_toy``).
+
+    The vendored K3 config carries the full MoonViT3d vision section and a
+    hybrid KDA/MLA text stack; loading the checked-in toy config keeps the
+    factory in sync with the layout the bitwise-parity suites build.
+    """
+    from pathlib import Path
+
+    from veomni.models.transformers.kimi_k3.configuration_kimi_k3 import KimiK3Config
+
+    toy_dir = Path(__file__).resolve().parents[1] / "toy_config" / "kimi_k3_toy"
+    config = KimiK3Config.from_pretrained(str(toy_dir))
+    config.architectures = [architecture]
+    return config
+
+
+def tiny_kimi_linear_config(architecture: str = "KimiLinearForCausalLM") -> PretrainedConfig:
+    """Kimi K3 text stack standalone (the ``kimi_linear`` model type)."""
+    config = tiny_kimi_k3_config().text_config
+    config.architectures = [architecture]
+    return config

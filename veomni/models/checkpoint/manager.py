@@ -22,8 +22,9 @@ were built under.
 Two blobs, two owners:
 
 * **lr_scheduler** — this model's scheduler. Passed to DCP like the optimizer;
-  the checkpointer pickles ``state_dict`` as a single ``lr_scheduler.pt`` beside
-  the two DCP directories.
+  the checkpointer pickles it into the per-rank
+  ``model/<module>/extra_state/extra_state_rank_{R}.pt`` beside the two DCP
+  directories, together with whatever the runtime contributes.
 * **global_state** — the job cursor (dataloader in ``loader/``; step, rng and
   meters in ``extra_state/``), written per rank by
   :class:`~veomni.trainer.callbacks.global_state_callback.GlobalStateCallback`.
@@ -66,7 +67,7 @@ class ModelCheckpointManager:
         ├── model/
         │   ├── ckpt/          # DCP shards: weights
         │   ├── optimizer/     # DCP shards: optimizer state
-        │   └── lr_scheduler.pt
+        │   └── extra_state/   # scheduler + runtime state, per rank
         ├── loader/            # dataloader cursor, per rank
         ├── extra_state/       # step, rng, meters, per rank
         ├── hf_ckpt/           # full-model HF safetensors export
@@ -89,6 +90,19 @@ class ModelCheckpointManager:
             ckpt_manager=self.config.manager,
             dist_backend=runtime.args.accelerator.fsdp_config.fsdp_mode,
         )
+        if getattr(self.config, "save_hf_weights", False) and not bool(
+            getattr(self.runtime.args, "lora_config", None)
+        ):
+            from ...utils.save_safetensor_utils import should_use_distributed_hf_safetensor_save
+
+            if should_use_distributed_hf_safetensor_save(getattr(self.config, "manager", None)):
+                from .convert import get_checkpoint_tensor_converter
+
+                model = getattr(runtime, "model", None)
+                converter = get_checkpoint_tensor_converter(model) if model is not None else None
+                validate_export = getattr(converter, "validate_export_support", None)
+                if callable(validate_export):
+                    validate_export(model, fqn_to_index_mapping=getattr(runtime.args, "fqn_to_index_mapping", None))
 
     @property
     def parallel_state(self):

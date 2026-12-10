@@ -35,7 +35,8 @@ def reference_scale(amax: Tensor, scale_fmt: str | None) -> Tensor:
     bits = scaled.view(torch.int32)
     exponent = ((bits >> 23) & 0xFF) - 127
     log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
-    return ((log2_ceil + 127) << 23).view(torch.float32)
+    rounded = ((log2_ceil + 127) << 23).view(torch.float32)
+    return torch.where(torch.isnan(scaled), scaled, rounded)
 
 
 def _reference_fp4_scale(amax: Tensor) -> Tensor:

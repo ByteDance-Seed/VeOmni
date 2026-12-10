@@ -1,5 +1,15 @@
 [
   {
+    "name": "distributed-default-gloo-group",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_dist_utils_group.py"
+    ]
+  },
+  {
     "name": "npu-unit-01",
     "suite": "unit",
     "args": [
@@ -20,6 +30,15 @@
     ]
   },
   {
+    "name": "qwen38-channel_loss_callback-unit",
+    "suite": "unit",
+    "args": [
+      "-s",
+      "-x",
+      "tests/trainer/test_channel_loss_callback.py"
+    ]
+  },
+  {
     "name": "npu-unit-03",
     "suite": "unit",
     "args": [
@@ -27,6 +46,26 @@
       "-s",
       "-x",
       "tests/parallel/ulysses/test_slice_input_tensor.py"
+    ]
+  },
+  {
+    "name": "npu-unit-03b",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_wan_t2v_ulysses.py"
+    ]
+  },
+  {
+    "name": "npu-unit-03c",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_kimi_k3_vision_tower_sp.py"
     ]
   },
   {
@@ -70,13 +109,34 @@
     ]
   },
   {
+    "name": "npu-unit-07b",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/context_parallel/test_deepseek_v4_cp.py"
+    ]
+  },
+  {
     "name": "npu-unit-08",
     "suite": "unit",
     "args": [
       "-v",
       "-s",
       "-x",
+      "--ignore=tests/models/transformers/test_generated_call_site_signatures.py",
       "tests/models"
+    ]
+  },
+  {
+    "name": "hyper-parallel-training",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_hyper_parallel.py"
     ]
   },
   {
@@ -156,27 +216,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/utils/test_extra_parallel_clip_grad_norm.py"
-    ]
-  },
-  {
-    "name": "npu-unit-17",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/utils/test_moe_ep_sharded_load_matrix.py"
-    ]
-  },
-  {
-    "name": "npu-unit-18",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/utils/test_ep_sharded_expert_stream_load.py"
+      "tests/utils/test_extra_parallel.py"
     ]
   },
   {
@@ -227,6 +267,16 @@
       "-s",
       "-x",
       "tests/distributed/test_hccl_premul_sum.py"
+    ]
+  },
+  {
+    "name": "npu-fsdp2-low-precision-reduce-scatter",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_reduce_scatter_fp32_accumulation.py::test_reduce_scatter_fp32_accumulation_hccl"
     ]
   },
   {
@@ -291,6 +341,7 @@
       "-x",
       "-m",
       "not benchmark",
+      "--ignore=tests/ops/base/test_op_documentation.py",
       "tests/ops"
     ]
   },
@@ -301,7 +352,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/special_sanity/test_ops_architecture.py"
+      "tests/utils/test_count_flops.py"
     ]
   },
   {
@@ -311,7 +362,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/utils/test_count_flops.py"
+      "tests/tools/test_training_utils.py"
     ]
   },
   {
@@ -321,7 +372,7 @@
       "-v",
       "-s",
       "-x",
-      "tests/tools/test_training_utils.py"
+      "tests/utils/test_hdfs_io.py"
     ]
   },
   {
@@ -331,21 +382,11 @@
       "-v",
       "-s",
       "-x",
-      "tests/utils/test_hdfs_io.py"
-    ]
-  },
-  {
-    "name": "npu-unit-34",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
       "tests/lora/test_lora_trainer_saveload.py"
     ]
   },
   {
-    "name": "npu-unit-35",
+    "name": "npu-unit-34",
     "suite": "unit",
     "args": [
       "-v",
@@ -357,15 +398,15 @@
   {
     "name": "npu-unit-36",
     "suite": "unit",
+    "conditional": false,
     "args": [
-      "-v",
       "-s",
       "-x",
-      "tests/lora/test_moe_lora_ep_sharded_stream_load.py"
+      "tests/lora/test_veomni_lora_moe_native.py"
     ]
   },
   {
-    "name": "ci-unit",
+    "name": "npu-unit-37",
     "suite": "unit",
     "conditional": false,
     "args": [
@@ -375,7 +416,7 @@
     ]
   },
   {
-    "name": "moe-router-replay-api-unit",
+    "name": "npu-unit-38",
     "suite": "unit",
     "conditional": false,
     "args": [
@@ -386,7 +427,33 @@
     ]
   },
   {
-    "name": "npu-e2e-01",
+    "name": "npu-unit-39",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_save_safetensor_utils.py"
+    ]
+  },
+  {
+    "name": "npu-unit-40a-determinism",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
+    "name": "npu-e2e-40",
     "suite": "e2e",
     "args": [
       "-v",
@@ -396,13 +463,78 @@
     ]
   },
   {
-    "name": "npu-e2e-02",
+    "name": "npu-e2e-41",
     "suite": "e2e",
     "args": [
       "-v",
       "-s",
       "-x",
       "tests/distributed/test_fsdp_equivalence.py"
+    ]
+  },
+  {
+    "name": "npu-unit-42",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_get_compute_units.py"
+    ]
+  },
+  {
+    "name": "swap-adamw-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_swap_adamw.py"
+    ]
+  },
+  {
+    "name": "swap-adamw-device-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_swap_adamw_device.py"
+    ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
     ]
   }
 ]

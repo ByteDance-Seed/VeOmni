@@ -7,12 +7,16 @@ import torch.distributed as dist
 from torch.distributed._tensor import DTensor
 
 from .fsdp2 import clip_grad_norm as fsdp2_clip_grad_norm
-from .fsdp2.clip_grad_norm import _finalize_total_norm, _fsdp2_reduce_group
+from .fsdp2.clip_grad_norm import (
+    _average_extra_parallel_only_replicated_grads,
+    _finalize_total_norm,
+    _fsdp2_reduce_group,
+)
 from .parallel_state import ParallelState, get_parallel_state
 
 
 if TYPE_CHECKING:
-    from ..models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from ..models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
 
 @torch.no_grad()
@@ -87,7 +91,7 @@ def veomni_clip_grad_norm(
 
 
 # The two clippers below serve an OmniModel, where every module runs under its own
-# ParallelState. `ModuleRuntime.clip_grad_norm` (omni_module_runtime.py) calls
+# ParallelState. `OmniModuleRuntime.clip_grad_norm` (omni_module_runtime.py) calls
 # `veomni_omni_module_clip_grad_norm` to clip one module and return its norm;
 # `OmniModelRuntime.clip_grad_norm` (omni_model_runtime.py) calls
 # `veomni_omni_model_clip_grad_norm` to combine those per-module norms.
@@ -121,6 +125,8 @@ def veomni_omni_module_clip_grad_norm(
     ps = get_parallel_state()
     if ps.dp_mode == "ddp" and ps.sp_size > 1:
         _allreduce_ddp_sp_grads(model, ps)
+    elif getattr(ps, "extra_parallel_only", False):
+        _average_extra_parallel_only_replicated_grads(model)
 
     pth_sums: list[torch.Tensor] = []
     groups_to_clip: list[list[torch.nn.Parameter]] = []
@@ -129,7 +135,8 @@ def veomni_omni_module_clip_grad_norm(
     if ep_param_groups is not None and ps.any_extra_parallel_enabled:
         non_ep = [p for p in ep_param_groups.get("non_extra_parallel", []) if p.grad is not None]
         if non_ep:
-            pth_sums.append(_fsdp2_reduce_group(non_ep, norm_type, [("fsdp", ps.fsdp_group)]))
+            reduce_groups = [] if getattr(ps, "extra_parallel_only", False) else [("fsdp", ps.fsdp_group)]
+            pth_sums.append(_fsdp2_reduce_group(non_ep, norm_type, reduce_groups))
             groups_to_clip.append(non_ep)
         for para in ps.extra_parallel_names:
             if not ps.extra_parallel_enabled(para):
@@ -170,14 +177,15 @@ def veomni_omni_module_clip_grad_norm(
     else:
         total_norm = _finalize_total_norm(torch.stack(pth_sums).sum(), norm_type)
 
-    for params in groups_to_clip:
-        torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm)
+    if bool(torch.isfinite(total_norm).item()):
+        for params in groups_to_clip:
+            torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm)
 
     return total_norm.item()
 
 
 def veomni_omni_model_clip_grad_norm(
-    module_runtimes: Mapping[str, "ModuleRuntime"],
+    module_runtimes: Mapping[str, "OmniModuleRuntime"],
     max_grad_norm: float,
     grad_clip_scope: str = "per_module",
 ) -> float:

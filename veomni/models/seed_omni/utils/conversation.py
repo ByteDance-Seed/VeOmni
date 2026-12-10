@@ -14,8 +14,6 @@ Each item is ``{type, value, role, is_dummy, meta}``:
 * ``type``  — ``"text"`` | ``"image"`` | ``"video"`` | ``"audio"`` | ``"output"``.
   ``"output"`` is the transient row a backbone appends while generating;
   :func:`seal_outputs` renames it to its final modality once the span closes.
-  Janus interleaved generation also accepts the legacy ``"image_output"`` on
-  input, which ``JanusSiglip.generate`` re-encodes and seals to ``"image"``.
   ``"audio"`` is a standalone sound item (speech in, or speech out once sealed).
   Sound carried *inside* a video clip is not an ``"audio"`` item — it rides on
   the video item's own ``value`` (``VideoInputs.audio``) so that one clip stays
@@ -25,7 +23,8 @@ Each item is ``{type, value, role, is_dummy, meta}``:
 * ``value`` — polymorphic: raw content (``str`` / PIL image / pixel tensor /
   ``(samples,)`` waveform) before encoding, an ``(L, D)`` / ``(1, L, D)``
   embedding tensor after.
-* ``role``  — ``"user"`` | ``"assistant"``.
+* ``role``  — ``"system"`` | ``"user"`` | ``"assistant"``. A ``system`` row is
+  passed through as-is; what it means is the text encoder's decision.
 * ``is_dummy`` — a zero-tensor FSDP placeholder an encoder appends on a
   micro-batch with nothing for it to encode; the backbone skips it and folds a
   zero-grad anchor. It keeps the ``role`` / ``meta`` tags of the items it
@@ -62,8 +61,8 @@ import torch
 from PIL import Image
 
 
-ItemType = str  # "text" | "image" | "video" | "audio" | "output" (+ legacy "image_output")
-ItemRole = str  # "user" | "assistant"
+ItemType = str  # "text" | "image" | "video" | "audio" | "output"
+ItemRole = str  # "system" | "user" | "assistant"
 ItemValue = Union[str, torch.Tensor, Image.Image]
 
 # Per-image data-tag key written on ``meta`` by the data layer (preprocessors).
@@ -72,6 +71,11 @@ ItemValue = Union[str, torch.Tensor, Image.Image]
 # routing reads it via ``iter_desired_items(..., meta={_IMG_TAG_KEY: [...]})`` or
 # ``item.meta.get(_IMG_TAG_KEY)``; this module only owns the key.
 _IMG_TAG_KEY = "_img_tag"
+
+# Per-item sequence-token length written on ``meta`` by CPU preprocessors so
+# ``dyn_bsz`` (``get_length_fn`` / ``get_length_by_labels_fn``)
+# can measure each sample's backbone token length before collation.
+_OMNI_TOKEN_LEN = "_omni_token_len"
 
 
 @dataclass
@@ -292,4 +296,5 @@ __all__ = [
     "iter_desired_items",
     "collect_desired_values",
     "_IMG_TAG_KEY",
+    "_OMNI_TOKEN_LEN",
 ]
