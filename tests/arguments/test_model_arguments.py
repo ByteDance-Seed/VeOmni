@@ -118,8 +118,8 @@ def test_fp8_all_gather_validates_policies_only_for_matching_experts(
     from veomni.distributed import torch_parallelize
     from veomni.distributed.torch_compile import CompileConfig
 
-    config = _instantiate_recursive(FSDPConfig, {"expert_weight_fp8_all_gather": True, **kwargs})
-    assert config.expert_weight_fp8_all_gather is True
+    config = _instantiate_recursive(FSDPConfig, {"low_precision_all_gather": ["fp8"], **kwargs})
+    assert config.low_precision_all_gather == ["fp8"]
     model = nn.Sequential(nn.Linear(2, 2))
     if has_experts:
         model[0].veomni_moe = SimpleNamespace(impl="deepgemm")
@@ -132,7 +132,7 @@ def test_fp8_all_gather_validates_policies_only_for_matching_experts(
     for builder in ("parallelize_model_fsdp2", "parallelize_model_ddp"):
         monkeypatch.setattr(torch_parallelize, builder, lambda **kw: calls.append(kw) or kw["model"])
     options = dict(
-        expert_weight_fp8_all_gather=True,
+        low_precision_all_gather=["fp8"],
         mixed_precision=config.mixed_precision,
         enable_fsdp_offload=config.offload,
         init_device="cuda",
@@ -140,31 +140,111 @@ def test_fp8_all_gather_validates_policies_only_for_matching_experts(
         compile_config=CompileConfig(enable=compile_enabled),
     )
     if has_experts:
-        error = "does not support torch.compile" if compile_enabled else "expert_weight_fp8_all_gather requires"
+        error = "does not support torch.compile" if compile_enabled else "low_precision_all_gather .* requires"
         with pytest.raises(ValueError, match=error):
             torch_parallelize.build_parallelize_model(model, **options)
         assert not calls
     else:
         assert torch_parallelize.build_parallelize_model(model, **options) is model
         if config.fsdp_mode == "fsdp2":
-            assert calls[0]["expert_weight_fp8_all_gather"] is False
+            assert calls[0]["low_precision_all_gather"] == ()
             assert calls[0]["mixed_precision"] is config.mixed_precision
             assert calls[0]["enable_fsdp_offload"] is config.offload
             assert calls[0]["compile_config"].enable is compile_enabled
 
 
-def test_fp8_all_gather_requires_boolean():
+def test_low_precision_all_gather_validation_and_normalization():
     from veomni.arguments.arguments_types import FSDPConfig
 
-    with pytest.raises(ValueError, match="boolean"):
-        FSDPConfig(expert_weight_fp8_all_gather="true")
+    assert FSDPConfig().low_precision_all_gather == []
+    assert FSDPConfig(low_precision_all_gather="fp8").low_precision_all_gather == ["fp8"]
+    assert FSDPConfig(low_precision_all_gather="mxfp8").low_precision_all_gather == ["mxfp8"]
+    assert FSDPConfig(low_precision_all_gather=["mxfp8", "fp8", "mxfp8"]).low_precision_all_gather == [
+        "fp8",
+        "mxfp8",
+    ]
+    assert FSDPConfig(low_precision_all_gather=["fp8", "auto"]).low_precision_all_gather == ["auto"]
+    assert FSDPConfig(low_precision_all_gather="none").low_precision_all_gather == []
+    assert FSDPConfig(low_precision_all_gather=["none"]).low_precision_all_gather == []
+    assert FSDPConfig(low_precision_all_gather=None).low_precision_all_gather == []
+
+    with pytest.raises(ValueError, match="not a boolean"):
+        FSDPConfig(low_precision_all_gather=True)
+    with pytest.raises(ValueError, match="not a boolean"):
+        FSDPConfig(low_precision_all_gather=False)
+    with pytest.raises(ValueError, match="mixed_precision.param_dtype"):
+        FSDPConfig(low_precision_all_gather="bf16")
+    with pytest.raises(ValueError, match="Unsupported low_precision_all_gather mode"):
+        FSDPConfig(low_precision_all_gather="fp4")
+    with pytest.raises(ValueError, match="cannot combine 'none'"):
+        FSDPConfig(low_precision_all_gather=["none", "fp8"])
 
 
-def test_mxfp8_all_gather_requires_explicit_boolean():
-    assert FSDPConfig().mxfp8_all_gather is False
-    assert FSDPConfig(mxfp8_all_gather=True).mxfp8_all_gather is True
-    with pytest.raises(ValueError, match="mxfp8_all_gather must be a boolean"):
-        FSDPConfig(mxfp8_all_gather="false")
+def test_low_precision_all_gather_cli_parsing(monkeypatch):
+    import sys
+
+    from veomni.arguments.arguments_types import ModelArguments
+    from veomni.arguments.parser import parse_args
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prog",
+            "--config_path",
+            "/tmp/cfg",
+            "--accelerator.fsdp_config.low_precision_all_gather",
+            "mxfp8",
+            "fp8",
+        ],
+    )
+    args = parse_args(ModelArguments)
+    assert args.accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prog",
+            "--config_path",
+            "/tmp/cfg",
+            "--accelerator.fsdp_config.low_precision_all_gather",
+            "none",
+        ],
+    )
+    args = parse_args(ModelArguments)
+    assert args.accelerator.fsdp_config.low_precision_all_gather == []
+
+
+def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.distributed.fsdp2.low_precision_all_gather import resolve_low_precision_all_gather
+    from veomni.ops import OpsSelection, VeomniOp
+    from veomni.ops import registry as ops_registry
+
+    is_available = ops_registry.is_package_available
+    monkeypatch.setattr(ops_registry, "is_package_available", lambda name: name == "torchao" or is_available(name))
+    monkeypatch.setattr(ops_registry, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+
+    hybrid = nn.Module()
+    hybrid.q_proj = nn.Linear(64, 64)
+    hybrid.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
+    hybrid.experts = nn.Module()
+    hybrid.experts.veomni_moe = SimpleNamespace(impl="deepgemm")
+
+    mp = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+    assert resolve_low_precision_all_gather(hybrid, [], mp) == ()
+    assert resolve_low_precision_all_gather(hybrid, ["fp8"], mp) == ("fp8",)
+    assert resolve_low_precision_all_gather(hybrid, ["mxfp8"], mp) == ("mxfp8",)
+    assert resolve_low_precision_all_gather(hybrid, ["mxfp8", "fp8"], mp) == ("fp8", "mxfp8")
+    assert resolve_low_precision_all_gather(hybrid, ["auto"], mp) == ("fp8", "mxfp8")
+
+    plain = nn.Linear(64, 64)
+    assert resolve_low_precision_all_gather(plain, ["auto"], mp, fsdp_mode="ddp", compile_enabled=True) == ()
 
 
 @pytest.mark.parametrize(
@@ -193,14 +273,14 @@ def test_mxfp8_transport_checks_selected_rows_before_sharding(monkeypatch, optio
     model.q_proj = nn.Linear(64, 64)
     model.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
     with pytest.raises(ValueError, match=message):
-        parallelize_model_fsdp2(model, mxfp8_all_gather=True, **options)
+        parallelize_model_fsdp2(model, low_precision_all_gather=["mxfp8"], **options)
 
 
 @pytest.mark.parametrize(
     ("fsdp_enabled", "dp_mode", "mixed_precision", "compile_enabled", "message"),
     [
-        (True, "ddp", MixedPrecisionConfig(), False, "mxfp8_all_gather requires"),
-        (True, "fsdp2", None, False, "mxfp8_all_gather requires"),
+        (True, "ddp", MixedPrecisionConfig(), False, "low_precision_all_gather .* requires"),
+        (True, "fsdp2", None, False, "low_precision_all_gather .* requires"),
         (True, "fsdp2", MixedPrecisionConfig(), True, "does not support torch.compile"),
     ],
 )
@@ -238,7 +318,7 @@ def test_mxfp8_all_gather_validates_policies_only_for_matching_projections(
         monkeypatch.setattr(torch_parallelize, builder, lambda **kw: calls.append(kw) or kw["model"])
 
     options = dict(
-        mxfp8_all_gather=True,
+        low_precision_all_gather=["mxfp8"],
         mixed_precision=mixed_precision if has_targets or mixed_precision is not None else MixedPrecisionConfig(),
         init_device="cuda",
         enable_gradient_checkpointing=False,
@@ -251,7 +331,7 @@ def test_mxfp8_all_gather_validates_policies_only_for_matching_projections(
     elif not compile_enabled:
         assert torch_parallelize.build_parallelize_model(model, **options) is model
         if fsdp_enabled and dp_mode == "fsdp2":
-            assert calls[0]["mxfp8_all_gather"] is False
+            assert calls[0]["low_precision_all_gather"] == ()
 
 
 def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monkeypatch):
@@ -267,7 +347,7 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
     from torch import nn
 
     from veomni.distributed import torch_parallelize
-    from veomni.distributed.fsdp2.low_precision_all_gather import resolve_mxfp8_all_gather
+    from veomni.distributed.fsdp2.low_precision_all_gather import resolve_low_precision_all_gather
     from veomni.ops import OpsSelection, VeomniOp
     from veomni.ops import registry as ops_registry
 
@@ -284,10 +364,10 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
     mixed_precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
     # The resolver itself treats "nothing sharded" as "no transport", not an error.
-    assert resolve_mxfp8_all_gather(model, True, mixed_precision, sharded=False) is False
+    assert resolve_low_precision_all_gather(model, ["mxfp8"], mixed_precision, sharded=False) == ()
     # Without a sharded FSDP2 wrap it still refuses DDP.
     with pytest.raises(ValueError, match="requires native FSDP2"):
-        resolve_mxfp8_all_gather(model, True, mixed_precision, fsdp_mode="ddp", sharded=False)
+        resolve_low_precision_all_gather(model, ["mxfp8"], mixed_precision, fsdp_mode="ddp", sharded=False)
 
     monkeypatch.setattr(
         torch_parallelize,
@@ -297,7 +377,7 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
     assert (
         torch_parallelize.build_parallelize_model(
             model,
-            mxfp8_all_gather=True,
+            low_precision_all_gather=["mxfp8"],
             mixed_precision=mixed_precision,
             init_device="cuda",
             enable_gradient_checkpointing=False,
@@ -309,8 +389,8 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
 def test_fp8_all_gather_is_opt_in():
     from veomni.arguments.arguments_types import FSDPConfig
 
-    assert FSDPConfig().expert_weight_fp8_all_gather is False
-    assert FSDPConfig(expert_weight_fp8_all_gather=True).expert_weight_fp8_all_gather is True
+    assert FSDPConfig().low_precision_all_gather == []
+    assert FSDPConfig(low_precision_all_gather=["fp8"]).low_precision_all_gather == ["fp8"]
 
 
 @pytest.mark.parametrize("impl", [None, "fused_triton"])

@@ -3,7 +3,10 @@
 
 """Native FSDP2 low-precision all-gather extensions for DeepGEMM FP8 experts and dense MXFP8 projections."""
 
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MethodType
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -11,6 +14,10 @@ from torch import nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from ...arguments.arguments_types import (
+    SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES,
+    normalize_low_precision_all_gather,
+)
 from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 from ...ops.registry import VeomniOp
 from ...ops.torchao import MXFP8_BLOCK_SIZE, _require_mxfp8_runtime
@@ -65,21 +72,9 @@ def _deepgemm_experts(model):
     )
 
 
-def resolve_fp8_all_gather(model, enabled, mixed_precision, *, fsdp_mode="fsdp2", offload=False):
-    """Ignore the inherited policy without matching experts; validate it otherwise."""
-    if not isinstance(enabled, bool):
-        raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
-    if not enabled or next(_deepgemm_experts(model), None) is None:
-        return False
-    if (
-        fsdp_mode != "fsdp2"
-        or offload
-        or mixed_precision is None
-        or not mixed_precision.enable
-        or mixed_precision.param_dtype != "bfloat16"
-    ):
-        raise ValueError("expert_weight_fp8_all_gather requires FSDP2, BF16 mixed precision and no CPU offload.")
-    return True
+def has_fp8_all_gather_targets(model: nn.Module) -> bool:
+    """Whether this model binds any DeepGEMM FP8 routed expert modules."""
+    return next(_deepgemm_experts(model), None) is not None
 
 
 def register_deepgemm_fp8_all_gather(model: torch.nn.Module) -> int:
@@ -183,40 +178,10 @@ def has_mxfp8_all_gather_targets(model: nn.Module) -> bool:
     return next(_mxfp8_projections(model), None) is not None
 
 
-def resolve_mxfp8_all_gather(
-    model: nn.Module,
-    enabled: bool,
-    mixed_precision,
-    *,
-    fsdp_mode: str = "fsdp2",
-    offload: bool = False,
-    extra_parallel_only: bool = False,
-    sharded: bool = True,
-) -> bool:
-    """Ignore the inherited policy without matching MXFP8 projections; validate it otherwise.
-
-    ``sharded`` is whether the FSDP2 mesh actually shards the parameters. A
-    single-rank mesh shards nothing, so the flag degrades to the ordinary
-    all-gather there instead of failing, matching what the DeepGEMM FP8 expert
-    transport does on the same job.
-    """
-    if not isinstance(enabled, bool):
-        raise ValueError("mxfp8_all_gather must be a boolean.")
-    if not enabled or not has_mxfp8_all_gather_targets(model):
-        return False
-    if fsdp_mode == "fsdp2" and not sharded:
-        return False
-    if (
-        fsdp_mode != "fsdp2"
-        or extra_parallel_only
-        or offload
-        or mixed_precision is None
-        or not mixed_precision.enable
-        or mixed_precision.param_dtype != "bfloat16"
-    ):
-        raise ValueError("mxfp8_all_gather requires native FSDP2 with BF16 mixed precision and no CPU offload.")
-    return True
-    return True
+def _validate_shared_mxfp8_weight_units(model: nn.Module, aliases: Mapping[str, str] | None) -> None:
+    for alias, first_name in (aliases or {}).items():
+        if model.get_parameter(alias) is not model.get_parameter(first_name):
+            raise ValueError(f"Shared MXFP8 weights must belong to the same FSDP unit: {first_name}, {alias}.")
 
 
 def _selected_weights(model):
@@ -325,3 +290,111 @@ def register_mxfp8_all_gather(model: nn.Module) -> int:
         local.fsdp_pre_all_gather = MethodType(hooks.pre, local)
         local.fsdp_post_all_gather = MethodType(hooks.post, local)
     return len(pending)
+
+
+@dataclass(frozen=True)
+class _AllGatherTransport:
+    """Registry entry for one quantized FSDP2 parameter all-gather transport."""
+
+    name: str
+    has_targets: Callable[[nn.Module], bool]
+    register: Callable[[nn.Module], int]
+    pre_shard: Callable[[nn.Module], Any] | None = None
+    post_shard: Callable[[nn.Module, Any], None] | None = None
+
+
+# Concrete low-precision all-gather transports keyed by mode name. New formats
+# (e.g. FP4 or dense FP8) plug in here without adding new config flags or
+# runtime parameters.
+_TRANSPORTS: dict[str, _AllGatherTransport] = {
+    "fp8": _AllGatherTransport(
+        name="fp8",
+        has_targets=has_fp8_all_gather_targets,
+        register=register_deepgemm_fp8_all_gather,
+    ),
+    "mxfp8": _AllGatherTransport(
+        name="mxfp8",
+        has_targets=has_mxfp8_all_gather_targets,
+        register=register_mxfp8_all_gather,
+        pre_shard=shared_mxfp8_weight_aliases,
+        post_shard=_validate_shared_mxfp8_weight_units,
+    ),
+}
+
+assert set(_TRANSPORTS) | {"auto"} == set(SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES)
+
+
+def resolve_low_precision_all_gather(
+    model: nn.Module,
+    modes,
+    mixed_precision,
+    *,
+    fsdp_mode: str = "fsdp2",
+    offload: bool = False,
+    extra_parallel_only: bool = False,
+    compile_enabled: bool = False,
+    sharded: bool = True,
+) -> tuple[str, ...]:
+    """Validate and resolve active low-precision all-gather transports for ``model``.
+
+    Returns the concrete transport names (e.g. ``("fp8",)``, ``("mxfp8",)``, or
+    ``("fp8", "mxfp8")``) that have matching bound ops on ``model``. Requested
+    transports with no matching ops are ignored so a shared accelerator policy
+    can be inherited by modules without those ops. A single-rank FSDP2 mesh
+    (``sharded=False``) shards nothing and degrades cleanly to ordinary all-gather.
+    """
+    requested = normalize_low_precision_all_gather(modes)
+    if not requested:
+        return ()
+
+    candidates = tuple(_TRANSPORTS) if requested == ("auto",) else requested
+    active = tuple(name for name in candidates if _TRANSPORTS[name].has_targets(model))
+    if not active:
+        return ()
+
+    if fsdp_mode == "fsdp2" and not sharded:
+        return ()
+
+    if (
+        fsdp_mode != "fsdp2"
+        or extra_parallel_only
+        or offload
+        or mixed_precision is None
+        or not mixed_precision.enable
+        or mixed_precision.param_dtype != "bfloat16"
+    ):
+        raise ValueError(
+            f"low_precision_all_gather ({', '.join(active)}) requires native FSDP2 "
+            "with BF16 mixed precision and no CPU offload."
+        )
+    if compile_enabled:
+        raise ValueError(f"low_precision_all_gather ({', '.join(active)}) does not support torch.compile.")
+    return active
+
+
+def prepare_low_precision_all_gather(model: nn.Module, transports: Sequence[str]) -> dict[str, Any]:
+    """Run pre-sharding validation/snapshots for each active transport."""
+    state: dict[str, Any] = {}
+    for name in transports:
+        fn = _TRANSPORTS[name].pre_shard
+        if fn is not None:
+            state[name] = fn(model)
+    return state
+
+
+def validate_low_precision_all_gather_after_shard(
+    model: nn.Module, transports: Sequence[str], state: Mapping[str, Any]
+) -> None:
+    """Validate post-sharding invariants (such as shared-weight FSDP unit placement)."""
+    for name in transports:
+        fn = _TRANSPORTS[name].post_shard
+        if fn is not None:
+            fn(model, state.get(name))
+
+
+def register_low_precision_all_gather(model: nn.Module, transports: Sequence[str]) -> dict[str, int]:
+    """Install native FSDP2 all-gather hooks for each active transport."""
+    counts: dict[str, int] = {}
+    for name in transports:
+        counts[name] = _TRANSPORTS[name].register(model)
+    return counts

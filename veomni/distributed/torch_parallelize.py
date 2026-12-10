@@ -14,7 +14,7 @@
 
 
 import types
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +30,7 @@ from torch.utils.checkpoint import noop_context_fn
 from ..arguments import MixedPrecisionConfig
 from ..arguments.arguments_types import (
     DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+    normalize_low_precision_all_gather,
     validate_expert_fsdp_shard_dim,
     validate_low_precision_reduce_scatter_comm,
 )
@@ -609,11 +610,10 @@ def parallelize_model_fsdp2(
     basic_modules: Optional[List[str]] = None,
     muon_expert_zero_comm: bool = False,
     low_precision_reduce_scatter_comm: bool = False,
-    expert_weight_fp8_all_gather: bool = False,
+    low_precision_all_gather: Optional[Sequence[str] | str] = None,
     expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
-    mxfp8_all_gather: bool = False,
     *,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
@@ -641,20 +641,25 @@ def parallelize_model_fsdp2(
         ep_size, emb_size = 2, 4
     We will use this model for illustration of Expert Parallel + Embed Parallel below.
     """
-    if mxfp8_all_gather is not False:
-        from .fsdp2.low_precision_all_gather import resolve_mxfp8_all_gather, shared_mxfp8_weight_aliases
+    compile_config = compile_config or CompileConfig()
+    active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    low_precision_all_gather_state: dict[str, Any] = {}
+    if active_low_precision_all_gather:
+        from .fsdp2.low_precision_all_gather import (
+            prepare_low_precision_all_gather,
+            resolve_low_precision_all_gather,
+        )
 
-        mxfp8_all_gather = resolve_mxfp8_all_gather(
+        active_low_precision_all_gather = resolve_low_precision_all_gather(
             model,
-            mxfp8_all_gather,
+            active_low_precision_all_gather,
             mixed_precision,
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
+            compile_enabled=compile_config.enable,
         )
-        if mxfp8_all_gather:
-            if compile_config is not None and compile_config.enable:
-                raise ValueError("mxfp8_all_gather does not support torch.compile.")
-            mxfp8_aliases = shared_mxfp8_weight_aliases(model)
+        if active_low_precision_all_gather:
+            low_precision_all_gather_state = prepare_low_precision_all_gather(model, active_low_precision_all_gather)
 
     parallel_state = get_parallel_state()
     if extra_parallel_only and mixed_precision.enable:
@@ -663,7 +668,7 @@ def parallelize_model_fsdp2(
             "MixedPrecisionPolicy requires the FSDP2 wrap, so without it weights would stay in FP32. "
             "Set fsdp_config.mixed_precision.enable=false."
         )
-    if extra_parallel_only and compile_config is not None and compile_config.enable:
+    if extra_parallel_only and compile_config.enable:
         # `validate_compile_runtime` below would reject ExtraParallel + compile,
         # and the unwrapped path returns before reaching it. Fail up front rather
         # than run eager while the config claims otherwise.
@@ -673,15 +678,6 @@ def parallelize_model_fsdp2(
         )
     reject_qat_without_native_bf16(model)
 
-    if expert_weight_fp8_all_gather is not False:
-        from .fsdp2.low_precision_all_gather import resolve_fp8_all_gather
-
-        expert_weight_fp8_all_gather = resolve_fp8_all_gather(
-            model,
-            expert_weight_fp8_all_gather,
-            mixed_precision,
-            offload=bool(kwargs.get("enable_fsdp_offload", False)),
-        )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim)
     use_low_precision_transport = validate_low_precision_reduce_scatter_comm(
         low_precision_reduce_scatter_comm, mixed_precision, hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes
@@ -713,9 +709,6 @@ def parallelize_model_fsdp2(
     logger.info_rank0(f"target classes to shard: {target_classes}")
 
     model._veomni_compile_enabled = False
-    compile_config = compile_config or CompileConfig()
-    if expert_weight_fp8_all_gather and compile_config.enable:
-        raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     # Step 1: Apply ExtraParallel
     #   e.g. Apply expert parallelism (slice expert tensors [128,H,I] -> [16,H,I])
@@ -1102,10 +1095,12 @@ def parallelize_model_fsdp2(
     # above pass `reshard_after_forward` explicitly).
     root_fsdp_kwargs = {k: v for k, v in fsdp_kwargs.items() if k != "reshard_after_forward"}
     fully_shard(model, **root_fsdp_kwargs)
-    if mxfp8_all_gather:
-        for alias, first_name in mxfp8_aliases.items():
-            if model.get_parameter(alias) is not model.get_parameter(first_name):
-                raise ValueError(f"Shared MXFP8 weights must belong to the same FSDP unit: {first_name}, {alias}.")
+    if active_low_precision_all_gather:
+        from .fsdp2.low_precision_all_gather import validate_low_precision_all_gather_after_shard
+
+        validate_low_precision_all_gather_after_shard(
+            model, active_low_precision_all_gather, low_precision_all_gather_state
+        )
     # Persistent ExtraParallel parameters are ignored by every FSDP group and
     # retain their original 2D DTensor identity. Record them after wrapping so
     # gradient clipping can reduce their unique local shards once over the
@@ -1193,17 +1188,12 @@ def parallelize_model_fsdp2(
         module_adapter_path=kwargs.pop("module_adapter_path", None),
     )
 
-    if mxfp8_all_gather:
-        from .fsdp2.low_precision_all_gather import register_mxfp8_all_gather
+    if active_low_precision_all_gather:
+        from .fsdp2.low_precision_all_gather import register_low_precision_all_gather
 
-        count = register_mxfp8_all_gather(model)
-        logger.info_rank0(f"Enabled MXFP8 all-gather for {count} dense projection weights.")
-
-    if expert_weight_fp8_all_gather:
-        from .fsdp2.low_precision_all_gather import register_deepgemm_fp8_all_gather
-
-        count = register_deepgemm_fp8_all_gather(model)
-        logger.info_rank0(f"Enabled DeepGEMM FP8 all-gather for {count} expert parameters.")
+        counts = register_low_precision_all_gather(model, active_low_precision_all_gather)
+        for transport, count in counts.items():
+            logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
     if materialize_device == "cpu":
         _move_buffers_to_device(model, get_device_type())
@@ -1313,13 +1303,12 @@ def build_parallelize_model(
     recompute_policy: Optional[recompute_utils.RecomputePolicy] = None,
     muon_expert_zero_comm: bool = False,
     low_precision_reduce_scatter_comm: bool = False,
-    expert_weight_fp8_all_gather: bool = False,
+    low_precision_all_gather: Optional[Sequence[str] | str] = None,
     expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
     freeze_ple_embeddings: bool = False,
     frozen_ple_dtype: Optional[str] = None,
-    mxfp8_all_gather: bool = False,
     *,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
@@ -1336,9 +1325,9 @@ def build_parallelize_model(
             EP-local dim is divisible by ``ep_fsdp_size``.
         recompute_policy: Per-block recomputation strategy, bound after HF has
             enabled gradient checkpointing and before FSDP2 shards the blocks.
-        expert_weight_fp8_all_gather: Gather weights of actual DeepGEMM experts in FP8.
-            Ignored when the model contains no matching experts.
-        mxfp8_all_gather: Gather the weights used by dense torchao MXFP8 rows in both GEMM orientations.
+        low_precision_all_gather: Optional quantized FSDP2 parameter all-gather
+            mode(s) (e.g. ``"fp8"``, ``"mxfp8"``, ``["fp8", "mxfp8"]``, or
+            ``"auto"``). Ignored when the model contains no matching bound ops.
         freeze_ple_embeddings: Freeze Qwen4-Exp PLE n-gram tables before parallelization.
         frozen_ple_dtype: Optional storage dtype (``"float32"`` or ``"bfloat16"``) applied
             to frozen PLE tables after parallelization and weight loading.
@@ -1353,29 +1342,22 @@ def build_parallelize_model(
 
     parallel_state = get_parallel_state()
     reject_qat_without_native_bf16(model)
-    if mxfp8_all_gather is not False:
-        from .fsdp2.low_precision_all_gather import resolve_mxfp8_all_gather
+    compile_config = compile_config or CompileConfig()
+    active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    if active_low_precision_all_gather:
+        from .fsdp2.low_precision_all_gather import resolve_low_precision_all_gather
 
-        mxfp8_all_gather = resolve_mxfp8_all_gather(
+        active_low_precision_all_gather = resolve_low_precision_all_gather(
             model,
-            mxfp8_all_gather,
+            active_low_precision_all_gather,
             mixed_precision,
             fsdp_mode=parallel_state.dp_mode,
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
+            compile_enabled=compile_config.enable,
             sharded=parallel_state.fsdp_enabled,
         )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim, fsdp_mode=parallel_state.dp_mode)
-    if expert_weight_fp8_all_gather is not False:
-        from .fsdp2.low_precision_all_gather import resolve_fp8_all_gather
-
-        expert_weight_fp8_all_gather = resolve_fp8_all_gather(
-            model,
-            expert_weight_fp8_all_gather,
-            mixed_precision,
-            fsdp_mode=parallel_state.dp_mode,
-            offload=bool(kwargs.get("enable_fsdp_offload", False)),
-        )
     if low_precision_reduce_scatter_comm is not False:
         # Only literal False bypasses validation; false-like non-booleans must still raise.
         validate_low_precision_reduce_scatter_comm(
@@ -1384,11 +1366,6 @@ def build_parallelize_model(
             fsdp_mode=parallel_state.dp_mode,
             hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes,
         )
-    compile_config = compile_config or CompileConfig()
-    if mxfp8_all_gather and compile_config.enable:
-        raise ValueError("mxfp8_all_gather does not support torch.compile.")
-    if expert_weight_fp8_all_gather and compile_config.enable:
-        raise ValueError("expert_weight_fp8_all_gather does not support torch.compile.")
 
     if not parallel_state.fsdp_enabled:
         if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
@@ -1477,8 +1454,7 @@ def build_parallelize_model(
                 muon_expert_zero_comm=muon_expert_zero_comm,
                 low_precision_reduce_scatter_comm=low_precision_reduce_scatter_comm,
                 low_precision_reduce_scatter_min_bytes=low_precision_reduce_scatter_min_bytes,
-                expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
-                mxfp8_all_gather=mxfp8_all_gather,
+                low_precision_all_gather=active_low_precision_all_gather,
                 expert_fsdp_shard_dim=expert_fsdp_shard_dim,
                 compile_config=compile_config,
                 should_skip_hf_weight_load=should_skip_hf_weight_load,

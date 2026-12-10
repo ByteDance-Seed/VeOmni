@@ -679,7 +679,7 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     def parallelize(runtime):
         fsdp = runtime.args.accelerator.fsdp_config
         assert fsdp.mixed_precision.enable is False
-        assert fsdp.mxfp8_all_gather is False
+        assert fsdp.low_precision_all_gather == []
         calls.append("_build_parallelized_model")
 
     monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", parallelize)
@@ -689,7 +689,7 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
     accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
-    accelerator.fsdp_config.mxfp8_all_gather = True
+    accelerator.fsdp_config.low_precision_all_gather = ["fp8", "mxfp8"]
 
     OmniModuleRuntime(
         SimpleNamespace(accelerator=accelerator),
@@ -701,7 +701,7 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
 
     assert calls.index("_setup_lora") < calls.index("_build_parallelized_model")
     assert accelerator.fsdp_config.mixed_precision.enable is True
-    assert accelerator.fsdp_config.mxfp8_all_gather is True
+    assert accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
 
 
 def test_a_module_the_lora_config_missed_stays_frozen_instead_of_failing():

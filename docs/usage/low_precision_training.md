@@ -263,7 +263,7 @@ MXFP8 op selections above.
 model:
   accelerator:
     fsdp_config:
-      mxfp8_all_gather: true
+      low_precision_all_gather: [mxfp8]   # or [auto] to match all supported low-precision ops
 ```
 
 Only the dense weights consumed by a selected MXFP8 linear or gated MLP use
@@ -356,7 +356,7 @@ For models with MoE experts and stored KV/indexer caches (such as DeepSeek-V4):
 See [`configs/text/deepseek_v4_qat.yaml`](../../configs/text/deepseek_v4_qat.yaml)
 for an all-QAT configuration and [Op Selection](ops.md) / [Parallelism & Training Features](parallelism.md)
 for DeepGEMM requirements, `expert_fsdp_shard_dim`, and optional
-`expert_weight_fp8_all_gather` (which requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
+`low_precision_all_gather: [fp8]` (or `[auto]`; requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 
 ---
 

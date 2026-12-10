@@ -54,7 +54,7 @@ def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
         enable_reentrant=False,
         broadcast_model_weights_from_rank0=True,
         should_skip_hf_weight_load=resume,
-        mxfp8_all_gather=gather,
+        low_precision_all_gather=["mxfp8"] if gather else [],
     ).train()
     names = {id(param): name for name, param in model.named_parameters()}
     hooked = set()
@@ -326,6 +326,6 @@ def test_cross_block_shared_projection_weights(gloo_mesh, monkeypatch, both_sele
     _init_parallel_state(device_type="cpu")
     try:
         with pytest.raises(ValueError, match=error):
-            torch_parallelize.parallelize_model_fsdp2(model, init_device="meta", mxfp8_all_gather=True)
+            torch_parallelize.parallelize_model_fsdp2(model, init_device="meta", low_precision_all_gather=["mxfp8"])
     finally:
         clear_parallel_state()

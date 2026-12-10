@@ -350,16 +350,17 @@ def test_dpo_reference_builds_cleanly_without_trainer_float8_patch(monkeypatch, 
     ops.linear_implementation = row
     ops.gated_mlp_implementation = row
     args = ModelArguments(config_path="/tmp/qwen3", ops_implementation=ops)
-    args.accelerator.fsdp_config.mxfp8_all_gather = mxfp8_transport
+    expected_transport = ["fp8", "mxfp8"] if mxfp8_transport else []
+    args.accelerator.fsdp_config.low_precision_all_gather = list(expected_transport)
     monkeypatch.setattr(dpo.DPOReferenceModelRuntime, "setup", lambda self: None)
     monkeypatch.setattr(dpo, "use_parallel_state", lambda _: nullcontext())
     monkeypatch.setattr("veomni.models.auto.build_foundation_model", lambda **kwargs: _DummyModel())
     monkeypatch.setattr(dpo.DPOReferenceModelRuntime, "_build_parallelized_model", lambda self: None)
 
     reference = dpo.DPOReferenceModelRuntime(args, train=None)
-    assert args.accelerator.fsdp_config.mxfp8_all_gather is mxfp8_transport
+    assert args.accelerator.fsdp_config.low_precision_all_gather == expected_transport
     assert reference.args.ops_implementation.linear_implementation == row
-    assert not reference.args.accelerator.fsdp_config.mxfp8_all_gather
+    assert reference.args.accelerator.fsdp_config.low_precision_all_gather == []
     assert not reference.args.accelerator.fsdp_config.mixed_precision.enable
     assert not hasattr(reference.args.accelerator.fsdp_config.mixed_precision, "float8")
 
