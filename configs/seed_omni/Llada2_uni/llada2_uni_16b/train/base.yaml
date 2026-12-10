@@ -8,7 +8,8 @@
 #   python scripts/seed_omni/convert_model.py \
 #     --model_path LLaDA2.0-Uni \
 #     --output_dir LLaDA2.0-Uni-omni
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
+#     --model.model_path LLaDA2.0-Uni-omni
 #
 # Launch inference (eager single-process or FSDP2 distributed):
 #   python tasks/omni/infer_omni.py configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \

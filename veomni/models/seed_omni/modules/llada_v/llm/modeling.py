@@ -194,7 +194,7 @@ class LladaVLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMo
         **kwargs: Any,
     ) -> dict[str, Any]:
         if inputs_embeds is not None:
-            if image_embeds is not None and image_mask is not None and bool(image_mask.any()):
+            if image_embeds is not None and image_mask is not None:
                 mask = image_mask.bool()
                 inputs_embeds = inputs_embeds.masked_scatter(
                     mask.unsqueeze(-1).expand_as(inputs_embeds),

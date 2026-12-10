@@ -328,8 +328,24 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
     assert wmap["model.visual.x"] == "image_tokenizer/model.safetensors"
     staged_dir = LLADA2_UNI_HF_LAYOUT.resolve_weights_path(str(raw_src))
     staged_index = json.loads((Path(staged_dir) / "model.safetensors.index.json").read_text())
+    assert staged_index["weight_map"]["lm_head.weight"] == "backbone.safetensors"
     assert staged_index["weight_map"]["model.visual.x"] == "image_tokenizer.safetensors"
+    assert not (Path(staged_dir) / "model.safetensors").exists()
+    assert (Path(staged_dir) / "backbone.safetensors").is_file()
     assert (Path(staged_dir) / "image_tokenizer.safetensors").is_file()
+    from veomni.models.checkpoint.weights import _resolve_state_dict_iterators
+
+    resolved_shards = {Path(it.filepath).name for it in _resolve_state_dict_iterators(staged_dir)}
+    assert resolved_shards == {"backbone.safetensors", "image_tokenizer.safetensors"}
+
+    # Export preserves image_tokenizer/sigvq_embedding.pt alongside renamed shards
+    (raw_src / "image_tokenizer" / "sigvq_embedding.pt").write_bytes(b"sigvq-stub")
+    export_dir = tmp_path / "exported_llada2_uni"
+    export_dir.mkdir()
+    for shard_idx in (1, 2):
+        (export_dir / f"model-{shard_idx:05d}-of-00002.safetensors").write_bytes(b"stub")
+    LLADA2_UNI_HF_LAYOUT.finalize_exported_shards(str(raw_src), str(export_dir), wmap)
+    assert (export_dir / "image_tokenizer" / "sigvq_embedding.pt").read_bytes() == b"sigvq-stub"
     loaded_proc = _load_image_processor(str(raw_src))["image_processor"]
     assert isinstance(loaded_proc, LladaUniImageProcessor) and loaded_proc.patch_size == 16
 

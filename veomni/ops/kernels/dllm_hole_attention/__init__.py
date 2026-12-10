@@ -27,10 +27,6 @@ from ...platform import GpuKernelRequirement
 from ...registry import register_op
 
 
-_MIN_BLOCK = 16
-_MAX_HEAD_DIM = 512
-
-
 def dllm_hole_attention_eager(
     query: torch.Tensor,
     clean_key: torch.Tensor,
@@ -82,13 +78,7 @@ def dllm_hole_attention_triton(
     clean_hi: torch.Tensor,
     sm_scale: float | None = None,
 ) -> torch.Tensor:
-    """Triton hole attention wrapper with eager fallback for non-CUDA or tiny shapes."""
-    canvases = clean_lo.shape[1]
-    canvas_length = query.shape[2] // canvases if canvases > 0 else 0
-    if not query.is_cuda or canvas_length % _MIN_BLOCK != 0 or query.shape[-1] > _MAX_HEAD_DIM:
-        return dllm_hole_attention_eager(
-            query, clean_key, clean_value, noise_key, noise_value, clean_lo, clean_hi, sm_scale=sm_scale
-        )
+    """Triton hole attention wrapper; raises explicitly on unsupported shapes/devices."""
     from .triton_kernel import dllm_hole_attention
 
     return dllm_hole_attention(

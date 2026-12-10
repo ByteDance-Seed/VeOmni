@@ -110,7 +110,7 @@ class LLaDA2UniAttention(nn.Module):
             self.query_layernorm = LLaDA2UniRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
             self.key_layernorm = LLaDA2UniRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         self.dense = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=config.use_bias)
-        rope_impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None) or "eager"
+        rope_impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None)
         self.veomni_rope = VeomniOp("rope", "partial", rope_impl)
 
     def forward(

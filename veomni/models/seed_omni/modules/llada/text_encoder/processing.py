@@ -297,7 +297,7 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             for item in sample
             if getattr(item, "type", None) == "text"
         ]
-        example = {"messages": messages}
+        example = {self._text_keys: messages}
         if inference:
             processed = self._encode_for_inference(example)
         else:

@@ -548,19 +548,19 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         self,
         input_ids: torch.LongTensor | None = None,
         decoder_input_ids: torch.LongTensor | None = None,
+        replace_image_tokens: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
         out: dict[str, Any] = {}
         if input_ids is not None:
-            image_mask = input_ids == self.config.image_token_id
-            if bool(image_mask.any()):
-                safe_ids = input_ids.clone()
-                safe_ids[image_mask] = self.config.pad_token_id
+            if replace_image_tokens:
+                image_mask = input_ids == self.config.image_token_id
+                safe_ids = input_ids.masked_fill(image_mask, self.config.pad_token_id)
+                out["image_mask"] = image_mask
             else:
                 safe_ids = input_ids
             out["encoder_inputs_embeds"] = self.embed_tokens(safe_ids)
-            out["image_mask"] = image_mask
         if decoder_input_ids is not None:
             out["decoder_inputs_embeds"] = self.embed_tokens(decoder_input_ids)
         return out
@@ -897,7 +897,11 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         self._dg_step = 0
         self._dg_prev_prediction = None
         self._dg_canvas = self._sample_fresh_canvas(batch_size=1)
-        enc = self.encode(input_ids=prediction, decoder_input_ids=self._dg_canvas)
+        enc = self.encode(
+            input_ids=prediction,
+            decoder_input_ids=self._dg_canvas,
+            replace_image_tokens=False,
+        )
         return {
             "commit_canvas_embeds": enc["encoder_inputs_embeds"],
             "decoder_inputs_embeds": enc["decoder_inputs_embeds"],

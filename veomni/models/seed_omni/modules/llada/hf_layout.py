@@ -262,6 +262,18 @@ def _llm_config(hf: Any) -> LladaLlmConfig:
     return config_cls(text_config=hf.to_dict(), **kwargs)
 
 
+def _replicate_expert_axis(tensor: torch.Tensor) -> torch.Tensor:
+    """Redistribute any ``Shard(0)`` (expert axis) placement to ``Replicate`` once before slicing."""
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    if not isinstance(tensor, DTensor):
+        return tensor
+    placements = tuple(Replicate() if (isinstance(p, Shard) and p.dim == 0) else p for p in tensor.placements)
+    if placements == tensor.placements:
+        return tensor
+    return tensor.redistribute(tensor.device_mesh, placements)
+
+
 def _split_fused_experts(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """``experts.{gate_up,down}_proj`` -> ``experts.{j}.{gate,up,down}_proj.weight``."""
     out: dict[str, torch.Tensor] = {}
@@ -271,6 +283,7 @@ def _split_fused_experts(state: Mapping[str, torch.Tensor]) -> dict[str, torch.T
         if match is None:
             out[name] = tensor
             continue
+        tensor = _replicate_expert_axis(tensor)
         prefix, proj = match.group("prefix"), match.group("proj")
         num_experts = tensor.shape[0]
         if proj == "down_proj":

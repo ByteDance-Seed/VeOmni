@@ -27,9 +27,6 @@ from ...platform import GpuKernelRequirement
 from ...registry import register_op
 
 
-_MAX_HEAD_DIM = 512
-
-
 def wide_varlen_attention_eager(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -50,11 +47,8 @@ def wide_varlen_attention_eager(
     if total_tokens == 0:
         return (query + key.sum() * 0 + value.sum() * 0) * 0
     device = query.device
-    lengths = cu_seqlens.to(device=device, dtype=torch.long).diff().clamp(min=0)
-    segment = torch.repeat_interleave(torch.arange(lengths.numel(), device=device), lengths)
-    if segment.numel() != total_tokens:
-        raise ValueError(f"`cu_seqlens` covers {segment.numel()} tokens but row holds {total_tokens}.")
     positions = torch.arange(total_tokens, device=device)
+    segment = torch.searchsorted(cu_seqlens[1:].to(device=device, dtype=torch.long), positions, right=True)
     mask = ((segment[:, None] == segment[None, :]) & (positions[:, None] >= positions[None, :]))[None, None]
     enable_gqa = query.shape[1] != key.shape[1]
     return F.scaled_dot_product_attention(
@@ -70,9 +64,7 @@ def wide_varlen_attention_triton(
     max_seqlen: int | None = None,
     sm_scale: float | None = None,
 ) -> torch.Tensor:
-    """Triton packed varlen causal attention wrapper with eager fallback off CUDA."""
-    if not query.is_cuda or query.shape[-1] > _MAX_HEAD_DIM:
-        return wide_varlen_attention_eager(query, key, value, cu_seqlens, max_seqlen=max_seqlen, sm_scale=sm_scale)
+    """Triton packed varlen causal attention wrapper; raises explicitly on unsupported shapes/devices."""
     from .triton_kernel import wide_varlen_attention
 
     return wide_varlen_attention(query, key, value, cu_seqlens, max_seqlen=max_seqlen, sm_scale=sm_scale)

@@ -70,16 +70,17 @@ python scripts/seed_omni/convert_model.py \
 DiffusionGemma uses `data.data_type: seedomni`; `DiffusionGemmaTextEncoderPreprocessor`
 drives the checkpoint's own `apply_chat_template` directly via
 `DiffusionGemmaChatTemplate` (supervising only tokens after the generation
-prompt). During CPU preprocessing, `DiffusionGemmaTextEncoderPreprocessor`
-splits each answer into fixed-length
-canvases (`canvas_length: 256`, `max_canvases: 2`), draws deterministic
-corruption noise keyed on `(seed, epoch, sample)` rather than process RNG, and
-produces `(decoder_input_ids, labels, loss_weight, decoder_context_mask)`.
+prompt) and emits uncorrupted `(answer_ids, answer_labels, blocks_in_encoder)`
+feature fields during CPU preprocessing.
 
-Inside `diffusion_gemma_text_encoder.encode_pre`, `DiffusionGemmaCollator` packs
-samples according to `canvas_batching` (`flat_seq_pack`, `flat_batch`, or
-`serial`) and draws the per-micro-batch self-conditioning Bernoulli mask
-deterministically from `(train.seed, global_step, micro_step)`.
+Inside `diffusion_gemma_text_encoder.encode_pre`, `DiffusionGemmaTextEncoder`
+builds `(decoder_input_ids, labels, loss_weight, decoder_context_mask)` and
+draws both the per-canvas corruption noise and the per-micro-batch
+self-conditioning Bernoulli mask from a module-owned CPU `torch.Generator`
+seeded with `corruption_seed + dp_rank` (checkpointed and restored through
+`OmniModuleRuntime`'s `rng_state_dict` / `load_rng_state_dict` hooks).
+`DiffusionGemmaCollator` then packs samples according to `canvas_batching`
+(`flat_seq_pack`, `flat_seq`, or `flat_batch`).
 
 See [Data Format](../usage/data_format.md) for the on-disk row schema.
 
@@ -116,11 +117,13 @@ Key knobs (in `train/base.yaml` or per-module `train/modules_train.yaml`):
   refused at build time.
 - **Attention backend (`sdpa`)**: The decoder attends bidirectionally over
   `[encoder prefix | canvas]`, which standard causal FlashAttention cannot
-  express; keep `attn_implementation: sdpa` (or enable `attn_dg_prefix: true`
-  to dispatch the registered `VeomniOp("dllm_hole_attention", "standard")`
-  kernel with automatic SDPA eager fallback off GPU).
+  express; keep `attn_implementation: sdpa` (or set
+  `model_config.backbone_config.text_config.attn_dg_prefix: true` under
+  `diffusion_gemma_llm` to dispatch the registered
+  `VeomniOp("dllm_hole_attention", "standard")` kernel for `flat_seq` and
+  `flat_seq_pack` — `flat_batch` always uses the regular attention path).
 - **Ulysses SP**: Only supported under `canvas_batching: flat_seq_pack` with
-  `attn_dg_prefix: true`.
+  `model_config.backbone_config.text_config.attn_dg_prefix: true`.
 
 ---
 

@@ -200,12 +200,24 @@ class _Llada2UniOmniHFLayout(OmniHFLayout):
 
         aliases: dict[str, str] = {}
         for rel_path in sorted(set(weight_map.values())):
-            alias = _IMAGE_TOKENIZER_STAGED_ALIAS if rel_path == _IMAGE_TOKENIZER_REL_WEIGHTS else rel_path
+            if rel_path == _IMAGE_TOKENIZER_REL_WEIGHTS:
+                alias = _IMAGE_TOKENIZER_STAGED_ALIAS
+            elif rel_path == "model.safetensors":
+                # Avoid shadowing the synthesized index: ``_resolve_state_dict_iterators``
+                # checks ``model.safetensors`` before ``model.safetensors.index.json``.
+                alias = "backbone.safetensors"
+            else:
+                alias = rel_path
             aliases[rel_path] = alias
             link_path = os.path.join(staged, alias)
             if os.path.lexists(link_path):
                 os.remove(link_path)
             os.symlink(os.path.join(key, rel_path), link_path)
+
+        # Clean up any stale single-file symlink if this cached dir was populated earlier.
+        stale_single = os.path.join(staged, "model.safetensors")
+        if os.path.lexists(stale_single) and "model.safetensors" not in aliases.values():
+            os.remove(stale_single)
 
         index = {"metadata": {}, "weight_map": {k: aliases[v] for k, v in weight_map.items()}}
         with open(os.path.join(staged, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
@@ -256,6 +268,9 @@ class _Llada2UniOmniHFLayout(OmniHFLayout):
             dst_img_tok = os.path.join(save_path, "image_tokenizer")
             os.makedirs(dst_img_tok, exist_ok=True)
             copy_source_non_weight_files(src_img_tok, dst_img_tok)
+            src_sigvq = os.path.join(src_img_tok, "sigvq_embedding.pt")
+            if os.path.isfile(src_sigvq):
+                shutil.copyfile(src_sigvq, os.path.join(dst_img_tok, "sigvq_embedding.pt"))
         for sub in ("decoder", "decoder-turbo", "vae"):
             src_sub = os.path.join(source_path, sub)
             if os.path.isdir(src_sub):

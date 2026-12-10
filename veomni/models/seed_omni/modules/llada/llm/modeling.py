@@ -332,6 +332,7 @@ def eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
+    sliding_window: int | None = None,
     **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del kwargs
@@ -341,6 +342,13 @@ def eager_attention_forward(
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
+    if sliding_window is not None:
+        q_len, k_len = query.shape[-2], key_states.shape[-2]
+        offset = k_len - q_len
+        q_pos = torch.arange(q_len, device=query.device)[:, None] + offset
+        k_pos = torch.arange(k_len, device=query.device)[None, :]
+        window_mask = (q_pos - k_pos).abs() > sliding_window
+        attn_weights = attn_weights.masked_fill(window_mask, torch.finfo(attn_weights.dtype).min)
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
@@ -667,7 +675,8 @@ class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMod
             **varlen_kwargs,
         )
         result: dict[str, Any] = {"hidden_states": outputs.last_hidden_state}
-        if is_moe and output_router_logits and getattr(outputs, "router_logits", None) is not None:
+        router_logits = getattr(outputs, "router_logits", None)
+        if is_moe and output_router_logits and router_logits:
             if get_parallel_state().ulysses_enabled:
                 aux_loss = ulysses_load_balancing_loss(
                     outputs.router_logits, self.num_experts, self.num_experts_per_tok

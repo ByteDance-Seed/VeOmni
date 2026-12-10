@@ -83,7 +83,7 @@ See [Data Format](../usage/data_format.md) for the on-disk row schema.
 ```bash
 bash train.sh tasks/omni/train_omni.py \
   configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA2.0-Uni-veomni
+  --model.model_path /abs/path/to/LLaDA2.0-Uni-omni
 ```
 
 Key knobs (override on the CLI):
@@ -109,7 +109,7 @@ directly from the cached tokens with `with_cache/graph_train.yaml` (see
 ```bash
 bash train.sh tasks/omni/train_omni.py \
   configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA2.0-Uni-veomni \
+  --model.model_path /abs/path/to/LLaDA2.0-Uni-omni \
   --train.checkpoint.load_path outputs/llada2_uni_16b_omni_sft/checkpoints/global_step_500
 ```
 
@@ -131,7 +131,7 @@ LLaDA2.0-Uni ships four generation FSMs selectable via `--model.model_config.inf
 ```bash
 python tasks/omni/infer_omni.py \
   configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA2.0-Uni-veomni \
+  --model.model_path /abs/path/to/LLaDA2.0-Uni-omni \
   --model.model_config.modules configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/modules_infer_eager.yaml \
   --model.model_config.infer_type infer_und \
   --infer.prompt "Describe this image in detail." \
@@ -143,7 +143,7 @@ python tasks/omni/infer_omni.py \
 ```bash
 python tasks/omni/infer_omni.py \
   configs/seed_omni/Llada2_uni/llada2_uni_16b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA2.0-Uni-veomni \
+  --model.model_path /abs/path/to/LLaDA2.0-Uni-omni \
   --model.model_config.modules configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/modules_infer_eager.yaml \
   --model.model_config.infer_type infer_t2i \
   --infer.prompt "A watercolor painting of a mountain lake at sunrise."

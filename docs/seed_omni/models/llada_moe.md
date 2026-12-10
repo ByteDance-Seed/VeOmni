@@ -70,7 +70,7 @@ See [Data Format](../usage/data_format.md) for the on-disk row schema.
 ```bash
 bash train.sh tasks/omni/train_omni.py \
   configs/seed_omni/Llada_moe/llada_moe_7b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
+  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-omni \
   --data.train_path /abs/path/to/train.jsonl
 ```
 
@@ -102,7 +102,7 @@ Key knobs (override on the CLI):
 ```bash
 bash train.sh tasks/omni/train_omni.py \
   configs/seed_omni/Llada_moe/llada_moe_7b/train/base.yaml \
-  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
+  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-omni \
   --train.checkpoint.load_path outputs/omni_llada_moe_7b/checkpoints/global_step_500
 ```
 
@@ -115,7 +115,7 @@ bash train.sh tasks/omni/train_omni.py \
 ```bash
 python tasks/omni/infer_omni.py \
   configs/seed_omni/Llada_moe/llada_moe_7b/infer/base.yaml \
-  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
+  --model.model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-omni \
   --infer.prompt "Explain mixture-of-experts diffusion language models." \
   --infer.generation_kwargs.gen_length 128 \
   --infer.generation_kwargs.diffusion_steps 64 \
@@ -126,8 +126,8 @@ python tasks/omni/infer_omni.py \
 
 ```bash
 python tasks/omni/infer_omni_native.py \
-  --model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
-  --infer_type infer_gen \
+  --model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-omni \
+  --infer_type default \
   --prompt "Explain mixture-of-experts diffusion language models." \
-  --max_new_tokens 128
+  --max_new_tokens 256
 ```

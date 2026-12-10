@@ -319,9 +319,9 @@ def test_a_segment_cannot_see_another_segment():
 
     bounds = [int(x) for x in cu.tolist()]
     target = 1
-    disturbed = key.detach().clone()
+    disturbed = value.detach().clone()
     disturbed[:, :, bounds[target] : bounds[target + 1]] += 10.0
-    moved = wide_varlen_attention(query, disturbed, value, cu, sm_scale=SCALE)
+    moved = wide_varlen_attention(query, key, disturbed, cu, sm_scale=SCALE)
 
     for segment in range(len(lengths)):
         span = slice(bounds[segment], bounds[segment + 1])
