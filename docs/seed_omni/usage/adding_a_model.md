@@ -112,7 +112,7 @@ Register the classes in the module's own `__init__.py`, keyed by `model_type`:
 | `OMNI_PROCESSOR_REGISTRY` | `processing.py` classes |
 
 There is exactly one model class per `model_type`: the same type serves
-`OmniModel.from_pretrained` (eager inference) and the `ModuleRuntime` training
+`OmniModel.from_pretrained` (eager inference) and the `OmniModuleRuntime` training
 path.
 
 The runtime resolves a module by reading its `config.json`, then `model_type`,

@@ -49,7 +49,7 @@ import torch
 from .media_metadata import AUDIO_METADATA_KEY, AudioMetadata
 
 
-AudioInput = Union[np.ndarray, ByteString, str]
+AudioInput = Union[np.ndarray, ByteString, str, Mapping[str, Any]]
 
 
 def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tuple[np.ndarray, int]:
@@ -57,17 +57,42 @@ def load_audio(audio: AudioInput, audio_sampling_rate: int | None = None) -> tup
 
     ``audio_sampling_rate`` is *not* a resample request — it is the rate of a
     bare sample array, which carries none. A path or bytes stream states its own
-    and this argument is ignored for them.
+    and this argument is ignored for them. HF ``Audio`` feature dicts
+    (``{"bytes": ...}``, ``{"array": ..., "sampling_rate": N}``, or
+    ``{"path": ...}``) are unwrapped at their declared/native rate too.
     """
+    if isinstance(audio, Mapping):
+        if audio.get("bytes") is not None:
+            return load_audio(audio["bytes"], audio_sampling_rate=audio_sampling_rate)
+        if audio.get("array") is not None:
+            raw = np.asarray(audio["array"])
+            if np.issubdtype(raw.dtype, np.integer):
+                raise ValueError(
+                    f"load_audio: integer waveform of dtype {raw.dtype}: expected float samples in [-1, 1]"
+                )
+            declared_rate = audio.get("sampling_rate")
+            rate = audio_sampling_rate if declared_rate is None else declared_rate
+            return load_audio(raw, audio_sampling_rate=rate)
+        if audio.get("path"):
+            return load_audio(audio["path"], audio_sampling_rate=audio_sampling_rate)
+        raise ValueError(f"load_audio: unsupported audio dict keys: {sorted(audio)}")
+
     if isinstance(audio, np.ndarray):
         if audio_sampling_rate is None:
             raise ValueError(
                 "load_audio: a raw sample array declares no rate, so one must be passed as "
                 "audio_sampling_rate. Downstream modules resample to what they need and cannot guess."
             )
+        if isinstance(audio_sampling_rate, bool) or not isinstance(audio_sampling_rate, (int, np.integer)):
+            raise ValueError(
+                f"load_audio: audio_sampling_rate must be a positive integer, got {audio_sampling_rate!r}"
+            )
+        rate_int = int(audio_sampling_rate)
+        if rate_int <= 0:
+            raise ValueError(f"load_audio: audio_sampling_rate must be positive, got {rate_int}")
         # Channel axis unknown for a bare array, so it is guessed; see
         # ``_to_mono_float32``. A decoded file does not need the guess.
-        return _to_mono_float32(audio), int(audio_sampling_rate)
+        return _to_mono_float32(audio), rate_int
 
     if isinstance(audio, (bytes, bytearray)):
         source: object = BytesIO(bytes(audio))

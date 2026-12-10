@@ -1,8 +1,8 @@
-"""``ModuleRuntime.skip_hf_weight_load`` — the frozen-module resume carve-out.
+"""``OmniModuleRuntime.skip_hf_weight_load`` — the frozen-module resume carve-out.
 
 A full non-LoRA resume normally skips the initial HF weight materialization to
 avoid a second memory peak. A fully-frozen OmniModule gets no checkpoint manager
-(``ModuleRuntime.build_checkpoint``), so nothing would ever restore its weights —
+(``OmniModuleRuntime.build_checkpoint``), so nothing would ever restore its weights —
 it has to veto the skip and load the released HF ones.
 """
 
@@ -15,8 +15,9 @@ import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import GradientCheckpointingConfig
+from veomni.arguments.arguments_types import DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES
 from veomni.distributed.torch_compile import CompileConfig
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -25,8 +26,8 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _RESUME_PATH = "/tmp/checkpoint/global_step_10"
 
 
-def _build_module_runtime(model: nn.Module, *, load_path: str | None = _RESUME_PATH) -> ModuleRuntime:
-    runtime = ModuleRuntime.__new__(ModuleRuntime)
+def _build_module_runtime(model: nn.Module, *, load_path: str | None = _RESUME_PATH) -> OmniModuleRuntime:
+    runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
     runtime.model = model
     runtime.model_name = "test_module"
     runtime.args = SimpleNamespace(model_path="/tmp/hf-model", lora_config=None)
@@ -104,6 +105,7 @@ def test_parallelize_forwards_module_skip_decision(
                 cpu_offload_extra_parallel_names=[],
                 cpu_offload_exclude_module_patterns=[],
                 low_precision_reduce_scatter_comm=False,
+                low_precision_reduce_scatter_min_bytes=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
                 expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
                 expert_fsdp_shard_dim=0,
                 max_load_broadcast_size=20.0,
@@ -118,3 +120,6 @@ def test_parallelize_forwards_module_skip_decision(
     assert parallelize.call_args.kwargs["should_skip_hf_weight_load"] is False
     assert parallelize.call_args.kwargs["expert_weight_fp8_all_gather"] is expert_weight_fp8_all_gather
     assert parallelize.call_args.kwargs["expert_fsdp_shard_dim"] == 0
+    assert (
+        parallelize.call_args.kwargs["low_precision_reduce_scatter_min_bytes"] == DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES
+    )
