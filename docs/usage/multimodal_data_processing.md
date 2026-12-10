@@ -65,10 +65,21 @@ Video processing has two stages: **temporal sampling** (selecting which frames t
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `fps` | Target sampling FPS | 2.0 |
-| `min_frames` | Minimum output frames | None |
+| `min_frames` | Minimum output frames | processor-derived (see below) |
 | `max_frames` | Maximum output frames | None |
 | `frame_factor` | Align frame count to multiples of this | None |
 | `frame_factor_remainder` | Remainder for frame alignment (e.g., 1 for counts like 1, 5, 9, 13...) | 0 |
+
+On the VLM transforms (`qwen_vl`, `minimax_m3_vl`), when `min_frames` is not set in
+`mm_configs`, the video pipeline injects `min_frames = temporal_patch_size` from the
+model's video processor. This pads clips shorter than the processor's temporal patch
+grid with their last frame (e.g. a single-frame clip becomes 2 for Qwen-VL) instead
+of crashing the processor. Valid frame counts are otherwise untouched: an explicit
+`frames` value or an fps-derived count is sampled as-is, and the processor pads odd
+counts itself during patchification. Override the floor with an explicit `min_frames`
+(any video input) or `frames` (predecoded frame lists/arrays only — encoded
+path/bytes videos are sampled by `fps` / `min_frames` / `max_frames`, and a `frames`
+value is ignored on that path).
 
 Frame sampling flow:
 1. Compute target frame count: `nframes = total_frames / video_fps * fps`
