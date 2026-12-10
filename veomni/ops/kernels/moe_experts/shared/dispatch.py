@@ -562,10 +562,11 @@ def moe_weighted_gather_backward(
     Produces ``grad_fc2_output`` and optionally ``grad_gate_weights`` directly
     from ``grad_output`` without materializing an intermediate unweighted
     ``[tokens * topk, hidden]`` scattered gradient buffer on NVIDIA CUDA.
-    ``grad_fc2_output`` is bit-exact with unfused ``moe_scatter * scattered_weights``;
-    ``grad_gate_weights`` preserves per-element ``prod_w_dtype`` product rounding
-    but reduces across ``BLOCK_N`` chunks in FP32 (so its reduction order differs
-    from a single ``torch.sum`` and may differ by ~1 low-precision ULP).
+    ``grad_fc2_output`` is bit-exact with unfused ``moe_scatter * scattered_weights``.
+    Separately, ``grad_gate_weights`` preserves per-element ``prod_w_dtype``
+    product rounding but reduces across ``BLOCK_N`` chunks in FP32; because
+    floating-point reduction order differs from a single ``torch.sum``, results
+    can differ (especially under cancellation) with no fixed ULP bound.
     Non-NVIDIA backends (ROCm, MLU) retain the unfused ``moe_scatter`` fallback.
     """
     assert (
