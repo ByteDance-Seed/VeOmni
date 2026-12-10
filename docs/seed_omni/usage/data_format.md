@@ -2,10 +2,10 @@
 
 This guide describes the **on-disk conversation schema** used by SeedOmni
 (`data_type: seedomni`) and the multisource preprocessors under
-``veomni/data/seed_omni/preprocess.py``. Preprocessors normalize each dataset's
-raw `conversations` column into a uniform `user` / `assistant` turn list so the
-same pipeline feeds understanding (I2T), generation (T2I), and interleaved
-editing / UG training.
+``veomni/data/seed_omni/preprocess``. Preprocessors normalize each dataset's
+raw `conversations` column into a uniform `system` / `user` / `assistant` turn
+list so the same pipeline feeds understanding (I2T / V2T / A2T), generation
+(T2I), and interleaved editing / UG training.
 
 ## Pipeline overview
 
@@ -13,7 +13,7 @@ editing / UG training.
 parquet row (conversations + images)
         │
         ▼  conv_preprocess(<source_name>, …)
-        │  veomni/data/seed_omni/preprocess.py
+        │  veomni/data/seed_omni/preprocess
         ▼
 seedomni_transform.process_seedomni_example
         │  veomni/data/seed_omni/seedomni_transform.py
@@ -24,7 +24,7 @@ raw_batch["conversation_list"]  →  OmniModel modules (SigLIP / VQVAE / …)
 Set `data.data_type: seedomni` and point `data.train_path` at a multisource YAML
 (see ``configs/seed_omni/Janus/data.yaml``). Each source's ``names`` entry
 must match a key in ``SEED_OMNI_PREPROCESSOR_REGISTRY`` (or add your own
-preprocessor in ``veomni/data/seed_omni/preprocess.py``).
+preprocessor under ``veomni/data/seed_omni/preprocess`` and import it from that package).
 
 ## On-disk row schema (parquet / jsonl)
 
@@ -32,10 +32,10 @@ Each training sample is one row:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `source_name` | `str` | Preprocessor id, e.g. `imagenet1k`, `tulu-3-sft-mixture`, `sharegpt4v_cap_100k` |
+| `source_name` | `str` | Preprocessor id, e.g. `imagenet1k`, `tulu-3-sft-mixture`, `sharegpt4v_cap_100k`, `cota_choice` |
 | `conversations` | JSON bytes / list | Chat messages (see below) |
 | `images` | `list[bytes]` | PNG/JPEG bytes, consumed **in conversation order** for every `{"type": "image"}` placeholder |
-| `videos` | `list[bytes \| str]` | Optional; paired in order with every `{"type": "video"}` placeholder |
+| `videos` | `list[bytes \| str \| {"path", "start", "end"}]` | Optional; paired in order with every `{"type": "video"}` placeholder. A dict reads `[start, end)` seconds from a shared file |
 | `audios` | `list[bytes \| str]` | Optional; paired in order with every `{"type": "audio"}` placeholder |
 
 Media bytes are **not** embedded inside `conversations`. Each media item is a
@@ -54,13 +54,15 @@ in order, and likewise per modality.
 - **Video** is decoded and frame-sampled once in the data layer, recording the
   source clip's `fps`, frame count, and kept `frames_indices` in
   `meta["video_metadata"]` (query `frame_timestamps()` and `duration` on the
-  metadata; see [Media](../design/media.md#3-timeline-rules)). For pre-decoded
+  metadata; see [Media](../design/media.md#3-timeline-rules)). A
+  `{"path", "start", "end"}` ref reads that half-open window of a shared file;
+  the recorded indices are relative to the window. For pre-decoded
   frame lists (PIL images or image bytes), declare the source capture rate via
   `data.mm_configs.frames_fps`.
 
 ## Normalized turn layout
 
-Each preprocessor in `veomni/data/seed_omni/preprocess.py` converts a source row
+Each preprocessor in `veomni/data/seed_omni/preprocess` converts a source row
 into `(constructed, media_refs)`:
 
 ```python
@@ -104,7 +106,16 @@ ShareGPT-style `from` / `value` turns with `<image>` placeholders paired with
 
 (`llava_video` uses the same `from` / `value` layout with `<image>` or `<video>`
 paired with `videos`; `voice_assistant` pairs `"from": "human"` turns with
-`audios`; text-only `tulu-3-sft-mixture` takes
+`audios`; audio QA/MCQ sources `esc50_choice`, `cota_choice`, and their `_chat`
+variants use the same `from` / `value` + `audios` layout with per-turn
+`meta["thinking_mode"]` — `cota_choice` requires `reasoning_content` on the
+`gpt` turn (forwarded to `meta["reasoning_content"]`), while `cota_choice_chat`
+folds its `Summary:` into the natural-language answer text instead of metadata
+— and can be prepared from raw parquets with
+`scripts/multimodal/convert_data/audio_mcq_to_parquet.py` (override the default
+`source_name` to a `_chat` variant via `names:` in the multisource `data.yaml`
+or `source_name=...`); text-only
+`tulu-3-sft-mixture` takes
 `"conversations": {"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`.)
 
 ### 2. Generation (T2I — `imagenet1k`)
@@ -152,7 +163,7 @@ dynamic batching and `SeedOmniCollator`):
 ConversationItem(
     type="text" | "image" | "video" | "audio",
     value=torch.Tensor,  # token_ids for text; normalized patches/pixels/waveforms for media
-    role="user" | "assistant",  # no system row; fold that text into a turn
+    role="system" | "user" | "assistant",
     is_dummy=False | True,  # per-sample FSDP anchor injected when a modality is absent
     meta={
         "_omni_token_len": int,  # token length contributed by this item (used by dyn_bsz)
@@ -161,6 +172,20 @@ ConversationItem(
     },
 )
 ```
+
+`system` is a real role on the carrier, not something the data layer folds away,
+because what a system turn means is the text encoder's decision:
+
+| Encoder | A `system` item becomes |
+|---------|-------------------------|
+| DeepSeek-V4.1 | a real system block (an opening one, or a mid-conversation one that counts as a user turn for the assistant header) |
+| Qwen3 / Qwen3-VL / Qwen3-Omni | `<\|im_start\|>system` in the ChatML stream |
+| Janus | the text, with no marker — Janus' wire format has no system turn, so check the sample before relying on one |
+| Bagel | dropped: its packing selects `roles=["user", "assistant"]` |
+
+`tulu-3-sft-mixture` still folds its single leading system message into the first
+user turn rather than emitting a `system` row, because that is what its upstream
+template does: a property of that source, not of the carrier.
 
 Because `OmniProcessor` runs inside `seedomni_transform`, each sample already
 carries `_omni_token_len`, `labels`, and any per-sample `is_dummy=True`
@@ -195,7 +220,7 @@ See [Training and Inference](training_and_inference.md) for the full convert →
 
 ## Custom datasets
 
-Implement a preprocessor in `veomni/data/seed_omni/preprocess.py` returning
+Add a module under `veomni/data/seed_omni/preprocess`, import it from that package's `__init__.py`, and return
 `(constructed, media_refs)`, where `constructed` is the internal tuple form and
 `media_refs` keys the sample's media refs **by the item type they pair with**:
 

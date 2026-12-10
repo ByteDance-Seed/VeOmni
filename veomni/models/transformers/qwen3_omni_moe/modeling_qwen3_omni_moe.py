@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import copy
 import math
@@ -37,7 +37,6 @@ from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPooling,
-    MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
 )
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -71,9 +70,7 @@ from veomni.models.loss_utils import ForCausalLMLoss, load_balancing_loss
 # Additional imports for patches
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask
-from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
-from veomni.ops.kernels.moe_experts import reject_quantizing_act_fn
 from veomni.utils.constants import AUDIO_INPUT_INDEX, IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import Qwen3OmniMoeThinkerCausalLMOutputWithLogProbs
 
@@ -540,43 +537,6 @@ class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen3OmniMoePreTrained
             return position_ids, mrope_position_deltas
 
 
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs,
-):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
-
-
 # ======================================================================
 # [MODIFIED CLASS] Qwen3OmniMoeAudioAttention
 # Methods patched: forward, __init__
@@ -941,14 +901,30 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
         )
         padded_embed = padded_embed + positional_embedding
         hidden_states = padded_embed[padded_mask_after_cnn]
+        # ``aftercnn_lens`` is a tensor, so iterating it yields 0-dim tensors: the
+        # ``[window_aftercnn] * (cnn_len // window_aftercnn)`` repeat already
+        # forces an implicit sync there, and the ``remainder`` it appends would
+        # stay a tensor. Read the lengths out once as Python ints instead, which
+        # both avoids the per-element sync and keeps ``cu_chunk_lens`` a list of
+        # ints — otherwise ``max()`` below returns a tensor for any short clip
+        # (and for ``dummy_forward``, whose single chunk is always a remainder).
+        aftercnn_lens = aftercnn_lens.tolist()
         cu_chunk_lens = [0]
-        window_aftercnn = padded_mask_after_cnn.shape[-1] * (self.n_window_infer // (self.n_window * 2))
+        window_aftercnn = int(padded_mask_after_cnn.shape[-1] * (self.n_window_infer // (self.n_window * 2)))
         for cnn_len in aftercnn_lens:
             cu_chunk_lens += [window_aftercnn] * (cnn_len // window_aftercnn)
             remainder = cnn_len % window_aftercnn
             if remainder != 0:
                 cu_chunk_lens += [remainder]
-        cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(-1, dtype=torch.int32)
+        cu_seqlens = torch.tensor(cu_chunk_lens, device=padded_mask_after_cnn.device).cumsum(-1, dtype=torch.int32)
+        # ``cu_chunk_lens`` is a plain Python list of segment lengths, so the
+        # maximum is available here without touching the device. Build it now and
+        # hand it to every layer: the attention otherwise recomputes
+        # ``(cu_seqlens[1:] - cu_seqlens[:-1]).max()`` as a device tensor that
+        # FlashAttention has to ``.item()``, which is one device sync per audio
+        # batch and a graph break on torch builds without
+        # ``capture_scalar_outputs``.
+        max_seqlen = max(cu_chunk_lens[1:]) if len(cu_chunk_lens) > 1 else 0
 
         # --- Patch.3 ---
         if get_parallel_state().sp_enabled:
@@ -957,12 +933,16 @@ class Qwen3OmniMoeAudioEncoder(Qwen3OmniMoePreTrainedModel):
             pad_seq_len = hidden_states.size(0) * get_parallel_state().sp_size - unpadded_hidden_len
             if pad_seq_len > 0:
                 cu_seqlens = torch.cat([cu_seqlens, (cu_seqlens[-1] + pad_seq_len).unsqueeze(0)], dim=0)
+                # The padded tail becomes its own segment, so the host maximum has
+                # to account for it exactly as the attention's fallback would.
+                max_seqlen = max(max_seqlen, pad_seq_len.item())
         # --- Patch.3 ---
 
         for encoder_layer in self.layers:
             layer_outputs = encoder_layer(
                 hidden_states,
                 cu_seqlens,
+                max_seqlen=max_seqlen,
             )
             hidden_states = layer_outputs[0]
 
@@ -1371,18 +1351,24 @@ class Qwen3OmniMoeVisionEncoder(Qwen3OmniMoePreTrainedModel):
                 cu_seqlens = torch.cat([cu_seqlens, new_cumsum.unsqueeze(0)], dim=0)
         # --- Patch.2 ---
 
-        # ``precomputed_max_seqlen`` is currently unused at the per-block level
-        # in omni_moe ViT (varlen attention reads max from cu_seqlens internally);
-        # accepted as a kwarg for contract symmetry with qwen3_vl and to insulate
-        # callers from per-model differences. Touch to avoid 'unused-var' lints.
-        _ = precomputed_max_seqlen
-
+        # ``precomputed_max_seqlen`` is the collator's host-computed maximum
+        # segment length. Forward it into every block: without it a block falls
+        # back to ``(cu_seqlens[1:] - cu_seqlens[:-1]).max()``, a device tensor
+        # that FlashAttention must ``.item()`` — one device sync per image batch,
+        # and a graph break on torch builds without ``capture_scalar_outputs``.
+        # The value is already a Python int, computed on CPU by
+        # ``collate_multimodal_metadata``.
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
+            # The blocks forward ``**kwargs`` straight to attention, so a caller
+            # that already put ``max_seqlen`` there would collide with the explicit
+            # argument below.
+            kwargs.pop("max_seqlen", None)
             hidden_states = blk(
                 hidden_states,
                 cu_seqlens=cu_seqlens,
                 position_embeddings=position_embeddings,
+                max_seqlen=precomputed_max_seqlen,
                 **kwargs,
             )
             if layer_num in self.deepstack_visual_indexes:
@@ -1541,7 +1527,7 @@ class Qwen3OmniMoeThinkerTextExperts(nn.Module):
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
         self.act_fn = ACT2FN[config.hidden_act]
-        self.use_swiglu = config.hidden_act in {"silu", "swish"}
+        self.activation = config.hidden_act
         self.veomni_moe = VeomniOp("moe_experts", "standard", config.ops_config.moe_implementation)
 
     def forward(
@@ -1550,17 +1536,6 @@ class Qwen3OmniMoeThinkerTextExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if not self.use_swiglu:
-            reject_quantizing_act_fn(self)
-            return merged_experts_act_fn_forward(
-                hidden_states,
-                top_k_index,
-                top_k_weights,
-                self.gate_up_proj,
-                self.down_proj,
-                self.act_fn,
-                self.num_experts,
-            )
         unused = self.gate_up_proj.new_empty(0)
         return self.veomni_moe(
             hidden_states,
@@ -1571,6 +1546,7 @@ class Qwen3OmniMoeThinkerTextExperts(nn.Module):
             self.down_proj,
             self.gate_up_proj,
             num_experts=self.num_experts,
+            activation=self.activation,
         )
 
 
@@ -2019,18 +1995,6 @@ class Qwen3OmniMoeThinkerTextModel(Qwen3OmniMoePreTrainedModel):
         return _get_text_parallel_plan()
 
 
-@auto_docstring
-@dataclass
-class Qwen3OmniMoeThinkerCausalLMOutputWithPast(MoeCausalLMOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The rope index difference between sequence length and multimodal rope.
-        The attribute is deprecated and will be removed in v5.20, use `model.base_model.rope_deltas` instead.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
-
-
 def load_balancing_loss_func(
     gate_logits: torch.Tensor | tuple[torch.Tensor] | None,
     num_experts: int | None = None,
@@ -2101,6 +2065,75 @@ def load_balancing_loss_func(
 
 
 # ======================================================================
+# [NEW CLASS] Qwen3OmniMoeThinkerModel
+# ======================================================================
+@auto_docstring(
+    custom_intro="""
+    The Qwen3OmniMoe thinker's modality towers plus the text backbone.
+    """
+)
+class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGeneration):
+    """Container for the thinker's modality towers plus the MoE text backbone.
+
+    transformers 5.23.0 hoisted ``audio_tower`` / ``visual`` / ``language_model``
+    out of ``Qwen3OmniMoeThinkerForConditionalGeneration`` into this intermediate
+    module, prefixing all of their parameters with ``model.``. VeOmni mirrors that
+    layout so checkpoints round-trip with upstream; older flat checkpoints are
+    remapped by ``_checkpoint_conversion_mapping`` on the conditional-generation
+    class.
+
+    Feature extraction, 3D position ids and the MoE auxiliary loss stay on the
+    conditional-generation class, which owns VeOmni's patched implementations.
+    This class only owns the module tree and forwards to the text backbone.
+    """
+
+    config: Qwen3OmniMoeThinkerConfig
+    _keys_to_ignore_on_load_unexpected = [r"^talker", r"^code2wav"]
+    # Use leaf block classes rather than the parent encoder containers:
+    # `PreTrainedModel.post_init()` merges children's `_no_split_modules` into
+    # `Qwen3OmniMoeThinkerForConditionalGeneration`, and selecting both a parent
+    # encoder and its checkpointed child blocks breaks FSDP2 / async-offload
+    # wrapping invariants.
+    _no_split_modules = [
+        "Qwen3OmniMoeAudioEncoderLayer",
+        "Qwen3OmniMoeVisionBlock",
+        "Qwen3OmniMoeThinkerTextDecoderLayer",
+    ]
+    # Copied from upstream so nothing silently changes here relative to the
+    # checkpoint this class mirrors. Neither is required by this class today —
+    # the backbone propagates `hidden_states` / `router_logits` on its own — but
+    # omitting them would drop `torch.compile` fullgraph eligibility for a
+    # container that is otherwise the same module tree as upstream's.
+    _can_compile_fullgraph = True
+    _can_record_outputs = {
+        "hidden_states": Qwen3OmniMoeThinkerTextDecoderLayer,
+        "attentions": Qwen3OmniMoeThinkerTextAttention,
+        "router_logits": OutputRecorder(Qwen3OmniMoeThinkerTextTopKRouter, index=0),
+    }
+
+    def __init__(self, config: Qwen3OmniMoeThinkerConfig):
+        super().__init__(config)
+        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(config.audio_config)
+        self.visual = Qwen3OmniMoeVisionEncoder._from_config(config.vision_config)
+        self.language_model = Qwen3OmniMoeThinkerTextModel._from_config(config.text_config)
+        self.spatial_merge_size = config.vision_config.spatial_merge_size
+        self.rope_deltas = None
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    def set_input_embeddings(self, value):
+        self.language_model.set_input_embeddings(value)
+
+    def get_decoder(self):
+        return self.language_model
+
+    def forward(self, *args, **kwargs):
+        return self.language_model(*args, **kwargs)
+
+
+# ======================================================================
 # [MODIFIED CLASS] Qwen3OmniMoeThinkerForConditionalGeneration
 # Methods patched: __init__, get_image_features, get_video_features, get_audio_features, get_position_id_func, forward, get_parallel_plan
 # ======================================================================
@@ -2116,10 +2149,18 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 ):
     config: Qwen3OmniMoeThinkerConfig
     base_model_prefix = "thinker"
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+    # transformers 5.23.0 moved the towers and text backbone under `model.` and the
+    # text backbone under `model.language_model.`. Remap pre-5.23 flat checkpoints;
+    # the first pattern that matches wins.
+    _checkpoint_conversion_mapping = {
+        r"^audio_tower\.": "model.audio_tower.",
+        r"^visual\.": "model.visual.",
+        r"^model\.(?!language_model\.|audio_tower\.|visual\.)": "model.language_model.",
+    }
     _no_split_modules = [
-        "Qwen3OmniMoeAudioEncoder",
-        "Qwen3OmniMoeVisionEncoder",
+        "Qwen3OmniMoeAudioEncoderLayer",
+        "Qwen3OmniMoeVisionBlock",
         "Qwen3OmniMoeThinkerTextDecoderLayer",
     ]
     _can_compile_fullgraph = True
@@ -2131,13 +2172,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, config):
         super().__init__(config)
-        self.audio_tower = Qwen3OmniMoeAudioEncoder._from_config(config.audio_config)
-        self.visual = Qwen3OmniMoeVisionEncoder._from_config(config.vision_config)
         self.vocab_size = config.text_config.vocab_size
-        self.model = Qwen3OmniMoeThinkerTextModel._from_config(config.text_config)
+        self.model = Qwen3OmniMoeThinkerModel._from_config(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.spatial_merge_size = config.vision_config.spatial_merge_size
-        self.rope_deltas = None
         self.num_experts = config.text_config.num_experts
         self.num_experts_per_tok = config.text_config.num_experts_per_tok
         self.router_aux_loss_coef = config.text_config.router_aux_loss_coef
@@ -2160,8 +2198,26 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def get_decoder(self):
         # `base_model_prefix = "thinker"` means `self.base_model` falls back to `self`, so
-        # the default `get_decoder` can't find the LLM. The text model lives on `self.model`.
-        return self.model
+        # the default `get_decoder` can't find the LLM. The text model lives on
+        # `self.model.language_model`.
+        return self.model.language_model
+
+    @property
+    def rope_deltas(self):
+        """Proxy the rope delta cache owned by the inner thinker model (5.23.0 layout).
+
+        Tolerates being touched before ``self.model`` exists, which happens inside
+        ``nn.Module.__setattr__`` during construction.
+        """
+        model = self.__dict__.get("_modules", {}).get("model")
+        return None if model is None else model.rope_deltas
+
+    @rope_deltas.setter
+    def rope_deltas(self, value):
+        model = self.__dict__.get("_modules", {}).get("model")
+        if model is None:
+            return
+        model.rope_deltas = value
 
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
@@ -2178,8 +2234,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
             The temporal, height and width of feature shape of each video in LLM.
         """
-        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
-        return self.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
+        pixel_values_videos = pixel_values_videos.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen3OmniMoeThinkerForConditionalGeneration visual features
@@ -2201,8 +2257,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
             The temporal, height and width of feature shape of each image in LLM.
         """
-        pixel_values = pixel_values.type(self.visual.dtype)
-        return self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
+        pixel_values = pixel_values.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen3OmniMoeThinkerForConditionalGeneration.get_audio_features
@@ -2223,7 +2279,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         audio_feature_lengths (`torch.LongTensor` of shape `(num_audios)`, *optional*):
             The length of feature shape of each audio in LLM.
         """
-        audio_outputs = self.audio_tower(
+        audio_outputs = self.model.audio_tower(
             input_features,
             feature_lens=audio_feature_lengths,
         )
@@ -2457,7 +2513,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask_expanded, audio_features)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_audio = self.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
+            fake_audio = self.model.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
             fake_audio = fake_audio.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_audio
             # --- Patch.5 ---
@@ -2486,7 +2542,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_vision = self.visual.dummy_forward()
+            fake_vision = self.model.visual.dummy_forward()
             fake_embeds = fake_vision.pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
@@ -2512,7 +2568,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.5 ---
-            fake_vision = self.visual.dummy_forward()
+            fake_vision = self.model.visual.dummy_forward()
             fake_embeds = fake_vision.pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
@@ -2826,6 +2882,31 @@ class Qwen3OmniMoeSnakeBeta(nn.Module):
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
     config_class = Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
+
+    # transformers 5.23.0 inserted `*ThinkerModel` between the thinker and its
+    # towers/backbone, so a flat pre-5.23 checkpoint uses `thinker.audio_tower.*`,
+    # `thinker.visual.*` and `thinker.model.layers.*` where the model now expects
+    # `thinker.model.audio_tower.*`, `thinker.model.visual.*` and
+    # `thinker.model.language_model.layers.*`.
+    #
+    # This mapping lives on the *outer* class, not the thinker: the outer class is
+    # what `build_foundation_model()` instantiates and what `load_model_weights()`
+    # receives, and its keys carry the `thinker.` prefix. Mapping on the thinker
+    # class alone would never fire. `_convert_weight_key()` applies the first
+    # matching pattern.
+    #
+    # The last entry is a catch-all mirroring upstream's
+    # `WeightRenaming(r"^model(?!\.(language_model|visual|audio_tower))",
+    # "model.language_model")`. Enumerating the backbone's children instead
+    # (`layers.` / `embed_tokens.` / `norm.`) works today but drops any child a
+    # future transformers adds, and `weights.py` logs missing keys rather than
+    # raising, so the failure is a silently half-random model. The negative
+    # lookahead keeps the already-nested forms and the two towers out.
+    _checkpoint_conversion_mapping = {
+        r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
+        r"^thinker\.visual\.": "thinker.model.visual.",
+        r"^thinker\.model\.(?!language_model\.|audio_tower\.|visual\.)": "thinker.model.language_model.",
+    }
 
     # ================================================================
     # Patch: Qwen3OmniMoeForConditionalGeneration.__init__
@@ -3288,7 +3369,7 @@ class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, Generati
 
     # ================================================================
     # Patch: Qwen3OmniMoeForConditionalGeneration.get_parallel_plan (NEW)
-    # Register the VeOmni EP plan for thinker.model.layers.*.mlp.experts.*
+    # Register the VeOmni EP plan for thinker.model.language_model.layers.*.mlp.experts.*
     # on the generated v5 modeling.
     # ================================================================
     def get_parallel_plan(self):

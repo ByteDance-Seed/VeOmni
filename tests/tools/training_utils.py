@@ -142,6 +142,20 @@ def _npu_overrides(model_name: Optional[str]) -> Dict[str, str]:
     return merged
 
 
+# The FlashAttention rows are not registered for Intel GPU yet, and every other
+# op resolves to ``eager`` there when unset, so XPU tests pin attention only.
+_XPU_OPS_DEFAULTS: Dict[str, str] = {"attn_implementation": "sdpa"}
+
+
+def _xpu_overrides(model_name: Optional[str]) -> Dict[str, str]:
+    merged = dict(_XPU_OPS_DEFAULTS)
+    # Models whose attention is eager-only on GPU stay eager; the fused kernels
+    # the GPU table names have no XPU build and are left unset.
+    if _GPU_PER_MODEL_OVERRIDES.get(model_name, {}).get("attn_implementation") == "eager":
+        merged["attn_implementation"] = "eager"
+    return merged
+
+
 def resolve_ops_overrides(model_name: Optional[str]) -> List[str]:
     """Return ``--model.ops_implementation.X=Y`` flags for the active hardware.
 
@@ -149,8 +163,11 @@ def resolve_ops_overrides(model_name: Optional[str]) -> List[str]:
     default backend (for example Wan's RoPE and DeepSeek-V4's eager-only
     attention); empty otherwise — the GPU host defaults are used. On NPU
     returns the NPU-supported backend per op, with per-model eager fallbacks for
-    ops without an NPU kernel for that model.
+    ops without an NPU kernel for that model. On Intel GPU returns SDPA
+    attention, or eager attention for models that are eager-only on GPU.
     """
+    if get_device_type() == "xpu":
+        return [f"--model.ops_implementation.{k}={v}" for k, v in _xpu_overrides(model_name).items()]
     if get_device_type() != "npu":
         overrides = _GPU_PER_MODEL_OVERRIDES.get(model_name, {}) if model_name else {}
         return [f"--model.ops_implementation.{k}={v}" for k, v in overrides.items()]
@@ -180,7 +197,10 @@ def make_eager_ops_config(**overrides) -> OpsImplementationConfig:
         load_balancing_loss_implementation=overrides.pop("load_balancing_loss_implementation", "eager"),
         rms_norm_gated_implementation=overrides.pop("rms_norm_gated_implementation", "eager"),
         causal_conv1d_implementation=overrides.pop("causal_conv1d_implementation", "eager"),
+        minimax_sparse_attention_implementation=overrides.pop("minimax_sparse_attention_implementation", "eager"),
         chunk_gated_delta_rule_implementation=overrides.pop("chunk_gated_delta_rule_implementation", "eager"),
+        situ_and_mul_implementation=overrides.pop("situ_and_mul_implementation", "eager"),
+        chunk_kda_implementation=overrides.pop("chunk_kda_implementation", "eager"),
         **overrides,
     )
 

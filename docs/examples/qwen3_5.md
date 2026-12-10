@@ -126,10 +126,10 @@ decode mode), Qwen3.5 and Qwen3.5-MoE pass grouped `query` and `key` heads
 (`num_k_heads < num_v_heads`) directly to `flash_qla` instead of materializing `repeat_interleave`
 copies before the kernel. Other backends (`fla`, `eager`, NPU `triton`) and recurrent decode
 paths keep the expanded Q/K layout; Qwen3.5 and Qwen3.5-MoE still expand for `fla_npu` too.
-Qwen4-Exp is the exception: it passes grouped Q/K to `fla_npu` as well, because the AscendC
-chunk kernel supports grouped value attention (`Hv/Hk in {1, 2, 3, 4}`, with `g`/`beta` staying in
-value-head space). Grouped value heads require a v26.9.1+ build that ships both AscendC GDN
-entries; the A2/A3 installs below pin the v26.10 line.
+Qwen4-Exp also passes grouped Q/K to `fla_npu` for `Hv/Hk in {1, 2, 3, 4}`, with `g`/`beta`
+staying in value-head space. Larger ratios use expanded Q/K. Grouped value heads require a
+v26.9.1+ build that ships both AscendC GDN entries. The installs below for Atlas A2 training
+products and Atlas A3 training products pin the v26.10 line.
 
 ## Start training on NPU
 
@@ -293,8 +293,7 @@ FP32 reduction. The output and gradient tolerances are unchanged.
 
 There is no dedicated dense NPU config; reuse the GPU one and set the GatedDeltaNet kernels on the
 command line. Nothing else needs overriding: the YAML's `attn_implementation: flash_attention_2` is
-also the recommended NPU value (see [NPU-friendly operator
-configurations](../hardware_support/typical_usage.md)), and `rms_norm`, `rotary_pos_emb`,
+also the recommended NPU value (see [Ascend NPU support](../hardware_support/ascend_npu.md)), and `rms_norm`, `rotary_pos_emb`,
 `gated_mlp` and `cross_entropy_loss` are left unset there, so `VeomniOp` resolves them to the NPU defaults
 from `OP_REGISTRY.default_impl`. The three
 GatedDeltaNet ops default to `"fla"` instead, which is why they must be explicit:
@@ -439,7 +438,7 @@ Qwen3.5 is a hybrid model alternating between softmax and linear attention layer
 
 For detailed implementation notes, see the
 [Ulysses documentation](../key_features/ulysses.md#-linear-attention-ulysses-gateddeltanet).
-For Ascend 910B4 Triton code generation, export TRITON_ASCEND_ARCH=Ascend910B4
+For Atlas A2 training products Triton code generation, export `TRITON_ASCEND_ARCH=Ascend910B4`
 before the first Triton import. The NPU CI regression step sets this variable
-explicitly; on a non-910B4 runner the regression test skips after checking the
-runtime device name.
+explicitly; on a non-Atlas A2 training products runner the regression test
+skips after checking the runtime device name.
