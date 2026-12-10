@@ -55,7 +55,7 @@ from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......utils import logging
 from ......utils.constants import IGNORE_INDEX
-from ......utils.device import get_torch_device
+from ......utils.device import get_torch_device, normalize_cuda_device
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
@@ -162,12 +162,12 @@ def ffpa_attention_forward(
 
     if query.dtype not in _FFPA_SUPPORTED_DTYPES:
         logger.warning_once(f"`attn_ffpa` is set but runs in {query.dtype}; global layers stay on sdpa.")
-    elif query.device.type != "cuda":
+    elif normalize_cuda_device(query.device) is None:
         logger.warning_once(f"`attn_ffpa` is CUDA-only (got {query.device.type}); global layers stay on sdpa.")
 
     if (
         query.dtype not in _FFPA_SUPPORTED_DTYPES
-        or query.device.type != "cuda"
+        or normalize_cuda_device(query.device) is None
         or dropout > 0.0
         or query.shape[2] < FFPA_MIN_SEQ_LEN
         or key.shape[2] < FFPA_MIN_SEQ_LEN
@@ -215,7 +215,7 @@ def flex_tile_cap(head_dim: int, shared_memory_limit: int) -> dict[str, int | bo
 
 @lru_cache(maxsize=None)
 def flex_kernel_options_for(head_dim: int, device: torch.device) -> dict[str, int | bool] | None:
-    if device.type != "cuda":
+    if normalize_cuda_device(device) is None:
         return None
     device_mod = get_torch_device()
     index = device.index if device.index is not None else device_mod.current_device()
@@ -565,11 +565,12 @@ def varlen_encoder_attention(
 def should_use_varlen_encoder(config: DiffusionGemmaTextConfig, device: torch.device, dropout: float) -> bool:
     if dropout:
         raise ValueError("a packed encoder row cannot apply attention dropout; set `attention_dropout: 0.0`.")
-    if get_parallel_state().sp_enabled and device.type != "cuda":
+    on_cuda = normalize_cuda_device(device) is not None
+    if get_parallel_state().sp_enabled and not on_cuda:
         raise ValueError(f"packed encoder SP requires CUDA varlen kernels, got {device.type}.")
     if getattr(config, "use_bidirectional_attention", None) == "all":
         raise ValueError("a packed encoder row needs causal attention within each sample.")
-    if device.type == "cuda":
+    if on_cuda:
         return True
     implementation = getattr(config, "_attn_implementation", "sdpa")
     if implementation not in _SDPA_ATTENTION_IMPLS:
@@ -660,9 +661,10 @@ def should_use_hole_kernel(config: DiffusionGemmaTextConfig, device: torch.devic
         return False
     if dropout:
         raise ValueError("`attn_dg_prefix` with `flat_seq` cannot apply attention dropout.")
-    if device.type != "cuda" and get_parallel_state().sp_enabled:
+    on_cuda = normalize_cuda_device(device) is not None
+    if not on_cuda and get_parallel_state().sp_enabled:
         raise ValueError("sequence parallelism requires CUDA for the Triton hole kernel.")
-    return device.type == "cuda"
+    return on_cuda
 
 
 # ── Building blocks ───────────────────────────────────────────────────────────

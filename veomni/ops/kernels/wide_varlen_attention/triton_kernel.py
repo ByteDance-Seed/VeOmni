@@ -55,6 +55,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ....utils.device import get_torch_device
+
 
 #: ``tl.dot`` needs at least 16 along every axis.
 MIN_BLOCK = 16
@@ -139,7 +141,7 @@ def _dot_precision(dtype: torch.dtype) -> str:
 @functools.lru_cache(maxsize=None)
 def _shared_memory_limit(device_index: int) -> int:
     """Opt-in shared memory per block, which a launch may not exceed."""
-    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+    return get_torch_device().get_device_properties(device_index).shared_memory_per_block_optin
 
 
 def _schedule(
