@@ -5,6 +5,7 @@ VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Asce
 ```{toctree}
 :maxdepth: 1
 
+Get Started with Ascend NPU <ascend_npu/get_started_npu.md>
 Docker images <ascend_npu/AscendDockerUsage/overview.md>
 Environment variables <ascend_npu/npu_variables.md>
 Qwen3-VL training <ascend_npu/typical_usage.md>
@@ -73,22 +74,8 @@ See [Ascend environment variables](ascend_npu/npu_variables.md) for parameter va
 
 ## Supported Models
 
-| Model | Model Size | Support | FSDP2 | EP | SP | Note |
-|---|---|---|---|---|---|---|
-| [Qwen3](../examples/qwen3.md) | 8B | ✅ | ✅ | | ✅ | |
-| | 30B | ✅ | ✅ | ✅ | ✅ | |
-| [Qwen3.5](../examples/qwen3_5.md) | 9B | ✅ | ✅ | | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../examples/qwen3_5.md#start-training-on-npu) |
-| | 35B-A3B | ✅ | ✅ | ✅ | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../examples/qwen3_5.md#start-training-on-npu) |
-| [Qwen3-VL](../examples/qwen3_vl.md) | 8B | ✅ | ✅ | | ✅ | |
-| | 30B | ✅ | ✅ | ✅ | ✅ | |
-| [MiniMax M3 VL](../examples/minimax_m3_vl.md) | Checkpoint-dependent | ✅ | ✅ | ✅ | ✅ | Dense language layers use varlen FlashAttention; sparse layers use the eager indexer and default to the `torch_npu` attention implementation |
-| [Wan2.1](../examples/wan2.1.md) | 1.3B | ✅ | ✅ | | ✅ | Prototype |
-| [Qwen3-Omni](../examples/qwen3_omni_moe.md) | 30B | ✅ | ✅ | | ✅ | Prototype |
-
-**Legend:**
-- **FSDP2**: PyTorch composable Fully Sharded Data Parallel
-- **EP**: Expert Parallel - for MoE models
-- **SP**: Sequence Parallel - enables longer sequence training
+See the [Ascend model support table](ascend_npu/get_started_npu.md#supported-models)
+for model sizes and supported parallelism strategies.
 
 ## Model & Op Defaults on NPU
 
