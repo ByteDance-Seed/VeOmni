@@ -182,3 +182,92 @@ jobs:
       - name: Run accelerator case tests
         run: |
           uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
+
+  megamoe_changes:
+    if: github.repository == 'ByteDance-Seed/VeOmni' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA" HEAD -- \
+            .github/workflows/npu_unit_tests.yml \
+            tests/ops/moe_experts/test_hyper_megamoe.py \
+            veomni/ops/kernels/moe_experts/standard/hyper_megamoe.py)
+          shared_changes=$(git diff --name-only -G 'hyper[-_]multicore|megamoe' "$BASE_SHA" HEAD -- \
+            pyproject.toml uv.lock veomni/ops/kernels/moe_experts/__init__.py)
+          if [[ -n "$changed" || -n "$shared_changes" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  megamoe_smoke:
+    name: MegaMoE EP=2 smoke test
+    needs: [lint, megamoe_changes]
+    if: needs.megamoe_changes.outputs.changed == 'true'
+    runs-on: [self-hosted, 910b-8]
+    timeout-minutes: 30
+    container:
+      # VeOmni A2 v0.1.12, CANN 9.2.1 and torch-npu 2.10.0.post7.
+      image: quay.io/ascend/veomni@sha256:59701c8721756b2fe9a2773bc6dbf238b60a2f60353e0d94235968b0084cd7ff
+      volumes:
+        - /usr/local/dcmi:/usr/local/dcmi:ro
+        - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
+        - /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
+        - /etc/ascend_install.info:/etc/ascend_install.info:ro
+      options: >-
+        --cap-add=ALL
+        --device /dev/davinci_manager
+        --device /dev/devmm_svm
+        --device /dev/hisi_hdc
+        --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3
+        --device /dev/davinci4 --device /dev/davinci5 --device /dev/davinci6 --device /dev/davinci7
+        --device /dev/davinci8 --device /dev/davinci9 --device /dev/davinci10 --device /dev/davinci11
+        --device /dev/davinci12 --device /dev/davinci13 --device /dev/davinci14 --device /dev/davinci15
+        --shm-size 16g
+    env:
+      UV_HTTP_TIMEOUT: "300"
+      HCCL_HOST_SOCKET_PORT_RANGE: "auto"
+      HCCL_NPU_SOCKET_PORT_RANGE: "auto"
+      VEOMNI_RUN_MEGAMOE_NPU_TEST: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run MegaMoE forward and backward on two NPUs
+        shell: bash
+        env:
+          NPU_RUNNER_NAME: ${{ runner.name }}
+        run: |
+          # The 910B runners use the lower half on even slices and the upper half on odd slices.
+          if [[ ! "$NPU_RUNNER_NAME" =~ ^910b-([0-9]+)$ ]]; then
+            echo "Cannot identify the Ascend device slice for $NPU_RUNNER_NAME" >&2
+            exit 1
+          fi
+          first_card=$(( ( BASH_REMATCH[1] % 2 ) * 8 ))
+          export ASCEND_VISIBLE_DEVICES="$first_card,$((first_card + 1))"
+          export ASCEND_RT_VISIBLE_DEVICES="$ASCEND_VISIBLE_DEVICES"
+
+          uv sync --frozen --python "$(command -v python3)" --extra npu --extra megamoe --group dev
+          # Match the torch-npu build used by the image.
+          uv pip install --python .venv/bin/python --no-deps /app/torch_npu-*.whl
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          export PATH="$PWD/.venv/bin:$PATH"
+          source .venv/bin/hyper_multicore_set_env.bash
+          python -m scripts.ci.accelerator --backend npu --suite unit --only npu-unit-29 \
+            --pytest-arg=-k --pytest-arg=test_hyper_megamoe_ep2_forward_backward \
+            --output-dir outputs/megamoe
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          cases = json.loads(Path("outputs/megamoe/cases.json").read_text())
+          assert len(cases) == 1 and cases[0]["outcome"] == "passed", cases
+          PYTHON
