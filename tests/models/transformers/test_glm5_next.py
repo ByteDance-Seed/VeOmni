@@ -628,3 +628,61 @@ def test_glm5_next_rejects_orphan_shared_indexer():
         assert "shared requires the previous layer" in str(exc)
     else:
         raise AssertionError("expected orphan shared indexer rejection")
+
+
+def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
+    """Under Ulysses SP2, Glm5NextModel.forward slices full-seq dict masks without crashing."""
+    from types import SimpleNamespace
+
+    from veomni.models.transformers.glm5_next import modeling_glm5_next as mod
+
+    class _FakeTextTower(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_mask = None
+            self.seen_embeds_shape = None
+
+        def forward(self, *, inputs_embeds=None, attention_mask=None, **kwargs):
+            self.seen_embeds_shape = tuple(inputs_embeds.shape)
+            self.seen_mask = attention_mask
+            return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(image_token_id=1, video_token_id=2)
+            self.language_model = _FakeTextTower()
+            self.embed = torch.nn.Embedding(32, 8)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def get_rope_index(self, *args, **kwargs):
+            return torch.zeros(3, 1, 8, dtype=torch.long), torch.zeros(1, 1, dtype=torch.long)
+
+    fake_model = _FakeModel()
+    fake_ps = SimpleNamespace(cp_enabled=False, ulysses_enabled=True, sp_group="sp2", fsdp_enabled=False)
+    monkeypatch.setattr(mod, "get_parallel_state", lambda: fake_ps)
+    monkeypatch.setattr(
+        mod,
+        "slice_input_tensor",
+        lambda tensor, dim, group=None: tensor.chunk(2, dim=dim)[0],
+    )
+
+    full_mask = torch.ones(1, 8, dtype=torch.bool)
+    presliced_mask = torch.ones(1, 4, dtype=torch.bool)
+    mask_dict = {
+        "indexed_attention": full_mask,
+        "linear_attention": presliced_mask,
+    }
+    mod.Glm5NextModel.forward(
+        fake_model,
+        input_ids=torch.full((1, 8), 5, dtype=torch.long),
+        attention_mask=mask_dict,
+        position_ids=torch.arange(8, dtype=torch.long).view(1, 8),
+    )
+
+    assert fake_model.language_model.seen_embeds_shape == (1, 4, 8)
+    assert isinstance(fake_model.language_model.seen_mask, dict)
+    assert fake_model.language_model.seen_mask["indexed_attention"].shape == (1, 4)
+    assert fake_model.language_model.seen_mask["linear_attention"].shape == (1, 4)

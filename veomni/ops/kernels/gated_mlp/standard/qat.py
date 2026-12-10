@@ -70,8 +70,7 @@ def wrapper(
     gate = F.linear(x_gate_q, fp8_fake_quant_weight(gate_w, block_size=block_size), _eager.optional_bias(gate_b))
     up = F.linear(x_gate_q, fp8_fake_quant_weight(up_w, block_size=block_size), _eager.optional_bias(up_b))
 
-    # Quantizing rows always clamp in the model dtype; see module docstring.
-    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, "input")
+    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)

@@ -11,17 +11,20 @@
 # ForConditionalGeneration and pulls vision weights.
 #
 # EP is wired through get_parallel_plan. Eager KDA uses head-sharded Ulysses
-# a2a; eager DSA follows the deepseek_v4 hybrid (Q a2a + KV/indexer gather +
-# O(S·K) indices attention). Context parallel is still refused — keep
+# a2a (gathers full sequence S_full across ranks for H / ulysses_size local
+# heads — not sequence-chunked, so KDA chunk buffers still span S_full); eager
+# DSA follows the deepseek_v4 hybrid (Q a2a + KV/indexer gather + O(S·K)
+# indices attention). Context parallel is still refused — keep
 # cp_size=1. Prefer moe_implementation: eager for the first bring-up; fused_npu
 # / fused_triton remain available once validated. mHC pre/post bind via
 # VeomniOp; DSA/KDA fused VeomniOp rows are not wired yet. Switch-style
 # load_balancing_loss is refused (sigmoid + bias router). linear_num_heads and
 # num_attention_heads must be divisible by ulysses_size.
 #
-# Packed multi-sample dyn_bsz is NOT supported: KDA recurrent state and DSA
-# visibility ignore pack boundaries. Keep train.dyn_bsz=false and one sample
-# per row; the text tower raises if cu_seq_lens_q encodes >1 content sample.
+# Packed multi-sample batches are NOT supported: KDA recurrent state and DSA
+# visibility ignore pack boundaries. Keep train.dyn_bsz=false and
+# train.micro_batch_size=1 (one sample per row); the text tower raises if
+# cu_seq_lens_q encodes >1 content sample.
 
 model:
   model_path: /path/to/GLM-5.3-Flash-bf16
@@ -30,9 +33,12 @@ model:
   # the text loader (use nested overrides only on multimodal configs).
   # Keep layer_types / mlp_layer_types / indexer_types length == num_hidden_layers.
   # Random/meta init only — do not pair this with a full-size checkpoint.
+  # Note: under random init, index_kpool_compress_ape/gate stay zero-initialized
+  # and frozen, so k-pool compression reduces to uniform window averaging
+  # (structural validation only, not pretrained indexer numerics).
   # model_config:
   #   num_hidden_layers: 4
-  #   layer_types: [linear_attention, linear_attention, linear_attention, deepseek_sparse_attention]
+  #   layer_types: [linear_attention, linear_attention, linear_attention, indexed_attention]
   #   mlp_layer_types: [dense, dense, dense, sparse]
   #   indexer_types: [full, full, full, full]
   #   linear_num_heads: 64

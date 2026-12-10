@@ -211,8 +211,8 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
         raise ValueError(
             f"glm5_next does not support packed multi-sample batches "
             f"({num_samples} samples share a row): KDA recurrent state and DSA "
-            f"visibility ignore pack boundaries. Set train.dyn_bsz=false and keep "
-            f"one sample per row (micro_batch_size tokens, no PackingCollator merge)."
+            f"visibility ignore pack boundaries. Keep train.dyn_bsz=false and "
+            f"train.micro_batch_size=1 (one sample per row)."
         )
 
 
@@ -1544,6 +1544,8 @@ class Glm5NextTextAttention(nn.Module):
         self.num_heads = config.num_attention_heads
 
         self.q_lora_rank = config.q_lora_rank
+        if self.q_lora_rank is None:
+            raise ValueError("Glm5NextTextAttention requires config.q_lora_rank to be set.")
         self.qk_rope_head_dim = config.qk_rope_head_dim
         self.kv_lora_rank = config.kv_lora_rank
         self.v_head_dim = config.v_head_dim
@@ -1818,21 +1820,17 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         self.block_type = config.layer_types[layer_idx]
         self.hidden_size = config.hidden_size
         self.self_attn = (
-            Glm5NextTextLinearAttention(config, layer_idx)  # noqa: F821
+            Glm5NextTextLinearAttention(config, layer_idx)
             if self.block_type == "linear_attention"
-            else Glm5NextTextAttention(config, layer_idx)  # noqa: F821
+            else Glm5NextTextAttention(config, layer_idx)
         )
         self.mlp = (
-            Glm5NextTextMoE(config)  # noqa: F821
-            if config.mlp_layer_types[layer_idx] == "sparse"
-            else Glm5NextTextMLP(config)  # noqa: F821
+            Glm5NextTextMoE(config) if config.mlp_layer_types[layer_idx] == "sparse" else Glm5NextTextMLP(config)
         )
-        self.input_layernorm = Glm5NextTextRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)  # noqa: F821
-        self.post_attention_layernorm = Glm5NextTextRMSNorm(  # noqa: F821
-            config.hidden_size, config.rms_norm_eps, config=config
-        )
-        self.attn_hc = Glm5NextTextHyperConnection(config)  # noqa: F821
-        self.ffn_hc = Glm5NextTextHyperConnection(config)  # noqa: F821
+        self.input_layernorm = Glm5NextTextRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
+        self.post_attention_layernorm = Glm5NextTextRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
+        self.attn_hc = Glm5NextTextHyperConnection(config)
+        self.ffn_hc = Glm5NextTextHyperConnection(config)
         self.veomni_mhc_post = VeomniOp("mhc", "post", config.ops_config.mhc_implementation)
 
     # ── DecoderLayer: KDA/DSA own their Ulysses exchange; MoE stays local ─────
@@ -1953,7 +1951,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
         elif isinstance(module, Glm5NextTextIndexer):
             init.zeros_(module.index_kpool_compress_ape)
             init.ones_(module.index_kpool_compress_gate)
-        elif isinstance(module, Glm5NextVisionRotaryEmbedding):  # noqa: F821
+        elif isinstance(module, Glm5NextVisionRotaryEmbedding):
             inv_freq = 1.0 / (module.theta ** (torch.arange(0, module.dim, 2, dtype=torch.float) / module.dim))
             init.copy_(module.inv_freq, inv_freq)
 
@@ -2224,8 +2222,8 @@ class Glm5NextVisionAttention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
         # --- Patch.1 ---
-        self.q_norm = Glm5NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)  # noqa: F821
-        self.k_norm = Glm5NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)  # noqa: F821
+        self.q_norm = Glm5NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
+        self.k_norm = Glm5NextRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         # --- Patch.1 ---
         # --- Patch.2 ---
         self.veomni_rope = VeomniOp("rope", "full", config.ops_config.rotary_pos_emb_vision_implementation)
@@ -2297,11 +2295,11 @@ class Glm5NextVisionBlock(GradientCheckpointingLayer):
     def __init__(self, config) -> None:
         nn.Module.__init__(self)
         # --- Patch.1 ---
-        self.norm1 = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)  # noqa: F821
-        self.norm2 = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)  # noqa: F821
+        self.norm1 = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.norm2 = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         # --- Patch.1 ---
-        self.attn = Glm5NextVisionAttention(config)  # noqa: F821
-        self.mlp = Glm5NextVisionMLP(config, bias=config.attention_bias)  # noqa: F821
+        self.attn = Glm5NextVisionAttention(config)
+        self.mlp = Glm5NextVisionMLP(config, bias=config.attention_bias)
 
     # Patch: Glm5NextVisionBlock.forward
     # 1. thread precomputed max_seqlen into attention
@@ -2397,11 +2395,11 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
         super().__init__(config)
         self.spatial_merge_size = config.spatial_merge_size
         self.patch_size = config.patch_size
-        self.patch_embed = Glm5NextVisionPatchEmbed(config)  # noqa: F821
+        self.patch_embed = Glm5NextVisionPatchEmbed(config)
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = Glm5NextVisionRotaryEmbedding(head_dim // 2)  # noqa: F821
-        self.blocks = nn.ModuleList([Glm5NextVisionBlock(config) for _ in range(config.depth)])  # noqa: F821
-        self.merger = Glm5NextVisionPatchMerger(  # noqa: F821
+        self.rotary_pos_emb = Glm5NextVisionRotaryEmbedding(head_dim // 2)
+        self.blocks = nn.ModuleList([Glm5NextVisionBlock(config) for _ in range(config.depth)])
+        self.merger = Glm5NextVisionPatchMerger(
             dim=config.out_hidden_size,
             context_dim=config.projection_intermediate_size,
             hidden_act=config.hidden_act,
@@ -2415,7 +2413,7 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
             stride=config.spatial_merge_size,
         )
         # --- Patch.1 ---
-        self.post_layernorm = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)  # noqa: F821
+        self.post_layernorm = Glm5NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         # --- Patch.1 ---
         self.gradient_checkpointing = False
         self.post_init()
@@ -2766,11 +2764,6 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         }
         # --- Patch.3 ---
 
-        flash_attn_kwargs = {}
-        for key in ["cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"]:
-            if key in kwargs:
-                flash_attn_kwargs[key] = kwargs.pop(key)
-
         # --- Patch.1 ---
         if get_parallel_state().sp_enabled:
             inputs_embeds = gather_outputs(inputs_embeds, gather_dim=1, group=get_parallel_state().sp_group)
@@ -2828,10 +2821,20 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         # heads/sequence internally, so embeds and the padding mask stay local.
         if get_parallel_state().ulysses_enabled:
             sp_group = get_parallel_state().sp_group
+            full_seq_len = inputs_embeds.shape[1]
             inputs_embeds = slice_input_tensor(inputs_embeds, dim=1, group=sp_group)
             # Collator keeps attention_mask full-sequence (sp_slice=False). Slice it
             # with embeds so the language tower sees a matching local shard.
-            if attention_mask is not None and attention_mask.dim() >= 2:
+            if isinstance(attention_mask, dict):
+                attention_mask = {
+                    k: (
+                        slice_input_tensor(v, dim=-1, group=sp_group)
+                        if isinstance(v, torch.Tensor) and v.dim() >= 2 and v.shape[-1] == full_seq_len
+                        else v
+                    )
+                    for k, v in attention_mask.items()
+                }
+            elif attention_mask is not None and attention_mask.dim() >= 2 and attention_mask.shape[-1] == full_seq_len:
                 attention_mask = slice_input_tensor(attention_mask, dim=-1, group=sp_group)
         # --- Patch.1 ---
 
@@ -2844,7 +2847,6 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
         # --- Patch.5 ---
 
-        kwargs.update(flash_attn_kwargs)
         outputs = self.language_model(
             input_ids=None,
             position_ids=position_ids,
@@ -2854,7 +2856,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             use_cache=use_cache,
             **kwargs,
         )
-        return MoeModelOutputWithPast(  # noqa: F821
+        return MoeModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
@@ -3000,7 +3002,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
     # ── ForConditionalGeneration: fused CE (Switch-style LB refused) ─────────
     def __init__(self, config):
         super().__init__(config)
-        self.model = Glm5NextModel(config)  # noqa: F821
+        self.model = Glm5NextModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         impl = config.ops_config.cross_entropy_loss_implementation
         self.veomni_ce = VeomniOp("cross_entropy_loss", "standard", impl)
@@ -3322,10 +3324,10 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         return _get_parallel_plan()
 
     def get_position_id_func(self):
-        return get_glm5_next_position_ids  # noqa: F821 defined via add_helper
+        return get_glm5_next_position_ids
 
     def get_metadata_collate_func(self):
-        return collate_multimodal_metadata  # noqa: F821 defined via add_helper
+        return collate_multimodal_metadata
 
 
 __all__ = [

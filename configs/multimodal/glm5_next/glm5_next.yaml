@@ -1,7 +1,9 @@
 # GLM-5.3-Flash VLM SFT (eager-first). Point model_path at a BF16 (or
 # dequantized) checkpoint; official HF releases ship FP8 and need conversion.
 #
-# Text-tower Ulysses SP is supported (KDA head-shard + DSA hybrid). Keep
+# Text-tower Ulysses SP is supported (KDA head-shard + DSA hybrid; note KDA
+# gathers full sequence S_full for H / ulysses_size local heads rather than
+# sequence-chunking, so KDA chunk buffers still span S_full). Keep
 # cp_size=1 (CP refused). Vision attention already has an internal Ulysses
 # path; e2e parallel covers the CG entry with SP, but prefer validating a
 # real vision+text workload before raising ulysses_size in this YAML.
@@ -9,9 +11,10 @@
 # GLM tokenizer (not qwen3vl). Switch-style load_balancing_loss is refused
 # (sigmoid + bias router).
 #
-# Packed multi-sample dyn_bsz is NOT supported (KDA recurrent state + DSA
-# visibility ignore pack boundaries). Keep train.dyn_bsz=false; the text tower
-# raises if cu_seq_lens_q encodes >1 content sample.
+# Packed multi-sample batches are NOT supported (KDA recurrent state + DSA
+# visibility ignore pack boundaries). Keep train.dyn_bsz=false and
+# train.micro_batch_size=1 (one sample per row); the text tower raises if
+# cu_seq_lens_q encodes >1 content sample.
 
 model:
   # model_path: /path/to/GLM-5.3-Flash-bf16

@@ -117,7 +117,7 @@ def wrapper(
         gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao", activation=activation).weights
         gate = project(x, gate_w, _eager.optional_bias(gate_b))
         up = project(x, up_w, _eager.optional_bias(up_b))
-        gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, "input")
+        gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
         hidden = apply_activation(gate_c, activation) * up_c
         if dtype == "fp8" and hidden.dtype != x.dtype:
             hidden = hidden.to(dtype=x.dtype)
@@ -136,7 +136,7 @@ def wrapper(
     gate = F.linear(x_q, quantize(gate_w, block_size), _eager.optional_bias(gate_b))
     up = F.linear(x_q, quantize(up_w, block_size), _eager.optional_bias(up_b))
 
-    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, "input")
+    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)
