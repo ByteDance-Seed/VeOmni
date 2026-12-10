@@ -325,24 +325,25 @@ def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_g
 
 
 def test_decode_cpu_and_eager_bypasses_hub_triton_wrappers(monkeypatch):
-    import functools
-    import inspect
-
     from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp
 
-    raw_recurrent = inspect.unwrap(modeling_qwen4_exp.torch_recurrent_gated_delta_rule)
-    raw_conv_update = inspect.unwrap(modeling_qwen4_exp.causal_conv1d_update)
+    class _NoWrappedKernelFunc:
+        def __init__(self, message: str):
+            self._message = message
 
-    @functools.wraps(raw_recurrent)
-    def _boom_recurrent(*args, **kwargs):
-        raise ValueError("Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)")
+        def __call__(self, *args, **kwargs):
+            raise ValueError(self._message)
 
-    @functools.wraps(raw_conv_update)
-    def _boom_conv_update(*args, **kwargs):
-        raise ValueError("CUDA causal_conv1d_update called on CPU")
-
-    monkeypatch.setattr(modeling_qwen4_exp, "torch_recurrent_gated_delta_rule", _boom_recurrent)
-    monkeypatch.setattr(modeling_qwen4_exp, "causal_conv1d_update", _boom_conv_update)
+    monkeypatch.setattr(
+        modeling_qwen4_exp,
+        "torch_recurrent_gated_delta_rule",
+        _NoWrappedKernelFunc("Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)"),
+    )
+    monkeypatch.setattr(
+        modeling_qwen4_exp,
+        "causal_conv1d_update",
+        _NoWrappedKernelFunc("CUDA causal_conv1d_update called on CPU"),
+    )
 
     cfg = _tiny_qwen4_text_config()
     model = _init_deterministic_model(cfg)
