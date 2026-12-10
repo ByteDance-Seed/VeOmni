@@ -33,17 +33,16 @@ from ....utils.conversation import ConversationItem, maybe_merge_outputs
 from ...base.llm_packing import item_token_len
 from ...base.sp_shard import sp_local_len, sp_valid_in_window
 from ...text_encoder.modeling import TextEncoder, scatter_text_encoder_embeds
-from ..carrier import (
-    QWEN4_INPUT_IDS,
-    QWEN4_MTP_DETACH_LM_HEAD,
-    QWEN4_MTP_HIDDEN,
-    SIGNAL_TEXT_DONE,
-    get_infer_state,
-    get_training_meta_anchor,
-)
 from .chat_template import Qwen4ChatTemplate
 from .configuration import Qwen4TextEncoderConfig
 from .processing import Qwen4TextEncoderPreprocessor
+
+
+# Per-item raw token IDs preserved on text ConversationItems for downstream qwen4_ple n-gram lookup.
+_QWEN4_INPUT_IDS = "_qwen4_input_ids"
+
+# FSM signal emitted when text generation hits EOS / <|im_end|> or max_new_tokens.
+SIGNAL_TEXT_DONE = "text_done"
 
 
 def _build_mtp_shift_labels(
@@ -144,7 +143,7 @@ class Qwen4TextEncoder(TextEncoder):
                     torch.int64,
                     torch.long,
                 ):
-                    part.meta[QWEN4_INPUT_IDS] = part.value.detach().clone()
+                    part.meta[_QWEN4_INPUT_IDS] = part.value.detach().clone()
         return super().encode_pre(conversation_list)
 
     @post_forward("encode")
@@ -155,30 +154,27 @@ class Qwen4TextEncoder(TextEncoder):
     def decode_pre(
         self,
         conversation_list: Optional[list[list[ConversationItem]]] = None,
+        mtp_hidden_states: Optional[torch.Tensor] = None,
+        mtp_detach_lm_head: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
         packed = super().decode_pre(conversation_list)
-        if not conversation_list:
+        if not conversation_list or mtp_hidden_states is None:
             return packed
-        anchor = get_training_meta_anchor(conversation_list)
-        mtp_hidden = anchor.pop(QWEN4_MTP_HIDDEN, None)
-        detach_lm_head = bool(anchor.pop(QWEN4_MTP_DETACH_LM_HEAD, False))
-        if mtp_hidden is not None:
-            if mtp_hidden.dim() == 3:
-                mtp_hidden = mtp_hidden.squeeze(0)
-            ps = get_parallel_state()
-            sp_sharded = ps.sp_size > 1 and ps.skip_sp_gather_between_modules
-            mtp_labels = _build_mtp_shift_labels(conversation_list, ps if sp_sharded else None).to(
-                device=mtp_hidden.device, non_blocking=True
+        mtp_hidden = mtp_hidden_states.squeeze(0) if mtp_hidden_states.dim() == 3 else mtp_hidden_states
+        ps = get_parallel_state()
+        sp_sharded = ps.sp_size > 1 and ps.skip_sp_gather_between_modules
+        mtp_labels = _build_mtp_shift_labels(conversation_list, ps if sp_sharded else None).to(
+            device=mtp_hidden.device, non_blocking=True
+        )
+        if mtp_labels.numel() != mtp_hidden.shape[0]:
+            raise RuntimeError(
+                f"Qwen4 MTP hidden rows ({mtp_hidden.shape[0]}) != mtp_labels length ({mtp_labels.numel()})."
             )
-            if mtp_labels.numel() != mtp_hidden.shape[0]:
-                raise RuntimeError(
-                    f"Qwen4 MTP hidden rows ({mtp_hidden.shape[0]}) != mtp_labels length ({mtp_labels.numel()})."
-                )
-            packed["mtp_hidden_states"] = mtp_hidden
-            packed["mtp_labels"] = mtp_labels
-            packed["mtp_detach_lm_head"] = detach_lm_head
+        packed["mtp_hidden_states"] = mtp_hidden
+        packed["mtp_labels"] = mtp_labels
+        packed["mtp_detach_lm_head"] = bool(mtp_detach_lm_head)
         return packed
 
     def decode(
@@ -297,6 +293,8 @@ class Qwen4TextEncoder(TextEncoder):
         **outputs: Any,
     ) -> Dict[str, Any]:
         forwarded = super().decode_post(**outputs)
+        forwarded["mtp_hidden_states"] = None
+        forwarded["mtp_detach_lm_head"] = False
         if mtp_loss is None:
             return forwarded
         ce_loss = forwarded.get("_loss")
@@ -329,7 +327,7 @@ class Qwen4TextEncoder(TextEncoder):
         for part in conversation_list:
             part.meta.pop("labels", None)
             if part.type == "text" and isinstance(part.value, torch.Tensor):
-                part.meta[QWEN4_INPUT_IDS] = part.value.detach().clone()
+                part.meta[_QWEN4_INPUT_IDS] = part.value.detach().clone()
         if self._chat_template is not None:
             input_ids = self._chat_template.pack_input_ids(conversation_list)
         else:
@@ -338,7 +336,11 @@ class Qwen4TextEncoder(TextEncoder):
         input_ids = input_ids.to(self.device)
         inputs_embeds = self.encode(input_ids)["inputs_embeds"]
         scatter_text_encoder_embeds([conversation_list], unflatten(inputs_embeds, batch_shape))
-        return {"conversation_list": conversation_list}
+        return {
+            "conversation_list": conversation_list,
+            "phase": "prefill",
+            "text_done": False,
+        }
 
     def generate(
         self,
@@ -355,7 +357,6 @@ class Qwen4TextEncoder(TextEncoder):
         if tail.type != "output":
             raise ValueError(f"Invalid conversation tail type: {tail.type}")
 
-        outputs: Dict[str, Any] = {"conversation_list": conversation_list}
         hidden_states = tail.value
         if hidden_states.dim() == 2:
             hidden_states = hidden_states.unsqueeze(0)
@@ -365,21 +366,22 @@ class Qwen4TextEncoder(TextEncoder):
 
         inputs_embeds = self._embed_tokens_3d([output_token_id])
 
-        state = get_infer_state(conversation_list)
-        state["phase"] = "ar"
-        state["pending_token_ids"] = [output_token_id]
-        state["ar_input_embeds"] = inputs_embeds
-
         tail.value = inputs_embeds.squeeze(0)
-        tail.meta[QWEN4_INPUT_IDS] = torch.tensor([output_token_id], dtype=torch.long)
+        tail.meta[_QWEN4_INPUT_IDS] = torch.tensor([output_token_id], dtype=torch.long)
         maybe_merge_outputs(conversation_list)
 
+        outputs: Dict[str, Any] = {
+            "conversation_list": conversation_list,
+            "phase": "ar",
+            "pending_token_ids": [output_token_id],
+            "ar_input_embeds": inputs_embeds,
+        }
         raw_max_new = (generation_kwargs or {}).get("max_new_tokens")
         max_new_tokens = int(raw_max_new) if raw_max_new is not None else None
         if self._is_stop_token(output_token_id) or (
             max_new_tokens is not None and len(self._text_token_cache) >= max_new_tokens
         ):
-            state["text_done"] = True
+            outputs["text_done"] = True
             outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
             outputs["generated"] = self._flush_text_generated(conversation_list)
         return outputs
@@ -402,13 +404,22 @@ class Qwen4TextEncoder(TextEncoder):
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
         generation_kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        phase: str = "prefill",
+        text_done: bool = False,
+        target_hidden: Optional[torch.Tensor] = None,
+        pre_mixer_hidden: Optional[torch.Tensor] = None,
+        prompt_input_embeds: Optional[torch.Tensor] = None,
+        prompt_position_ids: Optional[torch.Tensor] = None,
+        verify_position_ids: Optional[torch.Tensor] = None,
+        draft_token_id: Optional[int] = None,
+        draft_probs: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Verify target tokens (1 after prefill, 2 during MTP verify) and prepare MTP inputs."""
         del kwargs
-        state = get_infer_state(conversation_list)
         outputs: Dict[str, Any] = {"conversation_list": conversation_list}
-        if state.get("text_done"):
+        if text_done:
             return outputs
 
         sampling = self._extract_sampling_kwargs(generation_kwargs, 1.0, 1.0, {})
@@ -419,7 +430,7 @@ class Qwen4TextEncoder(TextEncoder):
         max_new_tokens = int(raw_max_new) if raw_max_new is not None else None
 
         def _finish() -> Dict[str, Any]:
-            state["text_done"] = True
+            outputs["text_done"] = True
             outputs[FSM_SIGNAL_KEY] = SIGNAL_TEXT_DONE
             outputs["generated"] = self._flush_text_generated(conversation_list)
             return outputs
@@ -430,10 +441,9 @@ class Qwen4TextEncoder(TextEncoder):
         if _budget_exhausted():
             return _finish()
 
-        target_hidden: torch.Tensor = state["target_hidden"].to(self.device)
-        pre_mixer: torch.Tensor = state["pre_mixer_hidden"]
+        target_hidden = target_hidden.to(self.device)
 
-        if state["phase"] == "prefill":
+        if phase == "prefill":
             # Prefill produced H[0..P-1]; sample first token t_0 from H[P-1].
             t0 = self._sample_token(target_hidden[:, -1:, :], **sampling)
             self._text_token_cache.append(t0)
@@ -441,24 +451,26 @@ class Qwen4TextEncoder(TextEncoder):
                 return _finish()
 
             t0_embed = self._embed_tokens_3d([t0])  # [1, 1, H]
-            prompt_embeds: torch.Tensor = state["prompt_input_embeds"]  # [1, P, H]
             # MTP prefill pairs pre_mixer[0..P-1] with [prompt_embeds[1..P-1], embed(t0)].
-            if prompt_embeds.shape[1] > 1:
-                mtp_embeds = torch.cat([prompt_embeds[:, 1:, :].to(t0_embed.device), t0_embed], dim=1)
+            if prompt_input_embeds.shape[1] > 1:
+                mtp_embeds = torch.cat([prompt_input_embeds[:, 1:, :].to(t0_embed.device), t0_embed], dim=1)
             else:
                 mtp_embeds = t0_embed
 
-            state["phase"] = "mtp_verify"
-            state["rollback_tokens"] = 0
-            state["last_emitted_token_id"] = t0
-            state["last_emitted_embed"] = t0_embed
-            state["mtp_pre_mixer_hidden"] = pre_mixer
-            state["mtp_input_embeds"] = mtp_embeds
-            state["mtp_position_ids"] = state["prompt_position_ids"]
+            outputs.update(
+                phase="mtp_verify",
+                rollback_tokens=0,
+                accepted_draft=False,
+                last_emitted_token_id=t0,
+                last_emitted_embed=t0_embed,
+                mtp_pre_mixer_hidden=pre_mixer_hidden,
+                mtp_input_embeds=mtp_embeds,
+                mtp_position_ids=prompt_position_ids,
+            )
             return outputs
 
         # Speculative 2-token verification: target_hidden has [1, 2, H] corresponding to [t_cur, d_cur].
-        draft_id = int(state["draft_token_id"])
+        draft_id = int(draft_token_id)
         logits_0 = self._project(target_hidden[:, 0, :])  # [1, V], predicts token after t_cur
         logits_1 = self._project(target_hidden[:, 1, :])  # [1, V], predicts bonus token after d_cur
 
@@ -467,9 +479,8 @@ class Qwen4TextEncoder(TextEncoder):
             accepted = target_t1 == draft_id
         else:
             p_target = self._logits_to_probs(logits_0, temperature=temperature, top_p=top_p)
-            p_draft = state.get("draft_probs")
-            if p_draft is not None:
-                p_draft = p_draft.to(p_target.device)
+            if draft_probs is not None:
+                p_draft = draft_probs.to(p_target.device)
                 ratio = (p_target[0, draft_id] / p_draft[0, draft_id].clamp_min(1e-12)).clamp(max=1.0)
                 accepted = bool(torch.rand((), device=p_target.device).item() < ratio.item())
                 if not accepted:
@@ -485,11 +496,9 @@ class Qwen4TextEncoder(TextEncoder):
                 target_t1 = int(torch.multinomial(p_target, num_samples=1).item())
                 accepted = target_t1 == draft_id
 
-        pos_ids: torch.Tensor = state["verify_position_ids"]  # [3, 1, 2]
-
         if accepted:
-            state["accepted_draft"] = True
-            state["rollback_tokens"] = 0
+            outputs["accepted_draft"] = True
+            outputs["rollback_tokens"] = 0
             self._text_token_cache.append(draft_id)
             if self._is_stop_token(draft_id) or _budget_exhausted():
                 return _finish()
@@ -505,38 +514,46 @@ class Qwen4TextEncoder(TextEncoder):
                 return _finish()
 
             pair_embeds = self._embed_tokens_3d([draft_id, t_bonus])  # [1, 2, H]
-            state["last_emitted_token_id"] = t_bonus
-            state["last_emitted_embed"] = pair_embeds[:, 1:2, :]
-            state["mtp_pre_mixer_hidden"] = pre_mixer  # [1, 2, hc * H]
-            state["mtp_input_embeds"] = pair_embeds  # [1, 2, H]
-            state["mtp_position_ids"] = pos_ids  # [3, 1, 2]
+            outputs.update(
+                last_emitted_token_id=t_bonus,
+                last_emitted_embed=pair_embeds[:, 1:2, :],
+                mtp_pre_mixer_hidden=pre_mixer_hidden,  # [1, 2, hc * H]
+                mtp_input_embeds=pair_embeds,  # [1, 2, H]
+                mtp_position_ids=verify_position_ids,  # [3, 1, 2]
+            )
             return outputs
 
         # Draft rejected: rollback 1 token in PLE & LLM, emit target_t1, advance MTP by 1.
-        state["accepted_draft"] = False
-        state["rollback_tokens"] = 1
+        outputs["accepted_draft"] = False
+        outputs["rollback_tokens"] = 1
         self._text_token_cache.append(target_t1)
         if self._is_stop_token(target_t1) or _budget_exhausted():
             return _finish()
 
         t1_embed = self._embed_tokens_3d([target_t1])  # [1, 1, H]
-        state["last_emitted_token_id"] = target_t1
-        state["last_emitted_embed"] = t1_embed
-        state["mtp_pre_mixer_hidden"] = pre_mixer[:, :1, :]  # [1, 1, hc * H]
-        state["mtp_input_embeds"] = t1_embed  # [1, 1, H]
-        state["mtp_position_ids"] = pos_ids[:, :, :1]  # [3, 1, 1]
+        outputs.update(
+            last_emitted_token_id=target_t1,
+            last_emitted_embed=t1_embed,
+            mtp_pre_mixer_hidden=pre_mixer_hidden[:, :1, :],  # [1, 1, hc * H]
+            mtp_input_embeds=t1_embed,  # [1, 1, H]
+            mtp_position_ids=verify_position_ids[:, :, :1],  # [3, 1, 1]
+        )
         return outputs
 
     def draft_token(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
         generation_kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        text_done: bool = False,
+        mtp_draft_hidden: Optional[torch.Tensor] = None,
+        last_emitted_token_id: Optional[int] = None,
+        last_emitted_embed: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Sample draft token from MTP hidden state and queue ``[last_emitted, draft]`` for next verify step."""
         del kwargs
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
+        if text_done:
             return {"conversation_list": conversation_list}
 
         sampling = self._extract_sampling_kwargs(generation_kwargs, 1.0, 1.0, {})
@@ -544,31 +561,34 @@ class Qwen4TextEncoder(TextEncoder):
         temperature = float(sampling.get("temperature", 1.0))
         top_p = float(sampling.get("top_p", 1.0))
 
-        mtp_hidden: torch.Tensor = state["mtp_draft_hidden"].to(self.device)
+        mtp_hidden = mtp_draft_hidden.to(self.device)
         logits = self._project(mtp_hidden[:, -1, :])  # [1, V]
         if not do_sample:
             draft_id = int(logits.argmax(dim=-1).item())
-            state["draft_probs"] = None
+            draft_probs = None
         else:
             probs = self._logits_to_probs(logits, temperature=temperature, top_p=top_p)
             draft_id = int(torch.multinomial(probs, num_samples=1).item())
-            state["draft_probs"] = probs
+            draft_probs = probs
 
         draft_embed = self._embed_tokens_3d([draft_id])  # [1, 1, H]
-        last_id = int(state["last_emitted_token_id"])
-        last_embed: torch.Tensor = state["last_emitted_embed"].to(draft_embed.device)
-
-        state["draft_token_id"] = draft_id
-        state["pending_token_ids"] = [last_id, draft_id]
-        state["verify_input_embeds"] = torch.cat([last_embed, draft_embed], dim=1)  # [1, 2, H]
+        last_id = int(last_emitted_token_id)
+        last_embed = last_emitted_embed.to(draft_embed.device)
+        verify_embeds = torch.cat([last_embed, draft_embed], dim=1)  # [1, 2, H]
 
         # Keep conversation tail updated so SeedOmni's FSM trace stays clean.
         tail = conversation_list[-1]
         if tail.type == "output":
-            tail.value = state["verify_input_embeds"]
-            tail.meta[QWEN4_INPUT_IDS] = torch.tensor([last_id, draft_id], dtype=torch.long)
+            tail.value = verify_embeds
+            tail.meta[_QWEN4_INPUT_IDS] = torch.tensor([last_id, draft_id], dtype=torch.long)
             maybe_merge_outputs(conversation_list)
-        return {"conversation_list": conversation_list}
+        return {
+            "conversation_list": conversation_list,
+            "draft_token_id": draft_id,
+            "draft_probs": draft_probs,
+            "pending_token_ids": [last_id, draft_id],
+            "verify_input_embeds": verify_embeds,
+        }
 
 
-__all__ = ["Qwen4TextEncoder", "SIGNAL_TEXT_DONE", "_build_mtp_shift_labels"]
+__all__ = ["Qwen4TextEncoder", "SIGNAL_TEXT_DONE", "_QWEN4_INPUT_IDS", "_build_mtp_shift_labels"]

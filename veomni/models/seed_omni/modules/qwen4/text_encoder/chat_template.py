@@ -24,7 +24,7 @@ import torch
 from ......data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from ...text_encoder.chat_template import TextEncoderChatTemplate
-from ..carrier import OMNI_GRID
+from ..vision.processing import _OMNI_GRID
 
 
 def _frame_timestamps(item: ConversationItem, num_patches: int, temporal_patch_size: int) -> list[float]:
@@ -104,7 +104,7 @@ class Qwen4ChatTemplate(TextEncoderChatTemplate):
 
     def _video_segments(self, item: ConversationItem, role: str) -> list[ConversationItem]:
         markers = self.chat_markers
-        grid = (item.meta or {}).get(OMNI_GRID) or (item.meta or {}).get("grid_thw")
+        grid = (item.meta or {}).get(_OMNI_GRID) or (item.meta or {}).get("grid_thw")
         value = item.value
         num_frames = None
         h = w = 0
@@ -123,7 +123,7 @@ class Qwen4ChatTemplate(TextEncoderChatTemplate):
         timestamps = _frame_timestamps(item, num_frames, self.temporal_patch_size)
         per_frame = value.size(0) // num_frames
         meta = dict(item.meta or {})
-        meta[OMNI_GRID] = [1, h, w]
+        meta[_OMNI_GRID] = [1, h, w]
         if _OMNI_TOKEN_LEN in meta:
             meta[_OMNI_TOKEN_LEN] = int(meta[_OMNI_TOKEN_LEN]) // num_frames
         out: list[ConversationItem] = []

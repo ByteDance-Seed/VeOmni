@@ -44,14 +44,6 @@ from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, 
 from ....utils.conversation import ConversationItem
 from ...base.sp_shard import sp_valid_in_window
 from ...module_modeling_base import PretrainedOmniModule
-from ..carrier import (
-    QWEN4_MTP_CTX,
-    QWEN4_MTP_DETACH_LM_HEAD,
-    QWEN4_MTP_HIDDEN,
-    QWEN4_PRE_MIXER_HIDDEN,
-    get_infer_state,
-    get_training_meta_anchor,
-)
 from .configuration import Qwen4MTPConfig
 
 
@@ -115,31 +107,31 @@ class InferenceMixin:
     def generate(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
+        *,
+        mtp_pre_mixer_hidden: Optional[torch.Tensor] = None,
+        mtp_input_embeds: Optional[torch.Tensor] = None,
+        mtp_position_ids: Optional[torch.Tensor] = None,
+        text_done: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        if not conversation_list:
-            return {"conversation_list": conversation_list}
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
+        if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
 
         if self._past_key_values is None:
             self._past_key_values = DynamicCache(config=self.config.text_config)
 
-        pre_mixer = state["mtp_pre_mixer_hidden"]
-        mtp_embeds = state["mtp_input_embeds"]
-        pos_ids = state["mtp_position_ids"]
-
         out = self.forward(
-            pre_mixer_hidden_states=pre_mixer,
-            next_token_embeds=mtp_embeds,
-            position_ids=pos_ids,
+            pre_mixer_hidden_states=mtp_pre_mixer_hidden,
+            next_token_embeds=mtp_input_embeds,
+            position_ids=mtp_position_ids,
             past_key_values=self._past_key_values,
             use_cache=True,
         )
-        state["mtp_draft_hidden"] = out["mtp_hidden_states"][:, -1:, :]
-        return {"conversation_list": conversation_list}
+        return {
+            "conversation_list": conversation_list,
+            "mtp_draft_hidden": out["mtp_hidden_states"][:, -1:, :],
+        }
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -155,16 +147,15 @@ class TrainingMixin(TrainingModuleMixin):
     def forward_pre(
         self,
         conversation_list: Optional[List[List[ConversationItem]]] = None,
+        pre_mixer_hidden_states: Optional[torch.Tensor] = None,
+        mtp_ctx: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
         self._conversation_carrier = conversation_list
-        anchor = get_training_meta_anchor(conversation_list)
-        pre_mixer = anchor.pop(QWEN4_PRE_MIXER_HIDDEN, None)
-        mtp_ctx = anchor.pop(QWEN4_MTP_CTX, None)
-        if pre_mixer is None or mtp_ctx is None:
+        if pre_mixer_hidden_states is None or mtp_ctx is None:
             raise RuntimeError(
-                "qwen4_mtp.forward_pre requires QWEN4_PRE_MIXER_HIDDEN and QWEN4_MTP_CTX from qwen4_llm. "
+                "qwen4_mtp.forward_pre requires pre_mixer_hidden_states and mtp_ctx from qwen4_llm. "
                 "Ensure qwen4_llm has return_pre_mixer_hidden_states=True in the training graph."
             )
 
@@ -183,7 +174,7 @@ class TrainingMixin(TrainingModuleMixin):
         )
 
         return {
-            "pre_mixer_hidden_states": pre_mixer,
+            "pre_mixer_hidden_states": pre_mixer_hidden_states,
             "next_token_embeds": next_embeds,
             "position_ids": mtp_ctx["position_ids"],
             "cu_seq_lens_q": mtp_ctx["cu_seq_lens_q"],
@@ -215,10 +206,13 @@ class TrainingMixin(TrainingModuleMixin):
             valid_rows = sp_valid_in_window(total_len, ps.sp_rank, ps.sp_size)
             flat_mtp = flat_mtp[:valid_rows]
 
-        anchor = get_training_meta_anchor(conversation)
-        anchor[QWEN4_MTP_HIDDEN] = flat_mtp
-        anchor[QWEN4_MTP_DETACH_LM_HEAD] = bool(self.config.detach_backbone)
-        return {"conversation_list": conversation}
+        return {
+            "conversation_list": conversation,
+            "pre_mixer_hidden_states": None,
+            "mtp_ctx": None,
+            "mtp_hidden_states": flat_mtp,
+            "mtp_detach_lm_head": bool(self.config.detach_backbone),
+        }
 
 
 class Qwen4MTP(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):

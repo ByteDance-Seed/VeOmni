@@ -39,12 +39,7 @@ from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, 
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len
 from ...module_modeling_base import PretrainedOmniModule
-from ..carrier import (
-    QWEN4_INPUT_IDS,
-    QWEN4_PLE_EMBEDS,
-    get_infer_state,
-    get_training_meta_anchor,
-)
+from ..text_encoder.modeling import _QWEN4_INPUT_IDS
 from .configuration import Qwen4PLEConfig
 from .parallel_plan import create_qwen4_ple_checkpoint_tensor_converter, get_ple_parallel_plan
 
@@ -62,7 +57,7 @@ def _extract_sample_token_ids(
         if part.is_dummy:
             continue
         if part.type == "text":
-            raw = part.meta.get(QWEN4_INPUT_IDS)
+            raw = part.meta.get(_QWEN4_INPUT_IDS)
             if (
                 raw is None
                 and isinstance(part.value, torch.Tensor)
@@ -76,7 +71,7 @@ def _extract_sample_token_ids(
                 raw = part.value
             if raw is None:
                 raise ValueError(
-                    f"qwen4_ple: text ConversationItem carries neither meta[{QWEN4_INPUT_IDS!r}] nor integer value."
+                    f"qwen4_ple: text ConversationItem carries neither meta[{_QWEN4_INPUT_IDS!r}] nor integer value."
                 )
             ids.extend(raw.reshape(-1).tolist())
         elif part.type == "image":
@@ -141,13 +136,13 @@ class InferenceMixin:
     def generate(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
+        *,
+        pending_token_ids: Optional[List[int]] = None,
+        text_done: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        if not conversation_list:
-            return {"conversation_list": conversation_list}
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
+        if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
 
         out_dtype = _infer_carrier_embed_dtype([conversation_list], fallback=self.dtype)
@@ -159,24 +154,26 @@ class InferenceMixin:
                 eos_token_id=self._eos_id(),
             )
         else:
-            new_tokens = [int(t) for t in state.get("pending_token_ids", [])]
+            new_tokens = [int(t) for t in (pending_token_ids or [])]
 
-        state["ple_embeddings_by_layer"] = self._lookup_streaming(new_tokens, output_dtype=out_dtype)
-        return {"conversation_list": conversation_list}
+        return {
+            "conversation_list": conversation_list,
+            "ple_embeddings_by_layer": self._lookup_streaming(new_tokens, output_dtype=out_dtype),
+        }
 
     def rollback(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
+        *,
+        rollback_tokens: int = 0,
+        text_done: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """Pop ``state['rollback_tokens']`` rejected speculative tokens from n-gram history."""
+        """Pop ``rollback_tokens`` rejected speculative tokens from n-gram history."""
         del kwargs
-        if not conversation_list:
+        if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
-            return {"conversation_list": conversation_list}
-        n = int(state.get("rollback_tokens", 0))
+        n = int(rollback_tokens)
         if n > 0:
             if n > len(self._token_history):
                 raise RuntimeError(
@@ -256,9 +253,10 @@ class TrainingMixin(TrainingModuleMixin):
         conversation = self._conversation_carrier
         self._conversation_carrier = None
         self._sp_own_len = None
-        anchor = get_training_meta_anchor(conversation)
-        anchor[QWEN4_PLE_EMBEDS] = ple_embeddings_by_layer
-        return {"conversation_list": conversation}
+        return {
+            "conversation_list": conversation,
+            "ple_embeddings_by_layer": ple_embeddings_by_layer,
+        }
 
 
 class Qwen4PLEModule(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, PretrainedOmniModule):

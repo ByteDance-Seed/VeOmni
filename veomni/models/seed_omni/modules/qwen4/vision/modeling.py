@@ -29,9 +29,9 @@ from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
-from ..carrier import OMNI_GRID
 from .configuration import Qwen4VisionEncoderConfig
 from .processing import (
+    _OMNI_GRID,
     Qwen4VisionImageProcessor,
     Qwen4VisionPreprocessor,
     Qwen4VisionVideoProcessor,
@@ -46,11 +46,11 @@ class _VisualOutputSlot(NamedTuple):
 
 def pixels_and_grid_from_items(items: list[ConversationItem]) -> Tuple[torch.Tensor, list[list[int]]]:
     pixel_values = torch.cat([it.value for it in items], dim=0)
-    grids = [it.meta.get(OMNI_GRID) for it in items]
+    grids = [it.meta.get(_OMNI_GRID) for it in items]
     missing = [i for i, grid in enumerate(grids) if grid is None]
     if missing:
         raise ValueError(
-            f"pixels_and_grid_from_items: item(s) {missing} carry no {OMNI_GRID!r}; the vision CPU "
+            f"pixels_and_grid_from_items: item(s) {missing} carry no {_OMNI_GRID!r}; the vision CPU "
             "preprocessor did not run before this forward."
         )
     return pixel_values, grids
@@ -189,7 +189,7 @@ class TrainingMixin(TrainingModuleMixin):
     dtype: torch.dtype
 
     def _merged_tokens_per_item(self, item: ConversationItem) -> int:
-        grid = (item.meta or {}).get(OMNI_GRID) or (item.meta or {}).get("grid_thw")
+        grid = (item.meta or {}).get(_OMNI_GRID) or (item.meta or {}).get("grid_thw")
         if grid is None:
             return 0
         values = grid.tolist() if isinstance(grid, torch.Tensor) else list(grid)

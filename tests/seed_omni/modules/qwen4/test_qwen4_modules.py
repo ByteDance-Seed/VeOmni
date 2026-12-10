@@ -33,22 +33,13 @@ from tests.models.compare import eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.seed_omni.graphs.generation_graph import GenerationGraph
 from veomni.models.seed_omni.graphs.training_graph import TrainingGraph
-from veomni.models.seed_omni.modules.qwen4.carrier import (
-    OMNI_GRID,
-    QWEN4_INPUT_IDS,
-    QWEN4_MTP_DETACH_LM_HEAD,
-    QWEN4_MTP_HIDDEN,
-    QWEN4_PLE_EMBEDS,
-    get_infer_state,
-    get_training_meta_anchor,
-)
 from veomni.models.seed_omni.modules.qwen4.llm import Qwen4LLM, Qwen4LLMConfig
 from veomni.models.seed_omni.modules.qwen4.mtp import Qwen4MTP, Qwen4MTPConfig
 from veomni.models.seed_omni.modules.qwen4.ple import Qwen4PLEConfig, Qwen4PLEModule
 from veomni.models.seed_omni.modules.qwen4.text_encoder import Qwen4TextEncoder, Qwen4TextEncoderConfig
-from veomni.models.seed_omni.modules.qwen4.text_encoder.modeling import _build_mtp_shift_labels
+from veomni.models.seed_omni.modules.qwen4.text_encoder.modeling import _QWEN4_INPUT_IDS, _build_mtp_shift_labels
 from veomni.models.seed_omni.modules.qwen4.vision import Qwen4VisionEncoder, Qwen4VisionEncoderConfig
-from veomni.models.seed_omni.modules.qwen4.vision.processing import Qwen4VisionPreprocessor
+from veomni.models.seed_omni.modules.qwen4.vision.processing import _OMNI_GRID, Qwen4VisionPreprocessor
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp
 from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextModel
@@ -238,7 +229,7 @@ def run_training_graph(
     for node in graph.iter_nodes():
         mod = modules[node.module]
         method = node.method
-        inputs: Dict[str, Any] = {"conversation_list": batch["conversation_list"]}
+        inputs: Dict[str, Any] = dict(batch)
         pre_fn = getattr(mod, "pre_forward", None)
         if pre_fn is not None:
             inputs = pre_fn(method=method, **inputs)
@@ -248,15 +239,14 @@ def run_training_graph(
         if post_fn is not None:
             out = post_fn(method=method, **(out if isinstance(out, dict) else {}))
         if isinstance(out, dict):
-            loss = out.get("_loss")
+            loss = out.pop("_loss", None)
             if isinstance(loss, dict):
                 for loss_name, val in loss.items():
                     if val is not None:
                         losses[f"{node.name}.{loss_name}"] = val
             elif loss is not None:
                 losses[node.name] = loss
-            if "conversation_list" in out:
-                batch["conversation_list"] = out["conversation_list"]
+            batch.update(out)
     return {"state": batch, "losses": losses}
 
 
@@ -275,7 +265,7 @@ def run_prefill_logits(
         if isinstance(out, dict):
             ctx.update(out)
         if node.module == QWEN4_LLM:
-            h = get_infer_state(ctx["conversation_list"])["target_hidden"]
+            h = ctx["target_hidden"]
             return modules[QWEN4_TEXT_ENCODER]._project(h)
     raise AssertionError("qwen4_llm did not execute in prompt_encode")
 
@@ -309,7 +299,7 @@ def test_qwen4_vision_encoder_parity_dummy_and_generate_calls_forward(monkeypatc
     pv = torch.randn(16, cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size)
 
     train_item = ConversationItem(
-        type="image", value=pv.clone(), role="user", meta={OMNI_GRID: grid, _OMNI_TOKEN_LEN: 4}
+        type="image", value=pv.clone(), role="user", meta={_OMNI_GRID: grid, _OMNI_TOKEN_LEN: 4}
     )
     fwd_out = enc.forward(**enc.forward_pre(conversation_list=[[train_item]]))
     enc.forward_post(**fwd_out)
@@ -327,7 +317,7 @@ def test_qwen4_vision_encoder_parity_dummy_and_generate_calls_forward(monkeypatc
 
     monkeypatch.setattr(enc, "forward", _spy_forward)
     infer_item = ConversationItem(
-        type="image", value=pv.clone(), role="user", meta={OMNI_GRID: grid, _OMNI_TOKEN_LEN: 4}
+        type="image", value=pv.clone(), role="user", meta={_OMNI_GRID: grid, _OMNI_TOKEN_LEN: 4}
     )
     enc.generate(conversation_list=[infer_item])
     assert forward_calls == 1
@@ -370,9 +360,9 @@ def test_qwen4_text_encoder_preserves_input_ids_and_computes_mtp_loss():
     ]
 
     enc.encode_post(**enc.encode(**enc.encode_pre(conversation_list=conv)))
-    assert torch.equal(conv[0][0].meta[QWEN4_INPUT_IDS], s1_t1)
-    assert torch.equal(conv[0][2].meta[QWEN4_INPUT_IDS], s1_t2)
-    assert torch.equal(conv[1][0].meta[QWEN4_INPUT_IDS], s2_t1)
+    assert torch.equal(conv[0][0].meta[_QWEN4_INPUT_IDS], s1_t1)
+    assert torch.equal(conv[0][2].meta[_QWEN4_INPUT_IDS], s1_t2)
+    assert torch.equal(conv[1][0].meta[_QWEN4_INPUT_IDS], s2_t1)
 
     expected_mtp_labels = torch.tensor(
         [IGNORE_INDEX] * 4 + [5, 6, 7, 8, 9, IGNORE_INDEX, IGNORE_INDEX, 12, 13, 14, IGNORE_INDEX, IGNORE_INDEX],
@@ -381,10 +371,9 @@ def test_qwen4_text_encoder_preserves_input_ids_and_computes_mtp_loss():
     assert torch.equal(_build_mtp_shift_labels(conv), expected_mtp_labels)
 
     mtp_hidden = torch.randn(16, 32, requires_grad=True)
-    anchor = get_training_meta_anchor(conv)
-    anchor[QWEN4_MTP_HIDDEN] = mtp_hidden
-    anchor[QWEN4_MTP_DETACH_LM_HEAD] = True
-    post = enc.decode_post(**enc.decode(**enc.decode_pre(conversation_list=conv)))
+    post = enc.decode_post(
+        **enc.decode(**enc.decode_pre(conversation_list=conv, mtp_hidden_states=mtp_hidden, mtp_detach_lm_head=True))
+    )
 
     assert "ce_loss" in post["_loss"] and "mtp_loss" in post["_loss"]
     valid_mask = expected_mtp_labels != IGNORE_INDEX
@@ -410,17 +399,17 @@ def test_qwen4_ple_packed_isolation_streaming_rollback_and_generate_calls_forwar
     # 1. Packed multi-sample boundary isolation
     s1 = torch.tensor([5, 6, 7, 8, 9], dtype=torch.long)
     s2 = torch.tensor([10, 11, 12, 13], dtype=torch.long)
-    conv1 = [[ConversationItem(type="text", value=torch.zeros(5, 64), role="user", meta={QWEN4_INPUT_IDS: s1})]]
+    conv1 = [[ConversationItem(type="text", value=torch.zeros(5, 64), role="user", meta={_QWEN4_INPUT_IDS: s1})]]
     out1 = ple.forward(**ple.forward_pre(conversation_list=conv1))["ple_embeddings_by_layer"][1]
-    conv2 = [[ConversationItem(type="text", value=torch.zeros(4, 64), role="user", meta={QWEN4_INPUT_IDS: s2})]]
+    conv2 = [[ConversationItem(type="text", value=torch.zeros(4, 64), role="user", meta={_QWEN4_INPUT_IDS: s2})]]
     out2 = ple.forward(**ple.forward_pre(conversation_list=conv2))["ple_embeddings_by_layer"][1]
 
     conv_packed = [
-        [ConversationItem(type="text", value=torch.zeros(5, 64), role="user", meta={QWEN4_INPUT_IDS: s1})],
-        [ConversationItem(type="text", value=torch.zeros(4, 64), role="user", meta={QWEN4_INPUT_IDS: s2})],
+        [ConversationItem(type="text", value=torch.zeros(5, 64), role="user", meta={_QWEN4_INPUT_IDS: s1})],
+        [ConversationItem(type="text", value=torch.zeros(4, 64), role="user", meta={_QWEN4_INPUT_IDS: s2})],
     ]
-    ple.forward_post(**ple.forward(**ple.forward_pre(conversation_list=conv_packed)))
-    packed_out = get_training_meta_anchor(conv_packed)[QWEN4_PLE_EMBEDS][1]
+    post_out = ple.forward_post(**ple.forward(**ple.forward_pre(conversation_list=conv_packed)))
+    packed_out = post_out["ple_embeddings_by_layer"][1]
     assert torch.equal(packed_out[:, :5, :], out1)
     assert torch.equal(packed_out[:, 5:, :], out2)
 
@@ -440,29 +429,29 @@ def test_qwen4_ple_packed_isolation_streaming_rollback_and_generate_calls_forwar
     ple.reset_global_inference_state()
     conv = [
         ConversationItem(
-            type="text", value=torch.zeros(2, 64), role="user", meta={QWEN4_INPUT_IDS: torch.tensor([3, 4])}
+            type="text", value=torch.zeros(2, 64), role="user", meta={_QWEN4_INPUT_IDS: torch.tensor([3, 4])}
         ),
         ConversationItem(type="image", value=torch.zeros(2, 64), role="user", meta={_OMNI_TOKEN_LEN: 2}),
         ConversationItem(
-            type="text", value=torch.zeros(1, 64), role="user", meta={QWEN4_INPUT_IDS: torch.tensor([5])}
+            type="text", value=torch.zeros(1, 64), role="user", meta={_QWEN4_INPUT_IDS: torch.tensor([5])}
         ),
     ]
-    ple.generate(conversation_list=conv)
-    state = get_infer_state(conv)
-    assert torch.equal(state["ple_embeddings_by_layer"][1], full_ref[:, :5, :])
+    ctx: Dict[str, Any] = {"conversation_list": conv}
+    ctx.update(ple.generate(**ctx))
+    assert torch.equal(ctx["ple_embeddings_by_layer"][1], full_ref[:, :5, :])
 
-    state["pending_token_ids"] = [6, 99]
-    ple.generate(conversation_list=conv)
-    assert torch.equal(state["ple_embeddings_by_layer"][1][:, :1, :], full_ref[:, 5:6, :])
+    ctx["pending_token_ids"] = [6, 99]
+    ctx.update(ple.generate(**ctx))
+    assert torch.equal(ctx["ple_embeddings_by_layer"][1][:, :1, :], full_ref[:, 5:6, :])
 
-    state["rollback_tokens"] = 1
-    ple.rollback(conversation_list=conv)
+    ctx["rollback_tokens"] = 1
+    ctx.update(ple.rollback(**ctx))
     assert ple._token_history == [3, 4, 91, 91, 5, 6]
 
-    state["rollback_tokens"] = 0
-    state["pending_token_ids"] = [7, 8]
-    ple.generate(conversation_list=conv)
-    assert torch.equal(state["ple_embeddings_by_layer"][1], full_ref[:, 6:8, :])
+    ctx["rollback_tokens"] = 0
+    ctx["pending_token_ids"] = [7, 8]
+    ctx.update(ple.generate(**ctx))
+    assert torch.equal(ctx["ple_embeddings_by_layer"][1], full_ref[:, 6:8, :])
     assert forward_calls == 3
 
 
@@ -497,19 +486,23 @@ def test_qwen4_llm_and_mtp_generate_calls_forward_and_ar_vs_mtp_parity(monkeypat
     # Run 1: Standard AR
     for m in (text_encoder, ple, llm):
         m.reset_global_inference_state()
-    conv_ar = [ConversationItem(type="text", value=prompt_ids.clone(), role="user")]
+    ctx_ar: Dict[str, Any] = {
+        "conversation_list": [ConversationItem(type="text", value=prompt_ids.clone(), role="user")],
+        "generation_kwargs": gen_kwargs,
+    }
     ar_tokens: list[int] = []
     with torch.no_grad():
-        text_encoder.generate(conversation_list=conv_ar, generation_kwargs=gen_kwargs)
-        ple.generate(conversation_list=conv_ar)
-        llm.generate(conversation_list=conv_ar)
+        ctx_ar.update(text_encoder.generate(**ctx_ar))
+        ctx_ar.update(ple.generate(**ctx_ar))
+        ctx_ar.update(llm.generate(**ctx_ar))
         for _ in range(8):
-            out = text_encoder.generate(conversation_list=conv_ar, generation_kwargs=gen_kwargs)
+            out = text_encoder.generate(**ctx_ar)
+            ctx_ar.update(out)
             if "generated" in out:
                 ar_tokens = list(out["generated"]["meta"]["token_ids"])
                 break
-            ple.generate(conversation_list=conv_ar)
-            llm.generate(conversation_list=conv_ar)
+            ctx_ar.update(ple.generate(**ctx_ar))
+            ctx_ar.update(llm.generate(**ctx_ar))
         if not ar_tokens:
             ar_tokens = list(text_encoder._text_token_cache)
     assert len(ar_tokens) >= 4
@@ -519,48 +512,52 @@ def test_qwen4_llm_and_mtp_generate_calls_forward_and_ar_vs_mtp_parity(monkeypat
     for force_accept_step in (None, 1):
         for m in (text_encoder, ple, llm, mtp):
             m.reset_global_inference_state()
-        conv_mtp = [ConversationItem(type="text", value=prompt_ids.clone(), role="user")]
+        ctx_mtp: Dict[str, Any] = {
+            "conversation_list": [ConversationItem(type="text", value=prompt_ids.clone(), role="user")],
+            "generation_kwargs": gen_kwargs,
+        }
         rollbacks_seen = 0
         accepts_seen = 0
         mtp_tokens: list[int] = []
         with torch.no_grad():
-            text_encoder.generate(conversation_list=conv_mtp, generation_kwargs=gen_kwargs)
-            ple.generate(conversation_list=conv_mtp)
-            llm.generate(conversation_list=conv_mtp)
-            out = text_encoder.verify_and_prepare_mtp(conversation_list=conv_mtp, generation_kwargs=gen_kwargs)
+            ctx_mtp.update(text_encoder.generate(**ctx_mtp))
+            ctx_mtp.update(ple.generate(**ctx_mtp))
+            ctx_mtp.update(llm.generate(**ctx_mtp))
+            out = text_encoder.verify_and_prepare_mtp(**ctx_mtp)
+            ctx_mtp.update(out)
             if "generated" in out:
                 mtp_tokens = list(out["generated"]["meta"]["token_ids"])
             else:
-                mtp.generate(conversation_list=conv_mtp)
-                text_encoder.draft_token(conversation_list=conv_mtp, generation_kwargs=gen_kwargs)
+                ctx_mtp.update(mtp.generate(**ctx_mtp))
+                ctx_mtp.update(text_encoder.draft_token(**ctx_mtp))
 
             step_idx = 0
             while (
                 not mtp_tokens
                 and len(text_encoder._text_token_cache) < len(ar_tokens)
-                and not get_infer_state(conv_mtp).get("text_done")
+                and not ctx_mtp.get("text_done")
             ):
                 if force_accept_step == step_idx and len(text_encoder._text_token_cache) < len(ar_tokens):
-                    st = get_infer_state(conv_mtp)
                     oracle_next = ar_tokens[len(text_encoder._text_token_cache)]
-                    st["draft_token_id"] = oracle_next
-                    last_id = int(st["last_emitted_token_id"])
-                    st["pending_token_ids"] = [last_id, oracle_next]
-                    st["verify_input_embeds"] = text_encoder._embed_tokens_3d([last_id, oracle_next])
-                ple.generate(conversation_list=conv_mtp)
-                llm.generate(conversation_list=conv_mtp)
-                out = text_encoder.verify_and_prepare_mtp(conversation_list=conv_mtp, generation_kwargs=gen_kwargs)
-                if get_infer_state(conv_mtp).get("rollback_tokens", 0) > 0:
+                    last_id = int(ctx_mtp["last_emitted_token_id"])
+                    ctx_mtp["draft_token_id"] = oracle_next
+                    ctx_mtp["pending_token_ids"] = [last_id, oracle_next]
+                    ctx_mtp["verify_input_embeds"] = text_encoder._embed_tokens_3d([last_id, oracle_next])
+                ctx_mtp.update(ple.generate(**ctx_mtp))
+                ctx_mtp.update(llm.generate(**ctx_mtp))
+                out = text_encoder.verify_and_prepare_mtp(**ctx_mtp)
+                ctx_mtp.update(out)
+                if ctx_mtp.get("rollback_tokens", 0) > 0:
                     rollbacks_seen += 1
-                elif get_infer_state(conv_mtp).get("accepted_draft"):
+                elif ctx_mtp.get("accepted_draft"):
                     accepts_seen += 1
-                ple.rollback(conversation_list=conv_mtp)
-                llm.rollback(conversation_list=conv_mtp)
+                ctx_mtp.update(ple.rollback(**ctx_mtp))
+                ctx_mtp.update(llm.rollback(**ctx_mtp))
                 if "generated" in out:
                     mtp_tokens = list(out["generated"]["meta"]["token_ids"])
                     break
-                mtp.generate(conversation_list=conv_mtp)
-                text_encoder.draft_token(conversation_list=conv_mtp, generation_kwargs=gen_kwargs)
+                ctx_mtp.update(mtp.generate(**ctx_mtp))
+                ctx_mtp.update(text_encoder.draft_token(**ctx_mtp))
                 step_idx += 1
 
         if not mtp_tokens:
@@ -597,7 +594,7 @@ def test_training_forward_matches_inference_prefill_text_and_multimodal():
         ConversationItem(
             type="text", value=torch.tensor([5, 6, 7]), role="user", meta={"labels": torch.full((3,), IGNORE_INDEX)}
         ),
-        ConversationItem(type="image", value=pv.clone(), role="user", meta={OMNI_GRID: [1, 4, 4]}),
+        ConversationItem(type="image", value=pv.clone(), role="user", meta={_OMNI_GRID: [1, 4, 4]}),
         ConversationItem(
             type="text",
             value=torch.tensor([8, 9, 10, 11]),
@@ -626,7 +623,9 @@ def test_packed_multisample_isolation_across_ple_gdn_qsa_and_mtp():
         ConversationItem(
             type="text", value=torch.tensor([5, 6, 7]), role="user", meta={"labels": torch.full((3,), IGNORE_INDEX)}
         ),
-        ConversationItem(type="image", value=torch.randn(16, 3 * 2 * 4 * 4), role="user", meta={OMNI_GRID: [1, 4, 4]}),
+        ConversationItem(
+            type="image", value=torch.randn(16, 3 * 2 * 4 * 4), role="user", meta={_OMNI_GRID: [1, 4, 4]}
+        ),
         ConversationItem(
             type="text",
             value=torch.tensor([8, 9, 10, 11, 12]),

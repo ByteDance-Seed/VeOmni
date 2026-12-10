@@ -26,9 +26,10 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoP
 from ......data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 from ....utils.conversation import _IMG_TAG_KEY, _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
 from ...module_processing_base import ModulePreprocessorBase
-from ..carrier import OMNI_GRID
 from .configuration import Qwen4VisionEncoderConfig
 
+
+_OMNI_GRID = "_omni_grid"
 
 Qwen4VisionImageProcessor = Qwen2VLImageProcessor
 Qwen4VisionVideoProcessor = Qwen3VLVideoProcessor
@@ -67,7 +68,7 @@ def _store_patches(
     merge_area = spatial_merge_size**2
     for it, px, g in zip(items, chunks, grids, strict=True):
         it.value = px.to(dtype=dtype)
-        it.meta[OMNI_GRID] = g
+        it.meta[_OMNI_GRID] = g
         it.meta[_OMNI_TOKEN_LEN] = int(g[0] * g[1] * g[2]) // merge_area
 
 
@@ -155,7 +156,7 @@ class Qwen4VisionPreprocessor(ModulePreprocessorBase):
             is_dummy=True,
             meta={
                 _IMG_TAG_KEY: "und",
-                OMNI_GRID: grid,
+                _OMNI_GRID: grid,
                 _OMNI_TOKEN_LEN: int(grid[0] * grid[1] * grid[2]) // merge_area,
             },
         )

@@ -44,7 +44,7 @@ from veomni.models.model_runtime import VeOmniModelRuntime
 from veomni.models.seed_omni.graphs.generation_graph import GenerationGraph
 from veomni.models.seed_omni.graphs.training_graph import TrainingGraph
 from veomni.models.seed_omni.modules import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.modules.qwen4.carrier import OMNI_GRID
+from veomni.models.seed_omni.modules.qwen4.vision.processing import _OMNI_GRID
 from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY
@@ -240,14 +240,14 @@ def _vision_generate_sp_worker(rank: int, world_size: int, init_file: str) -> No
             pixels = torch.randn(num_patches, patch_dim, generator=gen)
 
             _init_parallel_state(dp_size=world_size, ulysses_size=1, device_type="cpu", name=None)
-            ref_item = ConversationItem(type="image", value=pixels.clone(), role="user", meta={OMNI_GRID: grid})
+            ref_item = ConversationItem(type="image", value=pixels.clone(), role="user", meta={_OMNI_GRID: grid})
             with torch.no_grad():
                 vision.generate(conversation_list=[ref_item])
             ref_embeds = ref_item.value.clone()
             clear_parallel_state()
 
             _init_parallel_state(dp_size=1, ulysses_size=world_size, device_type="cpu", name=None)
-            sp_item = ConversationItem(type="image", value=pixels.clone(), role="user", meta={OMNI_GRID: grid})
+            sp_item = ConversationItem(type="image", value=pixels.clone(), role="user", meta={_OMNI_GRID: grid})
             with torch.no_grad():
                 vision.generate(conversation_list=[sp_item])
             sp_embeds = sp_item.value.clone()

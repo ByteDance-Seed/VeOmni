@@ -44,13 +44,6 @@ from ...base.sp_shard import (
     split_sp_sharded_tensor,
 )
 from ...module_modeling_base import PretrainedOmniModule
-from ..carrier import (
-    QWEN4_MTP_CTX,
-    QWEN4_PLE_EMBEDS,
-    QWEN4_PRE_MIXER_HIDDEN,
-    get_infer_state,
-    get_training_meta_anchor,
-)
 from .configuration import Qwen4LLMConfig
 
 
@@ -208,17 +201,19 @@ class InferenceMixin:
     def generate(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
+        *,
+        phase: str = "prefill",
+        ple_embeddings_by_layer: Optional[Dict[int, torch.Tensor]] = None,
+        verify_input_embeds: Optional[torch.Tensor] = None,
+        ar_input_embeds: Optional[torch.Tensor] = None,
+        text_done: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        if not conversation_list:
-            return {"conversation_list": conversation_list}
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
+        if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
 
-        ple_by_layer = state.get("ple_embeddings_by_layer")
-        want_pre_mixer = bool(self.config.return_pre_mixer_hidden_states) or state.get("phase") == "mtp_verify"
+        want_pre_mixer = bool(self.config.return_pre_mixer_hidden_states) or phase == "mtp_verify"
 
         if self._past_key_values is None:
             # Prefill pass over all non-dummy conversation segments.
@@ -237,19 +232,23 @@ class InferenceMixin:
             self._next_position_id = int(end_positions[0])
 
             # Always request pre_mixer on prefill when MTP might consume it (zero extra compute).
-            hidden_states, pre_mixer = self._run_cached_step(embeds, position_ids, ple_by_layer, return_pre_mixer=True)
-            state["prompt_input_embeds"] = embeds.detach()
-            state["prompt_position_ids"] = position_ids.detach()
-            state["target_hidden"] = hidden_states
-            state["pre_mixer_hidden"] = pre_mixer
+            hidden_states, pre_mixer = self._run_cached_step(
+                embeds, position_ids, ple_embeddings_by_layer, return_pre_mixer=True
+            )
 
             # Append output ConversationItem for standard AR graph (`infer/graph_infer.yaml`).
             conversation_list.append(ConversationItem(type="output", value=hidden_states[:, -1:, :], role="assistant"))
-            return {"conversation_list": conversation_list}
+            return {
+                "conversation_list": conversation_list,
+                "prompt_input_embeds": embeds.detach(),
+                "prompt_position_ids": position_ids.detach(),
+                "target_hidden": hidden_states,
+                "pre_mixer_hidden": pre_mixer,
+            }
 
         # Decode step: either 1-token standard AR or 2-token MTP speculative verify.
-        if state.get("phase") == "mtp_verify":
-            embeds = state["verify_input_embeds"]  # [1, 2, H]
+        if phase == "mtp_verify":
+            embeds = verify_input_embeds  # [1, 2, H]
             seq_len = int(embeds.shape[1])
             pos_range = torch.arange(
                 self._next_position_id, self._next_position_id + seq_len, dtype=torch.long, device=self.device
@@ -261,18 +260,24 @@ class InferenceMixin:
             self._pre_verify_pos_id = self._next_position_id
             self._verify_token0_embed = embeds[:, :1, :].detach()
             self._verify_token0_ple = (
-                {k: v[:, :1, :].detach() for k, v in ple_by_layer.items()} if ple_by_layer else None
+                {k: v[:, :1, :].detach() for k, v in ple_embeddings_by_layer.items()}
+                if ple_embeddings_by_layer
+                else None
             )
 
-            hidden_states, pre_mixer = self._run_cached_step(embeds, position_ids, ple_by_layer, return_pre_mixer=True)
+            hidden_states, pre_mixer = self._run_cached_step(
+                embeds, position_ids, ple_embeddings_by_layer, return_pre_mixer=True
+            )
             self._next_position_id += seq_len
-            state["verify_position_ids"] = position_ids
-            state["target_hidden"] = hidden_states
-            state["pre_mixer_hidden"] = pre_mixer
-            return {"conversation_list": conversation_list}
+            return {
+                "conversation_list": conversation_list,
+                "verify_position_ids": position_ids,
+                "target_hidden": hidden_states,
+                "pre_mixer_hidden": pre_mixer,
+            }
 
         # Standard 1-token AR decode.
-        embeds = state.get("ar_input_embeds")
+        embeds = ar_input_embeds
         if embeds is None:
             tail = conversation_list[-1]
             embeds = tail.value[-1:] if tail.value.dim() == 2 else tail.value[:, -1:, :]
@@ -284,28 +289,30 @@ class InferenceMixin:
         )
         position_ids = pos_range.view(1, 1, seq_len).expand(3, 1, seq_len)
         hidden_states, pre_mixer = self._run_cached_step(
-            embeds, position_ids, ple_by_layer, return_pre_mixer=want_pre_mixer
+            embeds, position_ids, ple_embeddings_by_layer, return_pre_mixer=want_pre_mixer
         )
         self._next_position_id += seq_len
-        state["target_hidden"] = hidden_states
-        state["pre_mixer_hidden"] = pre_mixer
         conversation_list.append(ConversationItem(type="output", value=hidden_states[:, -1:, :], role="assistant"))
-        return {"conversation_list": conversation_list}
+        return {
+            "conversation_list": conversation_list,
+            "target_hidden": hidden_states,
+            "pre_mixer_hidden": pre_mixer,
+        }
 
     def rollback(
         self,
         conversation_list: Optional[List[ConversationItem]] = None,
+        *,
+        rollback_tokens: int = 0,
+        text_done: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Roll back 1 rejected speculative token with exact GDN + PLE + QSA cache state."""
         del kwargs
-        if not conversation_list:
-            return {"conversation_list": conversation_list}
-        state = get_infer_state(conversation_list)
-        if state.get("text_done"):
+        if not conversation_list or text_done:
             return {"conversation_list": conversation_list}
 
-        n = int(state.get("rollback_tokens", 0))
+        n = int(rollback_tokens)
         if n == 0:
             self._pre_verify_snapshot = None
             return {"conversation_list": conversation_list}
@@ -337,6 +344,7 @@ class TrainingMixin(TrainingModuleMixin):
     def forward_pre(
         self,
         conversation_list: Optional[List[List[ConversationItem]]] = None,
+        ple_embeddings_by_layer: Optional[Dict[int, torch.Tensor]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
@@ -368,9 +376,6 @@ class TrainingMixin(TrainingModuleMixin):
 
         embeds = _attach_dummy_visual_grad_anchor(conversation_list, embeds)
 
-        anchor = get_training_meta_anchor(conversation_list)
-        ple_by_layer = anchor.pop(QWEN4_PLE_EMBEDS, None)
-
         cu_list = [0]
         for sl in sample_seqlens:
             cu_list.append(cu_list[-1] + sl)
@@ -394,16 +399,20 @@ class TrainingMixin(TrainingModuleMixin):
         cu_seq_lens_q = torch.tensor(cu_list, dtype=torch.int32, device=self.device)
         max_len = max(packed_seq_lens) if packed_seq_lens else 0
 
-        # Stash lightweight context for downstream qwen4_mtp (if present in the graph).
-        self._mtp_ctx_cache = {
-            "inputs_embeds": embeds,
-            "position_ids": position_ids,
-            "cu_seq_lens_q": cu_seq_lens_q,
-            "packed_seq_lens": packed_seq_lens,
-            "max_length_q": max_len,
-            "sample_seqlens": sample_seqlens,
-            "total_len": total_len,
-        }
+        # Stash lightweight context for downstream qwen4_mtp (if enabled).
+        self._mtp_ctx_cache = (
+            {
+                "inputs_embeds": embeds,
+                "position_ids": position_ids,
+                "cu_seq_lens_q": cu_seq_lens_q,
+                "packed_seq_lens": packed_seq_lens,
+                "max_length_q": max_len,
+                "sample_seqlens": sample_seqlens,
+                "total_len": total_len,
+            }
+            if self.config.return_pre_mixer_hidden_states
+            else None
+        )
 
         return {
             "inputs_embeds": embeds,
@@ -413,7 +422,7 @@ class TrainingMixin(TrainingModuleMixin):
             "max_length_q": max_len,
             "max_length_k": max_len,
             "packed_seq_lens": packed_seq_lens,
-            "ple_embeddings_by_layer": ple_by_layer,
+            "ple_embeddings_by_layer": ple_embeddings_by_layer,
         }
 
     @post_forward("forward")
@@ -436,12 +445,6 @@ class TrainingMixin(TrainingModuleMixin):
         sp_enabled = ps.sp_enabled and ps.sp_size > 1
         sp_sharded_handoff = sp_enabled and ps.skip_sp_gather_between_modules
 
-        anchor = get_training_meta_anchor(conversation)
-        if pre_mixer_hidden_states is not None:
-            anchor[QWEN4_PRE_MIXER_HIDDEN] = pre_mixer_hidden_states
-        if mtp_ctx is not None:
-            anchor[QWEN4_MTP_CTX] = mtp_ctx
-
         flat_hidden = hidden_states.squeeze(0)  # [S_local or S_total, H]
         if sp_enabled and not sp_sharded_handoff:
             flat_hidden = gather_outputs(flat_hidden, gather_dim=0, group=ps.sp_group)
@@ -456,7 +459,14 @@ class TrainingMixin(TrainingModuleMixin):
         for item, chunk in zip(non_dummy_items, splits, strict=True):
             item.value = chunk
 
-        out: Dict[str, Any] = {"conversation_list": conversation}
+        out: Dict[str, Any] = {
+            "conversation_list": conversation,
+            "ple_embeddings_by_layer": None,
+        }
+        if pre_mixer_hidden_states is not None:
+            out["pre_mixer_hidden_states"] = pre_mixer_hidden_states
+        if mtp_ctx is not None:
+            out["mtp_ctx"] = mtp_ctx
         if aux_loss is not None:
             out["_loss"] = {"aux_loss": aux_loss}
         return out
