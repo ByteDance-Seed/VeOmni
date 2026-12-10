@@ -3495,7 +3495,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._decode_cache: Any = None
         self._next_position: int = 0
         self._emitted_tokens: int = 0
-        self._cudagraph_runner: Any = None
         self.post_init()
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs) -> None:
@@ -3586,18 +3585,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._decode_cache = None
         self._next_position = 0
         self._emitted_tokens = 0
-        self._cudagraph_runner = None
-
-    def _get_cudagraph_runner(self):
-        if not getattr(self.config, "enable_cudagraph", False) or not IS_CUDA_AVAILABLE:
-            return None
-        from .decode import CUDAGraphDecodeRunner
-
-        runner = getattr(self, "_cudagraph_runner", None)
-        if runner is None:
-            runner = CUDAGraphDecodeRunner(self.model)
-            self._cudagraph_runner = runner
-        return runner
 
     def generate(
         self,
@@ -3834,26 +3821,15 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
 
         block_embeds = inputs_embeds[:, :max_verify]
         block_ngram = None if ngram_embeds is None else [row[:, :max_verify] for row in ngram_embeds]
-        runner = self._get_cudagraph_runner()
-        if runner is not None and block_embeds.is_cuda:
-            res = runner.step_backbone(
-                block_embeds,
-                position,
-                self._decode_cache,
-                ngram_embeds=block_ngram,
-                image_mask=None,
-                return_draft_hiddens=return_draft_hiddens,
-            )
-        else:
-            res = _decode_mod.decode_backbone_block(
-                self.model,
-                block_embeds,
-                position,
-                self._decode_cache,
-                ngram_embeds=block_ngram,
-                image_mask=None,
-                return_draft_hiddens=return_draft_hiddens,
-            )
+        res = _decode_mod.decode_backbone_block(
+            self.model,
+            block_embeds,
+            position,
+            self._decode_cache,
+            ngram_embeds=block_ngram,
+            image_mask=None,
+            return_draft_hiddens=return_draft_hiddens,
+        )
         if return_draft_hiddens:
             all_hiddens, finalize_accepted, draft_hiddens = res
         else:

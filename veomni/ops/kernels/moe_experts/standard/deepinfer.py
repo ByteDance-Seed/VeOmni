@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 
 from .....distributed.moe import dispatch_to_ep_class
 from .....distributed.parallel_state import get_parallel_state
@@ -26,7 +27,6 @@ from .....utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability, get
 from ...linear.shared.deepinfer import (
     QUANT_BLOCK_SIZE,
     SCALE_DTYPE,
-    _is_sharded,
     act_quant_ue8m0,
     clamped_swiglu,
     has_triton,
@@ -287,7 +287,7 @@ def wrapper(
             "For BF16 expert weights, select 'eager', 'fused_triton', 'fused_quack', 'qat', or 'deepgemm'."
         )
     for tensor in (fc1_1_2_weight, fc2_weight, fc1_1_2_scale, fc2_scale):
-        if _is_sharded(tensor):
+        if isinstance(tensor, DTensor):
             raise RuntimeError(f"{op_label} received a sharded DTensor expert weight or scale.")
     if fc1_1_2_weight.dtype != torch.int8 or fc2_weight.dtype != torch.int8:
         raise ValueError(

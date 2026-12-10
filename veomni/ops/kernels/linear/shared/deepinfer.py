@@ -30,6 +30,7 @@ import math
 
 import torch
 from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 
 from .....utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability, get_torch_device
 from .....utils.import_utils import is_package_available
@@ -48,19 +49,10 @@ _FP8_MAX = 448.0
 _FP8_MAX_INV = 1.0 / _FP8_MAX
 
 
-def _is_sharded(tensor: Tensor) -> bool:
-    """Whether ``tensor`` is a ``DTensor`` shard rather than a whole tensor."""
-    return type(tensor).__name__ == "DTensor"
-
-
 @functools.lru_cache(maxsize=1)
 def has_triton() -> bool:
     """Whether Triton is discoverable (cached once to avoid per-call lookup overhead)."""
     return is_package_available("triton")
-
-
-def _has_triton() -> bool:
-    return has_triton()
 
 
 def validate_optional_bias(
@@ -101,7 +93,7 @@ def require_quantized_linear(module: nn.Module, op_label: str) -> tuple[Tensor, 
             f"(got {type(module).__name__!r}). For BF16 weights, select 'eager', 'qat', "
             "'torchao', or 'deepgemm' instead."
         )
-    if _is_sharded(weight) or _is_sharded(scale):
+    if isinstance(weight, DTensor) or isinstance(scale, DTensor):
         raise RuntimeError(
             f"{op_label} received a sharded DTensor weight or scale from {type(module).__name__!r}: "
             "deepinfer expects whole per-rank dense weights."
@@ -156,7 +148,7 @@ def act_quant_ue8m0(rows: Tensor) -> tuple[Tensor, Tensor]:
         )
     if (
         IS_CUDA_AVAILABLE
-        and _has_triton()
+        and has_triton()
         and rows.is_cuda
         and rows.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
@@ -289,7 +281,7 @@ def quantized_matmul_from_quantized_act(
         return deepgemm_out
     if (
         IS_CUDA_AVAILABLE
-        and _has_triton()
+        and has_triton()
         and quantized_x.is_cuda
         and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
@@ -436,7 +428,7 @@ def clamped_swiglu(
     is_silu_act = activation in ("silu", "swish")
     if (
         IS_CUDA_AVAILABLE
-        and _has_triton()
+        and has_triton()
         and is_silu_act
         and gate_up.is_cuda
         and gate_up.dtype in (torch.bfloat16, torch.float16, torch.float32)

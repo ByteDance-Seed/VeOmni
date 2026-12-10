@@ -37,7 +37,6 @@ from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
 from ......ops.kernels.linear import paired_linear
-from ......utils.device import IS_CUDA_AVAILABLE
 from ......utils.tensor_utils import unflatten
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
@@ -46,7 +45,6 @@ from ....utils.conversation import ConversationItem
 from ...base.sp_shard import split_sp_sharded_tensor
 from ...module_modeling_base import PretrainedOmniModule
 from ..checkpoint_tensor_converter import quantized_storage_dtype
-from ..llm.decode import CUDAGraphSpecRunner
 from ..llm.modeling import (
     DeepseekV4RMSNorm,
     DeepseekV41Attention,
@@ -689,7 +687,6 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._dspark_main: torch.Tensor | None = None
         self._dspark_ready: bool = False
         self._dspark_last_seeded_pos: int = -1
-        self._cudagraph_runner: CUDAGraphSpecRunner | None = None
         self.post_init()
 
     def _init_weights(self, module: nn.Module) -> None:
@@ -764,16 +761,6 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self._dspark_main = None
         self._dspark_ready = False
         self._dspark_last_seeded_pos = -1
-        self._cudagraph_runner = None
-
-    def _get_cudagraph_runner(self) -> CUDAGraphSpecRunner | None:
-        if not getattr(self.config, "enable_cudagraph", False) or not IS_CUDA_AVAILABLE:
-            return None
-        runner = getattr(self, "_cudagraph_runner", None)
-        if runner is None:
-            runner = CUDAGraphSpecRunner(self.model)
-            self._cudagraph_runner = runner
-        return runner
 
     def generate(
         self,
@@ -906,23 +893,13 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return None
         embeds_dev = embeds.to(self.device)
         should_seed = start_pos > self._dspark_last_seeded_pos
-        runner = self._get_cudagraph_runner()
-        if runner is not None and embeds_dev.is_cuda:
-            out = runner.step_spec(
-                embeds_dev,
-                start_pos,
-                self._dspark_caches,
-                self._dspark_main,
-                seed_main=should_seed,
-            )
-        else:
-            out = self.model.forward_spec(
-                embeds_dev,
-                start_pos,
-                self._dspark_caches,
-                self._dspark_main,
-                seed_main=should_seed,
-            )
+        out = self.model.forward_spec(
+            embeds_dev,
+            start_pos,
+            self._dspark_caches,
+            self._dspark_main,
+            seed_main=should_seed,
+        )
         if should_seed:
             self._dspark_last_seeded_pos = start_pos
         return out

@@ -22,7 +22,6 @@ from torch import Tensor, nn
 from .....utils.device import IS_CUDA_AVAILABLE
 from ....activation import apply_activation, supports
 from ...linear.shared.deepinfer import (
-    QUANT_BLOCK_SIZE,
     clamped_swiglu,
     get_cat_weight_and_scale,
     has_triton,
@@ -30,7 +29,7 @@ from ...linear.shared.deepinfer import (
     require_quantized_linear,
     validate_optional_bias,
 )
-from ...linear.standard.deepinfer import SUPPORTED_DTYPES, paired_wrapper
+from ...linear.standard.deepinfer import SUPPORTED_DTYPES, _validate_recipe, paired_wrapper
 
 
 def wrapper(
@@ -50,13 +49,7 @@ def wrapper(
     wrapped projections, DTensors, and autograd inputs.
     """
     op_label = "gated_mlp/standard/deepinfer"
-    if dtype not in SUPPORTED_DTYPES:
-        raise ValueError(f"{op_label} supports dtype={SUPPORTED_DTYPES} only, got {dtype!r}.")
-    if block_size is not None and block_size != QUANT_BLOCK_SIZE:
-        raise ValueError(
-            f"{op_label} supports only block_size={QUANT_BLOCK_SIZE}, got {block_size}. "
-            "The 32-wide UE8M0 block width is fixed by the pre-quantized weight scales."
-        )
+    _validate_recipe(dtype, block_size, op_label)
 
     gate_proj = getattr(mlp, "gate_proj", None)
     up_proj = getattr(mlp, "up_proj", None)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Focused inference, decode-cache, CUDAGraph, and DeepInfer tests for DeepSeek-V4.1-Flash."""
+"""Focused inference, decode-cache, and DeepInfer tests for DeepSeek-V4.1-Flash."""
 
 from __future__ import annotations
 
@@ -29,8 +29,6 @@ from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter im
 )
 from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
 from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import (
-    CUDAGraphDecodeRunner,
-    CUDAGraphSpecRunner,
     DeepseekV41DecodeCache,
     decode_backbone_block,
     decode_backbone_step,
@@ -266,17 +264,8 @@ class TestDecodeCacheAndGenerate:
             assert llm._decode_cache is None
             assert llm._next_position == 0
 
-    def test_cudagraph_runners_refuse_non_cuda_host(self, monkeypatch):
-        import veomni.models.seed_omni.modules.deepseek_v41.llm.decode as decode_mod
-
-        monkeypatch.setattr(decode_mod, "IS_CUDA_AVAILABLE", False)
-        with pytest.raises(RuntimeError, match="CUDAGraphDecodeRunner requires an NVIDIA CUDA device"):
-            CUDAGraphDecodeRunner(backbone=None)  # type: ignore[arg-type]
-        with pytest.raises(RuntimeError, match="CUDAGraphSpecRunner requires an NVIDIA CUDA device"):
-            CUDAGraphSpecRunner(backbone=None)
-
-    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for CUDAGraph capture/replay")
-    def test_cudagraph_decode_and_mtp_spec_match_eager_on_cuda(self):
+    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for fused Triton decode and MTP spec path")
+    def test_cuda_decode_block_and_mtp_spec_match_prefill(self):
         torch.manual_seed(3)
         device = torch.device(get_device_type())
         dtype = torch.bfloat16
@@ -284,62 +273,61 @@ class TestDecodeCacheAndGenerate:
         backbone = DeepseekV41Llm(cfg).to(device=device, dtype=dtype).eval().model
         engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
 
-        seq_len = 8
-        hidden = torch.randn(1, seq_len, cfg.hidden_size, device=device, dtype=dtype)
-        pos = torch.arange(seq_len, device=device).unsqueeze(0)
-        ng_prefill = [torch.randn(1, seq_len, 1, engram_dim, device=device, dtype=dtype)]
+        prefill_len = 8
+        total_len = 11
+        hidden = torch.randn(1, total_len, cfg.hidden_size, device=device, dtype=dtype)
+        pos = torch.arange(total_len, device=device).unsqueeze(0)
+        ng_all = [torch.randn(1, total_len, 1, engram_dim, device=device, dtype=dtype)]
 
         with torch.inference_mode():
-            dcache_e = DeepseekV41DecodeCache.empty(cfg)
-            dcache_g = DeepseekV41DecodeCache.empty(cfg)
-            h_prefill = backbone(hidden, pos, ngram_embeds=ng_prefill, capture=dcache_e.layers)["hidden_states"]
-            backbone(hidden, pos, ngram_embeds=ng_prefill, capture=dcache_g.layers)
+            full_out = backbone(hidden, pos, ngram_embeds=ng_all)["hidden_states"]
 
-            step_h = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
-            ng_step = [torch.randn(1, 2, 1, engram_dim, device=device, dtype=dtype)]
-            eager_blk, eager_fin = decode_backbone_block(backbone, step_h, seq_len, dcache_e, ngram_embeds=ng_step)
-            eager_fin(1)
-            runner = CUDAGraphDecodeRunner(backbone)
-            graph_blk, graph_fin = runner.step_backbone(step_h, seq_len, dcache_g, ngram_embeds=ng_step)
-            graph_fin(1)
-            torch.testing.assert_close(graph_blk, eager_blk, atol=1e-2, rtol=1e-2)
+            dcache = DeepseekV41DecodeCache.empty(cfg)
+            h_prefill = backbone(
+                hidden[:, :prefill_len],
+                pos[:, :prefill_len],
+                ngram_embeds=[ng_all[0][:, :prefill_len]],
+                capture=dcache.layers,
+            )["hidden_states"]
 
-            # Second step at advancing position with full acceptance (K=2) verifies cache commit & RoPE position.
-            step_h2 = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
-            ng_step2 = [torch.randn(1, 2, 1, engram_dim, device=device, dtype=dtype)]
-            eager_blk2, eager_fin2 = decode_backbone_block(
-                backbone, step_h2, seq_len + 1, dcache_e, ngram_embeds=ng_step2
+            # Block decode positions 8..9, roll back to 1 accepted (pos 8), then decode 9..10 (accept 2).
+            blk1, fin1 = decode_backbone_block(
+                backbone,
+                hidden[:, prefill_len : prefill_len + 2],
+                prefill_len,
+                dcache,
+                ngram_embeds=[ng_all[0][:, prefill_len : prefill_len + 2]],
             )
-            eager_fin2(2)
-            graph_blk2, graph_fin2 = runner.step_backbone(step_h2, seq_len + 1, dcache_g, ngram_embeds=ng_step2)
-            graph_fin2(2)
-            torch.testing.assert_close(graph_blk2, eager_blk2, atol=1e-2, rtol=1e-2)
-            for le, lg in zip(dcache_e.layers, dcache_g.layers):
-                assert (le._window_start, le._window_end, le._compress_len) == (
-                    lg._window_start,
-                    lg._window_end,
-                    lg._compress_len,
-                )
+            torch.testing.assert_close(blk1, full_out[:, prefill_len : prefill_len + 2], atol=5e-2, rtol=5e-2)
+            fin1(1)
+
+            blk2, fin2 = decode_backbone_block(
+                backbone,
+                hidden[:, prefill_len + 1 : total_len],
+                prefill_len + 1,
+                dcache,
+                ngram_embeds=[ng_all[0][:, prefill_len + 1 : total_len]],
+            )
+            fin2(2)
+            torch.testing.assert_close(blk2, full_out[:, prefill_len + 1 : total_len], atol=5e-2, rtol=5e-2)
 
             mtp_kwargs = cfg.to_dict()
             mtp_kwargs.pop("model_type", None)
             mtp_kwargs["ops_implementation"] = {"moe_implementation": "fused_triton"}
             mtp_cfg = DeepseekV41MtpConfig(**mtp_kwargs)
             mtp = DeepseekV41Mtp(mtp_cfg).to(device=device, dtype=dtype).eval()
-            c_e = [DeepseekV41AttentionCache(sliding_window=mtp_cfg.sliding_window) for _ in mtp.model.mtp]
-            c_g = [DeepseekV41AttentionCache(sliding_window=mtp_cfg.sliding_window) for _ in mtp.model.mtp]
-            mtp.model.seed_windows([h_prefill] * len(mtp.model.mtp), pos, c_e)
-            mtp.model.seed_windows([h_prefill] * len(mtp.model.mtp), pos, c_g)
+            dspark_caches = [DeepseekV41AttentionCache(sliding_window=mtp_cfg.sliding_window) for _ in mtp.model.mtp]
+            mtp.model.seed_windows([h_prefill] * len(mtp.model.mtp), pos[:, :prefill_len], dspark_caches)
+            base_window_ends = [c._window_end for c in dspark_caches]
 
             spec_in = torch.randn(1, mtp_cfg.dspark_block_size, cfg.hidden_size, device=device, dtype=dtype)
             dspark_main = h_prefill[:, -1:, :]
-            spec_runner = CUDAGraphSpecRunner(mtp.model)
-            for offset in (0, 1):
-                eager_spec = mtp.model.forward_spec(spec_in, seq_len - 1 + offset, c_e, dspark_main)
-                graph_spec = spec_runner.step_spec(spec_in, seq_len - 1 + offset, c_g, dspark_main)
-                torch.testing.assert_close(graph_spec, eager_spec, atol=1e-2, rtol=1e-2)
-                for le, lg in zip(c_e, c_g):
-                    assert (le._window_start, le._window_end) == (lg._window_start, lg._window_end)
+            for step_idx in range(2):
+                spec_out = mtp.model.forward_spec(spec_in, prefill_len - 1 + step_idx, dspark_caches, dspark_main)
+                assert spec_out.shape == spec_in.shape
+                assert torch.isfinite(spec_out).all()
+                for c, base_end in zip(dspark_caches, base_window_ends):
+                    assert c._window_end == base_end + step_idx + 1
 
     def test_decode_topk_masks_excluded_candidates_to_minus_one(self):
         from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import _decode_topk

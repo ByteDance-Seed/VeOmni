@@ -47,6 +47,7 @@ full precision while the config claimed otherwise, so :func:`render` raises ther
 from __future__ import annotations
 
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 
 __all__ = [
@@ -82,12 +83,12 @@ ROW_ACTIVATIONS: dict[str, frozenset[str] | None] = {
 def _is_plain_linear(proj: nn.Module) -> bool:
     """Whether *proj* is a plain ``nn.Linear`` or an opt-in BF16 delegating subclass."""
     if type(proj) is nn.Linear:
-        return type(proj.weight).__name__ != "DTensor"
+        return not isinstance(proj.weight, DTensor)
     return (
         isinstance(proj, nn.Linear)
         and bool(type(proj).__dict__.get("_veomni_plain_linear", False))
         and not getattr(proj, "is_quantized", False)
-        and type(proj.weight).__name__ != "DTensor"
+        and not isinstance(proj.weight, DTensor)
     )
 
 

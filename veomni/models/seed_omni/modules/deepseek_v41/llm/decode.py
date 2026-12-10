@@ -17,9 +17,7 @@
 Attention here runs through :func:`dense_sparse_attn` (which has a fused Triton
 kernel on CUDA and a pure PyTorch fallback on CPU / non-bf16), keeping decode
 checkable against the training sparse-attention kernel and independent of SM90
-TileLang. :class:`CUDAGraphDecodeRunner` and :class:`CUDAGraphSpecRunner`
-provide CUDA-guarded runner wrappers for :func:`decode_backbone_block` and
-DSpark speculative drafting.
+TileLang.
 """
 
 from __future__ import annotations
@@ -33,7 +31,6 @@ from ......ops.kernels.dsa.indexer.deepseek_v41.helper import select_candidate_b
 from ......ops.kernels.linear import paired_linear
 from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.import_utils import is_package_available
-from ......utils.logging import get_logger
 from ._deepinfer_kernels import try_sm100_mega_mhc
 from .modeling import (
     CompressionPlan,
@@ -815,91 +812,7 @@ def decode_backbone_step(
     return out
 
 
-class CUDAGraphDecodeRunner:
-    """Decode runner wrapper for ``decode_backbone_block`` on NVIDIA CUDA devices.
-
-    ``DeepseekV41AttentionCache`` tracks dynamic Python window offsets, sliding
-    bounds, and variable-length compressed KV buffers that advance on every
-    step and commit/rollback in Python. Replaying a static CUDA graph captured
-    at one ``(position, cache_state)`` would bake stale RoPE positions and KV
-    write offsets and skip Python cache commits, so ``step_backbone`` safely
-    delegates to eager ``decode_backbone_block`` until static device-indexed KV
-    slot tables are implemented.
-    """
-
-    def __init__(self, backbone: DeepseekV41Backbone) -> None:
-        if not IS_CUDA_AVAILABLE:
-            raise RuntimeError(
-                "CUDAGraphDecodeRunner requires an NVIDIA CUDA device; disable `enable_cudagraph` "
-                "on this host. There is no CUDA-graph equivalent on other accelerators."
-            )
-        self.backbone = backbone
-        get_logger(__name__).warning_once(
-            "CUDAGraphDecodeRunner is falling back to eager decode_backbone_block because "
-            "DeepseekV41AttentionCache uses dynamic Python window/compression offsets."
-        )
-
-    def step_backbone(
-        self,
-        inputs_embeds: torch.Tensor,
-        position: int,
-        cache: DeepseekV41DecodeCache,
-        ngram_embeds: list[torch.Tensor] | None = None,
-        image_mask: torch.Tensor | None = None,
-        *,
-        return_draft_hiddens: bool = False,
-    ):
-        return decode_backbone_block(
-            self.backbone,
-            inputs_embeds,
-            position,
-            cache,
-            ngram_embeds=ngram_embeds,
-            image_mask=image_mask,
-            return_draft_hiddens=return_draft_hiddens,
-        )
-
-
-class CUDAGraphSpecRunner:
-    """Speculative draft runner wrapper for ``DeepseekV41MtpBackbone.forward_spec`` on NVIDIA CUDA devices.
-
-    Delegates to eager ``forward_spec`` so advancing ``start_pos`` RoPE indices
-    and Python-side DSpark window cache bounds stay exact across steps.
-    """
-
-    def __init__(self, backbone: Any) -> None:
-        if not IS_CUDA_AVAILABLE:
-            raise RuntimeError(
-                "CUDAGraphSpecRunner requires an NVIDIA CUDA device; disable `enable_cudagraph` "
-                "on this host. There is no CUDA-graph equivalent on other accelerators."
-            )
-        self.backbone = backbone
-        get_logger(__name__).warning_once(
-            "CUDAGraphSpecRunner is falling back to eager forward_spec because "
-            "DSpark window caches use dynamic Python window offsets."
-        )
-
-    def step_spec(
-        self,
-        spec_embeds: torch.Tensor,
-        start_pos: int,
-        dspark_caches: list[DeepseekV41AttentionCache],
-        dspark_main: torch.Tensor,
-        *,
-        seed_main: bool = True,
-    ) -> torch.Tensor:
-        return self.backbone.forward_spec(
-            spec_embeds,
-            start_pos,
-            dspark_caches,
-            dspark_main,
-            seed_main=seed_main,
-        )
-
-
 __all__ = [
-    "CUDAGraphDecodeRunner",
-    "CUDAGraphSpecRunner",
     "DeepseekV41AttentionCache",
     "DeepseekV41DecodeCache",
     "decode_attention_block",

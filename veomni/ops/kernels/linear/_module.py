@@ -31,6 +31,7 @@ at full precision while the config still claimed otherwise.
 from __future__ import annotations
 
 from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 
 
 __all__ = [
@@ -41,11 +42,6 @@ __all__ = [
 #: ``linear`` rows that fake-quantize the weight they are handed, and therefore
 #: cannot fall back to calling a wrapped projection module.
 QUANTIZING_IMPLS = frozenset({"qat", "torchao", "deepgemm"})
-
-
-def _is_sharded(weight: Tensor) -> bool:
-    """Whether ``weight`` is a ``DTensor``, i.e. a shard rather than the whole tensor."""
-    return type(weight).__name__ == "DTensor"
 
 
 def resolve_projection(
@@ -86,7 +82,7 @@ def resolve_projection(
             "for quantized inference, or clear `weight_quantization` to dequantize weights at load."
         )
     weight = getattr(module, "weight", None)
-    if isinstance(weight, Tensor) and op_impl in QUANTIZING_IMPLS and _is_sharded(weight):
+    if isinstance(weight, DTensor) and op_impl in QUANTIZING_IMPLS:
         raise RuntimeError(
             f"linear_implementation={op_impl!r} read a sharded weight from {type(module).__name__!r}: "
             "the row quantizes the projection without calling its `forward`, so the unshard hook "
