@@ -797,7 +797,32 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel):
         impl = config.ops_config.cross_entropy_loss_implementation
         self.veomni_ce = VeomniOp("cross_entropy_loss", "standard", impl)
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
+        # Resolve through the handle: an unset config value falls back to
+        # OP_REGISTRY.default_impl, which is ``chunk_loss`` on NPU.
+        self._check_softcap_cross_entropy(getattr(self.veomni_ce, "impl", None))
         self.post_init()
+
+    def _check_softcap_cross_entropy(self, impl: str | None) -> None:
+        """Reject CE backends that cannot consume already-softcapped logits.
+
+        ``final_logit_softcapping`` is a nonlinear function of the LM-head
+        output, so the loss must see materialized logits. ``chunk_loss`` and
+        ``liger_kernel`` only accept the fused-linear path (hidden states plus
+        the LM-head weight) and have no logits path, so they would fail inside
+        the kernel with a message that names neither the model nor the
+        softcap. Fail at construction instead. ``chunk_loss`` is the NPU
+        default, so a checkpoint with softcapping must select ``eager``
+        explicitly (``configs/text/gemma4.yaml`` does).
+        """
+        if self.config.final_logit_softcapping is None:
+            return
+        if impl in ("chunk_loss", "liger_kernel"):
+            raise ValueError(
+                f"Gemma4 sets final_logit_softcapping={self.config.final_logit_softcapping}, so cross-entropy "
+                f"must consume materialized logits, but cross_entropy_loss/standard/{impl} requires the "
+                "fused-linear path (hidden_states + lm_head weight) and rejects logits. Set "
+                "model.ops_implementation.cross_entropy_loss_implementation: eager for this checkpoint."
+            )
 
     @can_return_tuple
     @auto_docstring

@@ -1,0 +1,66 @@
+model:
+  # Gemma 4 26B-A4B (text): 30 layers = 25 sliding_attention + 5 full_attention,
+  # 128 experts with top-8 routing, attention_k_eq_v on the full layers.
+  model_path: google/gemma-4-26B-A4B
+  ops_implementation:
+    # NPU resolves cross_entropy_loss to `chunk_loss` by default, and
+    # `chunk_loss` only accepts the fused-linear path (hidden_states + LM-head
+    # weight). Gemma 4 applies final_logit_softcapping=30 to the LM-head output,
+    # which is nonlinear in the logits, so the loss must consume materialized
+    # logits: eager is the only backend that has that path. The modeling raises
+    # at construction if this is left at a fused-linear-only backend.
+    cross_entropy_loss_implementation: eager
+    # moe_implementation is intentionally unset: it resolves to `fused_npu` on
+    # Ascend. The fused MoE row is selected, but the activation inside it still
+    # runs eager for `gelu_pytorch_tanh` (space-to-depth GELU fusion is the
+    # Phase 2 work item, see docs/08_FUSED_OPERATOR_GAP.md).
+    # attn_implementation is left at the default `flash_attention_2`, which maps
+    # to the Ascend kernel on NPU; per-layer head_dim 256/512 on the real
+    # checkpoint has not been profiled there yet.
+  optimizer:
+    type: adamw
+    lr: 1.0e-4
+    lr_decay_style: cosine
+    max_grad_norm: 1.0
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+    init_device: meta
+    # Ulysses SP has not been validated for Gemma 4's per-layer head geometry
+    # and k_eq_v full layers; keep it off rather than risk a silent wrong answer.
+    ulysses_size: 1
+    # Expert parallelism is the intended layout for the A4B checkpoint but the
+    # EP weight converter for `experts.gate_up_proj` / `down_proj` is not
+    # written yet; keep 1 until it lands.
+    ep_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+    offload_config:
+      enable_activation: false
+  chat_template: tokenizer
+
+data:
+  train_path: tulu-3-sft-mixture
+  data_type: conversation
+  max_seq_len: 4096
+  train_size: 750000
+  text_keys: messages
+  dyn_bsz_buffer_size: 200
+
+train:
+  dyn_bsz: false
+  global_batch_size: 8
+  micro_batch_size: 1
+  bsz_warmup_ratio: 0.007
+  num_train_epochs: 3
+  enable_full_determinism: false
+  empty_cache_steps: 500
+  checkpoint:
+    output_dir: gemma-4-26B-A4B-sft-tulu
+    save_steps: 500
+    save_hf_weights: true
+  wandb:
+    project: Gemma4
+    name: gemma4_26b_a4b_sft

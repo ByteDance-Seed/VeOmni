@@ -271,3 +271,23 @@ def test_gemma4_rejects_per_layer_embeddings():
     config.hidden_size_per_layer_input = 8
     with pytest.raises(NotImplementedError, match="Per-Layer Embeddings"):
         _build_ours(config)
+
+
+def test_gemma4_softcap_rejects_fused_linear_cross_entropy():
+    """Softcap is nonlinear in the logits, so a fused-linear-only CE backend cannot serve it.
+
+    ``chunk_loss`` is the NPU default, and without this guard the failure would
+    surface inside the kernel as "chunk_loss requires a nonempty weight" with no
+    mention of the model or the softcap.
+    """
+    config = _tiny_config(final_logit_softcapping=30.0)
+    ops = eager_ops_config()
+    ops.cross_entropy_loss_implementation = "chunk_loss"
+    with pytest.raises(ValueError, match="final_logit_softcapping"):
+        _build_ours(config, ops)
+
+
+def test_gemma4_softcap_accepts_logits_cross_entropy():
+    config = _tiny_config(final_logit_softcapping=30.0)
+    ours = _build_ours(config, eager_ops_config())
+    assert ours.veomni_ce.impl == "eager"
