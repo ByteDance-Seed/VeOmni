@@ -83,6 +83,29 @@ def test_grouped_gemm_backward_launches(grouped_inputs, need_dx, need_dw, expect
         assert [call.kwargs["group_type"] for call in grouped_matmul.call_args_list] == expected
 
 
+@pytest.mark.parametrize("need_dx,need_dw", [(True, True), (True, False), (False, True), (False, False)])
+def test_grouped_gemm_saved_operands(grouped_inputs, need_dx, need_dw):
+    x, weight, _, group_sizes = grouped_inputs
+    x = x.to("npu").requires_grad_(need_dx)
+    weight = weight.to("npu").requires_grad_(need_dw)
+    groups = torch.tensor(group_sizes, dtype=torch.int64, device="npu")
+    packed = []
+
+    def pack(tensor):
+        packed.append(tensor.data_ptr())
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        npu_group_gemm(x, weight, groups)
+
+    expected = []
+    if need_dw:
+        expected.append(x.data_ptr())
+    if need_dx:
+        expected.append(weight.data_ptr())
+    assert sorted(packed) == sorted(expected)
+
+
 def _ep_grad_worker(frozen, empty_rank):
     rank = dist.get_rank()
     world = dist.get_world_size()
