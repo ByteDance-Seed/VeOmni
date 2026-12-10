@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Sequence
 import torch
 import torch.nn.functional as F
 
-from ......data.chat_template import build_chat_template
 from ......data.data_collator import DataCollator
 from ......models.auto import build_tokenizer
 from ......utils.constants import IGNORE_INDEX
@@ -39,7 +38,57 @@ from ...module_processing_base import ModulePreprocessorBase
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
-    from ......data.chat_template import ChatTemplate
+
+class DiffusionGemmaChatTemplate:
+    """Drives the tokenizer's own chat template, supervising only what follows the generation prompt.
+
+    Unlike templates that supervise the assistant role header, this supervises
+    exactly what the model produces after ``add_generation_prompt=True``, so the
+    label span matches inference input ids. Labels come from a prefix diff
+    rather than a ``{% generation %}`` block (encoding through turn ``k``'s
+    generation prompt and then through turn ``k`` itself), and assume the
+    tokenizer's template is append-only.
+    """
+
+    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+        self.tokenizer = tokenizer
+
+    def encode_messages(self, messages: Sequence[dict[str, str]], max_seq_len: int = 8192) -> dict[str, list[int]]:
+        if self.tokenizer.chat_template is None:
+            raise ValueError(
+                "The tokenizer has no chat template of its own, so `DiffusionGemmaChatTemplate` cannot render messages."
+            )
+
+        input_ids = self._encode(messages)
+        labels = [IGNORE_INDEX] * len(input_ids)
+        for index, message in enumerate(messages):
+            loss_mask = message.get("loss_mask", 1 if message["role"] == "assistant" else 0)
+            if loss_mask != 1 or index == 0:
+                continue
+            prompt = self._encode(messages[:index], add_generation_prompt=True)
+            through_turn = self._encode(messages[: index + 1])
+            if input_ids[: len(through_turn)] != through_turn or through_turn[: len(prompt)] != prompt:
+                raise ValueError(
+                    f"Encoding the conversation through turn {index} is not a prefix of the full encoding, so the "
+                    "turn's token span cannot be recovered. The tokenizer's chat template is not append-only and "
+                    "this template class cannot mask its labels."
+                )
+            labels[len(prompt) : len(through_turn)] = input_ids[len(prompt) : len(through_turn)]
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "attention_mask": [1] * len(input_ids),
+            "labels": labels,
+        }
+        return {k: v[-max_seq_len:] for k, v in model_inputs.items()}
+
+    def _encode(self, messages: Sequence[dict[str, str]], add_generation_prompt: bool = False) -> list[int]:
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=add_generation_prompt, return_dict=True
+        )["input_ids"]
+
+    def get_jinja_template(self) -> str:
+        return self.tokenizer.chat_template
 
 
 def _build_diffusion_gemma_canvas(
@@ -199,7 +248,7 @@ def _build_diffusion_gemma_decoder_targets(
 
 def process_diffusion_gemma_example(
     example: dict[str, Any],
-    chat_template: ChatTemplate | None = None,
+    chat_template: Any = None,
     tokenizer: PreTrainedTokenizer | None = None,
     max_seq_len: int = 2048,
     canvas_length: int = 256,
@@ -541,10 +590,8 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
             tokenizer = processor.tokenizer
         else:
             tokenizer = build_tokenizer(module_path)
-        template_name = overrides.pop("chat_template", None)
-        if template_name is None:
-            template_name = "tokenizer_generation_prompt"
-        chat_template = build_chat_template(template_name, tokenizer)
+        overrides.pop("chat_template", None)
+        chat_template = DiffusionGemmaChatTemplate(tokenizer)
 
         from transformers import PretrainedConfig
 
@@ -648,6 +695,7 @@ def _to_pil(value: Any) -> Any:
 
 
 __all__ = [
+    "DiffusionGemmaChatTemplate",
     "DiffusionGemmaCollator",
     "DiffusionGemmaTextEncoderPreprocessor",
     "_build_diffusion_gemma_decoder_targets",

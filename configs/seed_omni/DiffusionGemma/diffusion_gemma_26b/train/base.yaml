@@ -23,9 +23,6 @@ model:
     train_graph: configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/train/graph_train.yaml
     max_seq_len: 1024
     text_keys: messages
-    # The checkpoint's own template, driven through `apply_chat_template`. There is
-    # no `gemma3` registry entry.
-    chat_template: tokenizer_generation_prompt
     # The canvas geometry the preprocessor cuts the answer with. `max_canvases`
     # bounds the encoder sequence; `compute_all_canvas_df_loss` keeps the `(K, C)`
     # stack on one feature rather than repeating the encoder.

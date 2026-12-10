@@ -12,7 +12,6 @@ model:
   model_path: diffusiongemma-26B-A4B-it
   model_config:
     modules: configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/modules_infer.yaml
-    chat_template: tokenizer_generation_prompt
     max_seq_len: 1024
     text_keys: messages
     # Pinned to one device on purpose. DiffusionGemma shares every transformer

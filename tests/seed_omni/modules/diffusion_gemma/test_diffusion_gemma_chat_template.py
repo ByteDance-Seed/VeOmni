@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for `GenerationPromptTokenizerTemplate` (`tokenizer_generation_prompt`)."""
+"""Tests for `DiffusionGemmaChatTemplate` inside `diffusion_gemma_text_encoder`."""
 
 import pytest
 
-from veomni.data.chat_template import build_chat_template
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import DiffusionGemmaChatTemplate
 from veomni.utils.constants import IGNORE_INDEX
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 class _StubTokenizer:
@@ -37,6 +41,7 @@ class _StubTokenizer:
         self.append_only = append_only
 
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, return_dict=True, **kwargs):
+        del tokenize, return_dict, kwargs
         ids = []
         for message in messages:
             role = "model" if message["role"] == "assistant" else message["role"]
@@ -55,7 +60,7 @@ class _StubTokenizer:
 
 
 def _template(**kwargs):
-    return build_chat_template("tokenizer_generation_prompt", _StubTokenizer(**kwargs))
+    return DiffusionGemmaChatTemplate(_StubTokenizer(**kwargs))
 
 
 def _supervised(encoded):
@@ -140,9 +145,7 @@ def test_a_tokenizer_without_a_template_is_rejected():
     tokenizer = _StubTokenizer()
     tokenizer.chat_template = None
     with pytest.raises(ValueError, match="no chat template of its own"):
-        build_chat_template("tokenizer_generation_prompt", tokenizer).encode_messages(
-            [{"role": "user", "content": "u"}]
-        )
+        DiffusionGemmaChatTemplate(tokenizer).encode_messages([{"role": "user", "content": "u"}])
 
 
 def test_truncation_keeps_the_end_of_the_conversation():
@@ -158,8 +161,7 @@ def test_the_exported_jinja_is_the_tokenizers_own():
     assert _template().get_jinja_template() == _StubTokenizer.chat_template
 
 
-def test_the_role_header_is_supervised_only_by_the_plain_tokenizer_template():
+def test_the_role_header_is_not_supervised():
     messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
     model_word = _StubTokenizer._word("model")
     assert model_word not in _supervised(_template().encode_messages(messages))
-    assert model_word in _supervised(build_chat_template("tokenizer", _StubTokenizer()).encode_messages(messages))

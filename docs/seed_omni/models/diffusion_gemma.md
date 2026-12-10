@@ -67,10 +67,11 @@ python scripts/seed_omni/convert_model.py \
 
 ## 2. Prepare data
 
-DiffusionGemma uses `data.data_type: seedomni` with
-`model.model_config.chat_template: tokenizer_generation_prompt` (which drives
-the checkpoint's own `apply_chat_template`). During CPU preprocessing,
-`DiffusionGemmaTextEncoderPreprocessor` splits each answer into fixed-length
+DiffusionGemma uses `data.data_type: seedomni`; `DiffusionGemmaTextEncoderPreprocessor`
+drives the checkpoint's own `apply_chat_template` directly via
+`DiffusionGemmaChatTemplate` (supervising only tokens after the generation
+prompt). During CPU preprocessing, `DiffusionGemmaTextEncoderPreprocessor`
+splits each answer into fixed-length
 canvases (`canvas_length: 256`, `max_canvases: 2`), draws deterministic
 corruption noise keyed on `(seed, epoch, sample)` rather than process RNG, and
 produces `(decoder_input_ids, labels, loss_weight, decoder_context_mask)`.

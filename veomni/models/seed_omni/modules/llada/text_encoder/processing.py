@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
-from ......data.chat_template import CHAT_TEMPLATE_REGISTRY, ChatTemplate, build_chat_template
 from ......data.data_transform import process_conversation_example
 from ......models.auto import build_tokenizer
 from ......utils.constants import IGNORE_INDEX
@@ -126,7 +125,7 @@ def apply_dllm_masking(
 
 def process_llada_example(
     example: dict[str, Any],
-    chat_template: ChatTemplate,
+    chat_template: Any,
     max_seq_len: int,
     mask_token_id: int | None = None,
     text_keys: str | list[str] = "messages",
@@ -179,8 +178,7 @@ def _is_target(message: dict[str, str]) -> bool:
     return message.get("loss_mask", 1 if message["role"] == "assistant" else 0) == 1
 
 
-@CHAT_TEMPLATE_REGISTRY.register("llada")
-class LladaTemplate(ChatTemplate):
+class LladaTemplate:
     """LLaDA-8B-Instruct / LLaDA-V: Llama-3 headers, BOS on the first message only.
 
     ``{bos}<|start_header_id|>{role}<|end_header_id|>\\n\\n{content}<|eot_id|>...``; an
@@ -191,6 +189,9 @@ class LladaTemplate(ChatTemplate):
     end_header = "<|end_header_id|>"
     eot = "<|eot_id|>"
     assistant_header = "<|start_header_id|>assistant<|end_header_id|>\n\n"
+
+    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+        self.tokenizer = tokenizer
 
     def encode_messages(self, messages: Sequence[dict[str, str]], max_seq_len: int = 8192) -> dict[str, list[int]]:
         segments = []
@@ -214,8 +215,7 @@ class LladaTemplate(ChatTemplate):
         )
 
 
-@CHAT_TEMPLATE_REGISTRY.register("llada_moe")
-class LladaMoeTemplate(ChatTemplate):
+class LladaMoeTemplate:
     """LLaDA-MoE-7B-A1B-Instruct: Bailing role markers, no BOS, text-only SFT subset.
 
     ``<role>SYSTEM</role>{system\\n?}detailed thinking off<|role_end|><role>HUMAN</role>{q}<|role_end|>``
@@ -230,6 +230,9 @@ class LladaMoeTemplate(ChatTemplate):
     assistant_header = "<role>ASSISTANT</role>"
     role_end = "<|role_end|>"
     thinking = "detailed thinking off"
+
+    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+        self.tokenizer = tokenizer
 
     def encode_messages(self, messages: Sequence[dict[str, str]], max_seq_len: int = 8192) -> dict[str, list[int]]:
         body = list(messages)
@@ -264,6 +267,12 @@ class LladaMoeTemplate(ChatTemplate):
             "{% endfor %}"
             "{% if add_generation_prompt %}{{ '<role>ASSISTANT</role>' }}{% endif %}"
         )
+
+
+_LLADA_CHAT_TEMPLATES: dict[str, type[LladaTemplate | LladaMoeTemplate]] = {
+    "llada": LladaTemplate,
+    "llada_moe": LladaMoeTemplate,
+}
 
 
 def _group_turns(sample: list[Any]) -> list[tuple[str, list[Any]]]:
@@ -321,7 +330,12 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
         del kwargs
         tokenizer = build_tokenizer(module_path)
         template_name = overrides.pop("chat_template", "llada")
-        chat_template = build_chat_template(template_name, tokenizer)
+        template_cls = _LLADA_CHAT_TEMPLATES.get(template_name)
+        if template_cls is None:
+            raise ValueError(
+                f"Unknown LLaDA chat_template {template_name!r}; expected one of {sorted(_LLADA_CHAT_TEMPLATES)}."
+            )
+        chat_template = template_cls(tokenizer)
         mask_token_id = overrides.pop("mask_token_id", None)
         if mask_token_id is None:
             from transformers import PretrainedConfig
