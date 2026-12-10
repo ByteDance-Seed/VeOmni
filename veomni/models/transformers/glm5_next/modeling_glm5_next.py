@@ -1549,7 +1549,7 @@ class Glm5NextTextAttention(nn.Module):
         attn_impl = getattr(getattr(config, "ops_config", None), "attn_implementation", None) or getattr(
             config, "_attn_implementation", None
         )
-        if attn_impl is not None and attn_impl not in {"eager", "sdpa", "veomni_eager"}:
+        if attn_impl is not None and attn_impl not in {"eager", "sdpa", "veomni_eager", "veomni_sdpa"}:
             raise ValueError(
                 f"Glm5NextTextAttention (DSA) only supports eager/sdpa attention backends, got {attn_impl!r}."
             )
