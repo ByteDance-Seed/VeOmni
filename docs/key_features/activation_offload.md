@@ -9,9 +9,8 @@ capacity. It does not offload model parameters or optimizer states, and does not
 guarantee a throughput improvement.
 
 Follow the
-[installation guide](../get_started/installation/install.md), or the
-[Ascend x86 guide](../get_started/installation/install_ascend_x86.md) /
-[Ascend ARM guide](../get_started/installation/install_ascend_arm.md), before using a
+[installation guide](../get_started/installation/install.md) or the
+[Ascend NPU guide](../hardware_support/ascend_npu.md) before using a
 working model and dataset recipe. The YAML below contains **configuration fragments**;
 merge the fields into that recipe, preserving its other `model` and `train` settings.
 Do not launch these fragments as complete training configurations.

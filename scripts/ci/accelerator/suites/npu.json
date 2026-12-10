@@ -296,6 +296,16 @@
     ]
   },
   {
+    "name": "npu-fsdp2-low-precision-reduce-scatter",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_reduce_scatter_fp32_accumulation.py::test_reduce_scatter_fp32_accumulation_hccl"
+    ]
+  },
+  {
     "name": "npu-unit-24",
     "suite": "unit",
     "args": [
@@ -554,6 +564,28 @@
       "-s",
       "-x",
       "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
     ]
   }
 ]

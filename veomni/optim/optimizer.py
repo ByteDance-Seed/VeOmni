@@ -887,9 +887,9 @@ def _build_state_offload_optimizer(
     ``model.optimizer.state_offload='cpu'`` is a placement choice, not an algorithm: the
     algorithm dispatch lives here, so a new offloadable algorithm is one branch
     rather than one helper per algorithm. Muon is handled in
-    ``_build_muon_with_adamw`` instead, because its momentum is a single buffer
-    per parameter and therefore streams one parameter at a time rather than in
-    the batched pipeline ``SwapAdamW`` uses.
+    ``_build_muon_with_adamw`` instead: its momentum is one buffer per parameter
+    with its own step schedule, so it shares ``HostStateMixin`` but not the
+    ``SwapAdamW`` loop.
     """
     if optimizer_type == "adamw":
         from .swap_adamw import SwapAdamW
@@ -938,8 +938,11 @@ def build_optimizer(
     are read here rather than unpacked by every trainer. It does *not* supply
     ``lr``, ``weight_decay`` or the ``no_decay_*`` lists — those stay explicit
     arguments, because callers such as the VLM trainer drive the AdamW side from
-    their own param groups. ``muon_kwargs`` overrides the config key by key, for
-    callers that build Muon without an ``OptimizerConfig`` at all.
+    their own param groups. Each caller group keeps its ``lr`` and ``weight_decay``
+    and is split into decay and no-decay subgroups by ``no_decay_*``, as the
+    default groups are.
+    ``muon_kwargs`` overrides the config key by key, for callers that build Muon
+    without an ``OptimizerConfig`` at all.
 
     ``fused`` drives the stock ``AdamW`` path only: the state-offload optimizer
     selects the fused kernel from the backend (``FUSED_ADAMW_DEVICE_TYPES``) and
@@ -1048,6 +1051,22 @@ def build_optimizer(
         if len(no_decay_parameters) > 0:
             logger.info_rank0(f"Parameters without weight decay: {no_decay_parameter_names}")
             param_groups.append({"params": no_decay_parameters, "weight_decay": 0.0})
+    else:
+        # Split each caller group by no_decay_* as the ExtraParallel+FSDP2 path does,
+        # keeping the group's lr, weight_decay and other custom settings.
+        split_param_groups: List[Dict[str, Any]] = []
+        for group_config in param_groups:
+            group_weight_decay = group_config.get("weight_decay", weight_decay)
+            group_subgroups = _make_param_groups_for_subset(
+                model, group_config["params"], group_weight_decay, no_decay_modules, no_decay_params
+            )
+            for subgroup in group_subgroups:
+                subgroup["lr"] = group_config.get("lr", lr)
+                for key, value in group_config.items():
+                    if key not in ["params", "lr", "weight_decay"]:
+                        subgroup[key] = value
+            split_param_groups.extend(group_subgroups)
+        param_groups = split_param_groups
 
     # Filter again to cover the auto-built groups above: if the model has no
     # decayed params requiring grad, the decay group is empty and would carry
@@ -1180,6 +1199,7 @@ def _build_muon_with_adamw(
     # momentum is one tensor per parameter, not two, and is read every step.
     state_offload = optimizer_config is not None and optimizer_config.state_offload == "cpu"
     state_offload_pin_memory = True if optimizer_config is None else optimizer_config.state_offload_pin_memory
+    state_offload_fraction = 0.8 if optimizer_config is None else optimizer_config.state_offload_device_memory_fraction
     # Summary-only keys; not DistributedMuon ctor args.
     expert_zero_comm = bool(muon_kwargs.pop("expert_zero_comm", False))
     adamw_lr = float(lr)
@@ -1316,6 +1336,7 @@ def _build_muon_with_adamw(
             expert_ns_max_experts=muon_kwargs.get("expert_ns_max_experts", -1),
             state_offload=state_offload,
             state_offload_pin_memory=state_offload_pin_memory,
+            state_offload_device_memory_fraction=state_offload_fraction,
         )
 
     def _make_adamw(params: List[torch.nn.Parameter]) -> Optimizer:
@@ -1372,7 +1393,7 @@ def _build_muon_with_adamw(
             )
             logger.info_rank0(
                 f"[state_offload] {name}: {type(sub).__name__} keeps momentum on host "
-                f"({resident / 1024**3:.2f} GiB of local shard momentum streamed one parameter at a time)"
+                f"({resident / 1024**3:.2f} GiB of local shard momentum, streamed in budget-sized batches)"
             )
 
     # Grad clipping groups by mesh, not by optimizer type.

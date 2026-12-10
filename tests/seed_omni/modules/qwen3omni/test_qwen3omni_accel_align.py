@@ -46,7 +46,6 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.configuration_base import get_veomni_config_class
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.base.sp_shard import sp_local_len, sp_valid_in_window
@@ -54,6 +53,7 @@ from veomni.models.seed_omni.modules.qwen3omni.hf_layout import QWEN3OMNI_HF_LAY
 from veomni.models.seed_omni.modules.qwen3omni.text_encoder.chat_template import Qwen3OmniChatTemplate
 from veomni.models.seed_omni.modules.qwen3omni.text_encoder.configuration import Qwen3OmniTextEncoderConfig
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -226,11 +226,12 @@ def _monolithic_and_split_qwen3omni(
     # bug rather than a test-only difference.
     #
     # ``Qwen3OmniMoeThinkerForConditionalGeneration`` is the *inner* half of a
-    # checkpoint: its keys are ``model.embed_tokens.weight`` and ``lm_head.weight``,
-    # without the ``thinker.`` prefix the outer
+    # checkpoint: its keys are ``model.language_model.embed_tokens.weight`` and
+    # ``lm_head.weight``, without the ``thinker.`` prefix the outer
     # ``Qwen3OmniMoeForConditionalGeneration`` adds. The layout describes the outer
     # checkpoint, so re-add the prefix rather than teaching the layout a second
-    # spelling.
+    # spelling. (Before transformers 5.23.0 the embedding sat directly on ``model``;
+    # the layout still accepts that flat form for older checkpoints.)
     te_sd = {}
     llm_sd = {}
     for key, val in monolithic.state_dict().items():
@@ -323,7 +324,7 @@ def _monolithic_reference(
     # reference has to build the same gradient for it.
     for sample in conversations:
         for item in sample:
-            item.value = monolithic.model.embed_tokens(item.value.to(device))
+            item.value = monolithic.model.language_model.embed_tokens(item.value.to(device))
 
     packed = pack_qwen3omni_conversations_for_forward(
         conversations,
