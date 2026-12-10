@@ -108,7 +108,9 @@ class FP32ReduceScatterWithLowPrecisionTransport:
     does not preserve native AVG's overflow behavior.
     """
 
-    def __init__(self, transport_dtype: torch.dtype, reduction_scale: float) -> None:
+    def __init__(
+        self, transport_dtype: torch.dtype, reduction_scale: float, *, hccl_min_input_bytes: int | None = None
+    ) -> None:
         if transport_dtype not in _SUPPORTED_TRANSPORT_DTYPES:
             raise ValueError(
                 "Low-precision ReduceScatter transport must be torch.bfloat16 or torch.float16, "
@@ -116,6 +118,7 @@ class FP32ReduceScatterWithLowPrecisionTransport:
             )
         self._transport_dtype = transport_dtype
         self._reduction_scale = reduction_scale
+        self._hccl_min_input_bytes = hccl_min_input_bytes
 
     def allocate(
         self,
@@ -164,6 +167,23 @@ class FP32ReduceScatterWithLowPrecisionTransport:
         if op != dist.ReduceOp.SUM:
             raise ValueError(f"Low-precision transport ReduceScatter requires SUM, got {op}.")
 
+        if self._hccl_min_input_bytes is not None and input_tensor.nbytes < self._hccl_min_input_bytes:
+            # FSDP delegates scaling to this hook even for small buckets on the native collective.
+            dist.reduce_scatter_tensor(output_tensor, input_tensor, op=op, group=group, async_op=False)
+        else:
+            self._exchange_and_accumulate(output_tensor, input_tensor, group, world_size)
+
+        if self._reduction_scale != 1.0:
+            output_tensor.mul_(self._reduction_scale)
+        return None
+
+    def _exchange_and_accumulate(
+        self,
+        output_tensor: torch.Tensor,
+        input_tensor: torch.Tensor,
+        group: dist.ProcessGroup,
+        world_size: int,
+    ) -> None:
         transport_input = input_tensor.to(self._transport_dtype)
         received = torch.empty_like(transport_input)
         dist.all_to_all_single(
@@ -172,15 +192,17 @@ class FP32ReduceScatterWithLowPrecisionTransport:
             group=group,
             async_op=False,
         )
-        torch.sum(
-            received.view(world_size, -1),
-            dim=0,
-            dtype=torch.float32,
-            out=output_tensor.view(-1),
-        )
-        if self._reduction_scale != 1.0:
-            output_tensor.mul_(self._reduction_scale)
-        return None
+        received = received.view(world_size, -1)
+        output = output_tensor.view(-1)
+        if self._hccl_min_input_bytes is None:
+            torch.sum(received, dim=0, dtype=torch.float32, out=output)
+        else:
+            # On Ascend, a dtype-converting sum can materialize the full receive buffer in FP32.
+            del transport_input
+            first, *peers = received.unbind(0)
+            output.copy_(first)
+            for peer in peers:
+                output.add_(peer)
 
 
 def register_fp32_reduce_scatter_with_low_precision_transport(
@@ -188,6 +210,7 @@ def register_fp32_reduce_scatter_with_low_precision_transport(
     *,
     transport_dtype: torch.dtype,
     reduction_scales: Mapping[torch.nn.Module, float],
+    hccl_min_input_bytes: int | None = None,
 ) -> int:
     """Register custom communication and move gradient scaling into the hook."""
     count = 0
@@ -199,6 +222,7 @@ def register_fp32_reduce_scatter_with_low_precision_transport(
             comm = FP32ReduceScatterWithLowPrecisionTransport(
                 transport_dtype=transport_dtype,
                 reduction_scale=reduction_scales[module],
+                hccl_min_input_bytes=hccl_min_input_bytes,
             )
             module.set_custom_reduce_scatter(comm)
             count += 1

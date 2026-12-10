@@ -145,12 +145,17 @@ The `output_dir` becomes `model.model_path` in `base.yaml`.
 
 | Module | Upstream prefixes |
 |--------|-------------------|
-| `qwen3omni_audio` | `thinker.audio_tower.*` |
-| `qwen3omni_vision` | `thinker.visual.*` |
-| `qwen3omni_text_encoder` | `thinker.model.embed_tokens.*`, `thinker.lm_head.*` |
-| `qwen3omni_llm` | the rest of `thinker.model.*` |
+| `qwen3omni_audio` | `thinker.model.audio_tower.*` |
+| `qwen3omni_vision` | `thinker.model.visual.*` |
+| `qwen3omni_text_encoder` | `thinker.model.language_model.embed_tokens.*`, `thinker.lm_head.*` |
+| `qwen3omni_llm` | the rest of `thinker.model.language_model.*` |
 | `qwen3omni_talker` | `talker.*` |
 | `qwen3omni_codec` | `code2wav.*` (encoder half from Mimi) |
+
+The layout also accepts the pre-5.23 flat spelling (`thinker.audio_tower.*`,
+`thinker.visual.*`, `thinker.model.embed_tokens.*`, `thinker.model.layers.*`) so
+checkpoints written before transformers 5.23.0 still split, and exports pick
+whichever spelling the source checkpoint actually contains.
 
 A source key belongs to the module whose prefix is the **longest** match, which
 is what keeps `embed_tokens` out of the backbone without an ordering rule.
@@ -357,7 +362,7 @@ Four things to keep in mind when editing `train/talker/modules_train.yaml`:
 * The codec is pinned to fp32 (`mixed_precision: param_dtype: float32`). It
   produces the talker's labels, and a bf16 Mimi encoder changes ~32% of the code
   indices it emits. `enable: false` would *not* do this —
-  `ModuleRuntime.build_model` reads that flag to pick the build dtype and would
+  `OmniModuleRuntime.build_model` reads that flag to pick the build dtype and would
   hand back bfloat16 weights.
 * The codec's `encode` hook all-gathers every FSDP2 unit under Mimi for the
   duration of one encode and reshards after. `encode_wav` reaches the encoder

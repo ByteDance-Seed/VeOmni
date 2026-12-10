@@ -102,10 +102,21 @@ Video processing has two stages: **temporal sampling** (selecting which frames t
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `fps` | Target sampling FPS | 2.0 |
-| `min_frames` | Minimum output frames | None |
+| `min_frames` | Minimum output frames | processor-derived (see below) |
 | `max_frames` | Maximum output frames | None |
 | `frame_factor` | Align frame count to multiples of this | None |
 | `frame_factor_remainder` | Remainder for frame alignment (e.g., 1 for counts like 1, 5, 9, 13...) | 0 |
+
+On the VLM transforms (`qwen_vl`, `minimax_m3_vl`), when `min_frames` is not set in
+`mm_configs`, the video pipeline injects `min_frames = temporal_patch_size` from the
+model's video processor. This pads clips shorter than the processor's temporal patch
+grid with their last frame (e.g. a single-frame clip becomes 2 for Qwen-VL) instead
+of crashing the processor. Valid frame counts are otherwise untouched: an explicit
+`frames` value or an fps-derived count is sampled as-is, and the processor pads odd
+counts itself during patchification. Override the floor with an explicit `min_frames`
+(any video input) or `frames` (predecoded frame lists/arrays only — encoded
+path/bytes videos are sampled by `fps` / `min_frames` / `max_frames`, and a `frames`
+value is ignored on that path).
 
 Frame sampling flow:
 1. Compute target frame count: `nframes = total_frames / video_fps * fps`
@@ -326,3 +337,48 @@ data:
     use_audio_in_video: false
     sample_rate: 16000
 ```
+
+## LeRobot Episode Export
+
+Export a LeRobot v3.0 dataset to episode-level Parquet for `build_dataset("mapping" | "iterable", ...)` using `scripts/multimodal/convert_data/lerobot_to_parquet.py` (run in a separate `lerobot==0.4.4` environment because LeRobot and VeOmni pin different `datasets` versions):
+
+```bash
+python scripts/multimodal/convert_data/lerobot_to_parquet.py \
+    --repo-id hud-evals/datavendor-test-lerobot \
+    --revision 508001e80f0907ef1d24755ea61db06e4a52450b \
+    --root ./lerobot-source \
+    --episodes 1 \
+    --output episode-1.parquet
+```
+
+- **Default episode layout**: one row per episode keeping `state`, `action`, `index`, `frame_index`, `timestamp`, `task_index` (indexing `tasks`), and extra 1D `float32` `observations` aligned on the timestep axis (single-component vectors stored as 1-element lists). Video-backed RGB cameras record `{path, start, end}` windows in `videos` (paired with `video_keys`, relative to `--root`, half-open `[start, end)` seconds on the shared MP4 timeline); image-backed RGB cameras store PNG sequences under `images`.
+- **Frame layout (`--layout frame`)**: one row per timestep with inline PNGs and original `observation.state` / `action` columns.
+
+## Weighted supervision with custom templates
+
+For text SFT examples containing message-level `loss_weight`, a custom template must
+expose `supports_loss_weights = True` and handle the weights in
+`encode_messages`. Otherwise [`process_conversation_example`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/data/data_transform.py)
+rejects the example before calling the template. The attribute can be inherited;
+an overriding encoder must preserve the weight handling or set it to `False`.
+When a fractional weight survives truncation on a supervised target, return
+`loss_weights` alongside `input_ids`, `attention_mask`, and `labels`: it must contain one finite float per
+token, aligned with `labels`, with values in `[0, 1]` (positive values must be
+normal FP32 values). Apply the same truncation to all four fields. Use zero for
+tokens excluded from supervision. For example, a three-token encoding could
+return labels `[-100, -100, 12]` and weights `[0.0, 0.0, 0.5]`.
+If all surviving target weights are binary, the template may instead encode
+weight 0 as label `-100`, leave weight 1 supervised, and omit `loss_weights`;
+the built-in ChatML template uses this optimization.
+
+The data collator packs and pads the weights with the corresponding labels. The
+training loss is `sum(weight * token_cross_entropy) / sum(weight)` over supervised
+targets: a single target weighted `0.5` is therefore not a halved mean loss. An
+entire step with zero supervised weight is rejected. An entirely unweighted step
+uses normal supervision. In a mixed batch, samples without `loss_weights` receive
+weight 1 for supervised labels and share the weighted denominator.
+
+Any non-`None` `loss_weights` field currently requires the VeOmni `qwen4_exp`
+VLM model and `chunk_loss`; it is not supported with DPO, MTP targets or router
+auxiliary loss. See [per-message loss weights](multimodal_data_processing.md#per-message-loss-weights-for-qwen-vl)
+for the supported configurations and other restrictions.

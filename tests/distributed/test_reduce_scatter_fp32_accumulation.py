@@ -4,6 +4,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -14,7 +15,7 @@ from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Replicate, Shard
 
-from scripts.ci.accelerator.launch_plan import LaunchSpec
+from scripts.ci.accelerator.launch_plan import LaunchSpec, from_parameter
 from veomni.arguments import FSDPConfig, MixedPrecisionConfig
 from veomni.arguments.arguments_types import validate_low_precision_reduce_scatter_comm
 from veomni.arguments.parser import _instantiate_recursive, parse_args
@@ -26,9 +27,10 @@ from veomni.distributed.fsdp2.reduce_scatter import (
     register_fp32_reduce_scatter_with_low_precision_transport,
 )
 from veomni.distributed.parallel_plan import SpecInfo
+from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.distributed.torch_parallelize import _configure_fsdp_gradient_reduction
 from veomni.utils import device as device_utils
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 _CI_CPU_4 = LaunchSpec(nproc=4, device="cpu")
@@ -56,6 +58,37 @@ def test_low_precision_transport_accumulates_and_outputs_fp32(monkeypatch, dtype
     assert result is None
     expected = input_tensor.to(dtype).view(2, -1).float().sum(dim=0).mul(reduction_scale)
     torch.testing.assert_close(output_tensor, expected, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("min_bytes", [16, 17])
+def test_hccl_selects_transport_at_the_fp32_input_size_threshold(monkeypatch, min_bytes):
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    input_tensor = torch.tensor([256.0, 1.002, 1.0, 1.0])
+    output_tensor = torch.empty(2)
+    group = object()
+
+    def reduce_scatter(output, source, *, op, group, async_op):
+        torch.sum(source.view(2, -1), dim=0, out=output)
+
+    with (
+        mock.patch.object(dist, "reduce_scatter_tensor", side_effect=reduce_scatter) as native,
+        mock.patch.object(
+            dist, "all_to_all_single", side_effect=lambda out, src, **kwargs: out.copy_(src)
+        ) as exchange,
+    ):
+        comm = FP32ReduceScatterWithLowPrecisionTransport(torch.bfloat16, 0.25, hccl_min_input_bytes=min_bytes)
+        comm(output_tensor, input_tensor, group, dist.ReduceOp.SUM)
+
+    if min_bytes == input_tensor.nbytes:
+        native.assert_not_called()
+        exchange.assert_called_once()
+        assert exchange.call_args.args[1].dtype == torch.bfloat16
+        input_tensor = input_tensor.bfloat16().float()
+    else:
+        exchange.assert_not_called()
+        native.assert_called_once_with(output_tensor, input_tensor, op=dist.ReduceOp.SUM, group=group, async_op=False)
+    torch.testing.assert_close(output_tensor, input_tensor.view(2, -1).sum(0) * 0.25, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -414,6 +447,7 @@ def test_low_precision_rs_flag_configuration_reaches_builder(monkeypatch, enable
         FSDPConfig,
         {
             "low_precision_reduce_scatter_comm": enabled,
+            "low_precision_reduce_scatter_min_bytes": 33554432,
             "mixed_precision": {"param_dtype": param_dtype, "reduce_dtype": "float32"},
         },
     )
@@ -435,12 +469,14 @@ def test_low_precision_rs_flag_configuration_reaches_builder(monkeypatch, enable
             model,
             mixed_precision=config.mixed_precision,
             low_precision_reduce_scatter_comm=config.low_precision_reduce_scatter_comm,
+            low_precision_reduce_scatter_min_bytes=config.low_precision_reduce_scatter_min_bytes,
             enable_gradient_checkpointing=False,
         )
         is model
     )
     assert len(calls) == 1
     assert calls[0]["low_precision_reduce_scatter_comm"] is enabled
+    assert calls[0]["low_precision_reduce_scatter_min_bytes"] == 33554432
     assert calls[0]["mixed_precision"].param_dtype == param_dtype
 
 
@@ -658,7 +694,8 @@ def test_parallelize_registers_transport_only_for_eligible_mesh(
             topology_calls.append(mesh)
             return node_local
 
-    def record_registration(model, *, transport_dtype, reduction_scales):
+    def record_registration(model, *, transport_dtype, reduction_scales, hccl_min_input_bytes):
+        assert hccl_min_input_bytes is None
         registration_calls.append((model, transport_dtype, dict(reduction_scales)))
         return len(reduction_scales)
 
@@ -766,7 +803,8 @@ def test_parallelize_checks_dense_and_expert_meshes_independently(
     registration_calls = []
     wrapping_calls = {}
 
-    def record_registration(model, *, transport_dtype, reduction_scales):
+    def record_registration(model, *, transport_dtype, reduction_scales, hccl_min_input_bytes):
+        assert hccl_min_input_bytes is None
         registration_calls.append(dict(reduction_scales))
         return len(reduction_scales)
 
@@ -1145,3 +1183,119 @@ def test_reduce_scatter_fp32_accumulation_nccl():
     from ..tools.launch_utils import torchrun
 
     torchrun(_run_reduce_scatter_nccl_and_fsdp2_step, world_size=_CI_ACCELERATOR_4.nproc)
+
+
+def _run_fsdp2_hccl_optimizer_step():
+    class Linear(nn.Linear):
+        @torch.no_grad()
+        def init_weights(self):
+            self.weight.to_local().fill_(0.125)
+
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+    _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, device_type="npu")
+    precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+
+    def build(enabled, **kwargs):
+        return torch_parallelize.build_parallelize_model(
+            Linear(32, 16, bias=False, device="meta"),
+            mixed_precision=precision,
+            enable_gradient_checkpointing=False,
+            low_precision_reduce_scatter_comm=enabled,
+            init_device="meta",
+            **kwargs,
+        )
+
+    baseline = build(False)
+    candidate = build(True, low_precision_reduce_scatter_min_bytes=0)
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    device = f"npu:{local_rank}"
+    inputs = torch.full((8, 32), 32.0 if rank == 0 else 0.125, dtype=torch.bfloat16, device=device)
+    loss_weights = torch.ones(16, dtype=torch.float32, device=device)
+    loss_weights[8:] = 2.0
+    (baseline(inputs).float() * loss_weights).sum().backward()
+    with mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
+        (candidate(inputs).float() * loss_weights).sum().backward()
+    exchange.assert_called_once()
+    assert exchange.call_args.args[1].dtype == torch.bfloat16
+
+    actual_grad = candidate.weight.grad.to_local()
+    # Each peer contributes an exact BF16 value, but their FP32 average needs the extra mantissa bit.
+    expected_grad = torch.full_like(actual_grad, 128.5 * (rank + 1))
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+    torch.testing.assert_close(actual_grad, baseline.weight.grad.to_local(), rtol=0, atol=0)
+    expected = baseline.weight.to_local().detach().clone()
+    for model in (baseline, candidate):
+        torch.optim.SGD(model.parameters(), lr=0.125).step()
+    torch.testing.assert_close(candidate.weight.to_local(), baseline.weight.to_local(), rtol=0, atol=0)
+    assert not torch.equal(candidate.weight.to_local(), expected)
+
+
+def _run_fsdp2_hccl_expert_optimizer_step():
+    from ..utils.test_extra_parallel import ToyMoeAndEmbedModel
+
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+    _init_parallel_state(
+        dp_size=world_size,
+        dp_shard_size=world_size,
+        device_type="npu",
+        extra_parallel_sizes=(2, 1),
+        extra_parallel_names=("ep", "emb"),
+        extra_parallel_placement_innermost=(False, False),
+    )
+    precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+
+    def build(enabled, **kwargs):
+        return torch_parallelize.build_parallelize_model(
+            ToyMoeAndEmbedModel(),
+            mixed_precision=precision,
+            enable_gradient_checkpointing=False,
+            low_precision_reduce_scatter_comm=enabled,
+            init_device="meta",
+            **kwargs,
+        )
+
+    baseline = build(False)
+    fallback = build(True)
+    candidate = build(True, low_precision_reduce_scatter_min_bytes=0)
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    inputs = torch.full((16,), (rank + 1) / 8, dtype=torch.bfloat16, device=f"npu:{local_rank}")
+    factor = (rank + 1) / world_size
+    (baseline(inputs).float() * factor).backward()
+    with mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
+        (candidate(inputs).float() * factor).backward()
+    group_sizes = {dist.get_world_size(call.kwargs["group"]) for call in exchange.call_args_list}
+    assert group_sizes == {world_size, world_size // 2}
+    assert all(call.args[1].dtype == torch.bfloat16 for call in exchange.call_args_list)
+    with (
+        mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange,
+        mock.patch.object(dist, "reduce_scatter_tensor", wraps=dist.reduce_scatter_tensor) as native,
+    ):
+        (fallback(inputs).float() * factor).backward()
+    exchange.assert_not_called()
+    assert {dist.get_world_size(call.kwargs["group"]) for call in native.call_args_list} == {
+        world_size,
+        world_size // 2,
+    }
+    assert all(call.args[1].dtype == torch.float32 for call in native.call_args_list)
+    for model in (candidate, fallback):
+        for actual, expected in zip(model.parameters(), baseline.parameters(), strict=True):
+            torch.testing.assert_close(actual.grad.to_local(), expected.grad.to_local(), rtol=0, atol=0)
+    for model in (baseline, candidate, fallback):
+        torch.optim.SGD(model.parameters(), lr=0.125).step()
+    for model in (candidate, fallback):
+        for actual, expected in zip(model.parameters(), baseline.parameters(), strict=True):
+            torch.testing.assert_close(actual.to_local(), expected.to_local(), rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=from_parameter("world_size"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU devices")
+@pytest.mark.parametrize("world_size", [pytest.param(2, id="dense"), pytest.param(4, id="ep2")])
+def test_reduce_scatter_fp32_accumulation_hccl(world_size):
+    from ..tools.launch_utils import torchrun
+
+    if device_utils.get_torch_device().device_count() < world_size:
+        pytest.skip(f"requires {world_size} Ascend NPU devices")
+    case = _run_fsdp2_hccl_optimizer_step if world_size == 2 else _run_fsdp2_hccl_expert_optimizer_step
+    torchrun(case, world_size=world_size)

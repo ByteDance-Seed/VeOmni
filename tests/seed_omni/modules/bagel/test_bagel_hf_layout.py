@@ -459,7 +459,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         OmniInferArguments,
         OmniModelRuntimeArguments,
     )
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
     from veomni.trainer.omni.omni_inferencer import OmniInferencer
 
     monkeypatch.setattr(accelerate.utils, "get_max_memory", lambda max_memory=None: {"cpu": 10**10})
@@ -495,7 +495,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         omni_cfg = inferencer.omni_model_runtime.to_hf_config()
         omni_cfg.load_checkpoint_sidecars(inferencer.checkpoint_root)
         for name in (VAE, TEXT_ENCODER):
-            rt = ModuleRuntime(
+            rt = OmniModuleRuntime(
                 inferencer.omni_model_runtime.modules[name],
                 name,
                 module_config=omni_cfg._module_configs[name],

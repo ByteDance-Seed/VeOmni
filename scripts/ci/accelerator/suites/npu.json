@@ -25,20 +25,6 @@
     ]
   },
   {
-    "name": "qwen4-hybrid-native-unit",
-    "suite": "unit",
-    "args": [
-      "-v",
-      "-s",
-      "-x",
-      "tests/parallel/ulysses/test_qwen4_exp_ulysses.py::test_qwen4_exp_compact_qsa_hybrid_u2cp2_matches_full_sequence",
-      "tests/parallel/ulysses/test_qwen4_exp_ulysses.py::test_qwen4_exp_gated_deltanet_hybrid_u2cp2_matches_full_sequence",
-      "tests/parallel/ulysses/test_qwen4_exp_ulysses.py::test_qwen4_exp_compact_qsa_cp_nondivisible_heads_matches_full_sequence",
-      "tests/parallel/ulysses/test_qwen4_exp_ulysses.py::test_qwen4_exp_ple_token_and_hidden_halos_match_full_sequence_hybrid",
-      "tests/parallel/ulysses/test_qwen4_exp_ulysses.py::test_qwen4_exp_vlm_placeholder_crossing_shards_matches_full_sequence_hybrid"
-    ]
-  },
-  {
     "name": "npu-unit-02",
     "suite": "unit",
     "args": [
@@ -330,6 +316,16 @@
     ]
   },
   {
+    "name": "npu-fsdp2-low-precision-reduce-scatter",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_reduce_scatter_fp32_accumulation.py::test_reduce_scatter_fp32_accumulation_hccl"
+    ]
+  },
+  {
     "name": "npu-unit-24",
     "suite": "unit",
     "args": [
@@ -591,6 +587,28 @@
       "-s",
       "-x",
       "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
     ]
   }
 ]

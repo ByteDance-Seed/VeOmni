@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Optional
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -36,10 +36,10 @@ def build_latent_grid(latent_shape: Sequence[int], patch_size: Sequence[int] = (
 def latent_temporal_positions(
     grid_t: int,
     *,
-    fps: Optional[float] = None,
+    fps: float | None = None,
     base_fps: float = 24.0,
     temporal_compression_factor: int = 4,
-    enable_fps_modulation: Optional[bool] = None,
+    enable_fps_modulation: bool | None = None,
     temporal_offset: float = 0.0,
     device=None,
 ) -> Tensor:
@@ -86,7 +86,7 @@ def build_segmented_text_position_ids(num_tokens_per_segment: Sequence[int], *, 
 def build_segmented_latent_position_ids(
     grids: Sequence[Sequence[int]],
     *,
-    fps: Sequence[Optional[float]],
+    fps: Sequence[float | None],
     temporal_offsets: Sequence[float],
     device=None,
     **temporal_kwargs,
@@ -123,20 +123,54 @@ def interleave_mrope_frequencies(axis_frequencies: Tensor, mrope_section: Sequen
 
 
 class MotRope(nn.Module):
-    """``(3, L)`` position ids -> ``(cos, sin)`` tables of shape ``(L, head_dim)``."""
+    """``(3, L)`` position ids -> ``(cos, sin)`` tables of shape ``(L, head_dim)``.
+
+    ``inv_freq`` stays fp32. A module-wide ``.to(bfloat16)`` would otherwise round
+    the table, and casting it back cannot recover the angles at the generation
+    offset (prompt length plus the 15000 modality margin).
+    """
 
     def __init__(self, head_dim: int, *, rope_theta: float, mrope_section: Sequence[int], interleaved: bool = True):
         super().__init__()
         if sum(mrope_section) != head_dim // 2:
             raise ValueError(f"mrope_section {tuple(mrope_section)} must sum to head_dim/2 = {head_dim // 2}.")
+        self.head_dim = int(head_dim)
+        self.rope_theta = float(rope_theta)
         self.mrope_section = tuple(int(size) for size in mrope_section)
         self.interleaved = interleaved
-        steps = torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
-        self.register_buffer("inv_freq", 1.0 / (rope_theta**steps), persistent=False)
+        self.register_buffer("inv_freq", self._build_inv_freq(torch.device("cpu")), persistent=False)
+
+    def _build_inv_freq(self, device: torch.device) -> Tensor:
+        steps = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim
+        return 1.0 / (self.rope_theta**steps)
+
+    def _rebuild_inv_freq(self) -> None:
+        """Replace the fp32 table. ``from_pretrained`` installs an uninitialized copy and skips ``_apply``."""
+        inv_freq = self.inv_freq
+        if inv_freq.device.type == "meta":
+            return
+        self.inv_freq = self._build_inv_freq(inv_freq.device)
+
+    def _apply(self, fn, recurse: bool = True) -> nn.Module:
+        """Rebuild the fp32 table after a dtype or device cast, including ``to_empty``."""
+        module = super()._apply(fn, recurse=recurse)
+        self._rebuild_inv_freq()
+        return module
 
     def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:
-        inv_freq = self.inv_freq.to(device=position_ids.device, dtype=torch.float32)
-        angles = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq.view(1, 1, -1)
+        inv_freq = self.inv_freq
+        if inv_freq.device != position_ids.device or inv_freq.dtype != torch.float32:
+            inv_freq = self._build_inv_freq(position_ids.device)
+            self.inv_freq = inv_freq
+        position_ids = position_ids.to(dtype=torch.float32)
+        device_type = position_ids.device.type
+        autocast = (
+            torch.autocast(device_type=device_type, enabled=False)
+            if torch.amp.is_autocast_available(device_type)
+            else nullcontext()
+        )
+        with autocast:
+            angles = position_ids.unsqueeze(-1) * inv_freq.view(1, 1, -1)
         mixed = interleave_mrope_frequencies(angles, self.mrope_section, interleaved=self.interleaved)
         emb = torch.cat((mixed, mixed), dim=-1)  # rotate-half layout
         return emb.cos(), emb.sin()

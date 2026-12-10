@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.omni_model_runtime import OmniModelRuntime
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.trainer.callbacks.base import TrainerState
 from veomni.trainer.omni.omni_trainer import OmniTrainer, cascade_module_reshard
@@ -59,7 +59,7 @@ def test_the_export_stage_reaches_every_module_checkpoint_manager():
     managers = {name: MagicMock() for name in ("a", "b")}
     module_runtimes = {}
     for name, manager in managers.items():
-        runtime = ModuleRuntime.__new__(ModuleRuntime)
+        runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
         runtime.checkpoint = manager
         module_runtimes[name] = runtime
     trainer = OmniTrainer.__new__(OmniTrainer)

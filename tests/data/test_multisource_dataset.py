@@ -896,6 +896,24 @@ def test_build_weighted_multisource_dataset_preserves_cursor_on_resume(tmp_path)
     it_resumed = iter(ds_resumed)
     assert [next(it_resumed)["input_ids"] for _ in range(5)] == expected
 
+    # Matching attestations and bytes do not make a different file manifest
+    # the same stream. Its cursor must be rejected before replay.
+    other_file = tmp_path / "replacement.jsonl"
+    other_file.write_bytes(data_file.read_bytes())
+    manifest = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    manifest["sources"] = [str(other_file)]
+    config_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    other = dataset_mod.build_weighted_multisource_dataset(
+        train_path=str(config_path),
+        transform=_transform,
+        shuffle=False,
+        dataset_repeat=True,
+        resume_input_contract="sha256:" + "a" * 64,
+        resume_input_deterministic=True,
+    )
+    with pytest.raises(ValueError, match="identity|fingerprint"):
+        other.load_state_dict(saved)
+
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("stopping_strategy", ["first_exhausted", "all_exhausted", "never_exhausted"])
@@ -1189,3 +1207,40 @@ def test_multisource_dataset_chain(tmp_path):
 
 if __name__ == "__main__":
     _main_distributed_test()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("level", ["sample", "token"])
+def test_unsharded_upstream_splits_samples_disjointly_across_dp_ranks(level):
+    """With ``upstream_sharded=False`` every rank reads the full sources and keeps every
+    ``dp_size``-th draw, so the ranks must partition the stream without duplicates."""
+    dp_size = 4
+    sources = {"a": 40, "b": 60}
+
+    def _rank_samples(dp_rank):
+        datasets = [
+            MockIterableDataset([{"input_ids": [1] * (1 + i % 3), "uid": f"{name}{i}"} for i in range(n)], name=name)
+            for name, n in sources.items()
+        ]
+        parallel_state = type("_PS", (), {"dp_rank": dp_rank, "dp_size": dp_size})()
+        with patch("veomni.data.dataset.get_parallel_state", return_value=parallel_state):
+            dataset = WeightedMultiSourceDataset(
+                datasets=datasets,
+                weights=[0.5, 0.5],
+                seed=7,
+                level=level,
+                upstream_sharded=False,
+                stopping_strategy="first_exhausted",
+            )
+        dataset.set_epoch(1)
+        return [sample["uid"] for sample in dataset]
+
+    per_rank = [_rank_samples(rank) for rank in range(dp_size)]
+    merged = [uid for uids in per_rank for uid in uids]
+    assert len(merged) == len(set(merged)), "the same sample was assigned to more than one dp rank"
+    # Each rank keeps one draw out of every dp_size, so shard sizes differ by at most one.
+    assert max(map(len, per_rank)) - min(map(len, per_rank)) <= 1
+    # Together the ranks cover an in-order prefix of every source (no sample skipped).
+    for name in sources:
+        consumed = sorted(int(uid[len(name) :]) for uid in merged if uid.startswith(name))
+        assert consumed == list(range(len(consumed)))
