@@ -38,16 +38,44 @@ from __future__ import annotations
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
 
 
+def _unwrap_hub_kernel_torch_impl(fn):
+    """Extract the undecorated pure-torch callable from a hub-kernel fallback wrapper.
+
+    ``use_kernel_func_from_hub_with_fallback`` wraps the pure-torch implementation
+    with ``@functools.wraps`` and then passes that wrapper to
+    ``use_kernel_forward_from_hub``. When ``kernels>=0.19`` is installed,
+    ``use_kernel_forward_from_hub`` returns a ``Func(nn.Module)`` instance whose
+    ``forward`` closure holds the ``functools.wraps`` wrapper rather than exposing
+    ``__wrapped__`` directly on the outer object.
+    """
+    if fn is None:
+        return None
+    direct = getattr(fn, "__wrapped__", None)
+    if callable(direct):
+        return direct
+    fwd = getattr(fn, "forward", None)
+    for cell in getattr(fwd, "__closure__", None) or ():
+        try:
+            obj = cell.cell_contents
+        except ValueError:
+            continue
+        inner = getattr(obj, "__wrapped__", None)
+        if callable(inner):
+            return inner
+    return None
+
+
 def torch_gdn_reference():
     """Return HF's pure-torch chunk gated-delta-rule, regardless of the FLA binding.
 
     ``functools.wraps`` in the fallback decorator leaves the undecorated
-    implementation on ``__wrapped__``. Using it keeps these comparisons pinned to
+    implementation on ``__wrapped__`` (directly or inside the ``kernels`` module
+    wrapper's ``forward`` closure). Using it keeps these comparisons pinned to
     the reference math VeOmni implements, which is what the eager and fused
     kernels are supposed to match, instead of to whichever kernel the
     environment resolved.
     """
-    reference = getattr(torch_chunk_gated_delta_rule, "__wrapped__", None)
+    reference = _unwrap_hub_kernel_torch_impl(torch_chunk_gated_delta_rule)
     assert reference is not None, (
         "torch_chunk_gated_delta_rule has no __wrapped__; transformers changed how the "
         "hub-kernel fallback exposes its torch implementation"
@@ -71,6 +99,6 @@ def pin_hf_gdn_module_globals(modeling_module, monkeypatch) -> None:
     """
     monkeypatch.setattr(modeling_module, "torch_chunk_gated_delta_rule", torch_gdn_reference())
     for name in ("causal_conv1d_fn", "causal_conv1d_update"):
-        torch_impl = getattr(getattr(modeling_module, name, None), "__wrapped__", None)
+        torch_impl = _unwrap_hub_kernel_torch_impl(getattr(modeling_module, name, None))
         if torch_impl is not None:
             monkeypatch.setattr(modeling_module, name, torch_impl)

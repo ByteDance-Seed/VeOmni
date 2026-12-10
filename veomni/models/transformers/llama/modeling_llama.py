@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.llama.modeling_llama
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 from collections.abc import Callable
 from functools import partial

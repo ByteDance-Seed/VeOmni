@@ -18,7 +18,7 @@
 # or ``flash_attn`` installed: eager fallbacks for the linear-attention kernels live
 # in ``veomni.ops.kernels.kda.kimi_k3.eager``.
 # Upstream-Module: moonshotai/Kimi-K3 (modeling_kimi_k3.py, modeling_kimi_linear.py)
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 import os

@@ -65,7 +65,7 @@ def _text_config(modeling, **overrides):
         rotary_dim=4,
         num_local_experts=2,
         num_experts_per_tok=1,
-        layer_types=["minimax_m3_sparse"],
+        layer_types=["indexed_attention"],
         mlp_layer_types=["dense"],
         bos_token_id=1,
         eos_token_id=2,
@@ -106,7 +106,7 @@ class _VarlenReferenceAttention:
         return torch.cat(outputs, dim=2).transpose(1, 2), None
 
 
-@pytest.mark.parametrize("layer_type", ["minimax_m3_sparse", "full_attention"], ids=["sparse", "full"])
+@pytest.mark.parametrize("layer_type", ["indexed_attention", "full_attention"], ids=["sparse", "full"])
 def test_minimax_m3_vl_packed_attention_matches_separate_samples(layer_type):
     """Packed samples match the upstream model run per sample, in forward and backward."""
     model = modeling.MiniMaxM3VLTextModel(_text_config(modeling, layer_types=[layer_type])).eval()
@@ -196,7 +196,7 @@ def test_minimax_m3_vl_sparse_layers_never_bind_the_standard_attention():
         _text_config(
             modeling,
             num_hidden_layers=2,
-            layer_types=["minimax_m3_sparse", "full_attention"],
+            layer_types=["indexed_attention", "full_attention"],
             mlp_layer_types=["dense", "dense"],
         )
     )

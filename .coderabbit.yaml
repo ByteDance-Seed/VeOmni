@@ -45,7 +45,7 @@ reviews:
         Focus on model loading, standalone HF-derived modeling_<model>.py modules, and multi-backend safety.
         - Model registration must happen at import time.
         - config model_type must match the registry key.
-        - New modeling must target transformers 5.24.1 and FSDP2, using instance-local VeomniOp handles.
+        - New modeling must target transformers 5.27.0 and FSDP2, using instance-local VeomniOp handles.
         - NPU-only imports and structural branches must be guarded explicitly with is_torch_npu_available() or IS_NPU_AVAILABLE (never `not IS_CUDA_AVAILABLE`).
     - path: "veomni/checkpoint/**"
       instructions: |
