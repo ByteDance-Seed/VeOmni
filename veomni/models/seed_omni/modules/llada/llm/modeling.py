@@ -45,7 +45,6 @@ from transformers.utils import TransformersKwargs, auto_docstring
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
-from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from ......distributed.parallel_plan import ParallelPlan
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
@@ -63,6 +62,7 @@ from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from ..text_encoder.modeling import TrainingMixin as _LladaTextEncoderTrainingMixin
+from ..text_encoder.modeling import add_packed_varlen_kwargs
 from ..text_encoder.processing import apply_dllm_masking
 from .configuration import LLaDAConfig, LladaLlmConfig
 
@@ -732,6 +732,7 @@ class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
         label_parts: list[torch.Tensor] = []
         weight_parts: list[torch.Tensor] = []
         pos_parts: list[torch.Tensor] = []
+        sample_lengths: list[int] = []
 
         for sample in conversation_list:
             sample_text_items = [
@@ -756,13 +757,19 @@ class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
                 sample_len += n
             if sample_len > 0:
                 pos_parts.append(torch.arange(sample_len, device=device, dtype=torch.long))
+                sample_lengths.append(sample_len)
 
         batch: dict[str, Any] = {
             "inputs_embeds": torch.cat(embed_parts, dim=0).unsqueeze(0),
             "attention_mask": torch.cat(attn_parts, dim=0).unsqueeze(0),
             "position_ids": torch.cat(pos_parts, dim=0).unsqueeze(0),
         }
-        add_flash_attention_kwargs_from_position_ids(batch)
+        varlen_keys = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+        if all(k in kwargs for k in varlen_keys):
+            for k in varlen_keys:
+                batch[k] = kwargs[k]
+        else:
+            add_packed_varlen_kwargs(batch, sample_lengths, device)
         self._masked_targets = {
             "labels": torch.cat(label_parts, dim=0).unsqueeze(0),
             "loss_weight": torch.cat(weight_parts, dim=0).unsqueeze(0),

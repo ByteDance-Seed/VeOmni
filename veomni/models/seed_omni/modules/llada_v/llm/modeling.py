@@ -27,13 +27,13 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from ......utils.constants import IGNORE_INDEX
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...llada.llm.modeling import _BACKBONE_KEYS, LladaMaskingMixin, LLaDAModel
 from ...llada.text_encoder.modeling import TrainingMixin as _LladaTextEncoderTrainingMixin
+from ...llada.text_encoder.modeling import add_packed_varlen_kwargs
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaVLlmConfig
 
@@ -68,6 +68,7 @@ class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
         label_parts: list[torch.Tensor] = []
         weight_parts: list[torch.Tensor] = []
         pos_parts: list[torch.Tensor] = []
+        sample_lengths: list[int] = []
 
         # Infer target device/dtype from the first text embedding segment.
         device: torch.device | None = None
@@ -138,13 +139,14 @@ class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
                         has_image = True
             if sample_len > 0:
                 pos_parts.append(torch.arange(sample_len, device=device, dtype=torch.long))
+                sample_lengths.append(sample_len)
 
         batch: dict[str, Any] = {
             "inputs_embeds": torch.cat(embed_parts, dim=0).unsqueeze(0),
             "attention_mask": torch.cat(attn_parts, dim=0).unsqueeze(0),
             "position_ids": torch.cat(pos_parts, dim=0).unsqueeze(0),
         }
-        add_flash_attention_kwargs_from_position_ids(batch)
+        add_packed_varlen_kwargs(batch, sample_lengths, device)
         if not has_image and _vision_dummy_anchor is not None:
             batch["vision_dummy_anchor"] = _vision_dummy_anchor.to(device=device)
 

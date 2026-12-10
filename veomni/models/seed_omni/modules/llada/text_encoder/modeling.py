@@ -34,7 +34,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
 from ......utils.constants import IGNORE_INDEX
@@ -47,6 +46,23 @@ from .processing import LladaTextEncoderPreprocessor
 
 #: Emitted when the masked span is fully decoded (or truncated by EOS).
 SIGNAL_TEXT_DONE = "text_done"
+
+
+def add_packed_varlen_kwargs(
+    batch: dict[str, Any],
+    sample_lengths: list[int],
+    device: torch.device,
+) -> None:
+    """Populate FlashAttention varlen kwargs from CPU ``sample_lengths`` with zero host-device syncs."""
+    cu_cpu = torch.zeros(len(sample_lengths) + 1, dtype=torch.int32)
+    if sample_lengths:
+        cu_cpu[1:] = torch.tensor(sample_lengths, dtype=torch.int32).cumsum(0)
+    cu = cu_cpu.to(device=device)
+    max_len = max(sample_lengths, default=0)
+    batch["cu_seq_lens_q"] = cu
+    batch["cu_seq_lens_k"] = cu
+    batch["max_length_q"] = max_len
+    batch["max_length_k"] = max_len
 
 
 def _count_supervised_samples(micro_batch: dict[str, torch.Tensor]) -> int:
@@ -114,6 +130,7 @@ class TrainingMixin(TrainingModuleMixin):
         labels: list[torch.Tensor] = []
         loss_weight: list[torch.Tensor] = []
         position_ids: list[torch.Tensor] = []
+        sample_lengths: list[int] = []
         item_spans: list[tuple[Any, int]] = []
         has_loss_weight = True
 
@@ -145,6 +162,7 @@ class TrainingMixin(TrainingModuleMixin):
                 item_spans.append((item, n))
                 sample_len += n
             position_ids.append(torch.arange(sample_len, device=device, dtype=torch.long))
+            sample_lengths.append(sample_len)
 
         self._micro_batch_num_samples = (
             self._count_conversation_samples(conversation_list) if has_loss_weight else len(conversation_list)
@@ -157,7 +175,7 @@ class TrainingMixin(TrainingModuleMixin):
         }
         if has_loss_weight:
             packed["loss_weight"] = torch.cat(loss_weight).unsqueeze(0)
-        add_flash_attention_kwargs_from_position_ids(packed)
+        add_packed_varlen_kwargs(packed, sample_lengths, device)
         self._packed_meta = packed
         self._text_item_spans = item_spans
         return {"input_ids": torch.cat(input_ids).unsqueeze(0)}
