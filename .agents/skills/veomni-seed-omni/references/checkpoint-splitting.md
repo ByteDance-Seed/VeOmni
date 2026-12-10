@@ -140,30 +140,31 @@ Validate layouts with a round trip: load the upstream root, export via
      `tie_word_embeddings = False` so shared post-load tying does not call
      `get_output_embeddings()`.
 
-5. **Row-padded sharded tables (PLE / n-gram embeddings).**
-   - When a module zero-pads dim 0 of sharded tables at load time for
-     divisibility across `extra_parallel` ranks:
-     - Implement `is_dim0_zero_pad()`, `checkpoint_row_counts()`, and
-       `crop_hf_export_tensor()` on its checkpoint tensor converter so
-       streaming load and DCP (`veomni/checkpoint/row_crop.py`) stay aligned.
-     - Register `export_state` on `OmniHFModuleLayout` to crop padded rows back
-       to logical checkpoint row counts (narrowing 2D `DTensor` shards locally
-       without full-table all-gather).
-     - In `validate_module_state`, check logical vs padded dim-0 bounds plus
+5. **Dimension-padded sharded weights.**
+   - When a module zero-pads a weight dimension at load time for parallel
+     divisibility across ranks:
+     - Implement the converter's padding and row-crop hooks
+       (`is_dim0_zero_pad()`, `checkpoint_row_counts()`,
+       `crop_hf_export_tensor()`) so streaming load and DCP
+       (`veomni/checkpoint/row_crop.py`) stay consistent.
+     - Register `export_state` on `OmniHFModuleLayout` to crop padded slices
+       back to logical checkpoint shapes (narrowing `DTensor` shards locally
+       without a full-table all-gather).
+     - In `validate_module_state`, check logical-vs-padded dim bounds plus
        trailing shape equality.
-     - In round-trip tests, set the divisibility divisor so
-       `padded_rows > logical_rows` actually exercises padding and cropping,
-       and construct unpadded source shards **independently** of the export
-       helper under test (never tautologically).
+     - In round-trip tests, choose dimensions where `padded_rows > logical_rows`
+       so padding and cropping actually execute, and construct unpadded source
+       fixtures **independently** of the export helper under test (never
+       tautologically).
 
 6. **Safetensors vs `.bin` & upstream config aliases.**
    - `safe_open` cannot read PyTorch pickle `.bin` files. Either load `.bin`
      through `torch.load` or detect it up front with an actionable error naming
      conversion or `safe_serialization=True`. Note in docs that
      `save_hf_weights` export requires safetensors source weights.
-   - If a checkpoint uses a newer/alias `model_type` or custom Python
-     remote-code tokenizer/processor, normalize config fields in `hf_layout.py`
-     and register all supported upstream `model_type` aliases cleanly.
+   - If upstream checkpoints ship alias `model_type` names or custom
+     remote-code tokenizer/processor schemas, normalize config fields in
+     `hf_layout.py` and register all supported `model_type` keys cleanly.
 
 ## Validation
 

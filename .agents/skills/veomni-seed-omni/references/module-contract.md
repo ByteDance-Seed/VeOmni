@@ -28,8 +28,7 @@ modules/<family>/<submodule>/
   - Do **not** create an `accelerated/` directory or an `XxxAccelerated` class.
     There is one class per module.
   - Do **not** create a family-level `carrier.py` side-channel module. Keep
-    per-item metadata key constants on the producing submodule (e.g. `_OMNI_GRID`
-    in `vision/processing.py`, signal constants in `text_encoder/modeling.py`).
+    per-item metadata key constants in the producing submodule.
 - **Registration** (the module's own `__init__.py`, keyed by
   `config.model_type`): `OMNI_CONFIG_REGISTRY`, `OMNI_MODEL_REGISTRY`, and
   optional `OMNI_PROCESSOR_REGISTRY`. There is no accelerated registry.
@@ -43,45 +42,44 @@ modules/<family>/<submodule>/
   `forward_pre` / `encode_pre` / `decode_pre` and `generate*` endpoints must
   accept `**kwargs` (test with a collated multisource batch).
 - **Inter-module state handoff (explicit `batch` / `ctx`, never `carrier.py` or `conversation_list[0][0].meta`)**:
-  - `ConversationItem.value` / `meta` carries **per-item modality payloads and immutable CPU item metadata** (`_OMNI_TOKEN_LEN`, `labels`, CPU `grid_thw`, raw CPU `input_ids`).
-  - **Training auxiliary tensors** (e.g. per-layer PLE/n-gram embeddings, pre-mixer hidden states, MTP handoff context, `mtp_hidden_states`) flow through SeedOmni's native `batch` dict: producer `post_forward` returns `{"conversation_list": conv, "<key>": value}` (`TrainingGraph` runs `batch.update(outputs)`), consumer `pre_forward` declares explicit keyword parameters (`<key>=None, **kwargs`), and consumer `post_forward` clears consumed keys to `None` so activations are freed immediately.
-  - **Inference FSM step state** (e.g. phase, pending token IDs, draft/verify embeds, rollback counts) flows through the FSM `ctx` dict via explicit keyword arguments and return dict keys on `generate*` endpoints (`OmniModel._run_generation_node` runs `ctx.update(out)`).
-  - **Never** stash batch-level tensors or FSM state onto `conversation_list[0][0].meta` or introduce a `carrier.py` anchor helper.
+  - `ConversationItem.value` / `meta` carries **per-item modality payloads and immutable CPU item metadata** (`_OMNI_TOKEN_LEN`, `labels`, per-item CPU geometry or raw IDs).
+  - **Training auxiliary activations and handoff state** flow through SeedOmni's native `batch` dict: producer `post_forward` returns `{"conversation_list": conv, "<key>": value}` (`TrainingGraph` runs `batch.update(outputs)`), consumer `pre_forward` declares explicit keyword parameters (`<key>=None, **kwargs`), and consumer `post_forward` clears consumed keys to `None` so activations are freed immediately.
+  - **Inference FSM step state** flows through the FSM `ctx` dict via explicit keyword arguments and return dict keys on `generate*` endpoints (`OmniModel._run_generation_node` runs `ctx.update(out)`).
+  - **Never** stash batch-level tensors or FSM step state onto `conversation_list[0][0].meta` or introduce a `carrier.py` anchor helper.
 - **`generate()` MUST delegate through `self.forward(...)`**:
-  - Every compute module's `generate()` (and custom FSM endpoints) must call `self.forward(...)` (or `self.encode()` on `TextEncoder`) rather than invoking inner submodules (`self.visual`, `self.language_model`, `self.ple_embeddings`) directly. Bypassing `self.forward(...)` skips FSDP2/DDP hooks and lets training and inference silently diverge. Pin this with a spy test.
-  - Every text-emitting FSM endpoint (both standard AR `generate()` and speculative verify) must honor `generation_kwargs.get("max_new_tokens")` and check stop tokens & remaining token budget on every emitted token before emitting `FSM_SIGNAL_KEY` (truncating multi-token speculative accepts to remaining budget so output never overshoots).
+  - Every compute module's `generate()` (and custom FSM endpoints) must call `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`) rather than invoking inner submodules directly. Bypassing `self.forward(...)` skips FSDP2/DDP hooks and lets training and inference silently diverge. Pin this with a spy test.
+  - Every token-emitting FSM endpoint must enforce both stop tokens and `generation_kwargs.get("max_new_tokens")` per emitted token (truncating multi-token steps to the remaining budget) before emitting `FSM_SIGNAL_KEY`.
 - **Cross-device safety**: in `pre_forward`, `forward`, and `generate`, move incoming cross-module tensors to `(self.device, self.dtype)` rather than assuming the upstream module ran on the same device.
 - **Zero implicit host-device syncs**:
-  - Compute `packed_seq_lens` (`list[int]`), `grid_rows` (`list[list[int]]`), per-item CPU `grid_thw`, and supervised token counts (`int`) on CPU **before** calling `.to(device, non_blocking=True)`.
-  - Never read device tensors back to Python (`.tolist()`, `.item()`, or GPU scalar `if num_supervised > 0:`) inside `pre_forward`, `forward`, loss helpers, or `generate` metadata preparation.
+  - Keep control-flow and shape metadata (sequence lengths, geometric grids, supervised target counts) on CPU **before** calling `.to(device, non_blocking=True)`.
+  - Never read device tensors back to Python (`.tolist()`, `.item()`, or GPU scalar conditions) inside `pre_forward`, `forward`, loss helpers, or `generate` metadata preparation.
 - Use `@pre_forward("<method>")` and `@post_forward("<method>")` when a module
   has multiple graph call-sites.
 - **Losses & `_loss_tokens`**:
   - Return loss under `"_loss"` (`LOSS_KEY = "_loss"`), reduced to a scalar over
     the module's micro-batch (decode losses reduce over `ps.fsdp_group`; see
     `.agents/knowledge/veomni-seed-omni.md` constraint 2).
-  - For multi-loss modules (e.g. `ce_loss` + `mtp_loss`), emit matching
-    `{loss_name: tensor}` dicts for both `"_loss"` and `"_loss_tokens"` (summed
-    over the exact same reduction group as the loss) and implement
+  - For modules emitting multiple loss terms, return matching
+    `{loss_name: tensor}` dicts for both `"_loss"` and `"_loss_tokens"` (each
+    count summed over the exact same reduction group as its loss) and implement
     `count_loss_tokens(self, method, micro_batches)` for
     `train.loss_reduction="token_mean"` across `num_micro_steps > 1`
     (`docs/seed_omni/mixins/loss_tokens.md`).
-- **Per-module freezing & custom frozen storage dtype**:
+- **Per-module freezing & custom storage dtypes**:
   - Use the standard `freeze: bool` config field + `freeze_model(self)` hook
-    called by `OmniModuleRuntime` rather than inventing duplicate `freeze_<name>`
-    config flags on an independently freezable module.
+    called by `OmniModuleRuntime` rather than inventing model-specific
+    `freeze_<name>` config aliases for an independently freezable module.
   - `OmniModuleRuntime` calls `freeze_model()` **before** `_build_parallelized_model()`,
     where `mixed_precision.enable=True` runs `model.float()`. If a frozen module
-    supports a custom parameter storage dtype (e.g. `frozen_dtype: "bfloat16"`
-    for large PLE/n-gram tables), enforce it across/after parallelization (e.g.
-    via `build_parallelize_model(weights_path=..., args=...)` +
-    `torch.utils.swap_tensors` on `DTensor` shards, never mutating `DTensor.data`).
-- **Custom ops & decode kernels**:
-  - Register missing or custom kernels (e.g. 1-token `causal_conv1d_update`,
-    `recurrent_gated_delta_rule`) through `/veomni-new-op` (`VeomniOp`) and
-    dispatch strictly from `self.config.ops_config`. Never inline ad-hoc kernel
-    wrappers, `inspect.unwrap` hacks on hub kernels, or untested accelerator
-    backends inside module `modeling.py`.
+    supports a custom parameter storage dtype, enforce it across/after
+    parallelization (via `build_parallelize_model(weights_path=..., args=...)`
+    and `torch.utils.swap_tensors` on `DTensor` shards, never mutating
+    `DTensor.data`).
+- **Custom ops & kernels**:
+  - Register missing or custom kernels through `/veomni-new-op` (`VeomniOp`)
+    and dispatch strictly from `self.config.ops_config`. Never inline ad-hoc
+    kernel wrappers, `inspect.unwrap` workarounds on upstream kernels, or
+    untested accelerator backends inside module `modeling.py`.
 - Mutate `ConversationItem` fields in place and return `{"conversation_list": conversation}`.
 - Store tokenizers/processors in the owning module subfolder via `get_assets()` /
   `attach_module_assets`. Bind extractors under `_processor` as well as

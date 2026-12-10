@@ -70,23 +70,23 @@ chat templates, raw data transforms, or request preprocessing.
 
 - **Carrier vs `batch` / `ctx` ownership**:
   - Keep **per-item modality payloads and immutable CPU item metadata** on
-    `ConversationItem` (`value`, `_OMNI_TOKEN_LEN`, `labels`, CPU `_OMNI_GRID` /
-    `grid_thw`, raw CPU `input_ids`).
-  - Pass **auxiliary inter-module tensors** (e.g. per-layer PLE/n-gram
-    embeddings, pre-mixer hidden states, MTP handoff context,
-    `mtp_hidden_states`) via explicit `batch` keys returned from `post_forward`
-    and consumed as explicit kwargs in `pre_forward`, clearing consumed keys to
-    `None`. Pass **FSM step state** via explicit `ctx` keys returned from and
-    accepted by `generate*` endpoints. Do **not** create a `carrier.py`
-    side-channel or stash batch/step state onto `conversation_list[0][0].meta`.
+    `ConversationItem` (`value`, `_OMNI_TOKEN_LEN`, `labels`, per-item CPU
+    geometry/raw IDs).
+  - Pass **cross-module auxiliary activations and handoff state** via explicit
+    `batch` keys returned from `post_forward` and consumed as explicit kwargs in
+    `pre_forward`, clearing consumed keys to `None`. Pass **FSM step state** via
+    explicit `ctx` keys returned from and accepted by `generate*` endpoints. Do
+    **not** create a `carrier.py` side-channel or stash batch/step-level state
+    onto `conversation_list[0][0].meta`.
 - **Zero-sync host metadata**:
-  - Retain Python `grid_rows: list[list[int]]` alongside device `grid_thw`
-    tensors in visual item packers so ViT `cu_seqlens`, SP token lengths, and
-    dummy output shapes never call `grid_thw.tolist()` or `.item()` from GPU.
-  - Keep per-item `item.meta["grid_thw"]` on CPU so downstream M-RoPE position
-    builders read ints without D2H syncs.
-  - Compute `packed_seq_lens` (`list[int]`) and supervised label counts
-    (`num_supervised: int`) on CPU **before** `.to(device, non_blocking=True)`.
+  - Retain Python shape/length lists alongside device tensors whenever metadata,
+    packing, or padding calculations need them — never bounce device tensors
+    back to Python via `.tolist()` or `.item()`.
+  - Keep per-item geometric metadata on CPU so downstream position-encoding
+    builders read host values without D2H syncs.
+  - Compute sequence lengths and supervised target counts on CPU **before**
+    `.to(device, non_blocking=True)` and pass host counts into loss helpers so
+    branch selection never synchronizes the accelerator.
 - Filter by `iter_desired_items(..., types=, roles=, meta=)` using the same
   filter in CPU preprocessors and GPU hooks (`meta[_IMG_TAG_KEY]` = `"und"` /
   `"gen"` / `"edit"`). Use family-specific `meta` keys when splitting an item

@@ -20,14 +20,13 @@ Determine from upstream modeling code (not just `config.json`):
 - **Position encoding & cross-config fields**: whether RoPE/M-RoPE/TMRoPE helpers
   read fields from a sibling config (e.g. `audio_config.n_window`) that a split
   submodule config lacks — build a compatible adapter if so.
-- **Checkpoint extras**: stored duplicates of tied weights, per-expert keys
-  needing a checkpoint tensor converter, row-padded sharded PLE/n-gram tables,
-  standalone MTP weights, or non-standard shard layouts.
-- **Missing ops or decode kernels**: if the model needs kernels not yet in
-  `veomni/ops/kernels/` (e.g. 1-token `causal_conv1d_update` or
-  `recurrent_gated_delta_rule` for decode), register them via `/veomni-new-op`
-  (`VeomniOp`) rather than writing inline kernel wrappers or `inspect.unwrap`
-  hacks inside module `modeling.py`.
+- **Checkpoint extras**: stored duplicates of tied weights, weights needing a
+  checkpoint tensor converter (e.g. repacking, quantization, or divisibility
+  padding), auxiliary heads/stages, or non-standard shard layouts.
+- **Missing ops or kernels**: if the model needs kernels not yet in
+  `veomni/ops/kernels/`, register them via `/veomni-new-op` (`VeomniOp`) rather
+  than writing inline kernel wrappers or `inspect.unwrap` workarounds inside
+  module `modeling.py`.
 
 ## Phase 1 — Module Split & Registration
 
@@ -41,17 +40,18 @@ Check:
   training hooks (a local `TrainingMixin` listed as a base).
 - `InferenceMixin` and the hook mixins precede `PretrainedOmniModule` in bases.
 - Do **not** create a family-level `carrier.py` or stash batch/step-level state
-  onto `conversation_list[0][0].meta`: pass auxiliary inter-module tensors via
-  explicit `batch` keys (`post_forward` → `pre_forward`, cleared to `None`
+  onto `conversation_list[0][0].meta`: pass cross-module auxiliary activations
+  via explicit `batch` keys (`post_forward` → `pre_forward`, cleared to `None`
   after consumption) and FSM step state via explicit `ctx` kwargs/return dicts.
 - Every compute module's `generate()` (and custom FSM endpoints) delegates
-  through `self.forward(...)` (or `self.encode()` on `TextEncoder`) — never
-  bypasses `self.forward(...)` to call inner submodules directly.
+  through `self.forward(...)` (or `self.encode()`/`self.decode()` on
+  `TextEncoder`) — never bypasses `self.forward(...)` to call inner submodules
+  directly.
 - Declare attention capability flags (`_supports_sdpa`, `_supports_flash_attn`)
   on attention-owning wrappers so unset `attn_implementation` does not silently
   degrade to `eager` and explicit `"sdpa"` does not raise.
 - Use standard `freeze: bool` + `freeze_model()` for independently freezable
-  modules rather than duplicate `freeze_<name>` config keys.
+  modules rather than model-specific `freeze_<name>` config aliases.
 - Guard `TrainingMixin` typing-only stubs under `if TYPE_CHECKING:`.
 
 ## Phase 2 — Configs & Graphs
@@ -110,11 +110,11 @@ Check:
 - All distributed modules and `model.accelerator` share one `dp_size`.
 - Choose SP shard axis by attention type: sequence-dim for Ulysses-aware modules;
   batch-dim + `skip_ulysses=True` (verified to reach attention) for non-Ulysses towers.
-- Zero implicit host-device syncs: compute `packed_seq_lens`, `grid_rows`,
-  CPU per-item `grid_thw`, and supervised label counts on CPU before `.to(device, non_blocking=True)`.
-- Keep every collective owner (2D PLE/n-gram, EP MoE) participating on empty shards.
-- Enforce custom frozen storage dtypes (e.g. BF16 PLE tables) across/after
-  `mixed_precision` `model.float()` (never rely on casting only in `freeze_model()`).
+- Zero implicit host-device syncs: compute sequence lengths, per-item geometric
+  metadata, and supervised target counts on CPU before `.to(device, non_blocking=True)`.
+- Keep every collective-owning module participating symmetrically on empty shards.
+- Enforce custom frozen parameter storage dtypes across/after `mixed_precision`
+  `model.float()` (never rely on casting only in `freeze_model()`).
 - Use `sum() * 0` (never `mean()`) for dummy / empty-slice anchors.
 - Match `is_dummy` handling between `forward_pre` and `forward` on SP and non-SP paths.
 - Add `sp_size=2` vs `sp_size=1` numerical parity tests (loss, all `named_parameters()`
@@ -126,13 +126,13 @@ Check:
 
 Run a short training + DCP resume smoke test, then verify:
 
-- Every auxiliary loss (router balancing, VQ, MTP) reaches `_loss` and is
-  gathered before batch-level reductions under SP.
+- Every auxiliary loss reaches `_loss` and is gathered before batch-level
+  reductions under SP.
 - Multi-loss modules emit matching `_loss_tokens` dicts (reduced over the exact
   same group as `_loss`) and implement `count_loss_tokens(method, micro_batches)`
   for `train.loss_reduction="token_mean"` (`docs/seed_omni/mixins/loss_tokens.md`).
-- Zero-supervised micro-batches (including all-ignored MTP labels) route via
-  host-side counts to the eager fallback without `NaN` or GPU-to-CPU syncs.
+- Zero-supervision micro-batches route via host-side counts to the eager
+  fallback without `NaN` or GPU-to-CPU syncs.
 - Every selectable CE backend (`eager`, `chunk_loss`, `liger_kernel`) is tested
   on realistic `[1, T, H]` training shapes, preserving head bias and gradients,
   on a device where it actually executes.
@@ -148,9 +148,8 @@ Check:
   (pinned by a spy test); cross-module tensors move to `(self.device, self.dtype)`.
 - Generation prompts align token-for-token with training prefixes (including any
   forced modality-start tokens).
-- Every text-emitting endpoint (both standard AR `generate()` and speculative
-  verify) honors `generation_kwargs["max_new_tokens"]` and checks stop tokens
-  and remaining budget per emitted token.
+- Every token-emitting endpoint honors `generation_kwargs["max_new_tokens"]`
+  and checks stop tokens and remaining budget per emitted token.
 - Every non-terminal FSM state ends with a `default` transition; test real
   `GenerationGraph` execution directly against the shipped `infer/graph_infer*.yaml` files.
 - Generation paths that do not shard prompts refuse `sp_size > 1` explicitly.

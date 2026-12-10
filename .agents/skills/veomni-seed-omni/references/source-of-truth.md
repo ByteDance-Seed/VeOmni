@@ -23,7 +23,7 @@ Trust these files in priority order before editing SeedOmni.
 ## Live Examples
 
 - `veomni/models/seed_omni/modules/fake_model/` and `configs/seed_omni/fake_model/` — minimal multi-module stand-in.
-- `veomni/models/seed_omni/modules/<family>/` and `configs/seed_omni/<Family>/<variant>/` — full families (Janus, Qwen3, Qwen3-VL, Qwen3-Omni, BAGEL, Cosmos3, DeepSeek-V4.1). Use `deepseek_v41` as the live reference for multi-module LLM + n-gram/PLE + standalone MTP + multi-loss `count_loss_tokens`.
+- `veomni/models/seed_omni/modules/<family>/` and `configs/seed_omni/<Family>/<variant>/` — full families (Janus, Qwen3, Qwen3-VL, Qwen3-Omni, BAGEL, Cosmos3, DeepSeek-V4.1).
 
 ## Docs & Contracts
 

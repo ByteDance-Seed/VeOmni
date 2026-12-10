@@ -111,21 +111,20 @@ backbone:
   - Gate whether output must be a local window on
     `ps.sp_size > 1 and ps.skip_sp_gather_between_modules`, not on whether
     inputs arrived sliced.
-  - When a backbone hands off auxiliary states (e.g. pre-mixer hidden states
-    for a downstream MTP module), pass the padded SP window + host-side
-    `packed_seq_lens` so boundary shifts/masks match single-rank execution
-    without reading `cu_seq_lens` back from device.
-- **Keep every collective owner participating on empty shards**: modules with
-  sharded collectives (e.g. 2D persistent PLE/n-gram lookup tables or EP MoE)
-  must execute the collective symmetrically on every rank even when a rank's
-  local token slice is empty.
+  - When a module hands off auxiliary activations to a downstream module under
+    SP, pass the padded SP window alongside host-side sequence lengths so
+    boundary shifts/masks match single-rank execution without reading device
+    metadata back to host.
+- **Keep every collective owner participating on empty shards**: any module
+  running distributed collectives over sharded weights must execute them
+  symmetrically on every rank even when a rank's local token slice is empty.
 - **Mixed-precision `model.float()` vs frozen storage dtypes**:
   `OmniModuleRuntime` invokes `freeze_model()` before
   `_build_parallelized_model()`, where `mixed_precision.enable=True` casts the
-  module via `model.float()`. Modules offering a custom frozen parameter dtype
-  (e.g. BF16 PLE/n-gram tables) must enforce that storage dtype across/after
-  parallelization (via `build_parallelize_model(weights_path=..., args=...)`
-  and `torch.utils.swap_tensors` for `DTensor` shards, never `param.data = ...`).
+  module via `model.float()`. Modules supporting a custom frozen parameter
+  storage dtype must enforce it across/after parallelization (via
+  `build_parallelize_model(weights_path=..., args=...)` and
+  `torch.utils.swap_tensors` for `DTensor` shards, never `param.data = ...`).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.

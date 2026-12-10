@@ -51,8 +51,7 @@ FSM with `initial:` and `states:` at top level:
 - `states.<state>.body` is an ordered inline edge list.
 - Transitions match `module_signal` strings emitted by modules, and **every
   non-terminal state must end with a `{ condition: { type: default }, next_state: ... }`
-  transition** (including self-looping decode states such as `text_ar` or
-  `spec_decode`).
+  transition** (including self-looping decode states).
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same

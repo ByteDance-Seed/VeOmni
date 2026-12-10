@@ -17,8 +17,8 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
 
 | File | Scope |
 |---|---|
-| `test_<family>_modules.py` | Unit & behavioral parity for all submodules: `pre_forward`/`forward`/`post_forward` (with multisource `**kwargs`), `generate()` → `forward()` spy assertions, packed multi-sample isolation, multi-loss + zero-supervised fallback, streaming rollback & `max_new_tokens`, CPU `grid_thw` / host metadata checks |
-| `test_<family>_hf_layout.py` | `route()` bijectivity & unknown-key rejection, `validate_module_state()`, real-module load with `assign=True`, independent-fixture `save_hf_source_checkpoint` round-trip (with `padded_rows > logical_rows` for row-padded tables) |
+| `test_<family>_modules.py` | Unit & behavioral parity for all submodules: `pre_forward`/`forward`/`post_forward` (with multisource `**kwargs`), `generate()` → `forward()` spy assertions, packed multi-sample isolation, multi-loss + zero-supervision fallback, inference stopping & stateful cache handling, host-side metadata checks |
+| `test_<family>_hf_layout.py` | `route()` bijectivity & unknown-key rejection, `validate_module_state()`, real-module load with `assign=True`, independent-fixture `save_hf_source_checkpoint` round-trip (exercising any padding/repacking transforms with `padded_rows > logical_rows`) |
 | `test_<family>_accel_align.py` | Shipped launcher/graph YAML parsing + real `GenerationGraph` FSM execution, `OmniModuleRuntime` freeze/parallel hook tests, `sp_size=2` vs `sp_size=1` numerical parity (training with media items, and `generate()` for SP-capable inference modules) |
 | `test_<family>_chat_template.py` | *(Optional)* Dedicated token-ID & supervision-label parity tests against upstream Jinja using the real `tokenizer.json` when chat template logic is substantial |
 
@@ -29,9 +29,9 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
   `.grad is None`). Test behavior (forward/backward/load), not source strings
   via `inspect.getsource`.
 - **No tautological fixtures**: in `test_<family>_hf_layout.py`, construct
-  unpadded source checkpoints independently of the export helper under test,
-  and configure divisibility padding so `padded_rows > logical_rows` actually
-  exercises row cropping.
+  source checkpoints independently of the export helper under test, and choose
+  test dimensions where `padded_rows > logical_rows` whenever padding/cropping
+  applies.
 - **Accelerator scheduling (`launch_plan`)**: declare per-class or per-test
   `LaunchSpec` when a file mixes CPU and GPU/NPU tests — a file-wide CPU
   `LaunchSpec` hides `CUDA_VISIBLE_DEVICES` and skips accelerator tests in CI.
@@ -41,7 +41,7 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
     monkeypatched spy counter.
   - Test shipped `infer/graph_infer*.yaml` FSMs directly through
     `GenerationGraph` / `OmniModel.generate()` (including fixed `max_new_tokens`
-    parity between AR and speculative decode graphs when both exist).
+    parity across alternative decoding graphs when multiple exist).
   - Verify independent per-module freezing (and custom frozen storage dtypes)
     through `OmniModuleRuntime`, not only via standalone method calls.
   - SP parity tests (`sp_size=2` vs `sp_size=1`) must include media items and
