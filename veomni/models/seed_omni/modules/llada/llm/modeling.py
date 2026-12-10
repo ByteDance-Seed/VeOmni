@@ -12,7 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dense LLaDA bidirectional backbone (no wte / lm_head)."""
+"""LLaDA bidirectional backbone (no wte / lm_head), dense or sparse.
+
+One stack covers both upstream checkpoints. ``GSAI-ML/LLaDA-8B-*`` and
+``inclusionAI/LLaDA-MoE-7B-A1B-Instruct`` both declare ``model_type="llada"``
+and differ only in ``num_experts``: zero selects the dense SwiGLU MLP, non-zero
+the fused-expert router block. :attr:`LLaDAConfig.is_moe` is the one predicate
+that branches, so the two families share every other class -- attention, norms,
+rotary, the decoder layer and the model itself.
+"""
 
 from __future__ import annotations
 
@@ -20,26 +28,38 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed._tensor import Shard
+from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.masking_utils import create_bidirectional_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import BaseModelOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
-from transformers.utils.output_capturing import capture_outputs
+from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
+from ......distributed.parallel_plan import ParallelPlan
+from ......distributed.parallel_state import get_parallel_state
 from ......ops import VeomniOp
+from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
+from .....checkpoint.convert import ConvertedCheckpointTensor
+from .....checkpoint.moe_map import (
+    PER_EXPERT_SPLIT_TO_FUSED_PATTERN,
+    convert_per_expert_fqn_mapping_to_fused,
+)
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
+from ..text_encoder.loss_utils import SumOverShards
 from .configuration import LLaDAConfig, LladaLlmConfig
 
 
@@ -66,6 +86,8 @@ VARLEN_ATTENTION_TYPES = (
     "veomni_flash_attention_3_hub",
     "veomni_flash_attention_4",
 )
+
+_EXPERT_PATTERN = PER_EXPERT_SPLIT_TO_FUSED_PATTERN
 
 
 def _cache_is_empty(past_key_values: Any) -> bool:
@@ -198,11 +220,13 @@ class LLaDARotaryEmbedding(nn.Module):
 
 
 class LLaDAMLP(nn.Module):
-    def __init__(self, config: LLaDAConfig):
+    """Dense SwiGLU feed-forward, also the sparse block's dense-only layers."""
+
+    def __init__(self, config: LLaDAConfig, intermediate_size: int | None = None):
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
-        self.intermediate_size = config.intermediate_size
+        self.intermediate_size = config.intermediate_size if intermediate_size is None else intermediate_size
         self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
@@ -212,6 +236,84 @@ class LLaDAMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.veomni_gated_mlp(self, x, activation=self.config.hidden_act)
+
+
+class LLaDAExperts(nn.Module):
+    """Fused per-expert SwiGLU weights, routed by :class:`LLaDATopKRouter`."""
+
+    def __init__(self, config: LLaDAConfig):
+        super().__init__()
+        self.num_experts = config.num_experts
+        self.hidden_dim = config.hidden_size
+        self.intermediate_dim = config.moe_intermediate_size
+        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = ACT2FN[config.hidden_act]
+        self.hidden_act = config.hidden_act
+        moe_impl = getattr(getattr(config, "ops_config", None), "moe_implementation", None) or "eager"
+        self.veomni_moe = VeomniOp("moe_experts", "standard", moe_impl)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        unused = self.gate_up_proj.new_empty(0)
+        routing_weights = top_k_weights if self.veomni_moe.impl == "eager" else top_k_weights.to(hidden_states.dtype)
+        return self.veomni_moe(
+            hidden_states,
+            routing_weights,
+            top_k_index,
+            unused,
+            unused,
+            self.down_proj,
+            self.gate_up_proj,
+            num_experts=self.num_experts,
+            activation=self.hidden_act,
+        )
+
+
+class LLaDATopKRouter(nn.Module):
+    def __init__(self, config: LLaDAConfig):
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.num_experts = config.num_experts
+        self.norm_topk_prob = config.norm_topk_prob
+        self.hidden_dim = config.hidden_size
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+        router_logits = torch.nn.functional.linear(hidden_states, self.weight)
+        routing_weights = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
+        router_top_value, router_indices = torch.topk(routing_weights, self.top_k, dim=-1)
+        if self.norm_topk_prob:
+            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
+        router_top_value = router_top_value.to(router_logits.dtype)
+        return router_logits, router_top_value, router_indices
+
+
+class LLaDASparseMoeBlock(nn.Module):
+    def __init__(self, config: LLaDAConfig):
+        super().__init__()
+        self.experts = LLaDAExperts(config)
+        self.gate = LLaDATopKRouter(config)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
+        router_logits, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
+        if get_active_replay() is not None:
+            target_dtype = routing_weights.dtype
+            routing_scores = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
+            selected_experts = maybe_replay_indices(self.gate, routing_scores, selected_experts)
+            routing_weights = routing_scores.gather(1, selected_experts)
+            if self.gate.norm_topk_prob:
+                routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
+            routing_weights = routing_weights.to(target_dtype)
+        final_hidden_states = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
+        return final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -248,6 +350,8 @@ def eager_attention_forward(
 
 
 class LLaDAAttention(nn.Module):
+    """Bidirectional attention; adds qk-norm and sliding window on the sparse block."""
+
     def __init__(self, config: LLaDAConfig, layer_idx: int):
         super().__init__()
         self.config = config
@@ -270,6 +374,11 @@ class LLaDAAttention(nn.Module):
         self.o_proj = nn.Linear(
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
+        if config.is_moe:
+            # Upstream LLaDA-MoE sets ``qk_layernorm``; the dense 8B does not have it.
+            self.q_norm = LLaDARMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
+            self.k_norm = LLaDARMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
+        self.sliding_window = getattr(config, "sliding_window", None)
         impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None) or "eager"
         self.veomni_rope = VeomniOp("rope", "full", impl)
 
@@ -284,8 +393,14 @@ class LLaDAAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = self.q_proj(hidden_states)
+        key_states = self.k_proj(hidden_states)
+        if self.config.is_moe:
+            query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+            key_states = self.k_norm(key_states.view(hidden_shape)).transpose(1, 2)
+        else:
+            query_states = query_states.view(hidden_shape).transpose(1, 2)
+            key_states = key_states.view(hidden_shape).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
@@ -305,6 +420,7 @@ class LLaDAAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,
             **kwargs,
         )
 
@@ -318,7 +434,10 @@ class LLaDADecoderLayer(GradientCheckpointingLayer):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.self_attn = LLaDAAttention(config=config, layer_idx=layer_idx)
-        self.mlp = LLaDAMLP(config)
+        if config.is_moe and (layer_idx not in config.mlp_only_layers) and (layer_idx + 1) % config.decoder_sparse_step == 0:
+            self.mlp = LLaDASparseMoeBlock(config)
+        else:
+            self.mlp = LLaDAMLP(config, intermediate_size=config.intermediate_size if config.is_moe else None)
         self.input_layernorm = LLaDARMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
         self.post_attention_layernorm = LLaDARMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)
 
@@ -358,17 +477,36 @@ class LLaDAPreTrainedModel(PreTrainedModel):
     config: LLaDAConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["LLaDADecoderLayer"]
     _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
     _can_compile_fullgraph = True
     _supports_attention_backend = True
-    _can_record_outputs = {
-        "hidden_states": LLaDADecoderLayer,
-        "attentions": LLaDAAttention,
-    }
+
+    _no_split_modules = ["LLaDADecoderLayer"]
+
+    @property
+    def _can_record_outputs(self) -> dict[str, Any]:
+        """Read once during ``__init__``, after ``self.config`` is set, so the
+        sparse stack can record router logits and the dense one cannot."""
+        recorded: dict[str, Any] = {
+            "hidden_states": LLaDADecoderLayer,
+            "attentions": LLaDAAttention,
+        }
+        if self.config.is_moe:
+            recorded["router_logits"] = OutputRecorder(LLaDATopKRouter, index=0)
+        return recorded
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        super()._init_weights(module)
+        std = self.config.initializer_range
+        if isinstance(module, LLaDAExperts):
+            init.normal_(module.gate_up_proj, mean=0.0, std=std)
+            init.normal_(module.down_proj, mean=0.0, std=std)
+        elif isinstance(module, LLaDATopKRouter):
+            init.normal_(module.weight, mean=0.0, std=std)
 
 
 @auto_docstring
@@ -399,7 +537,7 @@ class LLaDAModel(LLaDAPreTrainedModel):
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> BaseModelOutputWithPast | MoeModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -436,10 +574,11 @@ class LLaDAModel(LLaDAPreTrainedModel):
             )
 
         hidden_states = self.norm(hidden_states)
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
-        )
+        # The sparse stack reports router logits; the dense one has nothing to report
+        # and keeps the plain output type its loader and tests expect.
+        if self.config.is_moe:
+            return MoeModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -449,12 +588,25 @@ class TrainingMixin(TrainingModuleMixin):
     def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
         return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
 
+    def get_parallel_plan(self) -> ParallelPlan:
+        """Shard fused expert weights over the ``ep`` group; empty for the dense stack."""
+        if not self.config.text_config.is_moe:
+            return ParallelPlan(extra_parallel_plan={})
+        ep_plan = {
+            "language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+            "language_model.layers.*.mlp.experts.down_proj": Shard(0),
+        }
+        return ParallelPlan(extra_parallel_plan={"ep": ep_plan})
+
 
 class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
-    """Dense LLaDA transformer stack without ``embed_tokens`` or ``lm_head``.
+    """LLaDA transformer stack without ``embed_tokens`` or ``lm_head``.
 
     The sibling ``llada_text_encoder`` embeds packed token ids before this node
     and scores ``hidden_states`` against the masked-diffusion objective after it.
+    A sparse config additionally emits ``aux_loss`` (unweighted, unfolded) so
+    ``llada_text_encoder.decode`` can add ``router_aux_loss_coef * aux_loss``
+    *after* the global sample-count division.
     """
 
     config_class = LladaLlmConfig
@@ -475,6 +627,10 @@ class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMod
             attn_implementation=self.config._attn_implementation,
         )
         self.language_model.set_input_embeddings(nn.Identity())
+        if self.config.text_config.is_moe:
+            self.num_experts = self.config.text_config.num_experts
+            self.num_experts_per_tok = self.config.text_config.num_experts_per_tok
+            self.router_aux_loss_coef = self.config.text_config.router_aux_loss_coef
         self.post_init()
 
     def freeze_model(self) -> None:
@@ -486,19 +642,42 @@ class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMod
         inputs_embeds: torch.FloatTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
+        output_router_logits: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        is_moe = self.config.text_config.is_moe
+        if output_router_logits is None and is_moe:
+            output_router_logits = bool(getattr(self.config.text_config, "output_router_logits", False))
         varlen_kwargs = {
             k: kwargs[k] for k in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k") if k in kwargs
         }
+        forward_kwargs: dict[str, Any] = {}
+        if is_moe:
+            forward_kwargs["output_router_logits"] = output_router_logits
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
             use_cache=False,
+            **forward_kwargs,
             **varlen_kwargs,
         )
-        return {"hidden_states": outputs.last_hidden_state}
+        result: dict[str, Any] = {"hidden_states": outputs.last_hidden_state}
+        if is_moe and output_router_logits and getattr(outputs, "router_logits", None) is not None:
+            if get_parallel_state().ulysses_enabled:
+                aux_loss = ulysses_load_balancing_loss(
+                    outputs.router_logits, self.num_experts, self.num_experts_per_tok
+                )
+            else:
+                aux_loss = load_balancing_loss_func(
+                    outputs.router_logits,
+                    self.num_experts,
+                    self.num_experts_per_tok,
+                    attention_mask,
+                )
+            result["aux_loss"] = aux_loss
+            result["router_aux_loss_coef"] = self.router_aux_loss_coef
+        return result
 
     def generate(
         self,
@@ -517,23 +696,168 @@ class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMod
         if embeds.dim() == 2:
             embeds = embeds.unsqueeze(0)
         attention_mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=embeds.device)
+        forward_kwargs: dict[str, Any] = {}
+        if self.config.text_config.is_moe:
+            forward_kwargs["output_router_logits"] = False
         outputs = self.language_model(
             inputs_embeds=embeds,
             attention_mask=attention_mask,
             use_cache=False,
+            **forward_kwargs,
         )
         return {"llada_hidden_states": outputs.last_hidden_state}
 
 
+class LLaDACheckpointTensorConverter:
+    """Converts per-expert split checkpoint keys to stacked & merged v5 format."""
+
+    def __init__(self, num_experts: int):
+        self.num_experts = num_experts
+        self._expert_buffer: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
+        self._stacked_buffer: dict[str, dict[str, torch.Tensor]] = {}
+
+    def can_handle(self, name: str) -> bool:
+        return bool(_EXPERT_PATTERN.match(name))
+
+    def convert(self, name: str, tensor: torch.Tensor) -> ConvertedCheckpointTensor | None:
+        match = _EXPERT_PATTERN.match(name)
+        if not match:
+            return None
+
+        prefix, expert_id_str, proj_name = match.groups()
+        expert_id = int(expert_id_str)
+        buf_key = (prefix, proj_name)
+
+        if buf_key not in self._expert_buffer:
+            self._expert_buffer[buf_key] = {}
+        self._expert_buffer[buf_key][expert_id] = tensor
+
+        if len(self._expert_buffer[buf_key]) < self.num_experts:
+            return None
+
+        stacked = torch.stack([self._expert_buffer[buf_key][i] for i in range(self.num_experts)])
+        del self._expert_buffer[buf_key]
+
+        if proj_name == "down_proj":
+            return ConvertedCheckpointTensor(f"{prefix}.experts.down_proj", stacked)
+
+        if prefix not in self._stacked_buffer:
+            self._stacked_buffer[prefix] = {}
+        self._stacked_buffer[prefix][proj_name] = stacked
+
+        if "gate_proj" in self._stacked_buffer[prefix] and "up_proj" in self._stacked_buffer[prefix]:
+            gate = self._stacked_buffer[prefix].pop("gate_proj")
+            up = self._stacked_buffer[prefix].pop("up_proj")
+            if not self._stacked_buffer[prefix]:
+                del self._stacked_buffer[prefix]
+            merged = torch.cat([gate, up], dim=1)
+            return ConvertedCheckpointTensor(f"{prefix}.experts.gate_up_proj", merged)
+
+        return None
+
+    def finalize(self) -> list[ConvertedCheckpointTensor]:
+        errors: list[str] = []
+        if self._expert_buffer:
+            unflushed = {k: len(v) for k, v in self._expert_buffer.items()}
+            errors.append(
+                f"unflushed per-expert buffer (incomplete experts, expected {self.num_experts}): {unflushed}"
+            )
+        if self._stacked_buffer:
+            unflushed = {k: list(v.keys()) for k, v in self._stacked_buffer.items()}
+            errors.append(f"unflushed stacked buffer (missing gate/up pair): {unflushed}")
+        if errors:
+            raise RuntimeError("LLaDA-MoE checkpoint converter: incomplete checkpoint detected. " + "; ".join(errors))
+        return []
+
+
+def convert_llada_moe_fqn_to_index_mapping(fqn_to_index_mapping: dict[str, int]) -> dict[str, int]:
+    """Align HF safetensors index keys with fused expert parameter names."""
+    return convert_per_expert_fqn_mapping_to_fused(fqn_to_index_mapping, _EXPERT_PATTERN)
+
+
+def ulysses_load_balancing_loss(
+    gate_logits: tuple[torch.Tensor, ...],
+    num_experts: int,
+    top_k: int,
+) -> torch.Tensor:
+    """Switch load-balancing loss ``E * sum_e f_e * P_e`` over the whole Ulysses group's tokens."""
+    state = get_parallel_state()
+    device = gate_logits[0].device
+    counts = torch.zeros(num_experts + 1, device=device, dtype=torch.float32)
+    router_prob_sum = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    for layer_logits in gate_logits:
+        probs = torch.softmax(layer_logits.to(device).float(), dim=-1)
+        selected = torch.topk(probs, top_k, dim=-1).indices.reshape(-1)
+        counts.scatter_add_(0, selected, torch.ones_like(selected, dtype=torch.float32))
+        counts[num_experts] += layer_logits.shape[0]
+        router_prob_sum = router_prob_sum + probs.sum(dim=0)
+    dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=state.ulysses_group)
+    router_prob_sum = SumOverShards.apply(router_prob_sum, state.ulysses_group, state.ulysses_size)
+    expert_count, num_tokens = counts[:num_experts], counts[num_experts]
+    return torch.dot(expert_count, router_prob_sum) * (num_experts / (num_tokens * num_tokens))
+
+
+def load_balancing_loss_func(
+    gate_logits: torch.Tensor | tuple[torch.Tensor, ...] | None,
+    num_experts: int | None = None,
+    top_k: int = 2,
+    attention_mask: torch.Tensor | None = None,
+) -> torch.Tensor | int:
+    """Computes Switch Transformer auxiliary load balancing loss."""
+    if gate_logits is None or not isinstance(gate_logits, tuple):
+        return 0
+
+    compute_device = gate_logits[0].device
+    concatenated_gate_logits = torch.cat([layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0)
+    routing_weights = torch.nn.functional.softmax(concatenated_gate_logits, dim=-1)
+    _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
+    expert_mask = torch.nn.functional.one_hot(selected_experts, num_experts)
+
+    if attention_mask is None:
+        tokens_per_expert = torch.mean(expert_mask.float(), dim=0)
+        router_prob_per_expert = torch.mean(routing_weights, dim=0)
+    else:
+        batch_size, sequence_length = attention_mask.shape
+        num_hidden_layers = concatenated_gate_logits.shape[0] // (batch_size * sequence_length)
+        expert_attention_mask = (
+            attention_mask[None, :, :, None, None]
+            .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
+            .reshape(-1, top_k, num_experts)
+            .to(compute_device)
+        )
+        tokens_per_expert = torch.sum(expert_mask.float() * expert_attention_mask, dim=0) / torch.sum(
+            expert_attention_mask, dim=0
+        )
+        router_per_expert_attention_mask = (
+            attention_mask[None, :, :, None]
+            .expand((num_hidden_layers, batch_size, sequence_length, num_experts))
+            .reshape(-1, num_experts)
+            .to(compute_device)
+        )
+        router_prob_per_expert = torch.sum(routing_weights * router_per_expert_attention_mask, dim=0) / torch.sum(
+            router_per_expert_attention_mask, dim=0
+        )
+
+    overall_loss = torch.sum(tokens_per_expert * router_prob_per_expert.unsqueeze(0))
+    return overall_loss * num_experts
+
+
 __all__ = [
     "LLaDAAttention",
+    "LLaDACheckpointTensorConverter",
     "LLaDADecoderLayer",
+    "LLaDAExperts",
     "LLaDAMLP",
     "LLaDAModel",
     "LLaDAPreTrainedModel",
     "LLaDARMSNorm",
     "LLaDARotaryEmbedding",
+    "LLaDASparseMoeBlock",
+    "LLaDATopKRouter",
     "LladaLlm",
     "VARLEN_ATTENTION_TYPES",
     "bidirectional_attention_mask",
+    "convert_llada_moe_fqn_to_index_mapping",
+    "load_balancing_loss_func",
+    "ulysses_load_balancing_loss",
 ]

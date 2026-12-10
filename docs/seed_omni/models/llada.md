@@ -34,30 +34,28 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 
 ## 1. Checkpoint
 
-First rename an upstream LLaDA-8B checkpoint into the VeOmni key schema (pure
-key rename, no math change):
-
-```bash
-python scripts/convert_llada_to_veomni.py \
-  --src /abs/path/to/LLaDA-8B-Instruct \
-  --dst /abs/path/to/LLaDA-8B-Instruct-veomni
-```
-
-LLaDA registers an HF layout (`veomni/models/seed_omni/modules/llada/hf_layout.py`),
-so `model.model_path` can point directly at the converted checkpoint without a
-separate SeedOmni split. The layout routes `model.embed_tokens.*` and `lm_head.*`
-(plus the tokenizer) to `llada_text_encoder`, and `model.layers.*` / `model.norm.*`
-to `llada_llm`.
-
-An optional offline SeedOmni split is also supported via the same layout:
+One command converts an upstream LLaDA-8B checkpoint into SeedOmni modules:
 
 ```bash
 python scripts/seed_omni/convert_model.py \
-  --model_path /abs/path/to/LLaDA-8B-Instruct-veomni \
+  --model_path /abs/path/to/LLaDA-8B-Instruct \
   --output_dir /abs/path/to/LLaDA-8B-Instruct-omni
 ```
 
-Either directory works as `model.model_path`.
+The upstream export names its weights in OLMo's layout (`transformer.blocks.*`);
+the `llada` family converter renames them into the Llama layout the modeling
+reuses. RoPE and RMSNorm match Llama exactly, so this is a pure key rename — no
+permutation, no value transform. The same converter detects the sparse variant
+from `num_experts` in the config, so `LLaDA-MoE` goes through the identical
+command.
+
+`--output_dir` then splits the result into `llada_text_encoder` (`model.embed_tokens.*`
+and `lm_head.*` plus the tokenizer) and `llada_llm` (`model.layers.*` and
+`model.norm.*`).
+
+You can also skip the split and point `model.model_path` straight at a checkpoint
+already in VeOmni's schema; the same HF layout
+(`veomni/models/seed_omni/modules/llada/hf_layout.py`) loads it directly.
 
 ---
 

@@ -378,3 +378,244 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
     preproc_e.set_epoch(1)
     preproc_e.preprocess_conversations(sample_b, inference=False)
     assert not torch.equal(sample_a[0][0].value["input_ids"], sample_b[0][0].value["input_ids"])
+
+
+def test_llada_convert_key_and_configs():
+    from veomni.models.seed_omni.modules.llada.convert_model import (
+        convert_dense_config,
+        convert_key,
+        convert_sparse_config,
+        is_raw_config,
+        is_sparse_config,
+    )
+
+    assert convert_key("transformer.wte.weight") == "model.embed_tokens.weight"
+    assert convert_key("model.transformer.ln_f.weight") == "model.norm.weight"
+    assert convert_key("transformer.ff_out.weight") == "lm_head.weight"
+    assert convert_key("transformer.blocks.3.attn_norm.weight") == "model.layers.3.input_layernorm.weight"
+    assert convert_key("model.transformer.blocks.0.ff_out.weight") == "model.layers.0.mlp.down_proj.weight"
+    assert convert_key("transformer.blocks.0.rotary_emb.inv_freq") is None
+    assert convert_key("transformer.causal_attention_bias") is None
+    with pytest.raises(KeyError, match="Unknown per-block"):
+        convert_key("transformer.blocks.0.unknown_proj.weight")
+    with pytest.raises(KeyError, match="Unrecognized LLaDA"):
+        convert_key("unexpected.key.weight")
+
+    raw_dense = {
+        "model_type": "llada",
+        "d_model": 32,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "n_layers": 2,
+        "mlp_hidden_size": 64,
+        "vocab_size": 64,
+        "weight_tying": False,
+    }
+    assert is_raw_config(raw_dense) and not is_sparse_config(raw_dense)
+    dense_out = convert_dense_config(raw_dense)
+    assert dense_out["model_type"] == "llada"
+    assert dense_out["hidden_size"] == 32 and dense_out["intermediate_size"] == 64
+    assert not is_raw_config(dense_out) and not is_sparse_config(dense_out)
+
+    raw_sparse = {
+        "model_type": "llada",
+        "hidden_size": 32,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 2,
+        "vocab_size": 64,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "expert_intermediate_size": 16,
+        "dense_intermediate_size": 64,
+        "qk_layernorm": True,
+    }
+    assert is_raw_config(raw_sparse) and is_sparse_config(raw_sparse)
+    sparse_out = convert_sparse_config(raw_sparse)
+    assert sparse_out["model_type"] == "llada"
+    assert sparse_out["moe_intermediate_size"] == 16 and sparse_out["num_experts"] == 4
+    assert not is_raw_config(sparse_out) and is_sparse_config(sparse_out)
+
+    with pytest.raises(ValueError, match="outside what the sparse block implements"):
+        convert_sparse_config({**raw_sparse, "qk_layernorm": False})
+
+
+def test_llada_convert_from_raw_dense_sparse_and_idempotent(tmp_path: Path):
+    import json
+
+    from veomni.models.seed_omni.modules.llada.hf_layout import _split_fused_experts
+    from veomni.models.seed_omni.modules.llada.llm.configuration import LladaLlmConfig
+    from veomni.models.seed_omni.modules.llada_moe.hf_layout import LLADA_MOE_HF_LAYOUT
+    from veomni.models.seed_omni.modules.llada_moe.llm.configuration import LLaDAMoEConfig
+    from veomni.models.seed_omni.modules.llada_moe.llm.modeling import LladaMoeLlm
+
+    torch.manual_seed(7)
+
+    # 1. Raw upstream dense LLaDA (OLMo keys + OLMo config) -> llada_text_encoder + llada_llm
+    raw_dense_dir = tmp_path / "raw_dense"
+    raw_dense_dir.mkdir()
+    raw_dense_cfg = {
+        "model_type": "llada",
+        "d_model": 32,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "n_layers": 2,
+        "mlp_hidden_size": 64,
+        "vocab_size": 64,
+        "max_sequence_length": 64,
+        "weight_tying": False,
+        "mask_token_id": 63,
+        "eos_token_id": 2,
+        "pad_token_id": 0,
+    }
+    (raw_dense_dir / "config.json").write_text(json.dumps(raw_dense_cfg))
+    olmo_tensors = {
+        "transformer.wte.weight": torch.randn(64, 32),
+        "transformer.ln_f.weight": torch.ones(32),
+        "transformer.ff_out.weight": torch.randn(64, 32),
+        "transformer.blocks.0.rotary_emb.inv_freq": torch.ones(4),
+    }
+    for i in range(2):
+        p = f"transformer.blocks.{i}"
+        olmo_tensors.update(
+            {
+                f"{p}.attn_norm.weight": torch.ones(32),
+                f"{p}.ff_norm.weight": torch.ones(32),
+                f"{p}.q_proj.weight": torch.randn(32, 32),
+                f"{p}.k_proj.weight": torch.randn(16, 32),
+                f"{p}.v_proj.weight": torch.randn(16, 32),
+                f"{p}.attn_out.weight": torch.randn(32, 32),
+                f"{p}.ff_proj.weight": torch.randn(64, 32),
+                f"{p}.up_proj.weight": torch.randn(64, 32),
+                f"{p}.ff_out.weight": torch.randn(32, 64),
+            }
+        )
+    save_file(olmo_tensors, raw_dense_dir / "model.safetensors", metadata={"format": "pt"})
+
+    omni_dense_dir = tmp_path / "omni_dense"
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTokenizer()):
+        convert_checkpoint(str(raw_dense_dir), str(omni_dense_dir), attn_implementation="eager")
+    assert (omni_dense_dir / "llada_text_encoder" / "config.json").is_file()
+    assert (omni_dense_dir / "llada_llm" / "config.json").is_file()
+    assert not (omni_dense_dir / "llada_moe_llm").exists()
+    dense_llm_cfg = json.loads((omni_dense_dir / "llada_llm" / "config.json").read_text())
+    assert dense_llm_cfg["text_config"]["model_type"] == "llada"
+    dense_llm_weights = load_file(omni_dense_dir / "llada_llm" / "model.safetensors")
+    torch.testing.assert_close(
+        dense_llm_weights["language_model.layers.0.self_attn.q_proj.weight"].float(),
+        olmo_tensors["transformer.blocks.0.q_proj.weight"].to(torch.bfloat16).float(),
+    )
+
+    # 2. Raw upstream sparse LLaDA-MoE (model_type="llada" + num_experts) -> llada_text_encoder + llada_moe_llm
+    sparse_cfg = LLaDAMoEConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        max_position_embeddings=64,
+        pad_token_id=0,
+        eos_token_id=2,
+        mask_token_id=63,
+        tie_word_embeddings=False,
+        attn_implementation="eager",
+    )
+    te = LladaTextEncoder(LLADA_MOE_HF_LAYOUT.modules["llada_text_encoder"].config_for(sparse_cfg)).eval()
+    llm_mod_cfg = LLADA_MOE_HF_LAYOUT.modules["llada_moe_llm"].config_for(sparse_cfg)
+    llm_mod_cfg._attn_implementation = "eager"
+    llm_mod_cfg.text_config._attn_implementation = "eager"
+    moe_llm = LladaMoeLlm(llm_mod_cfg).eval()
+    sparse_tensors: dict[str, torch.Tensor] = {}
+    for key, val in te.state_dict().items():
+        src_key = LLADA_MOE_HF_LAYOUT.source_key("llada_text_encoder", key)
+        assert src_key is not None
+        sparse_tensors[src_key] = val.detach().clone().contiguous()
+    for key, val in _split_fused_experts(moe_llm.state_dict()).items():
+        src_key = LLADA_MOE_HF_LAYOUT.source_key("llada_moe_llm", key)
+        assert src_key is not None
+        sparse_tensors[src_key] = val.detach().clone().contiguous()
+
+    raw_sparse_dir = tmp_path / "raw_sparse"
+    raw_sparse_dir.mkdir()
+    raw_sparse_cfg = {
+        "model_type": "llada",
+        "hidden_size": 32,
+        "dense_intermediate_size": 64,
+        "expert_intermediate_size": 16,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "vocab_size": 64,
+        "max_position_embeddings": 64,
+        "pad_token_id": 0,
+        "eos_token_id": 2,
+        "mask_token_id": 63,
+        "tie_word_embeddings": False,
+        "qk_layernorm": True,
+        "torch_dtype": "float32",
+    }
+    (raw_sparse_dir / "config.json").write_text(json.dumps(raw_sparse_cfg))
+    save_file(sparse_tensors, raw_sparse_dir / "model.safetensors", metadata={"format": "pt"})
+
+    omni_sparse_dir = tmp_path / "omni_sparse"
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTokenizer()):
+        convert_checkpoint(str(raw_sparse_dir), str(omni_sparse_dir), attn_implementation="eager")
+    assert (omni_sparse_dir / "llada_text_encoder" / "config.json").is_file()
+    assert (omni_sparse_dir / "llada_moe_llm" / "config.json").is_file()
+    assert not (omni_sparse_dir / "llada_llm").exists()
+    sparse_llm_cfg = json.loads((omni_sparse_dir / "llada_moe_llm" / "config.json").read_text())
+    assert sparse_llm_cfg["text_config"]["model_type"] == "llada"
+    assert sparse_llm_cfg["text_config"]["num_experts"] == 4
+    fused_weights = load_file(omni_sparse_dir / "llada_moe_llm" / "model.safetensors")
+    expected_gate_up = torch.stack(
+        [
+            torch.cat(
+                [
+                    sparse_tensors[f"model.layers.0.mlp.experts.{j}.gate_proj.weight"],
+                    sparse_tensors[f"model.layers.0.mlp.experts.{j}.up_proj.weight"],
+                ],
+                dim=0,
+            )
+            for j in range(4)
+        ],
+        dim=0,
+    )
+    torch.testing.assert_close(fused_weights["language_model.layers.0.mlp.experts.gate_up_proj"], expected_gate_up)
+
+    # 3. Already-VeOmni sparse checkpoint skips rewrite and still splits into llada_moe_llm.
+    veomni_sparse_dir = tmp_path / "veomni_sparse"
+    veomni_sparse_dir.mkdir()
+    sparse_cfg.save_pretrained(veomni_sparse_dir)
+    save_file(sparse_tensors, veomni_sparse_dir / "model.safetensors", metadata={"format": "pt"})
+    omni_idempotent_dir = tmp_path / "omni_sparse_idempotent"
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTokenizer()):
+        convert_checkpoint(str(veomni_sparse_dir), str(omni_idempotent_dir), attn_implementation="eager")
+    assert (omni_idempotent_dir / "llada_moe_llm" / "config.json").is_file()
+    assert not (omni_idempotent_dir / "llada_llm").exists()
+
+    # 4. Unified LladaLlm branches dense vs sparse directly from LLaDAConfig.is_moe.
+    dense_mod_cfg = LladaLlmConfig(text_config=_tiny_llada_config().to_dict(), attn_implementation="eager")
+    dense_mod_cfg._attn_implementation = "eager"
+    dense_mod_cfg.text_config._attn_implementation = "eager"
+    sparse_mod_cfg = LladaLlmConfig(text_config=sparse_cfg.to_dict(), attn_implementation="eager")
+    sparse_mod_cfg._attn_implementation = "eager"
+    sparse_mod_cfg.text_config._attn_implementation = "eager"
+    dense_mod = LladaLlm(dense_mod_cfg).eval()
+    sparse_mod = LladaLlm(sparse_mod_cfg).eval()
+    assert not dense_mod.config.text_config.is_moe and sparse_mod.config.text_config.is_moe
+    assert not hasattr(dense_mod.language_model.layers[0].mlp, "experts")
+    assert hasattr(sparse_mod.language_model.layers[0].mlp, "experts")
+    x = torch.randn(1, 4, 32)
+    with torch.no_grad():
+        out_dense = dense_mod(inputs_embeds=x)
+        out_sparse = sparse_mod(inputs_embeds=x)
+    assert out_dense["hidden_states"].shape == (1, 4, 32) and "aux_loss" not in out_dense
+    assert out_sparse["hidden_states"].shape == (1, 4, 32) and torch.isfinite(out_sparse["hidden_states"]).all()
+

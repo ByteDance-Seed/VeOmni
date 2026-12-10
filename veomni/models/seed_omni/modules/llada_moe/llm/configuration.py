@@ -12,56 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config for :class:`LladaMoeLlm` and its nested :class:`LLaDAMoEConfig`."""
+"""Config for :class:`LladaMoeLlm` and its nested :class:`LLaDAMoEConfig`.
+
+Upstream ``inclusionAI/LLaDA-MoE-7B-A1B-Instruct`` declares
+``model_type="llada"`` with ``num_experts=128``: the same family as LLaDA-8B,
+sparse instead of dense. The two therefore share one schema and one modeling
+class, and this config only restates the sparse defaults under a distinct
+``model_type`` -- which is what the separate ``llada_moe_llm`` module, its
+graph, and its recipe directory are keyed on.
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from huggingface_hub.dataclasses import strict
-from transformers.configuration_utils import PreTrainedConfig
-from transformers.modeling_rope_utils import RopeParameters
 
-from .....configuration_base import VeOmniPretrainedConfig
+from ...llada.llm.configuration import LLaDAConfig
 from ...module_configuration_base import OmniModuleConfig
 
 
 @strict
-class LLaDAMoEConfig(VeOmniPretrainedConfig, PreTrainedConfig):
-    """Qwen3-MoE-compatible config for LLaDA-MoE mask-predictor models."""
+class LLaDAMoEConfig(LLaDAConfig):
+    """Sparse LLaDA config: the dense schema with MoE fields switched on.
 
-    model_type = "llada_moe"
-    keys_to_ignore_at_inference = ["past_key_values"]
-
-    attribute_map = {
-        "num_experts": "num_local_experts",
-    }
-
-    base_model_tp_plan = {
-        "layers.*.self_attn.q_proj": "colwise",
-        "layers.*.self_attn.k_proj": "colwise",
-        "layers.*.self_attn.v_proj": "colwise",
-        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
-        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
-        "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
-        "layers.*.mlp.gate_proj": "colwise",
-        "layers.*.mlp.up_proj": "colwise",
-        "layers.*.mlp.down_proj": "rowwise",
-    }
-    base_model_ep_plan = {
-        "layers.*.mlp.gate": "ep_router",
-        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-        "layers.*.mlp.experts.down_proj": "grouped_gemm",
-        "layers.*.mlp.experts": "moe_tp_experts",
-    }
-    base_model_pp_plan = {
-        "embed_tokens": (["input_ids"], ["inputs_embeds"]),
-        "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
-        "norm": (["hidden_states"], ["hidden_states"]),
-    }
+    Keeps ``model_type: llada`` because that is what upstream publishes for this
+    checkpoint too; ``num_experts`` is the whole difference. Only the module
+    around it carries a distinct type (``llada_moe_llm``), which is what selects
+    the sparse backbone class and its graph.
+    """
 
     vocab_size: int = 157184
     hidden_size: int = 2048
@@ -69,34 +48,19 @@ class LLaDAMoEConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     num_hidden_layers: int = 24
     num_attention_heads: int = 32
     num_key_value_heads: int = 4
-    hidden_act: str = "silu"
     max_position_embeddings: int = 32768
     initializer_range: float = 0.02
     rms_norm_eps: float = 1e-6
-    use_cache: bool = True
-    tie_word_embeddings: bool = False
-    rope_parameters: RopeParameters | dict | None = None
-    attention_bias: bool = False
-    use_sliding_window: bool = False
-    sliding_window: int | None = 4096
-    attention_dropout: float | int = 0.0
-    decoder_sparse_step: int = 1
-    moe_intermediate_size: int = 768
-    num_experts_per_tok: int = 8
-    num_experts: int = 128
-    norm_topk_prob: bool = False
-    output_router_logits: bool = False
-    router_aux_loss_coef: float = 0.001
-    mlp_only_layers: list[int] | None = None
-    pad_token_id: int | None = None
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = None
     mask_token_id: int = 156895
 
-    def __post_init__(self, **kwargs):
-        self.sliding_window = self.sliding_window if self.use_sliding_window else None
-        self.mlp_only_layers = [] if self.mlp_only_layers is None else self.mlp_only_layers
-        super().__post_init__(**kwargs)
+    num_experts: int = 128
+    moe_intermediate_size: int = 768
+    num_experts_per_tok: int = 8
+    router_aux_loss_coef: float = 0.001
+    use_sliding_window: bool = False
+    sliding_window: int | None = 4096
 
 
 class LladaMoeLlmConfig(OmniModuleConfig):

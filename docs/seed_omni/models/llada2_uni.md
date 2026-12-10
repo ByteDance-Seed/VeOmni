@@ -45,22 +45,12 @@ Config dir: `configs/seed_omni/Llada2_uni/`
 
 ## 1. Checkpoint
 
-First convert the raw upstream LLaDA2.0-Uni checkpoint into the VeOmni key
-schema (fusing experts and normalizing vision/VQ prefixes):
-
-```bash
-python scripts/convert_llada2uni_to_veomni.py \
-  --src /abs/path/to/LLaDA2.0-Uni \
-  --dst /abs/path/to/LLaDA2.0-Uni-veomni
-```
-
-LLaDA2.0-Uni registers an HF layout (`veomni/models/seed_omni/modules/llada2_uni/hf_layout.py`),
-so `model.model_path` can point directly at `LLaDA2.0-Uni-veomni`, or at an
-offline split created with:
+One command converts a raw upstream LLaDA2.0-Uni checkpoint into SeedOmni
+modules (fusing experts and normalizing the vision / VQ prefixes):
 
 ```bash
 python scripts/seed_omni/convert_model.py \
-  --model_path /abs/path/to/LLaDA2.0-Uni-veomni \
+  --model_path /abs/path/to/LLaDA2.0-Uni \
   --output_dir /abs/path/to/LLaDA2.0-Uni-omni
 ```
 

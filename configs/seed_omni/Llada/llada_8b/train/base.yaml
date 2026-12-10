@@ -5,8 +5,9 @@
 #     --model.model_path /path/to/LLaDA-8B-Instruct-veomni \
 #     --data.train_path /path/to/train.jsonl
 #
-# The checkpoint must already be in the Llama key layout (a pure key rename):
-#   python scripts/convert_llada_to_veomni.py --src LLaDA-8B-Instruct --dst LLaDA-8B-Instruct-veomni
+# Convert an upstream LLaDA checkpoint into SeedOmni modules first:
+#   python scripts/seed_omni/convert_model.py \
+#     --model_path LLaDA-8B-Instruct --output_dir LLaDA-8B-Instruct-omni
 #
 # Training DAG: `llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end`.
 # The CPU preprocessor draws the corruption (`t ~ U(1e-3, 1)` per sample, weights `1/(t*N)`)

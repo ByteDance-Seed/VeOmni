@@ -135,13 +135,16 @@ def test_llada_moe_ep_plan_converter_and_aux_loss_ordering():
 
 def test_llada_moe_hf_layout_roundtrip_train_and_generate(tmp_path: Path):
     ckpt, cfg, on_disk = _save_tiny_llada_moe_per_expert_hf(tmp_path)
-    assert has_hf_layout("llada_moe")
+    # Upstream publishes the sparse variant under the same ``model_type`` as the
+    # dense one; the config's ``num_experts`` is what selects the sparse split.
+    assert has_hf_layout("llada")
     assert any("experts.0.gate_proj.weight" in k for k in on_disk)
 
     with patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTokenizer()):
         view_root = resolve_omni_checkpoint_root(str(ckpt))
         source = read_hf_source(view_root)
-        assert source is not None and source.model_type == "llada_moe"
+        assert source is not None and source.model_type == "llada"
+        assert set(source.layout.modules) == {"llada_text_encoder", "llada_moe_llm"}
 
         omni_dir = tmp_path / "llada_moe_omni"
         convert_checkpoint(str(ckpt), str(omni_dir), attn_implementation="eager")

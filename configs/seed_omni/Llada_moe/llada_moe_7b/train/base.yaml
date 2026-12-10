@@ -5,10 +5,10 @@
 #     --model.model_path /path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
 #     --data.train_path /path/to/train.jsonl
 #
-# The checkpoint needs the Qwen3-MoE-schema config the non-Omni path also uses
+# Convert an upstream LLaDA-MoE checkpoint into SeedOmni modules first
 # (weight keys unchanged; per-expert tensors are fused at load time):
-#   python scripts/convert_lladamoe_to_veomni.py --src LLaDA-MoE-7B-A1B-Instruct \
-#     --dst LLaDA-MoE-7B-A1B-Instruct-VeOmni
+#   python scripts/seed_omni/convert_model.py \
+#     --model_path LLaDA-MoE-7B-A1B-Instruct --output_dir LLaDA-MoE-7B-A1B-Instruct-omni
 #
 # Same objective as the dense LLaDA module: the CPU preprocessor draws the
 # corruption (`t ~ U(1e-3, 1)`, weights `1/(t*N)`) and the module divides the

@@ -34,27 +34,27 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 
 ## 1. Checkpoint
 
-First convert the upstream LLaDA-MoE config schema (weight tensors stay in the
-upstream per-expert layout and are fused on load / split back on HF export):
-
-```bash
-python scripts/convert_lladamoe_to_veomni.py \
-  --src /abs/path/to/LLaDA-MoE-7B-A1B-Instruct \
-  --dst /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni
-```
-
-LLaDA-MoE registers an HF layout (`veomni/models/seed_omni/modules/llada_moe/hf_layout.py`)
-with a checkpoint tensor converter that fuses per-expert `gate_proj` / `up_proj`
-/ `down_proj` tensors into 3-D `gate_up_proj` / `down_proj` expert tensors on
-load and splits them back to the upstream HF format on export. Point
-`model.model_path` directly at the converted checkpoint, or run an optional
-offline SeedOmni split:
+One command converts an upstream LLaDA-MoE checkpoint into SeedOmni modules:
 
 ```bash
 python scripts/seed_omni/convert_model.py \
-  --model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-VeOmni \
+  --model_path /abs/path/to/LLaDA-MoE-7B-A1B-Instruct \
   --output_dir /abs/path/to/LLaDA-MoE-7B-A1B-Instruct-omni
 ```
+
+Upstream ships this model as `model_type: llada` with `num_experts` set — the
+same family as LLaDA-8B, sparse instead of dense. The `llada` family converter
+reads that field and picks the sparse path, keeping `model_type: llada` while
+normalizing the upstream sparse config fields (`expert_intermediate_size` →
+`moe_intermediate_size`, `mask_token_id`, etc.) and leaving the weight tensors
+alone: they are already in the per-expert layout the sparse block reads
+(`model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight`).
+
+The shared `llada` HF layout (`veomni/models/seed_omni/modules/llada/hf_layout.py`)
+inspects `num_experts` to route the split to `llada_moe_llm` + `llada_text_encoder`,
+and carries a checkpoint tensor converter that fuses those per-expert tensors into
+3-D `gate_up_proj` / `down_proj` on load and splits them back to the upstream
+format on export.
 
 ---
 

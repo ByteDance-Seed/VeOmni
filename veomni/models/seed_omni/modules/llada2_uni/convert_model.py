@@ -16,9 +16,10 @@
 
 Supports both:
 * ``convert_checkpoint(src, dst)`` — produces a symlinked ``model_type: llada2_uni`` view
-  consumed directly by ``LLADA2_UNI_HF_LAYOUT`` (and exposed via ``scripts/convert_llada2uni_to_veomni.py``).
+  consumed directly by ``LLADA2_UNI_HF_LAYOUT``.
 * ``convert_llada2_uni_from_raw(model_path)`` — registered in ``OMNI_CONVERT_REGISTRY["llada2_moe"]``
-  for splitting raw upstream checkpoints directly into SeedOmni module subfolders.
+  for splitting raw upstream checkpoints directly into SeedOmni module subfolders via
+  ``scripts/seed_omni/convert_model.py``.
 """
 
 from __future__ import annotations
