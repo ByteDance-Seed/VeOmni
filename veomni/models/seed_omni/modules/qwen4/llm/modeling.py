@@ -195,12 +195,7 @@ class InferenceMixin:
         *,
         return_pre_mixer: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if ple_by_layer is not None:
-            ple_by_layer = {
-                k: v.to(device=self.device, dtype=self.dtype, non_blocking=True) for k, v in ple_by_layer.items()
-            }
-        out = self.model(
-            input_ids=None,
+        out = self.forward(
             inputs_embeds=inputs_embeds.to(device=self.device, dtype=self.dtype),
             position_ids=position_ids.to(device=self.device),
             past_key_values=self._past_key_values,
@@ -208,7 +203,7 @@ class InferenceMixin:
             ple_embeddings_by_layer=ple_by_layer,
             return_pre_mixer_hidden_states=return_pre_mixer,
         )
-        return out.last_hidden_state, out.pre_mixer_hidden_states
+        return out["hidden_states"], out["pre_mixer_hidden_states"]
 
     def generate(
         self,
@@ -540,7 +535,7 @@ class Qwen4LLM(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin, Pretr
             else bool(return_pre_mixer_hidden_states)
         )
         cfg = self.config.text_config
-        output_router_logits = bool(getattr(cfg, "output_router_logits", False))
+        output_router_logits = bool(getattr(cfg, "output_router_logits", False)) and not use_cache
 
         if ple_embeddings_by_layer is not None:
             ple_embeddings_by_layer = {

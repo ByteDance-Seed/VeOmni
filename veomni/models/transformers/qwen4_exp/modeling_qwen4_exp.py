@@ -411,7 +411,8 @@ def apply_mask_to_padding_states(hidden_states, attention_mask):
     return hidden_states
 
 
-def _torch_causal_conv1d_update(
+@use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")
+def causal_conv1d_update(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
     weight: nn.Parameter,
@@ -428,17 +429,6 @@ def _torch_causal_conv1d_update(
     if activation is not None:
         out = ACT2FN[activation](out)
     return out.to(hidden_states.dtype)
-
-
-@use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")
-def causal_conv1d_update(
-    hidden_states: torch.Tensor,
-    conv_state: torch.Tensor,
-    weight: nn.Parameter,
-    bias: nn.Parameter | None = None,
-    activation: str | None = None,
-):
-    return _torch_causal_conv1d_update(hidden_states, conv_state, weight, bias=bias, activation=activation)
 
 
 @use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")
@@ -552,7 +542,8 @@ def torch_chunk_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-def _torch_recurrent_gated_delta_rule(
+@use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")
+def torch_recurrent_gated_delta_rule(
     query,
     key,
     value,
@@ -602,31 +593,6 @@ def _torch_recurrent_gated_delta_rule(
         last_recurrent_state = None
     core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
     return core_attn_out, last_recurrent_state
-
-
-@use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")
-def torch_recurrent_gated_delta_rule(
-    query,
-    key,
-    value,
-    g,
-    beta,
-    initial_state,
-    output_final_state,
-    use_qk_l2norm_in_kernel=False,
-    **kwargs,
-):
-    return _torch_recurrent_gated_delta_rule(
-        query,
-        key,
-        value,
-        g,
-        beta,
-        initial_state,
-        output_final_state,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        **kwargs,
-    )
 
 
 # ======================================================================
@@ -686,10 +652,21 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             "standard",
             config.ops_config.causal_conv1d_implementation,
         )
+        self.veomni_causal_conv1d_update = VeomniOp(
+            "causal_conv1d_update",
+            "standard",
+            config.ops_config.causal_conv1d_implementation,
+        )
         self.veomni_chunk_gated_delta_rule = VeomniOp(
             "chunk_gated_delta_rule",
             "standard",
             config.ops_config.chunk_gated_delta_rule_implementation,
+        )
+        recurrent_impl = "fla" if config.ops_config.chunk_gated_delta_rule_implementation == "fla" else "eager"
+        self.veomni_recurrent_gated_delta_rule = VeomniOp(
+            "recurrent_gated_delta_rule",
+            "standard",
+            recurrent_impl,
         )
         # --- Patch.1 ---
 
@@ -852,18 +829,14 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         backend="triton",
                     )
             elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
-                mixed_qkv = mixed_qkv.transpose(1, 2)
                 conv_state = cache_params.layers[self.layer_idx].conv_states[0]
-                conv_update_fn = (
-                    _torch_causal_conv1d_update if self.veomni_causal_conv1d.impl == "eager" else causal_conv1d_update
-                )
-                mixed_qkv = conv_update_fn(
+                mixed_qkv = self.veomni_causal_conv1d_update(
                     mixed_qkv,
                     conv_state,
                     self.conv1d.weight.squeeze(1),
                     self.conv1d.bias,
-                    self.activation,
-                ).transpose(1, 2)
+                    activation=self.activation,
+                )
             else:
                 if cache_params is not None:
                     mixed_qkv = cache_params.update_conv_state(
@@ -939,22 +912,16 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             core_attn_out = torch.cat(outputs, dim=1)
             last_recurrent_state = None
         elif use_precomputed_states and seq_len == 1:
-            recurrent_fn = (
-                _torch_recurrent_gated_delta_rule
-                if self.veomni_chunk_gated_delta_rule.impl == "eager"
-                else torch_recurrent_gated_delta_rule
-            )
-            core_attn_out, last_recurrent_state = recurrent_fn(
+            core_attn_out, last_recurrent_state = self.veomni_recurrent_gated_delta_rule(
                 query,
                 key,
                 value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
+                g,
+                beta,
+                recurrent_state,
+                kwargs.pop("cu_seq_lens_q", None),
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
             )
         else:
             core_attn_out, last_recurrent_state = self.veomni_chunk_gated_delta_rule(

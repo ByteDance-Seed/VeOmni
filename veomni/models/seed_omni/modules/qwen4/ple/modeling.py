@@ -132,10 +132,8 @@ class InferenceMixin:
 
         k = len(new_tokens)
         window_tensor = torch.tensor([window], dtype=torch.long, device=self.device)
-        ple_by_layer: Dict[int, torch.Tensor] = {}
-        for layer_key, table in self.ple_embeddings.items():
-            full_out = table(window_tensor, past_key_values=None, output_dtype=output_dtype)
-            ple_by_layer[int(layer_key)] = full_out[:, -k:, :].contiguous()
+        full_ple = self.forward(input_ids=window_tensor, output_dtype=output_dtype)["ple_embeddings_by_layer"]
+        ple_by_layer = {layer_idx: full_out[:, -k:, :].contiguous() for layer_idx, full_out in full_ple.items()}
 
         self._token_history.extend(int(t) for t in new_tokens)
         return ple_by_layer
@@ -312,8 +310,20 @@ class Qwen4PLEModule(TrainingMixin, MetricMeterMixin, BaseMixin, InferenceMixin,
         return create_qwen4_ple_checkpoint_tensor_converter(model)
 
     def freeze_model(self) -> None:
-        if self.config.freeze:
-            self.requires_grad_(False)
+        if not self.config.freeze:
+            return
+        self.requires_grad_(False)
+        for param in self.parameters():
+            param.grad = None
+        if self.config.frozen_dtype is not None:
+            target = getattr(torch, self.config.frozen_dtype)
+            for param in self.parameters():
+                if param.dtype != target:
+                    # Swap implementation so DTensor local shards also adopt the target dtype.
+                    converted = torch.nn.Parameter(param.to(dtype=target), requires_grad=False)
+                    if hasattr(param, "spec_info"):
+                        converted.spec_info = param.spec_info
+                    torch.utils.swap_tensors(param, converted)
 
     def estimate_flops(self, seqlens: List[int]) -> float:
         # Pure table lookup; negligible FLOPs compared to backbone matmuls.

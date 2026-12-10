@@ -1094,3 +1094,60 @@ def test_fla_npu_as_int_list_accepts_inference_tensors():
     assert fla_npu._as_int_list(cu) == [0, 4, 10]
     assert fla_npu._as_int_list(cu) == [0, 4, 10]
     fla_npu._HOST_CU_SEQLENS_LIST_CACHE.clear()
+
+
+def test_causal_conv1d_update_eager_matches_full_causal_conv1d():
+    torch.manual_seed(0)
+    batch, seq_len, dim, width = 2, 7, 16, 4
+    x = torch.randn(batch, seq_len, dim, dtype=torch.float32)
+    weight = torch.randn(dim, width, dtype=torch.float32)
+    bias = torch.randn(dim, dtype=torch.float32)
+
+    full_op = resolve_op("causal_conv1d", "standard", "eager").wrapper
+    update_op = resolve_op("causal_conv1d_update", "standard", "eager").wrapper
+
+    expected = full_op(x, weight, bias, activation="silu")
+    conv_state = torch.zeros(batch, dim, width, dtype=torch.float32)
+    step_outputs = [update_op(x[:, t : t + 1, :], conv_state, weight, bias, activation="silu") for t in range(seq_len)]
+    actual = torch.cat(step_outputs, dim=1)
+    torch.testing.assert_close(actual, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(conv_state, x[:, -width:, :].transpose(1, 2), atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+    with pytest.raises(ValueError, match="unsupported causal_conv1d_update activation"):
+        update_op(x[:, :1, :], conv_state.clone(), weight, bias, activation="relu")
+
+
+def test_recurrent_gated_delta_rule_eager_matches_chunk_eager():
+    torch.manual_seed(0)
+    batch, seq_len, heads, k_dim, v_dim = 2, 9, 4, 8, 8
+    q = torch.randn(batch, seq_len, heads, k_dim, dtype=torch.float32)
+    k = torch.randn(batch, seq_len, heads, k_dim, dtype=torch.float32)
+    v = torch.randn(batch, seq_len, heads, v_dim, dtype=torch.float32)
+    g = -F.softplus(torch.randn(batch, seq_len, heads, dtype=torch.float32))
+    beta = torch.sigmoid(torch.randn(batch, seq_len, heads, dtype=torch.float32))
+
+    chunk_op = resolve_op("chunk_gated_delta_rule", "standard", "eager").wrapper
+    rec_op = resolve_op("recurrent_gated_delta_rule", "standard", "eager").wrapper
+
+    expected_out, expected_state = chunk_op(q, k, v, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True)
+
+    state = None
+    step_outs = []
+    for t in range(seq_len):
+        out_t, state = rec_op(
+            q[:, t : t + 1],
+            k[:, t : t + 1],
+            v[:, t : t + 1],
+            g[:, t : t + 1],
+            beta[:, t : t + 1],
+            state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        step_outs.append(out_t)
+    actual_out = torch.cat(step_outs, dim=1)
+    torch.testing.assert_close(actual_out, expected_out, atol=GDN_CHUNK_ATOL, rtol=GDN_CHUNK_RTOL)
+    torch.testing.assert_close(state, expected_state, atol=GDN_CHUNK_ATOL, rtol=GDN_CHUNK_RTOL)
+
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        rec_op(q[:, :1], k[:, :1], v[:, :1], g[:, :1], beta[:, :1], None, torch.tensor([0, 1]))

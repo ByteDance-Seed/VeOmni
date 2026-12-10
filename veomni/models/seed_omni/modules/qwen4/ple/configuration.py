@@ -42,6 +42,7 @@ class Qwen4PLEConfig(OmniModuleConfig):
         image_token_id: int = 248056,
         video_token_id: int = 248057,
         freeze: bool = False,
+        frozen_dtype: Optional[str] = None,
         **kwargs: Any,
     ):
         self.vocab_size = int(vocab_size)
@@ -58,6 +59,9 @@ class Qwen4PLEConfig(OmniModuleConfig):
         self.image_token_id = int(image_token_id)
         self.video_token_id = int(video_token_id)
         self.freeze = bool(freeze)
+        if frozen_dtype is not None and (not self.freeze or frozen_dtype not in ("float32", "bfloat16")):
+            raise ValueError("Qwen4PLEConfig.frozen_dtype requires freeze=True and must be 'float32' or 'bfloat16'.")
+        self.frozen_dtype = frozen_dtype
         super().__init__(**kwargs)
 
     @property

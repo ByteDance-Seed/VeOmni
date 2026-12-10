@@ -273,16 +273,18 @@ def test_gdn_precomputed_states_always_expand_qk_heads(
 
     recurrent_calls: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
 
-    def fake_recurrent(query, key, value, g, beta, initial_state, output_final_state, **kwargs):
+    def fake_recurrent(query, key, value, g, beta, initial_state=None, cu_seqlens=None, **kwargs):
         recurrent_calls.append((tuple(query.shape), tuple(key.shape), tuple(value.shape)))
         return value, initial_state
 
     monkeypatch.setattr(
-        "veomni.models.transformers.qwen4_exp.modeling_qwen4_exp.causal_conv1d_update",
-        lambda x, conv_state, weight, bias=None, activation=None: x,
+        layer,
+        "veomni_causal_conv1d_update",
+        lambda x, conv_state, weight, bias=None, *, activation=None: x,
     )
     monkeypatch.setattr(
-        "veomni.models.transformers.qwen4_exp.modeling_qwen4_exp.torch_recurrent_gated_delta_rule",
+        layer,
+        "veomni_recurrent_gated_delta_rule",
         fake_recurrent,
     )
 

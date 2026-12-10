@@ -172,7 +172,11 @@ class InferenceMixin:
             merge_area = merge * merge
             own_tokens = pixel_values.shape[0] // merge_area
             pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0, pad_scale=merge_area)
-        image_embeds = self._encode(pixel_values, grid_thw, vit_metadata)
+        image_embeds = self.forward(
+            pixel_values=pixel_values,
+            image_grid_thw=grid_thw,
+            vit_metadata=vit_metadata,
+        )["image_embeds"]
         if sp_enabled:
             image_embeds = gather_outputs(image_embeds, gather_dim=0, group=ps.sp_group).narrow(0, 0, own_tokens)
         scatter_qwen4_visual_embeds(output_slots, image_embeds)
