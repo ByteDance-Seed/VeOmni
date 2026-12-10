@@ -39,6 +39,9 @@ from tests.models.tiny_configs import (
     tiny_gemma3_text_config as _tiny_gemma3_text_config,
 )
 from tests.models.tiny_configs import (
+    tiny_gemma4_text_config as _tiny_gemma4_text_config,
+)
+from tests.models.tiny_configs import (
     tiny_glm_moe_dsa_config as _tiny_glm_moe_dsa_config,
 )
 from tests.models.tiny_configs import (
@@ -151,6 +154,7 @@ _STANDALONE_HF_FAMILIES = frozenset(
         "deepseek_v3",
         "deepseek_v4",
         "gemma3_text",
+        "gemma4_text",
         "glm_moe_dsa",
         "gpt_oss",
         "kimi_k3",
@@ -307,6 +311,20 @@ _MODEL_CASES = (
         isolation_op_path="model.layers.0.self_attn.veomni_attn",
         config_factory=_tiny_gemma3_text_config,
         architectures=("Gemma3ForCausalLM", "Gemma3TextModel"),
+    ),
+    _ModelCase(
+        model_type="gemma4_text",
+        eager_ops=(
+            ("veomni_ce", "cross_entropy_loss"),
+            ("model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("model.layers.0.self_attn.veomni_rope", "rope"),
+            ("model.layers.0.self_attn.veomni_attn", "attention"),
+            ("model.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+            ("model.layers.0.experts.veomni_moe", "moe_experts"),
+        ),
+        isolation_op_path="model.layers.0.self_attn.veomni_attn",
+        config_factory=_tiny_gemma4_text_config,
+        architectures=("Gemma4ForCausalLM", "Gemma4TextModel"),
     ),
     _ModelCase(
         model_type="gpt_oss",

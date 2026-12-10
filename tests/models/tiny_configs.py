@@ -180,6 +180,56 @@ def tiny_gemma3_text_config(
     )
 
 
+def tiny_gemma4_text_config(
+    architecture: str = "Gemma4ForCausalLM",
+    *,
+    layer_types: list[str] | None = None,
+    final_logit_softcapping: float | None = 30.0,
+    num_kv_shared_layers: int = 0,
+) -> PretrainedConfig:
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    Gemma4TextConfig = get_veomni_config_class(Gemma4TextConfig)
+
+    if layer_types is None:
+        layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+    return Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=1,
+        head_dim=16,
+        global_head_dim=32,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        hidden_activation="gelu_pytorch_tanh",
+        attention_bias=False,
+        attention_dropout=0.0,
+        attention_k_eq_v=True,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        sliding_window=8,
+        layer_types=layer_types,
+        final_logit_softcapping=final_logit_softcapping,
+        # Match the released 26B config: PLE is not implemented, so keep it off.
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=num_kv_shared_layers,
+        use_double_wide_mlp=False,
+        use_bidirectional_attention=None,
+        pad_token_id=0,
+        bos_token_id=2,
+        eos_token_id=1,
+        tie_word_embeddings=True,
+        architectures=[architecture],
+        attn_implementation="eager",
+    )
+
+
 def tiny_gpt_oss_config(architecture: str = "GptOssForCausalLM") -> PretrainedConfig:
     from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 
