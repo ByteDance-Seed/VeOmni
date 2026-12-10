@@ -368,3 +368,100 @@ def test_model_without_the_hook_is_not_refused(monkeypatch: pytest.MonkeyPatch):
         monkeypatch, "glm_moe_dsa_toy", _StubLoader(), indexer_loss=False, implementation="eager"
     )
     assert calls == 1
+
+
+def test_indexer_objective_validates_ops_selection_and_per_site_overrides(monkeypatch: pytest.MonkeyPatch):
+    from veomni.ops.registry import OpsSelection, SiteOverride
+
+    assert (
+        _build_with_indexer_objective(
+            monkeypatch,
+            "deepseek_v4_toy",
+            _StubLoader(),
+            implementation=OpsSelection(name="tilelang"),
+            attention_implementation=OpsSelection(name="tilelang"),
+        )
+        == 1
+    )
+
+    loader = _StubLoader()
+    with pytest.raises(ValueError, match="dsa_indexer_loss requires"):
+        _build_with_indexer_objective(
+            monkeypatch,
+            "deepseek_v4_toy",
+            loader,
+            implementation=OpsSelection(name="tilelang"),
+            attention_implementation=OpsSelection(
+                name="tilelang", overrides=[SiteOverride(site=r"layers\.\d+\.attn", name="eager")]
+            ),
+        )
+    assert loader.calls == 0
+
+    with pytest.raises(ValueError, match="matched DSA backend pair"):
+        _build_with_indexer_objective(
+            monkeypatch,
+            "deepseek_v4_toy",
+            loader,
+            implementation=OpsSelection(name="tilelang"),
+            attention_implementation=OpsSelection(
+                name="tilelang", overrides=[SiteOverride(site=r"layers\.\d+\.attn", name="triton")]
+            ),
+        )
+    assert loader.calls == 0
+
+
+def test_ascend_cp_platform_support_accepts_and_validates_dsa_ops_selection(monkeypatch: pytest.MonkeyPatch):
+    import veomni.distributed.context_parallel.support as cp_support
+    from veomni.arguments import OpsImplementationConfig
+    from veomni.ops.registry import OpsSelection, SiteOverride
+
+    monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
+
+    valid_cfg = SimpleNamespace(
+        model_type="deepseek_v4",
+        ops_config=OpsImplementationConfig(
+            dsa_indexer_implementation=OpsSelection(name="cann"),
+            dsa_attention_implementation=OpsSelection(
+                name="cann", overrides=[SiteOverride(site=r"layers\.0\.attn", name="eager")]
+            ),
+        ),
+    )
+    cp_support.check_cp_platform_support(valid_cfg)
+
+    bad_cfg = SimpleNamespace(
+        model_type="deepseek_v4",
+        ops_config=OpsImplementationConfig(
+            dsa_indexer_implementation=OpsSelection(name="cann"),
+            dsa_attention_implementation=OpsSelection(
+                name="cann", overrides=[SiteOverride(site=r"layers\.0\.attn", name="tilelang")]
+            ),
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="dsa_attention_implementation"):
+        cp_support.check_cp_platform_support(bad_cfg)
+
+
+def test_deepseek_v4_passes_layer_sites_to_dsa_ops(monkeypatch: pytest.MonkeyPatch):
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import (
+        DeepseekV4Attention,
+        DeepseekV4Indexer,
+    )
+    from veomni.ops import VeomniOp
+
+    recorded: list[tuple[str, str | None]] = []
+    orig_init = VeomniOp.__init__
+
+    def _spy_init(self, op, variant, selection=None, *, site=None):
+        if op in ("dsa_indexer", "dsa_attention"):
+            recorded.append((op, site))
+        orig_init(self, op, variant, selection, site=site)
+
+    monkeypatch.setattr(VeomniOp, "__init__", _spy_init)
+    config = auto.build_config(str(_TOY_CONFIG_DIR / "deepseek_v4_toy"))
+    sparse_idx = next(
+        idx for idx, layer_type in enumerate(config.layer_types) if layer_type == "compressed_sparse_attention"
+    )
+    DeepseekV4Indexer(config, sparse_idx)
+    DeepseekV4Attention(config, sparse_idx)
+    assert ("dsa_indexer", f"layers.{sparse_idx}.indexer") in recorded
+    assert ("dsa_attention", f"layers.{sparse_idx}.attn") in recorded

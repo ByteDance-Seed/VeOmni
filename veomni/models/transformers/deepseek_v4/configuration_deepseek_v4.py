@@ -350,33 +350,55 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             return
 
         kernels_config = self.ops_config
-        indexer_implementation = kernels_config.dsa_indexer_implementation
-        attention_implementation = kernels_config.dsa_attention_implementation
-        for field_name, value, reason in (
-            (
-                "dsa_indexer_implementation",
-                indexer_implementation,
-                "the eager indexer discards the per-slot scores the KL trains against",
-            ),
-            (
-                "dsa_attention_implementation",
-                attention_implementation,
-                "the teacher distribution requires the full base-2 log-sum-exp returned by the fused attention",
-            ),
-        ):
-            if value not in ("tilelang", "triton"):
+        indexer_selection = kernels_config.dsa_indexer_implementation
+        attention_selection = kernels_config.dsa_attention_implementation
+
+        def _resolve_impl(selection: Any, site: str | None) -> Any:
+            if hasattr(selection, "resolve"):
+                name, _ = selection.resolve(site)
+                return name
+            return selection
+
+        sparse_layers = [
+            layer_idx
+            for layer_idx, layer_type in enumerate(self.layer_types or ())
+            if layer_type == "compressed_sparse_attention"
+        ]
+        if not sparse_layers:
+            sparse_layers = list(range(self.num_hidden_layers))
+        site_pairs = (
+            [(f"layers.{layer_idx}.indexer", f"layers.{layer_idx}.attn") for layer_idx in sparse_layers]
+            if sparse_layers
+            else [(None, None)]
+        )
+        for indexer_site, attn_site in site_pairs:
+            indexer_implementation = _resolve_impl(indexer_selection, indexer_site)
+            attention_implementation = _resolve_impl(attention_selection, attn_site)
+            for field_name, value, reason in (
+                (
+                    "dsa_indexer_implementation",
+                    indexer_implementation,
+                    "the eager indexer discards the per-slot scores the KL trains against",
+                ),
+                (
+                    "dsa_attention_implementation",
+                    attention_implementation,
+                    "the teacher distribution requires the full base-2 log-sum-exp returned by the fused attention",
+                ),
+            ):
+                if value not in ("tilelang", "triton"):
+                    raise ValueError(
+                        f"dsa_indexer_loss requires {field_name}='tilelang' or 'triton', got {value!r}: {reason}. "
+                        "Set it under model.ops_implementation, or switch the objective off with "
+                        "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
+                    )
+            if indexer_implementation != attention_implementation:
                 raise ValueError(
-                    f"dsa_indexer_loss requires {field_name}='tilelang' or 'triton', got {value!r}: {reason}. "
-                    "Set it under model.ops_implementation, or switch the objective off with "
-                    "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
+                    "dsa_indexer_loss requires a matched DSA backend pair: "
+                    "(dsa_indexer_implementation, dsa_attention_implementation) must be "
+                    "('tilelang', 'tilelang') or ('triton', 'triton'), got "
+                    f"({indexer_implementation!r}, {attention_implementation!r})."
                 )
-        if indexer_implementation != attention_implementation:
-            raise ValueError(
-                "dsa_indexer_loss requires a matched DSA backend pair: "
-                "(dsa_indexer_implementation, dsa_attention_implementation) must be "
-                "('tilelang', 'tilelang') or ('triton', 'triton'), got "
-                f"({indexer_implementation!r}, {attention_implementation!r})."
-            )
 
 
 __all__ = ["DeepseekV4Config"]

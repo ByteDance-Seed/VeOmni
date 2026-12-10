@@ -657,6 +657,7 @@ class DeepseekV4Indexer(nn.Module):
             "dsa_indexer",
             "deepseek_v4",
             config.ops_config.dsa_indexer_implementation,
+            site=f"layers.{layer_idx}.indexer",
         )
         self.veomni_rope = VeomniOp("rope", "deepseek_v4", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_kv_round = VeomniOp(
@@ -1204,6 +1205,7 @@ class DeepseekV4Attention(nn.Module):
             "dsa_attention",
             "deepseek_v4",
             config.ops_config.dsa_attention_implementation,
+            site=f"layers.{layer_idx}.attn",
         )
         self.veomni_rope = VeomniOp("rope", "deepseek_v4", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_kv_round = VeomniOp(

@@ -554,7 +554,7 @@ class TestDecodeCacheAndGenerate:
         assert (triton_full == 2).sum().item() == 2 and (triton_full == -1).sum().item() == 6
         assert (triton_vis == 2).sum().item() == 2 and (triton_vis == -1).sum().item() == 6
 
-    def test_ced_prefill_falls_back_when_later_kv_source_follows_split(self):
+    def test_prefill_handles_later_kv_source_and_engram_on_candidate_layer(self):
         torch.manual_seed(5)
         cfg = _tiny_llm_config(
             kv_source_layer_ids=[1, 3, 4],
@@ -570,15 +570,7 @@ class TestDecodeCacheAndGenerate:
         with torch.no_grad():
             res = llm.generate(conv, ngram_embeds=ng)
             assert res["conversation_list"][-1].value.shape == (1, cfg.hidden_size)
-            with pytest.raises(ValueError, match="kv_source_layer_ids"):
-                llm.model.forward_ced_prefill(
-                    torch.randn(1, 6, cfg.hidden_size),
-                    torch.arange(6).unsqueeze(0),
-                    ngram_embeds=ng,
-                    capture=DeepseekV41DecodeCache.empty(cfg).layers,
-                )
 
-        # Also fall back / reject when the split layer itself carries an Engram connection.
         cfg_engram_split = _tiny_llm_config(
             engram_layer_ids=[3],
             candidate_source_layer_id=3,
@@ -591,13 +583,6 @@ class TestDecodeCacheAndGenerate:
                 ngram_embeds=ng,
             )
             assert res_es["conversation_list"][-1].value.shape == (1, cfg_engram_split.hidden_size)
-            with pytest.raises(ValueError, match="Engram"):
-                llm_es.model.forward_ced_prefill(
-                    torch.randn(1, 6, cfg_engram_split.hidden_size),
-                    torch.arange(6).unsqueeze(0),
-                    ngram_embeds=ng,
-                    capture=DeepseekV41DecodeCache.empty(cfg_engram_split).layers,
-                )
 
     def test_speculative_verification_respects_max_new_tokens_budget(self):
         from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (

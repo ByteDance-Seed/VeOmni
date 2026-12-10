@@ -1521,14 +1521,12 @@ class DeepseekV41Attention(nn.Module):
         plans: dict[int, CompressionPlan],
         capture: DeepseekV41AttentionCache | None = None,
         capture_seq_len: int | None = None,
-        compress_hidden: torch.Tensor | None = None,
-        compress_position_ids: torch.Tensor | None = None,
         shard: SequenceShard | None = None,
         decode_cache: DeepseekV41AttentionCache | None = None,
         decode_position: int | None = None,
         rollback_out: list[Callable[[int], None]] | None = None,
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
-        if shard is not None and (capture is not None or compress_hidden is not None or decode_cache is not None):
+        if shard is not None and (capture is not None or decode_cache is not None):
             raise NotImplementedError(
                 "prefill capture and decode are inference paths and do not run under sequence parallelism"
             )
@@ -1612,8 +1610,6 @@ class DeepseekV41Attention(nn.Module):
                     offset=ori_kv.shape[1],
                     capture=capture,
                     capture_seq_len=capture_seq_len,
-                    compress_hidden=compress_hidden,
-                    compress_position_ids=compress_position_ids,
                     shard=shard,
                 )
                 cmp_kv = compress_kv
@@ -1723,16 +1719,12 @@ class DeepseekV41Attention(nn.Module):
         offset: int,
         capture: DeepseekV41AttentionCache | None = None,
         capture_seq_len: int | None = None,
-        compress_hidden: torch.Tensor | None = None,
-        compress_position_ids: torch.Tensor | None = None,
         shard: SequenceShard | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         plan = plans[self.compress_ratio]
 
         if self.is_kv_source:
-            source_h = hidden_states if compress_hidden is None else compress_hidden
-            source_pos = position_ids if compress_position_ids is None else compress_position_ids
-            latent = self.compressor(source_h, plan, shard)
+            latent = self.compressor(hidden_states, plan, shard)
             group_cos, group_sin = rotary_emb(plan.window_positions, compressed=True)
             if self.indexer is not None:
                 shared.index_k = self.indexer.build_keys(latent, group_cos, group_sin)
@@ -1746,18 +1738,15 @@ class DeepseekV41Attention(nn.Module):
             )
             shared.compress_ratio = self.compress_ratio
             if capture is not None:
-                if compress_hidden is None:
-                    valid = hidden_states.shape[1] if capture_seq_len is None else capture_seq_len
-                else:
-                    valid = source_h.shape[1]
-                prefix_ids = source_pos[:, :valid]
+                valid = hidden_states.shape[1] if capture_seq_len is None else capture_seq_len
+                prefix_ids = position_ids[:, :valid]
                 n_groups = sum(
                     (end - start) // self.compress_ratio for start, end in sequence_slices_from_positions(prefix_ids)
                 )
                 capture.compress_kv = shared.compress_kv[:, :n_groups].detach().clone()
                 if self.indexer is not None and shared.index_k is not None:
                     capture.index_k = shared.index_k[:, :n_groups].detach().clone()
-                pending = trailing_partial_group(source_h[:, :valid], prefix_ids, self.compress_ratio)
+                pending = trailing_partial_group(hidden_states[:, :valid], prefix_ids, self.compress_ratio)
                 capture.pending = None if pending is None else pending.detach().clone()
 
         if shared.compress_kv is None:
@@ -1980,8 +1969,6 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         image_mask: torch.Tensor | None = None,
         capture: DeepseekV41AttentionCache | None = None,
         capture_seq_len: int | None = None,
-        compress_hidden: torch.Tensor | None = None,
-        compress_position_ids: torch.Tensor | None = None,
         shard: SequenceShard | None = None,
         ngram_embed: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
@@ -2005,8 +1992,6 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             plans,
             capture=capture,
             capture_seq_len=capture_seq_len,
-            compress_hidden=compress_hidden,
-            compress_position_ids=compress_position_ids,
             shard=shard,
             decode_cache=decode_cache,
             decode_position=decode_position,
@@ -2053,20 +2038,9 @@ class DeepseekV41Backbone(nn.Module):
         decode_cache: Any = None,
         decode_position: int | None = None,
         return_rollback: bool = False,
-        use_ced_prefill: bool = False,
     ) -> dict[str, Any]:
         if capture is not None and decode_cache is not None:
             raise ValueError("capture and decode_cache are mutually exclusive.")
-        if capture is not None and use_ced_prefill:
-            return self.forward_ced_prefill(
-                inputs_embeds=inputs_embeds,
-                position_ids=position_ids,
-                ngram_embeds=ngram_embeds,
-                image_mask=image_mask,
-                capture=capture,
-                capture_seq_len=capture_seq_len,
-                return_draft_hiddens=return_draft_hiddens,
-            )
         if capture is not None and len(capture) != len(self.layers):
             raise ValueError(f"capture has {len(capture)} entries but the backbone has {len(self.layers)} layers.")
         if decode_cache is not None and len(decode_cache.layers) != len(self.layers):
@@ -2191,155 +2165,6 @@ class DeepseekV41Backbone(nn.Module):
             outputs["indexer_query_tokens"] = query_tokens
         if return_draft_hiddens:
             outputs["draft_hiddens"] = [draft_inputs[idx] for idx in self.config.dspark_target_layer_ids]
-        return outputs
-
-    def forward_ced_prefill(
-        self,
-        inputs_embeds: torch.Tensor,
-        position_ids: torch.Tensor,
-        ngram_embeds: list[torch.Tensor] | None = None,
-        image_mask: torch.Tensor | None = None,
-        capture: list[DeepseekV41AttentionCache] | None = None,
-        capture_seq_len: int | None = None,
-        return_draft_hiddens: bool = False,
-    ) -> dict[str, Any]:
-        """Prefill capture: encoder on the full prompt, decoder on the last window."""
-        if capture is None:
-            raise ValueError("forward_ced_prefill writes decode caches; capture is required.")
-        if len(capture) != len(self.layers):
-            raise ValueError(f"capture has {len(capture)} entries but the backbone has {len(self.layers)} layers.")
-        if ngram_embeds is None and self.has_engram:
-            raise ValueError(
-                f"this backbone has Engram connections at layers {list(self.config.engram_layer_ids)} but no "
-                "ngram_embeds were passed."
-            )
-        if ngram_embeds is not None and len(ngram_embeds) != len(self.config.engram_layer_ids):
-            raise ValueError(
-                f"ngram_embeds has {len(ngram_embeds)} entries but engram_layer_ids names "
-                f"{len(self.config.engram_layer_ids)} layers."
-            )
-        token_mask = None if image_mask is None else ~image_mask
-        full_position_ids = position_ids
-        valid_len = int(inputs_embeds.shape[1]) if capture_seq_len is None else int(capture_seq_len)
-        split = int(self.config.candidate_source_layer_id)
-        window = int(self.config.sliding_window)
-        if not (0 < split < len(self.layers)):
-            raise ValueError(f"forward_ced_prefill needs 0 < candidate_source_layer_id < n_layers, got {split}.")
-        if any(idx > split for idx in self.config.kv_source_layer_ids):
-            raise ValueError(
-                f"forward_ced_prefill requires all kv_source_layer_ids <= candidate_source_layer_id={split}, "
-                f"got {list(self.config.kv_source_layer_ids)}."
-            )
-        if split in self.config.engram_layer_ids:
-            raise ValueError(
-                f"forward_ced_prefill cannot split at layer {split} because it has an Engram connection "
-                f"(engram_layer_ids={list(self.config.engram_layer_ids)})."
-            )
-        if valid_len <= window:
-            raise ValueError(
-                f"forward_ced_prefill needs a prompt longer than sliding_window={window}, got {valid_len}."
-            )
-        plans = build_compression_plans(self.config, position_ids, sequence_slices_from_positions(position_ids))
-        shared = SharedAttentionState()
-        hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
-        pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
-        draft_inputs: dict[int, torch.Tensor] = {}
-        router_logits: list[torch.Tensor] = []
-        indexer_terms: list[IndexerLossTerms] = []
-        draft_targets = set(self.config.dspark_target_layer_ids)
-
-        def run_layer(
-            layer_idx: int,
-            *,
-            layer_plans: dict[int, CompressionPlan],
-            layer_capture_seq_len: int | None,
-            layer_ngram: list[torch.Tensor] | None,
-            layer_image_mask: torch.Tensor | None,
-            layer_token_mask: torch.Tensor | None,
-            layer_position_ids: torch.Tensor,
-            compress_hidden: torch.Tensor | None = None,
-            compress_position_ids: torch.Tensor | None = None,
-        ) -> None:
-            nonlocal hidden_streams, pre_mix
-            layer = self.layers[layer_idx]
-            layer_ngram_embed = None if layer.engram is None else layer_ngram[layer.engram.layer_hash_index]
-            capture_draft = return_draft_hiddens and layer_idx in draft_targets
-            hidden_streams, pre_mix, layer_logits, indexer_loss, draft_input = layer(
-                hidden_streams,
-                pre_mix,
-                layer_position_ids,
-                self.rotary_emb,
-                shared,
-                layer_plans,
-                layer_image_mask,
-                capture=capture[layer_idx],
-                capture_seq_len=layer_capture_seq_len,
-                compress_hidden=compress_hidden,
-                compress_position_ids=compress_position_ids,
-                ngram_embed=layer_ngram_embed,
-                token_mask=layer_token_mask if layer_ngram_embed is not None else None,
-                capture_draft_input=capture_draft,
-            )
-            if capture_draft:
-                draft_inputs[layer_idx] = draft_input
-            router_logits.append(layer_logits)
-            if indexer_loss is not None:
-                indexer_terms.append(indexer_loss)
-
-        for layer_idx in range(split):
-            run_layer(
-                layer_idx,
-                layer_plans=plans,
-                layer_capture_seq_len=capture_seq_len,
-                layer_ngram=ngram_embeds,
-                layer_image_mask=image_mask,
-                layer_token_mask=token_mask,
-                layer_position_ids=position_ids,
-            )
-
-        boundary = self.layers[split]
-        compress_hidden = boundary.input_layernorm(
-            mhc_collapse(hidden_streams, pre_mix, op=boundary.veomni_mhc_collapse)
-        )
-        start = valid_len - window
-        hidden_streams = hidden_streams[:, -window:]
-        pre_mix = pre_mix[:, -window:]
-        position_ids = full_position_ids[:, -window:]
-        image_mask = None if image_mask is None else image_mask[:, -window:]
-        token_mask = None if token_mask is None else token_mask[:, -window:]
-        ngram_embeds = None if ngram_embeds is None else [row[:, -window:] for row in ngram_embeds]
-        decoder_plans = {ratio: plan.narrow_queries(start, valid_len) for ratio, plan in plans.items()}
-        for layer_idx in range(split, len(self.layers)):
-            run_layer(
-                layer_idx,
-                layer_plans=decoder_plans,
-                layer_capture_seq_len=window,
-                layer_ngram=ngram_embeds,
-                layer_image_mask=image_mask,
-                layer_token_mask=token_mask,
-                layer_position_ids=position_ids,
-                compress_hidden=compress_hidden if layer_idx == split else None,
-                compress_position_ids=full_position_ids if layer_idx == split else None,
-            )
-        draft_hiddens = (
-            [draft_inputs[idx] for idx in self.config.dspark_target_layer_ids] if return_draft_hiddens else []
-        )
-        if draft_hiddens:
-            width = hidden_streams.shape[1]
-            draft_hiddens = [hidden[:, -width:] for hidden in draft_hiddens]
-
-        hidden_states = self.norm(mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse))
-        outputs: dict[str, Any] = {
-            "hidden_states": hidden_states,
-            "router_logits": router_logits,
-        }
-        if indexer_terms:
-            outputs["indexer_kl_total"] = torch.stack([term.kl for term in indexer_terms]).sum()
-            outputs["indexer_uniform_total"] = torch.stack([term.uniform for term in indexer_terms]).sum()
-            outputs["indexer_kl_layers"] = len(indexer_terms)
-            outputs["indexer_query_tokens"] = hidden_states.shape[0] * hidden_states.shape[1]
-        if draft_hiddens:
-            outputs["draft_hiddens"] = draft_hiddens
         return outputs
 
 
@@ -3143,7 +2968,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         decode_cache: Any = None,
         decode_position: int | None = None,
         return_rollback: bool = False,
-        use_ced_prefill: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -3172,7 +2996,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             decode_cache=decode_cache,
             decode_position=decode_position,
             return_rollback=return_rollback,
-            use_ced_prefill=use_ced_prefill,
         )
 
     def reset_local_inference_state(self) -> None:
@@ -3208,8 +3031,8 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         orig_len = int(inputs_embeds.shape[1])
         decode_cache = DeepseekV41DecodeCache.empty(self.config)
         should_emit_draft = self._should_emit_draft
-        # Always run full-prompt prefill so every retained query in decoder layers keeps its
-        # full causal sliding window and subsequent decode matches full-prompt reference prefill.
+        # Full-prompt prefill keeps every retained query's full causal sliding window so
+        # subsequent decode matches full-prompt reference prefill.
         outputs = self.forward(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
@@ -3218,7 +3041,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return_draft_hiddens=should_emit_draft,
             capture=decode_cache.layers,
             capture_seq_len=orig_len,
-            use_ced_prefill=False,
         )
         hidden_states = outputs["hidden_states"][:, :orig_len]
         if hidden_states.numel() and not torch.isfinite(hidden_states).all():
