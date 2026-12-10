@@ -1,4 +1,4 @@
-# Ascend NPU Support
+# VeOmni on Ascend NPU
 
 VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs using PyTorch 2.10.0, `torch-npu==2.10.0`, and CANN 9.x.
 
