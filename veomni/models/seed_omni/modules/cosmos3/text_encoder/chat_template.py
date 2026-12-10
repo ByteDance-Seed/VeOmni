@@ -47,8 +47,14 @@ class Cosmos3ChatTemplate(TextEncoderChatTemplate):
             out.append(self._build_conversation_item("text", str(item.value), "user", loss_mask=0, meta=item.meta))
         return out
 
-    def apply_generation_prompt(self, sample: list[ConversationItem]) -> list[ConversationItem]:
+    def apply_generation_prompt(
+        self,
+        sample: list[ConversationItem],
+        *,
+        generation_kwargs: dict[str, Any] | None = None,
+    ) -> list[ConversationItem]:
         # Every prompt row already ends in the generation prompt (see :meth:`tokenize`).
+        del generation_kwargs
         return list(sample)
 
     def tokenize(self, parts: list[ConversationItem]) -> None:

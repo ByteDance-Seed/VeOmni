@@ -237,7 +237,9 @@ def _fsdp2_empty_leaf_worker(rank, checkpoint, endpoint):
         from veomni.optim.lr_scheduler import build_lr_scheduler
 
         model, first, second, optimizer = build(42)
-        scheduler = build_lr_scheduler(optimizer, train_steps=4, lr=0.01, lr_decay_style="linear", lr_warmup_ratio=0)
+        scheduler = build_lr_scheduler(
+            optimizer, train_steps=4, lr=0.01, lr_decay_style="linear", lr_warmup_ratio=0, lr_min=0.0
+        )
         model(torch.ones(2, 4)).sum().backward()
         for param in model[1].parameters():
             param.grad = None
@@ -270,7 +272,7 @@ def _fsdp2_empty_leaf_worker(rank, checkpoint, endpoint):
             for saved, param in zip(source_shards, restored_model.parameters(), strict=True)
         )
         restored_scheduler = build_lr_scheduler(
-            restored, train_steps=4, lr=0.01, lr_decay_style="linear", lr_warmup_ratio=0
+            restored, train_steps=4, lr=0.01, lr_decay_style="linear", lr_warmup_ratio=0, lr_min=0.0
         )
         recovered = {
             "model": restored_model,

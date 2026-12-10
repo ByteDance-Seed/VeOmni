@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm_moe_dsa.modeling_glm_moe_dsa
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import math
 from collections.abc import Callable
@@ -209,10 +209,13 @@ class GlmMoeDsaIndexer(nn.Module):
             fused=self.veomni_dsa_indexer.impl != "eager",
             what="cuDNN GLM sparse-attention indexer",
         )
+        # Keep FP32 weights on the eager backend (matching HF 5.24.1); cuDNN
+        # expects weights in `q.dtype`.
+        indexer_weights = weights if self.veomni_dsa_indexer.impl == "eager" else weights.to(q.dtype)
         return self.veomni_dsa_indexer(
             q,
             k,
-            weights.to(q.dtype),
+            indexer_weights,
             self.index_topk,
             ratio=1,
             qhead_per_kv_head=self.n_heads,
@@ -533,7 +536,7 @@ class GlmMoeDsaTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
@@ -705,9 +708,13 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
         "hidden_states": GlmMoeDsaDecoderLayer,
         "attentions": GlmMoeDsaAttention,
     }
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
     _keep_in_fp32_modules = ["indexer.weights_proj"]
+
+    def get_ignore_modules_in_mixed_precision(self):
+        """Keep FP32 MoE router weights in a dedicated FSDP unit so decoder layers stay uniform-dtype."""
+        return (GlmMoeDsaTopkRouter,)
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -779,7 +786,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 "past_key_values": past_key_values,
                 "position_ids": position_ids,
             }
-            causal_mask_mapping = {"deepseek_sparse_attention": create_causal_mask(**mask_kwargs)}
+            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)

@@ -46,7 +46,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from inspect import Parameter, signature
@@ -318,12 +318,35 @@ class OmniHFLayout:
         return tuple(sorted(by_length.items(), reverse=True))
 
     @cached_property
-    def _target_index(self) -> dict[str, tuple[tuple[int, dict[str, str]], ...]]:
-        """Per module, ``((length, {module_prefix: source_prefix}), ...)``, longest first."""
-        by_module: dict[str, dict[int, dict[str, str]]] = {}
+    def _target_index(self) -> dict[str, tuple[tuple[int, dict[str, tuple[str, ...]]], ...]]:
+        """Per module, ``((length, {module_prefix: (source_prefix, ...)}), ...)``, longest first.
+
+        A module may list more than one source spelling for the same target — the
+        qwen3-omni family does, because 5.23.0 inserted the ``*ThinkerModel`` hop
+        and a checkpoint may carry either spelling. Every spelling is kept here in
+        the order the module declared them, and :meth:`source_key` picks whichever
+        one the source actually contains. Keeping only the first would make the
+        reverse direction always emit the newest spelling, which a released
+        checkpoint does not have.
+        """
+        collected: dict[str, dict[int, dict[str, list[str]]]] = {}
         for source, name, target in self._rules:
-            by_module.setdefault(name, {}).setdefault(len(target), {}).setdefault(target, source)
-        return {name: tuple(sorted(by_length.items(), reverse=True)) for name, by_length in by_module.items()}
+            bucket = collected.setdefault(name, {}).setdefault(len(target), {}).setdefault(target, [])
+            if source not in bucket:
+                bucket.append(source)
+        return {
+            name: tuple(
+                sorted(
+                    (
+                        (length, {target: tuple(sources) for target, sources in rules.items()})
+                        for length, rules in by_length.items()
+                    ),
+                    key=lambda item: item[0],
+                    reverse=True,
+                )
+            )
+            for name, by_length in collected.items()
+        }
 
     def route(self, source_key: str) -> tuple[str, str] | None:
         """``(module, module_key)`` owning ``source_key``, or ``None`` when no module claims it."""
@@ -334,18 +357,30 @@ class OmniHFLayout:
                 return name, target + source_key[length:]
         return None
 
-    def source_key(self, module: str, module_key: str) -> str | None:
+    def source_key(self, module: str, module_key: str, available: Collection[str] | None = None) -> str | None:
         """The HF key ``module_key`` of ``module`` was read from, or ``None`` when it maps to none.
 
         The reverse of :meth:`route`: the result must route back to the same
         module and key, which rejects a module key that only looks like it
         belongs to a prefix another module claims more specifically.
+
+        ``available`` is the source checkpoint's key set (or any container `in`
+        works on). A module may accept several source spellings for one target —
+        the qwen3-omni family lists both the pre- and post-5.23 form — so the
+        caller passes the keys the checkpoint actually has and the matching
+        spelling is chosen. Without it the first spelling the module declared is
+        used, which is only unambiguous when a module lists one.
         """
         for length, rules in self._target_index.get(module, ()):
-            source = rules.get(module_key[:length])
-            if source is not None:
+            sources = rules.get(module_key[:length])
+            if sources is None:
+                continue
+            for source in sources:
+                if available is not None and source + module_key[length:] not in available:
+                    continue
                 key = source + module_key[length:]
-                return key if self.route(key) == (module, module_key) else None
+                if self.route(key) == (module, module_key):
+                    return key
         return None
 
     def read_hf_config(self, source_path: str) -> PretrainedConfig:
@@ -1125,13 +1160,15 @@ def save_hf_source_checkpoint(
         try:
             unmapped, reshaped, bad_dtypes = [], [], []
             for key in exported_keys:
-                source_key = layout.source_key(name, key)
+                source_key = layout.source_key(name, key, weight_files)
                 if source_key is None or source_key not in weight_files:
                     if key in generated_keys:
                         continue
                     # A tied alias the source does not store (``tie_word_embeddings``
                     # checkpoints omit ``lm_head.weight``) is written through its original.
-                    if not any(layout.source_key(name, alias) in weight_files for alias in tied.get(key, ())):
+                    if not any(
+                        layout.source_key(name, alias, weight_files) in weight_files for alias in tied.get(key, ())
+                    ):
                         unmapped.append(key)
                     continue
                 if source_key in produced:

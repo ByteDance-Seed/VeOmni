@@ -35,20 +35,10 @@ from torch.optim.optimizer import Optimizer
 
 from ..utils import logging
 from ..utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability
+from .host_state import HostStateMixin
 
 
 logger = logging.get_logger(__name__)
-
-
-def _to_local(tensor: Tensor) -> Tensor:
-    """Return the local shard of a DTensor, or the tensor itself otherwise.
-
-    The host momentum buffer holds a plain CPU tensor, so copying to and from it
-    has to go through the local shard rather than the DTensor wrapper.
-    """
-    if isinstance(tensor, DTensor):
-        return tensor.to_local()
-    return tensor
 
 
 try:
@@ -442,7 +432,13 @@ def split_muon_adamw_params(
     """Split model parameters into Muon-eligible weights and AdamW fallback weights."""
     no_decay_modules = no_decay_modules or []
     no_decay_params = no_decay_params or []
+    if isinstance(extra_adamw_name_patterns, (str, bytes)):
+        raise ValueError(
+            "extra_adamw_name_patterns must be a sequence of parameter name substrings, not a bare string."
+        )
     extra_patterns = list(extra_adamw_name_patterns or ())
+    if any(not isinstance(pat, str) for pat in extra_patterns):
+        raise ValueError("extra_adamw_name_patterns entries must all be strings.")
 
     forced_adamw_fqns: set = set()
     for module_name, module in model.named_modules():
@@ -890,12 +886,17 @@ def _shard_row_sizes(full_rows: int, world: int) -> List[int]:
     return sizes
 
 
-class DistributedMuon(Optimizer):
+class DistributedMuon(HostStateMixin, Optimizer):
     """Muon optimizer that handles dense and 3D-MoE FSDP2-sharded DTensors.
 
     Matches :class:`torch.optim.Muon` for 2D params and extends to batched
     Newton-Schulz for 3D MoE expert stacks. Communication is added only where
     the NS iteration needs to see the full ``[..., M, K]`` matrix.
+
+    With ``state_offload`` the single momentum buffer per parameter lives in host
+    memory and is streamed through the device in budget-sized batches
+    (``HostStateMixin``); the batch's host-to-device copies overlap the earlier
+    parameters' orthogonalization.
     """
 
     def __init__(
@@ -915,6 +916,7 @@ class DistributedMuon(Optimizer):
         expert_ns_max_experts: int = _DEFAULT_MOE_LOCAL_3D_NS_MAX_EXPERTS,
         state_offload: bool = False,
         state_offload_pin_memory: bool = True,
+        state_offload_device_memory_fraction: float = 0.8,
     ) -> None:
         if not _MUON_AVAILABLE:
             raise RuntimeError(
@@ -939,19 +941,20 @@ class DistributedMuon(Optimizer):
                 f"expert_ns_max_experts must be >= -1 (-1 disables chunking) but is: {expert_ns_max_experts}"
             )
 
-        # Muon keeps exactly one state tensor per parameter (``momentum_buffer``),
-        # and nothing else reads it, so host residency streams each parameter's
-        # buffer in immediately before its update and copies it back right after.
-        # Non-all-to-all parameters (single-device and 3D local experts under
-        # ``muon_expert_zero_comm``) stage one local shard at a time; FSDP2-sharded
-        # 2D parameters entering ``a2a_buckets`` keep up to ``submesh.size(0)``
-        # local update shards live until the bucket flushes (roughly one full
-        # parameter rather than the entire Muon group).
+        # Muon keeps exactly one state tensor per parameter (``momentum_buffer``).
+        # ``state_offload`` keeps those buffers in host memory and streams a
+        # budget-sized batch of them through the device, so a batch's copies
+        # overlap the earlier parameters' orthogonalization instead of one
+        # synchronous round trip per parameter.
         self.state_offload = bool(state_offload)
-        self.state_offload_pin_memory = (
-            bool(state_offload_pin_memory) and self.state_offload and get_device_type() != "cpu"
-        )
-        self._host_momentum: Dict[Tensor, Tensor] = {}
+        if self.state_offload:
+            fraction = float(state_offload_device_memory_fraction)
+            if not 0.0 < fraction <= 1.0:
+                raise ValueError(f"state_offload_device_memory_fraction must be in (0, 1], got {fraction}")
+            # One state tensor per parameter keeps the swap budget at 1x the
+            # parameter bytes (no step counter, no second moment).
+            self._state_keys = ("momentum_buffer",)
+            self._setup_host_state(device_memory_fraction=fraction, pin_memory=bool(state_offload_pin_memory))
 
         defaults: Dict[str, Any] = {
             "lr": lr,
@@ -979,7 +982,7 @@ class DistributedMuon(Optimizer):
         for group in self.param_groups:
             self._validate_group(group)
         if self.state_offload:
-            self._init_host_states()
+            self._init_states()
 
     @staticmethod
     def _validate_group(group: Dict[str, Any]) -> None:
@@ -1013,79 +1016,7 @@ class DistributedMuon(Optimizer):
         super().add_param_group(param_group)
         self._validate_group(self.param_groups[-1])
         if self.state_offload:
-            self._init_host_states()
-
-    @staticmethod
-    def _rewrap_like(local: Tensor, reference: Tensor) -> Tensor:
-        """Relabel a plain tensor as the same DTensor layout as ``reference``.
-
-        ``lerp_`` refuses to mix a plain tensor with a DTensor, and the Muon step
-        reads placements off the update (``_fsdp_all2all_submesh``). When the
-        parameter is not sharded the local tensor is already what is needed.
-        """
-        if not isinstance(reference, DTensor):
-            return local
-        from ..utils.dtensor_utils import rewrap_dtensor_local
-
-        return rewrap_dtensor_local(
-            local,
-            mesh=reference.device_mesh,
-            placements=reference.placements,
-            shape=reference.shape,
-            stride=reference.stride(),
-        )
-
-    def _host_buffer(self, p: Tensor) -> Tensor:
-        """Allocate the host-resident momentum for ``p`` on first use.
-
-        Pinned memory is a finite machine resource; on exhaustion the buffer
-        falls back to pageable host memory once, matching ``SwapAdamW`` and
-        ``async_offload`` rather than failing the run at build time.
-        """
-        buf = self._host_momentum.get(p)
-        if buf is None:
-            local = _to_local(p)
-            shape = tuple(local.shape)
-            try:
-                buf = torch.zeros(shape, dtype=local.dtype, device="cpu", pin_memory=self.state_offload_pin_memory)
-            except (RuntimeError, NotImplementedError, TypeError):
-                if not self.state_offload_pin_memory:
-                    raise
-                logger.warning_rank0(
-                    "Pinned host allocation for Muon momentum failed (page-locked memory "
-                    "exhausted?); continuing with pageable host buffers."
-                )
-                self.state_offload_pin_memory = False
-                buf = torch.zeros(shape, dtype=local.dtype, device="cpu", pin_memory=False)
-            self._host_momentum[p] = buf
-        return buf
-
-    def _ensure_host_state(self, p: Tensor) -> Tensor:
-        """Allocate ``p``'s host momentum buffer and bind it in ``self.state``.
-
-        Binding the CPU tensor (or CPU-backed DTensor via ``rewrap_dtensor_local``)
-        directly into ``self.state[p]["momentum_buffer"]`` matches ``SwapAdamW``:
-        zero bytes reside on the accelerator, ``_init_optim_state`` sees
-        populated state and never triggers a dummy ``step()``, and DCP's
-        ``_unflatten_optim_state_dict`` finds ``"momentum_buffer"`` in
-        ``optim.state[p]`` during resume.
-        """
-        buf = self._host_buffer(p)
-        if "momentum_buffer" not in self.state[p]:
-            self.state[p]["momentum_buffer"] = self._rewrap_like(buf, p)
-        return buf
-
-    def _init_host_states(self) -> None:
-        """Pre-bind host momentum buffers for trainable parameters, matching ``SwapAdamW``."""
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.requires_grad and not p.is_meta:
-                    self._ensure_host_state(p)
-
-    def _bind_host_states(self) -> None:
-        """Ensure every host momentum buffer is bound in ``self.state`` for DCP."""
-        for p, host in self._host_momentum.items():
-            self.state[p]["momentum_buffer"] = self._rewrap_like(host, p)
+            self._init_states()
 
     def state_dict(self) -> Dict[str, Any]:  # type: ignore[override]
         """Export optimizer state with host-resident momentum bound directly on CPU."""
@@ -1105,49 +1036,17 @@ class DistributedMuon(Optimizer):
         # ``None`` where the group carries no ``head_blocks`` at all, so an unsplit
         # run does not gain the key (and its state dict keys) on resume.
         configured = [group.get("head_blocks") for group in self.param_groups]
-        extracted_momentum: Dict[Any, Any] = {}
         if self.state_offload:
-            # Strip ``momentum_buffer`` before delegating to ``Optimizer.load_state_dict``
-            # so torch does not move every host buffer onto the accelerator at once.
-            raw_state = state_dict.get("state", {})
-            stripped_state: Dict[Any, Any] = {}
-            for key, entry in raw_state.items():
-                if isinstance(entry, dict):
-                    copied = {k: v for k, v in entry.items() if k not in ("momentum_buffer", "compensation")}
-                    if "momentum_buffer" in entry:
-                        extracted_momentum[key] = entry["momentum_buffer"]
-                    if copied:
-                        stripped_state[key] = copied
-                else:
-                    stripped_state[key] = entry
-            sd_to_load = {**state_dict, "state": stripped_state}
-            # Validate all mapped momentum shapes before mutating param_groups or
-            # copying any host buffers so a shape mismatch leaves the live
-            # optimizer completely untouched.
-            saved_groups = state_dict.get("param_groups", ())
-            if len(saved_groups) == len(self.param_groups) and all(
-                len(sg.get("params", ())) == len(g["params"]) for g, sg in zip(self.param_groups, saved_groups)
-            ):
-                id_map = {
-                    saved_id: p
-                    for group, saved_group in zip(self.param_groups, saved_groups)
-                    for saved_id, p in zip(saved_group["params"], group["params"])
-                }
-                for saved_id, buf in extracted_momentum.items():
-                    p = id_map.get(saved_id)
-                    if p is None or not isinstance(buf, Tensor):
-                        continue
-                    expected_shape = self._host_momentum[p].shape if p in self._host_momentum else _to_local(p).shape
-                    local_shape = _to_local(buf).shape
-                    if local_shape != expected_shape:
-                        raise ValueError(
-                            f"optimizer state 'momentum_buffer' has shape {tuple(local_shape)} in the checkpoint "
-                            f"but {tuple(expected_shape)} here; DCP should reshard before this point."
-                        )
+            state_dict = state_dict.copy()
+            for hook in self._optimizer_load_state_dict_pre_hooks.values():
+                replacement = hook(self, state_dict)
+                if replacement is not None:
+                    state_dict = replacement
+            self._load_host_state_dict(state_dict)
+            for hook in self._optimizer_load_state_dict_post_hooks.values():
+                hook(self)
         else:
-            sd_to_load = state_dict
-
-        super().load_state_dict(sd_to_load)
+            super().load_state_dict(state_dict)
         restored = [group.get("head_blocks") for group in self.param_groups]
         for group, blocks in zip(self.param_groups, configured):
             if blocks is None:
@@ -1160,65 +1059,71 @@ class DistributedMuon(Optimizer):
                 f"with the configured {[1 if b is None else b for b in configured]}; "
                 "keeping the configured value."
             )
+        # Legacy checkpoints written while Muon carried a BF16 cast compensation
+        # buffer: drop the key so the optimizer state matches the current
+        # parameter set.
         for group in self.param_groups:
             for p in group["params"]:
                 state = self.state.get(p)
                 if not state:
                     self.state.pop(p, None)
                     continue
-                # Legacy checkpoints written while Muon carried a BF16 cast
-                # compensation buffer: drop the key so the optimizer state
-                # matches the current parameter set.
                 state.pop("compensation", None)
                 if not state:
                     self.state.pop(p, None)
 
-        if self.state_offload:
-            self._adopt_host_momentum_from_state(state_dict.get("param_groups", ()), extracted_momentum)
+    def _acquire_momentum(self, p: Tensor) -> Tensor:
+        """Wait for the host-to-device copy and return the device shell to update."""
+        self._wait_swapped_in(p)
+        # ``state[p]["momentum_buffer"]`` is bound to the host buffer for
+        # checkpointing; compute always reads the pristine device shell.
+        return self._device_shells[p]["momentum_buffer"]
 
-    def _adopt_host_momentum_from_state(
-        self,
-        saved_groups: Sequence[Dict[str, Any]],
-        extracted_momentum: Dict[Any, Any],
-    ) -> None:
-        """Copy checkpoint-restored momentum directly into the host buffers.
+    def _on_state_created(self, p: Tensor) -> None:
+        """Bind the freshly allocated host buffer in ``state`` immediately.
 
-        Under ``state_offload`` the momentum lives in ``_host_momentum`` and is
-        bound as a CPU tensor (or CPU-backed DTensor) in ``self.state``. Copying
-        straight from the stripped state dict keeps the buffers on CPU throughout
-        resume instead of staging them on the accelerator via ``super().load_state_dict``.
+        Zero device bytes live in ``state`` between steps, ``_init_optim_state``
+        sees populated state and never triggers a dummy ``step()``, and DCP's
+        ``_unflatten_optim_state_dict`` finds ``"momentum_buffer"`` during resume.
+        Binding here (once per parameter) keeps that contract without re-wrapping
+        every parameter on every step.
         """
-        id_map: Dict[Any, Tensor] = {}
-        for group, saved_group in zip(self.param_groups, saved_groups):
-            for saved_id, p in zip(saved_group["params"], group["params"]):
-                id_map[saved_id] = p
+        self._bind_param_host_state(p)
 
-        loaded_params: set = set()
-        for saved_id, buf in extracted_momentum.items():
-            p = id_map.get(saved_id)
-            if p is None or not isinstance(buf, Tensor):
-                continue
-            host = self._host_buffer(p)
-            local = _to_local(buf)
-            if local.shape != host.shape:
-                raise ValueError(
-                    f"optimizer state 'momentum_buffer' has shape {tuple(local.shape)} in the checkpoint "
-                    f"but {tuple(host.shape)} here; DCP should reshard before this point."
-                )
-            host.copy_(local.detach().to(host.device, host.dtype))
-            self.state[p]["momentum_buffer"] = self._rewrap_like(host, p)
-            loaded_params.add(p)
+    def _release_momentum(self, p: Tensor) -> None:
+        """Queue the device-to-host copy on the out stream; the batch drains it."""
+        self._swap_out_param_on_out_stream(p)
 
-        for p in list(self._host_momentum):
-            if p in loaded_params:
-                continue
-            if p.requires_grad and not p.is_meta:
-                host = self._host_momentum[p]
-                host.zero_()
-                self.state[p]["momentum_buffer"] = self._rewrap_like(host, p)
-            else:
-                self._host_momentum.pop(p, None)
-                self.state.pop(p, None)
+    def _flush_bucket(
+        self,
+        entries: List[Tuple[Tensor, Tensor]],
+        mesh: Any,
+        ns_kwargs: Dict[str, Any],
+        *,
+        lr: float,
+        weight_decay: float,
+        adjust_lr_fn: Optional[str],
+        release_state: bool,
+    ) -> None:
+        """Flush one all-to-all bucket, then release its parameters' state when held.
+
+        The local flush clears ``entries``, so the parameters are captured
+        first. Only ``nesterov=False`` holds the momentum buffer until flush
+        (its bucketed ``update`` aliases the momentum buffer itself); with
+        ``nesterov=True`` the buffer was already queued for swap-out right
+        after ``grad.lerp(buf, momentum)``.
+        """
+        params = [p for p, _update in entries] if release_state else ()
+        self._flush_fsdp_all2all_chunk(
+            entries,
+            mesh,
+            ns_kwargs,
+            lr=lr,
+            weight_decay=weight_decay,
+            adjust_lr_fn=adjust_lr_fn,
+        )
+        for p in params:
+            self._release_momentum(p)
 
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
@@ -1257,88 +1162,105 @@ class DistributedMuon(Optimizer):
             # instead of retaining the entire optimizer group.
             a2a_buckets: Dict[Tuple[Any, torch.dtype], List[Tuple[Tensor, Tensor]]] = {}
 
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
+            active = [p for p in group["params"] if p.grad is not None]
+            for p in active:
                 if torch.is_complex(p):
                     raise RuntimeError("DistributedMuon does not support complex parameters")
                 if p.grad.is_sparse:
                     raise RuntimeError("DistributedMuon does not support sparse gradients")
 
-                grad = p.grad
+            batches: Iterable[List[Tensor]]
+            if self.state_offload:
+                # A parameter frozen at construction has no host state yet
+                # (``_init_states`` only allocates for ``requires_grad``), and
+                # ``_swap_in_batch`` indexes ``_host_states`` directly, so create
+                # it on the first step that sees a gradient -- as stock optimizers
+                # do.
+                for p in active:
+                    self._ensure_param_state(p)
+                batches = self._swap_batches(active)
+            else:
+                batches = (active,)
 
-                if self.state_offload:
-                    # Host-resident momentum: stream this parameter's buffer in,
-                    # merge the gradient into it, copy the updated momentum back
-                    # to host synchronously, and drop our local staging refs once
-                    # ``update`` is formed. Non-all-to-all parameters release
-                    # ``update`` immediately after ``_compute_ortho``; FSDP2 2D
-                    # parameters keep ``update`` in ``a2a_buckets`` until the
-                    # ``submesh.size(0)`` chunk flushes.
-                    #
-                    # The buffers must be rewrapped as DTensors when the parameter
-                    # is sharded: `lerp_` refuses a mix of plain and distributed
-                    # tensors, and `_compute_ortho` / `_fsdp_all2all_submesh` read
-                    # the placements off ``update``. Rewrapping rather than
-                    # allocating keeps the storage on the device copy it was
-                    # streamed into.
-                    host_buf = self._ensure_host_state(p)
-                    local_buf = host_buf.to(p.device, non_blocking=False)
-                    buf = self._rewrap_like(local_buf, p)
-                    buf.lerp_(grad, 1 - momentum)
-                    host_buf.copy_(_to_local(buf), non_blocking=False)
-                    update = grad.lerp(buf, momentum) if nesterov else buf
-                    del local_buf, buf
-                else:
-                    state = self.state[p]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                    buf: Tensor = state["momentum_buffer"]
-                    buf.lerp_(grad, 1 - momentum)
-                    update = grad.lerp(buf, momentum) if nesterov else buf
+            release_on_flush = self.state_offload and not nesterov
+            for batch in batches:
+                for p in batch:
+                    grad = p.grad
 
-                kind = _classify_param(p)
-                submesh = (
-                    _fsdp_all2all_submesh(update)
-                    if kind == _KIND_FSDP_GATHER_2D and isinstance(update, DTensor)
-                    else None
-                )
-                if submesh is not None:
-                    key = _fsdp_all2all_bucket_key(update, submesh)
-                    entries = a2a_buckets.setdefault(key, [])
-                    entries.append((p, update))
-                    if len(entries) == submesh.size(0):
-                        self._flush_fsdp_all2all_chunk(
-                            entries,
-                            submesh,
-                            ns_kwargs,
+                    if self.state_offload:
+                        buf = self._acquire_momentum(p)
+                        buf.lerp_(grad, 1 - momentum)
+                        if nesterov:
+                            update = grad.lerp(buf, momentum)
+                            # ``grad.lerp`` produces a fresh tensor, so ``buf`` is
+                            # never read again in this step: queue D2H now so it
+                            # overlaps orthogonalization / all-to-all and frees at
+                            # the batch boundary even for pending buckets.
+                            self._release_momentum(p)
+                        else:
+                            update = buf
+                    else:
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        buf = state["momentum_buffer"]
+                        buf.lerp_(grad, 1 - momentum)
+                        update = grad.lerp(buf, momentum) if nesterov else buf
+
+                    kind = _classify_param(p)
+                    submesh = (
+                        _fsdp_all2all_submesh(update)
+                        if kind == _KIND_FSDP_GATHER_2D and isinstance(update, DTensor)
+                        else None
+                    )
+                    if submesh is not None:
+                        key = _fsdp_all2all_bucket_key(update, submesh)
+                        entries = a2a_buckets.setdefault(key, [])
+                        entries.append((p, update))
+                        if len(entries) == submesh.size(0):
+                            self._flush_bucket(
+                                entries,
+                                submesh,
+                                ns_kwargs,
+                                lr=lr,
+                                weight_decay=weight_decay,
+                                adjust_lr_fn=adjust_lr_fn,
+                                release_state=release_on_flush,
+                            )
+                    else:
+                        ortho = self._compute_ortho(update, kind, **ns_kwargs)
+                        del update
+                        self._apply_ortho(
+                            p,
+                            ortho,
+                            is_local_shard=False,
                             lr=lr,
                             weight_decay=weight_decay,
                             adjust_lr_fn=adjust_lr_fn,
+                            head_blocks=head_blocks,
                         )
-                else:
-                    ortho = self._compute_ortho(update, kind, **ns_kwargs)
-                    del update
-                    self._apply_ortho(
-                        p,
-                        ortho,
-                        is_local_shard=False,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        adjust_lr_fn=adjust_lr_fn,
-                        head_blocks=head_blocks,
-                    )
-                    del ortho
+                        del ortho
+                        if release_on_flush:
+                            # ``nesterov=False`` aliases ``buf`` as ``update``, so
+                            # its state can only be released after orthogonalization.
+                            self._release_momentum(p)
+                if self.state_offload:
+                    self._release_pending_storages()
 
             for (mesh, _local_dtype), entries in a2a_buckets.items():
-                self._flush_fsdp_all2all_chunk(
+                self._flush_bucket(
                     entries,
                     mesh,
                     ns_kwargs,
                     lr=lr,
                     weight_decay=weight_decay,
                     adjust_lr_fn=adjust_lr_fn,
+                    release_state=release_on_flush,
                 )
+            if self.state_offload:
+                # Every bucket has flushed by now, so the group's state can be
+                # freed even when it ended on a partial bucket.
+                self._release_pending_storages()
 
         return loss
 
@@ -1357,7 +1279,10 @@ class DistributedMuon(Optimizer):
 
         updates = [update for _p, update in entries]
         local_orthos = self._ortho_fsdp_group_all2all(updates, mesh, ns_kwargs)
-        for (p, _update), local_ortho in zip(entries, local_orthos):
+        params = [p for p, _update in entries]
+        entries.clear()
+        del updates
+        for p, local_ortho in zip(params, local_orthos):
             self._apply_ortho(
                 p,
                 local_ortho,
@@ -1367,7 +1292,7 @@ class DistributedMuon(Optimizer):
                 adjust_lr_fn=adjust_lr_fn,
                 head_blocks=int(ns_kwargs.get("head_blocks", 1)),
             )
-        entries.clear()
+        del local_orthos
 
     @staticmethod
     def _apply_ortho(
@@ -1414,8 +1339,6 @@ class DistributedMuon(Optimizer):
         updates: List["DTensor"],
         mesh: Any,
         ns_kwargs: Dict[str, Any],
-        *,
-        overlap_fn: Optional[Any] = None,
     ) -> List[Tensor]:
         """Orthogonalize evenly-sharded 2D ``Shard(0)`` updates via all-to-all.
 
@@ -1480,17 +1403,18 @@ class DistributedMuon(Optimizer):
                     send_list.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
                 recv_list.append(torch.empty(owned_rows[j], owned_k, device=device, dtype=owned_dtype))
 
-            work1 = dist.all_to_all(recv_list, send_list, group=group, async_op=overlap_fn is not None)
-            if overlap_fn is not None:
-                overlap_fn()
-            if work1 is not None:
-                work1.wait()
+            dist.all_to_all(recv_list, send_list, group=group)
+            del send_list
 
             if owned_update is not None:
                 full_grad = torch.cat(recv_list, dim=0)
+                del recv_list
                 full_ortho = self._compute_ortho(full_grad, _KIND_LOCAL, **ns_kwargs)
+                del full_grad
                 scatter_send = [c.contiguous() for c in torch.split(full_ortho, owned_rows, dim=0)]
+                del full_ortho
             else:
+                del recv_list
                 scatter_send = [torch.empty(0, 0, device=device, dtype=pad_dtype) for _ in range(world)]
 
             # Reverse all_to_all: owner ``j`` returns each rank ``i`` its row
@@ -1507,11 +1431,8 @@ class DistributedMuon(Optimizer):
                 else:
                     back_recv.append(torch.empty(0, 0, device=device, dtype=pad_dtype))
 
-            work2 = dist.all_to_all(back_recv, scatter_send, group=group, async_op=overlap_fn is not None)
-            if overlap_fn is not None:
-                overlap_fn()
-            if work2 is not None:
-                work2.wait()
+            dist.all_to_all(back_recv, scatter_send, group=group)
+            del scatter_send
 
             for j in range(world):
                 pos = base + j

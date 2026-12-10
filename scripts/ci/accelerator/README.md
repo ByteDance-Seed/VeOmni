@@ -10,7 +10,13 @@ uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --i
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
+uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --collect-only
 ```
+
+`--backend xpu` schedules workers on Intel GPU, with each worker's lease passed
+through `ZE_AFFINITY_MASK`. It reads `suites/xpu.json`, which lists the unit
+selections that do not need kernels missing on Intel GPU; it has no e2e
+selections yet.
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
@@ -28,9 +34,9 @@ directories, need no extra entry. Account for any node-ID or pytest filters.
 
 Keep machine/dependency setup and triggers in workflow YAML. Selection-specific
 environment settings use the manifest's `env` field; card requirements come
-from the test's launch plan. See
-[Registering Tests in CI](../../../docs/testing.md#registering-tests-in-ci) for
-the manifest example, registration rules and collection check command.
+from the test's launch plan. See [suite manifests](suites/) for the manifest
+example. To check collection of a new selection without running it, add
+`--collect-only` to a command above.
 
 The `qwen38-channel_loss_callback-unit` selection is present in both
 `suites/gpu.json` and `suites/npu.json`. It collects
@@ -59,8 +65,8 @@ Use the same configuration to launch workers. Missing or undersized plans fail
 before a distributed launch. `skipif` describes eligibility and does not declare
 a device count. Use `runner_device_count()` for hardware-dependent launch
 configuration and eligibility, and the runtime's visible count for indexing
-actual devices. See the [test API and examples](../../../docs/design/ci_case_scheduling.md#test-api)
-and [test author guide](../../../docs/testing.md#launch-plans-for-new-tests).
+actual devices. See the [launch plan API](launch_plan.py)
+and [scheduler tests](../../../tests/ci/test_accelerator.py).
 
 ## Execution and isolation
 
@@ -240,7 +246,7 @@ projection deliberately raises instead of guessing whether to transpose it.
 | `runtime/devices.py` | GPU/NPU probing and child visibility |
 | `runtime/workers.py` | Workspaces, interruptible thread pools, subprocess timeouts and scoped cleanup |
 | `runtime/ports.py` | Live spawn rendezvous servers and legacy cooperative port allocation |
-| `suites/gpu.json`, `suites/npu.json` | Unit/e2e selections and environment settings |
+| `suites/gpu.json`, `suites/npu.json`, `suites/xpu.json` | Unit/e2e selections and environment settings |
 
-CPU scheduler tests live in `tests/ci/` and are selected by both manifests.
+CPU scheduler tests live in `tests/ci/` and are selected by every manifest.
 Documentation checks are separate; see the [CI tool index](../README.md).

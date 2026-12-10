@@ -138,7 +138,7 @@ def test_token_mean_accumulated_gradient_and_logged_loss_match_single_step_refer
 
 def test_token_mean_scales_grads_through_nested_multi_optimizer():
     """``_scale_optimizer_grads`` handles ``veomni.optim.optimizer.MultiOptimizer`` (Muon / FSDP2+EP)."""
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.omni_model_runtime import (
         MultiOptimizer as OmniMultiOptimizer,
     )
     from veomni.optim.optimizer import MultiOptimizer as ExtraParallelMultiOptimizer

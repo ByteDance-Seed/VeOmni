@@ -57,3 +57,7 @@ optimizer state. Scheduler step, optimizer groups and trainer checkpoint
 generation are checked separately.
 An unregistered custom `LambdaLR` or an older callable-hash-only checkpoint
 needs an explicitly verified migration or a new weights-only run.
+
+## Built-in linear schedule compatibility
+
+The version 2 linear schedule records the decay ratio and minimum learning rate. A version 1 identity cannot prove the same schedule after the linear decay behavior changed. Restoring an optimizer from such a checkpoint requires a verified migration or a fresh weights-only run.
