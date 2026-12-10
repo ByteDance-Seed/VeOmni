@@ -465,3 +465,27 @@ def test_deepseek_v4_passes_layer_sites_to_dsa_ops(monkeypatch: pytest.MonkeyPat
     DeepseekV4Attention(config, sparse_idx)
     assert ("dsa_indexer", f"layers.{sparse_idx}.indexer") in recorded
     assert ("dsa_attention", f"layers.{sparse_idx}.attn") in recorded
+
+
+def test_glm_moe_dsa_passes_layer_sites_to_dsa_ops(monkeypatch: pytest.MonkeyPatch):
+    from veomni.models.transformers.glm_moe_dsa.modeling_glm_moe_dsa import (
+        GlmMoeDsaAttention,
+        GlmMoeDsaIndexer,
+    )
+    from veomni.ops import VeomniOp
+
+    recorded: list[tuple[str, str | None]] = []
+    orig_init = VeomniOp.__init__
+
+    def _spy_init(self, op, variant, selection=None, *, site=None):
+        if op in ("dsa_indexer", "dsa_attention"):
+            recorded.append((op, site))
+        orig_init(self, op, variant, selection, site=site)
+
+    monkeypatch.setattr(VeomniOp, "__init__", _spy_init)
+    config = auto.build_config(str(_TOY_CONFIG_DIR / "glm_moe_dsa_toy"))
+    config.ops_implementation["attn_implementation"] = "eager"
+    GlmMoeDsaIndexer(config, 0)
+    GlmMoeDsaAttention(config, 0)
+    assert ("dsa_indexer", "layers.0.indexer") in recorded
+    assert ("dsa_attention", "layers.0.attn") in recorded
