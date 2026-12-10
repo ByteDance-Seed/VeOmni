@@ -4,7 +4,9 @@ VeOmni is a modular distributed training framework for multi-modality models (te
 
 ## Setup & Commands
 
-Choose exactly one accelerator-specific sync command, then activate the venv:
+Choose exactly one accelerator-specific sync command, then activate the venv.
+For an existing ROCm `.venv` with source-built flash-attn or aiter, use
+`uv sync --inexact --extra rocm --dev` instead so the sync preserves them.
 
 ```bash
 uv sync --extra gpu --dev                              # NVIDIA GPU
