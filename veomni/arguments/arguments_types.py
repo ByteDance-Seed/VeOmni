@@ -1766,29 +1766,33 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm; 'deepinfer' is the "
+            "inference-only Triton DeepSeek-V4.1 indexer."
         },
     )
-    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
-        default="eager",
-        metadata={
-            "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
-        },
+    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"] = (
+        field(
+            default="eager",
+            metadata={
+                "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
+                "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
+                "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm; 'deepinfer' is "
+                "the inference-only Triton sparse MQA kernel."
+            },
+        )
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "deepinfer"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
             "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'cann' enables the "
             "Ascend CANN fused pre/post path with a PyTorch final-head collapse (requires NPU BF16 "
-            "and cann_ops_transformer); 'eager' uses PyTorch."
+            "and cann_ops_transformer); 'deepinfer' enables inference-only Triton kernels; 'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(

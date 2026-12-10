@@ -60,9 +60,8 @@ from ......models.transformers.deepseek_v4.dspark import (
     main_window_indices,
 )
 from ......ops import OpsSelection, VeomniOp
-from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn as _eager_dense_sparse_attn
 from ......ops.kernels.linear import paired_linear
-from ......utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability, get_torch_device
+from ......utils.device import IS_CUDA_AVAILABLE, get_torch_device
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids, valid_seqlens_from_cu_seqlens
 from ......utils.tensor_utils import unflatten
@@ -80,33 +79,19 @@ from ...base.sp_shard import (
 )
 from ...module_modeling_base import PretrainedOmniModule
 from ..checkpoint_tensor_converter import QUANT_BLOCK_SIZE, SCALE_DTYPE, SCALE_FMT, quantized_storage_dtype
-from ._deepinfer_kernels import (
-    _HAS_TRITON,
-    _MEGA_MOE_SYM_BUFFERS,
-    _DummySingleRankGroup,
-    _get_shared_expert_stream,
-    try_sm100_mega_mhc,
-)
 from .configuration import DeepseekV41LlmConfig
 
 
-if _HAS_TRITON:
-    import triton
+_SHARED_EXPERT_STREAMS: dict[int, Any] = {}
 
-    from ._deepinfer_kernels import (
-        _triton_deepseek_rmsnorm_and_fp8_quant_kernel,
-        _triton_deepseek_rmsnorm_kernel,
-        _triton_engram_gate_add_kernel,
-        _triton_interleaved_rope_inplace_kernel,
-        _triton_mhc_collapse4_kernel,
-        _triton_mhc_expand4_kernel,
-        _triton_mhc_mix_sinkhorn_kernel,
-        _triton_moe_topk_gate_kernel,
-        _triton_quant_to_mega_moe_buf_kernel,
-        _triton_sparse_mqa_fwd_kernel,
-        _triton_unweighted_rmsnorm_fp32_out_kernel,
-        _triton_unweighted_rmsnorm_kernel,
-    )
+
+def _get_shared_expert_stream(device: torch.device):
+    idx = device.index if device.index is not None else 0
+    stream = _SHARED_EXPERT_STREAMS.get(idx)
+    if stream is None:
+        stream = get_torch_device().Stream(device=device)
+        _SHARED_EXPERT_STREAMS[idx] = stream
+    return stream
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +118,7 @@ def resolve_module_op_impl(config: Any, field: str, *, variant: str | None = Non
 
 
 class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
-    """RMS norm with VeOmni's fused-kernel dispatch and Triton inference fast paths."""
+    """RMS norm with VeOmni's ``rms_norm``/``deepseek_v4`` op dispatch."""
 
     fuse_fp8_quant: bool = False
 
@@ -147,75 +132,13 @@ class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and _HAS_TRITON
-            and hidden_states.is_cuda
-            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        ):
-            d = hidden_states.shape[-1]
-            m = hidden_states.numel() // d
-            can_strided_row = hidden_states.stride(-1) == 1 and (
-                hidden_states.ndim == 2 or (hidden_states.ndim == 3 and hidden_states.shape[0] == 1)
+        if self.veomni_rms_norm.impl == "deepinfer":
+            return self.veomni_rms_norm(
+                hidden_states,
+                self.weight,
+                eps=self.variance_epsilon,
+                fuse_fp8_quant=self.fuse_fp8_quant,
             )
-            if (
-                m > 0
-                and self.fuse_fp8_quant
-                and d % 128 == 0
-                and d <= 8192
-                and get_gpu_compute_capability(hidden_states.device) >= 89
-            ):
-                x_in = hidden_states if can_strided_row else hidden_states.contiguous()
-                x_stride_row = x_in.stride(-2) if m > 1 else d
-                w_c = self.weight if self.weight.is_contiguous() else self.weight.contiguous()
-                y = torch.empty(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
-                q = torch.empty((m, d), dtype=torch.float8_e4m3fn, device=hidden_states.device)
-                s_u8 = torch.empty((m, d // 32), dtype=torch.uint8, device=hidden_states.device)
-                m_aligned = ((m + 3) // 4) * 4
-                s_packed_storage = torch.empty((d // 128, m_aligned), dtype=torch.int32, device=hidden_states.device)
-                s_packed = torch.as_strided(s_packed_storage, (m, d // 128), (1, m_aligned))
-                block_packs = triton.next_power_of_2(d // 128)
-                num_warps = 4 if d <= 2048 else 8
-                with get_torch_device().device(hidden_states.device):
-                    _triton_deepseek_rmsnorm_and_fp8_quant_kernel[(m,)](
-                        x_in,
-                        w_c,
-                        y,
-                        q,
-                        s_u8,
-                        s_packed_storage,
-                        x_stride_row,
-                        m_aligned,
-                        EPS=float(self.variance_epsilon),
-                        D=d,
-                        BLOCK_PACKS=block_packs,
-                        num_warps=num_warps,
-                    )
-                s_scale = s_u8.view(SCALE_DTYPE)
-                s_scale._sm100_sfa_packed = s_packed
-                y._fp8_quant_cache = (q, s_scale)
-                return y
-            if m > 0 and d <= 32768:
-                x_in = hidden_states if can_strided_row else hidden_states.contiguous()
-                x_stride_row = x_in.stride(-2) if m > 1 else d
-                w_c = self.weight if self.weight.is_contiguous() else self.weight.contiguous()
-                y = torch.empty(hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device)
-                block_d = triton.next_power_of_2(d)
-                num_warps = 4 if block_d <= 2048 else (8 if block_d <= 8192 else 16)
-                with get_torch_device().device(hidden_states.device):
-                    _triton_deepseek_rmsnorm_kernel[(m,)](
-                        x_in,
-                        w_c,
-                        y,
-                        x_stride_row,
-                        EPS=float(self.variance_epsilon),
-                        D=d,
-                        BLOCK_D=block_d,
-                        num_warps=num_warps,
-                    )
-                return y
         return super().forward(hidden_states)
 
 
@@ -230,123 +153,6 @@ class DeepseekV4UnweightedRMSNorm(_generated.DeepseekV4UnweightedRMSNorm):
                 "unweighted",
                 resolve_module_op_impl(config, "rms_norm_implementation", variant="unweighted"),
             )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and _HAS_TRITON
-            and x.is_cuda
-            and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and 0 < x.shape[-1] <= 32768
-        ):
-            d = x.shape[-1]
-            m = x.numel() // d
-            if m > 0:
-                x_c = x.contiguous()
-                y = torch.empty_like(x_c)
-                block_d = triton.next_power_of_2(d)
-                num_warps = 4 if block_d <= 2048 else (8 if block_d <= 8192 else 16)
-                with get_torch_device().device(x_c.device):
-                    _triton_unweighted_rmsnorm_kernel[(m,)](
-                        x_c,
-                        y,
-                        EPS=float(self.eps),
-                        D=d,
-                        BLOCK_D=block_d,
-                        num_warps=num_warps,
-                    )
-                return y
-        return super().forward(x)
-
-
-def dense_sparse_attn(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    attn_sink: torch.Tensor,
-    topk_idxs: torch.Tensor,
-    sm_scale: float | None = None,
-    return_lse: bool = False,
-    *,
-    kv_extra: torch.Tensor | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Sparse MQA by gather-and-softmax, with a Triton inference fast path and ``kv_extra`` support."""
-    if sm_scale is None:
-        sm_scale = q.shape[-1] ** -0.5
-
-    if (
-        not torch.is_grad_enabled()
-        and IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and q.is_cuda
-        and q.dtype == torch.bfloat16
-        and kv.dtype == torch.bfloat16
-        and (kv_extra is None or kv_extra.dtype == torch.bfloat16)
-        and q.shape[-1] in (64, 128, 256, 512)
-        and (kv.shape[1] + (0 if kv_extra is None else kv_extra.shape[1])) > 0
-    ):
-        b, s, h, d = q.shape
-        s_kv1 = kv.shape[1]
-        has_kv2 = kv_extra is not None and kv_extra.shape[1] > 0
-        s_kv2 = kv_extra.shape[1] if has_kv2 else 0
-        s_kv_total = s_kv1 + s_kv2
-        k = topk_idxs.shape[2]
-        can_strided_q = q.stride(-1) == 1 and q.stride(-2) == d and (b == 1 or q.is_contiguous())
-        q_c = q if can_strided_q else q.contiguous()
-        q_stride_bs = q_c.stride(1) if (b * s > 1) else h * d
-        kv_c = kv if (kv.stride(-1) == 1 and kv.stride(-2) == d) else kv.contiguous()
-        kv2_c = (
-            (kv_extra if (kv_extra.stride(-1) == 1 and kv_extra.stride(-2) == d) else kv_extra.contiguous())
-            if has_kv2
-            else kv_c
-        )
-        sink_c = (
-            attn_sink
-            if (attn_sink.dtype == torch.float32 and attn_sink.is_contiguous())
-            else attn_sink.float().contiguous()
-        )
-        idxs_c = (
-            topk_idxs
-            if (topk_idxs.dtype == torch.int32 and topk_idxs.is_contiguous())
-            else topk_idxs.to(torch.int32).contiguous()
-        )
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        lse = torch.empty((b, s, h), dtype=torch.float32, device=q.device) if return_lse else out
-        if b * s > 0:
-            block_h = 16
-            block_k = 64
-            grid = (b * s, triton.cdiv(h, block_h))
-            with get_torch_device().device(q.device):
-                _triton_sparse_mqa_fwd_kernel[grid](
-                    q_c,
-                    kv_c,
-                    kv2_c,
-                    sink_c,
-                    idxs_c,
-                    out,
-                    lse,
-                    s,
-                    q_stride_bs,
-                    s_kv1,
-                    s_kv_total,
-                    kv_c.stride(0),
-                    kv2_c.stride(0),
-                    k,
-                    float(sm_scale),
-                    H=h,
-                    D=d,
-                    BLOCK_H=block_h,
-                    BLOCK_K=block_k,
-                    HAS_KV2=has_kv2,
-                    WRITE_LSE=return_lse,
-                    num_warps=4,
-                    num_stages=2,
-                )
-        return (out, lse) if return_lse else out
-
-    if kv_extra is not None and kv_extra.shape[1] > 0:
-        kv = torch.cat([kv, kv_extra], dim=1)
-    return _eager_dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale, return_lse=return_lse)
 
 
 DeepseekV4GroupedLinear = _generated.DeepseekV4GroupedLinear
@@ -858,68 +664,8 @@ class DeepseekV41HyperConnection(nn.Module):
         nn.init.zeros_(self.base)
         nn.init.ones_(self.scale)
 
-    def _get_fp32_params(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        cache = getattr(self, "_fp32_params_cache", None)
-        if (
-            cache is not None
-            and cache[0] is self.fn
-            and cache[1] is self.base
-            and cache[2] is self.scale
-            and cache[3].device == self.fn.device
-        ):
-            return cache[3], cache[4], cache[5]
-        fn_f32 = self.fn.float().contiguous()
-        base_f32 = self.base.float().contiguous()
-        scale_f32 = self.scale.float().contiguous()
-        self._fp32_params_cache = (self.fn, self.base, self.scale, fn_f32, base_f32, scale_f32)
-        return fn_f32, base_f32, scale_f32
-
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``[B, S, hc, D]`` -> ``pre[B, S, hc]``, ``post[B, S, hc]``, ``comb[B, S, hc, hc]``."""
-        if (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and _HAS_TRITON
-            and hidden_streams.is_cuda
-            and self.hc_mult == 4
-            and hidden_streams.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        ):
-            b, s, hc, d = hidden_streams.shape
-            m = b * s
-            hd = hc * d
-            if m > 0 and hd <= 32768:
-                fn_f32, base_f32, scale_f32 = self._get_fp32_params()
-                x_flat = hidden_streams.contiguous().view(m, hd)
-                normed = torch.empty((m, hd), dtype=torch.float32, device=hidden_streams.device)
-                block_d = triton.next_power_of_2(hd)
-                num_warps = 4 if block_d <= 2048 else (8 if block_d <= 8192 else 16)
-                with get_torch_device().device(hidden_streams.device):
-                    _triton_unweighted_rmsnorm_fp32_out_kernel[(m,)](
-                        x_flat,
-                        normed,
-                        EPS=float(self.input_norm.eps),
-                        D=hd,
-                        BLOCK_D=block_d,
-                        num_warps=num_warps,
-                    )
-                    raw = torch.nn.functional.linear(normed, fn_f32)
-                    pre = torch.empty((b, s, hc), dtype=torch.float32, device=hidden_streams.device)
-                    post = torch.empty((b, s, hc), dtype=torch.float32, device=hidden_streams.device)
-                    comb = torch.empty((b, s, hc, hc), dtype=torch.float32, device=hidden_streams.device)
-                    _triton_mhc_mix_sinkhorn_kernel[(m,)](
-                        raw.contiguous(),
-                        base_f32,
-                        scale_f32,
-                        pre,
-                        post,
-                        comb,
-                        HC=hc,
-                        SINKHORN_ITERS=int(self.hc_sinkhorn_iters),
-                        HC_EPS=float(self.hc_eps),
-                        POST_MULT=float(POST_MULTIPLIER),
-                        num_warps=1,
-                    )
-                return pre, post, comb
         return self.veomni_mhc_pre(
             hidden_streams,
             self.fn,
@@ -940,32 +686,6 @@ def mhc_collapse(
     op: VeomniOp | None = None,
 ) -> torch.Tensor:
     """Weight the ``hc_mult`` copies down into one sublayer input."""
-    if (
-        not torch.is_grad_enabled()
-        and IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and hidden_streams.is_cuda
-        and hidden_streams.ndim == 4
-        and hidden_streams.shape[2] == 4
-        and hidden_streams.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        b, s, _, d = hidden_streams.shape
-        m = b * s
-        if m > 0:
-            x_c = hidden_streams.contiguous()
-            p_c = pre.contiguous() if pre.dtype == torch.float32 else pre.float().contiguous()
-            out = torch.empty((b, s, d), dtype=hidden_streams.dtype, device=hidden_streams.device)
-            block_d = 1024
-            with get_torch_device().device(hidden_streams.device):
-                _triton_mhc_collapse4_kernel[(m, triton.cdiv(d, block_d))](
-                    x_c,
-                    p_c,
-                    out,
-                    D=d,
-                    BLOCK_D=block_d,
-                    num_warps=4,
-                )
-            return out
     if op is None:
         op = VeomniOp("mhc", "collapse")
     return op(hidden_streams, pre)
@@ -980,36 +700,6 @@ def mhc_expand(
     op: VeomniOp | None = None,
 ) -> torch.Tensor:
     """Place a sublayer output back across the copies and mix the residual in."""
-    if (
-        not torch.is_grad_enabled()
-        and IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and residual.is_cuda
-        and residual.ndim == 4
-        and residual.shape[2] == 4
-        and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        b, s, _, d = residual.shape
-        m = b * s
-        if m > 0:
-            out_c = output.contiguous()
-            res_c = residual.contiguous()
-            post_c = post.contiguous() if post.dtype == torch.float32 else post.float().contiguous()
-            comb_c = comb.contiguous() if comb.dtype == torch.float32 else comb.float().contiguous()
-            out = torch.empty((b, s, 4, d), dtype=residual.dtype, device=residual.device)
-            block_d = 1024
-            with get_torch_device().device(residual.device):
-                _triton_mhc_expand4_kernel[(m, triton.cdiv(d, block_d))](
-                    out_c,
-                    res_c,
-                    post_c,
-                    comb_c,
-                    out,
-                    D=d,
-                    BLOCK_D=block_d,
-                    num_warps=4,
-                )
-            return out
     if op is None:
         op = VeomniOp("mhc", "post")
     return op(output, residual, post, comb)
@@ -1071,14 +761,6 @@ class DeepseekV41EngramConnection(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
 
-    def _get_fp32_qk_weight(self) -> torch.Tensor:
-        cache = getattr(self, "_qk_weight_f32_cache", None)
-        if cache is not None and cache[0] is self.q_weight and cache[1] is self.k_weight:
-            return cache[2]
-        w = (self.q_weight.float() * self.k_weight.float()).contiguous()
-        self._qk_weight_f32_cache = (self.q_weight, self.k_weight, w)
-        return w
-
     def forward(
         self,
         hidden_streams: torch.Tensor,
@@ -1086,43 +768,6 @@ class DeepseekV41EngramConnection(nn.Module):
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         kv = dispatch_linear(self.veomni_wkv, self.wkv, ngram_embeds.flatten(-2))
-        if (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and _HAS_TRITON
-            and hidden_streams.is_cuda
-            and hidden_streams.ndim == 4
-            and hidden_streams.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and self.hidden_size <= 8192
-        ):
-            b, s, hc, d = hidden_streams.shape
-            m = b * s
-            if m > 0:
-                stream_c = hidden_streams.contiguous()
-                kv_c = kv.contiguous()
-                w_c = self._get_fp32_qk_weight()
-                out = torch.empty_like(stream_c)
-                has_mask = token_mask is not None
-                mask_c = token_mask.contiguous().view(m) if has_mask else stream_c
-                block_d = triton.next_power_of_2(d)
-                num_warps = 4 if block_d <= 2048 else 8
-                with get_torch_device().device(hidden_streams.device):
-                    _triton_engram_gate_add_kernel[(m, hc)](
-                        stream_c,
-                        kv_c,
-                        w_c,
-                        mask_c,
-                        out,
-                        EPS=float(self.eps),
-                        CLAMP_VAL=float(self.clamp_value),
-                        INV_SQRT_D=float(d**-0.5),
-                        HC=hc,
-                        D=d,
-                        BLOCK_D=block_d,
-                        HAS_TOKEN_MASK=has_mask,
-                        num_warps=num_warps,
-                    )
-                return out
         key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
 
@@ -1157,6 +802,7 @@ class SharedAttentionState:
     window_indices: torch.Tensor | None = None
     main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
     compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    decode_plan: CompressionPlan | None = None
 
 
 class DeepseekV41AttentionCache:
@@ -1537,49 +1183,12 @@ def apply_interleaved_rope(
     op: VeomniOp | None = None,
 ) -> torch.Tensor:
     """Rotate the trailing ``2 * cos.shape[-1]`` channels of ``x``, leaving NoPE alone."""
-    if (
-        not torch.is_grad_enabled()
-        and IS_CUDA_AVAILABLE
-        and _HAS_TRITON
-        and x.is_cuda
-        and x.ndim in (2, 3, 4)
-        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and not cos.requires_grad
-        and not sin.requires_grad
-    ):
-        r_half = cos.shape[-1]
-        d = x.shape[-1]
-        if r_half > 0 and (r_half & (r_half - 1)) == 0 and 2 * r_half <= d:
-            h = x.shape[2] if x.ndim == 4 else 1
-            m = x.numel() // (h * d)
-            if m > 0 and cos.numel() == m * r_half and sin.numel() == m * r_half:
-                can_strided_inplace = (
-                    inplace
-                    and x.stride(-1) == 1
-                    and (h == 1 or x.stride(-2) == d)
-                    and (x.is_contiguous() or x.ndim == 2 or (x.ndim in (3, 4) and x.shape[0] == 1))
-                )
-                out = x if can_strided_inplace else x.contiguous().clone()
-                if out.is_contiguous() or m == 1:
-                    stride_m = h * d
-                elif out.ndim == 2:
-                    stride_m = out.stride(0)
-                else:
-                    stride_m = out.stride(1)
-                with get_torch_device().device(out.device):
-                    _triton_interleaved_rope_inplace_kernel[(m, h)](
-                        out,
-                        cos if cos.is_contiguous() else cos.contiguous(),
-                        sin if sin.is_contiguous() else sin.contiguous(),
-                        stride_m,
-                        h,
-                        D=d,
-                        ROPE_HALF=r_half,
-                        CONJUGATE=conjugate,
-                        num_warps=1,
-                        enable_fp_fusion=False,
-                    )
-                return out
+    if op is not None and op.impl == "deepinfer":
+        if x.ndim == 4:
+            c = cos.squeeze(-2) if cos.ndim == 4 else cos
+            s = sin.squeeze(-2) if sin.ndim == 4 else sin
+            return op(x, c, s, unsqueeze_dim=2, inplace=inplace, conjugate=conjugate)
+        return op(x, cos, sin, unsqueeze_dim=1, inplace=inplace, conjugate=conjugate)
 
     if op is not None and x.ndim in (3, 4):
         s = -sin if conjugate else sin
@@ -1957,10 +1566,12 @@ class DeepseekV41Attention(nn.Module):
         compress_hidden: torch.Tensor | None = None,
         compress_position_ids: torch.Tensor | None = None,
         shard: SequenceShard | None = None,
+        decode_cache: DeepseekV41AttentionCache | None = None,
+        rollback_out: list[Callable[[int], None]] | None = None,
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
-        if shard is not None and (capture is not None or compress_hidden is not None):
+        if shard is not None and (capture is not None or compress_hidden is not None or decode_cache is not None):
             raise NotImplementedError(
-                "prefill capture is an inference path and does not run under sequence parallelism"
+                "prefill capture and decode are inference paths and do not run under sequence parallelism"
             )
         batch, seq_len, _ = hidden_states.shape
         cached_rope = shared.compress_rope_cos_sin if self.rope_is_compressed else shared.main_rope_cos_sin
@@ -1988,69 +1599,79 @@ class DeepseekV41Attention(nn.Module):
 
         kv = self.kv_norm(wkv_out)
         kv = apply_interleaved_rope(kv, cos, sin, inplace=can_inplace, op=self.veomni_rope)
-        kv = round_window_kv(
-            kv,
-            training=self.training,
-            op=self.veomni_kv_round_fp8,
-        )
-        if capture is not None:
-            valid = seq_len if capture_seq_len is None else capture_seq_len
-            if valid < 1 or valid > seq_len:
-                raise ValueError(
-                    f"capture_seq_len={capture_seq_len} is outside the forward's sequence length {seq_len}"
-                )
-            width = min(self.sliding_window, valid)
-            capture.window = kv[:, valid - width : valid].detach().clone()
 
         student = None
-        if shard is None:
-            if shared.window_indices is not None and shared.window_indices.shape[1] == seq_len:
-                topk_idxs = shared.window_indices
-            else:
-                topk_idxs = self._window_indices(position_ids, seq_len)
-        else:
-            win_start = max(0, shard.start - self.sliding_window + 1)
-            kv = shard.gather_kv(kv)[:, win_start : shard.end]
-            if shared.window_indices is not None and shared.window_indices.shape[1] == seq_len:
-                topk_idxs = shared.window_indices
-            else:
-                topk_idxs = self._local_window_indices(shard)
-        if self.compress_ratio:
-            compress_kv, compress_idxs, student = self._compressed_kv(
+        cmp_kv: torch.Tensor | None = None
+        if decode_cache is not None:
+            from .decode import update_decode_cache_and_indices
+
+            ori_kv, cmp_kv, topk_idxs, rollback_layer = update_decode_cache_and_indices(
+                self,
                 hidden_states,
                 q_residual,
+                kv,
                 position_ids,
                 rotary_emb,
                 shared,
-                plans,
-                offset=kv.shape[1],
-                capture=capture,
-                capture_seq_len=capture_seq_len,
-                compress_hidden=compress_hidden,
-                compress_position_ids=compress_position_ids,
-                shard=shard,
+                decode_cache,
+                can_inplace=can_inplace,
             )
-            kv = torch.cat([kv, compress_kv], dim=1)
-            topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
+            if rollback_out is not None:
+                rollback_out.append(rollback_layer)
+        else:
+            kv = round_window_kv(
+                kv,
+                training=self.training,
+                op=self.veomni_kv_round_fp8,
+            )
+            if capture is not None:
+                valid = seq_len if capture_seq_len is None else capture_seq_len
+                if valid < 1 or valid > seq_len:
+                    raise ValueError(
+                        f"capture_seq_len={capture_seq_len} is outside the forward's sequence length {seq_len}"
+                    )
+                width = min(self.sliding_window, valid)
+                capture.window = kv[:, valid - width : valid].detach().clone()
 
-        query = query.contiguous()
-        kv = kv.contiguous()
-        topk_idxs = topk_idxs.contiguous()
+            if shard is None:
+                if shared.window_indices is not None and shared.window_indices.shape[1] == seq_len:
+                    topk_idxs = shared.window_indices
+                else:
+                    topk_idxs = self._window_indices(position_ids, seq_len)
+            else:
+                win_start = max(0, shard.start - self.sliding_window + 1)
+                kv = shard.gather_kv(kv)[:, win_start : shard.end]
+                if shared.window_indices is not None and shared.window_indices.shape[1] == seq_len:
+                    topk_idxs = shared.window_indices
+                else:
+                    topk_idxs = self._local_window_indices(shard)
+            ori_kv = kv
+            if self.compress_ratio:
+                compress_kv, compress_idxs, student = self._compressed_kv(
+                    hidden_states,
+                    q_residual,
+                    position_ids,
+                    rotary_emb,
+                    shared,
+                    plans,
+                    offset=ori_kv.shape[1],
+                    capture=capture,
+                    capture_seq_len=capture_seq_len,
+                    compress_hidden=compress_hidden,
+                    compress_position_ids=compress_position_ids,
+                    shard=shard,
+                )
+                cmp_kv = compress_kv
+                topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
+
         sink = self.attn_sink.float().contiguous()
 
         indexer_loss = None
-        if capture is not None:
-            if student is None:
-                output = dense_sparse_attn(query, kv, sink, topk_idxs, self.softmax_scale)
-            else:
-                output, lse = dense_sparse_attn(query, kv, sink, topk_idxs, self.softmax_scale, return_lse=True)
-                valid_rows = None if shard is None else shard.valid_rows(query.device)
-                indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
-        elif student is None:
+        if student is None:
             output = self.veomni_dsa_attention(
                 query,
-                kv,
-                None,
+                ori_kv,
+                cmp_kv,
                 sink,
                 position_ids,
                 sliding_window=self.sliding_window,
@@ -2061,8 +1682,8 @@ class DeepseekV41Attention(nn.Module):
         else:
             output, lse = self.veomni_dsa_attention(
                 query,
-                kv,
-                None,
+                ori_kv,
+                cmp_kv,
                 sink,
                 position_ids,
                 sliding_window=self.sliding_window,
@@ -2071,8 +1692,11 @@ class DeepseekV41Attention(nn.Module):
                 return_lse=True,
                 topk_idxs=topk_idxs,
             )
+            full_kv = ori_kv if cmp_kv is None else torch.cat([ori_kv, cmp_kv], dim=1)
             valid_rows = None if shard is None else shard.valid_rows(query.device)
-            indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
+            indexer_loss = self._indexer_loss(
+                query.contiguous(), full_kv.contiguous(), topk_idxs.contiguous(), lse, student, valid_rows
+            )
 
         output = apply_interleaved_rope(
             output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
@@ -2257,128 +1881,12 @@ class DeepseekV41TopKRouter(nn.Module):
     def reset_parameters(self) -> None:
         nn.init.normal_(self.weight, mean=0.0, std=self._initializer_range)
 
-    def _get_fp32_weight(self) -> torch.Tensor:
-        if self.weight.dtype == torch.float32:
-            return self.weight
-        cache = getattr(self, "_weight_f32_cache", None)
-        if cache is not None and cache[0] is self.weight and cache[1].device == self.weight.device:
-            return cache[1]
-        w = self.weight.float().contiguous()
-        self._weight_f32_cache = (self.weight, w)
-        return w
-
-    def _get_bf16_weight_and_biases(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        cache = getattr(self, "_bf16_gate_cache", None)
-        if cache is not None and cache[0] is self.weight and cache[1].device == self.weight.device:
-            return cache[1], cache[2], cache[3]
-        w = self.weight.to(torch.bfloat16).contiguous()
-        b = self.e_score_correction_bias.float().contiguous()
-        b_vl = (
-            self.e_score_correction_bias_vl.float().contiguous()
-            if self.e_score_correction_bias_vl is not None
-            else None
-        )
-        self._bf16_gate_cache = (self.weight, w, b, b_vl)
-        return w, b, b_vl
-
-    def can_use_sm100_mega_gate(self, hidden_states: torch.Tensor) -> bool:
-        return (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
-            and get_gpu_compute_capability(hidden_states.device) == 100
-            and self.scoring_func_name == "sqrtsoftplus"
-            and self.gate_temp == 1.0
-            and self.norm_topk_prob
-            and 1 < self.top_k <= 32
-            and self.hidden_dim > 0
-            and self.hidden_dim % 256 == 0
-            and 0 < self.num_experts <= 512
-            and self.num_experts % 4 == 0
-            and get_active_replay() is None
-        )
-
-    def forward_mega_gate(
-        self,
-        flat_bf16: torch.Tensor,
-        image_mask: torch.Tensor | None = None,
-        out: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        import deep_gemm
-
-        w_bf16, b_fp32, b_vl_fp32 = self._get_bf16_weight_and_biases()
-        has_img = image_mask is not None and b_vl_fp32 is not None
-        img_mask_1d = image_mask.reshape(-1).contiguous() if has_img else None
-        with get_torch_device().device(flat_bf16.device):
-            topk_idx, topk_weights = deep_gemm.bf16_mega_gate(
-                flat_bf16.contiguous(),
-                w_bf16,
-                self.top_k,
-                False,
-                0,
-                float(self.routed_scaling_factor),
-                0,
-                "sqrtsoftplus",
-                bias=b_fp32,
-                image_bias=b_vl_fp32 if has_img else None,
-                image_token_mask=img_mask_1d,
-                out=out,
-            )
-        return topk_weights, topk_idx
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         image_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         flat = hidden_states.reshape(-1, self.hidden_dim)
-        if (
-            not torch.is_grad_enabled()
-            and IS_CUDA_AVAILABLE
-            and _HAS_TRITON
-            and flat.is_cuda
-            and flat.shape[0] > 0
-            and self.scoring_func_name == "sqrtsoftplus"
-            and self.gate_temp == 1.0
-            and 0 < self.num_experts <= 512
-            and 0 < self.top_k <= 16
-            and get_active_replay() is None
-        ):
-            device_type = (
-                flat.device.type if isinstance(flat.device.type, str) and flat.device.type != "mps" else "cpu"
-            )
-            with maybe_autocast(device_type=device_type, enabled=False):
-                w_f32 = self._get_fp32_weight()
-                logits = F.linear(flat.float(), w_f32).contiguous()
-            _, b_fp32, b_vl_fp32 = self._get_bf16_weight_and_biases()
-            has_img = image_mask is not None and b_vl_fp32 is not None
-            img_mask_1d = image_mask.reshape(-1).contiguous() if has_img else b_fp32
-            m = flat.shape[0]
-            weights = torch.empty((m, self.top_k), dtype=torch.float32, device=flat.device)
-            indices = torch.empty((m, self.top_k), dtype=torch.int64, device=flat.device)
-            block_e = max(16, triton.next_power_of_2(self.num_experts))
-            next_pow2_k = max(1, triton.next_power_of_2(self.top_k))
-            with torch.no_grad(), get_torch_device().device(flat.device):
-                _triton_moe_topk_gate_kernel[(m,)](
-                    logits.detach(),
-                    b_fp32,
-                    b_vl_fp32 if has_img else b_fp32,
-                    img_mask_1d,
-                    weights,
-                    indices,
-                    E=self.num_experts,
-                    BLOCK_E=block_e,
-                    TOP_K=self.top_k,
-                    NEXT_POW2_K=next_pow2_k,
-                    GATE_TEMP=float(self.gate_temp),
-                    HAS_TEMP=self.gate_temp != 1.0,
-                    HAS_IMAGE_MASK=has_img,
-                    NORM_TOPK=bool(self.norm_topk_prob),
-                    ROUTED_SCALE=float(self.routed_scaling_factor),
-                    num_warps=4,
-                )
-            return logits, weights, indices
         device_type = flat.device.type if isinstance(flat.device.type, str) and flat.device.type != "mps" else "cpu"
         with maybe_autocast(device_type=device_type, enabled=False):
             logits = F.linear(flat.float(), self.weight.float())
@@ -2437,246 +1945,12 @@ class DeepseekV41SparseMoeBlock(nn.Module):
             config, quant_dtype=linear_quant_dtype(config), layer_idx=layer_idx
         )
 
-    def _can_use_sm100_mega_moe(self, hidden_states: torch.Tensor) -> bool:
-        if (
-            torch.is_grad_enabled()
-            or not IS_CUDA_AVAILABLE
-            or not hidden_states.is_cuda
-            or hidden_states.dtype != torch.bfloat16
-            or get_gpu_compute_capability(hidden_states.device) != 100
-            or not self.experts.experts_are_quantized
-            or self.experts.veomni_moe.impl != "deepinfer"
-            or self.shared_experts.veomni_gated_mlp.impl != "deepinfer"
-            or not getattr(self.shared_experts.gate_proj, "is_quantized", False)
-            or not getattr(self.shared_experts.up_proj, "is_quantized", False)
-            or not getattr(self.shared_experts.down_proj, "is_quantized", False)
-            or not self.gate.can_use_sm100_mega_gate(hidden_states)
-        ):
-            return False
-        ps = get_parallel_state()
-        if ps.sp_enabled:
-            return False
-        hidden_dim = hidden_states.shape[-1]
-        intermediate_dim = self.experts.intermediate_dim
-        num_tokens = hidden_states.numel() // hidden_dim
-        return 0 < num_tokens <= 64 and hidden_dim % 128 == 0 and intermediate_dim % 128 == 0
-
-    def _get_sm100_mega_moe_state(self, device: torch.device) -> dict[str, Any] | None:
-        try:
-            import deep_gemm
-        except Exception:
-            return None
-
-        ps = get_parallel_state()
-        e_local = int(self.experts.gate_up_proj.shape[0])
-        use_ep = ps.ep_enabled and self.experts.num_experts > e_local
-        ep_group = ps.ep_group if use_ep else _DummySingleRankGroup()
-        ep_size = ep_group.size()
-        num_experts = e_local * ep_size
-        if self.gate.num_experts != num_experts:
-            return None
-
-        hidden_dim = self.experts.hidden_dim
-        intermediate_dim = self.experts.intermediate_dim
-        top_k = self.gate.top_k
-        max_tokens = 64
-
-        buf_key = (
-            id(ep_group) if use_ep else -1,
-            device.index or 0,
-            num_experts,
-            max_tokens,
-            top_k,
-            hidden_dim,
-            intermediate_dim,
-        )
-        sym_buffer = _MEGA_MOE_SYM_BUFFERS.get(buf_key)
-        if sym_buffer is None:
-            with get_torch_device().device(device):
-                sym_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
-                    group=ep_group,
-                    num_experts=num_experts,
-                    num_max_tokens_per_rank=max_tokens,
-                    num_topk=top_k,
-                    hidden=hidden_dim,
-                    intermediate_hidden=intermediate_dim,
-                    num_shared_experts=1,
-                    mma_type="fp8xfp4",
-                    activation="swiglu",
-                )
-            _MEGA_MOE_SYM_BUFFERS[buf_key] = sym_buffer
-
-        state = self.__dict__.get("_sm100_mega_moe_state")
-        w_key = (
-            self.experts.gate_up_proj.data_ptr(),
-            self.experts.gate_up_proj_scale.data_ptr(),
-            self.experts.down_proj.data_ptr(),
-            self.experts.down_proj_scale.data_ptr(),
-            self.shared_experts.gate_proj.weight.data_ptr(),
-            self.shared_experts.up_proj.weight.data_ptr(),
-            self.shared_experts.down_proj.weight.data_ptr(),
-        )
-        if state is None or state["w_key"] != w_key:
-
-            def _ue8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
-                return (
-                    scale
-                    if scale.dtype == torch.float32
-                    else (scale.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
-                )
-
-            with get_torch_device().device(device):
-                l1_sf_raw = deep_gemm.transform_sf_into_required_layout(
-                    _ue8m0_to_fp32(self.experts.gate_up_proj_scale),
-                    mn=2 * intermediate_dim,
-                    k=hidden_dim,
-                    recipe=(1, QUANT_BLOCK_SIZE),
-                    num_groups=e_local,
-                )
-                l2_sf_raw = deep_gemm.transform_sf_into_required_layout(
-                    _ue8m0_to_fp32(self.experts.down_proj_scale),
-                    mn=hidden_dim,
-                    k=intermediate_dim,
-                    recipe=(1, QUANT_BLOCK_SIZE),
-                    num_groups=e_local,
-                )
-                if not getattr(self.experts.gate_up_proj, "_mega_moe_interleaved", False):
-                    from deep_gemm.mega import _interleave_weights
-
-                    (l1_w, l1_sf), (_, l2_sf) = deep_gemm.transform_weights_for_mega_moe(
-                        (self.experts.gate_up_proj.view(torch.int8), l1_sf_raw),
-                        (self.experts.down_proj.view(torch.int8), l2_sf_raw),
-                    )
-                    self.experts.gate_up_proj.data.view(torch.int8).copy_(l1_w)
-                    self.experts.gate_up_proj_scale.data.view(torch.uint8).copy_(
-                        _interleave_weights(self.experts.gate_up_proj_scale.view(torch.uint8))
-                    )
-                    self.experts.gate_up_proj._mega_moe_interleaved = True
-                    del l1_w
-                else:
-                    from deep_gemm.mega import _transpose_sf_for_utccp
-
-                    l1_sf = _transpose_sf_for_utccp(l1_sf_raw)
-                    l2_sf = _transpose_sf_for_utccp(l2_sf_raw)
-
-                w_cat = torch.cat(
-                    (self.shared_experts.gate_proj.weight, self.shared_experts.up_proj.weight), dim=0
-                ).contiguous()
-                s_cat = torch.cat(
-                    (self.shared_experts.gate_proj.weight_scale, self.shared_experts.up_proj.weight_scale), dim=0
-                ).contiguous()
-                shared_l1_sf_raw = deep_gemm.transform_sf_into_required_layout(
-                    _ue8m0_to_fp32(s_cat),
-                    mn=2 * intermediate_dim,
-                    k=hidden_dim,
-                    recipe=(1, QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE),
-                    is_sfa=False,
-                )
-                shared_l2_sf_raw = deep_gemm.transform_sf_into_required_layout(
-                    _ue8m0_to_fp32(self.shared_experts.down_proj.weight_scale),
-                    mn=hidden_dim,
-                    k=intermediate_dim,
-                    recipe=(1, QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE),
-                    is_sfa=False,
-                )
-                shared_l1, shared_l2 = deep_gemm.transform_weights_for_mega_moe(
-                    (w_cat, shared_l1_sf_raw),
-                    (self.shared_experts.down_proj.weight, shared_l2_sf_raw),
-                )
-            state = {
-                "w_key": w_key,
-                "sym_buffer": sym_buffer,
-                "ep_size": ep_size,
-                "num_experts": num_experts,
-                "top_k": top_k,
-                "l1_weights": (self.experts.gate_up_proj.view(torch.int8), l1_sf),
-                "l2_weights": (self.experts.down_proj.view(torch.int8), l2_sf),
-                "shared_l1_weights": shared_l1,
-                "shared_l2_weights": shared_l2,
-            }
-            self.__dict__["_sm100_mega_moe_state"] = state
-        else:
-            state["sym_buffer"] = sym_buffer
-        return state
-
-    def get_sm100_mega_moe_target(self, hidden_states: torch.Tensor) -> tuple[Any, int] | None:
-        if not self._can_use_sm100_mega_moe(hidden_states):
-            return None
-        state = self._get_sm100_mega_moe_state(hidden_states.device)
-        if state is None:
-            return None
-        import deep_gemm
-
-        sym_buffer = state["sym_buffer"]
-        num_tokens = hidden_states.numel() // hidden_states.shape[-1]
-        block_m = deep_gemm.get_block_m_for_mega_moe(
-            state["ep_size"],
-            state["num_experts"],
-            sym_buffer.num_max_tokens_per_rank,
-            num_tokens,
-            state["top_k"],
-            "fp8xfp4",
-        )
-        return sym_buffer, int(block_m)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         image_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, seq_len, hidden_dim = hidden_states.shape
-        if self._can_use_sm100_mega_moe(hidden_states):
-            state = self._get_sm100_mega_moe_state(hidden_states.device)
-            if state is not None:
-                import deep_gemm
-
-                num_tokens = batch * seq_len
-                sym_buffer = state["sym_buffer"]
-                flat = hidden_states.reshape(num_tokens, hidden_dim).contiguous()
-                if not getattr(hidden_states, "_mega_moe_buf_ready", False):
-                    block_m = deep_gemm.get_block_m_for_mega_moe(
-                        state["ep_size"],
-                        state["num_experts"],
-                        sym_buffer.num_max_tokens_per_rank,
-                        num_tokens,
-                        state["top_k"],
-                        "fp8xfp4",
-                    )
-                    n_packs = hidden_dim // 128
-                    shared_col_stride = sym_buffer.shared_l1_acts_sf.stride(1)
-                    with get_torch_device().device(hidden_states.device):
-                        _triton_quant_to_mega_moe_buf_kernel[(num_tokens, n_packs)](
-                            flat,
-                            sym_buffer.x[:num_tokens],
-                            sym_buffer.x_sf[:num_tokens],
-                            sym_buffer.shared_l1_acts_sf,
-                            shared_col_stride,
-                            BLOCK_M=int(block_m),
-                            N_PACKS=n_packs,
-                        )
-                self.gate.forward_mega_gate(
-                    flat,
-                    image_mask,
-                    out=(sym_buffer.topk_idx[:num_tokens], sym_buffer.topk_weights[:num_tokens]),
-                )
-                out = torch.empty((num_tokens, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device)
-                with get_torch_device().device(hidden_states.device):
-                    deep_gemm.fp8_fp4_mega_moe(
-                        y=out,
-                        l1_weights=state["l1_weights"],
-                        l2_weights=state["l2_weights"],
-                        sym_buffer=sym_buffer,
-                        shared_l1_weights=state["shared_l1_weights"],
-                        shared_l2_weights=state["shared_l2_weights"],
-                        activation="swiglu",
-                        activation_clamp=float(self.experts.limit) if self.experts.limit is not None else None,
-                        fast_math=True,
-                    )
-                dummy_logits = torch.empty(
-                    (num_tokens, self.gate.num_experts), dtype=torch.float32, device=hidden_states.device
-                )
-                return out.view(batch, seq_len, hidden_dim), dummy_logits
-
         logits, weights, indices = self.gate(hidden_states, image_mask)
         if IS_CUDA_AVAILABLE and hidden_states.is_cuda:
             side_stream = _get_shared_expert_stream(hidden_states.device)
@@ -2757,6 +2031,8 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         ngram_embed: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
         capture_draft_input: bool = False,
+        decode_cache: DeepseekV41AttentionCache | None = None,
+        rollback_out: list[Callable[[int], None]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, IndexerLossTerms | None, torch.Tensor | None]:
         require_fp32_pre_mix(pre_mix)
         if self.engram is not None and ngram_embed is not None:
@@ -2776,6 +2052,8 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             compress_hidden=compress_hidden,
             compress_position_ids=compress_position_ids,
             shard=shard,
+            decode_cache=decode_cache,
+            rollback_out=rollback_out,
         )
         hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
@@ -2815,9 +2093,28 @@ class DeepseekV41Backbone(nn.Module):
         capture_seq_len: int | None = None,
         return_draft_hiddens: bool = False,
         shard: SequenceShard | None = None,
+        decode_cache: Any = None,
+        return_rollback: bool = False,
+        use_ced_prefill: bool = False,
     ) -> dict[str, Any]:
+        if capture is not None and decode_cache is not None:
+            raise ValueError("capture and decode_cache are mutually exclusive.")
+        if capture is not None and use_ced_prefill:
+            return self.forward_ced_prefill(
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                ngram_embeds=ngram_embeds,
+                image_mask=image_mask,
+                capture=capture,
+                capture_seq_len=capture_seq_len,
+                return_draft_hiddens=return_draft_hiddens,
+            )
         if capture is not None and len(capture) != len(self.layers):
             raise ValueError(f"capture has {len(capture)} entries but the backbone has {len(self.layers)} layers.")
+        if decode_cache is not None and len(decode_cache.layers) != len(self.layers):
+            raise ValueError(
+                f"decode_cache has {len(decode_cache.layers)} entries but the backbone has {len(self.layers)} layers."
+            )
         if ngram_embeds is None and self.has_engram:
             raise ValueError(
                 f"this backbone has Engram connections at layers {list(self.config.engram_layer_ids)} but no "
@@ -2834,17 +2131,21 @@ class DeepseekV41Backbone(nn.Module):
 
         token_mask = None if image_mask is None else ~image_mask
 
-        row_position_ids = position_ids if shard is None else shard.position_ids
-        plans = build_compression_plans(
-            self.config, row_position_ids, sequence_slices_from_positions(row_position_ids)
-        )
         shared = SharedAttentionState()
+        if decode_cache is None:
+            row_position_ids = position_ids if shard is None else shard.position_ids
+            plans = build_compression_plans(
+                self.config, row_position_ids, sequence_slices_from_positions(row_position_ids)
+            )
+            if len(self.layers) > 0:
+                first_attn = self.layers[0].self_attn
+                if shard is None:
+                    shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
+                else:
+                    shared.window_indices = first_attn._local_window_indices(shard)
+        else:
+            plans = {}
         if len(self.layers) > 0:
-            first_attn = self.layers[0].self_attn
-            if shard is None:
-                shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
-            else:
-                shared.window_indices = first_attn._local_window_indices(shard)
             shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
             shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
 
@@ -2855,6 +2156,7 @@ class DeepseekV41Backbone(nn.Module):
         indexer_terms: list[IndexerLossTerms] = []
         draft_targets = set(self.config.dspark_target_layer_ids)
         draft_inputs: dict[int, torch.Tensor] = {}
+        rollbacks: list[Callable[[int], None]] | None = [] if decode_cache is not None else None
 
         for layer_idx, layer in enumerate(self.layers):
             layer_ngram = None if layer.engram is None else ngram_embeds[layer.engram.layer_hash_index]
@@ -2875,6 +2177,8 @@ class DeepseekV41Backbone(nn.Module):
                 ngram_embed=layer_ngram,
                 token_mask=token_mask if layer_ngram is not None else None,
                 capture_draft_input=capture_draft,
+                decode_cache=None if decode_cache is None else decode_cache.layers[layer_idx],
+                rollback_out=rollbacks,
             )
             if capture_draft:
                 draft_inputs[layer_idx] = draft_input
@@ -2882,7 +2186,7 @@ class DeepseekV41Backbone(nn.Module):
             if indexer_loss is not None:
                 indexer_terms.append(indexer_loss)
 
-        if self.config.dsa_indexer_loss and not indexer_terms:
+        if self.config.dsa_indexer_loss and decode_cache is None and not indexer_terms:
             raise RuntimeError(
                 "dsa_indexer_loss is enabled but no layer built an indexer KL: index_source_layer_ids="
                 f"{list(self.config.index_source_layer_ids)} selects no layer that owns an indexer, or "
@@ -2895,6 +2199,22 @@ class DeepseekV41Backbone(nn.Module):
             "hidden_states": hidden_states,
             "router_logits": router_logits,
         }
+        if decode_cache is not None:
+            start_pos = int(position_ids[0, 0].item())
+            seq_len = int(inputs_embeds.shape[1])
+            if return_rollback:
+                assert rollbacks is not None
+
+                def finalize_accepted(accepted: int) -> None:
+                    if accepted < 1 or accepted > seq_len:
+                        raise ValueError(f"accepted={accepted} out of range [1, {seq_len}]")
+                    for rb in rollbacks:
+                        rb(accepted)
+                    decode_cache.position = start_pos + accepted
+
+                outputs["finalize_accepted"] = finalize_accepted
+            else:
+                decode_cache.position = start_pos + seq_len
         if indexer_terms:
             kl_total = torch.stack([term.kl for term in indexer_terms]).sum()
             uniform_total = torch.stack([term.uniform for term in indexer_terms]).sum()
@@ -3552,6 +2872,11 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         image_mask: torch.Tensor | None = None,
         return_draft_hiddens: bool | None = None,
         sequence_shard: SequenceShard | None = None,
+        capture: list[DeepseekV41AttentionCache] | None = None,
+        capture_seq_len: int | None = None,
+        decode_cache: Any = None,
+        return_rollback: bool = False,
+        use_ced_prefill: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -3573,8 +2898,13 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             position_ids=position_ids,
             ngram_embeds=ngram_embeds,
             image_mask=image_mask,
+            capture=capture,
+            capture_seq_len=capture_seq_len,
             return_draft_hiddens=return_draft_hiddens,
             shard=sequence_shard,
+            decode_cache=decode_cache,
+            return_rollback=return_rollback,
+            use_ced_prefill=use_ced_prefill,
         )
 
     def reset_local_inference_state(self) -> None:
@@ -3621,15 +2951,15 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             and not any(idx > split for idx in self.config.kv_source_layer_ids)
             and split not in self.config.engram_layer_ids
         )
-        prefill = self.model.forward_ced_prefill if can_ced else self.model
-        outputs = prefill(
-            inputs_embeds,
-            position_ids,
+        outputs = self.forward(
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
             ngram_embeds=ngram_embeds,
             image_mask=image_mask,
+            return_draft_hiddens=should_emit_draft,
             capture=self._decode_cache.layers,
             capture_seq_len=orig_len,
-            return_draft_hiddens=should_emit_draft,
+            use_ced_prefill=can_ced,
         )
         hidden_states = outputs["hidden_states"][:, :orig_len]
         if hidden_states.numel() and not torch.isfinite(hidden_states).all():
@@ -3658,22 +2988,26 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         ngram_embeds: list[torch.Tensor] | None,
     ) -> dict[str, Any]:
         """Step the prompt one token at a time (reference implementation for batched capture)."""
-        from .decode import DeepseekV41DecodeCache, decode_backbone_step
+        from .decode import DeepseekV41DecodeCache
 
         inputs_embeds, _, _, _ = pack_llm_conversations_for_forward([conversation_list], self.device)
         image_mask = build_packed_image_mask([conversation_list], self.device)
 
         self._decode_cache = DeepseekV41DecodeCache.empty(self.config)
         hidden_states = None
+        batch = inputs_embeds.shape[0]
         for position in range(inputs_embeds.shape[1]):
-            hidden_states = decode_backbone_step(
-                self.model,
-                inputs_embeds[:, position : position + 1],
-                position,
-                self._decode_cache,
+            pos_ids = torch.full((batch, 1), position, device=inputs_embeds.device, dtype=torch.long)
+            outputs = self.forward(
+                inputs_embeds=inputs_embeds[:, position : position + 1],
+                position_ids=pos_ids,
                 ngram_embeds=None if ngram_embeds is None else [e[:, position : position + 1] for e in ngram_embeds],
                 image_mask=None if image_mask is None else image_mask[:, position : position + 1],
+                return_draft_hiddens=False,
+                decode_cache=self._decode_cache,
+                return_rollback=False,
             )
+            hidden_states = outputs["hidden_states"]
         if hidden_states is None:
             raise ValueError("deepseek_v41_llm was asked to prefill an empty conversation.")
         self._next_position = int(inputs_embeds.shape[1])
@@ -3685,10 +3019,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         ngram_embeds: list[torch.Tensor] | None,
         kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        from . import decode as _decode_mod
-
-        step_fn = _decode_mod.decode_backbone_step
-
         tail = conversation_list[-1]
         if tail.type != "output":
             raise ValueError(
@@ -3709,26 +3039,20 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         remaining_budget = max(1, max_new_tokens - int(getattr(self, "_emitted_tokens", 0)))
 
         if n_tokens == 1 or spec_ids is None or remaining_budget <= 1:
-            if should_emit_draft:
-                hidden_states, draft_hiddens = step_fn(
-                    self.model,
-                    inputs_embeds[:, :1],
-                    step_position,
-                    self._decode_cache,
-                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
-                    image_mask=None,
-                    return_draft_hiddens=True,
-                )
-            else:
-                hidden_states = step_fn(
-                    self.model,
-                    inputs_embeds[:, :1],
-                    step_position,
-                    self._decode_cache,
-                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
-                    image_mask=None,
-                )
-                draft_hiddens = None
+            pos_ids = torch.full(
+                (inputs_embeds.shape[0], 1), step_position, device=inputs_embeds.device, dtype=torch.long
+            )
+            fwd_out = self.forward(
+                inputs_embeds=inputs_embeds[:, :1],
+                position_ids=pos_ids,
+                ngram_embeds=self._token_ngram(ngram_embeds, 0),
+                image_mask=None,
+                return_draft_hiddens=should_emit_draft,
+                decode_cache=self._decode_cache,
+                return_rollback=False,
+            )
+            hidden_states = fwd_out["hidden_states"]
+            draft_hiddens = fwd_out.get("draft_hiddens") if should_emit_draft else None
             accepted = 1
             rejected_sample = None
             verified_block = False
@@ -3785,10 +3109,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         return_draft_hiddens: bool = False,
     ) -> tuple:
         """Run K draft tokens in one batched backbone pass, keep the AR prefix, roll the KV back on the first miss."""
-        from . import decode as _decode_mod
-
-        step_fn = _decode_mod.decode_backbone_step
-        n_tokens = int(inputs_embeds.shape[1])
+        batch, n_tokens = inputs_embeds.shape[:2]
         position = self._next_position
         spec = [] if spec_ids is None else [int(token) for token in spec_ids.reshape(-1).tolist()]
         max_verify = min(n_tokens, len(spec) + 1) if (spec and lm_head_weight is not None) else 1
@@ -3796,45 +3117,40 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             max_verify = min(max_verify, max(1, int(remaining_budget)))
 
         if max_verify == 1:
-            if return_draft_hiddens:
-                hidden, draft_hiddens = step_fn(
-                    self.model,
-                    inputs_embeds[:, :1],
-                    position,
-                    self._decode_cache,
-                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
-                    image_mask=None,
-                    return_draft_hiddens=True,
-                )
-            else:
-                hidden = step_fn(
-                    self.model,
-                    inputs_embeds[:, :1],
-                    position,
-                    self._decode_cache,
-                    ngram_embeds=self._token_ngram(ngram_embeds, 0),
-                    image_mask=None,
-                )
-                draft_hiddens = None
+            pos_ids = torch.full((batch, 1), position, device=inputs_embeds.device, dtype=torch.long)
+            fwd_out = self.forward(
+                inputs_embeds=inputs_embeds[:, :1],
+                position_ids=pos_ids,
+                ngram_embeds=self._token_ngram(ngram_embeds, 0),
+                image_mask=None,
+                return_draft_hiddens=return_draft_hiddens,
+                decode_cache=self._decode_cache,
+                return_rollback=False,
+            )
+            hidden = fwd_out["hidden_states"]
+            draft_hiddens = fwd_out.get("draft_hiddens") if return_draft_hiddens else None
             self._next_position = position + 1
             return 1, hidden, None, draft_hiddens
 
         block_embeds = inputs_embeds[:, :max_verify]
         block_ngram = None if ngram_embeds is None else [row[:, :max_verify] for row in ngram_embeds]
-        res = _decode_mod.decode_backbone_block(
-            self.model,
-            block_embeds,
-            position,
-            self._decode_cache,
+        block_pos = (
+            (position + torch.arange(max_verify, device=inputs_embeds.device, dtype=torch.long))
+            .unsqueeze(0)
+            .expand(batch, max_verify)
+        )
+        fwd_out = self.forward(
+            inputs_embeds=block_embeds,
+            position_ids=block_pos,
             ngram_embeds=block_ngram,
             image_mask=None,
             return_draft_hiddens=return_draft_hiddens,
+            decode_cache=self._decode_cache,
+            return_rollback=True,
         )
-        if return_draft_hiddens:
-            all_hiddens, finalize_accepted, draft_hiddens = res
-        else:
-            all_hiddens, finalize_accepted = res
-            draft_hiddens = None
+        all_hiddens = fwd_out["hidden_states"]
+        finalize_accepted = fwd_out["finalize_accepted"]
+        draft_hiddens = fwd_out.get("draft_hiddens") if return_draft_hiddens else None
         sampled_list = self._sample_hidden_batch(all_hiddens[:, : max_verify - 1], lm_head_weight, sampling)
         accepted = 1
         rejected_sample: int | None = None
@@ -4135,7 +3451,6 @@ __all__ = [
     "SharedAttentionState",
     "apply_interleaved_rope",
     "build_compression_plans",
-    "dense_sparse_attn",
     "dispatch_linear",
     "engram_layer_order",
     "expand_to_streams",
@@ -4159,5 +3474,4 @@ __all__ = [
     "round_window_kv",
     "sequence_slices_from_positions",
     "trailing_partial_group",
-    "try_sm100_mega_mhc",
 ]

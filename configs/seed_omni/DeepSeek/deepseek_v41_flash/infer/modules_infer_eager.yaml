@@ -55,6 +55,11 @@ deepseek_v41_llm:
     linear_implementation: deepinfer
     gated_mlp_implementation: deepinfer
     moe_implementation: deepinfer
+    rms_norm_implementation: deepinfer
+    mhc_implementation: deepinfer
+    rotary_pos_emb_implementation: deepinfer
+    dsa_attention_implementation: deepinfer
+    dsa_indexer_implementation: deepinfer
   accelerator:
     fsdp_config:
       fsdp_mode: eager
@@ -67,6 +72,10 @@ deepseek_v41_mtp:
     linear_implementation: deepinfer
     gated_mlp_implementation: deepinfer
     moe_implementation: deepinfer
+    rms_norm_implementation: deepinfer
+    mhc_implementation: deepinfer
+    rotary_pos_emb_implementation: deepinfer
+    dsa_attention_implementation: deepinfer
   accelerator:
     fsdp_config:
       fsdp_mode: eager

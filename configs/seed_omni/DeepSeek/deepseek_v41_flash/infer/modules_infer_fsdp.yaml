@@ -78,6 +78,11 @@ deepseek_v41_llm:
     linear_implementation: deepinfer
     gated_mlp_implementation: deepinfer
     moe_implementation: deepinfer
+    rms_norm_implementation: deepinfer
+    mhc_implementation: deepinfer
+    rotary_pos_emb_implementation: deepinfer
+    dsa_attention_implementation: deepinfer
+    dsa_indexer_implementation: deepinfer
   accelerator:
     # The routed experts are 269 of the module's 275.7 GiB, so this is the
     # sharding that matters: 33.6 GiB a rank. Tokens are dispatched to the rank
@@ -107,6 +112,10 @@ deepseek_v41_mtp:
     linear_implementation: deepinfer
     gated_mlp_implementation: deepinfer
     moe_implementation: deepinfer
+    rms_norm_implementation: deepinfer
+    mhc_implementation: deepinfer
+    rotary_pos_emb_implementation: deepinfer
+    dsa_attention_implementation: deepinfer
   accelerator:
     ep_size: 8
     ep_outside: false

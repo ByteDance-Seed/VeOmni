@@ -56,7 +56,6 @@ from ..llm.modeling import (
     DSparkMarkovHead,
     SequenceShard,
     apply_interleaved_rope,
-    dense_sparse_attn,
     dispatch_linear,
     expand_to_streams,
     identity_pre_mix,
@@ -69,7 +68,6 @@ from ..llm.modeling import (
     require_fp32_pre_mix,
     resolve_module_op_impl,
     round_window_kv,
-    try_sm100_mega_mhc,
 )
 from ..ngram.modeling import pack_ngram_inputs
 from .configuration import DeepseekV41MtpConfig
@@ -213,43 +211,18 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
         seed_main: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One DSpark block on a draft block, after the window has been seeded from ``main_x``."""
-        mega_attn = try_sm100_mega_mhc(
-            hidden_streams,
-            pre_mix,
-            self.attn_hc,
-            self.input_layernorm,
+        residual = hidden_streams
+        attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
+        collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
+        attn_out = self._draft_attention(
+            self.input_layernorm(collapsed), position_ids, rotary_emb, cache, main_x, seed_main=seed_main
         )
-        if mega_attn is not None:
-            residual, attn_pre, attn_post, attn_comb, attn_normed = mega_attn
-        else:
-            residual = hidden_streams
-            attn_pre, attn_post, attn_comb = self.attn_hc(hidden_streams)
-            collapsed = mhc_collapse(hidden_streams, pre_mix, op=self.veomni_mhc_collapse)
-            attn_normed = self.input_layernorm(collapsed)
+        hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
 
-        attn_out = self._draft_attention(attn_normed, position_ids, rotary_emb, cache, main_x, seed_main=seed_main)
-
-        mega_moe_target = self.mlp.get_sm100_mega_moe_target(attn_out)
-        mega_ffn = try_sm100_mega_mhc(
-            residual,
-            attn_pre,
-            self.ffn_hc,
-            self.post_attention_layernorm,
-            prev_sublayer_out=attn_out,
-            prev_post=attn_post,
-            prev_comb=attn_comb,
-            mega_moe_target=mega_moe_target,
-        )
-        if mega_ffn is not None:
-            residual, ffn_pre, ffn_post, ffn_comb, ffn_normed = mega_ffn
-        else:
-            hidden_streams = mhc_expand(attn_out, residual, attn_post, attn_comb, op=self.veomni_mhc_post)
-            residual = hidden_streams
-            ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
-            collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
-            ffn_normed = self.post_attention_layernorm(collapsed)
-
-        mlp_out, _ = self.mlp(ffn_normed, image_mask=None)
+        residual = hidden_streams
+        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_streams)
+        collapsed = mhc_collapse(hidden_streams, attn_pre, op=self.veomni_mhc_collapse)
+        mlp_out, _ = self.mlp(self.post_attention_layernorm(collapsed), image_mask=None)
         hidden_streams = mhc_expand(mlp_out, residual, ffn_post, ffn_comb, op=self.veomni_mhc_post)
         return hidden_streams, ffn_pre
 
@@ -305,7 +278,17 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             .expand(batch, block_size, -1)
         )
 
-        output = dense_sparse_attn(query, window, attn.attn_sink, topk_idxs, attn.softmax_scale, kv_extra=kv)
+        output = attn.veomni_dsa_attention(
+            query,
+            window,
+            kv,
+            attn.attn_sink.float().contiguous(),
+            draft_positions,
+            sliding_window=attn.sliding_window,
+            compress_ratio=0,
+            sm_scale=attn.softmax_scale,
+            topk_idxs=topk_idxs,
+        )
         output = apply_interleaved_rope(
             output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=attn.veomni_rope
         )
@@ -723,9 +706,28 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         sequence_shard: SequenceShard | None = None,
         dspark_input_ids: torch.Tensor | None = None,
         factored_markov: bool = False,
+        dspark_caches: list[DeepseekV41AttentionCache] | None = None,
+        dspark_main: torch.Tensor | None = None,
+        seed_main: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
+        if dspark_caches is not None:
+            if inputs_embeds is None:
+                raise ValueError("deepseek_v41_mtp speculative forward requires inputs_embeds.")
+            if position_ids is None:
+                raise ValueError("deepseek_v41_mtp speculative forward requires position_ids.")
+            if dspark_main is None:
+                raise ValueError("deepseek_v41_mtp speculative forward requires dspark_main.")
+            start_pos = int(position_ids.reshape(-1)[0].item())
+            out = self.model.forward_spec(
+                inputs_embeds,
+                start_pos,
+                dspark_caches,
+                dspark_main,
+                seed_main=seed_main,
+            )
+            return {"dspark_hidden_states": out}
         if not self.dspark_trains or not draft_hiddens:
             return {}
         if inputs_embeds is None:
@@ -893,13 +895,14 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             return None
         embeds_dev = embeds.to(self.device)
         should_seed = start_pos > self._dspark_last_seeded_pos
-        out = self.model.forward_spec(
-            embeds_dev,
-            start_pos,
-            self._dspark_caches,
-            self._dspark_main,
+        pos_tensor = torch.tensor([[start_pos]], dtype=torch.long, device=self.device)
+        out = self.forward(
+            inputs_embeds=embeds_dev,
+            position_ids=pos_tensor,
+            dspark_caches=self._dspark_caches,
+            dspark_main=self._dspark_main,
             seed_main=should_seed,
-        )
+        )["dspark_hidden_states"]
         if should_seed:
             self._dspark_last_seeded_pos = start_pos
         return out

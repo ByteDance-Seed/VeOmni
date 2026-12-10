@@ -331,7 +331,7 @@ class TestDecodeCacheAndGenerate:
 
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton sparse-MQA decode rollback test")
     def test_cuda_decode_block_triton_sparse_mqa_head_dim_64(self, monkeypatch):
-        from veomni.models.seed_omni.modules.deepseek_v41.llm import modeling as llm_modeling
+        from veomni.ops.kernels.dsa.attention.deepseek_v4 import _deepinfer_triton as dsa_attn_triton
         from veomni.ops.kernels.linear.shared.deepinfer import has_triton
 
         if not has_triton():
@@ -340,24 +340,49 @@ class TestDecodeCacheAndGenerate:
         torch.manual_seed(4)
         device = torch.device(get_device_type())
         dtype = torch.bfloat16
-        # head_dim=64 exercises dense_sparse_attn's Triton fast path (head_dim in {64, 128, 256, 512}).
-        cfg = _tiny_llm_config(
+        # head_dim=64 exercises dsa_attention/deepseek_v4/deepinfer's Triton kernel (head_dim in {64, 128, 256, 512}).
+        cfg_deepinfer = _tiny_llm_config(
             hidden_size=256,
             head_dim=64,
             qk_rope_head_dim=32,
             index_head_dim=64,
-            ops_implementation={"moe_implementation": "fused_triton"},
+            ops_implementation={
+                "moe_implementation": "fused_triton",
+                "rms_norm_implementation": "deepinfer",
+                "mhc_implementation": "deepinfer",
+                "rotary_pos_emb_implementation": "deepinfer",
+                "dsa_attention_implementation": "deepinfer",
+                "dsa_indexer_implementation": "deepinfer",
+            },
         )
-        backbone = DeepseekV41Llm(cfg).to(device=device, dtype=dtype).eval().model
-        engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+        cfg_eager = _tiny_llm_config(
+            hidden_size=256,
+            head_dim=64,
+            qk_rope_head_dim=32,
+            index_head_dim=64,
+            ops_implementation={
+                "moe_implementation": "eager",
+                "rms_norm_implementation": "eager",
+                "mhc_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+                "dsa_attention_implementation": "eager",
+                "dsa_indexer_implementation": "eager",
+            },
+        )
+        backbone = DeepseekV41Llm(cfg_deepinfer).to(device=device, dtype=dtype).eval().model
+        eager_backbone = DeepseekV41Llm(cfg_eager).to(device=device, dtype=dtype).eval().model
+        eager_backbone.load_state_dict(backbone.state_dict())
+        engram_dim = (
+            (cfg_deepinfer.engram_max_ngram_size - 1) * cfg_deepinfer.engram_n_heads * cfg_deepinfer.engram_head_dim
+        )
 
         prefill_len = 8
         total_len = 11
-        hidden = torch.randn(1, total_len, cfg.hidden_size, device=device, dtype=dtype)
+        hidden = torch.randn(1, total_len, cfg_deepinfer.hidden_size, device=device, dtype=dtype)
         pos = torch.arange(total_len, device=device).unsqueeze(0)
         ng_all = [torch.randn(1, total_len, 1, engram_dim, device=device, dtype=dtype)]
 
-        orig_kernel = llm_modeling._triton_sparse_mqa_fwd_kernel
+        orig_kernel = dsa_attn_triton._triton_sparse_mqa_fwd_kernel
         triton_launches = 0
 
         class _KernelSpy:
@@ -366,12 +391,18 @@ class TestDecodeCacheAndGenerate:
                 triton_launches += 1
                 return orig_kernel[grid]
 
-        monkeypatch.setattr(llm_modeling, "_triton_sparse_mqa_fwd_kernel", _KernelSpy())
+        monkeypatch.setattr(dsa_attn_triton, "_triton_sparse_mqa_fwd_kernel", _KernelSpy())
 
         with torch.inference_mode():
-            full_out = backbone(hidden, pos, ngram_embeds=ng_all)["hidden_states"]
+            # Eager never triggers deepinfer's Triton sparse-MQA kernel.
+            eager_full = eager_backbone(hidden, pos, ngram_embeds=ng_all)["hidden_states"]
+            assert triton_launches == 0
 
-            dcache = DeepseekV41DecodeCache.empty(cfg)
+            full_out = backbone(hidden, pos, ngram_embeds=ng_all)["hidden_states"]
+            assert triton_launches > 0
+            torch.testing.assert_close(full_out, eager_full, atol=5e-2, rtol=5e-2)
+
+            dcache = DeepseekV41DecodeCache.empty(cfg_deepinfer)
             backbone(
                 hidden[:, :prefill_len],
                 pos[:, :prefill_len],
@@ -402,8 +433,7 @@ class TestDecodeCacheAndGenerate:
             torch.testing.assert_close(blk2, full_out[:, prefill_len + 1 : total_len], atol=5e-2, rtol=5e-2)
 
     def test_decode_topk_masks_excluded_candidates_to_minus_one(self):
-        from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import _decode_topk
-        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import CompressionPlan, SharedAttentionState
 
         torch.manual_seed(4)
         cfg = _tiny_llm_config(
@@ -411,6 +441,7 @@ class TestDecodeCacheAndGenerate:
             index_source_layer_ids=[1, 3, 4],
             candidate_source_layer_id=3,
             index_topk=4,
+            ops_implementation={"dsa_indexer_implementation": "eager"},
         )
         llm = DeepseekV41Llm(cfg).eval()
         attn = llm.model.layers[4].self_attn
@@ -426,62 +457,82 @@ class TestDecodeCacheAndGenerate:
         shared.candidates = torch.zeros(1, 2, 6, dtype=torch.bool)
         shared.candidates[:, :, 2] = True
 
+        def _make_plan(ends: list[int]) -> CompressionPlan:
+            return CompressionPlan(
+                ratio=2,
+                window_indices=torch.empty((0, 2), dtype=torch.long),
+                window_positions=torch.empty((0,), dtype=torch.long),
+                range_starts=torch.zeros(len(ends), dtype=torch.int32),
+                range_ends=torch.tensor(ends, dtype=torch.int32),
+            )
+
         with torch.no_grad():
-            idxs_full = _decode_topk(attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6])
+            idxs_full, _ = attn.indexer(hidden, q_res, index_k, _make_plan([6, 6]), shared, cos, sin)
             assert idxs_full.shape == (1, 2, 4)
             assert (idxs_full == 2).sum().item() == 2
             assert (idxs_full == -1).sum().item() == 6
 
-            idxs_vis = _decode_topk(
-                attn,
-                hidden,
-                q_res,
-                index_k,
-                shared,
-                cos,
-                sin,
-                visible_counts=[3, 4],
-                prev_compress_len=2,
-                prev_pending_len=0,
-            )
+            idxs_vis, _ = attn.indexer(hidden, q_res, index_k, _make_plan([3, 4]), shared, cos, sin)
             assert idxs_vis.shape == (1, 2, 4)
             assert (idxs_vis == 2).sum().item() == 2
             assert (idxs_vis == -1).sum().item() == 6
 
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton indexer kernel")
     def test_decode_topk_triton_masks_excluded_candidates_to_minus_one(self, monkeypatch):
-        import veomni.models.seed_omni.modules.deepseek_v41.llm.decode as decode_mod
-        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import CompressionPlan, SharedAttentionState
+        from veomni.ops.kernels.dsa.indexer.deepseek_v41 import deepinfer as dsa_idx_deepinfer
 
-        if not decode_mod._HAS_TRITON:
+        if not dsa_idx_deepinfer._HAS_TRITON:
             pytest.skip("Triton required for Triton indexer kernel")
+        from veomni.ops.kernels.dsa.indexer.deepseek_v41 import _deepinfer_triton as dsa_idx_triton
 
         torch.manual_seed(4)
         device = torch.device(get_device_type())
         dtype = torch.bfloat16
-        cfg = _tiny_llm_config(
+        cfg_deepinfer = _tiny_llm_config(
             kv_source_layer_ids=[1, 3, 4],
             index_source_layer_ids=[1, 3, 4],
             candidate_source_layer_id=3,
             index_n_heads=16,
             index_head_dim=64,
             index_topk=4,
-            ops_implementation={"moe_implementation": "fused_triton"},
+            ops_implementation={"dsa_indexer_implementation": "deepinfer"},
         )
-        llm = DeepseekV41Llm(cfg).to(device=device, dtype=dtype).eval()
-        attn = llm.model.layers[4].self_attn
-        assert attn.indexer is not None and attn.indexer.uses_candidates
+        cfg_eager = _tiny_llm_config(
+            kv_source_layer_ids=[1, 3, 4],
+            index_source_layer_ids=[1, 3, 4],
+            candidate_source_layer_id=3,
+            index_n_heads=16,
+            index_head_dim=64,
+            index_topk=4,
+            ops_implementation={"dsa_indexer_implementation": "eager"},
+        )
+        llm_di = DeepseekV41Llm(cfg_deepinfer).to(device=device, dtype=dtype).eval()
+        llm_eg = DeepseekV41Llm(cfg_eager).to(device=device, dtype=dtype).eval()
+        llm_eg.load_state_dict(llm_di.state_dict())
+        attn_di = llm_di.model.layers[4].self_attn
+        attn_eg = llm_eg.model.layers[4].self_attn
+        assert attn_di.indexer is not None and attn_di.indexer.uses_candidates
 
-        hidden = torch.randn(1, 2, cfg.hidden_size, device=device, dtype=dtype)
-        q_res = torch.randn(1, 2, cfg.q_lora_rank, device=device, dtype=dtype)
-        index_k = torch.randn(1, 6, cfg.index_head_dim, device=device, dtype=dtype)
-        cos = torch.ones(1, 2, cfg.qk_rope_head_dim // 2, device=device, dtype=dtype)
-        sin = torch.zeros(1, 2, cfg.qk_rope_head_dim // 2, device=device, dtype=dtype)
+        hidden = torch.randn(1, 2, cfg_deepinfer.hidden_size, device=device, dtype=dtype)
+        q_res = torch.randn(1, 2, cfg_deepinfer.q_lora_rank, device=device, dtype=dtype)
+        index_k = torch.randn(1, 6, cfg_deepinfer.index_head_dim, device=device, dtype=dtype)
+        cos = torch.ones(1, 2, cfg_deepinfer.qk_rope_head_dim // 2, device=device, dtype=dtype)
+        sin = torch.zeros(1, 2, cfg_deepinfer.qk_rope_head_dim // 2, device=device, dtype=dtype)
         shared = SharedAttentionState()
         shared.candidates = torch.zeros(1, 2, 6, dtype=torch.bool, device=device)
         shared.candidates[:, :, 2] = True
 
-        orig_kernel = decode_mod._triton_indexer_score_kernel
+        def _make_plan(ends: list[int]) -> CompressionPlan:
+            return CompressionPlan(
+                ratio=2,
+                window_indices=torch.empty((0, 2), dtype=torch.long, device=device),
+                window_positions=torch.empty((0,), dtype=torch.long, device=device),
+                range_starts=torch.zeros(len(ends), dtype=torch.int32, device=device),
+                range_ends=torch.tensor(ends, dtype=torch.int32, device=device),
+            )
+
+        orig_kernel = dsa_idx_triton._triton_indexer_score_kernel
         launches = 0
 
         class _KernelSpy:
@@ -490,39 +541,15 @@ class TestDecodeCacheAndGenerate:
                 launches += 1
                 return orig_kernel[grid]
 
-        monkeypatch.setattr(decode_mod, "_triton_indexer_score_kernel", _KernelSpy())
+        monkeypatch.setattr(dsa_idx_triton, "_triton_indexer_score_kernel", _KernelSpy())
 
         with torch.inference_mode():
-            triton_full = decode_mod._decode_topk(
-                attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6]
-            )
-            triton_vis = decode_mod._decode_topk(
-                attn,
-                hidden,
-                q_res,
-                index_k,
-                shared,
-                cos,
-                sin,
-                visible_counts=[3, 4],
-                prev_compress_len=2,
-                prev_pending_len=0,
-            )
+            triton_full, _ = attn_di.indexer(hidden, q_res, index_k, _make_plan([6, 6]), shared, cos, sin)
+            triton_vis, _ = attn_di.indexer(hidden, q_res, index_k, _make_plan([3, 4]), shared, cos, sin)
             assert launches == 2
-            monkeypatch.setattr(decode_mod, "_HAS_TRITON", False)
-            eager_full = decode_mod._decode_topk(attn, hidden, q_res, index_k, shared, cos, sin, visible_counts=[6, 6])
-            eager_vis = decode_mod._decode_topk(
-                attn,
-                hidden,
-                q_res,
-                index_k,
-                shared,
-                cos,
-                sin,
-                visible_counts=[3, 4],
-                prev_compress_len=2,
-                prev_pending_len=0,
-            )
+            eager_full, _ = attn_eg.indexer(hidden, q_res, index_k, _make_plan([6, 6]), shared, cos, sin)
+            eager_vis, _ = attn_eg.indexer(hidden, q_res, index_k, _make_plan([3, 4]), shared, cos, sin)
+            assert launches == 2
 
         assert torch.equal(triton_full, eager_full)
         assert torch.equal(triton_vis, eager_vis)
@@ -725,3 +752,309 @@ class TestDeepInferStoragePolicy:
         )
         assert _llm_uses_bf16_gemm_ops(cfg_eager)
         assert quantized_storage_dtype(cfg_eager) is None
+
+
+class TestGenerateCallsForwardAndDeepInferOps:
+    def test_generate_routes_through_forward_across_modules(self, monkeypatch):
+        from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
+        from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
+        from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
+        from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import DeepseekV41VisionEncoderConfig
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionEncoder
+
+        torch.manual_seed(11)
+
+        # 1. Vision
+        vit_cfg = DeepseekV41VisionEncoderConfig(
+            hidden_size=32,
+            out_hidden_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            intermediate_size=64,
+            patch_size=4,
+            downsample_ratio=2,
+            ops_implementation={
+                "attn_implementation": "sdpa",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+        vision = DeepseekV41VisionEncoder(vit_cfg).eval()
+        vision_calls = 0
+        orig_vision_fwd = vision.forward
+
+        def _spy_vision(*a, **kw):
+            nonlocal vision_calls
+            vision_calls += 1
+            return orig_vision_fwd(*a, **kw)
+
+        monkeypatch.setattr(vision, "forward", _spy_vision)
+        # 2x2 grid -> 4 patches, 1 downsampled token.
+        img_item = ConversationItem(
+            type="image",
+            role="user",
+            value=torch.randn(4, 3, 4, 4),
+            meta={"_omni_vit_grid": [2, 2], "_omni_token_types": torch.zeros(1, dtype=torch.long)},
+        )
+        with torch.no_grad():
+            vision.generate([img_item])
+        assert vision_calls == 1
+
+        # 2. Ngram
+        ngram_cfg = DeepseekV41NgramConfig(
+            vocab_size=64,
+            compressed_vocab_size=32,
+            max_ngram_size=3,
+            n_heads=2,
+            head_dim=4,
+            layer_ids=[1],
+            hash_vocab_size=16,
+            num_embeddings=[128],
+            pad_token_id=0,
+        )
+        ngram = DeepseekV41Ngram(ngram_cfg).eval()
+        ngram_calls = 0
+        orig_ngram_fwd = ngram.forward
+
+        def _spy_ngram(*a, **kw):
+            nonlocal ngram_calls
+            ngram_calls += 1
+            return orig_ngram_fwd(*a, **kw)
+
+        monkeypatch.setattr(ngram, "forward", _spy_ngram)
+        text_item = ConversationItem(
+            type="text",
+            role="user",
+            value=torch.randn(4, 32),
+            meta={"input_ids": torch.tensor([1, 2, 3, 4])},
+        )
+        with torch.no_grad():
+            ng_out = ngram.generate([text_item])
+        assert ngram_calls == 1
+
+        # 3. LLM (prefill + single-token step + speculative block verify)
+        llm_cfg = _tiny_llm_config(
+            engram_layer_ids=[1],
+            engram_max_ngram_size=3,
+            engram_n_heads=2,
+            engram_head_dim=4,
+            dspark_target_layer_ids=[1],
+            dspark_block_size=2,
+        )
+        llm = DeepseekV41Llm(llm_cfg).eval()
+        llm_calls = 0
+        orig_llm_fwd = llm.forward
+
+        def _spy_llm(*a, **kw):
+            nonlocal llm_calls
+            llm_calls += 1
+            return orig_llm_fwd(*a, **kw)
+
+        monkeypatch.setattr(llm, "forward", _spy_llm)
+        conv = [ConversationItem(type="text", role="user", value=torch.randn(4, llm_cfg.hidden_size))]
+        with torch.no_grad():
+            prefill_out = llm.generate(conv, ngram_embeds=ng_out["ngram_embeds"])
+            assert llm_calls == 1
+            # Single-token AR step
+            conv[-1].value = torch.randn(1, 1, llm_cfg.hidden_size)
+            conv[-1].meta["input_ids"] = torch.tensor([[5]])
+            ng_step = ngram.generate(conv)
+            assert ngram_calls == 2
+            llm.generate(conv, ngram_embeds=ng_step["ngram_embeds"])
+            assert llm_calls == 2
+            # Multi-token speculative verify block
+            conv[-1].value = torch.randn(1, 3, llm_cfg.hidden_size)
+            conv[-1].meta["input_ids"] = torch.tensor([[6, 7, 8]])
+            conv[-1].meta["dspark_spec_ids"] = torch.tensor([7, 8])
+            ng_spec = ngram.generate(conv)
+            llm.generate(
+                conv,
+                ngram_embeds=ng_spec["ngram_embeds"],
+                dspark_lm_head_weight=torch.randn(32, llm_cfg.hidden_size),
+                dspark_sampling={"do_sample": False},
+            )
+            assert llm_calls == 3
+
+        # 4. MTP (speculative forward)
+        mtp_kwargs = llm_cfg.to_dict()
+        mtp_kwargs.pop("model_type", None)
+        mtp_cfg = DeepseekV41MtpConfig(**mtp_kwargs)
+        mtp = DeepseekV41Mtp(mtp_cfg).eval()
+        mtp_calls = 0
+        orig_mtp_fwd = mtp.forward
+
+        def _spy_mtp(*a, **kw):
+            nonlocal mtp_calls
+            mtp_calls += 1
+            return orig_mtp_fwd(*a, **kw)
+
+        monkeypatch.setattr(mtp, "forward", _spy_mtp)
+        mtp_conv = [
+            ConversationItem(
+                type="output",
+                role="assistant",
+                value=torch.randn(1, mtp_cfg.hidden_size),
+                meta={"dspark_embeds": torch.randn(1, 2, mtp_cfg.hidden_size)},
+            )
+        ]
+        with torch.no_grad():
+            mtp.generate(
+                mtp_conv,
+                dspark_prefill_hiddens=prefill_out["dspark_prefill_hiddens"],
+                dspark_prefill_positions=prefill_out["dspark_prefill_positions"],
+            )
+            mtp.generate(
+                mtp_conv,
+                dspark_step={
+                    "draft_hiddens": [torch.randn(1, 1, mtp_cfg.hidden_size)],
+                    "position": 4,
+                    "accepted": 1,
+                    "verified_block": False,
+                    "dspark_start_id": torch.tensor([5]),
+                    "dspark_accepted_ids": None,
+                },
+            )
+            mtp.generate(
+                mtp_conv,
+                dspark_step={
+                    "draft_hiddens": [torch.randn(1, 1, mtp_cfg.hidden_size)],
+                    "position": 5,
+                    "accepted": 1,
+                    "verified_block": False,
+                    "dspark_start_id": torch.tensor([6]),
+                    "dspark_accepted_ids": None,
+                },
+            )
+        assert mtp_calls == 1
+
+    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for deepinfer op parity and autograd guard tests")
+    def test_new_deepinfer_ops_match_eager_and_reject_requires_grad(self):
+        from veomni.ops import VeomniOp
+        from veomni.ops.kernels.linear.shared.deepinfer import has_triton
+
+        if not has_triton():
+            pytest.skip("Triton required for deepinfer ops")
+
+        torch.manual_seed(17)
+        device = torch.device(get_device_type())
+        dtype = torch.bfloat16
+
+        # 1. rms_norm / deepseek_v4 & unweighted
+        x = torch.randn(2, 5, 128, device=device, dtype=dtype)
+        w = torch.randn(128, device=device, dtype=dtype)
+        op_rn_e = VeomniOp("rms_norm", "deepseek_v4", "eager")
+        op_rn_d = VeomniOp("rms_norm", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            torch.testing.assert_close(op_rn_d(x, w, eps=1e-6), op_rn_e(x, w, eps=1e-6), atol=2e-2, rtol=2e-2)
+            y_fused = op_rn_d(x, w, eps=1e-6, fuse_fp8_quant=True)
+            torch.testing.assert_close(y_fused, op_rn_e(x, w, eps=1e-6), atol=2e-2, rtol=2e-2)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_rn_d(x.clone().requires_grad_(True), w, eps=1e-6)
+
+        op_uw_e = VeomniOp("rms_norm", "unweighted", "eager")
+        op_uw_d = VeomniOp("rms_norm", "unweighted", "deepinfer")
+        with torch.inference_mode():
+            torch.testing.assert_close(op_uw_d(x, eps=1e-6), op_uw_e(x, eps=1e-6), atol=2e-2, rtol=2e-2)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_uw_d(x.clone().requires_grad_(True), eps=1e-6)
+
+        # 2. mhc / pre, collapse, post
+        hc = 4
+        hs = torch.randn(1, 4, hc, 64, device=device, dtype=dtype)
+        mix = (2 + hc) * hc
+        fn = torch.randn(mix, hc * 64, device=device, dtype=dtype) * 0.02
+        scale = torch.ones(3, device=device, dtype=dtype)
+        base = torch.zeros(mix, device=device, dtype=dtype)
+        op_pre_e, op_pre_d = VeomniOp("mhc", "pre", "eager"), VeomniOp("mhc", "pre", "deepinfer")
+        op_col_e, op_col_d = VeomniOp("mhc", "collapse", "eager"), VeomniOp("mhc", "collapse", "deepinfer")
+        op_pst_e, op_pst_d = VeomniOp("mhc", "post", "eager"), VeomniOp("mhc", "post", "deepinfer")
+        with torch.inference_mode():
+            pre_e, post_e, comb_e = op_pre_e(hs, fn, scale, base, 1e-6, hc, 5, 1e-6, collapse=False)
+            pre_d, post_d, comb_d = op_pre_d(hs, fn, scale, base, 1e-6, hc, 5, 1e-6, collapse=False)
+            torch.testing.assert_close(pre_d, pre_e, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(post_d, post_e, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(comb_d, comb_e, atol=1e-2, rtol=1e-2)
+
+            post_ce, comb_ce, col_ce = op_pre_e(hs, fn, scale, base, 1e-6, hc, 5, 1e-6, collapse=True)
+            post_cd, comb_cd, col_cd = op_pre_d(hs, fn, scale, base, 1e-6, hc, 5, 1e-6, collapse=True)
+            torch.testing.assert_close(post_cd, post_ce, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(comb_cd, comb_ce, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(col_cd, col_ce, atol=2e-2, rtol=2e-2)
+
+            col_e = op_col_e(hs, pre_e)
+            col_d = op_col_d(hs, pre_e)
+            torch.testing.assert_close(col_d, col_e, atol=2e-2, rtol=2e-2)
+
+            sub_out = torch.randn(1, 4, 64, device=device, dtype=dtype)
+            pst_e = op_pst_e(sub_out, hs, post_e, comb_e)
+            pst_d = op_pst_d(sub_out, hs, post_e, comb_e)
+            torch.testing.assert_close(pst_d, pst_e, atol=2e-2, rtol=2e-2)
+
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_pre_d(hs.clone().requires_grad_(True), fn, scale, base, 1e-6, hc, 5, 1e-6, collapse=False)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_col_d(hs.clone().requires_grad_(True), pre_e)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_pst_d(sub_out.clone().requires_grad_(True), hs, post_e, comb_e)
+
+        # 3. rope / deepseek_v4
+        q_r = torch.randn(1, 4, 8, 64, device=device, dtype=dtype)
+        cos = torch.randn(1, 4, 16, device=device, dtype=dtype)
+        sin = torch.randn(1, 4, 16, device=device, dtype=dtype)
+        op_rope_e = VeomniOp("rope", "deepseek_v4", "eager")
+        op_rope_d = VeomniOp("rope", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            ref = op_rope_e(q_r.transpose(1, 2), cos, sin, unsqueeze_dim=1).transpose(1, 2)
+            got = op_rope_d(q_r, cos, sin, unsqueeze_dim=2)
+            torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_rope_d(q_r.clone().requires_grad_(True), cos, sin, unsqueeze_dim=2)
+
+        # 4. dsa_attention / deepseek_v4
+        q_a = torch.randn(1, 3, 16, 64, device=device, dtype=dtype)
+        ori_kv = torch.randn(1, 5, 64, device=device, dtype=dtype)
+        cmp_kv = torch.randn(1, 4, 64, device=device, dtype=dtype)
+        sink = torch.randn(16, device=device, dtype=torch.float32)
+        pos_ids = torch.arange(3, device=device).unsqueeze(0)
+        topk_idxs = torch.tensor(
+            [[[0, 1, 2, 5, 6, -1], [0, 1, 2, 3, 7, 8], [1, 2, 3, 4, 5, 8]]],
+            device=device,
+            dtype=torch.int32,
+        )
+        op_att_e = VeomniOp("dsa_attention", "deepseek_v4", "eager")
+        op_att_d = VeomniOp("dsa_attention", "deepseek_v4", "deepinfer")
+        with torch.inference_mode():
+            out_e = op_att_e(
+                q_a, ori_kv, cmp_kv, sink, pos_ids, sliding_window=4, compress_ratio=2, topk_idxs=topk_idxs
+            )
+            out_d = op_att_d(
+                q_a, ori_kv, cmp_kv, sink, pos_ids, sliding_window=4, compress_ratio=2, topk_idxs=topk_idxs
+            )
+            torch.testing.assert_close(out_d, out_e, atol=2e-2, rtol=2e-2)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_att_d(
+                q_a.clone().requires_grad_(True),
+                ori_kv,
+                cmp_kv,
+                sink,
+                pos_ids,
+                sliding_window=4,
+                compress_ratio=2,
+                topk_idxs=topk_idxs,
+            )
+
+        # 5. dsa_indexer / deepseek_v41
+        q_i = torch.randn(1, 3, 16, 64, device=device, dtype=dtype)
+        k_i = torch.randn(1, 8, 64, device=device, dtype=dtype)
+        w_i = torch.randn(1, 3, 16, device=device, dtype=dtype)
+        rs = torch.zeros(3, device=device, dtype=torch.int32)
+        re = torch.tensor([4, 6, 8], device=device, dtype=torch.int32)
+        op_idx_e = VeomniOp("dsa_indexer", "deepseek_v41", "eager")
+        op_idx_d = VeomniOp("dsa_indexer", "deepseek_v41", "deepinfer")
+        with torch.inference_mode():
+            idx_e, _, _ = op_idx_e(q_i, k_i, w_i, rs, re, 4)
+            idx_d, _, _ = op_idx_d(q_i, k_i, w_i, rs, re, 4)
+            assert torch.equal(idx_d, idx_e)
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op_idx_d(q_i.clone().requires_grad_(True), k_i, w_i, rs, re, 4)

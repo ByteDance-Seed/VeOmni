@@ -843,8 +843,14 @@ class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModul
             input_ids, token_mask = self._sampled_token(conversation_list)
 
         snapshot = self._ngram_cache.snapshot()
-        compressed = self.compress(input_ids, token_mask)
         n_tokens = int(input_ids.shape[1])
+        outputs = self.forward(
+            input_ids,
+            token_mask,
+            history=snapshot[0],
+            start_pos=snapshot[1],
+        )
+        compressed = outputs["ngram_compressed"]
 
         def dspark_ngram_commit(n_accepted: int) -> None:
             """Rewind hashes of rejected draft tokens. Prefill never calls this."""
@@ -854,16 +860,10 @@ class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModul
             if n_accepted > 0:
                 self._ngram_cache.advance(compressed[:, :n_accepted])
 
-        hash_ids = self.hash_ids(
-            input_ids,
-            token_mask,
-            history=snapshot[0],
-            start_pos=snapshot[1],
-        )
         self._ngram_cache.advance(compressed)
         return {
             "conversation_list": conversation_list,
-            "ngram_embeds": self.lookup(hash_ids),
+            "ngram_embeds": outputs["ngram_embeds"],
             "dspark_ngram_commit": dspark_ngram_commit,
         }
 

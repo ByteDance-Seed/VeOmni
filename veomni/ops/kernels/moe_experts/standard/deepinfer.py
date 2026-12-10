@@ -133,12 +133,6 @@ class DeepInferEPExperts:
                             recipe_b=(1, QUANT_BLOCK_SIZE),
                         )
                     unpadded_gu = gate_up_padded.index_select(0, layout.unpad)
-                    if getattr(gate_up, "_mega_moe_interleaved", False):
-                        unpadded_gu = (
-                            unpadded_gu.view(n_tokens, (gate_up.shape[1] // 2) // 8, 2, 8)
-                            .transpose(1, 2)
-                            .reshape(n_tokens, gate_up.shape[1])
-                        )
                     gated = apply_gate(unpadded_gu)
                     padded_gated = torch.where(valid, gated.index_select(0, safe_rows), zero)
                     q_gated, s_gated = act_quant_ue8m0(padded_gated)
@@ -191,8 +185,6 @@ class DeepInferEPExperts:
                     num_warps=4,
                     num_stages=3,
                 )
-            if getattr(gate_up, "_mega_moe_interleaved", False):
-                gate_up_out = gate_up_out.view(n_tokens, (n1 // 2) // 8, 2, 8).transpose(1, 2).reshape(n_tokens, n1)
             gated = apply_gate(gate_up_out)
             q_gated, s_gated = act_quant_ue8m0(gated)
             n2 = down.shape[1]
@@ -225,12 +217,6 @@ class DeepInferEPExperts:
                 permute_tokens.dtype,
             )
 
-        if getattr(gate_up, "_mega_moe_interleaved", False):
-            gate_up_out = (
-                gate_up_out.view(n_tokens, (gate_up.shape[1] // 2) // 8, 2, 8)
-                .transpose(1, 2)
-                .reshape(n_tokens, gate_up.shape[1])
-            )
         gated = apply_gate(gate_up_out)
         q_gated, s_gated = act_quant_ue8m0(gated)
         for local_expert, start, end in active_slices:

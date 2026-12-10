@@ -594,7 +594,12 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
         metadata = build_deepseek_v41_vit_metadata(grids, self.config.rope_dim, self.config.rope_theta, self.device)
         if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
-        spans = self._encode(patches, grids, token_types, metadata)
+        spans = self.forward(
+            pixel_values=patches,
+            grids=grids,
+            token_types=token_types,
+            vit_metadata=metadata,
+        )["image_embeds"]
         scatter_deepseek_v41_visual_embeds(slots, spans)
         return {"conversation_list": conversation_list}
 
