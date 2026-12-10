@@ -110,6 +110,10 @@ bash train.sh tasks/train_text.py configs/text/qwen3_5_sft.yaml \
     --train.checkpoint.output_dir ./exp/qwen3_5_35b_a3b_sft
 ```
 
+> **Note.** Both commands set `fsdp_mode: fsdp2` with `init_device: meta`, which need more than
+> one rank. A single-process run (`NPROC_PER_NODE=1`) uses the settings in
+> [Single-rank runs](../usage/arguments.md#single-rank-runs).
+
 ### FlashQLA GatedDeltaNet backend on Hopper/Blackwell GPUs
 
 On SM90-SM100 NVIDIA GPUs where `flash_qla` is installed, you can select the FlashQLA

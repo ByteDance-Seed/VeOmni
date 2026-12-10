@@ -1149,7 +1149,15 @@ class AcceleratorConfig:
 
     def _validate_init_device(self):
         if self.fsdp_config.fsdp_mode in ("fsdp2", "hyper_fsdp2"):
-            assert self.init_device == "meta", "Please use model.accelerator.init_device: meta for FSDP2 training"
+            # FSDP2 is applied only with more than one rank. On a single rank no
+            # ``init_device`` satisfies this rule and the parallelize step, so the
+            # message names the configuration that does start.
+            assert self.init_device == "meta", (
+                "Please use model.accelerator.init_device: meta for FSDP2 training. "
+                "FSDP2 is applied only with more than one rank; on a single rank use "
+                "fsdp_config.fsdp_mode: ddp with an accelerator init_device and "
+                "fsdp_config.mixed_precision.enable: false."
+            )
         else:
             # DDP wraps with ``device_ids=[local_rank]``, which torch refuses for a
             # CPU-resident module, and only rank0 would hold weights anyway. Fail
