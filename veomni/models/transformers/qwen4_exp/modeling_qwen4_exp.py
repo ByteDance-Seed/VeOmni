@@ -855,9 +855,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 mixed_qkv = mixed_qkv.transpose(1, 2)
                 conv_state = cache_params.layers[self.layer_idx].conv_states[0]
                 conv_update_fn = (
-                    _torch_causal_conv1d_update
-                    if self.veomni_causal_conv1d.impl == "eager" or mixed_qkv.device.type == "cpu"
-                    else causal_conv1d_update
+                    _torch_causal_conv1d_update if self.veomni_causal_conv1d.impl == "eager" else causal_conv1d_update
                 )
                 mixed_qkv = conv_update_fn(
                     mixed_qkv,
@@ -943,7 +941,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         elif use_precomputed_states and seq_len == 1:
             recurrent_fn = (
                 _torch_recurrent_gated_delta_rule
-                if self.veomni_chunk_gated_delta_rule.impl == "eager" or query.device.type == "cpu"
+                if self.veomni_chunk_gated_delta_rule.impl == "eager"
                 else torch_recurrent_gated_delta_rule
             )
             core_attn_out, last_recurrent_state = recurrent_fn(
