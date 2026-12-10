@@ -15,6 +15,7 @@
 # Upstream-Module: transformers.models.qwen4_exp.modeling_qwen4_exp
 # Base-Transformers-Version: 5.24.1
 
+import inspect
 import itertools
 import math
 from collections.abc import Callable
@@ -820,7 +821,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
                 mixed_qkv = mixed_qkv.transpose(1, 2)
                 conv_state = cache_params.layers[self.layer_idx].conv_states[0]
-                mixed_qkv = causal_conv1d_update(
+                conv_update_fn = (
+                    inspect.unwrap(causal_conv1d_update)
+                    if self.veomni_causal_conv1d.impl == "eager" or mixed_qkv.device.type == "cpu"
+                    else causal_conv1d_update
+                )
+                mixed_qkv = conv_update_fn(
                     mixed_qkv,
                     conv_state,
                     self.conv1d.weight.squeeze(1),
@@ -902,7 +908,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             core_attn_out = torch.cat(outputs, dim=1)
             last_recurrent_state = None
         elif use_precomputed_states and seq_len == 1:
-            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+            recurrent_fn = (
+                inspect.unwrap(torch_recurrent_gated_delta_rule)
+                if self.veomni_chunk_gated_delta_rule.impl == "eager" or query.device.type == "cpu"
+                else torch_recurrent_gated_delta_rule
+            )
+            core_attn_out, last_recurrent_state = recurrent_fn(
                 query,
                 key,
                 value,

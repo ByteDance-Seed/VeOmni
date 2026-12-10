@@ -322,3 +322,35 @@ def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_g
     out_empty = ngram_mod._lookup_local_rows(empty_ids, empty_ids)
     assert out_empty.shape == (0, ngram_mod.ngram_embedding["shard_0"].weight.shape[1])
     assert out_empty.requires_grad
+
+
+def test_decode_cpu_and_eager_bypasses_hub_triton_wrappers(monkeypatch):
+    import functools
+    import inspect
+
+    from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp
+
+    raw_recurrent = inspect.unwrap(modeling_qwen4_exp.torch_recurrent_gated_delta_rule)
+    raw_conv_update = inspect.unwrap(modeling_qwen4_exp.causal_conv1d_update)
+
+    @functools.wraps(raw_recurrent)
+    def _boom_recurrent(*args, **kwargs):
+        raise ValueError("Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)")
+
+    @functools.wraps(raw_conv_update)
+    def _boom_conv_update(*args, **kwargs):
+        raise ValueError("CUDA causal_conv1d_update called on CPU")
+
+    monkeypatch.setattr(modeling_qwen4_exp, "torch_recurrent_gated_delta_rule", _boom_recurrent)
+    monkeypatch.setattr(modeling_qwen4_exp, "causal_conv1d_update", _boom_conv_update)
+
+    cfg = _tiny_qwen4_text_config()
+    model = _init_deterministic_model(cfg)
+    input_ids = torch.tensor([[11, 22, 33, 44, 55, 66, 77, 88]], dtype=torch.long)
+    with torch.no_grad():
+        full_out = model(input_ids=input_ids, use_cache=False).last_hidden_state
+        cache = DynamicCache(config=cfg)
+        prefill = model(input_ids=input_ids[:, :6], past_key_values=cache, use_cache=True).last_hidden_state
+        dec1 = model(input_ids=input_ids[:, 6:7], past_key_values=cache, use_cache=True).last_hidden_state
+        dec2 = model(input_ids=input_ids[:, 7:8], past_key_values=cache, use_cache=True).last_hidden_state
+        assert torch.allclose(torch.cat([prefill, dec1, dec2], dim=1), full_out, atol=1e-4, rtol=1e-4)
