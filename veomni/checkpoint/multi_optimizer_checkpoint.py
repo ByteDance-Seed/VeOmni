@@ -90,20 +90,26 @@ def _validate_fresh_swap_optimizer(leaf):
 
 def _validate_fresh_offloaded_muon(leaf):
     owned = {param for group in leaf.param_groups for param in group["params"]}
-    if set(leaf.state) != set(leaf._host_momentum) or not set(leaf.state) <= owned:
+    parameters = leaf.state.keys()
+    if (
+        not (parameters == leaf._host_states.keys() == leaf._device_states.keys() == leaf._device_shells.keys())
+        or not parameters <= owned
+    ):
         raise RuntimeError("Offloaded Muon checkpoint resume requires intact host momentum ownership")
     for param, fields in leaf.state.items():
-        host = leaf._host_momentum[param]
+        host = leaf._host_states[param].get("momentum_buffer")
         holder = fields.get("momentum_buffer")
+        shell = leaf._device_shells[param].get("momentum_buffer")
         local = holder.to_local() if isinstance(holder, DTensor) else holder
         local_param = param.to_local() if isinstance(param, DTensor) else param
         if (
             set(fields) != {"momentum_buffer"}
             or local is None
-            or local.data_ptr() != host.data_ptr()
+            or host is None
             or host.device.type != "cpu"
             or host.dtype != param.dtype
             or host.shape != local_param.shape
+            or (holder is not shell and (local.device.type != "cpu" or local.data_ptr() != host.data_ptr()))
             or (
                 isinstance(param, DTensor)
                 and (
@@ -745,7 +751,8 @@ def _prepare_multi_optimizer_saved_states(
                             raise RuntimeError(f"MultiOptimizer checkpoint shape mismatch for {candidates[0]}.{field}")
                         if not validate_only:
                             if type(leaf) is DistributedMuon and leaf.state_offload:
-                                leaf._ensure_host_state(param)
+                                leaf._ensure_param_state(param)
+                                leaf._bind_param_host_state(param)
                                 state[field] = leaf.state[param][field]
                             elif type(leaf) is SwapAdamW or (
                                 adapter is not None and adapter.state_is_offloaded(leaf, param)

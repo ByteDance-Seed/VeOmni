@@ -112,3 +112,7 @@ This flag only avoids duplicate initialization. It does not certify custom
 loader ordering, epoch boundaries, worker prefetch, or cold recovery; validate
 those separately before relying on exact resume. Source identity, stateful
 transforms and custom generator state require their own verified contract.
+
+## Native file stream identity
+
+The native HF file builder identifies a stream using its ordered resolved file list, loader, split, shuffle settings, dataset library version, and shard geometry. The input attestation still covers the contents and transform. Checkpoints with an older serialized source fingerprint cannot establish this identity and are rejected before replay.

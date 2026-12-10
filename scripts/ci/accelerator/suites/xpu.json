@@ -1,0 +1,254 @@
+[
+  {
+    "name": "distributed-default-gloo-group",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_dist_utils_group.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-01",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_ulysses.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-02",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_all_gather.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-03",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_slice_input_tensor.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-04",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_wan_ulysses_padding.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-05",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_flux_ulysses_padding.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-06",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/ulysses/test_wan_self_attn_ulysses.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-07",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/encoder_data_balance/test_balance_reverse.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-08",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/encoder_data_balance/test_balance_sorting_algo.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-09",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/test_ddp_sp_grad_sync.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-10",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/test_parallel_state_registry.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-11",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/arguments"
+    ]
+  },
+  {
+    "name": "xpu-unit-13",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_rank0_load_and_broadcast_weights.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-14",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "--deselect=tests/checkpoints/test_dit_resume_align.py::test_dit_resume_continues_noise_and_timestep_stream",
+      "tests/checkpoints/"
+    ]
+  },
+  {
+    "name": "xpu-unit-15",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_reduce_loss.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-17",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_emb_parallel.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-18",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_parallel_plan.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-19",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_gradient_checkpointing.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-20",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "--ignore=tests/data/multimodal/test_vlm_data_process.py",
+      "tests/data"
+    ]
+  },
+  {
+    "name": "xpu-unit-21",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_count_flops.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-22",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/tools/test_training_utils.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-23",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_hdfs_io.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-24",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/ci/"
+    ]
+  },
+  {
+    "name": "xpu-unit-25",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_profiler_memory.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-26",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_save_safetensor_utils.py"
+    ]
+  }
+]

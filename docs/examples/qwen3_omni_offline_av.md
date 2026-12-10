@@ -185,9 +185,8 @@ Point `model_path` at the stock HF checkpoint — no offline MoE merge required.
 The runtime `CheckpointTensorConverter` registered on the Qwen3-Omni modeling
 class folds per-expert HF safetensor keys into VeOmni's fused
 `gate_up_proj` / `down_proj` layout at load time. See
-`docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the format
-matrix and how to convert a VeOmni-format checkpoint back to per-expert HF
-keys for inference engines.
+[Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to convert a
+VeOmni-format checkpoint back to per-expert HF keys for inference engines.
 
 ---
 

@@ -58,9 +58,9 @@ when the selected implementation runs.
 | `rms_norm_gated`, `causal_conv1d`, `chunk_gated_delta_rule` | `standard` | `eager`, `fla` (CUDA, MLU, NPU), `flash_qla`, `torch_npu`, `triton` (Triton-Ascend), `fla_npu` as supported by the family |
 | `chunk_kda` | `kimi_k3` | `eager` (the `chunk_kda_naive` reference), `ascendc` (fused AscendC NPU, guarded routing), `fla` (CUDA, version-asserted against the K3 gating contract) |
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
-| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton`, `cann`, `cudnn`, or `flashmla_cudnn` by variant |
+| `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant |
 | `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA-only). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
-| `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
+| `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
@@ -147,7 +147,7 @@ Its hidden states and weight interface remain BF16; optional FSDP2
 `expert_weight_fp8_all_gather` supplies block-quantized expert payloads directly. Routing
 weights retain their supplied dtype. Hopper uses a bounded FP32 wgrad workspace; SM100 writes BF16
 gradients directly from the FP32 accumulator in the GEMM epilogue. Recomputing
-Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/design/deepgemm_moe.md)
+Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/low_precision_training.md)
 for dependency installation, configuration, precision and distributed coverage.
 
 The common EP combine uses the registered `moe_unpermute/standard` op:
@@ -334,7 +334,7 @@ selected through `VeomniOp`. `layout/` is separate for the same reason.
 - Registry and generated-autograd contract: `tests/ops/base/test_op_entry.py`
 - Per-family math and hardware behavior: `tests/ops/<family>/`
 - Model-facing integration and helpers: `tests/models/`
-- User-facing selection and lifecycle: `docs/design/op_selection.md`
+- User-facing selection and lifecycle: `docs/usage/ops.md`
 
 When adding a row, test its numerical contract, registration, hardware
 requirement, and optional-package requirements. When adding model-specific

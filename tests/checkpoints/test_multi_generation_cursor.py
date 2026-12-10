@@ -720,10 +720,10 @@ def test_legacy_omni_aggregate_uses_real_module_owners(tmp_path, monkeypatch):
     from tests.checkpoints.test_checkpoint_callback import _make_mock_runtime
     from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
     from veomni.models.checkpoint.manager import ModelCheckpointManager
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.omni_model_runtime import (
         MultiOptimizer as OmniMultiOptimizer,
     )
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.omni_model_runtime import (
         OmniModelRuntime,
     )
     from veomni.trainer.callbacks.global_state_callback import _legacy_optimizer_checkpoints
@@ -763,10 +763,10 @@ def test_legacy_omni_missing_trainable_provider_is_not_certified(tmp_path, monke
     from tests.checkpoints.test_checkpoint_callback import _make_mock_runtime
     from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
     from veomni.models.checkpoint.manager import ModelCheckpointManager
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.omni_model_runtime import (
         MultiOptimizer as OmniMultiOptimizer,
     )
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
+    from veomni.models.seed_omni.omni_model_runtime import (
         OmniModelRuntime,
     )
     from veomni.trainer.callbacks.global_state_callback import _legacy_optimizer_checkpoints
@@ -805,7 +805,7 @@ def test_legacy_omni_aggregate_optimizer_uses_child_checkpoint_managers(tmp_path
     from tests.checkpoints.test_checkpoint_callback import _make_mock_runtime
     from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
     from veomni.models.checkpoint.manager import ModelCheckpointManager
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
+    from veomni.models.seed_omni.omni_model_runtime import OmniModelRuntime
     from veomni.trainer.callbacks.global_state_callback import _legacy_optimizer_checkpoints
 
     child = _make_mock_runtime(save_path=str(tmp_path))

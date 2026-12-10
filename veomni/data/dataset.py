@@ -14,6 +14,7 @@
 
 import copy
 import hashlib
+import json
 import math
 import os
 import random
@@ -25,6 +26,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
 import numpy as np
 import torch
 from datasets import IterableDataset as HFIterableDataset
+from datasets import __version__ as hf_datasets_version
 from datasets import interleave_datasets, load_dataset
 from datasets.fingerprint import dumps as fingerprint_dumps
 from huggingface_hub import hf_hub_download
@@ -110,7 +112,7 @@ class _ReplayableHFStream(IterableDataset):
     contents. Restoration rereads the preceding rows of this source.
     """
 
-    def __init__(self, dataset, input_contract=None, deterministic=False):
+    def __init__(self, dataset, input_contract=None, deterministic=False, *, file_source_manifest=None):
         self._dataset = dataset
         hf = dataset
         shard_config = None
@@ -125,8 +127,19 @@ class _ReplayableHFStream(IterableDataset):
             copy.deepcopy(dataset)
         except Exception as exc:
             raise ValueError("exact HF replay requires a deepcopyable streaming source") from exc
-        identity = (hf._ex_iterable, hf._shuffling, hf._formatting, hf._distributed, shard_config)
-        self._source_identity = hashlib.sha256(fingerprint_dumps(identity)).hexdigest()
+        if file_source_manifest is not None:
+            # The native builder supplies the complete stream recipe. Do not
+            # pickle HF's file iterator: it captures library and filesystem
+            # objects unrelated to source identity and can be unpickleable.
+            identity = json.dumps((file_source_manifest, shard_config), separators=(",", ":")).encode()
+        else:
+            try:
+                identity = fingerprint_dumps(
+                    (hf._ex_iterable, hf._shuffling, hf._formatting, hf._distributed, shard_config)
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("exact HF replay cannot identify this stream") from exc
+        self._source_identity = hashlib.sha256(identity).hexdigest()
         self._input_contract = input_contract
         self._deterministic = deterministic
         self._epoch = 0
@@ -219,13 +232,15 @@ class IterativeDataset(IterableDataset):
         exact_stream_replay: bool = False,
         resume_input_contract: Optional[str] = None,
         resume_input_deterministic: bool = False,
-        _restartable_file_source: bool = False,
+        _file_source_manifest: Optional[tuple] = None,
     ):
         if exact_stream_replay:
-            data = _ReplayableHFStream(data, resume_input_contract, resume_input_deterministic)
+            data = _ReplayableHFStream(
+                data, resume_input_contract, resume_input_deterministic, file_source_manifest=_file_source_manifest
+            )
         self._data = data
         self._transform = transform
-        self._restartable_file_source = _restartable_file_source
+        self._file_source_manifest = _file_source_manifest
 
     @property
     def supports_exact_epoch_restart(self) -> bool:
@@ -233,13 +248,13 @@ class IterativeDataset(IterableDataset):
 
     def enable_persistent_epoch(self) -> None:
         """Isolate ordinary HF streams between worker epochs, without attesting resume."""
-        if isinstance(self._data, _ReplayableHFStream) or not self._restartable_file_source:
+        if isinstance(self._data, _ReplayableHFStream) or self._file_source_manifest is None:
             return
         raw = self._data
         if isinstance(raw, HFIterableDataset) or (
             isinstance(raw, ShardedIterableDataset) and isinstance(raw._dataset, HFIterableDataset)
         ):
-            self._data = _ReplayableHFStream(raw)
+            self._data = _ReplayableHFStream(raw, file_source_manifest=self._file_source_manifest)
 
     def reset_for_epoch(self, epoch: int) -> None:
         if not self.supports_exact_epoch_restart:
@@ -742,7 +757,9 @@ class WeightedMultiSourceDataset(IterableDataset):
     (possibly token-adjusted) weight distribution.
 
     It supports:
-    - Per-epoch deterministic randomness (seeded by epoch, dp rank, and worker id).
+    - Per-epoch deterministic randomness (seeded by epoch and worker id, plus the dp
+      rank when ``upstream_sharded`` is True; unsharded upstreams need every rank
+      to draw the same source sequence for the modulo split to stay disjoint).
     - Optional distributed sharding behavior controlled by ``upstream_sharded``.
     - Stopping strategies for how to behave when an upstream source is exhausted.
     - Optional resume-index passthrough for checkpointing buffers by index.
@@ -1025,7 +1042,12 @@ class WeightedMultiSourceDataset(IterableDataset):
             self._epoch = int(self._shared_epoch.item())
         self._restored_epoch_pending = False
         if not self._just_resumed:
-            seed_seq = np.random.SeedSequence([self._seed, self._epoch, self.dp_rank, worker_id])
+            # Without upstream sharding every rank reads the same full upstream
+            # streams and keeps every ``dp_size``-th draw, so all ranks must draw
+            # the same source sequence; otherwise their per-source cursors drift
+            # apart and the modulo split hands the same samples to several ranks.
+            rank_seed = self.dp_rank if self._upstream_sharded else 0
+            seed_seq = np.random.SeedSequence([self._seed, self._epoch, rank_seed, worker_id])
             current_seed = int(seed_seq.generate_state(1, dtype=np.uint32)[0])
             self._random_state = np.random.RandomState(current_seed)
             for idx, ds in enumerate(self._datasets):
@@ -2218,8 +2240,17 @@ def build_iterable_dataset(
     logger.info_rank0("Start building iterative dataset")
     data_files, file_extenstion = get_data_files(train_path)
     dataset = load_dataset(file_extenstion, data_files=data_files, split=namespace, streaming=True)
-    if shuffle:
-        dataset = dataset.shuffle(seed=seed, buffer_size=10_000)
+    shuffle_options = (seed, 10_000) if shuffle else None
+    if shuffle_options is not None:
+        dataset = dataset.shuffle(seed=shuffle_options[0], buffer_size=shuffle_options[1])
+    file_source_manifest = (
+        "veomni-hf-files-v1",
+        hf_datasets_version,
+        file_extenstion,
+        tuple(os.path.abspath(name) for name in data_files),
+        namespace,
+        shuffle_options,
+    )
 
     if dataset_repeat or split_by_node:
         dataset = _shard_iterable(dataset, bool(dataset_repeat), seed, split_by_node)
@@ -2232,7 +2263,7 @@ def build_iterable_dataset(
         exact_stream_replay=exact_stream_replay,
         resume_input_contract=resume_input_contract,
         resume_input_deterministic=resume_input_deterministic,
-        _restartable_file_source=True,
+        _file_source_manifest=file_source_manifest,
     )
 
 
@@ -2330,8 +2361,10 @@ def build_interleave_dataset(
         for idx, source in enumerate(sources):
             dataset = build_mapping_dataset(source, namespace=namespace)
             ds = dataset._data
-            ds = ds.add_column("ds_idx", [idx] * len(ds))
-            ds = ds.add_column("source_name", [source_names[idx]] * len(ds))
+            for col, values in (("ds_idx", [idx] * len(ds)), ("source_name", [source_names[idx]] * len(ds))):
+                if col in ds.column_names:
+                    ds = ds.remove_columns(col)
+                ds = ds.add_column(col, values)
             datasets.append(ds)
         interleave_dataset = InterleavedMappingDataset(
             _interleave_multisource(datasets, weights, seed, source_names),
