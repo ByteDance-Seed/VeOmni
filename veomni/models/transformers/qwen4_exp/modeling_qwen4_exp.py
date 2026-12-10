@@ -430,9 +430,15 @@ def _torch_causal_conv1d_update(
     return out.to(hidden_states.dtype)
 
 
-causal_conv1d_update = use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")(
-    _torch_causal_conv1d_update
-)
+@use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")
+def causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: nn.Parameter,
+    bias: nn.Parameter | None = None,
+    activation: str | None = None,
+):
+    return _torch_causal_conv1d_update(hidden_states, conv_state, weight, bias=bias, activation=activation)
 
 
 @use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")
@@ -598,9 +604,29 @@ def _torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-torch_recurrent_gated_delta_rule = use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")(
-    _torch_recurrent_gated_delta_rule
-)
+@use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")
+def torch_recurrent_gated_delta_rule(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    initial_state,
+    output_final_state,
+    use_qk_l2norm_in_kernel=False,
+    **kwargs,
+):
+    return _torch_recurrent_gated_delta_rule(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        initial_state,
+        output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        **kwargs,
+    )
 
 
 # ======================================================================
