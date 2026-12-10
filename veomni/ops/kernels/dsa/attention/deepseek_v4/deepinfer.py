@@ -138,7 +138,12 @@ def wrapper(
         lse = torch.empty((b, s, h), dtype=torch.float32, device=q.device) if return_lse else out
         if b * s > 0:
             block_h = 16
-            block_k = 64
+            if d >= 512:
+                block_k = 32
+                num_stages = 1 if has_kv2 else 2
+            else:
+                block_k = 64
+                num_stages = 2
             grid = (b * s, triton.cdiv(h, block_h))
             with get_torch_device().device(q.device):
                 _triton_sparse_mqa_fwd_kernel[grid](
@@ -164,7 +169,7 @@ def wrapper(
                     HAS_KV2=has_kv2,
                     WRITE_LSE=return_lse,
                     num_warps=4,
-                    num_stages=2,
+                    num_stages=num_stages,
                 )
         return (out, lse) if return_lse else out
 

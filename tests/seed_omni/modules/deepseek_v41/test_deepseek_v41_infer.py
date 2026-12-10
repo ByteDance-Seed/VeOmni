@@ -1288,6 +1288,20 @@ class TestGenerateCallsForwardAndDeepInferOps:
             )
             torch.testing.assert_close(out_cd, out_ce, atol=2e-2, rtol=2e-2)
 
+            # Production head_dim=512 with HAS_KV2=True must fit within SM80/A100 shared memory.
+            q_512 = torch.randn(1, 2, 16, 512, device=device, dtype=torch.bfloat16)
+            ori_512 = torch.randn(1, 8, 512, device=device, dtype=torch.bfloat16)
+            cmp_512 = torch.randn(1, 8, 512, device=device, dtype=torch.bfloat16)
+            pos_512 = torch.arange(2, device=device).unsqueeze(0)
+            idxs_512 = torch.arange(16, device=device, dtype=torch.int32).view(1, 1, 16).expand(1, 2, 16).contiguous()
+            out_512_e = op_att_e(
+                q_512, ori_512, cmp_512, sink_16, pos_512, sliding_window=8, compress_ratio=4, topk_idxs=idxs_512
+            )
+            out_512_d = op_att_d(
+                q_512, ori_512, cmp_512, sink_16, pos_512, sliding_window=8, compress_ratio=4, topk_idxs=idxs_512
+            )
+            torch.testing.assert_close(out_512_d, out_512_e, atol=2e-2, rtol=2e-2)
+
         # 5. mhc/collapse: broadcast gate shape [1, 1, 4] for [2, 1, 4, 64]
         op_col_e = VeomniOp("mhc", "collapse", "eager")
         op_col_d = VeomniOp("mhc", "collapse", "deepinfer")
