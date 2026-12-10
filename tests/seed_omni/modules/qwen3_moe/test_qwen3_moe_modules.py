@@ -46,12 +46,12 @@ from veomni.arguments.omni_arguments_types import build_omni_module_runtime_args
 from veomni.models.checkpoint.convert import get_checkpoint_tensor_converter
 from veomni.models.checkpoint.weights import post_process_after_weight_loading
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.qwen3.text_encoder.chat_template import Qwen3ChatTemplate
 from veomni.models.seed_omni.modules.qwen3.text_encoder.configuration import Qwen3TextEncoderConfig
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 
 
 _QWEN3_MOE_TRAIN_CONFIG_DIR = "configs/seed_omni/Qwen/moe/train"

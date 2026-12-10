@@ -28,7 +28,21 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Literal, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -351,7 +365,7 @@ def _dispatch_buffer(
         module._buffers[name].copy_(buffer.to(device=orig_tensor.device, dtype=orig_tensor.dtype))
 
 
-def _get_communication_device(init_device: Literal["cpu", "cuda", "npu", "mlu"]) -> torch.device:
+def _get_communication_device(init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"]) -> torch.device:
     if init_device == "cpu":
         return torch.device(get_device_type())
     return torch.device(init_device)
@@ -410,6 +424,28 @@ def _convert_weight_key(key: str, model: "PreTrainedModel") -> str:
     return key
 
 
+def rename_checkpoint_keys(
+    keys: Mapping[str, int] | Iterable[str],
+    model: Optional["nn.Module"],
+) -> dict[str, int] | list[str]:
+    """Apply ``model._checkpoint_conversion_mapping`` to many keys at once.
+
+    Load and export must agree on key spelling. Load goes through
+    :func:`_convert_weight_key`; export builds an ``fqn_to_index_mapping`` that is
+    filtered against the live ``state_dict`` afterwards, so a stale source key is
+    silently dropped rather than reported. Routing both through the same mapping
+    keeps the two directions from drifting.
+
+    Accepts either a ``{key: shard_index}`` mapping or a plain key iterable and
+    returns the same shape.
+    """
+    if model is None:
+        return dict(keys) if isinstance(keys, Mapping) else list(keys)
+    if isinstance(keys, Mapping):
+        return {_convert_weight_key(key, model): index for key, index in keys.items()}
+    return [_convert_weight_key(key, model) for key in keys]
+
+
 def _param_larger_than(shape: Tuple[int, ...], dtype: torch.dtype, max_load_broadcast_size: float = 20.0) -> bool:
     """
     Check if a parameter is large enough to be sharded.
@@ -422,7 +458,7 @@ def _param_larger_than(shape: Tuple[int, ...], dtype: torch.dtype, max_load_broa
 def load_model_weights(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu", "mlu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     **kwargs,
 ) -> None:
@@ -711,7 +747,7 @@ def _read_persistent_extra_parallel_slice(
 def load_model_weights_ep_sharded(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     **kwargs,
 ) -> None:
@@ -1345,7 +1381,7 @@ def _stream_lora_adapter_ep_sharded(
 def rank0_load_and_broadcast_weights(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu", "mlu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     cpu_load_param_name: List[str] = None,
     max_load_broadcast_size: float = 20.0,  # in GB

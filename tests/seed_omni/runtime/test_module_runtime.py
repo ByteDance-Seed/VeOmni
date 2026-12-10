@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``ModuleRuntime`` is a ``VeOmniModelRuntime``.
+"""``OmniModuleRuntime`` is a ``VeOmniModelRuntime``.
 
 What is tested here is the seam, not the build: that the omni runtime reuses the
 base build sequence, and that the handful of places a *module* legitimately
@@ -32,9 +32,9 @@ from veomni.arguments import GradientCheckpointingConfig
 from veomni.distributed import parallel_state
 from veomni.distributed.parallel_state import ParallelState, use_parallel_state
 from veomni.models.model_runtime import VeOmniModelRuntime
-from veomni.models.seed_omni.accelerated.omni_module import omni_module_runtime
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni import omni_module_runtime
 from veomni.models.seed_omni.mixins.offline_encoding_mixin import OfflineEncodingMixin
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.utils import recompute_utils
 
 
@@ -58,11 +58,11 @@ def _fsdp(
     )
 
 
-def _unbuilt(model: nn.Module | None = None, **args_fields) -> ModuleRuntime:
-    """A ModuleRuntime with its fields set but no build run."""
+def _unbuilt(model: nn.Module | None = None, **args_fields) -> OmniModuleRuntime:
+    """A OmniModuleRuntime with its fields set but no build run."""
     args_fields.setdefault("accelerator", _fsdp("module"))
     args_fields.setdefault("basic_modules", [])
-    runtime = ModuleRuntime.__new__(ModuleRuntime)
+    runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
     runtime._global_accelerator = _fsdp("module")
     runtime.model = model
     runtime.model_name = "vision_encoder"
@@ -72,7 +72,7 @@ def _unbuilt(model: nn.Module | None = None, **args_fields) -> ModuleRuntime:
 
 
 def test_module_runtime_is_a_model_runtime():
-    assert issubclass(ModuleRuntime, VeOmniModelRuntime)
+    assert issubclass(OmniModuleRuntime, VeOmniModelRuntime)
 
 
 def test_omni_runtime_arguments_are_model_arguments():
@@ -97,7 +97,7 @@ def test_generic_module_extra_state_hooks_are_saved_and_loaded(monkeypatch):
 
     module = ModuleWithExtraState()
     runtime = _unbuilt(module)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     assert runtime.extra_state() == {"module_extra_state": {"value": 7}}
     runtime.load_extra_state({"module_extra_state": {"value": 9}})
     assert module.saved == {"value": 9}
@@ -106,7 +106,7 @@ def test_generic_module_extra_state_hooks_are_saved_and_loaded(monkeypatch):
 def test_missing_rng_load_hook_does_not_raise(monkeypatch):
     module = nn.Linear(2, 2)
     runtime = _unbuilt(module)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     runtime.load_extra_state({"module_rng_state": {"generator": "state"}})
 
 
@@ -137,7 +137,7 @@ def test_module_name_is_read_only_so_the_two_names_cannot_diverge():
     ],
 )
 def test_shared_build_steps_are_not_reimplemented(member):
-    assert member not in vars(ModuleRuntime), f"{member} should be inherited, not duplicated"
+    assert member not in vars(OmniModuleRuntime), f"{member} should be inherited, not duplicated"
 
 
 @pytest.mark.parametrize(
@@ -158,7 +158,7 @@ def test_shared_build_steps_are_not_reimplemented(member):
     ],
 )
 def test_module_specific_steps_are_overridden(method):
-    assert method in vars(ModuleRuntime), f"{method} must state how a module differs"
+    assert method in vars(OmniModuleRuntime), f"{method} must state how a module differs"
 
 
 def test_build_model_uses_the_config_the_omni_config_loaded(monkeypatch):
@@ -255,18 +255,18 @@ def test_a_cache_reading_module_is_frozen_and_never_wrapped_trained_or_saved(mon
         "_build_optimizer",
         "build_checkpoint",
     ):
-        monkeypatch.setattr(ModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
-    monkeypatch.setattr(ModuleRuntime, "_build_model_assets", lambda self: None)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+        monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
 
     def fake_build_model(self):
         self.model = nn.Linear(2, 2)
 
-    monkeypatch.setattr(ModuleRuntime, "_build_model", fake_build_model)
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", fake_build_model)
     monkeypatch.setattr("veomni.models.loader.get_model_class", lambda config: _CacheableModule)
     train = SimpleNamespace(training_task="offline_training", checkpoint=SimpleNamespace(load_path=None))
 
-    runtime = ModuleRuntime(
+    runtime = OmniModuleRuntime(
         SimpleNamespace(accelerator=_fsdp("module")),
         "vae",
         module_config=SimpleNamespace(),
@@ -282,13 +282,13 @@ def test_an_offline_embedding_run_loads_and_wraps_every_module_but_freezes_it(mo
     """It trains nothing, so the frozen module gets no optimizer and no checkpoint manager."""
     calls = []
     for step in ("setup", "_freeze_model_module", "_build_parallelized_model"):
-        monkeypatch.setattr(ModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
-    monkeypatch.setattr(ModuleRuntime, "_build_model_assets", lambda self: None)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
-    monkeypatch.setattr(ModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
+        monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
     train = SimpleNamespace(training_task="offline_embedding", checkpoint=SimpleNamespace(load_path=None))
 
-    runtime = ModuleRuntime(
+    runtime = OmniModuleRuntime(
         SimpleNamespace(accelerator=_fsdp("module")),
         "llm",
         module_config=SimpleNamespace(),
@@ -361,7 +361,7 @@ def test_a_trainable_module_does_get_a_checkpoint_manager(monkeypatch):
     """The frozen carve-out must be a carve-out, not the only path."""
     built = []
     monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.OmniModuleCheckpointManager",
+        "veomni.models.seed_omni.omni_module_runtime.OmniModuleCheckpointManager",
         lambda runtime: built.append(runtime) or "manager",
     )
 
@@ -396,7 +396,7 @@ def test_the_module_checkpoint_manager_nests_every_artifact_under_the_module(mon
     checkpoint = SimpleNamespace(manager="dcp", load_path=None, save_path="/run", model_assets_dir="/out/model_assets")
     runtime.train_args = SimpleNamespace(checkpoint=checkpoint)
     runtime.args.lora_config = None
-    monkeypatch.setattr(ModuleRuntime, "parallel_state", property(lambda self: "vision_ps"))
+    monkeypatch.setattr(OmniModuleRuntime, "parallel_state", property(lambda self: "vision_ps"))
 
     manager = OmniModuleCheckpointManager(runtime)
     state = TrainerState(global_step=3)
@@ -423,12 +423,12 @@ def test_the_constructor_stores_training_args_where_the_base_reads_them(monkeypa
         "_build_optimizer",
         "build_checkpoint",
     ):
-        monkeypatch.setattr(ModuleRuntime, step, lambda self, *a, **k: None)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+        monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, **k: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     train = SimpleNamespace(training_task="online_training", checkpoint=SimpleNamespace(load_path=None))
     args = SimpleNamespace(accelerator=_fsdp("module"))
 
-    runtime = ModuleRuntime(
+    runtime = OmniModuleRuntime(
         args, "vision_encoder", module_config=SimpleNamespace(), global_accelerator=_fsdp("module"), train_args=train
     )
 
@@ -450,11 +450,11 @@ def test_only_the_top_level_scope_decides_wrap_omni_model(monkeypatch, top_level
         "_build_optimizer",
         "build_checkpoint",
     ):
-        monkeypatch.setattr(ModuleRuntime, step, lambda self, *a, **k: None)
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+        monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, **k: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     args = SimpleNamespace(accelerator=_fsdp(overlay))
 
-    runtime = ModuleRuntime(
+    runtime = OmniModuleRuntime(
         args, "vision_encoder", module_config=SimpleNamespace(), global_accelerator=_fsdp(top_level)
     )
 
@@ -465,7 +465,7 @@ def test_a_module_under_the_omni_model_wrap_applies_async_activation_offload_fir
     """The patching must precede ``fully_shard``, which under ``fsdp_scope='model'`` the
     composed OmniModel runs later; the module's own parallelize step is the last chance."""
     applied = []
-    monkeypatch.setattr(ModuleRuntime, "_apply_async_activation_offload", lambda self: applied.append(self))
+    monkeypatch.setattr(OmniModuleRuntime, "_apply_async_activation_offload", lambda self: applied.append(self))
     runtime = _unbuilt(nn.Linear(2, 2))
     runtime._global_accelerator = _fsdp("model")
 
@@ -562,7 +562,7 @@ def test_the_enable_scopes_recompute_to_the_modules_parallel_state(monkeypatch):
 def test_the_enable_keeps_torchs_default_without_a_parallel_state(monkeypatch):
     """A module with no state of its own has nothing to fold in."""
     model = _CheckpointableLinear()
-    monkeypatch.setattr(ModuleRuntime, "_recompute_context", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_recompute_context", lambda self: None)
     accelerator = _recompute_accelerator(enable=True)
 
     _unbuilt(model, accelerator=accelerator)._apply_recompute_policy()
@@ -591,7 +591,7 @@ def test_a_module_that_resolves_to_eager_does_not_claim_compile_to_the_policy(mo
         return real_build(**kwargs)
 
     monkeypatch.setattr(recompute_utils, "build_policy", spy)
-    monkeypatch.setattr(ModuleRuntime, "_recompute_context", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_recompute_context", lambda self: None)
 
     _unbuilt(model, accelerator=accelerator)._apply_recompute_policy()
 
@@ -612,7 +612,7 @@ def test_a_module_that_resolves_to_compile_tells_the_policy_so(monkeypatch):
         return real_build(**kwargs)
 
     monkeypatch.setattr(recompute_utils, "build_policy", spy)
-    monkeypatch.setattr(ModuleRuntime, "_recompute_context", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_recompute_context", lambda self: None)
 
     _unbuilt(model, accelerator=accelerator)._apply_recompute_policy()
 
@@ -675,23 +675,22 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     """With ``lora_config`` set the loader maps base keys onto ``base_model.model.*``;
     an unwrapped model has no such names, so its base weights would never load."""
     calls = []
-
     def parallelize(runtime):
         fsdp = runtime.args.accelerator.fsdp_config
         assert fsdp.mixed_precision.enable is False
         assert fsdp.mxfp8_all_gather is False
         calls.append("_build_parallelized_model")
 
-    monkeypatch.setattr(ModuleRuntime, "_build_parallelized_model", parallelize)
+    monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", parallelize)
     for step in ("setup", "_build_model_assets", "_setup_lora"):
-        monkeypatch.setattr(ModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
-    monkeypatch.setattr(ModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
-    monkeypatch.setattr(ModuleRuntime, "_scoped", lambda self: nullcontext())
+        monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
     accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
     accelerator.fsdp_config.mxfp8_all_gather = True
 
-    ModuleRuntime(
+    OmniModuleRuntime(
         SimpleNamespace(accelerator=accelerator),
         "llm",
         module_config=SimpleNamespace(),
@@ -770,10 +769,10 @@ def test_an_eager_inference_module_forwards_without_a_parallel_state(monkeypatch
     """An eager-inference module never runs ``setup``, so it has no state to
     enter; its scope is a no-op rather than a registry lookup that would fail."""
     model = _RecordAmbientState()
-    monkeypatch.setattr(ModuleRuntime, "_init_eager_inference", lambda self: setattr(self, "model", model))
+    monkeypatch.setattr(OmniModuleRuntime, "_init_eager_inference", lambda self: setattr(self, "model", model))
     args = SimpleNamespace(accelerator=SimpleNamespace(fsdp_config=SimpleNamespace(fsdp_mode="eager")))
 
-    runtime = ModuleRuntime(
+    runtime = OmniModuleRuntime(
         args, "vision_encoder", module_config=SimpleNamespace(), global_accelerator=_fsdp("module"), for_inference=True
     )
 
@@ -783,7 +782,7 @@ def test_an_eager_inference_module_forwards_without_a_parallel_state(monkeypatch
 
 
 def test_a_frozen_module_has_no_async_save_to_drain():
-    runtime = ModuleRuntime.__new__(ModuleRuntime)
+    runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
     runtime.checkpoint = None
 
     runtime.wait_for_pending_save()
@@ -820,7 +819,7 @@ def _compile_accelerator(*, enable=True, dynamic=False, fsdp_mode="fsdp2", mode=
 )
 def test_module_compile_config_reads_the_accelerator(run_enable, dynamic, fsdp_mode, expected):
     """The module's config comes from its resolved accelerator, nothing else."""
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import module_compile_config
+    from veomni.models.seed_omni.omni_module_runtime import module_compile_config
 
     config = module_compile_config(_compile_accelerator(enable=run_enable, dynamic=dynamic, fsdp_mode=fsdp_mode))
 
@@ -829,7 +828,7 @@ def test_module_compile_config_reads_the_accelerator(run_enable, dynamic, fsdp_m
 
 def test_a_module_under_ddp_stays_eager_rather_than_failing_its_wrap():
     """The shipped Janus launcher puts ``janus_siglip`` on DDP."""
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import module_compile_config
+    from veomni.models.seed_omni.omni_module_runtime import module_compile_config
 
     config = module_compile_config(_compile_accelerator(enable=True, dynamic=True, fsdp_mode="ddp"))
     assert config.enable is False
@@ -842,7 +841,7 @@ def test_the_launcher_gate_applies_only_when_the_composed_model_owns_the_wrap():
     launcher's `fsdp_mode` is irrelevant. Under `fsdp_scope='model'` the composed
     `OmniModel` wraps and validates the top-level accelerator, so it decides.
     """
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import module_compile_config
+    from veomni.models.seed_omni.omni_module_runtime import module_compile_config
 
     module_acc = _compile_accelerator(enable=True)
     ddp_launcher = SimpleNamespace(fsdp_config=SimpleNamespace(fsdp_scope="module", fsdp_mode="ddp"))
@@ -892,3 +891,49 @@ def test_a_composed_wrap_module_leaves_the_wrap_to_the_composed_model(monkeypatc
     runtime._build_parallelized_model()
 
     assert calls == ["offload"], calls
+
+
+def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(monkeypatch):
+    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_accelerator`` disables mixed precision."""
+    observed: dict = {}
+
+    def fake_build_model(self):
+        observed["mesh_acc"] = self.mesh_accelerator
+        observed["mixed_precision_enable"] = self.mesh_accelerator.fsdp_config.mixed_precision.enable
+        self.model = nn.Linear(2, 2)
+
+    monkeypatch.setattr(OmniModuleRuntime, "setup", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", fake_build_model)
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model_assets", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_setup_lora", lambda self: None)
+    monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", lambda self: None)
+
+    module_acc = SimpleNamespace(
+        fsdp_config=SimpleNamespace(
+            fsdp_scope="module",
+            fsdp_mode="fsdp2",
+            mixed_precision=SimpleNamespace(enable=True),
+        )
+    )
+    global_acc = SimpleNamespace(
+        fsdp_config=SimpleNamespace(
+            fsdp_scope="model",
+            fsdp_mode="fsdp2",
+            mixed_precision=SimpleNamespace(enable=True),
+        )
+    )
+    args = SimpleNamespace(accelerator=module_acc)
+
+    OmniModuleRuntime(
+        args,
+        module_name="llm",
+        module_config=SimpleNamespace(),
+        global_accelerator=global_acc,
+        for_inference=True,
+    )
+
+    assert observed["mesh_acc"] is global_acc
+    assert observed["mixed_precision_enable"] is False
+    assert module_acc.fsdp_config.mixed_precision.enable is False
+    assert global_acc.fsdp_config.mixed_precision.enable is False

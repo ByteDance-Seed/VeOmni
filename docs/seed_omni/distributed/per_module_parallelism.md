@@ -106,7 +106,7 @@ module is wrapped and saved:
 
 ## 3. How the runtime keeps modules apart
 
-**One `ParallelState` per module.** `ModuleRuntime.setup()` calls
+**One `ParallelState` per module.** `OmniModuleRuntime.setup()` calls
 `init_parallel_state_from_config(mesh_accelerator, module_name)`, which builds
 the module's device mesh and process groups and registers them under the module
 name. States are cached by topology, so modules whose resolved accelerator
