@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from veomni.distributed.parallel_state import get_parallel_state
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.utils import logging
 
 from ....mixins.base_mixin import BaseMixin
@@ -146,6 +146,13 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         )
         self.post_init()
 
+    def _init_weights(self, module: nn.Module) -> None:
+        """Rebuild ``MotRope.inv_freq`` after HF replaces the non-persistent buffer."""
+        if isinstance(module, MotRope):
+            module._rebuild_inv_freq()
+            return
+        super()._init_weights(module)
+
     def freeze_model(self) -> None:
         """Called by the module runtime before the parallel wrap."""
         train_joint = self.config.train_joint_reasoner
@@ -179,6 +186,16 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         normalized output; the reasoner's is never decoded.
         """
         del kwargs
+        if is_parallel_state_initialized() and get_parallel_state().sp_size > 1:
+            raise NotImplementedError(
+                "Cosmos3 joint attention does not support sequence parallelism; set ulysses_size: 1 and cp_size: 1."
+            )
+        if not self.training:
+            # Inference may have embedded the prompt on another module's device.
+            device = self.norm_moe_gen.weight.device
+            dtype = self.norm_moe_gen.weight.dtype
+            hidden_und = hidden_und.to(device=device, dtype=dtype)
+            hidden_gen = hidden_gen.to(device=device, dtype=dtype)
         device = hidden_gen.device
         fps = list(fps) if fps is not None else [None] * len(und_lengths)
         und_rope = self.rotary_emb(build_segmented_text_position_ids(und_lengths, device=device))

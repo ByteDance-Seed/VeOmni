@@ -97,6 +97,27 @@ def test_dpo_main_collator_sp_disabled(monkeypatch):
     assert batch["position_ids"].eq(0).sum().item() == 2 * batch["ds_idx"].numel()
 
 
+@pytest.mark.parametrize("pad_to_length", [0, 8])
+def test_dpo_forward_excludes_fixed_length_tail_padding(pad_to_length):
+    from veomni.data.data_collator import MainCollator, PostCollator
+    from veomni.trainer.text_dpo_trainer import TextDPOTrainer
+
+    class FixedLogProbModel(torch.nn.Module):
+        def forward(self, input_ids, **kwargs):
+            log_probs = -torch.arange(1, input_ids.numel() + 1, dtype=torch.float32).view_as(input_ids)
+            return types.SimpleNamespace(fused_linear_aux=types.SimpleNamespace(log_probs=log_probs))
+
+    trainer = TextDPOTrainer.__new__(TextDPOTrainer)
+    trainer.base = types.SimpleNamespace(args=types.SimpleNamespace(dpo_config=None))
+    trainer.post_forward = PostCollator()
+    batch = MainCollator(pad_to_length=pad_to_length)([_make_flat_dpo_sample([1, 2, 3], [4, 5])])
+
+    chosen, rejected = trainer.concatenated_forward(FixedLogProbModel(), batch)
+
+    torch.testing.assert_close(chosen, torch.tensor([-3.0]))
+    torch.testing.assert_close(rejected, torch.tensor([-4.0]))
+
+
 def test_dpo_main_collator_sp_enabled(monkeypatch):
     """MainCollator packs and SP-slices flat DPO samples."""
     import veomni.data.data_collator as m
