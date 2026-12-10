@@ -359,39 +359,44 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
                 return name
             return selection
 
+        all_layers = list(range(self.num_hidden_layers))
         sparse_layers = [
             layer_idx
             for layer_idx, layer_type in enumerate(self.layer_types or ())
             if layer_type == "compressed_sparse_attention"
         ]
         if not sparse_layers:
-            sparse_layers = list(range(self.num_hidden_layers))
-        site_pairs = (
+            sparse_layers = all_layers
+
+        indexer_sites = [f"layers.{layer_idx}.indexer" for layer_idx in sparse_layers] or [None]
+        attention_sites = [f"layers.{layer_idx}.attn" for layer_idx in all_layers] or [None]
+
+        for site in indexer_sites:
+            value = _resolve_impl(indexer_selection, site)
+            if value not in ("tilelang", "triton"):
+                raise ValueError(
+                    f"dsa_indexer_loss requires dsa_indexer_implementation='tilelang' or 'triton', got {value!r}: "
+                    "the eager indexer discards the per-slot scores the KL trains against. "
+                    "Set it under model.ops_implementation, or switch the objective off with "
+                    "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
+                )
+        for site in attention_sites:
+            value = _resolve_impl(attention_selection, site)
+            if value not in ("tilelang", "triton"):
+                raise ValueError(
+                    f"dsa_indexer_loss requires dsa_attention_implementation='tilelang' or 'triton', got {value!r}: "
+                    "the teacher distribution requires the full base-2 log-sum-exp returned by the fused attention. "
+                    "Set it under model.ops_implementation, or switch the objective off with "
+                    "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
+                )
+        pair_sites = (
             [(f"layers.{layer_idx}.indexer", f"layers.{layer_idx}.attn") for layer_idx in sparse_layers]
             if sparse_layers
             else [(None, None)]
         )
-        for indexer_site, attn_site in site_pairs:
+        for indexer_site, attn_site in pair_sites:
             indexer_implementation = _resolve_impl(indexer_selection, indexer_site)
             attention_implementation = _resolve_impl(attention_selection, attn_site)
-            for field_name, value, reason in (
-                (
-                    "dsa_indexer_implementation",
-                    indexer_implementation,
-                    "the eager indexer discards the per-slot scores the KL trains against",
-                ),
-                (
-                    "dsa_attention_implementation",
-                    attention_implementation,
-                    "the teacher distribution requires the full base-2 log-sum-exp returned by the fused attention",
-                ),
-            ):
-                if value not in ("tilelang", "triton"):
-                    raise ValueError(
-                        f"dsa_indexer_loss requires {field_name}='tilelang' or 'triton', got {value!r}: {reason}. "
-                        "Set it under model.ops_implementation, or switch the objective off with "
-                        "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
-                    )
             if indexer_implementation != attention_implementation:
                 raise ValueError(
                     "dsa_indexer_loss requires a matched DSA backend pair: "

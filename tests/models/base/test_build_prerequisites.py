@@ -409,6 +409,23 @@ def test_indexer_objective_validates_ops_selection_and_per_site_overrides(monkey
         )
     assert loader.calls == 0
 
+    # Non-CSA layers (e.g. sliding_attention at layer 0) must also reject eager attention.
+    toy_cfg = auto.build_config(str(_TOY_CONFIG_DIR / "deepseek_v4_toy"))
+    csa_pattern = "|".join(
+        str(idx) for idx, lt in enumerate(toy_cfg.layer_types) if lt == "compressed_sparse_attention"
+    )
+    with pytest.raises(ValueError, match="dsa_indexer_loss requires dsa_attention_implementation"):
+        _build_with_indexer_objective(
+            monkeypatch,
+            "deepseek_v4_toy",
+            loader,
+            implementation=OpsSelection(name="tilelang"),
+            attention_implementation=OpsSelection(
+                name="eager", overrides=[SiteOverride(site=rf"layers\.({csa_pattern})\.attn", name="tilelang")]
+            ),
+        )
+    assert loader.calls == 0
+
 
 def test_ascend_cp_platform_support_accepts_and_validates_dsa_ops_selection(monkeypatch: pytest.MonkeyPatch):
     import veomni.distributed.context_parallel.support as cp_support
@@ -416,6 +433,15 @@ def test_ascend_cp_platform_support_accepts_and_validates_dsa_ops_selection(monk
     from veomni.ops.registry import OpsSelection, SiteOverride
 
     monkeypatch.setattr(cp_support, "IS_NPU_AVAILABLE", True)
+
+    default_cfg = SimpleNamespace(
+        model_type="deepseek_v4",
+        ops_config=OpsImplementationConfig(
+            dsa_indexer_implementation=OpsSelection(),
+            dsa_attention_implementation=OpsSelection(),
+        ),
+    )
+    cp_support.check_cp_platform_support(default_cfg)
 
     valid_cfg = SimpleNamespace(
         model_type="deepseek_v4",

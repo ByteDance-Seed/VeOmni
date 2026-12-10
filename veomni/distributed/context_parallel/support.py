@@ -56,11 +56,17 @@ def check_cp_platform_support(config: object) -> None:
             "Context parallelism on Ascend/NPU requires DeepSeek-V4 DSA operator selections, but ops_config is missing."
         )
 
-    from veomni.ops.registry import OpsSelection
+    from veomni.ops.registry import OpsSelection, resolve_op
 
+    _field_ops = {
+        "dsa_indexer_implementation": ("dsa_indexer", "deepseek_v4"),
+        "dsa_attention_implementation": ("dsa_attention", "deepseek_v4"),
+    }
     for field, implementations in _NPU_CP_DSA_IMPLEMENTATIONS.items():
         selection = getattr(ops_config, field)
-        candidates = selection.all_impls() if isinstance(selection, OpsSelection) else [selection]
+        raw_candidates = selection.all_impls() if isinstance(selection, OpsSelection) else [selection]
+        op_name, variant = _field_ops[field]
+        candidates = [resolve_op(op_name, variant, None).impl if impl is None else impl for impl in raw_candidates]
         if any(impl not in implementations for impl in candidates):
             allowed = " or ".join(sorted(implementations))
             raise NotImplementedError(
