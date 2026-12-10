@@ -23,15 +23,17 @@ Trust these files in priority order before editing SeedOmni.
 ## Live Examples
 
 - `veomni/models/seed_omni/modules/fake_model/` and `configs/seed_omni/fake_model/` — minimal multi-module stand-in.
-- `veomni/models/seed_omni/modules/<family>/` and `configs/seed_omni/<Family>/<variant>/` — full families (Janus, Qwen3, Qwen3-VL, Qwen3-Omni, BAGEL, Cosmos3).
+- `veomni/models/seed_omni/modules/<family>/` and `configs/seed_omni/<Family>/<variant>/` — full families (Janus, Qwen3, Qwen3-VL, Qwen3-Omni, BAGEL, Cosmos3, DeepSeek-V4.1). Use `deepseek_v41` as the live reference for multi-module LLM + n-gram/PLE + standalone MTP + multi-loss `count_loss_tokens`.
 
-## Docs
+## Docs & Contracts
 
 - `docs/seed_omni/design/architecture.md` — module split, carrier, graphs, file map.
 - `docs/seed_omni/distributed/per_module_parallelism.md` — per-module FSDP2/DDP/eager/`emb`/`ep`, clipping.
 - `docs/seed_omni/distributed/sequence_parallel.md` — unified `dp_size`, Ulysses/CP invariants.
+- `docs/seed_omni/mixins/loss_tokens.md` — `_loss_tokens` and multi-loss `count_loss_tokens` contract.
 - `docs/seed_omni/design/media.md` — video/audio reading and saving.
 - `docs/seed_omni/usage/` — `data_format.md`, `training_and_inference.md`, `adding_a_model.md`, `hf_layout.md`.
+- `veomni/models/CONTRACT.md`, `veomni/ops/CONTRACT.md`, `veomni/distributed/CONTRACT.md` — framework-wide model, op, and parallelism contracts.
 
 ## Skill Resources
 

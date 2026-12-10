@@ -9,17 +9,41 @@ pytest tests/seed_omni/<target_test>.py -q
 pytest tests/seed_omni -q
 ```
 
+### Canonical Test File Layout
+
+Organize every model family under `tests/seed_omni/modules/<family>/` using the
+standard 3-file layout (matching `janus`, `qwen3_moe`, `qwen3vl`, `qwen3omni`,
+and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
+
+| File | Scope |
+|---|---|
+| `test_<family>_modules.py` | Unit & behavioral parity for all submodules: `pre_forward`/`forward`/`post_forward` (with multisource `**kwargs`), `generate()` → `forward()` spy assertions, packed multi-sample isolation, multi-loss + zero-supervised fallback, streaming rollback & `max_new_tokens`, CPU `grid_thw` / host metadata checks |
+| `test_<family>_hf_layout.py` | `route()` bijectivity & unknown-key rejection, `validate_module_state()`, real-module load with `assign=True`, independent-fixture `save_hf_source_checkpoint` round-trip (with `padded_rows > logical_rows` for row-padded tables) |
+| `test_<family>_accel_align.py` | Shipped launcher/graph YAML parsing + real `GenerationGraph` FSM execution, `OmniModuleRuntime` freeze/parallel hook tests, `sp_size=2` vs `sp_size=1` numerical parity (training with media items, and `generate()` for SP-capable inference modules) |
+| `test_<family>_chat_template.py` | *(Optional)* Dedicated token-ID & supervision-label parity tests against upstream Jinja using the real `tokenizer.json` when chat template logic is substantial |
+
 ### Test Authoring Rules
 
 - **Falsifiable assertions**: assert gradients on live `named_parameters()`,
   never on `state_dict()` (tensors in `state_dict()` are detached and have
   `.grad is None`). Test behavior (forward/backward/load), not source strings
   via `inspect.getsource`.
+- **No tautological fixtures**: in `test_<family>_hf_layout.py`, construct
+  unpadded source checkpoints independently of the export helper under test,
+  and configure divisibility padding so `padded_rows > logical_rows` actually
+  exercises row cropping.
 - **Accelerator scheduling (`launch_plan`)**: declare per-class or per-test
   `LaunchSpec` when a file mixes CPU and GPU/NPU tests — a file-wide CPU
   `LaunchSpec` hides `CUDA_VISIBLE_DEVICES` and skips accelerator tests in CI.
   Note that `tests/seed_omni` is collected wholesale by GPU/NPU CI manifests.
 - **Exercise the real branch**:
+  - Pin `generate()` → `forward()` delegation on every compute module with a
+    monkeypatched spy counter.
+  - Test shipped `infer/graph_infer*.yaml` FSMs directly through
+    `GenerationGraph` / `OmniModel.generate()` (including fixed `max_new_tokens`
+    parity between AR and speculative decode graphs when both exist).
+  - Verify independent per-module freezing (and custom frozen storage dtypes)
+    through `OmniModuleRuntime`, not only via standalone method calls.
   - SP parity tests (`sp_size=2` vs `sp_size=1`) must include media items and
     verify the shard branch actually executed (e.g. `_sp_own_len` or
     `slice_input_tensor` call count).
@@ -28,7 +52,8 @@ pytest tests/seed_omni -q
   - Chat template tests must verify token IDs and supervision labels with the
     real `tokenizer.json`, including multi-turn EOS and generation prompts.
   - Decode/CE tests must run every selectable backend (`eager`, `chunk_loss`,
-    `liger_kernel`) on realistic `[1, T, H]` shapes with head bias if present.
+    `liger_kernel`) on realistic `[1, T, H]` shapes with head bias if present,
+    plus an all-ignored zero-supervised microbatch case.
 
 ## 2. Config, Runtime & End-to-End Checks
 
@@ -62,6 +87,6 @@ python3 scripts/ci/docs/check_doc_task_paths.py
 python3 scripts/ci/docs/check_agent_doc_paths.py
 ```
 
-- Run `/veomni-review` before opening or substantially updating a PR.
+- Run `/veomni-pr` before opening or substantially updating a PR.
 - Be explicit in the PR summary about anything not executed locally (e.g.
   full upstream-vs-split weight comparison requiring an unavailable checkpoint).

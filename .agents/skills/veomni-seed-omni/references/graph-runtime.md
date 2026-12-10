@@ -39,21 +39,28 @@ Flat edge list at the top level:
 
 - Endpoints are `module[.method]` strings (bare module names use the default method).
 - Active nodes are derived from edge endpoints; every sink needs `to: end`.
-- Topological sort determines execution order; data flows through the shared carrier.
+- Topological sort determines execution order; `conversation_list` carries
+  per-item payloads while auxiliary inter-module tensors flow as explicit
+  `batch` dict keys (`post_forward` → `batch.update(outputs)` → `pre_forward`),
+  cleared to `None` once consumed.
 
 ## Generation Graph
 
 FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- Transitions match `module_signal` strings emitted by modules, with `default` last.
+- Transitions match `module_signal` strings emitted by modules, and **every
+  non-terminal state must end with a `{ condition: { type: default }, next_state: ... }`
+  transition** (including self-looping decode states such as `text_ar` or
+  `spec_decode`).
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same
-  endpoint as a separate state.
+  endpoint as a separate state (or use distinct endpoint methods on the module).
 - **Body order is execution order**: list producer/prep nodes before the
   backbone or consumer that reads their outputs. Assert state node order in
-  tests over `iter_nodes`.
+  tests over `iter_nodes`, and pass FSM step state through explicit `ctx` keys
+  returned by and accepted as kwargs on each endpoint (`ctx.update(out)`).
 - Do not ship FSM scenarios that no available checkpoint or workflow can execute.
 
 One file declares one scenario; `model.model_config.infer_graph` maps scenario
