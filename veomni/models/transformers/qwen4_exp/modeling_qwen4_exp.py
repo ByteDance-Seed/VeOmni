@@ -2347,8 +2347,34 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             )
         cache_active = bool(use_cache or past_key_values is not None)
         cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
+        has_qsa_layers = any(
+            layer_type != "linear_attention" for layer_type in getattr(self.config, "layer_types", ())
+        )
+        multi_segment_packed = (packed_seq_lens is not None and len(packed_seq_lens) > 1) or (
+            cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2
+        )
+        if cache_active and has_qsa_layers and multi_segment_packed:
+            raise NotImplementedError(
+                "Qwen4-Exp compact QSA does not support packed multi-segment inputs with a KV/indexer cache."
+            )
         if cache_active and self.config.ple_layer_ids and cu_seq_lens_q is not None and not cached_single_segment:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
+        if past_key_values is not None:
+            ple_sources = getattr(past_key_values, "_qwen4_ple_sources", None)
+            if ple_sources:
+                for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+                    if decoder_layer.ple is None:
+                        continue
+                    layer_ple_embeddings = (
+                        ple_embeddings_by_layer.get(layer_idx) if ple_embeddings_by_layer is not None else None
+                    )
+                    source_mode = "external" if layer_ple_embeddings is not None else "internal"
+                    prev_mode = ple_sources.get(layer_idx)
+                    if prev_mode is not None and prev_mode != source_mode:
+                        raise ValueError(
+                            f"Qwen4-Exp PLE layer {layer_idx} cannot switch between {prev_mode!r} and {source_mode!r} "
+                            "PLE sources on the same cache without stale n-gram history."
+                        )
         # --- Patch.5 ---
         # CODEPATH: @ArthurZucker fix flagging for no reason here
         external_ple_complete = ple_embeddings_by_layer is not None and all(

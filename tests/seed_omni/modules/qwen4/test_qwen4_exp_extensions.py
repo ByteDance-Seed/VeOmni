@@ -176,6 +176,43 @@ def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_g
         assert torch.allclose(torch.cat([prefill_b2, dec1_b2, dec2_b2], dim=1), full_b2, atol=1e-4, rtol=1e-4)
 
     # 2. Packed multi-segment cached QSA request raises NotImplementedError before mutating cache.
+    def _clone_state(obj: object) -> object:
+        if isinstance(obj, torch.Tensor):
+            return obj.clone()
+        if isinstance(obj, list):
+            return [_clone_state(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(_clone_state(x) for x in obj)
+        if isinstance(obj, dict):
+            return {k: _clone_state(v) for k, v in obj.items()}
+        return obj
+
+    def _assert_state_equal(before: object, after: object, path: str = "cache") -> None:
+        assert type(before) is type(after), f"{path}: type changed {type(before)} -> {type(after)}"
+        if isinstance(before, torch.Tensor):
+            assert torch.equal(before, after), f"{path}: tensor mutated"
+        elif isinstance(before, (list, tuple)):
+            assert len(before) == len(after), f"{path}: length changed {len(before)} -> {len(after)}"
+            for i, (b, a) in enumerate(zip(before, after)):
+                _assert_state_equal(b, a, f"{path}[{i}]")
+        elif isinstance(before, dict):
+            assert set(before.keys()) == set(after.keys()), f"{path}: keys changed"
+            for k in before:
+                _assert_state_equal(before[k], after[k], f"{path}.{k}")
+        else:
+            assert before == after, f"{path}: value changed {before!r} -> {after!r}"
+
+    def _snapshot_cache(cache: DynamicCache) -> dict[str, object]:
+        return {
+            "seq_length": cache.get_seq_length(),
+            "position_ids": _clone_state(getattr(cache, "position_ids", None)),
+            "ple_sources": _clone_state(getattr(cache, "_qwen4_ple_sources", {})),
+            "layers": [_clone_state(vars(layer)) for layer in cache.layers],
+        }
+
+    def _assert_cache_unchanged(before: dict[str, object], after: dict[str, object]) -> None:
+        _assert_state_equal(before, after)
+
     qsa_layer = next(layer.self_attn for layer in model.layers if hasattr(layer, "self_attn"))
     packed_cache = DynamicCache(config=cfg)
     h = torch.randn(1, 4, cfg.hidden_size)
@@ -190,7 +227,39 @@ def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_g
             packed_seq_lens=[2, 2],
         )
 
-    # 3. Switching between external and internal PLE sources on the same cache is rejected.
+    # Model-level rejection: packed multi-segment request on a reused cache leaves cache completely intact.
+    with torch.no_grad():
+        reused_cache = DynamicCache(config=cfg)
+        prefill_1 = model(
+            input_ids=input_ids_b2[:1, :6], past_key_values=reused_cache, use_cache=True
+        ).last_hidden_state
+        before_packed = _snapshot_cache(reused_cache)
+        with pytest.raises(NotImplementedError, match="packed multi-segment"):
+            model(
+                input_ids=input_ids_b2[:1, 6:8],
+                past_key_values=reused_cache,
+                use_cache=True,
+                packed_seq_lens=[1, 1],
+            )
+        _assert_cache_unchanged(before_packed, _snapshot_cache(reused_cache))
+        with pytest.raises(NotImplementedError, match="packed multi-segment"):
+            model(
+                input_ids=input_ids_b2[:1, 6:8],
+                past_key_values=reused_cache,
+                use_cache=True,
+                cu_seq_lens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+            )
+        _assert_cache_unchanged(before_packed, _snapshot_cache(reused_cache))
+        # Valid decode after rejected requests still matches full uncached output.
+        dec_after_reject = model(
+            input_ids=input_ids_b2[:1, 6:7],
+            past_key_values=reused_cache,
+            use_cache=True,
+        ).last_hidden_state
+        assert torch.allclose(prefill_1, full_b2[:1, :6], atol=1e-4, rtol=1e-4)
+        assert torch.allclose(dec_after_reject, full_b2[:1, 6:7], atol=1e-4, rtol=1e-4)
+
+    # 3. Switching between external and internal PLE sources on the same cache is rejected before any cache mutation.
     ple_layer = model.layers[1].ple
     ple_cache = DynamicCache(config=cfg)
     ext = torch.zeros(1, 4, cfg.ple_embed_dim)
@@ -199,6 +268,53 @@ def test_cached_qsa_batched_packed_rejection_ple_source_guard_and_empty_lookup_g
         ple_layer(ple_h, input_ids=None, past_key_values=ple_cache, ple_embeddings=ext)
     with pytest.raises(ValueError, match="cannot switch between 'external' and 'internal'"):
         ple_layer(ple_h, input_ids=input_ids_b2[:1, :4], past_key_values=ple_cache, ple_embeddings=None)
+
+    # Model-level rejection across multiple PLE layers (layers 1 and 2, with earlier layer 0 and QSA layer 3).
+    cfg_two_ple = _tiny_qwen4_text_config()
+    cfg_two_ple.ple_layer_ids = [2, 3]
+    model_two_ple = _init_deterministic_model(cfg_two_ple)
+    with torch.no_grad():
+        ids_1 = input_ids_b2[:1, :8]
+        full_two_ple = model_two_ple(input_ids=ids_1, use_cache=False).last_hidden_state
+        ext_ple_all = {
+            idx: model_two_ple.layers[idx].ple.ple_embedding(ids_1, None, output_dtype=full_two_ple.dtype)
+            for idx in (1, 2)
+        }
+        embeds_all = model_two_ple.embed_tokens(ids_1)
+        model_ple_cache = DynamicCache(config=cfg_two_ple)
+        model_two_ple(
+            inputs_embeds=embeds_all[:, :6],
+            ple_embeddings_by_layer={idx: val[:, :6] for idx, val in ext_ple_all.items()},
+            past_key_values=model_ple_cache,
+            use_cache=True,
+        )
+        before_switch = _snapshot_cache(model_ple_cache)
+        # Switching all PLE layers from external -> internal is rejected before any cache mutation.
+        with pytest.raises(ValueError, match="cannot switch between 'external' and 'internal'"):
+            model_two_ple(
+                input_ids=ids_1[:, 6:7],
+                past_key_values=model_ple_cache,
+                use_cache=True,
+            )
+        _assert_cache_unchanged(before_switch, _snapshot_cache(model_ple_cache))
+        # Switching only a later PLE layer (layer 2) also leaves earlier layers' cache state untouched.
+        with pytest.raises(ValueError, match="PLE layer 2 cannot switch between 'external' and 'internal'"):
+            model_two_ple(
+                inputs_embeds=embeds_all[:, 6:7],
+                ple_input_ids=ids_1[:, 6:7],
+                ple_embeddings_by_layer={1: ext_ple_all[1][:, 6:7]},
+                past_key_values=model_ple_cache,
+                use_cache=True,
+            )
+        _assert_cache_unchanged(before_switch, _snapshot_cache(model_ple_cache))
+        # Retry with valid external PLE embeddings succeeds with exact parity.
+        valid_step = model_two_ple(
+            inputs_embeds=embeds_all[:, 6:7],
+            ple_embeddings_by_layer={idx: val[:, 6:7] for idx, val in ext_ple_all.items()},
+            past_key_values=model_ple_cache,
+            use_cache=True,
+        ).last_hidden_state
+        assert torch.allclose(valid_step, full_two_ple[:, 6:7], atol=1e-4, rtol=1e-4)
 
     # 4. Empty local lookup on a trainable PLE table retains a zero-valued autograd edge.
     ngram_mod = ple_layer.ple_embedding
