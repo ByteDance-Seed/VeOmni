@@ -240,7 +240,7 @@ include the exact two-rank gradient comparison. The NPU run verified commit
 `593d28f` in an isolated snapshot on Computing-Lab container `80.5.27.194`,
 using driver 26.2.rc1.b081 and the shared CANN 9.2.0 B020 runtime. These
 environments used PyTorch 2.10.0 and Transformers 5.16.1 (the pin has since moved
-to 5.24.1; these runs were not repeated). The pinned-source
+to 5.27.0; these runs were not repeated). The pinned-source
 comparison and full 8.33B NPU test were not enabled in this review-fix run.
 
 An additional NPU probe materialized meta parameters directly onto the NPU for

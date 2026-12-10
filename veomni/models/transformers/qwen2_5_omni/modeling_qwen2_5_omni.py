@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen2_5_omni.modeling_qwen2_5_omni
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import copy
 import math

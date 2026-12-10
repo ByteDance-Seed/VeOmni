@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm_moe_dsa.modeling_glm_moe_dsa
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 from collections.abc import Callable
@@ -198,7 +198,9 @@ class GlmMoeDsaIndexer(nn.Module):
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
         if past_key_values is not None:
-            k = past_key_values.update_indexer(k, self.layer_idx)
+            kv_len = past_key_values.get_seq_length(self.layer_idx)
+            compression_mask = torch.arange(kv_len + 1, device=k.device).expand(batch_size, -1)
+            k = past_key_values.update_compressed_states(k, self.layer_idx, compression_mask, seq_len)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
         kv_len = k.shape[1]
@@ -779,11 +781,20 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
+            # When packed varlen metadata (``cu_seq_lens_q``) is supplied alongside a 2D
+            # all-ones mask, drop the 2D mask so ``create_causal_mask`` detects packed
+            # sequence boundaries from ``position_ids`` (matching HF 5.27.0's
+            # ``create_compression_mask(..., cu_seq_lens_q=...)``).
+            mask_for_causal = (
+                None
+                if kwargs.get("cu_seq_lens_q") is not None and attention_mask is not None and attention_mask.ndim == 2
+                else attention_mask
+            )
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "attention_mask": mask_for_causal,
+                "cache": past_key_values,
                 "position_ids": position_ids,
             }
             causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
