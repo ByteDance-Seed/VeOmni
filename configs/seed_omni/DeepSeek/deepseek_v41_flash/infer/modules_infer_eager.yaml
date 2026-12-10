@@ -20,8 +20,7 @@
 deepseek_v41_vision:
   model_path: deepseek_v41_vision
   ops_implementation:
-    # The ViT falls back to an SDPA varlen path when FA2 is missing, which is
-    # what an aarch64 host (GB200) gets -- there are no FA2 wheels for it.
+    # Override to `sdpa` on hosts without flash-attn wheels (e.g. aarch64/GB200).
     attn_implementation: flash_attention_2
   accelerator:
     fsdp_config:

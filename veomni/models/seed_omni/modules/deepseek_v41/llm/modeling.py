@@ -132,14 +132,12 @@ class DeepseekV4RMSNorm(_generated.DeepseekV4RMSNorm):
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.veomni_rms_norm.impl == "deepinfer":
-            return self.veomni_rms_norm(
-                hidden_states,
-                self.weight,
-                eps=self.variance_epsilon,
-                fuse_fp8_quant=self.fuse_fp8_quant,
-            )
-        return super().forward(hidden_states)
+        return self.veomni_rms_norm(
+            hidden_states,
+            self.weight,
+            eps=self.variance_epsilon,
+            fuse_fp8_quant=self.fuse_fp8_quant,
+        )
 
 
 class DeepseekV4UnweightedRMSNorm(_generated.DeepseekV4UnweightedRMSNorm):
@@ -281,9 +279,7 @@ def _raise_prequantized_forward_error(module_name: str, op_name: str, op_impl: s
 
 
 def dispatch_linear(op: VeomniOp, linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Dispatch a projection through ``op``, failing fast on pre-quantized storage for non-``deepinfer`` rows."""
-    if getattr(linear, "is_quantized", False) and op.impl != "deepinfer":
-        _raise_prequantized_forward_error(type(linear).__name__, "linear_implementation", op.impl)
+    """Dispatch a projection through ``op``."""
     return op(linear, x)
 
 
@@ -358,8 +354,6 @@ class DeepseekV41Linear(nn.Linear, QuantizedWeightMixin):
         return nn.Linear.forward(self, x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.is_quantized and self.veomni_linear.impl != "deepinfer":
-            _raise_prequantized_forward_error("DeepseekV41Linear", "linear_implementation", self.veomni_linear.impl)
         return self.veomni_linear(self, x)
 
 
@@ -401,10 +395,6 @@ class DeepseekV41GroupedLinear(DeepseekV4GroupedLinear, QuantizedWeightMixin):
         return DeepseekV4GroupedLinear.forward(self, x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.is_quantized and self.veomni_linear.impl != "deepinfer":
-            _raise_prequantized_forward_error(
-                "DeepseekV41GroupedLinear", "linear_implementation", self.veomni_linear.impl
-            )
         return self.veomni_linear(self, x)
 
 
@@ -475,10 +465,6 @@ class DeepseekV41SharedExpert(DeepseekV4MLP):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if getattr(self.gate_proj, "is_quantized", False) and self.veomni_gated_mlp.impl != "deepinfer":
-            _raise_prequantized_forward_error(
-                "DeepseekV41SharedExpert", "gated_mlp_implementation", self.veomni_gated_mlp.impl
-            )
         return self.veomni_gated_mlp(
             self,
             x,
@@ -1186,22 +1172,14 @@ def apply_interleaved_rope(
     op: VeomniOp | None = None,
 ) -> torch.Tensor:
     """Rotate the trailing ``2 * cos.shape[-1]`` channels of ``x``, leaving NoPE alone."""
-    if op is not None and op.impl == "deepinfer":
+    if op is not None and x.ndim in (3, 4):
         if x.ndim == 4:
             c = cos.squeeze(-2) if cos.ndim == 4 else cos
             s = sin.squeeze(-2) if sin.ndim == 4 else sin
             return op(x, c, s, unsqueeze_dim=2, inplace=inplace, conjugate=conjugate)
-        return op(x, cos, sin, unsqueeze_dim=1, inplace=inplace, conjugate=conjugate)
-
-    if op is not None and x.ndim in (3, 4):
-        s = -sin if conjugate else sin
-        if x.ndim == 4:
-            c3 = cos.squeeze(-2) if cos.ndim == 4 else cos
-            s3 = s.squeeze(-2) if s.ndim == 4 else s
-            return op(x.transpose(1, 2), c3, s3, unsqueeze_dim=1).transpose(1, 2)
-        c3 = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
-        s3 = s.unsqueeze(0).expand(x.shape[0], -1, -1) if s.ndim == 2 else s
-        return op(x.unsqueeze(1), c3, s3, unsqueeze_dim=1).squeeze(1)
+        c = cos.unsqueeze(0).expand(x.shape[0], -1, -1) if cos.ndim == 2 else cos
+        s = sin.unsqueeze(0).expand(x.shape[0], -1, -1) if sin.ndim == 2 else sin
+        return op(x.unsqueeze(1), c, s, unsqueeze_dim=1, inplace=inplace, conjugate=conjugate).squeeze(1)
 
     cos_r = cos.repeat_interleave(2, dim=-1)
     sin_r = (-sin if conjugate else sin).repeat_interleave(2, dim=-1)
@@ -1585,10 +1563,7 @@ class DeepseekV41Attention(nn.Module):
             cos, sin = rotary_emb(position_ids, compressed=self.rope_is_compressed)
         can_inplace = not torch.is_grad_enabled()
 
-        if can_inplace and not (
-            (getattr(self.wq_a, "is_quantized", False) and self.veomni_wq_a.impl != "deepinfer")
-            or (getattr(self.wkv, "is_quantized", False) and self.veomni_wkv.impl != "deepinfer")
-        ):
+        if can_inplace:
             wq_a_out, wkv_out = paired_linear(
                 hidden_states, self.wq_a, self.wkv, op_a=self.veomni_wq_a, op_b=self.veomni_wkv
             )
@@ -1607,8 +1582,6 @@ class DeepseekV41Attention(nn.Module):
         student = None
         cmp_kv: torch.Tensor | None = None
         if decode_cache is not None:
-            from .decode import update_decode_cache_and_indices
-
             ori_kv, cmp_kv, topk_idxs, rollback_layer = update_decode_cache_and_indices(
                 self,
                 hidden_states,
@@ -2393,6 +2366,310 @@ class DeepseekV41Backbone(nn.Module):
         return outputs
 
 
+# ---------------------------------------------------------------------------
+# Incremental decode KV / indexer cache management
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DeepseekV41DecodeCache:
+    """Every backbone layer's state, plus the position the next token will occupy.
+
+    DSpark / MTP window caches live on ``deepseek_v41_mtp`` rather than here.
+    """
+
+    layers: list[DeepseekV41AttentionCache]
+    position: int = 0
+
+    @classmethod
+    def empty(cls, config) -> DeepseekV41DecodeCache:
+        return cls(
+            layers=[
+                DeepseekV41AttentionCache(
+                    sliding_window=config.sliding_window,
+                    compress_ratio=config.compress_ratios[idx],
+                )
+                for idx in range(config.num_hidden_layers)
+            ],
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Clone every layer so a rejected speculative token can roll the stack back."""
+        return {
+            "layers": [layer.snapshot() for layer in self.layers],
+            "position": self.position,
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        for layer, layer_snap in zip(self.layers, snap["layers"]):
+            layer.restore(layer_snap)
+        self.position = snap["position"]
+
+
+def _group_plan(ratio: int, first_position: int, device: torch.device, n_groups: int = 1) -> CompressionPlan:
+    """A plan for ``n_groups`` consecutive groups starting at ``first_position``."""
+    window_indices = torch.arange(n_groups * ratio, device=device, dtype=torch.long).view(n_groups, ratio)
+    window_positions = first_position + torch.arange(n_groups, device=device, dtype=torch.long) * ratio
+    return CompressionPlan(
+        ratio=ratio,
+        window_indices=window_indices,
+        window_positions=window_positions,
+        range_starts=torch.zeros(n_groups, device=device, dtype=torch.int32),
+        range_ends=torch.arange(1, n_groups + 1, device=device, dtype=torch.int32),
+    )
+
+
+def _absorb(
+    attn: DeepseekV41Attention,
+    hidden_states: torch.Tensor,
+    position: int,
+    rotary_emb: DeepseekV41RotaryEmbedding,
+    cache: DeepseekV41AttentionCache,
+):
+    """Feed ``S >= 1`` tokens to this layer's compressor, emitting completed groups."""
+    ratio = cache.compress_ratio
+    prev_pending = cache.pending
+    prev_pending_len = 0 if prev_pending is None else int(prev_pending.shape[1])
+    prev_compress_len = cache._compress_len
+    prev_index_len = cache._index_len
+    had_compress_buf = cache._compress_kv_buf is not None
+    had_index_buf = cache._index_k_buf is not None
+
+    combined = hidden_states if prev_pending is None else torch.cat([prev_pending, hidden_states], dim=1)
+    total_len = int(combined.shape[1])
+    n_groups = total_len // ratio
+    rem = total_len % ratio
+    cache.pending = None if rem == 0 else combined[:, total_len - rem :]
+
+    can_inplace = not torch.is_grad_enabled()
+    if n_groups > 0:
+        first_position = position - prev_pending_len
+        plan = _group_plan(ratio, first_position, hidden_states.device, n_groups=n_groups)
+        latent = attn.compressor(combined[:, : n_groups * ratio], plan)
+        group_cos, group_sin = rotary_emb(plan.window_positions, compressed=True)
+        if attn.indexer is not None:
+            keys = attn.indexer.build_keys(latent, group_cos, group_sin)
+            cache.append_index_k(keys)
+        rotated = round_compress_kv(
+            apply_interleaved_rope(
+                latent,
+                group_cos,
+                group_sin,
+                inplace=can_inplace,
+                op=attn.veomni_rope,
+            ),
+            attn.compress_kv_dtype,
+            training=attn.training,
+            inplace=can_inplace,
+            op_fp4=attn.veomni_kv_round_fp4,
+            op_fp8=attn.veomni_kv_round_compress_fp8,
+        )
+        cache.append_compress_kv(rotated)
+
+    seq_len = int(hidden_states.shape[1])
+    vis_ends = prev_compress_len + torch.div(
+        prev_pending_len + torch.arange(1, seq_len + 1, device=hidden_states.device, dtype=torch.int32),
+        ratio,
+        rounding_mode="floor",
+    )
+    decode_plan = CompressionPlan(
+        ratio=ratio,
+        window_indices=torch.empty((0, ratio), device=hidden_states.device, dtype=torch.long),
+        window_positions=torch.empty((0,), device=hidden_states.device, dtype=torch.long),
+        range_starts=torch.zeros(seq_len, device=hidden_states.device, dtype=torch.int32),
+        range_ends=vis_ends,
+    )
+
+    def rollback(accepted: int) -> None:
+        used = prev_pending_len + accepted
+        keep_groups = used // ratio
+        rem_accepted = used % ratio
+        if not had_compress_buf and keep_groups == 0:
+            cache._compress_len = 0
+        else:
+            cache._compress_len = prev_compress_len + keep_groups
+        if attn.indexer is not None:
+            if not had_index_buf and keep_groups == 0:
+                cache._index_len = 0
+            else:
+                cache._index_len = prev_index_len + keep_groups
+        cache.pending = None if rem_accepted == 0 else combined[:, used - rem_accepted : used]
+
+    return rollback, decode_plan
+
+
+def update_decode_cache_and_indices(
+    attn: DeepseekV41Attention,
+    hidden_states: torch.Tensor,
+    q_residual: torch.Tensor,
+    kv: torch.Tensor,
+    position_ids: torch.Tensor,
+    rotary_emb: DeepseekV41RotaryEmbedding,
+    shared: SharedAttentionState,
+    cache: DeepseekV41AttentionCache,
+    *,
+    can_inplace: bool,
+    position: int | None = None,
+):
+    """Update window + compressed caches for ``S >= 1`` decode tokens and return ``(ori_kv, cmp_kv, topk_idxs, rollback)``."""
+    batch, seq_len, _ = hidden_states.shape
+    device = hidden_states.device
+    if position is None:
+        position = int(position_ids[0, 0].item())
+
+    cache._ensure_window_room(seq_len, kv)
+    assert cache._window_buf is not None
+    w_start_0 = cache._window_start
+    w_end_0 = cache._window_end
+    w_0 = w_end_0 - w_start_0
+    win_dst = cache._window_buf[:, w_end_0 : w_end_0 + seq_len]
+    if can_inplace:
+        round_window_kv(
+            kv,
+            training=attn.training,
+            inplace=True,
+            out=win_dst,
+            op=attn.veomni_kv_round_fp8,
+        )
+    else:
+        win_dst.copy_(round_window_kv(kv, training=attn.training, op=attn.veomni_kv_round_fp8))
+    cache._window_end = w_end_0 + seq_len
+    if cache._window_end - cache._window_start > cache.sliding_window:
+        cache._window_start = cache._window_end - cache.sliding_window
+
+    if seq_len == 1:
+        window_len = cache.window_len
+        pool = cache.window
+        topk_idxs = torch.arange(window_len, device=device, dtype=torch.int32).view(1, 1, -1).expand(batch, 1, -1)
+    else:
+        pool = cache._window_buf[:, w_start_0 : w_end_0 + seq_len]
+        window_len = int(pool.shape[1])
+        max_win = min(attn.sliding_window, window_len)
+        q_idx = (w_0 + torch.arange(seq_len, device=device, dtype=torch.int32)).view(1, seq_len, 1)
+        offsets = torch.arange(max_win - 1, -1, -1, device=device, dtype=torch.int32).view(1, 1, max_win)
+        raw_idx = q_idx - offsets
+        min_valid = torch.clamp(q_idx + 1 - attn.sliding_window, min=0)
+        topk_idxs = raw_idx.masked_fill(raw_idx < min_valid, -1).expand(batch, seq_len, max_win)
+
+    rollback_compress = None
+    compress_kv_extra: torch.Tensor | None = None
+    if attn.compress_ratio:
+        if attn.is_kv_source:
+            rollback_compress, decode_plan = _absorb(attn, hidden_states, position, rotary_emb, cache)
+            shared.decode_plan = decode_plan
+            if cache.compress_kv is None:
+                cache.compress_kv = hidden_states.new_zeros((batch, 0, attn.head_dim))
+                if attn.indexer is not None:
+                    cache.index_k = hidden_states.new_zeros((batch, 0, attn.indexer.head_dim))
+            shared.compress_kv = cache.compress_kv
+            if attn.indexer is not None:
+                shared.index_k = cache.index_k
+        if shared.compress_kv is None:
+            raise RuntimeError(
+                f"Layer {attn.layer_idx} attends over compressed KV but no source layer has published any; "
+                "kv_source_layer_ids must contain a layer at or before it"
+            )
+        if shared.compress_kv.shape[1]:
+            if attn.indexer is not None:
+                if shared.index_k is None or shared.decode_plan is None:
+                    raise RuntimeError(
+                        f"Layer {attn.layer_idx} runs an indexer but no index keys have been published; "
+                        "every index source must be at or after a kv source"
+                    )
+                if shared.compress_rope_cos_sin is not None and shared.compress_rope_cos_sin[0].shape[1] == seq_len:
+                    index_cos, index_sin = shared.compress_rope_cos_sin
+                else:
+                    index_cos, index_sin = rotary_emb(position_ids, compressed=True)
+                shared.topk_idxs, _ = attn.indexer(
+                    hidden_states,
+                    q_residual,
+                    shared.index_k,
+                    shared.decode_plan,
+                    shared,
+                    index_cos,
+                    index_sin,
+                    return_scores=False,
+                )
+            elif shared.topk_idxs is None:
+                raise RuntimeError(
+                    f"Layer {attn.layer_idx} reuses a top-k selection but none has been published; "
+                    "index_source_layer_ids must contain a layer at or before it"
+                )
+            compress_kv_extra = shared.compress_kv
+            selection = torch.where(shared.topk_idxs >= 0, shared.topk_idxs + window_len, -1)
+            topk_idxs = torch.cat([topk_idxs, selection], dim=-1)
+
+    def rollback_layer(accepted: int) -> None:
+        cache._window_end = w_end_0 + accepted
+        cache._window_start = max(w_start_0, cache._window_end - cache.sliding_window)
+        if rollback_compress is not None:
+            rollback_compress(accepted)
+
+    return pool, compress_kv_extra, topk_idxs, rollback_layer
+
+
+def decode_backbone_block(
+    backbone: DeepseekV41Backbone,
+    inputs_embeds: torch.Tensor,
+    position: int,
+    cache: DeepseekV41DecodeCache,
+    ngram_embeds: list[torch.Tensor] | None = None,
+    image_mask: torch.Tensor | None = None,
+    *,
+    return_draft_hiddens: bool = False,
+):
+    """Run ``S >= 1`` decode tokens through ``backbone.forward`` with ``decode_cache`` and return rollback closure."""
+    batch, seq = inputs_embeds.shape[:2]
+    if seq < 1:
+        raise ValueError(f"decode_backbone_block requires at least one token, got {seq}")
+    position_ids = (
+        (position + torch.arange(seq, device=inputs_embeds.device, dtype=torch.long)).unsqueeze(0).expand(batch, seq)
+    )
+    outputs = backbone(
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        ngram_embeds=ngram_embeds,
+        image_mask=image_mask,
+        decode_cache=cache,
+        decode_position=position,
+        return_draft_hiddens=return_draft_hiddens,
+        return_rollback=True,
+    )
+    if return_draft_hiddens:
+        return outputs["hidden_states"], outputs["finalize_accepted"], outputs["draft_hiddens"]
+    return outputs["hidden_states"], outputs["finalize_accepted"]
+
+
+def decode_backbone_step(
+    backbone: DeepseekV41Backbone,
+    inputs_embeds: torch.Tensor,
+    position: int,
+    cache: DeepseekV41DecodeCache,
+    ngram_embeds: list[torch.Tensor] | None = None,
+    image_mask: torch.Tensor | None = None,
+    *,
+    return_draft_hiddens: bool = False,
+):
+    """Run one decode token through ``backbone.forward`` with ``decode_cache``."""
+    seq = inputs_embeds.shape[1]
+    if seq != 1:
+        raise ValueError(f"decode_backbone_step carries one token, got {seq}")
+    position_ids = torch.full((inputs_embeds.shape[0], 1), position, device=inputs_embeds.device, dtype=torch.long)
+    outputs = backbone(
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        ngram_embeds=ngram_embeds,
+        image_mask=image_mask,
+        decode_cache=cache,
+        decode_position=position,
+        return_draft_hiddens=return_draft_hiddens,
+        return_rollback=False,
+    )
+    if return_draft_hiddens:
+        return outputs["hidden_states"], outputs["draft_hiddens"]
+    return outputs["hidden_states"]
+
+
 def init_deepseek_v41_module_weights(module: nn.Module, std: float) -> None:
     """Initialize custom DeepSeek-V4.1 parameters skipped by ``PreTrainedModel._init_weights``."""
     if isinstance(module, DeepseekV41HyperConnection):
@@ -2946,8 +3223,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         ngram_embeds: list[torch.Tensor] | None,
     ) -> dict[str, Any]:
         """One batched backbone forward, capturing the decode caches from it."""
-        from .decode import DeepseekV41DecodeCache
-
         inputs_embeds, _, position_ids, _ = pack_llm_conversations_for_forward([conversation_list], self.device)
         if inputs_embeds.shape[1] == 0:
             raise ValueError("deepseek_v41_llm was asked to prefill an empty conversation.")
@@ -2998,8 +3273,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         ngram_embeds: list[torch.Tensor] | None,
     ) -> dict[str, Any]:
         """Step the prompt one token at a time (reference implementation for batched capture)."""
-        from .decode import DeepseekV41DecodeCache
-
         inputs_embeds, _, _, _ = pack_llm_conversations_for_forward([conversation_list], self.device)
         image_mask = build_packed_image_mask([conversation_list], self.device)
 
@@ -3444,6 +3717,7 @@ __all__ = [
     "DeepseekV41AttentionCache",
     "DeepseekV41Backbone",
     "DeepseekV41Compressor",
+    "DeepseekV41DecodeCache",
     "DeepseekV41DecoderLayer",
     "DeepseekV41EngramConnection",
     "DeepseekV41GroupedLinear",
@@ -3467,6 +3741,8 @@ __all__ = [
     "SharedAttentionState",
     "apply_interleaved_rope",
     "build_compression_plans",
+    "decode_backbone_block",
+    "decode_backbone_step",
     "dispatch_linear",
     "engram_layer_order",
     "expand_to_streams",
@@ -3490,4 +3766,5 @@ __all__ = [
     "round_window_kv",
     "sequence_slices_from_positions",
     "trailing_partial_group",
+    "update_decode_cache_and_indices",
 ]

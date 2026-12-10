@@ -21,7 +21,7 @@
 deepseek_v41_vision:
   model_path: deepseek_v41_vision
   ops_implementation:
-    # Falls back to an SDPA varlen path where FA2 has no wheels (aarch64/GB200).
+    # Override to `sdpa` on hosts without flash-attn wheels (e.g. aarch64/GB200).
     attn_implementation: flash_attention_2
   accelerator:
     # 0.9 GiB, so sharding it saves nothing worth an all-gather per image.

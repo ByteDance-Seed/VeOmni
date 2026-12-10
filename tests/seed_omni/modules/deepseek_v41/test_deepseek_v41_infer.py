@@ -28,14 +28,12 @@ from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter im
     quantized_storage_dtype,
 )
 from veomni.models.seed_omni.modules.deepseek_v41.llm.configuration import DeepseekV41LlmConfig
-from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import (
-    DeepseekV41DecodeCache,
-    decode_backbone_block,
-    decode_backbone_step,
-)
 from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41AttentionCache,
+    DeepseekV41DecodeCache,
     DeepseekV41Llm,
+    decode_backbone_block,
+    decode_backbone_step,
 )
 from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
 from veomni.models.seed_omni.modules.deepseek_v41.mtp.modeling import DeepseekV41Mtp
@@ -1058,35 +1056,6 @@ class TestGenerateCallsForwardAndDeepInferOps:
             assert torch.equal(idx_d, idx_e)
         with pytest.raises(RuntimeError, match="inference-only"):
             op_idx_d(q_i.clone().requires_grad_(True), k_i, w_i, rs, re, 4)
-
-    def test_vision_fa2_falls_back_to_sdpa_when_unavailable(self, monkeypatch):
-        from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import (
-            DeepseekV41VisionEncoderConfig,
-        )
-        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionEncoder
-        from veomni.ops.registry import OP_REGISTRY
-
-        orig_list = OP_REGISTRY.list_available
-        monkeypatch.setattr(
-            OP_REGISTRY,
-            "list_available",
-            lambda op, variant: [
-                x
-                for x in orig_list(op, variant)
-                if not (op == "attention" and variant == "standard" and "flash_attention_2" in x)
-            ],
-        )
-        cfg = DeepseekV41VisionEncoderConfig(
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            patch_size=4,
-            projector_hidden_size=16,
-            ops_implementation={"attn_implementation": "flash_attention_2", "rms_norm_implementation": "eager"},
-        )
-        vision = DeepseekV41VisionEncoder(cfg).eval()
-        assert vision.vision.blocks[0].attn.veomni_attn.impl in ("sdpa", "veomni_sdpa")
 
     def test_prefill_failure_retry_and_batched_decode_parity_long_prompt(self):
         torch.manual_seed(11)
