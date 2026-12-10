@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.distributed.nn.functional as dist_nn
@@ -49,7 +49,7 @@ from .configuration import Qwen4MTPConfig
 
 def _shift_embeds_left_one(
     inputs_embeds: torch.Tensor,
-    cu_seq_lens_q: Optional[torch.Tensor],
+    packed_seq_lens: Optional[Sequence[int]] = None,
     *,
     sp_enabled: bool = False,
     sp_group: Any = None,
@@ -81,13 +81,16 @@ def _shift_embeds_left_one(
     else:
         shifted = F.pad(inputs_embeds[:, 1:, :], (0, 0, 0, 1))
 
-    if cu_seq_lens_q is not None and cu_seq_lens_q.numel() >= 2:
-        # Zero out global indices `end - 1` (last token of each packed sample).
+    if packed_seq_lens:
+        # Zero out global indices `end - 1` (last token of each packed sample)
+        # using host-side packed lengths so we never read `cu_seq_lens_q` back
+        # from device.
         local_start = sp_rank * seq_len if sp_enabled else 0
         local_end = local_start + seq_len
-        ends = cu_seq_lens_q[1:].tolist()
-        for end in ends:
-            tail_idx = int(end) - 1
+        end = 0
+        for sl in packed_seq_lens:
+            end += int(sl)
+            tail_idx = end - 1
             if local_start <= tail_idx < local_end:
                 shifted[:, tail_idx - local_start, :] = 0
     return shifted
@@ -166,7 +169,7 @@ class TrainingMixin(TrainingModuleMixin):
         sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(ps)
         next_embeds = _shift_embeds_left_one(
             mtp_ctx["inputs_embeds"],
-            mtp_ctx["cu_seq_lens_q"],
+            mtp_ctx["packed_seq_lens"],
             sp_enabled=sp_enabled,
             sp_group=sp_group,
             sp_rank=sp_rank,

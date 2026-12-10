@@ -63,9 +63,9 @@ def process_qwen4_visual_items(
     device: torch.device,
     dtype: torch.dtype,
     spatial_merge_size: int,
-) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[_VisualOutputSlot]]:
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[List[int]], List[_VisualOutputSlot]]:
     if not image_items and not video_items:
-        return None, None, []
+        return None, None, [], []
 
     pv_list: list[torch.Tensor] = []
     grid_rows: list[list[int]] = []
@@ -76,12 +76,13 @@ def process_qwen4_visual_items(
         pixel_values, grids = pixels_and_grid_from_items(items)
         pv_list.append(pixel_values)
         for it, g in zip(items, grids):
-            grid_rows.append(g)
+            grid_row = [int(x) for x in g]
+            grid_rows.append(grid_row)
             output_slots.append(
                 _VisualOutputSlot(
                     item=it,
-                    grid=torch.tensor(g, dtype=torch.long, device=device),
-                    num_merged=int(g[0] * g[1] * g[2]) // merge_area,
+                    grid=torch.tensor(grid_row, dtype=torch.long),
+                    num_merged=int(grid_row[0] * grid_row[1] * grid_row[2]) // merge_area,
                 )
             )
 
@@ -92,7 +93,7 @@ def process_qwen4_visual_items(
 
     pixel_values = torch.cat(pv_list, dim=0).to(device=device, dtype=dtype)
     grid_thw = torch.tensor(grid_rows, dtype=torch.long, device=device)
-    return pixel_values, grid_thw, output_slots
+    return pixel_values, grid_thw, grid_rows, output_slots
 
 
 def build_qwen4_vit_metadata(
@@ -158,14 +159,14 @@ class InferenceMixin:
             return {"conversation_list": conversation_list}
 
         merge = self.config.vision_config.spatial_merge_size
-        pixel_values, grid_thw, output_slots = process_qwen4_visual_items(
+        pixel_values, grid_thw, grid_rows, output_slots = process_qwen4_visual_items(
             image_items,
             video_items,
             device=self.device,
             dtype=self.dtype,
             spatial_merge_size=merge,
         )
-        vit_metadata = build_qwen4_vit_metadata(grid_thw.tolist(), merge)
+        vit_metadata = build_qwen4_vit_metadata(grid_rows, merge)
         ps = get_parallel_state()
         sp_enabled = ps.sp_enabled and ps.sp_size > 1
         if sp_enabled:
@@ -222,7 +223,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not dummy:
             image_items = real_image_items
         merge = self.config.vision_config.spatial_merge_size
-        pixel_values, grid_thw, output_slots = process_qwen4_visual_items(
+        pixel_values, grid_thw, grid_rows, output_slots = process_qwen4_visual_items(
             image_items,
             video_items,
             device=self.device,
@@ -235,6 +236,8 @@ class TrainingMixin(TrainingModuleMixin):
                 dummy_in = self.dummy_inputs()
                 pixel_values = dummy_in["pixel_values"].to(device=self.device, dtype=self.dtype)
                 grid_thw = dummy_in["image_grid_thw"].to(device=self.device)
+                vit_metadata = dummy_in["vit_metadata"]
+                grid_rows = vit_metadata["grid_thw_list"]
             else:
                 return {
                     "pixel_values": None,
@@ -242,14 +245,15 @@ class TrainingMixin(TrainingModuleMixin):
                     "vit_metadata": None,
                     "is_dummy": True,
                 }
-        vit_metadata = build_qwen4_vit_metadata(grid_thw.tolist(), merge) if grid_thw is not None else None
+        else:
+            vit_metadata = build_qwen4_vit_metadata(grid_rows, merge)
 
         if get_parallel_state().sp_size > 1:
             merge_area = self.config.vision_config.spatial_merge_size**2
             assert merge_area == 4, (
                 f"qwen4_vision SP requires spatial_merge_size**2 == 4 to match the ViT pad_scale, got {merge_area}."
             )
-            self._sp_own_len = int(grid_thw.prod(dim=1).sum().item()) // merge_area
+            self._sp_own_len = sum(t * h * w for t, h, w in grid_rows) // merge_area
             pixel_values = sp_pad_and_slice(pixel_values, dim=0, pad_value=0, pad_scale=merge_area)
             return {
                 "pixel_values": pixel_values,
@@ -382,10 +386,15 @@ class Qwen4VisionEncoder(TrainingMixin, VisionMeterMixin, BaseMixin, InferenceMi
         self,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
+        vit_metadata: Optional[Dict[str, Any]] = None,
     ) -> torch.Tensor:
         cfg = self.config.vision_config
         merge_area = cfg.spatial_merge_size**2
-        num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
+        grid_rows = (vit_metadata or {}).get("grid_thw_list")
+        if grid_rows is not None:
+            num_merged = sum(t * h * w for t, h, w in grid_rows) // merge_area
+        else:
+            num_merged = int(image_grid_thw.prod(dim=1).sum().item()) // merge_area
         return pixel_values.new_zeros(num_merged, cfg.out_hidden_size)
 
     def forward(
@@ -401,7 +410,7 @@ class Qwen4VisionEncoder(TrainingMixin, VisionMeterMixin, BaseMixin, InferenceMi
                 "image_grid_thw": None,
             }
         if is_dummy and not (self.training and is_parallel_state_initialized() and get_parallel_state().fsdp_enabled):
-            image_embeds = self._dummy_outputs(pixel_values, image_grid_thw)
+            image_embeds = self._dummy_outputs(pixel_values, image_grid_thw, vit_metadata)
         else:
             image_embeds = self._encode(pixel_values, image_grid_thw, vit_metadata)
         return {

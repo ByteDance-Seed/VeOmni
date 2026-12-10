@@ -304,6 +304,7 @@ def test_qwen4_vision_encoder_parity_dummy_and_generate_calls_forward(monkeypatc
     fwd_out = enc.forward(**enc.forward_pre(conversation_list=[[train_item]]))
     enc.forward_post(**fwd_out)
     assert train_item.value.shape == (4, cfg.out_hidden_size)
+    assert train_item.meta["grid_thw"].device.type == "cpu"
     assert train_item.meta["grid_thw"].tolist() == grid
 
     # Inference generate() must delegate through training's forward().
@@ -385,6 +386,26 @@ def test_qwen4_text_encoder_preserves_input_ids_and_computes_mtp_loss():
     post["_loss"]["mtp_loss"].backward()
     assert enc.lm_head.weight.grad is None
     assert mtp_hidden.grad is not None and mtp_hidden.grad.abs().sum() > 0
+
+    # All-ignored MTP labels take the host-selected eager fallback without NaN.
+    ignored_conv = [
+        [
+            ConversationItem(
+                type="text",
+                value=torch.tensor([1, 2, 3], dtype=torch.long),
+                role="user",
+                meta={"labels": torch.full((3,), IGNORE_INDEX, dtype=torch.long)},
+            )
+        ]
+    ]
+    enc.encode_post(**enc.encode(**enc.encode_pre(conversation_list=ignored_conv)))
+    ignored_mtp_hidden = torch.randn(3, 32, requires_grad=True)
+    ignored_pre = enc.decode_pre(conversation_list=ignored_conv, mtp_hidden_states=ignored_mtp_hidden)
+    assert ignored_pre["mtp_num_supervised"] == 0
+    ignored_post = enc.decode_post(**enc.decode(**ignored_pre))
+    assert torch.isfinite(ignored_post["_loss"]["mtp_loss"])
+    assert ignored_post["_loss"]["mtp_loss"].item() == 0.0
+    assert ignored_post["_loss_tokens"]["mtp_loss"].item() == 0
 
 
 def test_qwen4_ple_packed_isolation_streaming_rollback_and_generate_calls_forward(monkeypatch):

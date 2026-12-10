@@ -165,9 +165,9 @@ class Qwen4TextEncoder(TextEncoder):
         mtp_hidden = mtp_hidden_states.squeeze(0) if mtp_hidden_states.dim() == 3 else mtp_hidden_states
         ps = get_parallel_state()
         sp_sharded = ps.sp_size > 1 and ps.skip_sp_gather_between_modules
-        mtp_labels = _build_mtp_shift_labels(conversation_list, ps if sp_sharded else None).to(
-            device=mtp_hidden.device, non_blocking=True
-        )
+        mtp_labels_cpu = _build_mtp_shift_labels(conversation_list, ps if sp_sharded else None)
+        mtp_num_supervised = int((mtp_labels_cpu != IGNORE_INDEX).sum().item())
+        mtp_labels = mtp_labels_cpu.to(device=mtp_hidden.device, non_blocking=True)
         if mtp_labels.numel() != mtp_hidden.shape[0]:
             raise RuntimeError(
                 f"Qwen4 MTP hidden rows ({mtp_hidden.shape[0]}) != mtp_labels length ({mtp_labels.numel()})."
@@ -175,6 +175,7 @@ class Qwen4TextEncoder(TextEncoder):
         packed["mtp_hidden_states"] = mtp_hidden
         packed["mtp_labels"] = mtp_labels
         packed["mtp_detach_lm_head"] = bool(mtp_detach_lm_head)
+        packed["mtp_num_supervised"] = mtp_num_supervised
         return packed
 
     def decode(
@@ -185,6 +186,7 @@ class Qwen4TextEncoder(TextEncoder):
         mtp_hidden_states: torch.Tensor | None = None,
         mtp_labels: torch.LongTensor | None = None,
         mtp_detach_lm_head: bool = False,
+        mtp_num_supervised: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         outputs = super().decode(hidden_states=hidden_states, labels=labels, shift_labels=shift_labels, **kwargs)
@@ -195,6 +197,7 @@ class Qwen4TextEncoder(TextEncoder):
             mtp_hidden_states,
             mtp_labels,
             detach_lm_head=mtp_detach_lm_head,
+            num_supervised=mtp_num_supervised,
         )
         outputs["mtp_loss"] = mtp_loss * self.config.mtp_loss_weight
         outputs["mtp_loss_tokens"] = mtp_loss_tokens
@@ -212,12 +215,15 @@ class Qwen4TextEncoder(TextEncoder):
         mtp_labels: torch.LongTensor,
         *,
         detach_lm_head: bool = False,
+        num_supervised: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ps = get_parallel_state()
         fsdp_group = ps.fsdp_group
-        num_supervised = (mtp_labels != IGNORE_INDEX).sum()
+        if num_supervised is None:
+            num_supervised = int((mtp_labels != IGNORE_INDEX).sum().item())
+        has_supervised = num_supervised > 0
         if (
-            num_supervised > 0
+            has_supervised
             and not self.config.tie_word_embeddings
             and self.lm_head is not None
             and self.lm_head.bias is None
@@ -234,7 +240,7 @@ class Qwen4TextEncoder(TextEncoder):
                 loss_reduction_group=fsdp_group,
             )
         else:
-            if num_supervised > 0:
+            if has_supervised:
                 mask = mtp_labels != IGNORE_INDEX
                 hidden_states = hidden_states[mask]
                 mtp_labels = mtp_labels[mask]
@@ -251,10 +257,10 @@ class Qwen4TextEncoder(TextEncoder):
                 labels=None,
                 shift_labels=mtp_labels,
                 vocab_size=self.config.vocab_size,
-                num_items_in_batch=num_supervised.clamp(min=1),
+                num_items_in_batch=max(num_supervised, 1),
                 loss_reduction_group=fsdp_group,
             )
-        loss_tokens = num_supervised.detach().to(dtype=torch.int64)
+        loss_tokens = torch.tensor(num_supervised, device=hidden_states.device, dtype=torch.int64)
         reduce_group = self._loss_reduce_group(ps)
         if reduce_group is not None and dist.is_available() and dist.is_initialized():
             dist.all_reduce(loss_tokens, op=dist.ReduceOp.SUM, group=reduce_group)
