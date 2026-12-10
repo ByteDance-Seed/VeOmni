@@ -66,7 +66,6 @@ from ..llm.modeling import (
     mhc_collapse,
     mhc_expand,
     require_fp32_pre_mix,
-    resolve_module_op_impl,
     round_window_kv,
 )
 from ..ngram.modeling import pack_ngram_inputs
@@ -119,7 +118,7 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
             self.veomni_main_proj = VeomniOp(
                 "linear",
                 "standard",
-                resolve_module_op_impl(config, "linear_implementation"),
+                config.ops_config.linear_implementation,
                 site=f"layers.{layer_idx}.main_proj",
             )
             self.main_norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, config=config)

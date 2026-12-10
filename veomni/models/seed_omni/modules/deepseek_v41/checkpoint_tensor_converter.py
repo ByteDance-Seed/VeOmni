@@ -76,11 +76,13 @@ def _llm_uses_bf16_gemm_ops(config) -> bool:
     """Whether any GEMM family on ``config`` explicitly selects a bf16-parameter op."""
     if getattr(config, "model_type", None) not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
         return False
+    ops_impl = getattr(config, "ops_implementation", None)
+    if not isinstance(ops_impl, dict):
+        return False
     from .....ops import OpsSelection
-    from .llm.modeling import resolve_module_op_impl
 
     for field in _GEMM_FIELDS:
-        selection = resolve_module_op_impl(config, field)
+        selection = ops_impl.get(field)
         if selection is None:
             continue
         if any(impl != "deepinfer" for impl in OpsSelection.from_config_value(selection).all_impls()):
