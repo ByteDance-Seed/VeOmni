@@ -60,7 +60,7 @@ when the selected implementation runs.
 | `situ_and_mul` | `kimi_k3` | `eager` (fp32 core, shared by the MoE expert loops), `triton` (Triton-Ascend NPU) |
 | `dsa_indexer`, `dsa_attention` | `deepseek_v4`, `deepseek_v41` (indexer), `glm` | `eager`, `tilelang`, `triton` (DeepSeek-V4 ROCm), `cann`, `cudnn`, or `flashmla_cudnn` by variant |
 | `kv_round` | `standard`, `deepseek_v4`, `fp4` | `none` (leave stored tensors alone), `eager`, `triton` (NVIDIA SM89+; `standard` and `deepseek_v4` also on ROCm, `fp4` is NVIDIA-only). `standard` rounds to FP8 E4M3 and takes block width and quantized prefix as call arguments; `deepseek_v4` fixes the model's two FP8 geometries and takes `rope_features`; `fp4` stores E2M1 and takes `block_size` plus `scale_fmt` (`e4m3` or `ue8m0`) |
-| `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
+| `mhc` | `pre`, `post`, `head`, `collapse` | `eager`, `tilelang` (TileKernels on SM90+), `triton` (ROCm, DeepSeek-V4 `pre`, `post`, `head` only), `cann` (`head` / `collapse` and `pre(..., collapse=False)` run eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
