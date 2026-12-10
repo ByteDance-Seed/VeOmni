@@ -25,8 +25,8 @@ overrides deep-merged into the launcher base):
   :meth:`OmniModel.from_pretrained`, with standard ``PreTrainedModel``
   sub-modules placed by ``device_map``.
 * any FSDP2 / DDP / ExtraParallel module — the handle is an
-  :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  composing one :class:`ModuleRuntime` per module.
+  :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
+  composing one :class:`OmniModuleRuntime` per module.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ from ...arguments.omni_arguments_types import (
     OmniModuleRuntimeArguments,
     build_omni_model_runtime_args,
 )
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.modeling_omni import OmniModel
+from ...models.seed_omni.omni_model_runtime import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.graph_profiler import GraphProfiler
 from ...utils import helper
@@ -136,7 +136,7 @@ class OmniInferencer:
         ``model_config``) still apply.
 
         As soon as one module needs FSDP2 / DDP / ExtraParallel, every module is
-        built by its own :class:`ModuleRuntime` under its own
+        built by its own :class:`OmniModuleRuntime` under its own
         :class:`ParallelState` and the handle becomes the VeOmni runtime.
         """
         self.module_names = self.omni_model_runtime.module_names

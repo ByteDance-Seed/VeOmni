@@ -49,17 +49,26 @@ class PretrainedOmniModule(PreTrainedModel):
     #: through the carrier (an n-gram table lookup) satisfies it trivially and may
     #: say ``True``.
     #:
-    #: :func:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.build_omni_model_runtime`
+    #: :func:`~veomni.models.seed_omni.omni_model_runtime.build_omni_model_runtime`
     #: rejects a run that turns the switch on while any participating module
     #: leaves this ``False``, so the two sides of a handoff can never disagree.
     supports_sp_sharded_handoff: bool = False
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: Any, *args: Any, **kwargs: Any):
-        """Load weights, then bind module-owned processor / tokenizer sidecars."""
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: Any,
+        *args: Any,
+        bind_assets: bool = True,
+        **kwargs: Any,
+    ):
+        """Load weights, then optionally bind module-owned processor / tokenizer sidecars."""
+        model = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        if not bind_assets:
+            return model
+
         from .module_processing_base import bind_module_assets
 
-        model = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         # ``kwargs`` may carry an HF ``config=<PretrainedConfig>`` (the loaded
         # module config, forwarded by ``OmniModel._load_modules``) — that's a
         # different "config" than the launcher/runtime overrides dict

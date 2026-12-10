@@ -610,7 +610,7 @@ def test_modeling_omni_imports_no_veomni_runtime_package():
 
     from veomni.models.seed_omni import modeling_omni
 
-    forbidden = {"accelerator", "distributed", "trainer"}
+    forbidden = {"accelerator", "distributed", "omni_model_runtime", "omni_module_runtime", "trainer"}
 
     def _veomni_paths(stmt: ast.stmt) -> list[list[str]]:
         """Segments of each imported first-party path, ``veomni.`` prefix stripped."""

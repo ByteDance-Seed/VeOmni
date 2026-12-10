@@ -262,9 +262,11 @@ def test_qwen4_vlm_decoder_layers_are_fsdp_targets():
 
 @pytest.mark.parametrize("for_inference", [False, True])
 def test_seed_omni_module_does_not_silently_ignore_opt_in(for_inference):
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
     accelerator = _accelerator(True)
     args = SimpleNamespace(accelerator=accelerator)
     with pytest.raises(ValueError, match="unsupported by SeedOmni"):
-        ModuleRuntime(args, "test", module_config=None, global_accelerator=accelerator, for_inference=for_inference)
+        OmniModuleRuntime(
+            args, "test", module_config=None, global_accelerator=accelerator, for_inference=for_inference
+        )

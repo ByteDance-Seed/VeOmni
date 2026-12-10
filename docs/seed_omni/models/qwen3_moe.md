@@ -318,7 +318,7 @@ surfaced (and fixed) a few omni-specific interactions:
   `OmniModuleConfig.ops_implementation`; the EP-aware kernel reads
   `get_parallel_state().ep_group`, resolved per-node via `module_context`.
 - **Gradient checkpointing** recompute is re-scoped to the module's `ParallelState`
-  (`ModuleRuntime._recompute_context`, carried by the recompute policy) so EP stays enabled
+  (`OmniModuleRuntime._recompute_context`, carried by the recompute policy) so EP stays enabled
   during backward recompute.
 - **Checkpoint load**: a split checkpoint stores fused experts, so every loader
   takes them whole (or, with `extra_parallel_stream_load`, slices this rank's rows on

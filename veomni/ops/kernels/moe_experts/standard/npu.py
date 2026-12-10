@@ -56,8 +56,13 @@ class GmmFunction(torch.autograd.Function):
         if fp32_wgrad and (weight.dtype != torch.float32 or x.dtype != torch.bfloat16):
             raise ValueError("FP32 expert wgrad requires FP32 expert weight and BF16 activations")
         compute_weight = weight.to(x.dtype) if ctx.fp32_wgrad else weight
-        ctx.rematerialize_weight = fp32_wgrad and rematerialize_weight and _can_rematerialize_expert_weight()
-        ctx.save_for_backward(x, weight if ctx.rematerialize_weight else compute_weight)
+        need_dx, need_dw = ctx.needs_input_grad[:2]
+        ctx.rematerialize_weight = (
+            need_dx and fp32_wgrad and rematerialize_weight and _can_rematerialize_expert_weight()
+        )
+        ctx.compute_weight_dtype = x.dtype
+        saved_weight = weight if ctx.rematerialize_weight else compute_weight
+        ctx.save_for_backward(x if need_dw else None, saved_weight if need_dx else None)
         ctx.group_list = group_list
 
         fwd_output = torch_npu.npu_grouped_matmul(
@@ -76,7 +81,7 @@ class GmmFunction(torch.autograd.Function):
         grad_input = None
         if ctx.needs_input_grad[0]:
             if ctx.rematerialize_weight:
-                weight = weight.to(input_tensor.dtype)
+                weight = weight.to(ctx.compute_weight_dtype)
             grad_input = torch_npu.npu_grouped_matmul(
                 [grad_output],
                 [weight.transpose(1, 2)],

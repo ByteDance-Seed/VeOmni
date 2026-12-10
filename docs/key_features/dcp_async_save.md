@@ -10,7 +10,7 @@ make every checkpoint-related operation asynchronous or guarantee a stall-free
 save.
 
 Install the repository's pinned hardware dependencies before running a recipe;
-see [Ascend installation](../get_started/installation/install_ascend_x86.md)
+see [Ascend NPU installation](../hardware_support/ascend_npu.md)
 and [trainer usage](../usage/trainer.md).
 
 ## Features
