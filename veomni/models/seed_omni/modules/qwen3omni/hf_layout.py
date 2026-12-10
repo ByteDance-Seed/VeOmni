@@ -10,18 +10,20 @@ family needs a second checkpoint for its codec). Graphs come from
 
 Modules::
 
-    qwen3omni_audio         # thinker.audio_tower.*            (+ mel feature extractor)
-    qwen3omni_vision        # thinker.visual.*                 (+ image / video processors)
-    qwen3omni_text_encoder  # thinker.model.embed_tokens + thinker.lm_head + tokenizer
-    qwen3omni_llm           # the rest of thinker.model.*      (decoder layers, no wte/head)
+    qwen3omni_audio         # thinker.model.audio_tower.*        (+ mel feature extractor)
+    qwen3omni_vision        # thinker.model.visual.*             (+ image / video processors)
+    qwen3omni_text_encoder  # thinker.model.language_model.embed_tokens + thinker.lm_head + tokenizer
+    qwen3omni_llm           # the rest of thinker.model.language_model.*  (decoder layers, no wte/head)
     qwen3omni_talker        # talker.*                         (the speech head)
     qwen3omni_codec         # code2wav.*                       (vocoder; encoder half from Mimi)
 
-The prefixes are the upstream ones, so every source tensor routes to exactly one
-module. Two orderings are load-bearing and expressed by prefix length rather than
-by list order, because a source key belongs to the module whose prefix is the
-**longest** match: ``thinker.model.embed_tokens.`` beats the backbone's shorter
-``thinker.model.``, and ``thinker.lm_head.`` is claimed by the text encoder.
+transformers 5.23.0 inserted the `*ThinkerModel` hop, so the towers and the text
+backbone hang off `thinker.model.`; a pre-5.23 checkpoint spells them
+`thinker.audio_tower.*`, `thinker.visual.*` and `thinker.model.*`. Every module
+lists both, because the layout matches by longest prefix rather than by list
+order: ``thinker.model.language_model.embed_tokens.`` beats the backbone's
+shorter ``thinker.model.language_model.``, and ``thinker.lm_head.`` is claimed
+by the text encoder.
 
 ``qwen3omni_codec`` is the one module this layout cannot complete on its own:
 Qwen3-Omni released only the decoder half of its audio codec, so the encoder
@@ -163,17 +165,31 @@ QWEN3OMNI_HF_LAYOUT = OmniHFLayout(
             # The module wraps the tower as ``self.audio_tower`` (the converter
             # loads the same bucket into it), so the prefix is *kept* rather than
             # stripped: ``conv2d1.weight`` would name no parameter.
-            key_prefixes=(("thinker.audio_tower.", "audio_tower."),),
+            #
+            # transformers 5.23.0 inserted `*ThinkerModel`, so the tower now sits at
+            # `model.audio_tower`. Both spellings are listed; the layout matches the
+            # longest prefix, so the newer one wins when present.
+            key_prefixes=(
+                ("thinker.model.audio_tower.", "audio_tower."),
+                ("thinker.audio_tower.", "audio_tower."),
+            ),
             build_config=_audio_config,
             build_assets=_mel_extractor,
         ),
         "qwen3omni_vision": OmniHFModuleLayout(
-            key_prefixes=(("thinker.visual.", "visual."),),
+            key_prefixes=(
+                ("thinker.model.visual.", "visual."),
+                ("thinker.visual.", "visual."),
+            ),
             build_config=_vision_config,
             build_assets=_media_processors,
         ),
         "qwen3omni_text_encoder": OmniHFModuleLayout(
+            # The embedding and head now hang off `model.language_model.` because of
+            # the 5.23.0 `*ThinkerModel` layer; the older flat spelling is kept so
+            # pre-5.23 checkpoints still split.
             key_prefixes=(
+                ("thinker.model.language_model.embed_tokens.", "embed_tokens."),
                 ("thinker.model.embed_tokens.", "embed_tokens."),
                 ("thinker.lm_head.", "lm_head."),
             ),
@@ -181,7 +197,10 @@ QWEN3OMNI_HF_LAYOUT = OmniHFLayout(
             build_assets=_tokenizer,
         ),
         "qwen3omni_llm": OmniHFModuleLayout(
-            key_prefixes=(("thinker.model.", "language_model."),),
+            key_prefixes=(
+                ("thinker.model.language_model.", "language_model."),
+                ("thinker.model.", "language_model."),
+            ),
             build_config=_llm_config,
         ),
         "qwen3omni_talker": OmniHFModuleLayout(
