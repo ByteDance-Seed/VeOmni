@@ -255,6 +255,14 @@ def test_audio_preprocessor_encoder_and_sp_scatter():
     assert model._check_and_adjust_attn_implementation("sdpa") == "sdpa"
     assert model.forward(input_features=None, feature_lens=None) == {"audio_embeds": None}
 
+    # Empty audio batches must return non-empty kwargs for FSDP2 root pre-forward compatibility.
+    text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
+    empty_pre = model.forward_pre(conversation_list=text_only_conv)
+    assert empty_pre == {"input_features": None}
+    empty_fwd = model.forward(**empty_pre)
+    assert empty_fwd == {"audio_embeds": None}
+    assert model.forward_post(**empty_fwd) == {"conversation_list": text_only_conv}
+
     items = [
         ConversationItem(type="audio", value=torch.randn(m, NUM_MEL_BINS), role="user", meta={_OMNI_MEL_LEN: m})
         for m in (13, 100, 201)
@@ -1243,7 +1251,7 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
 
     from veomni.distributed.parallel_state import clear_parallel_state
     from veomni.distributed.utils import sort_fqn_by_submodule_first
-    from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
+    from veomni.models.seed_omni.utils.dispatch import call_graph_endpoint
     from veomni.utils.device import (
         IS_CUDA_AVAILABLE,
         IS_NPU_AVAILABLE,

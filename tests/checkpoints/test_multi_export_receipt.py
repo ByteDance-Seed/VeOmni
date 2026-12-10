@@ -107,7 +107,7 @@ def test_train_end_does_not_retain_optimizer_during_hf_export(tmp_path):
 
 def _real_multi_save_worker(rank, directory, scope, cadence, same_output, target_exists, endpoint):
     from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
-    from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
+    from veomni.models.seed_omni.omni_model_runtime import OmniModelRuntime
 
     dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:

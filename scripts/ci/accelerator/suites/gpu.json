@@ -500,13 +500,13 @@
     ]
   },
   {
-    "name": "muon-offload-parallel-unit",
+    "name": "muon-offload-unit",
     "suite": "unit",
     "conditional": false,
     "args": [
       "-s",
       "-x",
-      "tests/optim/test_muon_offload_parallel.py"
+      "tests/optim/test_muon_offload.py"
     ]
   },
   {
@@ -517,6 +517,16 @@
       "-s",
       "-x",
       "tests/optim/test_optimizer_vlm_param_groups.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
     ]
   },
   {

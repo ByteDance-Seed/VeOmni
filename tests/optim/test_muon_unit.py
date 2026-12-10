@@ -297,6 +297,26 @@ class TestSplit:
             "layers.0.self_attn.compressor.indexer.kv_proj.weight",
         }
 
+    def test_extra_adamw_name_patterns_validation(self):
+        """`extra_adamw_name_patterns` routes matching weights to AdamW and rejects non-sequence strings."""
+        model = nn.Module()
+        model.keep_muon = nn.Linear(16, 16, bias=False)
+        model.custom_gate = nn.Linear(16, 8, bias=False)
+
+        _, _, muon_names, adamw_names = split_muon_adamw_params(
+            model,
+            extra_adamw_name_patterns=["custom_gate"],
+        )
+        assert muon_names == ["keep_muon.weight"]
+        assert adamw_names == ["custom_gate.weight"]
+
+        with pytest.raises(ValueError, match="extra_adamw_name_patterns"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns="custom_gate")
+        with pytest.raises(ValueError, match="extra_adamw_name_patterns"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns=b"custom_gate")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="must all be strings"):
+            split_muon_adamw_params(model, extra_adamw_name_patterns=["custom_gate", 123])  # type: ignore[list-item]
+
 
 class TestParamShapeEligibility:
     """``DistributedMuon`` must accept 2D/3D and reject 1D/4D+."""
@@ -1455,8 +1475,8 @@ class TestMuonStateOffload:
         p.grad = torch.randn_like(p)
         opt.step()
 
-        assert p in opt._host_momentum
-        host_buf = opt._host_momentum[p]
+        assert p in opt._host_states
+        host_buf = opt._host_states[p]["momentum_buffer"]
         assert host_buf.device.type == "cpu"
         # ``self.state[p]["momentum_buffer"]`` aliases the CPU host buffer directly
         # (zero accelerator storage), matching ``SwapAdamW``.
@@ -1483,11 +1503,15 @@ class TestMuonStateOffload:
         resumed = DistributedMuon([p2], lr=1e-2, momentum=0.9, state_offload=True, ns_implementation="std")
         resumed.load_state_dict(saved)
 
-        assert p2 in resumed._host_momentum
-        torch.testing.assert_close(resumed._host_momentum[p2], opt._host_momentum[p], atol=0.0, rtol=0.0)
+        assert p2 in resumed._host_states
+        torch.testing.assert_close(
+            resumed._host_states[p2]["momentum_buffer"], opt._host_states[p]["momentum_buffer"], atol=0.0, rtol=0.0
+        )
         # Bound state aliases the restored CPU buffer (not an extra copy).
         assert resumed.state[p2]["momentum_buffer"].device.type == "cpu"
-        assert resumed.state[p2]["momentum_buffer"].data_ptr() == resumed._host_momentum[p2].data_ptr()
+        assert (
+            resumed.state[p2]["momentum_buffer"].data_ptr() == resumed._host_states[p2]["momentum_buffer"].data_ptr()
+        )
 
         # Shape mismatch on a later parameter must fail before mutating any
         # earlier host buffer or installing the checkpoint's hyperparameters.
@@ -1497,8 +1521,8 @@ class TestMuonStateOffload:
         w_a.grad = torch.randn_like(w_a)
         w_b.grad = torch.randn_like(w_b)
         live.step()
-        mom_a_before = live._host_momentum[w_a].clone()
-        mom_b_before = live._host_momentum[w_b].clone()
+        mom_a_before = live._host_states[w_a]["momentum_buffer"].clone()
+        mom_b_before = live._host_states[w_b]["momentum_buffer"].clone()
         bad_sd = live.state_dict()
         bad_sd["param_groups"][0]["lr"] = 5e-1
         bad_sd["state"][0] = {"momentum_buffer": torch.full((8, 16), 7.0)}
@@ -1506,8 +1530,8 @@ class TestMuonStateOffload:
         with pytest.raises(ValueError, match="has shape"):
             live.load_state_dict(bad_sd)
         assert live.param_groups[0]["lr"] == 1e-2
-        torch.testing.assert_close(live._host_momentum[w_a], mom_a_before, atol=0.0, rtol=0.0)
-        torch.testing.assert_close(live._host_momentum[w_b], mom_b_before, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(live._host_states[w_a]["momentum_buffer"], mom_a_before, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(live._host_states[w_b]["momentum_buffer"], mom_b_before, atol=0.0, rtol=0.0)
 
         # And the resumed optimizer continues along the same trajectory, from the
         # same parameter and momentum values.
@@ -1770,11 +1794,11 @@ def test_state_offload_does_not_make_a_save_run_a_step(monkeypatch):
     opt.zero_grad(set_to_none=True)
 
     before = p.detach().clone()
-    mom_before = opt._host_momentum[p].clone()
+    mom_before = opt._host_states[p]["momentum_buffer"].clone()
     _init_optim_state(opt)
     assert not calls, "the checkpoint path ran a full optimizer step"
     torch.testing.assert_close(p.detach(), before, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(opt._host_momentum[p], mom_before, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(opt._host_states[p]["momentum_buffer"], mom_before, atol=0.0, rtol=0.0)
 
     # Several saves in a row: the guard must hold every time, not just once.
     for _ in range(2):
@@ -1793,7 +1817,7 @@ def test_state_offload_does_not_make_a_save_run_a_step(monkeypatch):
     monkeypatch.setattr(resumed, "step", lambda *a, **k: (resumed_calls.append(1), real_resumed_step(*a, **k))[1])
     _init_optim_state(resumed)
     assert not resumed_calls, "post-resume _init_optim_state ran a step"
-    torch.testing.assert_close(resumed._host_momentum[p2], mom_before, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(resumed._host_states[p2]["momentum_buffer"], mom_before, atol=0.0, rtol=0.0)
 
     # Exported checkpoint carries only standard Muon keys.
     for state in opt.state_dict()["state"].values():

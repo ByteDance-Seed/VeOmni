@@ -13,13 +13,12 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen2_5_omni.modeling_qwen2_5_omni
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import copy
 import math
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -38,7 +37,6 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    CausalLMOutputWithPast,
 )
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
@@ -660,18 +658,6 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
 ############################
 
 
-@auto_docstring
-@dataclass
-class Qwen2_5OmniThinkerCausalLMOutputWithPast(CausalLMOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The rope index difference between sequence length and multimodal rope.
-        The attribute is deprecated and will be removed in v5.20, use `model.base_model.rope_deltas` instead.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
-
-
 # ======================================================================
 # [MODIFIED CLASS] Qwen2_5OmniAudioAttention
 # Methods patched: forward, __init__
@@ -1228,8 +1214,7 @@ class Qwen2_5OmniVisionAttention(nn.Module):
         query_states = self.q(hidden_states).reshape(seq_length, self.num_heads, -1)
         key_states = self.k(hidden_states).reshape(seq_length, self.num_heads, -1)
         value_states = self.v(hidden_states).reshape(seq_length, self.num_heads, -1)
-        cos = torch.cat((position_embeddings.cos(), position_embeddings.cos()), dim=-1)
-        sin = torch.cat((position_embeddings.sin(), position_embeddings.sin()), dim=-1)
+        cos, sin = position_embeddings
         query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin)
 
         query_states = query_states.transpose(0, 1).unsqueeze(0)
@@ -1341,6 +1326,14 @@ class Qwen2_5OmniVisionBlock(GradientCheckpointingLayer):
 
 
 class Qwen2_5_VisionRotaryEmbedding(nn.Module):
+    """Axial 2D vision RoPE returning a ``(cos, sin)`` pair.
+
+    transformers 5.23.0 moved the ``cos``/``sin`` evaluation and the
+    ``cat([freq_hw, freq_hw])`` duplication into the rotary module itself, so
+    attention consumers now receive ready-to-use tables instead of raw angles.
+    This mirrors that split: the math is unchanged, only where it happens moved.
+    """
+
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
         super().__init__()
         self.dim = dim
@@ -1348,8 +1341,9 @@ class Qwen2_5_VisionRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        return (position_ids.unsqueeze(-1) * self.inv_freq).flatten(1)
+    def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        angles = (position_ids.unsqueeze(-1) * self.inv_freq).flatten(1)
+        return torch.cat((angles.cos(), angles.cos()), dim=-1), torch.cat((angles.sin(), angles.sin()), dim=-1)
 
 
 class Qwen2_5_VisionPatchEmbed(nn.Module):
@@ -1450,8 +1444,9 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
             stacklevel=2,
         )
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
-        rotary_pos_emb = self.rotary_pos_emb(position_ids)
-        return rotary_pos_emb
+        # Deprecated helper keeps returning raw angles for compatibility; the
+        # `(cos, sin)` pair comes from the rotary module.
+        return (position_ids.unsqueeze(-1) * self.rotary_pos_emb.inv_freq).flatten(1)
 
     def get_window_index(self, grid_thw):
         warnings.warn(
@@ -1597,9 +1592,14 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
         hidden_states = hidden_states.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
         hidden_states = hidden_states[window_index, :, :]
         hidden_states = hidden_states.reshape(seq_len, -1)
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
-        rotary_pos_emb = rotary_pos_emb[window_index, :, :]
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+        # `rotary_pos_emb` is a `(cos, sin)` pair since the 5.23.0 split; both tables
+        # need the same window permutation and SP slicing as the hidden states.
+        rotary_pos_emb = tuple(
+            table.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)[window_index, :, :].reshape(
+                seq_len, -1
+            )
+            for table in rotary_pos_emb
+        )
 
         # --- Patch.1 ---
         # Re-pad + slice along seq dim so each rank holds an evenly-sized shard
@@ -1608,7 +1608,9 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
         if get_parallel_state().sp_enabled:
             if sp_padding_size > 0:
                 hidden_states = pad_tensor(hidden_states, dim=0, padding_size=sp_padding_size)
-                rotary_pos_emb = pad_tensor(rotary_pos_emb, dim=0, padding_size=sp_padding_size)
+                rotary_pos_emb = tuple(
+                    pad_tensor(table, dim=0, padding_size=sp_padding_size) for table in rotary_pos_emb
+                )
                 # Precomputed cu_seqlens / cu_window_seqlens already carry the
                 # SP-pad tail entry; only the fallback path extends them here.
                 if not use_precompute:
@@ -1617,7 +1619,7 @@ class Qwen2_5OmniVisionEncoder(Qwen2_5OmniPreTrainedModel):
                     cu_window_seqlens = torch.cat([cu_window_seqlens, new_cumsum.unsqueeze(0)], dim=0)
 
             hidden_states = slice_input_tensor(hidden_states, dim=0, group=get_parallel_state().sp_group)
-            rotary_pos_emb = slice_input_tensor(rotary_pos_emb, dim=0)
+            rotary_pos_emb = tuple(slice_input_tensor(table, dim=0) for table in rotary_pos_emb)
         # --- Patch.1 ---
 
         for layer_num, blk in enumerate(self.blocks):
@@ -2076,6 +2078,70 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
 # ======================================================================
 
 
+# ======================================================================
+# [NEW CLASS] Qwen2_5OmniThinkerModel
+# ======================================================================
+@auto_docstring(
+    custom_intro="""
+    The Qwen2.5OmniThinker model which consists of an audio backbone and a language model.
+    """
+)
+class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModelForConditionalGeneration):
+    """Container for the thinker's modality towers plus the text backbone.
+
+    transformers 5.23.0 hoisted ``audio_tower`` / ``visual`` / ``language_model``
+    out of ``Qwen2_5OmniThinkerForConditionalGeneration`` into this intermediate
+    module, which prefixes every one of their parameters with ``model.``. VeOmni
+    mirrors that layout so checkpoints round-trip with upstream; existing
+    checkpoints in the pre-5.23 shape are remapped by
+    ``_checkpoint_conversion_mapping`` on the conditional-generation class.
+
+    Feature extraction and 3D position ids intentionally stay on the
+    conditional-generation class, which already implements VeOmni's patched
+    versions; this class only owns the module tree and forwards to the text
+    backbone.
+    """
+
+    config: Qwen2_5OmniThinkerConfig
+    _keys_to_ignore_on_load_unexpected = [r"^talker", r"^token2wav"]
+    # Use leaf block classes rather than the parent encoder containers:
+    # `PreTrainedModel.post_init()` merges children's `_no_split_modules` into
+    # `Qwen2_5OmniThinkerForConditionalGeneration`, and selecting both a parent
+    # encoder and its checkpointed child blocks breaks FSDP2 / async-offload
+    # wrapping invariants.
+    _no_split_modules = [
+        "Qwen2_5OmniAudioEncoderLayer",
+        "Qwen2_5OmniVisionBlock",
+        "Qwen2_5OmniDecoderLayer",
+    ]
+    # Copied from upstream, which sets this and no `_can_record_outputs`: the
+    # backbone propagates `hidden_states` on its own, so recording would be
+    # redundant here. Kept for parity so `torch.compile` fullgraph eligibility
+    # matches the module tree this class mirrors.
+    _can_compile_fullgraph = True
+
+    def __init__(self, config: Qwen2_5OmniThinkerConfig):
+        super().__init__(config)
+        self.audio_tower = Qwen2_5OmniAudioEncoder._from_config(config.audio_config)
+        self.visual = Qwen2_5OmniVisionEncoder._from_config(config.vision_config)
+        self.language_model = Qwen2_5OmniThinkerTextModel._from_config(config.text_config)
+        self.spatial_merge_size = config.vision_config.spatial_merge_size
+        self.rope_deltas = None
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    def set_input_embeddings(self, value):
+        self.language_model.set_input_embeddings(value)
+
+    def get_decoder(self):
+        return self.language_model
+
+    def forward(self, *args, **kwargs):
+        return self.language_model(*args, **kwargs)
+
+
 @auto_docstring(
     custom_intro="""
     The Qwen2.5OmniThinker model which consists of an audio backbone and a language model.
@@ -2084,7 +2150,17 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
 class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForConditionalGeneration, GenerationMixin):
     config: Qwen2_5OmniThinkerConfig
     base_model_prefix = "thinker"
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+    # transformers 5.23.0 moved the modality towers and the text backbone under
+    # `model.` and the text backbone from `model.<layer>` to
+    # `model.language_model.<layer>`. These patterns remap checkpoints written in
+    # the pre-5.23 flat layout (`audio_tower.*`, `visual.*`, `model.layers.*`) onto
+    # the current one; `_convert_weight_key` applies the first pattern that matches.
+    _checkpoint_conversion_mapping = {
+        r"^audio_tower\.": "model.audio_tower.",
+        r"^visual\.": "model.visual.",
+        r"^model\.(?!language_model\.|audio_tower\.|visual\.)": "model.language_model.",
+    }
     _no_split_modules = [
         "Qwen2_5OmniAudioEncoderLayer",
         "Qwen2_5OmniVisionBlock",
@@ -2114,13 +2190,10 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
     # ================================================================
     def __init__(self, config):
         super().__init__(config)
-        self.audio_tower = Qwen2_5OmniAudioEncoder._from_config(config.audio_config)
-        self.visual = Qwen2_5OmniVisionEncoder._from_config(config.vision_config)
         self.vocab_size = config.text_config.vocab_size
-        self.model = Qwen2_5OmniThinkerTextModel._from_config(config.text_config)
+        self.model = Qwen2_5OmniThinkerModel._from_config(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.spatial_merge_size = config.vision_config.spatial_merge_size
-        self.rope_deltas = None
         impl = config.ops_config.cross_entropy_loss_implementation
         self.veomni_ce = VeomniOp("cross_entropy_loss", "standard", impl)
         self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
@@ -2134,8 +2207,28 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
 
     def get_decoder(self):
         # `base_model_prefix = "thinker"` means `self.base_model` falls back to `self`, so
-        # the default `get_decoder` can't find the LLM. The text model lives on `self.model`.
-        return self.model
+        # the default `get_decoder` can't find the LLM. The text model lives on
+        # `self.model.language_model`.
+        return self.model.language_model
+
+    @property
+    def rope_deltas(self):
+        """Proxy the rope delta cache owned by the inner thinker model.
+
+        transformers 5.23.0 moved ``rope_deltas`` onto ``Qwen2_5OmniThinkerModel``;
+        generation helpers on this class still read and write it directly. The
+        property tolerates being touched before ``self.model`` exists, which happens
+        inside ``nn.Module.__setattr__`` during construction.
+        """
+        model = self.__dict__.get("_modules", {}).get("model")
+        return None if model is None else model.rope_deltas
+
+    @rope_deltas.setter
+    def rope_deltas(self, value):
+        model = self.__dict__.get("_modules", {}).get("model")
+        if model is None:
+            return
+        model.rope_deltas = value
 
     # ================================================================
     # Patch: Qwen2_5OmniThinkerForConditionalGeneration.get_video_features
@@ -2156,8 +2249,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
             The temporal, height and width of feature shape of each video in LLM.
         """
-        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
-        return self.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
+        pixel_values_videos = pixel_values_videos.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen2_5OmniThinkerForConditionalGeneration.get_image_features
@@ -2179,8 +2272,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
             The temporal, height and width of feature shape of each image in LLM.
         """
-        pixel_values = pixel_values.type(self.visual.dtype)
-        return self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
+        pixel_values = pixel_values.type(self.model.visual.dtype)
+        return self.model.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
 
     # ================================================================
     # Patch: Qwen2_5OmniThinkerForConditionalGeneration.get_audio_features
@@ -2200,10 +2293,10 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
         audio_feature_lengths (`torch.LongTensor` of shape `(num_audios)`, *optional*):
             The length of feature shape of each audio in LLM.
         """
-        audio_feat_lengths, _audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
+        audio_feat_lengths, _audio_output_lengths = self.model.audio_tower._get_feat_extract_output_lengths(
             audio_feature_lengths
         )
-        audio_outputs = self.audio_tower(
+        audio_outputs = self.model.audio_tower(
             input_features,
             feature_lens=audio_feature_lengths,
             aftercnn_lens=audio_feat_lengths,
@@ -2420,7 +2513,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.3 ---
-            fake_audio = self.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
+            fake_audio = self.model.audio_tower.dummy_forward().last_hidden_state.mean() * 0.0
             fake_audio = fake_audio.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_audio
             # --- Patch.3 ---
@@ -2442,7 +2535,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.3 ---
-            fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
+            fake_embeds = self.model.visual.dummy_forward().pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
             # --- Patch.3 ---
@@ -2462,7 +2555,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
         elif get_parallel_state().fsdp_enabled:
             # --- Patch.3 ---
-            fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
+            fake_embeds = self.model.visual.dummy_forward().pooler_output.mean() * 0.0
             fake_embeds = fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds + fake_embeds
             # --- Patch.3 ---
@@ -2911,6 +3004,17 @@ class Qwen2_5OmniForConditionalGeneration(Qwen2_5OmniPreTrainedModel, Generation
         "Qwen2_5OmniTalkerForConditionalGeneration",
         "Qwen2_5OmniToken2WavModel",
     ]
+    # transformers 5.23.0 inserted `*ThinkerModel` between the thinker and its
+    # towers/backbone. A pre-5.23 checkpoint uses `thinker.audio_tower.*`,
+    # `thinker.visual.*` and `thinker.model.layers.*`; the model now expects the
+    # `model.`-rooted forms. Mapping lives on this outer class because that is what
+    # `build_foundation_model()` instantiates and what `load_model_weights()`
+    # receives, with `thinker.`-prefixed keys.
+    _checkpoint_conversion_mapping = {
+        r"^thinker\.audio_tower\.": "thinker.model.audio_tower.",
+        r"^thinker\.visual\.": "thinker.model.visual.",
+        r"^thinker\.model\.(?!language_model\.|audio_tower\.|visual\.)": "thinker.model.language_model.",
+    }
 
     # ================================================================
     # Patch: Qwen2_5OmniForConditionalGeneration.__init__
