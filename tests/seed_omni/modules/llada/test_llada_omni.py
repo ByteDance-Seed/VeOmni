@@ -365,7 +365,11 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
     # img2 (len 10) did not fit in remaining budget and was dropped whole rather than split.
     assert img2 not in interleaved[0]
 
-    # Modeling owns the stochastic masking RNG (checkpointed via rng_state_dict / load_rng_state_dict).
+    # The trainable LLM owns the stochastic masking RNG (checkpointed via rng_state_dict / load_rng_state_dict)
+    # while LladaTextEncoder only embeds clean tokens + mask_embed, so frozen text encoders (e.g. LoRA) keep
+    # their corruption RNG stream across DCP resume.
+    from veomni.models.seed_omni.modules.llada.llm.configuration import LladaLlmConfig
+
     def _make_clean_sample() -> list[list[ConversationItem]]:
         conv = [
             [
@@ -379,31 +383,64 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
         return conv
 
     te = LladaTextEncoder(
-        LladaTextEncoderConfig(
-            vocab_size=1024, hidden_size=16, mask_token_id=999, mask_seed=7, tie_word_embeddings=False
-        )
+        LladaTextEncoderConfig(vocab_size=1024, hidden_size=16, mask_token_id=999, tie_word_embeddings=False)
     )
+    assert not hasattr(te, "rng_state_dict")
+    llm_cfg_dict = _tiny_llada_config().to_dict()
+    llm_cfg_dict.update(
+        {
+            "vocab_size": 1024,
+            "hidden_size": 16,
+            "mask_token_id": 999,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+        }
+    )
+    llm = LladaLlm(LladaLlmConfig(text_config=llm_cfg_dict, mask_seed=7, attn_implementation="eager"))
     torch.manual_seed(1234)
     global_before = torch.get_rng_state()
     conv_a = _make_clean_sample()
     conv_b = _make_clean_sample()
-    te.encode_pre(conversation_list=conv_a)
-    rng_snapshot = te.rng_state_dict()
-    te.encode_pre(conversation_list=conv_b)
+    enc_a = te.encode_post(**te.encode(**te.encode_pre(conversation_list=conv_a)))
+    assert "loss_weight" not in conv_a[0][0].value
+    llm_in_a = llm.forward_pre(conversation_list=conv_a, **enc_a)
+    # Embedding replacement at masked positions must match direct embed_tokens(masked_ids) bit-for-bit.
+    expected_emb_a = te.embed_tokens(conv_a[0][0].value["input_ids"].unsqueeze(0))
+    assert torch.equal(llm_in_a["inputs_embeds"], expected_emb_a)
+    rng_snapshot = llm.rng_state_dict()
+    enc_b = te.encode_post(**te.encode(**te.encode_pre(conversation_list=conv_b)))
+    llm.forward_pre(conversation_list=conv_b, **enc_b)
     assert torch.equal(torch.get_rng_state(), global_before)
     assert not torch.equal(conv_a[0][0].value["input_ids"], conv_b[0][0].value["input_ids"])
 
     # Restoring rng_state_dict reproduces the exact next mask draw on resume.
-    te_resumed = LladaTextEncoder(
-        LladaTextEncoderConfig(
-            vocab_size=1024, hidden_size=16, mask_token_id=999, mask_seed=0, tie_word_embeddings=False
-        )
-    )
-    te_resumed.load_rng_state_dict(rng_snapshot)
+    llm_resumed = LladaLlm(LladaLlmConfig(text_config=llm_cfg_dict, mask_seed=0, attn_implementation="eager"))
+    llm_resumed.load_rng_state_dict(rng_snapshot)
     conv_b_resumed = _make_clean_sample()
-    te_resumed.encode_pre(conversation_list=conv_b_resumed)
+    enc_b_resumed = te.encode_post(**te.encode(**te.encode_pre(conversation_list=conv_b_resumed)))
+    llm_resumed.forward_pre(conversation_list=conv_b_resumed, **enc_b_resumed)
     assert torch.equal(conv_b[0][0].value["input_ids"], conv_b_resumed[0][0].value["input_ids"])
     assert torch.equal(conv_b[0][0].value["loss_weight"], conv_b_resumed[0][0].value["loss_weight"])
+
+    # Wrapped lm_head (e.g. LoraLinear without .weight/.bias) must route through _project + eager CE.
+    class _WrappedHead(torch.nn.Module):
+        def __init__(self, base: torch.nn.Linear):
+            super().__init__()
+            self.base_layer = base
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base_layer(x)
+
+    orig_head = te.lm_head
+    te.lm_head = _WrappedHead(orig_head)
+    wrapped_out = te.decode(
+        hidden_states=torch.randn(1, 4, 16),
+        labels=torch.tensor([[-100, 3, -100, 5]], dtype=torch.long),
+        loss_weight=torch.tensor([[0.0, 0.5, 0.0, 0.5]], dtype=torch.float32),
+    )
+    assert torch.isfinite(wrapped_out["loss"])
+    te.lm_head = orig_head
 
 
 def test_llada_hf_layout_olmo_routing_and_raw_configs(tmp_path: Path):

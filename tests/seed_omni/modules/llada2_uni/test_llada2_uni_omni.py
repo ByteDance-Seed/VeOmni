@@ -409,3 +409,27 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
     save_file({"model.language_model.z": torch.zeros(1)}, bad_prefix / "image_tokenizer" / "model.safetensors")
     with pytest.raises(ValueError, match="outside `model.visual` / `model.vqmodel`"):
         LLADA2_UNI_HF_LAYOUT.source_weight_files(str(bad_prefix))
+
+    # 6. Wrapped lm_head (e.g. LoraLinear without .weight/.bias) routes through _project + eager CE
+    from veomni.models.seed_omni.modules.llada2_uni.text_encoder.configuration import LladaUniTextEncoderConfig
+    from veomni.models.seed_omni.modules.llada2_uni.text_encoder.modeling import LladaUniTextEncoder
+
+    class _WrappedHead(torch.nn.Module):
+        def __init__(self, base: torch.nn.Linear):
+            super().__init__()
+            self.base_layer = base
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base_layer(x)
+
+    uni_te = LladaUniTextEncoder(
+        LladaUniTextEncoderConfig(vocab_size=64, hidden_size=16, pad_token_id=0, tie_word_embeddings=False)
+    )
+    uni_te.lm_head = _WrappedHead(uni_te.lm_head)
+    wrapped_res = uni_te.decode(
+        hidden_states=torch.randn(4, 16),
+        labels=torch.tensor([-100, 3, -100, 5], dtype=torch.long),
+        loss_weight=torch.tensor([0.0, 0.5, 0.0, 0.5], dtype=torch.float32),
+        num_samples=1,
+    )
+    assert torch.isfinite(wrapped_res["loss"])

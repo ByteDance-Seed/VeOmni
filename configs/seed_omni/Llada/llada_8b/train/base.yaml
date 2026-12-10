@@ -9,9 +9,9 @@
 # `LLADA_HF_LAYOUT`, or a pre-split SeedOmni directory from `scripts/seed_omni/convert_model.py`.
 #
 # Training DAG: `llada_text_encoder.encode -> llada_llm -> llada_text_encoder.decode -> end`.
-# `llada_text_encoder.encode` draws per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`)
-# and `llada_text_encoder.decode` divides the local sum by the step's sample count --
-# the `Eq. 13` normalization the objective defines.
+# `llada_llm` draws per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`)
+# using its checkpointed RNG, and `llada_text_encoder.decode` divides the local sum by the
+# step's sample count -- the `Eq. 13` normalization the objective defines.
 model:
   model_path: LLaDA-8B-Instruct
   model_config:

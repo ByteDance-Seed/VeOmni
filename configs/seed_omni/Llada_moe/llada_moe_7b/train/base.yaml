@@ -8,11 +8,11 @@
 # `model.model_path` accepts a native upstream LLaDA-MoE checkpoint directly via
 # `LLADA_MOE_HF_LAYOUT`, or a pre-split SeedOmni directory from `scripts/seed_omni/convert_model.py`.
 #
-# Same objective as the dense LLaDA module: `llada_text_encoder.encode` draws
-# per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`) and the module divides the
-# local sum by the step's global sample count. The router load-balancing term is
-# added *after* that division, because folding a per-token mean into a
-# sample-mean would rescale it with the batch composition.
+# Same objective as the dense LLaDA module: `llada_moe_llm` draws
+# per-sample corruption (`t ~ U(mask_eps, 1)`, weights `1/(t*N)`) using its checkpointed RNG,
+# and `llada_text_encoder.decode` divides the local sum by the step's global sample count.
+# The router load-balancing term is added *after* that division, because folding a per-token
+# mean into a sample-mean would rescale it with the batch composition.
 model:
   model_path: LLaDA-MoE-7B-A1B-Instruct
   model_config:

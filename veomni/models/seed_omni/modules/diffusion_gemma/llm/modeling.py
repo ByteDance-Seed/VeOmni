@@ -1463,6 +1463,8 @@ _SELF_COND_KEYS = (
     "mm_token_type_ids",
     "decoder_attention_mask",
     "decoder_position_ids",
+    "encoder_cu_seqlens",
+    "encoder_max_seqlen",
     "pack_samples",
     "self_conditioning_active",
     "self_conditioning_batch_invariant",
@@ -1479,6 +1481,8 @@ _FORWARD_KEYS = (
     "mm_token_type_ids",
     "decoder_attention_mask",
     "decoder_position_ids",
+    "encoder_cu_seqlens",
+    "encoder_max_seqlen",
     "self_conditioning_embeddings",
     "self_conditioning_mask",
     "pack_samples",
@@ -1600,26 +1604,30 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         past_key_values: Cache | None = None,
         mm_token_type_ids: torch.LongTensor | None = None,
         pack_samples: bool = False,
+        encoder_cu_seqlens: torch.Tensor | None = None,
+        encoder_max_seqlen: int | None = None,
         **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         text_cfg = self._inner_config.text_config
+        precomputed_packed = encoder_cu_seqlens is not None and encoder_max_seqlen is not None
         if pack_samples:
             if isinstance(attention_mask, torch.Tensor):
-                zeros = attention_mask == 0
-                if bool(zeros.any()):
-                    state = get_parallel_state()
-                    pad_count = int(zeros.sum().item())
-                    # Packed rows allow only trailing SP alignment padding (< sp_size
-                    # contiguous zeros at the end of the single packed row).
-                    is_valid_sp_tail = (
-                        state.sp_size > 1
-                        and attention_mask.dim() == 2
-                        and attention_mask.shape[0] == 1
-                        and pad_count < state.sp_size
-                        and bool((attention_mask[:, -pad_count:] == 0).all())
-                    )
-                    if not is_valid_sp_tail:
-                        raise ValueError(f"a packed encoder row cannot carry padding ({pad_count} zeros).")
+                if not precomputed_packed:
+                    zeros = attention_mask == 0
+                    if bool(zeros.any()):
+                        state = get_parallel_state()
+                        pad_count = int(zeros.sum().item())
+                        # Packed rows allow only trailing SP alignment padding (< sp_size
+                        # contiguous zeros at the end of the single packed row).
+                        is_valid_sp_tail = (
+                            state.sp_size > 1
+                            and attention_mask.dim() == 2
+                            and attention_mask.shape[0] == 1
+                            and pad_count < state.sp_size
+                            and bool((attention_mask[:, -pad_count:] == 0).all())
+                        )
+                        if not is_valid_sp_tail:
+                            raise ValueError(f"a packed encoder row cannot carry padding ({pad_count} zeros).")
                 attention_mask = None
             if mm_token_type_ids is not None:
                 raise ValueError("a packed encoder row cannot carry images (`mm_token_type_ids`).")
@@ -1651,7 +1659,13 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 raise ValueError("a packed encoder row builds its own visibility and cannot honour `attention_mask`.")
             if past_key_values is not None and past_key_values.get_seq_length() != 0:
                 raise ValueError("a packed encoder row must prefill into an empty cache.")
-            packed_segments = encoder_segments(position_ids)
+            if precomputed_packed:
+                packed_segments = (
+                    encoder_cu_seqlens.to(device=inputs_embeds.device, dtype=torch.int32),
+                    int(encoder_max_seqlen),
+                )
+            else:
+                packed_segments = encoder_segments(position_ids)
             cu_seqlens, _ = packed_segments
             total_tokens = inputs_embeds.shape[1]
             dropout = text_cfg.attention_dropout if self.training else 0.0
@@ -1802,6 +1816,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         decoder_attention_mask: torch.Tensor | dict | None,
         decoder_position_ids: torch.LongTensor | None,
         packed_position_ids: torch.LongTensor | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> BaseModelOutput:
         token_ndim = decoder_inputs_embeds.ndim - 1
@@ -1858,6 +1873,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 decoder_attention_mask=decoder_attention_mask,
                 decoder_position_ids=decoder_position_ids,
                 packed_position_ids=packed_position_ids,
+                encoder_cu_seqlens=encoder_cu_seqlens,
                 **kwargs,
             )
 
@@ -1907,6 +1923,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         decoder_attention_mask: torch.Tensor | dict | None,
         decoder_position_ids: torch.LongTensor | None,
         packed_position_ids: torch.LongTensor | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> BaseModelOutput:
         batch_size, num_canvases, canvas_length, hidden_size = decoder_inputs_embeds.shape
@@ -1948,9 +1965,12 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 raise ValueError("a packed row derives its own `decoder_position_ids`.")
             if batch_size != 1:
                 raise ValueError(f"packing puts every sample in one row, got batch_size={batch_size}.")
-            cu_seqlens, _ = encoder_segments(packed_position_ids)
-            if int(cu_seqlens[-1]) != cache_length:
-                raise ValueError(f"packed row covers {int(cu_seqlens[-1])} tokens vs cache {cache_length}.")
+            if encoder_cu_seqlens is not None:
+                cu_seqlens = encoder_cu_seqlens.to(device=device, dtype=torch.int32)
+            else:
+                cu_seqlens, _ = encoder_segments(packed_position_ids)
+                if int(cu_seqlens[-1]) != cache_length:
+                    raise ValueError(f"packed row covers {int(cu_seqlens[-1])} tokens vs cache {cache_length}.")
             decoder_position_ids = packed_canvas_positions(full_lo, full_hi, cu_seqlens, canvas_length)
         elif decoder_position_ids is None:
             block = torch.arange(cache_length, cache_length + canvas_length, device=device, dtype=torch.long)
@@ -1991,6 +2011,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         self_conditioning_embeddings: torch.FloatTensor | None = None,
         self_conditioning_mask: torch.BoolTensor | None = None,
         pack_samples: bool | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
+        encoder_max_seqlen: int | None = None,
         past_key_values: Cache | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, Cache | None]:
         use_pack = False if pack_samples is False else _packs_samples(self._inner_config, bool(pack_samples))
@@ -2010,6 +2032,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 mm_token_type_ids=mm_token_type_ids,
                 past_key_values=past_key_values,
                 pack_samples=use_pack,
+                encoder_cu_seqlens=encoder_cu_seqlens if use_pack else None,
+                encoder_max_seqlen=encoder_max_seqlen if use_pack else None,
             )
             past_key_values = encoder_outputs.past_key_values
             encoder_last_hidden_state = encoder_outputs.last_hidden_state
@@ -2024,6 +2048,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 decoder_attention_mask=decoder_attention_mask,
                 decoder_position_ids=decoder_position_ids,
                 packed_position_ids=position_ids if use_pack else None,
+                encoder_cu_seqlens=encoder_cu_seqlens if use_pack else None,
             )
             decoder_last_hidden_state = decoder_outputs.last_hidden_state
         return decoder_last_hidden_state, encoder_last_hidden_state, past_key_values
@@ -2039,6 +2064,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         mm_token_type_ids: torch.LongTensor | None = None,
         decoder_attention_mask: torch.Tensor | dict | None = None,
         decoder_position_ids: torch.LongTensor | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
+        encoder_max_seqlen: int | None = None,
         pack_samples: bool | None = None,
         self_conditioning_active: bool = False,
         self_conditioning_batch_invariant: bool = False,
@@ -2057,6 +2084,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 mm_token_type_ids=mm_token_type_ids,
                 decoder_attention_mask=decoder_attention_mask,
                 decoder_position_ids=decoder_position_ids,
+                encoder_cu_seqlens=encoder_cu_seqlens,
+                encoder_max_seqlen=encoder_max_seqlen,
                 pack_samples=pack_samples,
             )
         return {"self_cond_hidden_states": hidden_states}
@@ -2073,6 +2102,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         mm_token_type_ids: torch.LongTensor | None = None,
         decoder_attention_mask: torch.Tensor | dict | None = None,
         decoder_position_ids: torch.LongTensor | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
+        encoder_max_seqlen: int | None = None,
         self_conditioning_embeddings: torch.FloatTensor | None = None,
         self_conditioning_mask: torch.BoolTensor | None = None,
         pack_samples: bool | None = None,
@@ -2094,6 +2125,8 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             mm_token_type_ids=mm_token_type_ids,
             decoder_attention_mask=decoder_attention_mask,
             decoder_position_ids=decoder_position_ids,
+            encoder_cu_seqlens=encoder_cu_seqlens,
+            encoder_max_seqlen=encoder_max_seqlen,
             self_conditioning_embeddings=self_conditioning_embeddings,
             self_conditioning_mask=self_conditioning_mask,
             pack_samples=pack_samples,

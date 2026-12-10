@@ -45,10 +45,12 @@ from transformers.utils import TransformersKwargs, auto_docstring
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
+from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from ......distributed.parallel_plan import ParallelPlan
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from ......ops import VeomniOp
+from ......utils.constants import IGNORE_INDEX
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from .....checkpoint.convert import ConvertedCheckpointTensor
 from .....checkpoint.moe_map import (
@@ -58,8 +60,10 @@ from .....checkpoint.moe_map import (
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
+from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
+from ..text_encoder.modeling import TrainingMixin as _LladaTextEncoderTrainingMixin
+from ..text_encoder.processing import apply_dllm_masking
 from .configuration import LLaDAConfig, LladaLlmConfig
 
 
@@ -593,12 +597,189 @@ class LLaDAModel(LLaDAPreTrainedModel):
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
 
 
-class TrainingMixin(TrainingModuleMixin):
-    """Forward only the packed backbone inputs; ``llada_text_encoder.decode`` emits ``_loss``."""
+class LladaMaskingMixin:
+    """Own the per-rank dLLM corruption RNG and sample masking on the trainable LLM module.
+
+    Keeping corruption on the LLM (rather than ``llada_text_encoder``) ensures
+    that ``rng_state_dict`` / ``load_rng_state_dict`` stay checkpointed across
+    DCP resume even when the text encoder is frozen (e.g. LoRA targeting
+    attention/MLP projections).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._generator: torch.Generator | None = None
+
+    def _sampling_generator(self) -> torch.Generator:
+        if self._generator is None:
+            self._generator = torch.Generator(device="cpu")
+            dp_rank = get_parallel_state().dp_rank if is_parallel_state_initialized() else 0
+            mask_seed = getattr(self.config, "mask_seed", None)
+            if mask_seed is None:
+                mask_seed = getattr(getattr(self.config, "text_config", None), "mask_seed", 0)
+            self._generator.manual_seed(int(mask_seed) + dp_rank)
+        return self._generator
+
+    def rng_state_dict(self) -> dict[str, torch.Tensor]:
+        """Sampling RNG state to checkpoint per rank; see :meth:`OmniModuleRuntime.extra_state`."""
+        return {"generator": self._sampling_generator().get_state()}
+
+    def load_rng_state_dict(self, state: dict[str, torch.Tensor]) -> None:
+        self._sampling_generator().set_state(state["generator"])
+
+    def _mask_sample_text_items(
+        self,
+        sample_text_items: list[Any],
+        mask_embed: torch.Tensor | None = None,
+    ) -> None:
+        """Apply one per-sample dLLM mask draw across all unmasked text items in ``sample_text_items``."""
+        if not sample_text_items or all("loss_weight" in item.value for item in sample_text_items):
+            return
+        ids_list = [
+            item.value["input_ids"].to(device="cpu", dtype=torch.long).reshape(-1) for item in sample_text_items
+        ]
+        labels_list = [
+            item.value["labels"].to(device="cpu", dtype=torch.long).reshape(-1) for item in sample_text_items
+        ]
+        lengths = [int(t.numel()) for t in ids_list]
+        all_ids = torch.cat(ids_list, dim=0)
+        all_labels = torch.cat(labels_list, dim=0)
+        answer_mask = (all_labels != IGNORE_INDEX).long()
+        text_cfg = getattr(self.config, "text_config", None)
+        mask_token_id = int(getattr(self.config, "mask_token_id", getattr(text_cfg, "mask_token_id", 126336)))
+        mask_eps = float(getattr(self.config, "mask_eps", getattr(text_cfg, "mask_eps", 1e-3)))
+        masked_ids, masked_labels, loss_weight = apply_dllm_masking(
+            all_ids,
+            all_labels,
+            mask_token_id=mask_token_id,
+            mask_eps=mask_eps,
+            generator=self._sampling_generator(),
+        )
+        offset = 0
+        for item, n in zip(sample_text_items, lengths, strict=True):
+            end = offset + n
+            new_value = {
+                **item.value,
+                "input_ids": masked_ids[offset:end].clone(),
+                "labels": masked_labels[offset:end].clone(),
+                "loss_weight": loss_weight[offset:end].clone(),
+                "answer_mask": answer_mask[offset:end].clone(),
+            }
+            emb = item.value.get("inputs_embeds")
+            if isinstance(emb, torch.Tensor):
+                if emb.dim() == 3:
+                    emb = emb.squeeze(0)
+                if mask_embed is None:
+                    raise ValueError(
+                        "LladaMaskingMixin requires `mask_embed` from `llada_text_encoder.encode` to mask embeddings."
+                    )
+                is_masked = (masked_labels[offset:end] != IGNORE_INDEX).to(device=emb.device)
+                new_value["inputs_embeds"] = torch.where(
+                    is_masked.unsqueeze(-1),
+                    mask_embed.to(device=emb.device, dtype=emb.dtype),
+                    emb,
+                )
+            item.value = new_value
+            offset = end
+
+
+class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
+    """Apply dLLM masking on the LLM, forward packed inputs, and publish targets for ``decode``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._masked_targets: dict[str, Any] = {}
 
     @pre_forward("forward")
-    def forward_pre(self, **kwargs: Any) -> dict[str, Any]:
-        return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
+    def forward_pre(
+        self,
+        conversation_list: list[Any] | None = None,
+        mask_embed: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if conversation_list is None:
+            self._masked_targets = {}
+            return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
+
+        device: torch.device | None = None
+        embed_dtype: torch.dtype | None = None
+        for sample in conversation_list:
+            for item in sample:
+                if getattr(item, "type", None) == "text" and isinstance(getattr(item, "value", None), dict):
+                    emb = item.value.get("inputs_embeds")
+                    if isinstance(emb, torch.Tensor):
+                        device = emb.device
+                        embed_dtype = emb.dtype
+                        break
+            if device is not None:
+                break
+
+        if device is None:
+            for sample in conversation_list:
+                sample_text_items = [
+                    item
+                    for item in sample
+                    if getattr(item, "type", None) == "text"
+                    and isinstance(getattr(item, "value", None), dict)
+                    and "input_ids" in item.value
+                ]
+                self._mask_sample_text_items(sample_text_items, mask_embed)
+            self._masked_targets = {}
+            return {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
+
+        embed_parts: list[torch.Tensor] = []
+        attn_parts: list[torch.Tensor] = []
+        label_parts: list[torch.Tensor] = []
+        weight_parts: list[torch.Tensor] = []
+        pos_parts: list[torch.Tensor] = []
+
+        for sample in conversation_list:
+            sample_text_items = [
+                item
+                for item in sample
+                if getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "value", None), dict)
+                and "inputs_embeds" in item.value
+            ]
+            self._mask_sample_text_items(sample_text_items, mask_embed)
+            sample_len = 0
+            for item in sample_text_items:
+                value = item.value
+                emb = value["inputs_embeds"].to(device=device, dtype=embed_dtype)
+                if emb.dim() == 3:
+                    emb = emb.squeeze(0)
+                n = int(emb.shape[0])
+                embed_parts.append(emb)
+                attn_parts.append(value["attention_mask"].to(device=device, dtype=torch.long).reshape(-1))
+                label_parts.append(value["labels"].to(device=device, dtype=torch.long).reshape(-1))
+                weight_parts.append(value["loss_weight"].to(device=device, dtype=torch.float32).reshape(-1))
+                sample_len += n
+            if sample_len > 0:
+                pos_parts.append(torch.arange(sample_len, device=device, dtype=torch.long))
+
+        batch: dict[str, Any] = {
+            "inputs_embeds": torch.cat(embed_parts, dim=0).unsqueeze(0),
+            "attention_mask": torch.cat(attn_parts, dim=0).unsqueeze(0),
+            "position_ids": torch.cat(pos_parts, dim=0).unsqueeze(0),
+        }
+        add_flash_attention_kwargs_from_position_ids(batch)
+        self._masked_targets = {
+            "labels": torch.cat(label_parts, dim=0).unsqueeze(0),
+            "loss_weight": torch.cat(weight_parts, dim=0).unsqueeze(0),
+            "num_samples": _LladaTextEncoderTrainingMixin._count_conversation_samples(conversation_list),
+        }
+        return batch
+
+    @post_forward("forward")
+    def forward_post(self, hidden_states: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+        """Publish masked ``labels``, ``loss_weight``, and ``num_samples`` alongside ``hidden_states``."""
+        targets = self._masked_targets
+        self._masked_targets = {}
+        out: dict[str, Any] = {"hidden_states": hidden_states, **targets}
+        for key in ("aux_loss", "router_aux_loss_coef"):
+            if key in kwargs:
+                out[key] = kwargs[key]
+        return out
 
     def get_parallel_plan(self) -> ParallelPlan:
         """Shard fused expert weights over the ``ep`` group; empty for the dense stack."""

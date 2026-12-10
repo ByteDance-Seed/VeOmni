@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.ops import VeomniOp
@@ -206,7 +207,7 @@ class LladaUniTextEncoder(TextEncoder):
         if labels is not None and loss_weight is not None:
             selected = labels != IGNORE_INDEX
             if bool(selected.any()):
-                if self.lm_head is not None and self.lm_head.bias is None:
+                if type(self.lm_head) is nn.Linear and self.lm_head.bias is None:
                     weighted_sum = self._weighted_ce_chunk(
                         hidden_states[selected],
                         labels[selected],

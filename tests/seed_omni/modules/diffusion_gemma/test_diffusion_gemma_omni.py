@@ -255,6 +255,7 @@ def test_diffusion_gemma_hooks_batching_and_self_conditioning_draw():
 def test_diffusion_gemma_three_module_training_dag_forward_backward(
     canvas_batching: str,
     self_conditioning_prob: float,
+    monkeypatch,
 ):
     torch.manual_seed(123)
     cfg = _tiny_dg_config(
@@ -288,6 +289,16 @@ def test_diffusion_gemma_three_module_training_dag_forward_backward(
     batch = DiffusionGemmaCollator(pad_token_id=0, pack_samples=(canvas_batching == "flat_seq_pack"), sp_size=1)(
         [f0, f1]
     )
+    if canvas_batching == "flat_seq_pack":
+        assert batch["encoder_cu_seqlens"].tolist() == [0, 11, 18]
+        assert batch["encoder_max_seqlen"] == 11
+        from veomni.models.seed_omni.modules.diffusion_gemma.llm import modeling as llm_modeling
+
+        def _forbid_encoder_segments(*args, **kwargs):
+            raise AssertionError("encoder_segments must not be recomputed when collator provides cu_seqlens")
+
+        monkeypatch.setattr(llm_modeling, "encoder_segments", _forbid_encoder_segments)
+        monkeypatch.setattr(te_modeling, "encoder_segments", _forbid_encoder_segments)
     if self_conditioning_prob > 0.0:
         n_sc = te_modeling._canvas_sample_count(batch["decoder_input_ids"], 4)
         batch["self_conditioning_mask"] = torch.ones(n_sc, dtype=torch.bool)

@@ -488,13 +488,21 @@ class DiffusionGemmaCollator(DataCollator):
         attention_mask[:, total - pad_size :] = 0
         valid_examples = [float(feature["loss_weight"].sum()) > 0 for feature in features]
         ar_row_weights = [1.0 if ok else 0.0 for ok in valid_examples]
+        seg_lengths = list(lengths)
         if pad_size:
             ar_row_weights.append(0.0)
+            seg_lengths.append(pad_size)
+        if any(length <= 0 for length in seg_lengths):
+            raise ValueError("a packed encoder row cannot contain empty samples.")
+        encoder_cu_seqlens = torch.zeros(len(seg_lengths) + 1, dtype=torch.int32, device=template.device)
+        encoder_cu_seqlens[1:] = torch.tensor(seg_lengths, dtype=torch.int32, device=template.device).cumsum(0)
         return {
             "input_ids": torch.cat(ids_parts).unsqueeze(0),
             "position_ids": torch.cat(position_parts).unsqueeze(0),
             "attention_mask": attention_mask,
             "encoder_prompt_mask": torch.cat(prompt_parts).unsqueeze(0),
+            "encoder_cu_seqlens": encoder_cu_seqlens,
+            "encoder_max_seqlen": max(seg_lengths),
             "decoder_input_ids": torch.cat(canvas_parts).unsqueeze(0),
             "labels": torch.cat(label_parts).unsqueeze(0),
             "loss_weight": torch.cat(weight_parts).unsqueeze(0),

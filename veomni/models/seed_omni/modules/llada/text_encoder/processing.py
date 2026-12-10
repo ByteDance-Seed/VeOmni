@@ -18,9 +18,10 @@ Tokenizing and chat-templating for ``type == "text"`` items happen here, in a
 DataLoader worker, before ``dyn_bsz`` measures the sample. Non-text items
 (e.g. ``type == "image"`` produced by a sibling modality module) are preserved
 untouched in place so each modality owns its own items and the downstream LLM
-merges embeddings in conversation order. Stochastic dLLM masking runs inside
-:class:`LladaTextEncoder` using its checkpointed RNG state so DCP resume is
-bit-exact reproducible across ranks and epochs.
+merges embeddings in conversation order. Stochastic dLLM masking runs inside the trainable LLaDA LLM module
+(``llada_llm`` / ``llada_moe_llm`` / ``llada_v_llm``) using its checkpointed RNG
+state so DCP resume is bit-exact reproducible across ranks and epochs even when
+the text encoder is frozen (e.g. LoRA).
 """
 
 from __future__ import annotations

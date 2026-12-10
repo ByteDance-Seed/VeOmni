@@ -58,6 +58,7 @@ _DECODE_KEYS = (
     "mm_token_type_ids",
     "encoder_prompt_mask",
     "encoder_ar_row_weight",
+    "encoder_cu_seqlens",
     "pack_samples",
     "logit_elements_per_chunk",
 )
@@ -604,8 +605,16 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         encoder_prompt_mask: torch.Tensor | None,
         encoder_ar_row_weight: torch.Tensor | None,
         pack_samples: bool,
+        encoder_cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        ar_cu_seqlens = encoder_segments(position_ids)[0] if pack_samples else None
+        if pack_samples:
+            ar_cu_seqlens = (
+                encoder_cu_seqlens.to(device=input_ids.device, dtype=torch.int32)
+                if encoder_cu_seqlens is not None
+                else encoder_segments(position_ids)[0]
+            )
+        else:
+            ar_cu_seqlens = None
         ar_labels, ar_weights = encoder_ar_targets(
             input_ids,
             attention_mask,
@@ -649,6 +658,7 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         mm_token_type_ids: torch.LongTensor | None = None,
         encoder_prompt_mask: torch.Tensor | None = None,
         encoder_ar_row_weight: torch.Tensor | None = None,
+        encoder_cu_seqlens: torch.Tensor | None = None,
         pack_samples: bool = False,
         return_logits: bool = False,
         logit_elements_per_chunk: int | None = None,
@@ -692,6 +702,7 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
                     encoder_prompt_mask,
                     encoder_ar_row_weight,
                     pack_samples,
+                    encoder_cu_seqlens=encoder_cu_seqlens,
                 )
                 loss = loss + encoder_ar_loss
 

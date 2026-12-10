@@ -32,23 +32,25 @@ from ......utils.constants import IGNORE_INDEX
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
-from ...llada.llm.modeling import _BACKBONE_KEYS, LLaDAModel
+from ...llada.llm.modeling import _BACKBONE_KEYS, LladaMaskingMixin, LLaDAModel
+from ...llada.text_encoder.modeling import TrainingMixin as _LladaTextEncoderTrainingMixin
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LladaVLlmConfig
 
 
-class TrainingMixin(TrainingModuleMixin):
-    """Merge text and vision embeddings in conversation order for :class:`LladaVLlm`."""
+class TrainingMixin(LladaMaskingMixin, TrainingModuleMixin):
+    """Apply dLLM masking and merge text and vision embeddings in conversation order for :class:`LladaVLlm`."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._merged_targets: dict[str, torch.Tensor] = {}
+        self._merged_targets: dict[str, Any] = {}
 
     @pre_forward("forward")
     def forward_pre(
         self,
         conversation_list: list[Any] | None = None,
         _vision_dummy_anchor: torch.Tensor | None = None,
+        mask_embed: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         if conversation_list is None:
@@ -82,6 +84,15 @@ class TrainingMixin(TrainingModuleMixin):
                 break
 
         if device is None:
+            for sample in conversation_list:
+                sample_text_items = [
+                    item
+                    for item in sample
+                    if getattr(item, "type", None) == "text"
+                    and isinstance(getattr(item, "value", None), dict)
+                    and "input_ids" in item.value
+                ]
+                self._mask_sample_text_items(sample_text_items, mask_embed)
             self._merged_targets = {}
             batch = {k: kwargs[k] for k in _BACKBONE_KEYS if k in kwargs}
             if _vision_dummy_anchor is not None:
@@ -90,6 +101,14 @@ class TrainingMixin(TrainingModuleMixin):
 
         has_image = False
         for sample in conversation_list:
+            sample_text_items = [
+                item
+                for item in sample
+                if getattr(item, "type", None) == "text"
+                and isinstance(getattr(item, "value", None), dict)
+                and "inputs_embeds" in item.value
+            ]
+            self._mask_sample_text_items(sample_text_items, mask_embed)
             sample_len = 0
             for item in sample:
                 item_type = getattr(item, "type", None)
@@ -132,6 +151,7 @@ class TrainingMixin(TrainingModuleMixin):
         self._merged_targets = {
             "labels": torch.cat(label_parts, dim=0).unsqueeze(0),
             "loss_weight": torch.cat(weight_parts, dim=0).unsqueeze(0),
+            "num_samples": _LladaTextEncoderTrainingMixin._count_conversation_samples(conversation_list),
         }
         return batch
 

@@ -80,6 +80,8 @@ class LladaVLlmConfig(OmniModuleConfig):
         self,
         text_config: dict[str, Any] | LLaDAVConfig | None = None,
         freeze: bool = False,
+        mask_eps: float = 1e-3,
+        mask_seed: int = 0,
         **kwargs: Any,
     ):
         if isinstance(text_config, LLaDAVConfig):
@@ -87,6 +89,8 @@ class LladaVLlmConfig(OmniModuleConfig):
         else:
             self.text_config = self.sub_configs["text_config"](**(text_config or {}))
         self.freeze = freeze
+        self.mask_eps = float(mask_eps)
+        self.mask_seed = int(mask_seed)
         super().__init__(**kwargs)
 
 
