@@ -519,6 +519,88 @@ class TestEndToEndTrainGraph:
             assert modules[TEXT].embed_tokens.weight.grad is not None
             assert modules[TEXT].lm_head.weight.grad is not None
 
+    @pytest.mark.parametrize("mode", ["eval", "frozen"])
+    def test_mtp_skipped_forward_pre_returns_non_empty_kwargs_for_fsdp2(self, monkeypatch, mode):
+        """Skipped MTP forward_pre must return non-empty kwargs for FSDP2 root pre-forward compatibility."""
+        _patch_cpu_attention(monkeypatch)
+        modules = build_toy_modules(with_ngram=True, dspark=True, freeze_mtp=(mode == "frozen"))
+        mtp = modules[MTP]
+        if mode == "eval":
+            mtp.eval()
+        conversation = toy_conversation()
+
+        pre_out = mtp.forward_pre(conversation_list=conversation, dspark_inputs={"draft_hiddens": []})
+        assert pre_out == {"draft_hiddens": None}
+
+        fwd_out = mtp.forward(**pre_out)
+        assert fwd_out == {}
+        post_out = mtp.forward_post(**fwd_out)
+        assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+
+        if mode == "eval":
+            model = build_toy_omni(modules)
+            model.eval()
+            with torch.no_grad():
+                out = model({"conversation_list": toy_conversation()})
+            assert torch.isfinite(out["loss"])
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    def test_mtp_skipped_forward_through_fsdp2_root_pre_forward(self, tmp_path):
+        """FSDP2-wrapped MTP must pass skipped eval/frozen calls through ``_root_pre_forward``."""
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.tensor import DTensor
+
+        from veomni.distributed.parallel_state import clear_parallel_state
+        from veomni.distributed.utils import sort_fqn_by_submodule_first
+        from veomni.models.seed_omni.utils.dispatch import call_graph_endpoint
+        from veomni.utils.device import (
+            IS_CUDA_AVAILABLE,
+            IS_NPU_AVAILABLE,
+            get_device_type,
+            get_dist_comm_backend,
+            get_torch_device,
+        )
+
+        if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or not get_torch_device().is_available():
+            pytest.skip("needs a visible accelerator for the FSDP2 path")
+
+        get_torch_device().set_device(0)
+        dist.init_process_group(
+            backend=get_dist_comm_backend(), init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0
+        )
+        try:
+            device = f"{get_device_type()}:0"
+            mesh = init_device_mesh(get_device_type(), (1,))
+            for mode in ("eval", "frozen"):
+                mtp = build_toy_modules(with_ngram=False, dspark=True, freeze_mtp=(mode == "frozen"))[MTP].to(device)
+                if mode == "eval":
+                    mtp.eval()
+                else:
+                    mtp.train()
+                wrap_targets = set(mtp._no_split_modules)
+                by_fqn = {fqn: mod for fqn, mod in mtp.named_modules() if type(mod).__name__ in wrap_targets}
+                for fqn in sort_fqn_by_submodule_first(list(by_fqn)):
+                    fully_shard(by_fqn[fqn], mesh=mesh)
+                fully_shard(mtp, mesh=mesh)
+                assert any(isinstance(p, DTensor) for p in mtp.parameters())
+
+                conversation = toy_conversation()
+                inputs = mtp.pre_forward(
+                    method="forward", conversation_list=conversation, dspark_inputs={"draft_hiddens": []}
+                )
+                assert inputs == {"draft_hiddens": None}
+                ctx = torch.no_grad() if mode == "eval" else torch.enable_grad()
+                with ctx:
+                    fwd_out = call_graph_endpoint(mtp, mtp, method="forward", kwargs=inputs)
+                    post_out = mtp.post_forward(method="forward", **fwd_out)
+                assert fwd_out == {}
+                assert post_out == {"conversation_list": conversation, "dspark_inputs": None}
+        finally:
+            dist.destroy_process_group()
+            clear_parallel_state()
+
     def test_parallel_plans_resolve_on_llm_mtp_and_ngram(self):
         modules = build_toy_modules(with_ngram=True, dspark=True)
         llm_names = {n for n, _ in modules[LLM].named_parameters()}
@@ -641,6 +723,58 @@ class TestNgramPackingAndCP:
         assert len(out["ngram_embeds"]) == 1
         assert out["ngram_embeds"][0].shape == (1, 1, ENGRAM_HEADS * (MAX_NGRAM - 1), ENGRAM_HEAD_DIM)
         assert torch.count_nonzero(out["ngram_embeds"][0]) == 0
+
+    def test_cp_short_sequence_quantized_with_all_padding_tail_ranks_matches_unsharded(self):
+        """Short sequences under CP leave trailing ranks with empty local slices on FP8 tables."""
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
+            QUANT_BLOCK_SIZE,
+            SCALE_FMT,
+            quant_fp8_blockwise,
+        )
+
+        dim = 64
+        config = DeepseekV41NgramConfig(
+            layer_ids=[1, 14],
+            num_embeddings=[64, 64],
+            max_ngram_size=2,
+            n_heads=2,
+            head_dim=dim,
+            vocab_size=32,
+            hash_vocab_size=16,
+            compressed_vocab_size=16,
+            make_table_rows_divisible_by=8,
+            weight_quantization={"weight_block_size": [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE], "scale_fmt": SCALE_FMT},
+        )
+        model = DeepseekV41Ngram(config)
+        torch.manual_seed(7)
+        with torch.no_grad():
+            model.token_map.copy_(torch.arange(config.vocab_size) % config.compressed_vocab_size)
+            for table in model.tables:
+                packed, scale = quant_fp8_blockwise(
+                    torch.randn(table.weight.shape, dtype=torch.bfloat16), block=(1, QUANT_BLOCK_SIZE)
+                )
+                table.weight.copy_(packed)
+                table.weight_scale.copy_(scale)
+
+        # seq_len=5, cp_size=4 -> full_len=8, local_len=2: rank 2 is partial ([4, 6)), rank 3 is empty ([6, 8)).
+        seq_len, cp_size = 5, 4
+        input_ids = torch.randint(0, config.vocab_size, (1, seq_len))
+        unsharded = model(input_ids)["ngram_embeds"]
+
+        local_len = (seq_len + (-seq_len % cp_size)) // cp_size
+        per_layer_shards = [[] for _ in config.layer_ids]
+        for cp_rank in range(cp_size):
+            sharded = model(input_ids, cp_size=cp_size, cp_rank=cp_rank)["ngram_embeds"]
+            assert len(sharded) == len(config.layer_ids)
+            for layer_idx, rows in enumerate(sharded):
+                assert rows.dtype is torch.bfloat16
+                assert rows.shape[1] == local_len
+                per_layer_shards[layer_idx].append(rows)
+
+        for layer_idx, shards in enumerate(per_layer_shards):
+            stitched = torch.cat(shards, dim=1)
+            torch.testing.assert_close(stitched[:, :seq_len], unsharded[layer_idx], rtol=0, atol=0)
+            assert (stitched[:, seq_len:] == 0).all()
 
 
 class TestReviewRegressions:
@@ -901,6 +1035,12 @@ class TestReviewRegressions:
         empty_scales = torch.empty((0, 1), dtype=torch.float32)
         out = dequantize_rows(empty_rows, empty_scales)
         assert out.shape == (0, 128) and out.dtype == torch.bfloat16
+
+        # Empty FP8 rows still reject mismatched block scale shapes or unsupported block widths.
+        for bad_scale_cols in (3, 2):
+            bad_scales = torch.empty((0, bad_scale_cols), dtype=torch.float32)
+            with pytest.raises(ValueError, match="empty fp8 rows"):
+                dequantize_rows(empty_rows, bad_scales)
 
         # Prime bucket sum exceeding logical num_embeddings fails fast even if floor & padded rows pass.
         small_cfg = DeepseekV41NgramConfig(

@@ -340,6 +340,14 @@ def dequantize_rows(rows: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Gathered fp8 rows plus their block scales -> bf16, for any leading shape."""
     columns = rows.shape[-1]
     if rows.numel() == 0:
+        scale_cols = scales.shape[-1]
+        if (
+            scales.shape[:-1] != rows.shape[:-1]
+            or scale_cols == 0
+            or columns % scale_cols
+            or (columns // scale_cols) not in (32, 128)
+        ):
+            raise ValueError(f"empty fp8 rows {tuple(rows.shape)} do not match block scales {tuple(scales.shape)}")
         return torch.empty(rows.shape, dtype=torch.bfloat16, device=rows.device)
     dequantized = dequant_fp8_blockwise(rows.reshape(-1, columns), scales.reshape(-1, scales.shape[-1]))
     return dequantized.view(*rows.shape[:-1], columns)
@@ -498,8 +506,6 @@ class NgramTableDequant(NgramTablePadding):
         return f"tables.{match.group('index')}.weight_scale"
 
     def convert_rows(self, name: str, rows: torch.Tensor, companion_rows: torch.Tensor) -> torch.Tensor:
-        if rows.shape[0] == 0:
-            return torch.empty(rows.shape, dtype=torch.bfloat16)
         return dequantize_rows(rows, companion_rows)
 
     def can_handle_tensor(self, name: str, tensor: torch.Tensor) -> bool:

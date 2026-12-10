@@ -55,9 +55,7 @@ count must be divisible by `ple_size`; the number of experts must be divisible
 by `ep_size`. PLE and EP may be enabled together because their parameter sets
 and communication meshes are independent.
 
-The implementation details and constraints of this Qwen4-Exp-only local
-parallel path are documented in
-[Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
+See the [parallelism guide](../../../../docs/usage/parallelism.md) for mesh and sharding terminology.
 
 Known limitations:
 
