@@ -45,8 +45,13 @@ Config dir: `configs/seed_omni/Llada2_uni/`
 
 ## 1. Checkpoint
 
-One command converts a raw upstream LLaDA2.0-Uni checkpoint into SeedOmni
-modules (fusing experts and normalizing the vision / VQ prefixes):
+You can point `model.model_path` directly at a raw upstream `inclusionAI/LLaDA2.0-Uni`
+checkpoint (`model_type: llada2_moe`): `LLADA2_UNI_HF_LAYOUT`
+(`veomni/models/seed_omni/modules/llada2_uni/hf_layout.py`) normalizes the
+config, stages `image_tokenizer/model.safetensors` alongside the backbone shards,
+and routes all four modules in-memory.
+
+If you prefer an offline split into SeedOmni module subdirectories, run:
 
 ```bash
 python scripts/seed_omni/convert_model.py \

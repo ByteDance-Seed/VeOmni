@@ -380,42 +380,61 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
     assert not torch.equal(sample_a[0][0].value["input_ids"], sample_b[0][0].value["input_ids"])
 
 
-def test_llada_convert_key_and_configs():
-    from veomni.models.seed_omni.modules.llada.convert_model import (
-        convert_dense_config,
-        convert_key,
-        convert_sparse_config,
-        is_raw_config,
-        is_sparse_config,
-    )
+def test_llada_hf_layout_olmo_routing_and_raw_configs(tmp_path: Path):
+    import json
 
-    assert convert_key("transformer.wte.weight") == "model.embed_tokens.weight"
-    assert convert_key("model.transformer.ln_f.weight") == "model.norm.weight"
-    assert convert_key("transformer.ff_out.weight") == "lm_head.weight"
-    assert convert_key("transformer.blocks.3.attn_norm.weight") == "model.layers.3.input_layernorm.weight"
-    assert convert_key("model.transformer.blocks.0.ff_out.weight") == "model.layers.0.mlp.down_proj.weight"
-    assert convert_key("transformer.blocks.0.rotary_emb.inv_freq") is None
-    assert convert_key("transformer.causal_attention_bias") is None
-    with pytest.raises(KeyError, match="Unknown per-block"):
-        convert_key("transformer.blocks.0.unknown_proj.weight")
-    with pytest.raises(KeyError, match="Unrecognized LLaDA"):
-        convert_key("unexpected.key.weight")
+    from veomni.models.seed_omni.modules.llada.hf_layout import (
+        _is_raw_dense_config,
+        _is_raw_sparse_config,
+        _normalize_dense_config,
+        _normalize_sparse_config,
+        build_llada_layout,
+    )
+    from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY
+
+    assert "llada" not in OMNI_CONVERT_REGISTRY.valid_keys()
 
     raw_dense = {
         "model_type": "llada",
         "d_model": 32,
         "n_heads": 4,
         "n_kv_heads": 2,
-        "n_layers": 2,
+        "n_layers": 4,
         "mlp_hidden_size": 64,
         "vocab_size": 64,
         "weight_tying": False,
     }
-    assert is_raw_config(raw_dense) and not is_sparse_config(raw_dense)
-    dense_out = convert_dense_config(raw_dense)
+    assert _is_raw_dense_config(raw_dense) and not _is_raw_sparse_config(raw_dense)
+    dense_out = _normalize_dense_config(raw_dense)
     assert dense_out["model_type"] == "llada"
     assert dense_out["hidden_size"] == 32 and dense_out["intermediate_size"] == 64
-    assert not is_raw_config(dense_out) and not is_sparse_config(dense_out)
+    assert not _is_raw_dense_config(dense_out) and not _is_raw_sparse_config(dense_out)
+
+    raw_dense_dir = tmp_path / "raw_dense_cfg"
+    raw_dense_dir.mkdir()
+    (raw_dense_dir / "config.json").write_text(json.dumps(raw_dense))
+    olmo_layout = build_llada_layout(str(raw_dense_dir))
+    assert olmo_layout.route("transformer.wte.weight") == ("llada_text_encoder", "embed_tokens.weight")
+    assert olmo_layout.route("model.transformer.ln_f.weight") == ("llada_llm", "language_model.norm.weight")
+    assert olmo_layout.route("transformer.ff_out.weight") == ("llada_text_encoder", "lm_head.weight")
+    assert olmo_layout.route("transformer.blocks.3.attn_norm.weight") == (
+        "llada_llm",
+        "language_model.layers.3.input_layernorm.weight",
+    )
+    assert olmo_layout.route("model.transformer.blocks.0.ff_out.weight") == (
+        "llada_llm",
+        "language_model.layers.0.mlp.down_proj.weight",
+    )
+    assert olmo_layout.route("transformer.blocks.0.rotary_emb.inv_freq") is None
+    assert olmo_layout.route("transformer.causal_attention_bias") is None
+    assert (
+        olmo_layout.source_key(
+            "llada_llm",
+            "language_model.layers.0.mlp.down_proj.weight",
+            available={"model.transformer.blocks.0.ff_out.weight"},
+        )
+        == "model.transformer.blocks.0.ff_out.weight"
+    )
 
     raw_sparse = {
         "model_type": "llada",
@@ -430,14 +449,14 @@ def test_llada_convert_key_and_configs():
         "dense_intermediate_size": 64,
         "qk_layernorm": True,
     }
-    assert is_raw_config(raw_sparse) and is_sparse_config(raw_sparse)
-    sparse_out = convert_sparse_config(raw_sparse)
+    assert _is_raw_sparse_config(raw_sparse) and not _is_raw_dense_config(raw_sparse)
+    sparse_out = _normalize_sparse_config(raw_sparse)
     assert sparse_out["model_type"] == "llada"
     assert sparse_out["moe_intermediate_size"] == 16 and sparse_out["num_experts"] == 4
-    assert not is_raw_config(sparse_out) and is_sparse_config(sparse_out)
+    assert not _is_raw_sparse_config(sparse_out)
 
     with pytest.raises(ValueError, match="outside what the sparse block implements"):
-        convert_sparse_config({**raw_sparse, "qk_layernorm": False})
+        _normalize_sparse_config({**raw_sparse, "qk_layernorm": False})
 
 
 def test_llada_convert_from_raw_dense_sparse_and_idempotent(tmp_path: Path):

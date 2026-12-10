@@ -34,7 +34,13 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 
 ## 1. Checkpoint
 
-One command converts an upstream LLaDA-8B checkpoint into SeedOmni modules:
+You can point `model.model_path` directly at a raw upstream `LLaDA-8B`
+checkpoint: the family's HF layout (`veomni/models/seed_omni/modules/llada/hf_layout.py`)
+normalizes upstream OLMo config fields and weight keys (`transformer.blocks.*`)
+in-memory at load time — RoPE and RMSNorm match Llama exactly, so it is a pure
+key mapping with no permutation or value transform.
+
+If you prefer an offline split into per-module subdirectories, run:
 
 ```bash
 python scripts/seed_omni/convert_model.py \
@@ -42,20 +48,10 @@ python scripts/seed_omni/convert_model.py \
   --output_dir /abs/path/to/LLaDA-8B-Instruct-omni
 ```
 
-The upstream export names its weights in OLMo's layout (`transformer.blocks.*`);
-the `llada` family converter renames them into the Llama layout the modeling
-reuses. RoPE and RMSNorm match Llama exactly, so this is a pure key rename — no
-permutation, no value transform. The same converter detects the sparse variant
-from `num_experts` in the config, so `LLaDA-MoE` goes through the identical
-command.
-
-`--output_dir` then splits the result into `llada_text_encoder` (`model.embed_tokens.*`
-and `lm_head.*` plus the tokenizer) and `llada_llm` (`model.layers.*` and
-`model.norm.*`).
-
-You can also skip the split and point `model.model_path` straight at a checkpoint
-already in VeOmni's schema; the same HF layout
-(`veomni/models/seed_omni/modules/llada/hf_layout.py`) loads it directly.
+The same layout inspects `num_experts` to detect the sparse variant, so
+`LLaDA-MoE` uses the identical workflow. `--output_dir` splits into
+`llada_text_encoder` (`embed_tokens` + `lm_head` + tokenizer) and `llada_llm`
+(decoder layers + final norm).
 
 ---
 

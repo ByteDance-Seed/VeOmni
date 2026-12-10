@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 from PIL import Image
@@ -219,20 +221,27 @@ def test_llada2_uni_training_dag_and_generation_fsm():
     assert len(generated) == 1 and generated[0]["type"] == "text"
 
 
-def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path, monkeypatch):
+def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
     import json
-    from types import SimpleNamespace
 
     from PIL import Image
+    from safetensors.torch import save_file
 
-    from veomni.models.seed_omni.modules.llada2_uni import convert_model as cm
     from veomni.models.seed_omni.modules.llada2_uni.decoder.configuration import LladaUniDecoderConfig
     from veomni.models.seed_omni.modules.llada2_uni.decoder.modeling import LladaUniDecoder
+    from veomni.models.seed_omni.modules.llada2_uni.hf_layout import (
+        LLADA2_UNI_HF_LAYOUT,
+        _load_image_processor,
+        _load_llada2_uni_config,
+        _normalize_llada2_uni_config,
+    )
     from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.processing import (
         LladaUniImageProcessor,
         LladaUniImageTokenizerPreprocessor,
     )
     from veomni.models.seed_omni.modules.llada2_uni.text_encoder.processing import LladaUniTextEncoderPreprocessor
+    from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY
+    from veomni.models.seed_omni.utils.hf_layout import OMNI_HF_LAYOUT_REGISTRY
     from veomni.utils.loss_utils import scale_omni_micro_batch_loss
 
     # 1. Parameterless LladaUniDecoder save_pretrained -> from_pretrained roundtrip (config-only)
@@ -245,15 +254,84 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path, monkeyp
     reloaded = LladaUniDecoder.from_pretrained(dec_dir, attn_implementation="eager")
     assert reloaded.config.image_token_offset == 100 and reloaded.config.asset_dir == "/tmp/assets"
 
-    # 2. convert_llada2_uni_from_raw updates result["modules"]["llada2_uni_decoder"].config.asset_dir
-    dummy_dec = SimpleNamespace(config=SimpleNamespace(asset_dir="/tmp/ephemeral"))
-    with monkeypatch.context() as mp:
-        mp.setattr(cm, "convert_checkpoint", lambda src, dst, copy_tokenizer=True: None)
-        mp.setattr(
-            cm, "convert_with_hf_layout", lambda veomni_dir, **kw: {"modules": {"llada2_uni_decoder": dummy_dec}}
+    # 2. Raw upstream llada2_moe goes straight through LLADA2_UNI_HF_LAYOUT (no separate convert_model)
+    assert "llada2_moe" not in OMNI_CONVERT_REGISTRY.valid_keys()
+    assert OMNI_HF_LAYOUT_REGISTRY["llada2_moe"]() is LLADA2_UNI_HF_LAYOUT
+
+    raw_src = tmp_path / "raw_llada2_moe"
+    (raw_src / "image_tokenizer").mkdir(parents=True)
+    raw_backbone_cfg = {
+        "model_type": "llada2_moe",
+        "vocab_size": 128,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "hidden_act": "silu",
+        "use_qkv_bias": False,
+        "use_qk_norm": True,
+        "use_bias": False,
+        "rms_norm_eps": 1e-6,
+        "attention_dropout": 0.0,
+        "initializer_range": 0.02,
+        "max_position_embeddings": 128,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        "pad_token_id": 0,
+        "num_experts": 4,
+        "num_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "n_group": 2,
+        "topk_group": 1,
+        "routed_scaling_factor": 1.0,
+        "moe_intermediate_size": 16,
+        "first_k_dense_replace": 1,
+        "image_token_offset": 100,
+    }
+    raw_img_tok_cfg = {
+        "model_type": "glm_image",
+        "vision_config": {"depth": 1, "hidden_size": 16, "num_heads": 2},
+        "vq_config": {"num_embeddings": 16, "embed_dim": 16, "latent_channels": 16},
+    }
+    (raw_src / "config.json").write_text(json.dumps(raw_backbone_cfg))
+    (raw_src / "image_tokenizer" / "config.json").write_text(json.dumps(raw_img_tok_cfg))
+    (raw_src / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 99, "content": "<|mask|>"}]}))
+    (raw_src / "image_tokenizer" / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor_type": "GlmImageImageProcessor",
+                "processor_class": "GlmImageProcessor",
+                "size": {"shortest_edge": 64 * 64, "longest_edge": 128 * 128},
+                "patch_size": 16,
+                "merge_size": 1,
+            }
         )
-        out = cm.convert_llada2_uni_from_raw(str(tmp_path / "raw_src"))
-    assert out["modules"]["llada2_uni_decoder"].config.asset_dir == str((tmp_path / "raw_src").resolve())
+    )
+    save_file({"lm_head.weight": torch.zeros(128, 32)}, raw_src / "model.safetensors")
+    save_file(
+        {"model.visual.x": torch.zeros(2, 2), "model.vqmodel.y": torch.zeros(2, 2)},
+        raw_src / "image_tokenizer" / "model.safetensors",
+    )
+
+    loaded_cfg = _load_llada2_uni_config(str(raw_src))
+    assert loaded_cfg.model_type == "llada2_uni" and loaded_cfg.mask_token_id == 99
+    dec_cfg = LLADA2_UNI_HF_LAYOUT.modules["llada2_uni_decoder"].config_for(loaded_cfg, str(raw_src))
+    assert dec_cfg.asset_dir == str(raw_src.resolve())
+
+    for bad in ({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1.0}}, {"num_shared_experts": None}):
+        with pytest.raises(ValueError):
+            _normalize_llada2_uni_config({**raw_backbone_cfg, **bad}, raw_img_tok_cfg, 99)
+
+    wmap = LLADA2_UNI_HF_LAYOUT.source_weight_files(str(raw_src))
+    assert wmap["lm_head.weight"] == "model.safetensors"
+    assert wmap["model.visual.x"] == "image_tokenizer/model.safetensors"
+    staged_dir = LLADA2_UNI_HF_LAYOUT.resolve_weights_path(str(raw_src))
+    staged_index = json.loads((Path(staged_dir) / "model.safetensors.index.json").read_text())
+    assert staged_index["weight_map"]["model.visual.x"] == "image_tokenizer.safetensors"
+    assert (Path(staged_dir) / "image_tokenizer.safetensors").is_file()
+    loaded_proc = _load_image_processor(str(raw_src))["image_processor"]
+    assert isinstance(loaded_proc, LladaUniImageProcessor) and loaded_proc.patch_size == 16
 
     # 3. Preprocessor preserves processor_config kwargs (filters HF load keys) & sets _omni_token_len
     proc_dir = tmp_path / "img_proc"
@@ -301,29 +379,17 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path, monkeyp
     )
     assert float((l1 + l3) / 4.0) == pytest.approx((2.0 * 1 + 4.0 * 3) / 4.0)
 
-    # 5. convert_checkpoint recursively copies chat_templates/ directory without raising IsADirectoryError
-    from safetensors.torch import save_file
+    # 5. source_weight_files rejects key clashes and out-of-scope image_tokenizer keys
+    bad_clash = tmp_path / "bad_clash"
+    (bad_clash / "image_tokenizer").mkdir(parents=True)
+    save_file({"lm_head.weight": torch.zeros(1)}, bad_clash / "model.safetensors")
+    save_file({"lm_head.weight": torch.zeros(1)}, bad_clash / "image_tokenizer" / "model.safetensors")
+    with pytest.raises(ValueError, match="both store"):
+        LLADA2_UNI_HF_LAYOUT.source_weight_files(str(bad_clash))
 
-    raw_dir = tmp_path / "raw_ckpt"
-    raw_dir.mkdir()
-    (raw_dir / "config.json").write_text(json.dumps({"model_type": "llada2_moe"}))
-    (raw_dir / "chat_templates").mkdir()
-    (raw_dir / "chat_templates" / "alt.jinja").write_text("{{ messages }}")
-    img_tok_dir = raw_dir / "image_tokenizer"
-    img_tok_dir.mkdir()
-    (img_tok_dir / "config.json").write_text(json.dumps({}))
-    (img_tok_dir / "preprocessor_config.json").write_text(
-        json.dumps({"image_processor_type": "GlmImageImageProcessor"})
-    )
-    save_file({"w": torch.zeros(1)}, str(raw_dir / "model-00001-of-00001.safetensors"))
-    (raw_dir / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {}, "weight_map": {"w": "model-00001-of-00001.safetensors"}})
-    )
-    save_file({"model.visual.w": torch.zeros(1)}, str(img_tok_dir / "model.safetensors"))
-    dst_dir = tmp_path / "dst_ckpt"
-    monkeypatch.setattr(cm, "resolve_mask_token_id", lambda src: 156895)
-    monkeypatch.setattr(
-        cm, "convert_config", lambda cfg, img_cfg, mask_id: {"model_type": "llada2_uni", "mask_token_id": mask_id}
-    )
-    cm.convert_checkpoint(str(raw_dir), str(dst_dir), copy_tokenizer=True)
-    assert (dst_dir / "chat_templates" / "alt.jinja").read_text() == "{{ messages }}"
+    bad_prefix = tmp_path / "bad_prefix"
+    (bad_prefix / "image_tokenizer").mkdir(parents=True)
+    save_file({"lm_head.weight": torch.zeros(1)}, bad_prefix / "model.safetensors")
+    save_file({"model.language_model.z": torch.zeros(1)}, bad_prefix / "image_tokenizer" / "model.safetensors")
+    with pytest.raises(ValueError, match="outside `model.visual` / `model.vqmodel`"):
+        LLADA2_UNI_HF_LAYOUT.source_weight_files(str(bad_prefix))

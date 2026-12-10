@@ -14,4 +14,4 @@
 
 """LLaDA2.0-Uni OmniModule family."""
 
-from . import convert_model, decoder, hf_layout, image_tokenizer, llm, text_encoder  # noqa: F401
+from . import decoder, hf_layout, image_tokenizer, llm, text_encoder  # noqa: F401

@@ -19,7 +19,7 @@ from .. import (
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
-from . import convert_model, hf_layout  # noqa: F401 - register the converter and LLADA_HF_LAYOUT
+from . import hf_layout  # noqa: F401 - register LLADA_HF_LAYOUT
 
 
 @OMNI_CONFIG_REGISTRY.register("llada_text_encoder")

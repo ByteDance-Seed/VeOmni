@@ -34,7 +34,8 @@ Layout follows [the shared config layout](../usage/training_and_inference.md#1-c
 
 ## 1. Checkpoint
 
-One command converts an upstream LLaDA-MoE checkpoint into SeedOmni modules:
+You can point `model.model_path` directly at a raw upstream `LLaDA-MoE`
+checkpoint, or split it offline into SeedOmni modules via the same HF layout:
 
 ```bash
 python scripts/seed_omni/convert_model.py \
@@ -43,18 +44,13 @@ python scripts/seed_omni/convert_model.py \
 ```
 
 Upstream ships this model as `model_type: llada` with `num_experts` set — the
-same family as LLaDA-8B, sparse instead of dense. The `llada` family converter
-reads that field and picks the sparse path, keeping `model_type: llada` while
-normalizing the upstream sparse config fields (`expert_intermediate_size` →
-`moe_intermediate_size`, `mask_token_id`, etc.) and leaving the weight tensors
-alone: they are already in the per-expert layout the sparse block reads
-(`model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight`).
-
-The shared `llada` HF layout (`veomni/models/seed_omni/modules/llada/hf_layout.py`)
-inspects `num_experts` to route the split to `llada_moe_llm` + `llada_text_encoder`,
-and carries a checkpoint tensor converter that fuses those per-expert tensors into
-3-D `gate_up_proj` / `down_proj` on load and splits them back to the upstream
-format on export.
+same family as LLaDA-8B, sparse instead of dense. The shared `llada` HF layout
+(`veomni/models/seed_omni/modules/llada/hf_layout.py`) normalizes upstream
+sparse config fields (`expert_intermediate_size` → `moe_intermediate_size`,
+`mask_token_id`, etc.) in-memory, inspects `num_experts` to route the backbone
+to `llada_moe_llm`, and fuses the upstream per-expert tensors
+(`model.layers.N.mlp.experts.{j}.{gate,up,down}_proj.weight`) into 3-D
+`gate_up_proj` / `down_proj` on load (and splits them back on export).
 
 ---
 
