@@ -55,9 +55,7 @@ count must be divisible by `ple_size`; the number of experts must be divisible
 by `ep_size`. PLE and EP may be enabled together because their parameter sets
 and communication meshes are independent.
 
-The implementation details and constraints of this Qwen4-Exp-only local
-parallel path are documented in
-[Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
+See the [parallelism guide](../../../../docs/usage/parallelism.md) for mesh and sharding terminology.
 
 Known limitations:
 
@@ -77,8 +75,8 @@ Known limitations:
   With `chunk_gated_delta_rule_implementation=flash_qla`, GatedDeltaNet
   preserves grouped Q/K heads (`num_k_heads < num_v_heads`) directly into the
   FlashQLA chunk kernel instead of expanding Q/K with `repeat_interleave`.
-  Qwen4-Exp does the same for `fla_npu`, whose AscendC chunk kernel supports
-  grouped value attention.
+  Qwen4-Exp also passes grouped heads to `fla_npu` for `Hv/Hk <= 4`; larger
+  ratios and calls with precomputed recurrent state use expanded Q/K.
 - PLE n-gram history and its dilated convolution reset at explicit
   `cu_seq_lens_q` packed-sample boundaries. The halo-only fallback remains for
   direct component calls that do not provide packing metadata.
