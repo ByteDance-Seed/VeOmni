@@ -25,8 +25,8 @@ overrides deep-merged into the launcher base):
   :meth:`OmniModel.from_pretrained`, with standard ``PreTrainedModel``
   sub-modules placed by ``device_map``.
 * any FSDP2 / DDP / ExtraParallel module — the handle is an
-  :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  composing one :class:`ModuleRuntime` per module.
+  :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
+  composing one :class:`OmniModuleRuntime` per module.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ from ...arguments.omni_arguments_types import (
     OmniModuleRuntimeArguments,
     build_omni_model_runtime_args,
 )
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.modeling_omni import OmniModel
+from ...models.seed_omni.omni_model_runtime import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.graph_profiler import GraphProfiler
 from ...utils import helper
@@ -102,7 +102,13 @@ class OmniInferencer:
         )
         if self._distributed:
             self.device = OmniTrainer._setup(args, save_launch_args=False)
-        helper.set_seed(args.infer.seed)
+        helper.set_seed(args.infer.seed, args.infer.enable_full_determinism)
+        if args.infer.enable_full_determinism:
+            logger.info_rank0(
+                "OmniInferencer: full determinism is ON "
+                "(NCCL_DETERMINISTIC / cuDNN disabled). "
+                "Pass --infer.enable_full_determinism false for serving speed."
+            )
         self._build_model()
 
         # Nest artefacts under <output_dir>/<infer_type>/ (infer_type is resolved
@@ -130,7 +136,7 @@ class OmniInferencer:
         ``model_config``) still apply.
 
         As soon as one module needs FSDP2 / DDP / ExtraParallel, every module is
-        built by its own :class:`ModuleRuntime` under its own
+        built by its own :class:`OmniModuleRuntime` under its own
         :class:`ParallelState` and the handle becomes the VeOmni runtime.
         """
         self.module_names = self.omni_model_runtime.module_names
@@ -145,7 +151,7 @@ class OmniInferencer:
             self.model = OmniModel.from_pretrained(
                 self.checkpoint_root,
                 config=config,
-                torch_dtype=torch.bfloat16,
+                torch_dtype="auto",
                 device_map="auto",
             ).eval()
             logger.info_rank0(
@@ -242,6 +248,7 @@ class OmniInferencer:
             videos=req.videos or None,
             mm_configs=req.mm_configs or None,
             inference=True,
+            **req.generation_kwargs,
         )
         if self._distributed:
             # Every module sits on this rank's device, as in training. An eager

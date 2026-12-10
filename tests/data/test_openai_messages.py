@@ -651,7 +651,7 @@ def test_qwen4_patched_model_mixed_packing_matches_separate_loss_and_gradients(m
     from veomni.data.data_transform import process_sample_qwen_vl
     from veomni.data.multimodal import image_utils
     from veomni.models.configuration_base import as_veomni_config
-    from veomni.models.transformers.qwen4_exp.generated.patched_modeling_qwen4_exp_gpu import (
+    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import (
         Qwen4ExpForConditionalGeneration,
     )
 
