@@ -36,7 +36,8 @@ class GmmFunction(torch.autograd.Function):
         """Grouped matmul ``x @ weight`` per expert."""
         import torch_npu
 
-        ctx.save_for_backward(x, weight)
+        need_dx, need_dw, _ = ctx.needs_input_grad
+        ctx.save_for_backward(x if need_dw else None, weight if need_dx else None)
         ctx.group_list = group_list
 
         fwd_output = torch_npu.npu_grouped_matmul(
@@ -46,26 +47,35 @@ class GmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Grouped dgrad and wgrad via ``npu_grouped_matmul``."""
+        """Compute only the grouped matmul gradients required by autograd."""
         import torch_npu
 
         input_tensor, weight = ctx.saved_tensors
         group_list = ctx.group_list
 
-        weight = torch.transpose(weight, 1, 2)
-        grad_input = torch_npu.npu_grouped_matmul(
-            [grad_output], [weight], bias=None, group_list=group_list, split_item=2, group_type=0, group_list_type=1
-        )[0]
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            grad_input = torch_npu.npu_grouped_matmul(
+                [grad_output],
+                [weight.transpose(1, 2)],
+                bias=None,
+                group_list=group_list,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+            )[0]
 
-        grad_weight = torch_npu.npu_grouped_matmul(
-            [input_tensor.T],
-            [grad_output],
-            bias=None,
-            group_list=group_list,
-            split_item=3,
-            group_type=2,
-            group_list_type=1,
-        )[0]
+        grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = torch_npu.npu_grouped_matmul(
+                [input_tensor.T],
+                [grad_output],
+                bias=None,
+                group_list=group_list,
+                split_item=3,
+                group_type=2,
+                group_list_type=1,
+            )[0]
 
         return grad_input, grad_weight, None
 

@@ -44,6 +44,7 @@ from .device import (
     IS_CUDA_AVAILABLE,
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
+    IS_XPU_AVAILABLE,
     get_device_type,
     get_torch_device,
 )
@@ -164,7 +165,8 @@ def compute_device_memory_metrics() -> Dict[str, Any]:
     """
     allocated_memory = get_torch_device().max_memory_allocated()
     reserved_memory = get_torch_device().max_memory_reserved()
-    num_alloc_retries = get_torch_device().memory_stats()["num_alloc_retries"]
+    # The Intel GPU caching allocator does not count retries.
+    num_alloc_retries = get_torch_device().memory_stats().get("num_alloc_retries", 0)
     cpu_memory_info = psutil.virtual_memory()
     # One max-reduce: the min of available memory is the max of its negation.
     (
@@ -596,11 +598,37 @@ def enable_high_precision_for_bf16():
         torch.backends.mlu.matmul.allow_bf16_reduced_precision_reduction = False
 
 
-def enable_full_determinism(seed: int):
+def enable_full_determinism(seed: int, *, strict: bool | None = None):
     """
     Helper function for reproducibility in distributed training.
     See https://pytorch.org/docs/stable/notes/randomness.html for details.
+
+    ``strict`` picks ``torch.use_deterministic_algorithms``'s ``warn_only``:
+
+    * ``None`` (the default) reads ``VEOMNI_DETERMINISM_STRICT`` from the
+      environment, so a launcher can opt in without a config field.
+    * ``True`` / ``False`` forces the value.
+
+    The two modes are not two strengths of one guarantee; only one of them is a
+    guarantee at all. ``warn_only=True`` prints a warning for an operator that has
+    no deterministic kernel and then runs the nondeterministic one anyway.
+    SDPA's and FlashAttention's backwards both take that path, so on
+    ``llada_v`` two runs of the same eight fixed steps still disagreed in the low
+    bits of the SigLIP ``q_proj`` gradient (29 of 419 parameters, ~1e-12), and
+    the divergence grew until the losses differed in the second decimal by step
+    6. ``warn_only=False`` makes those calls raise, or pick a deterministic
+    kernel where one exists, which is what a bitwise-reproducible run needs. It
+    costs throughput, so it stays opt-in.
+
+    Note what ``warn_only=False`` does *not* do: a masked SDPA call still has to
+    land on a backend that can run deterministically, and narrowing
+    ``torch.backends.cuda``'s SDPA backends is a separate concern this function
+    does not touch. On a path that has not narrowed them, strict mode raises
+    where the warning used to be.
     """
+    if strict is None:
+        raw = os.environ.get("VEOMNI_DETERMINISM_STRICT")
+        strict = raw is not None and raw.strip().lower() not in ("", "0", "false", "no")
 
     os.environ["PYTHONHASHSEED"] = str(seed)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
@@ -616,7 +644,7 @@ def enable_full_determinism(seed: int):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(True, warn_only=not strict)
     # Enable CUDNN deterministic mode
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
@@ -629,6 +657,10 @@ def enable_full_determinism(seed: int):
     if IS_MLU_AVAILABLE:
         torch.mlu.manual_seed(seed)
         torch.mlu.manual_seed_all(seed)
+
+    if IS_XPU_AVAILABLE:
+        torch.xpu.manual_seed(seed)
+        torch.xpu.manual_seed_all(seed)
 
 
 def set_seed(seed: int, full_determinism: bool = False) -> None:
@@ -709,7 +741,7 @@ def empty_cache() -> None:
     """
     gc.collect()
 
-    if IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE:
+    if IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE:
         from veomni.utils.device import empty_cache
 
         empty_cache()
@@ -844,11 +876,14 @@ class ProfilerWithMem:
         if enabled == self._recording:
             return
         memory = get_torch_device().memory
-        if enabled and get_device_type() == "cuda":
+        device_type = get_device_type()
+        if enabled and device_type in ("cuda", "xpu"):
+            # Cap the XPU event history so a long profiling window cannot grow it without bound.
+            limits = {"max_entries": 100000} if device_type == "xpu" else {}
             try:
                 # Keep stacks for live allocations; recording every free traceback
                 # can crash profiler-enabled training during activation recomputation.
-                memory._record_memory_history(enabled="all", context="state")
+                memory._record_memory_history(enabled="all", context="state", **limits)
             except TypeError:
                 memory._record_memory_history(enabled="all")
         else:
@@ -889,7 +924,7 @@ def create_profiler(
     global_rank: int,
 ):
     """
-    Creates a profiler to record the CPU and CUDA / MLU activities. Default export to trace.json.
+    Creates a profiler to record the CPU and CUDA / MLU / XPU activities. Default export to trace.json.
     Profile steps in [start_step, end_step).
 
     When is_npu_available = True, the profiler will be created as torch_npu.profiler.
@@ -923,12 +958,13 @@ def create_profiler(
             nonlocal npu_trace_handler
             npu_trace_handler(p)
             trace_file = p.prof_if.prof_path
-        elif IS_CUDA_AVAILABLE or IS_MLU_AVAILABLE:
+        elif IS_CUDA_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE:
             p.export_chrome_trace(trace_file)
         logger.info(f"Profiling result saved at {trace_file}.")
 
-        if profile_memory:
-            get_torch_device().memory._dump_snapshot(gpu_memory_file)
+        memory = getattr(get_torch_device(), "memory", None)
+        if profile_memory and hasattr(memory, "_dump_snapshot"):
+            memory._dump_snapshot(gpu_memory_file)
             logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
 
         if trace_dir.startswith("hdfs://"):
@@ -967,6 +1003,10 @@ def create_profiler(
         profiler_module = torch.profiler
         activities = [profiler_module.ProfilerActivity.CPU, profiler_module.ProfilerActivity.MLU]
         experimental_config = None
+    elif IS_XPU_AVAILABLE:
+        profiler_module = torch.profiler
+        activities = [profiler_module.ProfilerActivity.CPU, profiler_module.ProfilerActivity.XPU]
+        experimental_config = None
     else:
         profiler_module = torch.profiler
         activities = [profiler_module.ProfilerActivity.CPU, profiler_module.ProfilerActivity.CUDA]
@@ -993,7 +1033,12 @@ def create_profiler(
         with_stack=with_stack,
         experimental_config=experimental_config,
     )
-    if (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and profile_memory:
+    # Older XPU builds of PyTorch have no allocator history API.
+    if (
+        (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_XPU_AVAILABLE)
+        and profile_memory
+        and hasattr(getattr(get_torch_device(), "memory", None), "_record_memory_history")
+    ):
         return ProfilerWithMem(base_profiler)
     else:
         return base_profiler

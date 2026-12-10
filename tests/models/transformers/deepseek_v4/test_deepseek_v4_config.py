@@ -21,11 +21,13 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config as UpstreamConfig
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
 from veomni.models.transformers.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+from veomni.ops import OpsSelection, SiteOverride
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -67,6 +69,207 @@ def test_the_defaults_leave_the_objective_off():
     assert config.dsa_indexer_loss_coef == 1.0
 
 
+def _qat_config(*, expert_dtype=None, quantization_config=None, moe_qat=True):
+    ops = eager_ops_config()
+    ops.linear_implementation = "qat"
+    ops.gated_mlp_implementation = "qat"
+    ops.moe_implementation = "qat" if moe_qat else "eager"
+    kwargs = {"ops_implementation": ops}
+    if expert_dtype is not None:
+        kwargs["expert_dtype"] = expert_dtype
+    if quantization_config is not None:
+        kwargs["quantization_config"] = quantization_config
+    config = DeepseekV4Config(**kwargs)
+    config._ops_config_cache = (dict(config.ops_implementation), ops)
+    return config
+
+
+def test_qat_recipe_normalizes_metadata_expert_dtype():
+    config = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [128, 128]})
+
+    config.validate_build_prerequisites()
+
+    assert config.expert_dtype == "fp8"
+
+
+def test_qat_recipe_rejects_conflicting_expert_dtype():
+    config = _qat_config(
+        expert_dtype="fp8",
+        quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+    )
+
+    with pytest.raises(ValueError, match="expert_dtype to agree"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_rejects_export_block_geometry_drift():
+    config = _qat_config(quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]})
+
+    with pytest.raises(ValueError, match="weight tiles"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_rejects_explicit_empty_metadata():
+    with pytest.raises(ValueError, match="weight_block_size"):
+        _qat_config(quantization_config={"weight_block_size": []}).validate_build_prerequisites()
+
+    with pytest.raises(ValueError, match="expert_dtype"):
+        _qat_config(expert_dtype="").validate_build_prerequisites()
+
+
+def test_qat_recipe_rejects_site_override_with_different_default_geometry():
+    config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.0\.q_a_proj", name="qat")],
+    )
+    config.ops_config.gated_mlp_implementation = "eager"
+
+    with pytest.raises(ValueError, match="weight tiles"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_accepts_matching_site_override_geometry():
+    config = _qat_config(quantization_config={"weight_block_size": [32, 32]}, moe_qat=False)
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[
+            SiteOverride(site=r"layers\.0\.q_a_proj", name="qat", kwargs={"block_size": 32}),
+        ],
+    )
+    config.ops_config.gated_mlp_implementation = "eager"
+
+    config.validate_build_prerequisites()
+
+
+def test_qat_recipe_accepts_matching_per_family_geometry():
+    config = _qat_config(
+        expert_dtype="fp8",
+        quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]},
+    )
+    qat32 = OpsSelection(name="qat", kwargs={"block_size": 32})
+    config.ops_config.linear_implementation = qat32
+    config.ops_config.gated_mlp_implementation = qat32
+    config.ops_config.moe_implementation = qat32
+
+    config.validate_build_prerequisites()
+
+
+def test_qat_recipe_resolves_all_site_overrides_before_geometry_validation():
+    config = _qat_config(
+        expert_dtype="fp8",
+        quantization_config={"expert_dtype": "fp8", "weight_block_size": [32, 32]},
+    )
+    qat32 = OpsSelection(
+        name="qat",
+        overrides=[SiteOverride(site=r".*", kwargs={"block_size": 32})],
+    )
+    config.ops_config.linear_implementation = qat32
+    config.ops_config.gated_mlp_implementation = qat32
+    config.ops_config.moe_implementation = qat32
+
+    config.validate_build_prerequisites()
+
+
+def test_qat_recipe_rejects_fp4_experts_on_rocm(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config = _qat_config(expert_dtype="fp4")
+
+    with pytest.raises(ValueError, match="FP4 expert QAT requires NVIDIA"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_allows_explicit_fp8_experts_for_fp4_checkpoint_on_rocm(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config = _qat_config(
+        expert_dtype="fp4",
+        quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+    )
+    config.ops_config.moe_implementation = OpsSelection(name="qat", kwargs={"dtype": "fp8"})
+
+    config.validate_build_prerequisites()
+    assert config.expert_dtype == "fp8"
+    assert config.quantization_config["expert_dtype"] == "fp8"
+
+
+def test_qat_recipe_normalizes_object_backed_quantization_metadata(monkeypatch):
+    class QuantizationConfig:
+        def __init__(self):
+            self.expert_dtype = "fp4"
+            self.weight_block_size = [128, 128]
+
+        def to_dict(self):
+            return {
+                "expert_dtype": self.expert_dtype,
+                "weight_block_size": self.weight_block_size,
+            }
+
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config = _qat_config(expert_dtype="fp4")
+    config.quantization_config = QuantizationConfig()
+    config.ops_config.moe_implementation = OpsSelection(name="qat", kwargs={"dtype": "fp8"})
+
+    config.validate_build_prerequisites()
+
+    assert config.expert_dtype == "fp8"
+    assert config.quantization_config.expert_dtype == "fp8"
+    assert config.quantization_config.to_dict()["expert_dtype"] == "fp8"
+
+
+@pytest.mark.parametrize("field", ["linear_implementation", "gated_mlp_implementation"])
+def test_dense_qat_rejects_non_fp8_dtype(field):
+    config = _qat_config(moe_qat=False)
+    config.ops_config.linear_implementation = "eager"
+    config.ops_config.gated_mlp_implementation = "eager"
+    setattr(config.ops_config, field, OpsSelection(name="qat", kwargs={"dtype": "fp4"}))
+
+    with pytest.raises(ValueError, match="supports only dtype='fp8'"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_validates_dspark_attention_and_expert_sites(monkeypatch):
+    config = _qat_config(moe_qat=False)
+    config.num_hidden_layers = 1
+    config.num_nextn_predict_layers = 1
+    config.dspark_block_size = 1
+    config.dspark_target_layer_ids = [0]
+    config.layer_types = ["sliding_attention"]
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.1\.q_a_proj", name="qat", kwargs={"block_size": 32})],
+    )
+    config.ops_config.gated_mlp_implementation = "eager"
+    with pytest.raises(ValueError, match="weight tiles"):
+        config.validate_build_prerequisites()
+
+    monkeypatch.setattr(torch.version, "hip", "7.14", raising=False)
+    config.ops_config.linear_implementation = "eager"
+    config.ops_config.moe_implementation = OpsSelection(
+        name="eager",
+        overrides=[SiteOverride(site=r"layers\.1\.experts", name="qat", kwargs={"dtype": "fp4"})],
+    )
+    with pytest.raises(ValueError, match="FP4 expert QAT requires NVIDIA"):
+        config.validate_build_prerequisites()
+
+
+def test_qat_recipe_ignores_nonexistent_mtp_and_hca_indexer_sites():
+    config = _qat_config(moe_qat=False)
+    config.num_hidden_layers = 1
+    config.num_nextn_predict_layers = 2
+    config.layer_types = ["heavily_compressed_attention"]
+    config.ops_config.gated_mlp_implementation = "eager"
+    config.ops_config.linear_implementation = OpsSelection(
+        name="eager",
+        overrides=[
+            SiteOverride(site=r"mtp\.0\.main_proj", name="qat", kwargs={"block_size": 32}),
+            SiteOverride(site=r"mtp\.1\.main_proj", name="qat", kwargs={"block_size": 32}),
+            SiteOverride(site=r"layers\.0\.indexer_q_b_proj", name="qat", kwargs={"block_size": 32}),
+        ],
+    )
+
+    config.validate_build_prerequisites()
+
+
 @pytest.mark.parametrize("coef", [-1.0, -1e-8, float("nan"), float("inf"), float("-inf")])
 def test_indexer_loss_coef_rejects_negative_and_non_finite(coef):
     with pytest.raises(ValueError, match="dsa_indexer_loss_coef"):
@@ -91,10 +294,14 @@ def test_the_two_fields_are_refused_when_they_arrive_with_the_wrong_type(field, 
 
 
 @pytest.mark.parametrize("coef", [0.5, 1.0, 100.0])
-def test_indexer_loss_coef_accepts_finite_positive_weights(coef):
+@pytest.mark.parametrize("implementation", ["tilelang", "triton"])
+def test_indexer_loss_coef_accepts_finite_positive_weights(coef, implementation):
     _config_asking_for_the_loss(
         coef=coef,
-        ops_overrides={"dsa_indexer_implementation": "tilelang", "dsa_attention_implementation": "tilelang"},
+        ops_overrides={
+            "dsa_indexer_implementation": implementation,
+            "dsa_attention_implementation": implementation,
+        },
     ).validate_build_prerequisites()
 
 

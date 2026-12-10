@@ -9,24 +9,27 @@ also `docs/seed_omni/usage/adding_a_model.md` and
 ```text
 modules/<family>/<submodule>/
 ├── configuration.py     # OmniModuleConfig with unique model_type
-├── modeling.py          # pure HF-native class + optional in-file InferenceMixin
-├── accelerated/
-│   ├── __init__.py      # re-exports the accelerated class for the registry
-│   ├── accelerated.py   # TrainingMixin / MeterMixin / VeOmniMixin + XxxAccelerated
-│   └── packed.py        # optional packed-graph hooks
+├── modeling.py          # the module class: weights, forward, generate, training hooks
+├── packed.py            # optional packed-graph hooks (a mixin the class inherits)
 └── processing.py        # optional ModulePreprocessorBase / processor wrapper
 ```
 
-- **`modeling.py`**: pure HuggingFace-native, loadable with `from_pretrained` /
-  `AutoModel`. When inference-capable, place `InferenceMixin` **before**
-  `PretrainedOmniModule`: `class Xxx(InferenceMixin, PretrainedOmniModule)` so
-  its `generate()` / `reset_*` / `finalize` methods override no-op defaults.
-- **`accelerated/accelerated.py`**: defines `TrainingMixin(TrainingModuleMixin)`,
-  optional `MeterMixin(MetricMeterMixin)`, `VeOmniMixin(BaseMixin, TrainingMixin,
-  MeterMixin)`, and `class XxxAccelerated(VeOmniMixin, Xxx)`.
-- **Registration** (`veomni/models/seed_omni/modules/__init__.py`, keyed by
-  `config.model_type`): `OMNI_CONFIG_REGISTRY`, `OMNI_MODEL_REGISTRY`,
-  `OMNI_ACCELERATED_MODEL_REGISTRY`, and optional `OMNI_PROCESSOR_REGISTRY`.
+- **`modeling.py`**: one class holding everything. Bases, in order:
+  `class Xxx(TrainingMixin, BaseMixin, MetricMeterMixin, InferenceMixin,
+  PretrainedOmniModule)`.
+  - `InferenceMixin` (in-file) comes **before** `PretrainedOmniModule` so its
+    `generate()` / `reset_*` / `finalize` override the no-op defaults.
+  - The training mixins come **before** `PretrainedOmniModule` too, so their
+    `pre_forward` / `post_forward` / `estimate_flops` win over `nn.Module`
+    defaults. A local `TrainingMixin(TrainingModuleMixin)` defined in the same
+    file and listed as a base is the convention; its position in `modeling.py`
+    does not matter for dispatch (only the base list does), but define it above
+    the class for readability.
+  - Do **not** create an `accelerated/` directory or an `XxxAccelerated` class.
+    There is one class per module.
+- **Registration** (the module's own `__init__.py`, keyed by
+  `config.model_type`): `OMNI_CONFIG_REGISTRY`, `OMNI_MODEL_REGISTRY`, and
+  optional `OMNI_PROCESSOR_REGISTRY`. There is no accelerated registry.
 
 ## 2. Runtime & Hook Rules
 
@@ -48,8 +51,7 @@ modules/<family>/<submodule>/
   CPU-preprocessor dummies (with `_OMNI_TOKEN_LEN` set) or `dummy_inputs()` + a
   zero-gradient anchor. Always form zero-row anchors with **`sum() * 0`**, never
   `mean()` (`torch.zeros(0, h).mean()` is `NaN` and `NaN * 0` is `NaN`).
-- Keep shared stateless carrier helpers called by both `modeling.py` and
-  `accelerated/accelerated.py` as module-level functions in `modeling.py`.
+- Keep shared stateless carrier helpers as module-level functions in `modeling.py`.
 - Verify every auxiliary loss (router load-balancing, VQ loss, etc.) is wired
   into `"_loss"` rather than computed and discarded.
 - For fused CE / LM head decode paths: pass head `bias` if the head has one,
@@ -77,10 +79,11 @@ modules/<family>/<submodule>/
 
 ## 4. IDE Type Stubs on `TrainingMixin`
 
-Because `VeOmniMixin` precedes `Xxx` in `XxxAccelerated(VeOmniMixin, Xxx)`'s
-MRO, an unguarded `def foo(...): ...` on `TrainingMixin` shadows `Xxx.foo` at
-runtime. Put attribute annotations directly on `TrainingMixin`, and guard
-typing-only method/property stubs under `if TYPE_CHECKING:`:
+A module-local `TrainingMixin` is a real base of the module class, listed before
+`PretrainedOmniModule`. An unguarded `def foo(...): ...` there still shadows the
+module's own `foo` at runtime, so put attribute annotations directly on
+`TrainingMixin` and guard typing-only method/property stubs under
+`if TYPE_CHECKING:`:
 
 ```python
 from typing import TYPE_CHECKING
@@ -94,13 +97,14 @@ class TrainingMixin(TrainingModuleMixin):
     if TYPE_CHECKING:
 
         def encode_helper(self, x: torch.Tensor) -> torch.Tensor:
-            """IDE stub — implemented on :class:`Xxx` in ``modeling.py``."""
+            """IDE stub — implemented on :class:`Xxx` in the same ``modeling.py``."""
             ...
 ```
 
 ## 5. Per-Module Metric Meter
 
-Mix in `MetricMeterMixin` on `VeOmniMixin` (or `MeterMixin`):
+Mix `MetricMeterMixin` into the module class (or into a `MeterMixin` it
+inherits):
 
 - Call `self.metric_meter_set_seqlens("<method>", seqlens)` in `pre_forward`
   **before** the `if sp_size > 1:` slice, using full pre-slice per-sample
@@ -125,6 +129,6 @@ Mix in `MetricMeterMixin` on `VeOmniMixin` (or `MeterMixin`):
 
 | Need | Path |
 |---|---|
-| Minimal module A/B (native + accelerated) | `veomni/models/seed_omni/modules/fake_model/fake_module_a/`, `veomni/models/seed_omni/modules/fake_model/fake_module_b/` |
+| Minimal module A/B | `veomni/models/seed_omni/modules/fake_model/fake_module_a/`, `veomni/models/seed_omni/modules/fake_model/fake_module_b/` |
 | Minimal configs (train / eager & FSDP infer / graphs) | `configs/seed_omni/fake_model/train/`, `configs/seed_omni/fake_model/infer/` |
 | Full multi-module families | `veomni/models/seed_omni/modules/<family>/`, `configs/seed_omni/<Family>/<variant>/` |

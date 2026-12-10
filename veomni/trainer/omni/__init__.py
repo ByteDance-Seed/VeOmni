@@ -16,10 +16,10 @@
 
 Only :class:`OmniTrainer` / :class:`OmniInferencer` are re-exported here — the entry
 points (``tasks/omni/train_omni.py`` / ``tasks/omni/infer_omni.py``) are the only real
-consumers of this package-level surface. Everything else (``ModuleRuntime``,
+consumers of this package-level surface. Everything else (``OmniModuleRuntime``,
 ``OmniModelRuntime``, the per-module callbacks, ``MultiOptimizer``/``MultiLRScheduler``,
 ``build_omni_module_runtime_args``, …) is always imported directly from its owning submodule
-(``veomni.models.seed_omni.accelerated.*``, ``veomni.arguments.*``,
+(``veomni.models.seed_omni.*``, ``veomni.arguments.*``,
 ``veomni.trainer.callbacks.omni_callbacks``) —
 import it from there instead of adding it back here.
 """

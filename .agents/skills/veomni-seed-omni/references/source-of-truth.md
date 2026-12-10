@@ -10,8 +10,8 @@ Trust these files in priority order before editing SeedOmni.
   - `inference_module_mixin.py` — live `reset_*` / `finalize` hooks (FSM drivers
     call generation endpoints directly).
   - `metric_meter_mixin.py` — optional per-module FLOPs meter.
-- `veomni/models/seed_omni/modules/**/modeling.py` — native HF module + optional `InferenceMixin`.
-- `veomni/models/seed_omni/modules/**/accelerated/accelerated.py` — `TrainingMixin` / `VeOmniMixin` + `XxxAccelerated`.
+- `veomni/models/seed_omni/modules/**/modeling.py` — the module class: weights, `forward` / `generate`, training hooks, optional `InferenceMixin`.
+- `veomni/models/seed_omni/modules/**/packed.py` — optional packed-graph mixin (Qwen3-VL only).
 - `veomni/models/seed_omni/graphs/`
   - `base.py` — endpoint parsing and common graph schema.
   - `training_graph.py` — training DAG execution and `conversation_list` merge.

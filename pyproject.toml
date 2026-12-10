@@ -24,7 +24,7 @@ dependencies = [
   "torchdata>=0.8.0,<1.0",
   "tiktoken>=0.9.0",
   # transformers is pinned by the `transformers-stable` dependency group for
-  # uv users; pip users should `pip install transformers==5.16.1` themselves.
+  # uv users; pip users should `pip install transformers==5.24.1` themselves.
   "psutil",
   "timm",
   "wandb",
@@ -36,8 +36,8 @@ dependencies = [
 [project.optional-dependencies]
 # Hardware extras gpu / rocm / npu / npu_aarch64 are mutually exclusive
 # (`[tool.uv].conflicts`). MagiAttention is optional NVIDIA SM100+ and
-# requires gpu: `uv sync --extra gpu --extra magi`. torchao (float8 training and
-# the torchao FP4 QAT rows) is optional too: `uv sync --extra gpu --extra float8`.
+# requires gpu: `uv sync --extra gpu --extra magi`. torchao (FP8/MXFP8 training
+# and FP4 QAT) is optional too: `uv sync --extra gpu --extra float8`.
 dev = [
   "pre-commit>=4.0.0,<5.0",
   "ruff>=0.7.0,<1.0",
@@ -99,7 +99,7 @@ gpu = [
 ]
 
 # torchao: low-precision `torchao` op rows for `linear` and `gated_mlp`
-# (dynamic FP8 GEMMs on NVIDIA SM89+, and NVFP4/MXFP4 QAT). Kept out of `gpu`
+# (dynamic FP8 on SM89+, native MXFP8 on SM100+, and NVFP4/MXFP4 QAT). Kept out of `gpu`
 # so GPU jobs that never select `torchao` do not install it, and because it
 # breaks peft 0.18.1's torchao integration; combine with gpu:
 # `uv sync --extra gpu --extra float8 --dev`.
@@ -217,11 +217,17 @@ test = [
   "pytest",
   "expecttest",
 ]
-# In default-groups so `uv sync` always installs transformers==5.16.1.
+# In default-groups so `uv sync` always installs transformers==5.24.1.
 # Kept out of [project.dependencies] so pip users are not forced into a
 # specific 5.x patch release.
+#
+# huggingface-hub is held below 2.0 to match the range the 5.24.1 upgrade was
+# validated against. transformers itself allows `<3.0`, and hub 2.x does work
+# (it pulls `httpx2`, which is the supported successor to `httpx`), so this
+# bound is a deliberate reproducibility choice, not a compatibility fix.
 transformers-stable = [
-  "transformers==5.16.1"
+  "transformers==5.24.1",
+  "huggingface-hub>=1.31.0,<2.0",
 ]
 
 [tool.uv]

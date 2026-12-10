@@ -73,7 +73,16 @@ def _prepare_vlm_media_inputs(
         image_inputs = processor.image_processor(images=images, return_tensors="pt")
 
     if sample.get("videos"):
-        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **kwargs)
+        video_kwargs = kwargs
+        if "min_frames" not in kwargs:
+            video_processor = getattr(processor, "video_processor", None)
+            temporal_patch_size = getattr(video_processor, "temporal_patch_size", None)
+            if temporal_patch_size:
+                # Qwen-VL video processors reject frame counts below the temporal patch
+                # grid. A floor pads short clips while leaving valid frame counts to the
+                # processor, which pads odd counts itself during patchification.
+                video_kwargs = {**kwargs, "min_frames": temporal_patch_size}
+        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **video_kwargs)
         video_inputs = processor.video_processor(
             videos=videos,
             video_metadata=metadata,
@@ -383,6 +392,14 @@ def _process_sample_qwen_vl_base(
         "video_grid_thw": video_grid_thw,
         "attention_mask": attention_mask.unsqueeze(0),
     }
+    # Qwen2.5-VL spaces video frames in temporal RoPE by the seconds each temporal
+    # grid covers. Mirror Qwen2_5_VLProcessor: the frames are already sampled, so
+    # the effective rate is VideoMetadata.sampled_fps, not the requested fps.
+    if video_metadata is not None and "second_per_grid_ts" in getattr(processor, "model_input_names", ()):
+        temporal_patch_size = processor.video_processor.temporal_patch_size
+        position_id_func_kwargs["second_per_grid_ts"] = torch.tensor(
+            [temporal_patch_size / metadata.sampled_fps for metadata in video_metadata]
+        )
 
     mm_token_type_ids = torch.zeros_like(input_ids)
     mm_token_type_ids[tokenized_example["image_mask"]] = 1
