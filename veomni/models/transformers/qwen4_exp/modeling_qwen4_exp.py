@@ -3823,6 +3823,13 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
                     padding=False,
                     group=sp_group,
                 )
+            elif (
+                router_attention_mask is not None
+                and router_attention_mask.ndim == 2
+                and outputs.last_hidden_state.shape[1] > 0
+                and router_attention_mask.shape[-1] > outputs.last_hidden_state.shape[1]
+            ):
+                router_attention_mask = router_attention_mask[:, -outputs.last_hidden_state.shape[1] :]
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.text_config.num_experts,

@@ -2211,11 +2211,27 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
         # --- Patch.2 ---
         aux_loss = None
         if output_router_logits:
+            router_attention_mask = attention_mask
+            local_seq_len = outputs[0].shape[1]
+            if router_attention_mask is not None and router_attention_mask.shape[-1] != local_seq_len:
+                if get_parallel_state().sp_enabled:
+                    router_attention_mask = slice_input_tensor(
+                        router_attention_mask,
+                        dim=-1,
+                        padding=False,
+                        group=get_parallel_state().sp_group,
+                    )
+                elif (
+                    router_attention_mask.ndim == 2
+                    and local_seq_len > 0
+                    and router_attention_mask.shape[-1] > local_seq_len
+                ):
+                    router_attention_mask = router_attention_mask[:, -local_seq_len:]
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.text_config.num_experts,
                 self.config.text_config.num_experts_per_tok,
-                attention_mask,
+                router_attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
                 loss = loss + self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)

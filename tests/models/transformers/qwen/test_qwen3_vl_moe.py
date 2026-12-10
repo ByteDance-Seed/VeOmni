@@ -199,3 +199,76 @@ def test_qwen3_vl_moe_npu_generated_attention_binds_ops_and_runs_eager_forward(m
     with torch.no_grad():
         out = model(input_ids=input_ids, use_cache=False)
     assert torch.isfinite(out.logits).all()
+
+
+def test_qwen3_vl_moe_aux_loss_slices_mask_under_sp_and_cached_decode(monkeypatch):
+    from veomni.models.transformers.qwen3_vl_moe import modeling_qwen3_vl_moe as modeling
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    config.text_config.output_router_logits = True
+    config.text_config.num_hidden_layers = 1
+    model = _build_ours(config)
+    pin_eager_attn_implementation(model)
+
+    # 1. Under Ulysses SP, router logits hold local tokens while attention_mask is full-length.
+    full_mask = torch.tensor([[1, 1, 1, 0, 1, 0, 0, 0]])
+    expected_local_mask = full_mask[:, 4:]
+    local_hidden = torch.randn(1, 4, config.text_config.hidden_size)
+    local_router_logits = (torch.randn(4, config.text_config.num_experts, requires_grad=True),)
+    backbone_masks: list[torch.Tensor] = []
+
+    def fake_backbone(*, attention_mask=None, **kwargs):
+        backbone_masks.append(attention_mask)
+        return modeling.Qwen3VLMoeModelOutputWithPast(
+            last_hidden_state=local_hidden,
+            router_logits=local_router_logits,
+        )
+
+    sp_group = object()
+    slice_calls: list[tuple[torch.Tensor, int, bool, object]] = []
+
+    def fake_slice(x, dim=-1, padding=True, padding_value=0, group=None):
+        slice_calls.append((x, dim, padding, group))
+        return expected_local_mask
+
+    monkeypatch.setattr(model.model, "forward", fake_backbone)
+    monkeypatch.setattr(
+        modeling,
+        "get_parallel_state",
+        lambda: SimpleNamespace(sp_enabled=True, sp_group=sp_group),
+    )
+    monkeypatch.setattr(modeling, "slice_input_tensor", fake_slice)
+
+    sp_out = model(
+        input_ids=torch.randint(3, 100, (1, 4)),
+        attention_mask=full_mask,
+        use_cache=False,
+    )
+    assert backbone_masks == [full_mask]
+    assert len(slice_calls) == 1
+    assert slice_calls[0][1:] == (-1, False, sp_group)
+    expected_sp_aux = model.load_balancing_loss(
+        local_router_logits,
+        config.text_config.num_experts,
+        config.text_config.num_experts_per_tok,
+        expected_local_mask,
+    )
+    torch.testing.assert_close(sp_out.aux_loss, expected_sp_aux, atol=1e-6, rtol=1e-6)
+
+    # 2. During cached decode (no SP), cumulative attention_mask is longer than query length.
+    monkeypatch.undo()
+    prefill_ids = torch.randint(3, 100, (1, 4))
+    prefill_mask = torch.ones_like(prefill_ids)
+    prefill = model(input_ids=prefill_ids, attention_mask=prefill_mask, use_cache=True)
+    assert prefill.aux_loss is not None and torch.isfinite(prefill.aux_loss)
+
+    decode_ids = torch.randint(3, 100, (1, 1))
+    decode_mask = torch.ones((1, 5), dtype=prefill_mask.dtype)
+    decoded = model(
+        input_ids=decode_ids,
+        attention_mask=decode_mask,
+        past_key_values=prefill.past_key_values,
+        use_cache=True,
+    )
+    assert decoded.aux_loss is not None and torch.isfinite(decoded.aux_loss)
