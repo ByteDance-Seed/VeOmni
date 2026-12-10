@@ -63,19 +63,14 @@ def wrapper(
     means "the row's own recipe" and is the default, matching the ``linear`` rows
     and ``torchao``; the ``qat`` row defaults it to 128 and honors the value.
 
-    ``clamp_dtype`` must be ``"input"`` when ``swiglu_limit`` is set, because
-    ``RecomputedSwiGLU`` fuses the clamp in the model dtype.
+    ``clamp_dtype`` is accepted for API parity with eager; ``RecomputedSwiGLU``
+    always clamps in the model dtype (preserving existing DeepSeek-V4 callers).
     """
     from .._module import render
     from . import eager as _eager
 
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
-    if swiglu_limit is not None and clamp_dtype != "input":
-        raise ValueError(
-            f"gated_mlp/standard/deepgemm only supports clamp_dtype='input' when swiglu_limit is set, "
-            f"got clamp_dtype={clamp_dtype!r}."
-        )
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(
             f"gated_mlp/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "

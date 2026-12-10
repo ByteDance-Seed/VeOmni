@@ -661,7 +661,14 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
             return torch.zeros(3, 1, 8, dtype=torch.long), torch.zeros(1, 1, dtype=torch.long)
 
     fake_model = _FakeModel()
-    fake_ps = SimpleNamespace(cp_enabled=False, ulysses_enabled=True, sp_group="sp2", fsdp_enabled=False)
+    fake_ps = SimpleNamespace(
+        cp_enabled=False,
+        cp_size=1,
+        sp_enabled=False,
+        ulysses_enabled=True,
+        sp_group="sp2",
+        fsdp_enabled=False,
+    )
     monkeypatch.setattr(mod, "get_parallel_state", lambda: fake_ps)
     monkeypatch.setattr(
         mod,

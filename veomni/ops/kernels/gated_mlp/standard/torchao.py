@@ -119,7 +119,7 @@ def wrapper(
         up = project(x, up_w, _eager.optional_bias(up_b))
         gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
         hidden = apply_activation(gate_c, activation) * up_c
-        if dtype == "fp8" and hidden.dtype != x.dtype:
+        if hidden.dtype != x.dtype:
             hidden = hidden.to(dtype=x.dtype)
         return project(hidden, down_w, _eager.optional_bias(down_b))
 
