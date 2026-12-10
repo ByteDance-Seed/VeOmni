@@ -32,12 +32,16 @@ the contract is in [Upstream Checkpoint Layout](hf_layout.md).
 Under `veomni/models/seed_omni/modules/<family>/<sub>/`:
 
 - `configuration.py`: a `PretrainedConfig` with a unique `model_type`.
-- `modeling.py`: `class X(InferenceMixin, PretrainedOmniModule)`, pure
-  HF-native. It holds `__init__`, the submodule layout and `forward`, and, if the
-  module takes part in inference, an in-file `InferenceMixin` with the FSM
-  `generate()` and its state. `InferenceMixin` must come **before**
-  `PretrainedOmniModule` in the bases. The class must load and run under plain
-  `from_pretrained` with no VeOmni import. Declare the HF attention capability
+- `modeling.py`: `class X(TrainingMixin, BaseMixin, InferenceMixin,
+  PretrainedOmniModule)` — one class holding everything. It carries `__init__`,
+  the submodule layout, `forward`, and, if the module takes part in inference,
+  an in-file `InferenceMixin` with the FSM `generate()` and its state. It also
+  carries the training-graph hooks: define them on a module-local
+  `TrainingMixin(TrainingModuleMixin)` in the same file and list it as a base.
+  `InferenceMixin` must come **before** `PretrainedOmniModule` in the bases, and
+  the hook mixins must come before it too so their methods win over
+  `nn.Module`'s defaults.
+  Declare the HF attention capability
   flags the module accepts on the class itself — `PretrainedOmniModule` leaves
   `_supports_sdpa` / `_supports_flash_attn` / `_supports_flex_attn` at the
   transformers default of `False`. Without the flag, construction with no
@@ -48,21 +52,27 @@ Under `veomni/models/seed_omni/modules/<family>/<sub>/`:
   `modules/qwen3/llm/modeling.py` copies them off the inner model;
   `modules/qwen3vl/llm/modeling.py` sets `_supports_sdpa = True` because the
   wrapper only delegates.
-- `accelerated/accelerated.py`: `TrainingMixin` and `VeOmniMixin` plus IDE type
-  stubs (below), and `class XAccelerated(VeOmniMixin, X)`. The Janus modules
-  under `modules/janus/*/` are the reference pattern.
 - `processing.py` (optional): when the module consumes raw images, audio or
   video.
+- `packed.py` (optional): the packed-graph hooks, as a `PackedTrainingMixin`
+  the module class inherits (Qwen3-VL only). Import it lazily inside the hook if
+  the module's `modeling.py` is itself imported by that package's `packing.py`.
+
+A module that never appears in a training graph needs no changes: the runtime
+resolves every hook with `getattr`, so an absent one is simply not dispatched.
 
 Reuse the shared `TextEncoder` module in `modules/text_encoder/` where possible.
+Note that hooks on that shared base apply to every family that subclasses it —
+a family overrides only the call-sites it has to differ on (`encode_pre` for an
+image-mode freeze, `decode_pre` for a different label layout).
 
 ### IDE type stubs
 
-Because `TrainingMixin` hooks call native modeling APIs through `self` while the
-implementations live on the `modeling.py` class mixed in at
-`XAccelerated(VeOmniMixin, X)` (`VeOmniMixin` precedes `X` in the MRO), declare
-class-level attribute annotations directly on `TrainingMixin` and guard any
-typing-only method or property stubs with `if TYPE_CHECKING:`:
+Because a module-local `TrainingMixin` calls modeling APIs through `self` while
+the implementations also live on the same module class, declare class-level
+attribute annotations directly on `TrainingMixin` and guard any typing-only
+method or property stubs with `if TYPE_CHECKING:`. The mixin is a real base of
+the module class, so `self` is the model at runtime:
 
 ```python
 from typing import TYPE_CHECKING
@@ -81,29 +91,29 @@ class TrainingMixin(TrainingModuleMixin):
             position_ids: torch.LongTensor,
             timesteps: torch.Tensor,
         ) -> dict[str, torch.Tensor]:
-            """IDE stub — implemented on :class:`BagelFlowConnector` in ``modeling.py``."""
+            """IDE stub — implemented on :class:`BagelFlowConnector` in the same file."""
             ...
 ```
 
-- Match signatures in `modeling.py` exactly and keep method/property stubs under
-  `if TYPE_CHECKING:` so runtime dispatch resolves `X`'s implementation.
-- For properties defined on `VeOmniMixin` in the same file, use the docstring
-  ``IDE stub — see :class:`VeOmniMixin` below (``config.field``).``
+- Match signatures on the module class exactly and keep method/property stubs
+  under `if TYPE_CHECKING:` so runtime dispatch resolves the module's own
+  implementation.
 
-`modules/bagel/flow_connector/accelerated/accelerated.py` shows the full
-convention.
+`modules/bagel/flow_connector/modeling.py` shows the full convention.
 
 ## 3. Register
 
-Register the classes in `veomni/models/seed_omni/modules/__init__.py`, keyed by
-`model_type`:
+Register the classes in the module's own `__init__.py`, keyed by `model_type`:
 
 | Registry | Holds |
 |----------|-------|
 | `OMNI_CONFIG_REGISTRY` | `configuration.py` classes |
-| `OMNI_MODEL_REGISTRY` | native `modeling.py` classes |
-| `OMNI_ACCELERATED_MODEL_REGISTRY` | `accelerated/accelerated.py` classes |
+| `OMNI_MODEL_REGISTRY` | the `modeling.py` class |
 | `OMNI_PROCESSOR_REGISTRY` | `processing.py` classes |
+
+There is exactly one model class per `model_type`: the same type serves
+`OmniModel.from_pretrained` (eager inference) and the `OmniModuleRuntime` training
+path.
 
 The runtime resolves a module by reading its `config.json`, then `model_type`,
 then the registry.

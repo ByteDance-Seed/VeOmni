@@ -28,7 +28,21 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, List, Literal, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -351,7 +365,7 @@ def _dispatch_buffer(
         module._buffers[name].copy_(buffer.to(device=orig_tensor.device, dtype=orig_tensor.dtype))
 
 
-def _get_communication_device(init_device: Literal["cpu", "cuda", "npu", "mlu"]) -> torch.device:
+def _get_communication_device(init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"]) -> torch.device:
     if init_device == "cpu":
         return torch.device(get_device_type())
     return torch.device(init_device)
@@ -410,6 +424,28 @@ def _convert_weight_key(key: str, model: "PreTrainedModel") -> str:
     return key
 
 
+def rename_checkpoint_keys(
+    keys: Mapping[str, int] | Iterable[str],
+    model: Optional["nn.Module"],
+) -> dict[str, int] | list[str]:
+    """Apply ``model._checkpoint_conversion_mapping`` to many keys at once.
+
+    Load and export must agree on key spelling. Load goes through
+    :func:`_convert_weight_key`; export builds an ``fqn_to_index_mapping`` that is
+    filtered against the live ``state_dict`` afterwards, so a stale source key is
+    silently dropped rather than reported. Routing both through the same mapping
+    keeps the two directions from drifting.
+
+    Accepts either a ``{key: shard_index}`` mapping or a plain key iterable and
+    returns the same shape.
+    """
+    if model is None:
+        return dict(keys) if isinstance(keys, Mapping) else list(keys)
+    if isinstance(keys, Mapping):
+        return {_convert_weight_key(key, model): index for key, index in keys.items()}
+    return [_convert_weight_key(key, model) for key in keys]
+
+
 def _param_larger_than(shape: Tuple[int, ...], dtype: torch.dtype, max_load_broadcast_size: float = 20.0) -> bool:
     """
     Check if a parameter is large enough to be sharded.
@@ -422,7 +458,7 @@ def _param_larger_than(shape: Tuple[int, ...], dtype: torch.dtype, max_load_broa
 def load_model_weights(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu", "mlu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     **kwargs,
 ) -> None:
@@ -588,6 +624,7 @@ def _read_ep_dim0_slice(
     para_rank: int,
     expected_full0: int,
     zero_pad: bool = False,
+    min_dim0: Optional[int] = None,
     strict_mismatch_message: Optional[str] = None,
     row_transform: Optional[Callable[["torch.Tensor", int, int], "torch.Tensor"]] = None,
 ) -> "torch.Tensor":
@@ -606,6 +643,8 @@ def _read_ep_dim0_slice(
     real0 = sl.get_shape()[0]
     if real0 > expected_full0:
         raise RuntimeError(f"{name}: checkpoint dim0={real0} exceeds model dim0={expected_full0}.")
+    if min_dim0 is not None and real0 < min_dim0:
+        raise RuntimeError(f"{name}: checkpoint dim0={real0} is below required logical dim0={min_dim0}.")
     if not zero_pad and real0 != expected_full0:
         if strict_mismatch_message is not None:
             raise RuntimeError(strict_mismatch_message)
@@ -639,6 +678,7 @@ def _read_persistent_extra_parallel_slice(
     name: str,
     parameter: DTensor,
     zero_pad_dim0: bool,
+    min_dim0: Optional[int] = None,
 ) -> "torch.Tensor":
     """Read one persistent ExtraParallel DTensor rectangle from safetensors.
 
@@ -670,6 +710,8 @@ def _read_persistent_extra_parallel_slice(
         if dim == 0 and zero_pad_dim0:
             if real_dim > global_dim:
                 raise RuntimeError(f"{name}: checkpoint dim0={real_dim} exceeds model dim0={global_dim}.")
+            if min_dim0 is not None and real_dim < min_dim0:
+                raise RuntimeError(f"{name}: checkpoint dim0={real_dim} is below required logical dim0={min_dim0}.")
         elif real_dim != global_dim:
             raise RuntimeError(
                 f"{name}: checkpoint dimension {dim}={real_dim} does not match model dimension {global_dim}."
@@ -705,7 +747,7 @@ def _read_persistent_extra_parallel_slice(
 def load_model_weights_ep_sharded(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     **kwargs,
 ) -> None:
@@ -1063,6 +1105,8 @@ def load_model_weights_ep_sharded(
                     # overlap and zero-fill the tail. Otherwise the checkpoint must
                     # match the model exactly.
                     zero_pad = checkpoint_converter_is_dim0_zero_pad(converter, bare_name)
+                    min_dim0_fn = getattr(converter, "dim0_min_rows", None)
+                    min_dim0 = min_dim0_fn(bare_name) if callable(min_dim0_fn) else None
                     companion = _rowwise_companion(bare_name)
                     if _converter_transforms(bare_name):
                         # A converter that fuses/reshapes this key can't be streamed.
@@ -1100,6 +1144,7 @@ def load_model_weights_ep_sharded(
                             name=name,
                             parameter=parameter,
                             zero_pad_dim0=zero_pad,
+                            min_dim0=min_dim0,
                         )
                         # `row_transform` is refused above, so the slice is raw
                         # checkpoint storage: a converter that claims this key by
@@ -1127,6 +1172,7 @@ def load_model_weights_ep_sharded(
                         para_rank=para_rank,
                         expected_full0=expected_full0,
                         zero_pad=zero_pad,
+                        min_dim0=min_dim0,
                         row_transform=row_transform,
                     )
                     if row_transform is None:
@@ -1335,7 +1381,7 @@ def _stream_lora_adapter_ep_sharded(
 def rank0_load_and_broadcast_weights(
     model: Union["nn.Module", "PreTrainedModel"],
     weights_path: str,
-    init_device: Literal["cpu", "cuda", "npu", "mlu"] = "cuda",
+    init_device: Literal["cpu", "cuda", "npu", "mlu", "xpu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
     cpu_load_param_name: List[str] = None,
     max_load_broadcast_size: float = 20.0,  # in GB

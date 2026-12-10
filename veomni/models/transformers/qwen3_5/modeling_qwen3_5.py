@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_5.modeling_qwen3_5
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import itertools
 from collections.abc import Callable
@@ -73,7 +73,6 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask
 from veomni.ops import VeomniOp
 from veomni.utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
-from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs, FusedLinearAuxOutputMixin
 
 
@@ -717,11 +716,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             local_key_dim = self.key_dim
             local_value_dim = self.value_dim
 
-        # Host-gated NPU kernels must follow the activation device. Unconditional
-        # `.npu()` breaks CPU unit tests on Ascend hosts.
-        if cu_seq_lens_q is not None and mixed_qkv.device.type == "npu":
-            cu_seq_lens_q = cu_seq_lens_q.to(mixed_qkv.device)
-
         if use_precomputed_states:
             # Modification: keep this disabled until FLA causal_conv1d_update decode path is validated.
             raise NotImplementedError("use_precomputed_states=True is not supported yet for causal_conv1d_update now.")
@@ -882,43 +876,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         w_k = w_full[self.key_dim + k_off : self.key_dim + k_off + local_key_dim]
         w_v = w_full[2 * self.key_dim + v_off : 2 * self.key_dim + v_off + local_value_dim]
         return torch.cat([w_q, w_k, w_v], dim=0)
-
-
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
 
 
 # ======================================================================
@@ -1701,9 +1658,6 @@ class Qwen3_5VisionModel(Qwen3_5PreTrainedModel):
                 kwargs["vision_max_seqlen"] = max(max_frame_len, pad_seq_len)
         # --- Patch.5 ---
 
-        if IS_NPU_AVAILABLE:
-            cu_seqlens = cu_seqlens.to("cpu")
-
         for blk in self.blocks:
             hidden_states = blk(
                 hidden_states,
@@ -1869,25 +1823,6 @@ class Qwen3_5TextModel(Qwen3_5PreTrainedModel):
             if "linear_attention" in self.config.layer_types:
                 causal_mask_mapping["linear_attention"] = create_recurrent_attention_mask(**mask_kwargs)
             # --- Patch.1 ---
-
-        if IS_NPU_AVAILABLE:
-            linear_cu_seq_lens_q = kwargs.get("linear_attn_cu_seq_lens_q", kwargs.get("cu_seq_lens_q", None))
-            if linear_cu_seq_lens_q is not None and "cu_seqlens_list_q" not in kwargs:
-                from veomni.ops.kernels.gated_delta_rule.chunk_gated_delta_rule.standard.fla_npu import (
-                    precompute_varlen_metadata,
-                )
-
-                num_v_heads = self.config.linear_num_value_heads
-                if get_parallel_state().sp_enabled:
-                    num_v_heads //= get_parallel_state().sp_size
-                cu_seqlens_list, chunk_indices, chunk_indices_list = precompute_varlen_metadata(
-                    cu_seqlens=linear_cu_seq_lens_q,
-                    num_heads=num_v_heads,
-                    chunk_size=64,
-                )
-                kwargs["cu_seqlens_list_q"] = cu_seqlens_list
-                kwargs["chunk_indices_q"] = chunk_indices
-                kwargs["chunk_indices_list_q"] = chunk_indices_list
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)

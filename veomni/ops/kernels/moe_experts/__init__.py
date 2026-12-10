@@ -28,6 +28,7 @@ from ...platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
 )
+from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .gpt_oss import eager as gpt_oss_eager
 from .gpt_oss import quack as gpt_oss_quack
@@ -41,10 +42,14 @@ from .standard import npu as standard_npu
 from .standard import qat as standard_qat
 from .standard import quack as standard_quack
 from .standard import triton as standard_triton
+from .swiglu_oai import eager as swiglu_oai_eager
+from .swiglu_oai import npu as swiglu_oai_npu
+from .swiglu_oai import triton as swiglu_oai_triton
 
 
 _GPU_SM70_OR_ROCM = GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS, ROCM_GPU))
 _NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 
 #: ``moe_experts`` rows that fake-quantize the operands they are handed. Adapters
 #: need the real weights, and ``moe_experts_lora`` has no matching row, so an
@@ -66,14 +71,14 @@ register_op(
     "standard",
     "eager",
     wrapper=unpermute.eager,
-    description="Weighted token scatter with FP32 accumulation",
+    description="Deterministic weighted token combine with FP32 accumulation",
 )
 register_op(
     "moe_unpermute",
     "standard",
     "triton",
     wrapper=unpermute.triton,
-    description="Fused weighted token scatter with FP32 accumulation",
+    description="Deterministic fused weighted token combine with FP32 accumulation",
     requirement=GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS,)),
     requires=("triton",),
 )
@@ -134,10 +139,10 @@ register_op(
     "moe_experts",
     "standard",
     "qat",
-    description="TileLang blockwise FP8/FP4 fake-quantized Triton grouped-GEMM routed SwiGLU MoE experts",
+    description="Blockwise FP8/FP4 fake-quantized Triton grouped-GEMM routed SwiGLU MoE experts",
     wrapper=standard_qat.wrapper,
-    requirement=_NVIDIA_SM90_PLUS,
-    requires=("tilelang", "triton"),
+    requirement=_QAT_GPU,
+    requires=("triton",),
 )
 
 register_op(
@@ -197,5 +202,34 @@ register_op(
     wrapper=kimi_k3_fused_npu.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "moe_experts",
+    "swiglu_oai",
+    "eager",
+    description="PyTorch SwiGLU-OAI MoE experts with merged gate/up weights",
+    wrapper=swiglu_oai_eager.wrapper,
+)
+
+register_op(
+    "moe_experts",
+    "swiglu_oai",
+    "fused_triton",
+    description="Triton grouped-GEMM SwiGLU-OAI MoE experts",
+    wrapper=swiglu_oai_triton.wrapper,
+    requirement=_GPU_SM70_OR_ROCM,
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "moe_experts",
+    "swiglu_oai",
+    "fused_npu",
+    description="torch_npu grouped-GEMM SwiGLU-OAI MoE experts",
+    wrapper=swiglu_oai_npu.wrapper,
+    requirement=NpuKernelRequirement(),
     default=True,
 )

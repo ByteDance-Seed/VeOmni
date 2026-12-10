@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Union
+from collections.abc import Mapping
+from typing import Any, Union
 
 import torch
 
@@ -95,3 +96,146 @@ def mean_global_loss(
 def reduce_global_loss_token(micro_batches_token_len: dict[str, torch.Tensor]) -> dict[str, float]:
     """All-reduce per-step loss-token denominators once for reuse across micro-batches."""
     return {key: all_reduce(value.item(), op="sum") for key, value in micro_batches_token_len.items()}
+
+
+def _to_int64_scalar(raw_tokens: Any, device: torch.device) -> torch.Tensor:
+    if isinstance(raw_tokens, torch.Tensor):
+        return raw_tokens.detach().to(device=device, dtype=torch.int64)
+    return torch.tensor(raw_tokens, device=device, dtype=torch.int64)
+
+
+def scale_omni_micro_batch_loss(
+    total_loss: torch.Tensor,
+    loss_dict: Mapping[str, torch.Tensor],
+    loss_tokens: Mapping[str, Any],
+    *,
+    loss_reduction: str,
+    num_micro_steps: int,
+    window_loss_tokens: Mapping[str, Any] | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
+    """Scale one OmniTrainer micro-batch loss for backward under ``sample_mean`` or ``token_mean``.
+
+    Under ``sample_mean``, returns ``(total_loss / num_micro_steps, None)``.
+    Under ``token_mean``:
+
+    * Single-loss graphs scale backward by ``_loss_tokens`` so the trainer can
+      divide accumulated gradients once by the window total before clipping.
+    * Multi-loss graphs require every loss key to report a matching
+      ``_loss_tokens``; with ``num_micro_steps == 1`` each already-reduced loss
+      keeps weight ``1`` (``0`` if its token count is zero), and with
+      ``num_micro_steps > 1`` each loss ``k`` is weighted by
+      ``_loss_tokens[k] / window_loss_tokens[k]`` so every loss is independently
+      token-averaged across the accumulation window.
+    """
+    if loss_reduction != "token_mean":
+        return total_loss / num_micro_steps, None
+
+    if not loss_dict or loss_dict.keys() != loss_tokens.keys():
+        raise ValueError(
+            "train.loss_reduction='token_mean' requires every loss to report a matching '_loss_tokens'; "
+            f"got losses={list(loss_dict.keys())} and loss_tokens={list(loss_tokens.keys())}. "
+            "Use train.loss_reduction='sample_mean' instead."
+        )
+
+    token_counts = {k: _to_int64_scalar(v, total_loss.device) for k, v in loss_tokens.items()}
+    if len(loss_dict) == 1:
+        token_count = next(iter(token_counts.values()))
+        return total_loss * token_count.float(), token_counts
+
+    if num_micro_steps == 1:
+        scaled_loss: torch.Tensor | None = None
+        for k, v in loss_dict.items():
+            term = v * (token_counts[k] > 0).float()
+            scaled_loss = term if scaled_loss is None else (scaled_loss + term)
+        assert scaled_loss is not None
+        return scaled_loss, token_counts
+
+    if window_loss_tokens is None or not (loss_dict.keys() <= window_loss_tokens.keys()):
+        missing = sorted(set(loss_dict.keys()) - set((window_loss_tokens or {}).keys()))
+        raise ValueError(
+            "train.loss_reduction='token_mean' with multiple losses and gradient accumulation "
+            f"(num_micro_steps={num_micro_steps}) requires count_loss_tokens() for every loss key; "
+            f"missing={missing}. Implement count_loss_tokens() on the loss modules or use "
+            "train.loss_reduction='sample_mean'."
+        )
+
+    scaled_loss = None
+    for k, v in loss_dict.items():
+        win_k = _to_int64_scalar(window_loss_tokens[k], v.device)
+        tok_k = token_counts[k].to(device=v.device)
+        zero = torch.zeros((), device=v.device, dtype=torch.float32)
+        weight_k = torch.where(win_k > 0, tok_k.float() / win_k.clamp_min(1).float(), zero)
+        term = v * weight_k
+        scaled_loss = term if scaled_loss is None else (scaled_loss + term)
+    assert scaled_loss is not None
+    return scaled_loss, token_counts
+
+
+class OmniLossAccumulator:
+    """Step-level loss and token-count aggregator for :class:`OmniTrainer`."""
+
+    def __init__(self, *, loss_reduction: str, num_micro_steps: int) -> None:
+        self.loss_reduction = loss_reduction
+        self.num_micro_steps = num_micro_steps
+        self._total_loss_tensor: torch.Tensor | None = None
+        self._total_loss_dict_tensors: dict[str, torch.Tensor] = {}
+        self._total_tokens_dict: dict[str, torch.Tensor] = {}
+        self._single_loss_scaled_in_post = False
+
+    def update(
+        self,
+        loss: torch.Tensor,
+        loss_dict: Mapping[str, torch.Tensor],
+        token_counts: Mapping[str, torch.Tensor] | None,
+    ) -> None:
+        if self.loss_reduction == "token_mean":
+            assert token_counts is not None
+            if len(loss_dict) == 1:
+                self._single_loss_scaled_in_post = True
+            for k, v in loss_dict.items():
+                tok_k = token_counts[k]
+                v_w = v.detach().float() * tok_k.float()
+                self._total_loss_dict_tensors[k] = (
+                    v_w if k not in self._total_loss_dict_tensors else (self._total_loss_dict_tensors[k] + v_w)
+                )
+                self._total_tokens_dict[k] = (
+                    tok_k if k not in self._total_tokens_dict else (self._total_tokens_dict[k] + tok_k)
+                )
+        else:
+            loss_w = loss.detach().float()
+            self._total_loss_tensor = loss_w if self._total_loss_tensor is None else (self._total_loss_tensor + loss_w)
+            for k, v in loss_dict.items():
+                v_w = v.detach().float()
+                self._total_loss_dict_tensors[k] = (
+                    v_w if k not in self._total_loss_dict_tensors else (self._total_loss_dict_tensors[k] + v_w)
+                )
+
+    def finalize(self) -> tuple[float, dict[str, float], float | None]:
+        """Return ``(total_loss, per_key_loss_dict, post_grad_scale)``."""
+        if self.loss_reduction == "token_mean":
+            if self._single_loss_scaled_in_post and len(self._total_tokens_dict) > 1:
+                raise ValueError(
+                    "train.loss_reduction='token_mean' observed inconsistent loss keys across micro-batches "
+                    f"in the same step: {list(self._total_tokens_dict.keys())}."
+                )
+            grad_scale: float | None = None
+            if self._single_loss_scaled_in_post and len(self._total_tokens_dict) == 1:
+                denom = float(next(iter(self._total_tokens_dict.values())).item())
+                if denom > 0.0:
+                    grad_scale = 1.0 / denom
+            total_loss_dict: dict[str, float] = {}
+            for k, v in self._total_loss_dict_tensors.items():
+                denom_k = float(self._total_tokens_dict[k].item()) if k in self._total_tokens_dict else 0.0
+                total_loss_dict[k] = float(v.item()) / denom_k if denom_k > 0.0 else 0.0
+            return sum(total_loss_dict.values()), total_loss_dict, grad_scale
+
+        denom = float(self.num_micro_steps)
+        total_loss = (
+            float(self._total_loss_tensor.item()) / denom
+            if (self._total_loss_tensor is not None and denom > 0.0)
+            else 0.0
+        )
+        total_loss_dict = {
+            k: float(v.item()) / denom if denom > 0.0 else 0.0 for k, v in self._total_loss_dict_tensors.items()
+        }
+        return total_loss, total_loss_dict, None

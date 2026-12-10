@@ -18,7 +18,7 @@
 # or ``flash_attn`` installed: eager fallbacks for the linear-attention kernels live
 # in ``veomni.ops.kernels.kda.kimi_k3.eager``.
 # Upstream-Module: moonshotai/Kimi-K3 (modeling_kimi_k3.py, modeling_kimi_linear.py)
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import math
 import os
@@ -329,10 +329,9 @@ logger = logging.get_logger(__name__)
 
 # Flash attention (vision reference path): no guarded import lives at the
 # module top level, so `flash_attn_varlen_func` is unconditionally None here.
-# Since the round-9 review the tower dispatches through the attention/standard
-# family rows; the module-local packed-varlen functions further down
-# (eager_attention / multihead_attention / npu_fusion_vision_attention) stay
-# as the parity reference for tests -- no kernel is lost.
+# The tower dispatches through the attention/standard family rows; the
+# module-local flash/NPU packed-varlen helpers (`multihead_attention` /
+# `npu_fusion_vision_attention`) stay available as reference helpers.
 flash_attn_varlen_func = None
 
 
@@ -402,12 +401,13 @@ class KimiDynamicCache(Cache):
     is_compileable = False
 
     def __init__(self, config: KimiLinearConfig):
-        # Modification (round-6 review): inherit the 5.16.1 Cache contract so
-        # the mask builder's unconditional get_query_offset / get_mask_sizes
-        # hold on use_cache=True forwards. The base __init__ is deliberately
-        # not called: it requires the layer-registry form (layers /
-        # layer_class_to_replicate) while this cache keeps its own flat
-        # per-layer lists below.
+        # Modification (5.24.1 upgrade): the base __init__ is still not called.
+        # It requires the layer-registry form (`layers` /
+        # `layer_class_to_replicate`) while this cache keeps its own flat
+        # per-layer lists below. transformers 5.23.0 made the base class read
+        # `self.layers` from its `is_sliding` / `is_linear` / `is_dummy`
+        # properties, which `find_first_full_attention_index` calls during mask
+        # construction; those three are overridden from `layer_types` here.
         self.config = config
 
         if config.linear_attn_config is not None:
@@ -431,6 +431,46 @@ class KimiDynamicCache(Cache):
         self.recurrent_states = [None for _ in range(config.num_hidden_layers)]
         self.key_cache = [None for _ in range(config.num_hidden_layers)]
         self.value_cache = [None for _ in range(config.num_hidden_layers)]
+
+    @property
+    def is_sliding(self) -> list[bool]:
+        """No sliding-window layers in this architecture; every layer is either
+        full attention or linear attention."""
+        return [False] * len(self.layer_types)
+
+    @property
+    def is_linear(self) -> list[bool]:
+        """Per-layer linear-attention flags, derived from `layer_types`.
+
+        Overrides the base property, which reads `self.layers` and would raise
+        `AttributeError` on this registry-less cache.
+        """
+        return [layer_type == "linear_attention" for layer_type in self.layer_types]
+
+    @property
+    def is_dummy(self) -> list[bool]:
+        return [False] * len(self.layer_types)
+
+    @property
+    def is_initialized(self) -> bool:
+        """Any cached K/V means the cache is live.
+
+        The base property walks `self.layers`, which this cache does not keep.
+        """
+        return any(cache is not None for cache in self.key_cache)
+
+    @property
+    def is_croppable(self) -> bool:
+        """This cache has no `crop` support, so a rollback cannot restore it."""
+        return False
+
+    @property
+    def batch_size(self) -> int:
+        """Batch size of the first populated K cache, or -1 before any forward."""
+        for cache in self.key_cache:
+            if cache is not None:
+                return cache.shape[0]
+        return -1
 
     def __len__(self):
         return len(self.layer_types)
@@ -492,9 +532,9 @@ class KimiDynamicCache(Cache):
         the given layer at `layer_idx`.
         The masks are then prepared according to the given lengths (kv_length, kv_offset) and patterns for each layer.
         """
-        # Modification (round-6 review): the 5.16.1 mask builder passes the
-        # query length as a Python int; the vendored Tensor spelling predates
-        # it and raised AttributeError on the int.
+        # The mask builder passes the query length as a Python int. A vendored
+        # re-implementation that expects a Tensor here raises AttributeError on
+        # it, so this override keeps the plain arithmetic.
         kv_offset = 0
         past_seen_tokens = self.get_seq_length(layer_idx)
         kv_length = query_length + past_seen_tokens
@@ -644,37 +684,6 @@ class KimiMLP(nn.Module):
         return down_proj
 
 
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """Expand the key/value heads from `num_key_value_heads` to `num_attention_heads`."""
-    if n_rep == 1:
-        return hidden_states
-    return torch.repeat_interleave(hidden_states, dim=1, repeats=n_rep)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    key = repeat_kv(key, module.num_key_value_groups)
-    value = repeat_kv(value, module.num_key_value_groups)
-
-    scores = torch.einsum("bhqd,bhkd->bhqk", query, key) * scaling
-    if attention_mask is not None:
-        scores = scores + attention_mask[:, :, :, : key.shape[-2]]
-
-    probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
-    probs = F.dropout(probs, p=dropout, training=module.training)
-    out = torch.einsum("bhqk,bhkd->bhqd", probs, value).transpose(1, 2).contiguous()
-
-    return out, probs
-
-
 # ======================================================================
 # [MODIFIED CLASS] KimiMLAAttention
 # Methods patched: __init__, forward
@@ -762,7 +771,6 @@ class KimiMLAAttention(nn.Module):
         # from inside forward.
         self.veomni_attn = VeomniOp("attention", "standard", self.config.ops_config.attn_implementation)
 
-    # MLA under sequence parallel (gather/narrow around the attention)
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -771,44 +779,11 @@ class KimiMLAAttention(nn.Module):
         past_key_values=None,
         **kwargs,
     ):
-        # NPU/SP (Ulysses sequence parallel): gather the local
-        # sequence shard into the full sequence before the attention (MLA is
-        # full-sequence); the output is narrowed back to the local shard at
-        # the end. Every SP rank redundantly computes the full sequence.
-        #
-        # SP head sharding (MLA): when the attention
-        # implementation is a veomni_* adapter (Ulysses SP is built into
-        # the registered adapters, gated by the parallel state), skip the
-        # gather/narrow entirely -- the adapter performs the ulysses
-        # all-to-all internally (scatter heads, gather sequence), so each
-        # rank computes H/sp heads over the full sequence instead of all
-        # heads redundantly. MLA is rope-free (use_nope), so the local
-        # shard needs no position handling.
-        _attn_impl = getattr(self.config, "_attn_implementation", "eager")
-        sp_ulysses_attn = get_parallel_state().sp_enabled and _attn_impl.startswith("veomni_")
-        if get_parallel_state().sp_enabled and not sp_ulysses_attn:
-            hidden_states = gather_outputs(hidden_states, gather_dim=1, group=get_parallel_state().sp_group)
-            if attention_mask is not None and attention_mask.shape[-2] != hidden_states.shape[1]:
-                # The causal mask was built against the local sequence shard
-                # (e.g. [1, 1, S/sp, S] under SP). Rebuild the causal mask at
-                # full length -- valid for the all-ones training packs
-                # (padding positions under SP are not supported yet).
-                seq_len_full = hidden_states.shape[1]
-                min_value = torch.finfo(hidden_states.dtype).min
-                attention_mask = torch.full(
-                    (1, 1, seq_len_full, seq_len_full),
-                    min_value,
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
-                )
-                attention_mask = torch.triu(attention_mask, diagonal=1)
-        elif sp_ulysses_attn:
-            # The veomni wrapper reassembles the sequence inside its
-            # all-to-all and follows FA-family mask semantics (causal via
-            # is_causal; 2D padding masks are dropped, packing is the
-            # supported varlen form), so a full-length mask would not match
-            # the local shard anyway -- force it to None.
-            attention_mask = None
+        # Ulysses lives in the registered veomni adapter. Raw eager/sdpa are
+        # rejected there when Ulysses is active, so this layer does not gather
+        # the sequence or clear the mask. veomni_eager and veomni_sdpa both
+        # consume a full-sequence 4D mask after their own gather. MLA is
+        # rope-free (use_nope), so the local shard needs no position handling.
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.q_head_dim)
         key_shape = (batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim)
@@ -845,15 +820,6 @@ class KimiMLAAttention(nn.Module):
         # inside forward, and the ALL_ATTENTION_FUNCTIONS forward-time lookup
         # (with its eager_attention_forward fallback branch) drops out of the
         # generated file.
-        # Legacy SP path: the full sequence was gathered above, so Q/K/V are
-        # already global. The raw eager/sdpa rows cannot run the ulysses
-        # exchanges themselves, so tell the attention wrapper to skip its SP
-        # check (it would otherwise reject non-veomni_* implementations
-        # under SP); the veomni_* rows run the exchanges inside the wrapper
-        # and keep the default.
-        _call_kwargs = kwargs
-        if get_parallel_state().sp_enabled and not sp_ulysses_attn:
-            _call_kwargs = {**kwargs, "skip_ulysses": True}
         attn_output, _ = self.veomni_attn(
             self,
             query_states,
@@ -862,7 +828,7 @@ class KimiMLAAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            **_call_kwargs,
+            **kwargs,
         )
 
         if self.config._attn_implementation == "flash_attention_2" and self.q_head_dim != self.v_head_dim:
@@ -873,10 +839,6 @@ class KimiMLAAttention(nn.Module):
             g = self.g_proj(hidden_states).sigmoid()
             attn_output = attn_output * g
         attn_output = self.o_proj(attn_output)
-        if get_parallel_state().sp_enabled and not sp_ulysses_attn:
-            # With the veomni_* adapter the output is already in
-            # the local-shard layout -- no narrowing needed.
-            attn_output = slice_input_tensor(attn_output, dim=1, group=get_parallel_state().sp_group)
         return attn_output
 
 
@@ -1563,14 +1525,28 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
         # on we therefore skip whole-layer checkpointing and checkpoint ONLY
         # the attention stack (collective-free); the MoE block keeps its
         # activations so it is never replayed.
-        return self.training and getattr(self, "gradient_checkpointing", False) and get_parallel_state().ep_enabled
+        if getattr(self, "_in_attn_selective_recompute", False):
+            return True
+        return (
+            self.training
+            and torch.is_grad_enabled()
+            and getattr(self, "gradient_checkpointing", False)
+            and get_parallel_state().ep_enabled
+        )
 
     def __call__(self, *args, **kwargs):
         if self._attn_selective_recompute():
-            # Skip the whole-layer checkpoint (see _attn_selective_recompute)
-            # and run nn.Module.__call__ directly; forward() checkpoints the
-            # attention stack itself.
-            return super(GradientCheckpointingLayer, self).__call__(*args, **kwargs)
+            # transformers 5.23+ wraps ``forward`` via GradientCheckpointingLayer.__init_subclass__
+            # (checking ``self.gradient_checkpointing``) instead of overriding ``__call__``.
+            # Temporarily suppress the whole-layer wrapper while flagging selective attention
+            # recompute so forward() checkpoints only the attention stack (leaving MoE un-replayed).
+            self.gradient_checkpointing = False
+            self._in_attn_selective_recompute = True
+            try:
+                return super().__call__(*args, **kwargs)
+            finally:
+                self._in_attn_selective_recompute = False
+                self.gradient_checkpointing = True
         return super().__call__(*args, **kwargs)
 
 
@@ -1910,7 +1886,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
         _cu_seq_lens_q = fa_kwargs.get("cu_seq_lens_q")
         if _cu_seq_lens_q is not None and os.environ.get("K3_ALLOW_DENSE_PACKED", "0") != "1":
             _attn_impl = _kimi_k3_decoder_attn_implementation(self)
-            if _attn_impl in ("eager", "sdpa", "veomni_sdpa"):
+            if _attn_impl in ("eager", "veomni_eager", "sdpa", "veomni_sdpa"):
                 _cu_t = _cu_seq_lens_q
                 if not isinstance(_cu_t, torch.Tensor):
                     _cu_t = torch.as_tensor(_cu_t, dtype=torch.long)
@@ -2029,36 +2005,6 @@ def multihead_attention(
     return attn_out.flatten(start_dim=-2)
 
 
-def eager_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_cu_seqlens: Optional[torch.Tensor] = None,
-    k_cu_seqlens: Optional[torch.Tensor] = None,
-    **kwargs,
-) -> torch.Tensor:
-    seq_length = q.shape[0]
-    attention_mask = torch.zeros([1, seq_length, seq_length], device=q.device, dtype=torch.bool)
-    for i in range(1, len(q_cu_seqlens)):
-        attention_mask[
-            ...,
-            q_cu_seqlens[i - 1] : q_cu_seqlens[i],
-            q_cu_seqlens[i - 1] : q_cu_seqlens[i],
-        ] = True
-    q = q.transpose(0, 1)
-    k = k.transpose(0, 1)
-    v = v.transpose(0, 1)
-
-    attn_weight = q @ k.transpose(-2, -1) / math.sqrt(q.shape[-1])
-    attn_weight = attn_weight.masked_fill(~attention_mask, torch.finfo(attn_weight.dtype).min)
-    attn_weight = torch.softmax(attn_weight, dim=-1, dtype=torch.float32).to(q.dtype)
-
-    attn_output = attn_weight @ v
-    attn_output = attn_output.transpose(0, 1)
-    attn_output = attn_output.reshape(seq_length, -1)
-    return attn_output
-
-
 def npu_fusion_vision_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2072,8 +2018,8 @@ def npu_fusion_vision_attention(
 ) -> torch.Tensor:
     """Vision attention via ``torch_npu.npu_fusion_attention`` (TND varlen).
 
-    NPU backend sharing the packed vision contract with ``eager_attention``
-    and ``multihead_attention``: q/k/v of shape (tot_seqlens, num_heads,
+    NPU backend sharing the packed vision contract with
+    ``multihead_attention``: q/k/v of shape (tot_seqlens, num_heads,
     head_dim), non-causal within each image segment, no padding inside
     segments; returns (tot_seqlens, num_heads * head_dim). CANN's varlen
     score takes cumulative-END positions (no leading zero), hence
@@ -2475,11 +2421,9 @@ class MoonViTEncoderLayer(nn.Module):
         self.hidden_dim = hidden_dim
         self.qkv_hidden_size = hidden_dim if qkv_hidden_size is None else qkv_hidden_size
         self.hidden_size_per_attention_head = self.qkv_hidden_size // self.num_heads
-        # The module-resolved eager row (the attention/standard 'eager' row
-        # dispatches through this file's text-side eager_attention_forward,
-        # round-9 review) reads num_key_value_groups for repeat_kv; the vision
-        # tower is MHA (q/k/v share the same head count), so the group size is
-        # 1 -- the same marker the qwen3_vl vision attention module sets.
+        # The vision tower is MHA (q/k/v share the same head count), so the
+        # group size is 1 -- the same marker the qwen3_vl vision attention
+        # module sets.
         self.num_key_value_groups = 1
         self.attn_implementation = attn_implementation
         # The other standard rows read the module's config for kernel
@@ -3362,9 +3306,9 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         # Modification (SP): ulysses sequence parallel -- the sequence
         # shards arrive per rank; gather them back into the full sequence so the
         # multimodal merge (and the vision tower) run on the full sequence, then
-        # slice the merged embeds back to the local shard afterwards. The
-        # attention layers re-gather internally (full-sequence compute), so
-        # attention_mask / position_ids / cache_position stay full-sequence.
+        # slice the merged embeds back to the local shard afterwards. Attention
+        # adapters gather Q/K/V themselves, so attention_mask / position_ids /
+        # cache_position stay full-sequence.
         cache_position = None
         if get_parallel_state().sp_enabled:
             if input_ids is None:
@@ -3487,7 +3431,7 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         _cu_seq_lens_q = fa_kwargs.get("cu_seq_lens_q")
         if _cu_seq_lens_q is not None and os.environ.get("K3_ALLOW_DENSE_PACKED", "0") != "1":
             _attn_impl = _kimi_k3_decoder_attn_implementation(self)
-            if _attn_impl in ("eager", "sdpa", "veomni_sdpa"):
+            if _attn_impl in ("eager", "veomni_eager", "sdpa", "veomni_sdpa"):
                 _cu_t = _cu_seq_lens_q
                 if not isinstance(_cu_t, torch.Tensor):
                     _cu_t = torch.as_tensor(_cu_t, dtype=torch.long)
@@ -3513,8 +3457,8 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
 
         # Modification (SP): slice the merged embeds / labels back to the local
         # shard and hand the LM a full-sequence cache_position so position ids
-        # and causal masks are built at full length (matching the gathered
-        # sequences inside the attention layers). VeOmni's ForCausalLMLoss
+        # and causal masks are built at full length. The attention adapters
+        # gather Q/K/V and consume that full-sequence mask. VeOmni's ForCausalLMLoss
         # consumes labels as-is under SP (dataloader-side pre-shift contract):
         # the pre-expanded merge scatters the pre-shifted labels 1:1, so they
         # need no realignment here. The collator pads the packed row to an

@@ -19,9 +19,9 @@ A single ``base.yaml`` drives both
 :class:`~veomni.trainer.omni.omni_inferencer.OmniInferencer`.
 
 The model blocks extend :mod:`veomni.arguments.arguments_types`. Both
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_config.OmniModuleRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModuleRuntimeArguments`
 and
-:class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_config.OmniModelRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModelRuntimeArguments`
 subclass ``ModelArguments``. The model fields, the ``accelerator`` /
 ``optimizer`` pair, HDFS localization and the cached ``fqn_to_index_mapping``
 are declared once and shared with ``ModelArguments``. Only ``data`` /
@@ -38,11 +38,11 @@ Omni-specific layout:
   :class:`OmniModuleRuntimeArguments`: same flat fields).
 * ``data`` / ``train`` / ``infer`` remain launcher-wide.
 
-The runtime *classes* live next to :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-/ :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`.
-Resolution helpers (``build_omni_model_runtime_args``, ``build_omni_module_runtime_args``, …)
-stay in this module so :class:`OmniArguments` can call them without an
-arguments ↔ accelerated import cycle.
+The runtime argument dataclasses live in :mod:`veomni.arguments.omni_model_arguments`
+alongside :mod:`veomni.arguments.arguments_types`, while the runtime handles
+(:class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime` and
+:class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime`) live
+in :mod:`veomni.models.seed_omni`, mirroring :mod:`veomni.models.model_runtime`.
 """
 
 import math
@@ -55,11 +55,6 @@ from typing import Any, Literal, Optional, Union, get_args
 
 import yaml
 
-from ..models.seed_omni.accelerated.omni_model.omni_model_config import OmniModelRuntimeArguments
-from ..models.seed_omni.accelerated.omni_module.omni_module_config import (
-    OmniModuleRuntimeArguments,
-    hf_module_model_config,
-)
 from ..utils import logging
 from ..utils.fs import is_non_local
 from .arguments_types import (
@@ -70,6 +65,11 @@ from .arguments_types import (
     ModelArguments,
     ProfileConfig,
     WandbConfig,
+)
+from .omni_model_arguments import (
+    OmniModelRuntimeArguments,
+    OmniModuleRuntimeArguments,
+    hf_module_model_config,
 )
 from .parser import _deep_update, _instantiate_recursive
 
@@ -644,6 +644,21 @@ class OmniTrainingArguments:
         default=None,
         metadata={"help": "Global batch size. If None, use `micro_batch_size` * `data_parallel_size`."},
     )
+    loss_reduction: Literal["sample_mean", "token_mean"] = field(
+        default="sample_mean",
+        metadata={
+            "help": (
+                "How a gradient-accumulation window is averaged. 'sample_mean' divides each "
+                "micro-batch by its own supervised-token count and then weights every micro-batch "
+                "equally, so a short sample and a long one contribute the same gradient; "
+                "'token_mean' divides once by the window's total supervised tokens, so every "
+                "token contributes equally and a sample's weight follows its length. Use "
+                "'token_mean' when sources differ wildly in length (a 86k-token trace next to a "
+                "9k-token answer): under 'sample_mean' the short source gets "
+                "len(long)/len(short) times the per-token gradient."
+            )
+        },
+    )
     num_train_epochs: int = field(
         default=1,
         metadata={"help": "Epochs to train."},
@@ -763,6 +778,10 @@ class OmniTrainingArguments:
         if self.dyn_bsz_physical_overflow_ratio < 1.0:
             raise ValueError(
                 f"dyn_bsz_physical_overflow_ratio must be >= 1.0, got {self.dyn_bsz_physical_overflow_ratio}."
+            )
+        if self.loss_reduction not in ("sample_mean", "token_mean"):
+            raise ValueError(
+                f"Unknown train.loss_reduction {self.loss_reduction!r}; expected 'sample_mean' or 'token_mean'."
             )
 
         self._train_steps = -1

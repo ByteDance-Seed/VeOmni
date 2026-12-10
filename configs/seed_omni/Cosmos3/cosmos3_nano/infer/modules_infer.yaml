@@ -1,0 +1,29 @@
+# Single-process eager load. Joint attention still cannot be sequence-sharded.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_mot:
+  model_path: cosmos3_mot
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
