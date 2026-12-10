@@ -52,7 +52,7 @@ Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
   - Self-conditioning Bernoulli: one draw per canvas via PyTorch's RNG, saved and restored by `GlobalStateCallback` (source 24); the last canvas is EOS-filled, not PAD (source 25).
   - `compute_all_canvas_df_loss` averages inside one example; decoder-pass count must match across ranks; `flat_seq` is the only mode that lowers attention materialisation (source 26).
   - Corruption noise and self-conditioning draws run inside the dLLM text-encoder modules using a module-owned CPU `torch.Generator` seeded per DP rank, checkpointed and restored through `OmniModuleRuntime`'s `rng_state_dict` / `load_rng_state_dict` hooks (matching `Cosmos3FlowConnector`).
-  - `attn_ffpa` / `attn_dg_prefix` refuse rather than downgrade; FlashAttention is detected after both name rewrites (source 28).
+  - `attn_dg_prefix` refuses rather than downgrades; FlashAttention is detected after both name rewrites (source 28).
   - `flex_attention` needs uncompiled BlockMasks, a raised Dynamo budget, and contiguous q/k/v; at the 26B recipe it is slower than sdpa, which stays the default (source 30–31). See `docs/seed_omni/models/diffusion_gemma.md`.
   - Packed encoder rows need `wide_varlen_attention`; `dyn_bsz` is refused without `canvas_batching: flat_seq_pack`; a sample costs `L + K*C`; images cannot pack; bf16 packed-vs-apart equivalence is not assertable (source 32–38).
   - Ulysses only under `flat_seq_pack` + `attn_dg_prefix`; collect on the `ulysses` mesh dimension, not the flattened `sp` (source 39).

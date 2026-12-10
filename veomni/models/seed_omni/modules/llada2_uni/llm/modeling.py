@@ -29,7 +29,6 @@ from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-from transformers.models.llama.modeling_llama import rotate_half
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 
@@ -51,20 +50,6 @@ from ...llada.llm.modeling import bidirectional_attention_mask, eager_attention_
 from ...llada_moe.llm.modeling import LLaDAMoECheckpointTensorConverter, convert_llada_moe_fqn_to_index_mapping
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import LLaDA2UniConfig, LladaUniLlmConfig
-
-
-def apply_partial_rotary_pos_emb(
-    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """RoPE on the first ``cos.shape[-1]`` channels of each head; the rest pass through."""
-    cos = cos.unsqueeze(1)
-    sin = sin.unsqueeze(1)
-    rotary_dim = cos.shape[-1]
-    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
-    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
-    q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
-    k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
-    return torch.cat([q_embed, q_pass], dim=-1), torch.cat([k_embed, k_pass], dim=-1)
 
 
 class LLaDA2UniRMSNorm(nn.Module):
@@ -125,6 +110,8 @@ class LLaDA2UniAttention(nn.Module):
             self.query_layernorm = LLaDA2UniRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
             self.key_layernorm = LLaDA2UniRMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config)
         self.dense = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=config.use_bias)
+        rope_impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None) or "eager"
+        self.veomni_rope = VeomniOp("rope", "partial", rope_impl)
 
     def forward(
         self,
@@ -148,7 +135,7 @@ class LLaDA2UniAttention(nn.Module):
             key_states = self.key_layernorm(key_states)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_partial_rotary_pos_emb(query_states, key_states, cos, sin)
+        query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -644,5 +631,4 @@ __all__ = [
     "LLaDA2UniSparseMoeBlock",
     "LladaUniBackbone",
     "LladaUniLlm",
-    "apply_partial_rotary_pos_emb",
 ]

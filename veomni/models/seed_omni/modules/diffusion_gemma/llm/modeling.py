@@ -35,7 +35,6 @@ from transformers import masking_utils
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer, DynamicSlidingWindowLayer
 from transformers.configuration_utils import PreTrainedConfig
-from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import (
     bidirectional_mask_function,
     create_causal_mask,
@@ -67,134 +66,14 @@ logger = logging.get_logger(__name__)
 
 _FLEX_ATTENTION_IMPLS = ("flex_attention", "veomni_flex_attention")
 _SDPA_ATTENTION_IMPLS = ("sdpa", "veomni_sdpa")
-
-try:
-    from ffpa_attn import TritonBackend, ffpa_attn_func
-
-    FFPA_AVAILABLE = True
-    FFPA_IMPORT_ERROR: str | None = None
-except Exception as _ffpa_error:  # noqa: BLE001
-    FFPA_AVAILABLE = False
-    FFPA_IMPORT_ERROR = f"{type(_ffpa_error).__name__}: {_ffpa_error}"
-
-FFPA_MIN_HEAD_DIM = 320
-FFPA_MAX_HEAD_DIM = 1024
-FFPA_MIN_SEQ_LEN = 512
-_FFPA_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 FLASH_HEAD_DIM_LIMIT = 256
 
-_HOLE_KERNEL: Callable | None = None
-_FLASH_VARLEN: Callable | None = None
-_WIDE_VARLEN: Callable | None = None
 
-
-def _load_hole_kernel() -> Callable:
-    global _HOLE_KERNEL
-    if _HOLE_KERNEL is None:
-        from ......ops.kernels.dllm_hole_attention import dllm_hole_attention
-
-        _HOLE_KERNEL = dllm_hole_attention
-    return _HOLE_KERNEL
-
-
-def _load_flash_varlen() -> Callable:
-    global _FLASH_VARLEN
-    if _FLASH_VARLEN is None:
-        from flash_attn import flash_attn_varlen_func
-
-        _FLASH_VARLEN = flash_attn_varlen_func
-    return _FLASH_VARLEN
-
-
-def _load_wide_varlen() -> Callable:
-    global _WIDE_VARLEN
-    if _WIDE_VARLEN is None:
-        from ......ops.kernels.wide_varlen_attention import wide_varlen_attention
-
-        _WIDE_VARLEN = wide_varlen_attention
-    return _WIDE_VARLEN
-
-
-# ── FFPA / Flex / Eager attention helpers ─────────────────────────────────────
-
-
-def _require_ffpa(config: DiffusionGemmaTextConfig) -> None:
-    if not FFPA_AVAILABLE:
-        raise ImportError(
-            f"`attn_ffpa` is set but ffpa-attn did not import ({FFPA_IMPORT_ERROR}). "
-            "Install it with `uv pip install --no-deps ffpa-attn` or set `attn_ffpa: false`."
-        )
-    if config._attn_implementation not in ("sdpa", "veomni_sdpa"):
-        raise ValueError(f"`attn_ffpa` replaces sdpa, but `attn_implementation` is `{config._attn_implementation}`.")
-
-
-def ffpa_is_usable(config: DiffusionGemmaTextConfig, head_dim: int) -> bool:
-    if not config.attn_ffpa:
-        return False
-    _require_ffpa(config)
-    return FFPA_MIN_HEAD_DIM <= head_dim <= FFPA_MAX_HEAD_DIM
-
-
-def _as_additive_mask(attention_mask: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
-    if attention_mask is None or attention_mask.dtype != torch.bool:
-        return attention_mask
-    if attention_mask.dim() >= 2 and attention_mask.stride(-2) == 0:
-        attention_mask = attention_mask[..., :1, :]
-    return torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device).masked_fill_(
-        ~attention_mask, torch.finfo(dtype).min
-    )
-
-
-def ffpa_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    dropout: float = 0.0,
-    scaling: float | None = None,
-    is_causal: bool | None = None,
-    **kwargs: Any,
-) -> tuple[torch.Tensor, None]:
-    if is_causal is None:
-        is_causal = getattr(module, "is_causal", True)
-    is_causal = query.shape[2] > 1 and attention_mask is None and is_causal
-
-    if query.dtype not in _FFPA_SUPPORTED_DTYPES:
-        logger.warning_once(f"`attn_ffpa` is set but runs in {query.dtype}; global layers stay on sdpa.")
-    elif normalize_cuda_device(query.device) is None:
-        logger.warning_once(f"`attn_ffpa` is CUDA-only (got {query.device.type}); global layers stay on sdpa.")
-
-    if (
-        query.dtype not in _FFPA_SUPPORTED_DTYPES
-        or normalize_cuda_device(query.device) is None
-        or dropout > 0.0
-        or query.shape[2] < FFPA_MIN_SEQ_LEN
-        or key.shape[2] < FFPA_MIN_SEQ_LEN
-        or (is_causal and query.shape[2] != key.shape[2])
-        or (attention_mask is not None and attention_mask.dim() != 4)
-    ):
-        return sdpa_attention_forward(
-            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
-        )
-
-    attn_output = ffpa_attn_func(
-        query,
-        key,
-        value,
-        attn_mask=_as_additive_mask(attention_mask, query.dtype),
-        scale=scaling,
-        is_causal=is_causal,
-        enable_gqa=key.shape[1] != query.shape[1],
-        forward_backend=TritonBackend(),
-        backward_backend=TritonBackend(),
-    )
-    return attn_output.transpose(1, 2).contiguous(), None
+# ── Flex / Eager attention helpers ────────────────────────────────────────────
 
 
 def resolve_attention_interface(config: DiffusionGemmaTextConfig, head_dim: int, default: Callable) -> Callable:
-    if ffpa_is_usable(config, head_dim):
-        return ffpa_attention_forward
+    del head_dim
     return ALL_ATTENTION_FUNCTIONS.get_interface(config._attn_implementation, default)
 
 
@@ -257,20 +136,6 @@ def uncompiled_block_masks(active: bool = True):
         yield
     finally:
         masking_utils.create_block_mask = previous_builder
-
-
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def apply_rotary_pos_emb(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
-) -> torch.Tensor:
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    return (x * cos) + (rotate_half(x) * sin)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -500,6 +365,7 @@ def block_diagonal_causal_mask(
 
 
 def _local_varlen_encoder_attention(
+    module: DiffusionGemmaSharedTextAttention,
     query_states: torch.Tensor,
     key_states: torch.Tensor,
     value_states: torch.Tensor,
@@ -512,28 +378,49 @@ def _local_varlen_encoder_attention(
     if sliding_window and head_dim > FLASH_HEAD_DIM_LIMIT:
         raise ValueError(f"a sliding layer {head_dim} wide has no varlen backend.")
     if head_dim > FLASH_HEAD_DIM_LIMIT:
-        attn_output = _load_wide_varlen()(
+        attn_output = module.veomni_wide_varlen_attn(
             query_states, key_states, value_states, cu_seqlens, max_seqlen=max_seqlen, sm_scale=sm_scale
         )
         return attn_output.transpose(1, 2)
-    if query_states.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(f"flash varlen requires fp16/bf16, got {query_states.dtype}.")
-    attn_output = _load_flash_varlen()(
-        query_states[0].transpose(0, 1),
-        key_states[0].transpose(0, 1),
-        value_states[0].transpose(0, 1),
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        max_seqlen_k=max_seqlen,
-        softmax_scale=sm_scale,
-        causal=True,
-        window_size=(sliding_window - 1, 0) if sliding_window else (-1, -1),
+    if (
+        module.veomni_flash_varlen_attn is not None
+        and query_states.dtype in (torch.float16, torch.bfloat16)
+        and query_states.device.type != "cpu"
+    ):
+        attn_output, _ = module.veomni_flash_varlen_attn(
+            module,
+            query_states,
+            key_states,
+            value_states,
+            None,
+            dropout=0.0,
+            scaling=sm_scale,
+            sliding_window=sliding_window,
+            is_causal=True,
+            skip_ulysses=True,
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            max_length_q=max_seqlen,
+            max_length_k=max_seqlen,
+        )
+        return attn_output
+    mask = block_diagonal_causal_mask(cu_seqlens, query_states.shape[2], sliding_window)
+    attn_output, _ = module.veomni_sdpa_attn(
+        module,
+        query_states,
+        key_states,
+        value_states,
+        mask,
+        dropout=0.0,
+        scaling=sm_scale,
+        is_causal=False,
+        skip_ulysses=True,
     )
-    return attn_output.unsqueeze(0)
+    return attn_output
 
 
 def varlen_encoder_attention(
+    module: DiffusionGemmaSharedTextAttention,
     query_states: torch.Tensor,
     key_states: torch.Tensor,
     value_states: torch.Tensor,
@@ -545,7 +432,7 @@ def varlen_encoder_attention(
 ) -> torch.Tensor:
     if not get_parallel_state().sp_enabled:
         return _local_varlen_encoder_attention(
-            query_states, key_states, value_states, cu_seqlens, max_seqlen, head_dim, sliding_window, sm_scale
+            module, query_states, key_states, value_states, cu_seqlens, max_seqlen, head_dim, sliding_window, sm_scale
         )
     from ......distributed.sequence_parallel import gather_heads_scatter_seq
 
@@ -557,28 +444,21 @@ def varlen_encoder_attention(
     if query_states.shape[2] != local_tokens * sp_size:
         raise ValueError(f"gathered row holds {query_states.shape[2]} tokens vs {local_tokens} * {sp_size}.")
     attn_output = _local_varlen_encoder_attention(
-        query_states, key_states, value_states, cu_seqlens, max_seqlen, head_dim, sliding_window, sm_scale
+        module, query_states, key_states, value_states, cu_seqlens, max_seqlen, head_dim, sliding_window, sm_scale
     )
     return gather_heads_scatter_seq(attn_output, seq_dim=1, head_dim=2, group=group)
 
 
-def should_use_varlen_encoder(config: DiffusionGemmaTextConfig, device: torch.device, dropout: float) -> bool:
+def should_use_varlen_encoder(config: DiffusionGemmaTextConfig, dropout: float) -> bool:
     if dropout:
         raise ValueError("a packed encoder row cannot apply attention dropout; set `attention_dropout: 0.0`.")
-    on_cuda = normalize_cuda_device(device) is not None
-    if get_parallel_state().sp_enabled and not on_cuda:
-        raise ValueError(f"packed encoder SP requires CUDA varlen kernels, got {device.type}.")
     if getattr(config, "use_bidirectional_attention", None) == "all":
         raise ValueError("a packed encoder row needs causal attention within each sample.")
-    if on_cuda:
-        return True
-    implementation = getattr(config, "_attn_implementation", "sdpa")
-    if implementation not in _SDPA_ATTENTION_IMPLS:
-        raise ValueError(f"a packed encoder row off CUDA requires sdpa, got {implementation!r}.")
-    return False
+    return True
 
 
 def hole_decoder_attention(
+    hole_attn_op: VeomniOp,
     query_states: torch.Tensor,
     encoder_key_states: torch.Tensor,
     encoder_value_states: torch.Tensor,
@@ -588,7 +468,7 @@ def hole_decoder_attention(
     clean_hi: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    return _load_hole_kernel()(
+    return hole_attn_op(
         query_states,
         encoder_key_states,
         encoder_value_states,
@@ -596,7 +476,7 @@ def hole_decoder_attention(
         canvas_value_states,
         clean_lo,
         clean_hi,
-        sm_scale,
+        sm_scale=sm_scale,
     )
 
 
@@ -656,37 +536,33 @@ def packed_canvas_positions(
     return (visible_prefix_length.unsqueeze(-1) + block).reshape(1, -1)
 
 
-def should_use_hole_kernel(config: DiffusionGemmaTextConfig, device: torch.device, dropout: float) -> bool:
+def should_use_hole_kernel(config: DiffusionGemmaTextConfig, dropout: float) -> bool:
     if not getattr(config, "attn_dg_prefix", False):
         return False
     if dropout:
         raise ValueError("`attn_dg_prefix` with `flat_seq` cannot apply attention dropout.")
-    on_cuda = normalize_cuda_device(device) is not None
-    if not on_cuda and get_parallel_state().sp_enabled:
-        raise ValueError("sequence parallelism requires CUDA for the Triton hole kernel.")
-    return on_cuda
+    return True
 
 
 # ── Building blocks ───────────────────────────────────────────────────────────
 
 
 class DiffusionGemmaRMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6, with_scale: bool = True):
+    def __init__(self, dim: int, eps: float = 1e-6, with_scale: bool = True, config: Any = None):
         super().__init__()
         self.eps = eps
         self.with_scale = with_scale
+        impl = getattr(getattr(config, "ops_config", None), "rms_norm_implementation", None) or "eager"
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(dim), requires_grad=True)
-
-    def _norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps
-        return hidden_states * torch.pow(mean_squared, -0.5)
+            self.veomni_rms_norm = VeomniOp("rms_norm", "deepseek_v4", impl)
+        else:
+            self.veomni_rms_norm = VeomniOp("rms_norm", "unweighted", impl)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            return self.veomni_rms_norm(hidden_states, self.weight, eps=self.eps)
+        return self.veomni_rms_norm(hidden_states, eps=self.eps)
 
 
 class DiffusionGemmaClippableLinear(nn.Module):
@@ -784,9 +660,14 @@ class DiffusionGemmaText4MLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_activation]
+        impl = getattr(getattr(config, "ops_config", None), "gated_mlp_implementation", None) or "eager"
+        self._is_geglu = config.hidden_activation == "gelu_pytorch_tanh"
+        self.veomni_gated_mlp = VeomniOp("gated_mlp", "geglu" if self._is_geglu else "standard", impl)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        if self._is_geglu:
+            return self.veomni_gated_mlp(self, x)
+        return self.veomni_gated_mlp(self, x, activation=self.config.hidden_activation)
 
 
 class DiffusionGemmaTextRouter(nn.Module):
@@ -796,7 +677,7 @@ class DiffusionGemmaTextRouter(nn.Module):
         self.hidden_size = config.hidden_size
         self.scalar_root_size = self.hidden_size**-0.5
         self.eps = config.rms_norm_eps
-        self.norm = DiffusionGemmaRMSNorm(self.hidden_size, eps=self.eps, with_scale=False)
+        self.norm = DiffusionGemmaRMSNorm(self.hidden_size, eps=self.eps, with_scale=False, config=config)
         self.proj = nn.Linear(config.hidden_size, config.num_experts, bias=False)
         self.scale = nn.Parameter(torch.ones(self.hidden_size))
         self.per_expert_scale = nn.Parameter(torch.ones(config.num_experts))
@@ -927,18 +808,25 @@ def expand_self_conditioning_mask(mask: torch.Tensor, batch_size: int, sequence_
 class DiffusionGemmaSelfConditioning(nn.Module):
     def __init__(self, config: DiffusionGemmaTextConfig):
         super().__init__()
+        self.config = config
         hidden_size = config.hidden_size
         intermediate_size = config.intermediate_size
-        self.pre_norm = DiffusionGemmaRMSNorm(hidden_size, eps=config.rms_norm_eps)
-        self.post_norm = DiffusionGemmaRMSNorm(hidden_size, eps=config.rms_norm_eps, with_scale=False)
+        self.pre_norm = DiffusionGemmaRMSNorm(hidden_size, eps=config.rms_norm_eps, config=config)
+        self.post_norm = DiffusionGemmaRMSNorm(hidden_size, eps=config.rms_norm_eps, with_scale=False, config=config)
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_activation]
+        impl = getattr(getattr(config, "ops_config", None), "gated_mlp_implementation", None) or "eager"
+        self._is_geglu = config.hidden_activation == "gelu_pytorch_tanh"
+        self.veomni_gated_mlp = VeomniOp("gated_mlp", "geglu" if self._is_geglu else "standard", impl)
 
     def forward(self, inputs_embeds: torch.Tensor, self_conditioning_signal: torch.Tensor) -> torch.Tensor:
         normed = self.pre_norm(self_conditioning_signal)
-        sc_signal = self.down_proj(self.act_fn(self.gate_proj(normed)) * self.up_proj(normed))
+        if self._is_geglu:
+            sc_signal = self.veomni_gated_mlp(self, normed)
+        else:
+            sc_signal = self.veomni_gated_mlp(self, normed, activation=self.config.hidden_activation)
         return self.post_norm(inputs_embeds + sc_signal)
 
 
@@ -1253,9 +1141,23 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps)
-        self.v_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps, with_scale=False)
+        self.q_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps, config=config)
+        self.k_norm = DiffusionGemmaRMSNorm(dim=self.head_dim, eps=config.rms_norm_eps, config=config)
+        self.v_norm = DiffusionGemmaRMSNorm(
+            dim=self.head_dim, eps=config.rms_norm_eps, with_scale=False, config=config
+        )
+
+        rope_impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None) or "eager"
+        self.veomni_rope = VeomniOp("rope", "full", rope_impl)
+        self.veomni_hole_attn = VeomniOp("dllm_hole_attention", "standard")
+        self.veomni_wide_varlen_attn = VeomniOp("wide_varlen_attention", "standard")
+        self.veomni_sdpa_attn = VeomniOp("attention", "standard", "veomni_sdpa")
+        try:
+            self.veomni_flash_varlen_attn: VeomniOp | None = VeomniOp(
+                "attention", "standard", "veomni_flash_attention_2"
+            )
+        except Exception:  # noqa: BLE001
+            self.veomni_flash_varlen_attn = None
 
     def forward(
         self,
@@ -1272,20 +1174,15 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape)
-        query_states = self.q_norm(query_states)
-        query_states = apply_rotary_pos_emb(query_states, cos, sin, unsqueeze_dim=2)
-        query_states = query_states.transpose(1, 2)
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
 
         key_states = self.k_proj(hidden_states).view(hidden_shape)
         value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
 
-        key_states = self.k_norm(key_states)
-        key_states = apply_rotary_pos_emb(key_states, cos, sin, unsqueeze_dim=2)
-        key_states = key_states.transpose(1, 2)
+        key_states = self.k_norm(key_states).transpose(1, 2)
+        query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin)
 
-        value_states = self.v_norm(value_states)
-        value_states = value_states.transpose(1, 2)
+        value_states = self.v_norm(value_states).transpose(1, 2)
 
         if mode == "encoder":
             return self._forward_encoder(
@@ -1326,6 +1223,7 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
         if packed_segments is not None:
             cu_seqlens, max_seqlen = packed_segments
             attn_output = varlen_encoder_attention(
+                self,
                 query_states,
                 key_states,
                 value_states,
@@ -1391,6 +1289,7 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
                         query_states, key_states, value_states, encoder_key_states, encoder_value_states
                     )
                 attn_output = hole_decoder_attention(
+                    self.veomni_hole_attn,
                     query_states,
                     encoder_key_states,
                     encoder_value_states,
@@ -1449,17 +1348,27 @@ class DiffusionGemmaSharedTextLayer(DiffusionGemmaCacheAwareCheckpointLayer):
         self.layer_idx = layer_idx
         self.self_attn = DiffusionGemmaSharedTextAttention(config=config, layer_idx=layer_idx)
         self.mlp = DiffusionGemmaText4MLP(config, layer_idx)
-        self.input_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.pre_feedforward_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.post_feedforward_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.post_attention_layernorm = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.pre_feedforward_layernorm = DiffusionGemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps, config=config
+        )
+        self.post_feedforward_layernorm = DiffusionGemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps, config=config
+        )
         self.register_buffer("layer_scalar", torch.ones(1))
 
         self.router = DiffusionGemmaTextRouter(config)
         self.experts = DiffusionGemmaTextExperts(config)
-        self.post_feedforward_layernorm_1 = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.post_feedforward_layernorm_2 = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.pre_feedforward_layernorm_2 = DiffusionGemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.post_feedforward_layernorm_1 = DiffusionGemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps, config=config
+        )
+        self.post_feedforward_layernorm_2 = DiffusionGemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps, config=config
+        )
+        self.pre_feedforward_layernorm_2 = DiffusionGemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps, config=config
+        )
 
     def forward(
         self,
@@ -1518,7 +1427,9 @@ class DiffusionGemmaSharedBackbone(nn.Module):
                 for layer_idx in range(self.text_config.num_hidden_layers)
             ]
         )
-        self.norm = DiffusionGemmaRMSNorm(self.text_config.hidden_size, eps=self.text_config.rms_norm_eps)
+        self.norm = DiffusionGemmaRMSNorm(
+            self.text_config.hidden_size, eps=self.text_config.rms_norm_eps, config=self.text_config
+        )
         self.rotary_emb = DiffusionGemmaTextRotaryEmbedding(self.text_config)
         self.self_conditioning = DiffusionGemmaSelfConditioning(self.text_config)
         self.unique_layer_types = set(self.text_config.layer_types)
@@ -1744,7 +1655,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             cu_seqlens, _ = packed_segments
             total_tokens = inputs_embeds.shape[1]
             dropout = text_cfg.attention_dropout if self.training else 0.0
-            if should_use_varlen_encoder(text_cfg, inputs_embeds.device, dropout):
+            if should_use_varlen_encoder(text_cfg, dropout):
                 causal_mask_mapping = dict.fromkeys(self.decoder.unique_layer_types)
             else:
                 packed_segments = None
@@ -2018,7 +1929,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         sliding_lo, sliding_hi = sliding_visible_intervals(full_lo, full_hi, text_cfg.sliding_window)
 
         dropout = text_cfg.attention_dropout if self.training else 0.0
-        if should_use_hole_kernel(text_cfg, device, dropout):
+        if should_use_hole_kernel(text_cfg, dropout):
             canvas_intervals = {"full_attention": (full_lo, full_hi), "sliding_attention": (sliding_lo, sliding_hi)}
             mask_mapping = {"full_attention": None, "sliding_attention": None}
         else:

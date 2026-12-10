@@ -89,7 +89,6 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     use_bidirectional_attention: Literal["all", "vision"] | None = None
     num_global_key_value_heads: int | None = None
     global_head_dim: int = 512
-    attn_ffpa: bool = False
     attn_dg_prefix: bool = False
     num_experts: int | None = None
     top_k_experts: int | None = None

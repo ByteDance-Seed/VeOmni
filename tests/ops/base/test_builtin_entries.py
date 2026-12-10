@@ -57,6 +57,10 @@ _MLU = ("mlu", ())
 _BUILTIN_ENTRIES = (
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
+    ("dllm_hole_attention", "standard", "eager", "any", _ANY, ()),
+    ("dllm_hole_attention", "standard", "triton", "cuda", _GPU, ("triton",)),
+    ("wide_varlen_attention", "standard", "eager", "any", _ANY, ()),
+    ("wide_varlen_attention", "standard", "triton", "cuda", _GPU, ("triton",)),
     ("async_ulysses_qkv", "standard", "eager", "any", _ANY, ()),
     ("async_ulysses_qkv", "dit", "eager", "any", _ANY, ()),
     ("async_ulysses_qkv", "bagel", "eager", "any", _ANY, ()),
@@ -350,6 +354,8 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("kv_round", "standard", "triton", "cuda"),
     ("kv_round", "deepseek_v4", "triton", "cuda"),
     ("kv_round", "fp4", "triton", "cuda"),
+    ("dllm_hole_attention", "standard", "triton", "cuda"),
+    ("wide_varlen_attention", "standard", "triton", "cuda"),
 }
 
 

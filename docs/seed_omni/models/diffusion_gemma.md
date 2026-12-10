@@ -116,8 +116,9 @@ Key knobs (in `train/base.yaml` or per-module `train/modules_train.yaml`):
   refused at build time.
 - **Attention backend (`sdpa`)**: The decoder attends bidirectionally over
   `[encoder prefix | canvas]`, which standard causal FlashAttention cannot
-  express; keep `attn_implementation: sdpa` (or enable `attn_dg_prefix` /
-  `attn_ffpa` where supported).
+  express; keep `attn_implementation: sdpa` (or enable `attn_dg_prefix: true`
+  to dispatch the registered `VeomniOp("dllm_hole_attention", "standard")`
+  kernel with automatic SDPA eager fallback off GPU).
 - **Ulysses SP**: Only supported under `canvas_batching: flat_seq_pack` with
   `attn_dg_prefix: true`.
 
