@@ -23,6 +23,10 @@ the first tensor is already logits; that path is eager-only.
 ``liger_kernel`` and ``chunk_loss`` require a projection weight. Label
 shift and SP reduction stay in the caller.
 
+``cross_entropy_loss`` ``weighted`` is per-token weighted CE (no label shift,
+optional logit softcapping), with ``eager`` (logits or fused linear+CE) and
+``chunk_loss`` (chunked fused linear+CE) rows.
+
 ``token_logprobs`` ``standard`` computes per-token ``log p(y_t)`` from
 already-projected logits and target labels, with device-separated rows for
 PyTorch ``eager``, GPU ``flash_attn`` Triton cross-entropy, and Ascend NPU
@@ -35,6 +39,8 @@ from ...registry import register_op
 from .cross_entropy_loss.standard import chunk_loss as ce_chunk
 from .cross_entropy_loss.standard import eager as ce_eager
 from .cross_entropy_loss.standard import liger_kernel as ce_liger
+from .cross_entropy_loss.weighted import chunk_loss as ce_weighted_chunk
+from .cross_entropy_loss.weighted import eager as ce_weighted_eager
 from .load_balancing_loss.standard import eager as lb_eager
 from .load_balancing_loss.standard import triton as lb_triton
 from .token_logprobs.standard import eager as tlp_eager
@@ -119,6 +125,24 @@ register_op(
     description="Chunked token-level cross-entropy loss",
     requirement=_NPU,
     default=True,
+)
+
+register_op(
+    "cross_entropy_loss",
+    "weighted",
+    "eager",
+    ce_weighted_eager.forward,
+    ce_weighted_eager.backward,
+    description="PyTorch per-token weighted cross-entropy loss",
+)
+
+register_op(
+    "cross_entropy_loss",
+    "weighted",
+    "chunk_loss",
+    ce_weighted_chunk.forward,
+    ce_weighted_chunk.backward,
+    description="Chunked per-token weighted cross-entropy loss",
 )
 
 register_op(

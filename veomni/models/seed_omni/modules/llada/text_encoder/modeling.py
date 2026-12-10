@@ -35,17 +35,36 @@ import torch
 
 from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ......ops import VeomniOp
 from ......utils.constants import IGNORE_INDEX
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...text_encoder.modeling import TextEncoder
 from .configuration import LladaTextEncoderConfig
-from .loss_utils import count_supervised_samples, dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
 from .processing import LladaTextEncoderPreprocessor, apply_dllm_masking
 
 
 #: Emitted when the masked span is fully decoded (or truncated by EOS).
 SIGNAL_TEXT_DONE = "text_done"
+
+
+def _count_supervised_samples(micro_batch: dict[str, torch.Tensor]) -> int:
+    """Count supervised samples in one packed or padded micro-batch."""
+    marker = micro_batch.get("answer_mask", micro_batch["loss_weight"])
+    position_ids = micro_batch.get("position_ids")
+    if position_ids is not None and position_ids.dim() == 3:
+        position_ids = position_ids[:, 0, :]
+    if position_ids is None or position_ids.shape != marker.shape:
+        return int((marker.sum(dim=-1) > 0).sum())
+    count = 0
+    for row_positions, row_weight in zip(position_ids, marker):
+        starts = row_positions == 0
+        starts[0] = True
+        segment_ids = starts.cumsum(dim=0) - 1
+        per_segment = torch.zeros(int(segment_ids[-1]) + 1, dtype=torch.float64, device=row_weight.device)
+        per_segment.index_add_(0, segment_ids, row_weight.to(torch.float64))
+        count += int((per_segment > 0).sum())
+    return count
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -223,7 +242,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not isinstance(loss, torch.Tensor):
             return {}
         num_samples = self._micro_batch_num_samples
-        loss = dllm_micro_batch_mean_loss(loss, num_samples)
+        loss = loss * 0.0 if num_samples <= 0 else loss / int(num_samples)
         if isinstance(aux_loss, torch.Tensor):
             loss = loss + aux_coef * aux_loss.to(loss.device)
         return {
@@ -245,14 +264,14 @@ class TrainingMixin(TrainingModuleMixin):
             if not text_values:
                 continue
             if len(text_values) == 1:
-                count += count_supervised_samples(text_values[0])
+                count += _count_supervised_samples(text_values[0])
             else:
                 merged: dict[str, Any] = {
                     "loss_weight": torch.cat([v["loss_weight"].reshape(-1) for v in text_values]),
                 }
                 if all("answer_mask" in v for v in text_values):
                     merged["answer_mask"] = torch.cat([v["answer_mask"].reshape(-1) for v in text_values])
-                count += count_supervised_samples(merged)
+                count += _count_supervised_samples(merged)
         return count
 
 
@@ -266,6 +285,8 @@ class LladaTextEncoder(TrainingMixin, TextEncoder):
 
     def __init__(self, config: LladaTextEncoderConfig):
         super().__init__(config)
+        self._weighted_ce_chunk = VeomniOp("cross_entropy_loss", "weighted", "chunk_loss")
+        self._weighted_ce_eager = VeomniOp("cross_entropy_loss", "weighted", "eager")
         self._reset_diffusion_state()
 
     @property
@@ -340,14 +361,23 @@ class LladaTextEncoder(TrainingMixin, TextEncoder):
                 )
             selected = labels != IGNORE_INDEX
             if bool(selected.any()):
-                sel_logits = self._project(hidden_states[selected])
-                loss = dllm_masked_cross_entropy(
-                    sel_logits,
-                    labels[selected],
-                    loss_weight[selected],
-                    ignore_index=IGNORE_INDEX,
-                    reduction="sum",
-                )
+                if self.lm_head is not None and self.lm_head.bias is None:
+                    loss = self._weighted_ce_chunk(
+                        hidden_states[selected],
+                        labels[selected],
+                        self.lm_head.weight,
+                        loss_weight[selected],
+                        ignore_index=IGNORE_INDEX,
+                    )
+                else:
+                    sel_logits = self._project(hidden_states[selected])
+                    loss = self._weighted_ce_eager(
+                        sel_logits,
+                        labels[selected],
+                        sel_logits.new_empty(0),
+                        loss_weight[selected],
+                        ignore_index=IGNORE_INDEX,
+                    )
             else:
                 # Keep one row connected through `_project` so FSDP2 collectives
                 # and backward stay intact when a draw masks zero tokens.

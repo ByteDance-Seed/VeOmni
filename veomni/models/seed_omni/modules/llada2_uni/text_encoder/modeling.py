@@ -22,13 +22,13 @@ from typing import Any
 import torch
 
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from veomni.ops import VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
 from veomni.utils.tensor_utils import naflatten
 
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.training_module_mixin import post_forward, pre_forward
 from ....utils.conversation import ConversationItem
-from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
 from ...text_encoder.modeling import TextEncoder
 from .chat_template import (
     _OMNI_TOKENIZED,
@@ -67,6 +67,8 @@ class LladaUniTextEncoder(TextEncoder):
         self._chat_markers = LladaUniChatMarkers()
         self._micro_batch_num_samples: int = 1
         self._generator: torch.Generator | None = None
+        self._weighted_ce_chunk = VeomniOp("cross_entropy_loss", "weighted", "chunk_loss")
+        self._weighted_ce_eager = VeomniOp("cross_entropy_loss", "weighted", "eager")
         self._reset_diffusion_state()
 
     def _sampling_generator(self) -> torch.Generator:
@@ -204,21 +206,30 @@ class LladaUniTextEncoder(TextEncoder):
         if labels is not None and loss_weight is not None:
             selected = labels != IGNORE_INDEX
             if bool(selected.any()):
-                sel_logits = self._project(hidden_states[selected])
-                weighted_sum = dllm_masked_cross_entropy(
-                    sel_logits,
-                    labels[selected],
-                    loss_weight[selected],
-                    ignore_index=IGNORE_INDEX,
-                    reduction="sum",
-                )
+                if self.lm_head is not None and self.lm_head.bias is None:
+                    weighted_sum = self._weighted_ce_chunk(
+                        hidden_states[selected],
+                        labels[selected],
+                        self.lm_head.weight,
+                        loss_weight[selected],
+                        ignore_index=IGNORE_INDEX,
+                    )
+                else:
+                    sel_logits = self._project(hidden_states[selected])
+                    weighted_sum = self._weighted_ce_eager(
+                        sel_logits,
+                        labels[selected],
+                        sel_logits.new_empty(0),
+                        loss_weight[selected],
+                        ignore_index=IGNORE_INDEX,
+                    )
             else:
                 weighted_sum = self._project(hidden_states[:1]).sum() * 0.0
             # In SeedOmni SP, `llada2_uni_llm.forward_post` already gathered the full
             # sequence onto every rank in the SP group, so `weighted_sum` is
             # already the whole SP group's sum and dividing by `num_samples` directly
             # matches FSDP's 1/(dp*sp) averaging across the SP replicas.
-            loss = dllm_micro_batch_mean_loss(weighted_sum, num_samples)
+            loss = weighted_sum * 0.0 if num_samples <= 0 else weighted_sum / int(num_samples)
         else:
             logits = self._project(hidden_states)
         return {"loss": loss, "logits": logits}

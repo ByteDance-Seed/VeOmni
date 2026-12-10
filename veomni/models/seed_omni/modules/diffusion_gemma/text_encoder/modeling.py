@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......ops.batch_invariant.patch import is_batch_invariant_mode_enabled
 from ......utils.constants import IGNORE_INDEX
@@ -36,7 +37,6 @@ from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.inference_module_mixin import InferenceModuleMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
-from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import _packs_samples, encoder_segments, sharded_ar_slice, sum_over_shards
 from .configuration import DiffusionGemmaTextEncoderConfig
@@ -175,68 +175,8 @@ def encoder_ar_targets(
     return labels, weights
 
 
-class ChunkLoss(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        head_weight: torch.Tensor,
-        head_bias: torch.Tensor | None,
-        loss_forward: Callable,
-        loss_kwargs_chunks: list[dict],
-        chunk_size: int,
-    ):
-        if head_bias is not None:
-            raise NotImplementedError("head_bias is not supported in ChunkLoss")
-        device = hidden_states.device
-        accumulated_loss = torch.tensor(0.0, device=device)
-        grad_inputs = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros_like(head_weight)
-
-        for hidden_states_chunk, grad_inputs_chunk, loss_kwargs in zip(
-            torch.split(hidden_states, chunk_size, dim=1),
-            torch.split(grad_inputs, chunk_size, dim=1),
-            loss_kwargs_chunks,
-            strict=False,
-        ):
-            (chunk_grad_input, chunk_grad_weight), (chunk_loss, _) = ChunkLoss.compute_loss(
-                loss_forward, hidden_states_chunk, head_weight, head_bias, loss_kwargs
-            )
-            accumulated_loss.add_(chunk_loss)
-            grad_inputs_chunk.copy_(chunk_grad_input)
-            grad_weight.add_(chunk_grad_weight)
-
-        ctx.save_for_backward(grad_inputs, grad_weight)
-        return accumulated_loss
-
-    @staticmethod
-    def backward(ctx, *grad_output):
-        grad_input, grad_weight = ctx.saved_tensors
-        if torch.ne(grad_output[0], torch.tensor(1.0, device=grad_output[0].device)):
-            grad_input = grad_input * grad_output[0]
-            grad_weight = grad_weight * grad_output[0]
-        return grad_input, grad_weight, None, None, None, None
-
-    @staticmethod
-    def compute_loss(
-        loss_forward: Callable,
-        chunk_input: torch.Tensor,
-        head_weight: torch.Tensor,
-        head_bias: torch.Tensor | None,
-        chunk_loss_kwargs: dict,
-    ):
-        with torch.enable_grad():
-            chunk_input = chunk_input.detach().requires_grad_()
-            head_weight = head_weight.detach().requires_grad_()
-            if head_bias is not None:
-                head_bias = head_bias.detach().requires_grad_()
-            chunk_loss, chunk_logits = loss_forward(chunk_input, head_weight, head_bias, **chunk_loss_kwargs)
-            grad_input, grad_weight = torch.autograd.grad(
-                chunk_loss,
-                (chunk_input, head_weight),
-                allow_unused=False,
-            )
-        return (grad_input.detach(), grad_weight.detach()), (chunk_loss.detach(), chunk_logits.detach())
+_WEIGHTED_CE_CHUNK = VeomniOp("cross_entropy_loss", "weighted", "chunk_loss")
+_WEIGHTED_CE_EAGER = VeomniOp("cross_entropy_loss", "weighted", "eager")
 
 
 def chunked_weighted_causal_loss(
@@ -252,27 +192,16 @@ def chunked_weighted_causal_loss(
     hidden_states = hidden_states[:, :-1, :].contiguous()
     if labels.shape != weights.shape or hidden_states.shape[:-1] != labels.shape:
         raise ValueError("encoder hidden states, labels, and weights shape mismatch.")
-    labels = labels.to(device=hidden_states.device)
-    weights = weights.to(device=hidden_states.device, dtype=torch.float32).masked_fill(labels == IGNORE_INDEX, 0.0)
-
-    def loss_forward(hidden_chunk, weight, bias, labels, weights):
-        del bias
-        logits = F.linear(hidden_chunk.reshape(-1, hidden_chunk.size(-1)), weight).float()
-        if softcapping is not None:
-            logits = torch.tanh(logits / softcapping) * softcapping
-        per_token = F.cross_entropy(logits, labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="none")
-        return (per_token * weights.reshape(-1)).sum(), logits.new_empty(0)
-
-    chunk_size = max(1, logit_elements_per_chunk // (hidden_states.shape[0] * head_weight.shape[0]))
-    chunk_kwargs = [
-        {"labels": lc, "weights": wc}
-        for lc, wc in zip(
-            torch.split(labels.contiguous(), chunk_size, dim=1),
-            torch.split(weights.contiguous(), chunk_size, dim=1),
-            strict=True,
-        )
-    ]
-    return ChunkLoss.apply(hidden_states, head_weight, None, loss_forward, chunk_kwargs, chunk_size)
+    chunk_size = max(1, logit_elements_per_chunk // head_weight.shape[0])
+    return _WEIGHTED_CE_CHUNK(
+        hidden_states,
+        labels,
+        head_weight,
+        weights,
+        ignore_index=IGNORE_INDEX,
+        softcapping=softcapping,
+        chunk_size=chunk_size,
+    )
 
 
 def chunked_weighted_diffusion_loss(
@@ -285,25 +214,16 @@ def chunked_weighted_diffusion_loss(
 ) -> torch.Tensor:
     if labels.shape != weights.shape or hidden_states.shape[:-1] != labels.shape:
         raise ValueError("decoder hidden states, labels, and weights shape mismatch.")
-    hidden_states = hidden_states.reshape(1, -1, hidden_states.shape[-1]).contiguous()
-    labels = labels.reshape(1, -1).contiguous().to(device=hidden_states.device)
-    weights = weights.reshape(1, -1).contiguous().to(device=hidden_states.device, dtype=torch.float32)
-    weights = weights.masked_fill(labels == IGNORE_INDEX, 0.0)
-
-    def loss_forward(hidden_chunk, weight, bias, labels, weights):
-        del bias
-        logits = F.linear(hidden_chunk.reshape(-1, hidden_chunk.size(-1)), weight).float()
-        if softcapping is not None:
-            logits = torch.tanh(logits / softcapping) * softcapping
-        per_token = F.cross_entropy(logits, labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="none")
-        return (per_token * weights.reshape(-1)).sum(), logits.new_empty(0)
-
     chunk_size = max(1, logit_elements_per_chunk // head_weight.shape[0])
-    chunk_kwargs = [
-        {"labels": lc, "weights": wc}
-        for lc, wc in zip(torch.split(labels, chunk_size, dim=1), torch.split(weights, chunk_size, dim=1), strict=True)
-    ]
-    return ChunkLoss.apply(hidden_states, head_weight, None, loss_forward, chunk_kwargs, chunk_size)
+    return _WEIGHTED_CE_CHUNK(
+        hidden_states,
+        labels,
+        head_weight,
+        weights,
+        ignore_index=IGNORE_INDEX,
+        softcapping=softcapping,
+        chunk_size=chunk_size,
+    )
 
 
 def _probabilities(hidden: torch.Tensor, head_weight: torch.Tensor, softcapping: float | None) -> torch.Tensor:
@@ -546,7 +466,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not isinstance(loss, torch.Tensor):
             return {}
         num_samples = self._micro_batch_num_samples
-        mean_loss = dllm_micro_batch_mean_loss(loss, num_samples)
+        mean_loss = loss * 0.0 if num_samples <= 0 else loss / int(num_samples)
         return {
             "_loss": mean_loss,
             "_loss_tokens": torch.tensor(num_samples, dtype=torch.long, device=mean_loss.device),
@@ -757,7 +677,9 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
                     **chunk_kwargs,
                 )
             else:
-                diffusion_loss = dllm_masked_cross_entropy(logits, labels, loss_weight, reduction="sum")
+                diffusion_loss = _WEIGHTED_CE_EAGER(
+                    logits, labels, logits.new_empty(0), loss_weight, ignore_index=IGNORE_INDEX
+                )
 
             loss = diffusion_loss
             if self.config.encoder_ar_loss and encoder_hidden_states is not None and input_ids is not None:
@@ -989,7 +911,6 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
 
 
 __all__ = [
-    "ChunkLoss",
     "DiffusionGemmaTextEncoder",
     "DiffusionGemmaTextScaledWordEmbedding",
     "EntropyBoundedSamplerConfig",
