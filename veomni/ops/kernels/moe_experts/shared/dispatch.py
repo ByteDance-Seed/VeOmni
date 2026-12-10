@@ -104,48 +104,73 @@ def expert_histogram(input: torch.Tensor, num_bins: int) -> torch.Tensor:
     return out[:num_bins]
 
 
-@triton.heuristics(values={"N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0})
+@triton.heuristics(
+    values={
+        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
+        "STRIDE_XN_IS_1": lambda args: args["STRIDE_XN"] == 1,
+        "STRIDE_ON_IS_1": lambda args: args["STRIDE_ON"] == 1,
+    }
+)
 @triton.jit
 def _moe_gather_kernel(
     X,
+    W,
     Y,
     index,
     num_elts_in,
     num_elts_out,
     N: tl.constexpr,  # hidden size
     TOPK: tl.constexpr,
-    STRIDE_XM: tl.constexpr,
-    STRIDE_XN: tl.constexpr,
-    STRIDE_OM: tl.constexpr,
-    STRIDE_ON: tl.constexpr,
-    STRIDE_IM: tl.constexpr,
-    STRIDE_IN: tl.constexpr,
+    STRIDE_XM,
+    STRIDE_XN,
+    STRIDE_WM,
+    STRIDE_WN,
+    STRIDE_OM,
+    STRIDE_ON,
+    STRIDE_IM,
+    STRIDE_IN,
+    HAS_W: tl.constexpr,
+    PRODUCT_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     N_ALIGNED: tl.constexpr,
+    STRIDE_XN_IS_1: tl.constexpr,
+    STRIDE_ON_IS_1: tl.constexpr,
 ):
-    r"""
-    X: m * topk x n
-    Y: m x n
-    index: m x topk
-    code:
-        repeated-X: m * topk x n -> reduce(sum_over_topk) -> m x n
-        Y: Y[arange(m)] = sum_over_topk(repeated-X[arange(m) * topk])
+    r"""Gather top-k scattered rows and reduce per token in FP32.
+
+    When ``HAS_W`` is True, each gathered row is multiplied by its routing
+    weight and rounded in ``PRODUCT_DTYPE`` before FP32 accumulation to match
+    the staged rounding of unfused ``x * scattered_weights`` + ``moe_gather``.
     """
-    pid_m = tl.program_id(axis=0).to(tl.int64)  # m
+    pid_m = tl.program_id(axis=0).to(tl.int64)
     block_idx = tl.program_id(axis=1).to(tl.int64)
     n = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_offset_x = n if STRIDE_XN_IS_1 else n * STRIDE_XN
+    n_offset_o = n if STRIDE_ON_IS_1 else n * STRIDE_ON
+
     y = tl.zeros([BLOCK_N], dtype=tl.float32)
     for i in tl.static_range(TOPK):
-        x_index = tl.load(index + pid_m.to(tl.int64) * STRIDE_IM + i * STRIDE_IN)
-        tl.device_assert(x_index < num_elts_in, "Input OOB")
+        x_index = tl.load(index + pid_m * STRIDE_IM + i * STRIDE_IN).to(tl.int64)
+        tl.device_assert((x_index >= 0) & (x_index < num_elts_in), "Input OOB")
         x = load_with_pred_1d(
-            X + x_index.to(tl.int64) * STRIDE_XM + n.to(tl.int64) * STRIDE_XN, N_ALIGNED, mask=n < N, other=0
+            X + x_index * STRIDE_XM + n_offset_x,
+            N_ALIGNED,
+            mask=n < N,
+            other=0,
         )
-        y += x
-    # save one line
+        if HAS_W:
+            w = tl.load(W + pid_m * STRIDE_WM + i * STRIDE_WN).to(tl.float32)
+            y += (x.to(tl.float32) * w).to(PRODUCT_DTYPE).to(tl.float32)
+        else:
+            y += x
+
     tl.device_assert(pid_m < num_elts_out, "Output OOB")
-    Y = Y + pid_m.to(tl.int64) * STRIDE_OM + n.to(tl.int64) * STRIDE_ON  # noqa
-    store_with_pred_1d(Y, y, N_ALIGNED, mask=n < N)
+    out_ptrs = Y + pid_m * STRIDE_OM + n_offset_o
+    if HAS_W:
+        store_with_pred_1d(out_ptrs, y.to(OUT_DTYPE), N_ALIGNED, mask=n < N)
+    else:
+        store_with_pred_1d(out_ptrs, y, N_ALIGNED, mask=n < N)
 
 
 def moe_gather(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
@@ -158,11 +183,15 @@ def moe_gather(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
     assert x.device == index.device, f"x.device = {x.device}, index.device = {index.device}"
 
     out_dtype = out_dtype or x.dtype
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=out_dtype, device=x.device)
+
     out = torch.empty(M, N, dtype=out_dtype, device=x.device)
 
     grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa
     with get_torch_device().device(x.device):
         _moe_gather_kernel[grid](
+            x,
             x,
             out,
             index,
@@ -172,10 +201,15 @@ def moe_gather(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
             TOPK=topk,
             STRIDE_XM=x.stride(0),
             STRIDE_XN=x.stride(1),
+            STRIDE_WM=0,
+            STRIDE_WN=0,
             STRIDE_OM=out.stride(0),
             STRIDE_ON=out.stride(1),
             STRIDE_IM=index.stride(0),
             STRIDE_IN=index.stride(1),
+            HAS_W=False,
+            PRODUCT_DTYPE=tl.float32,
+            OUT_DTYPE=tl.float32,
             BLOCK_N=1024,
         )
 
@@ -366,55 +400,6 @@ def moe_scatter(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
     return out
 
 
-@triton.heuristics(
-    values={
-        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
-        "STRIDE_XN_IS_1": lambda args: args["STRIDE_XN"] == 1,
-    }
-)
-@triton.jit
-def _moe_weighted_gather_kernel(
-    X,
-    W,
-    Y,
-    index,
-    N: tl.constexpr,
-    TOPK: tl.constexpr,
-    STRIDE_XM,
-    STRIDE_XN,
-    STRIDE_WM,
-    STRIDE_WN,
-    STRIDE_OM,
-    STRIDE_IM,
-    STRIDE_IN,
-    PRODUCT_DTYPE: tl.constexpr,
-    OUT_DTYPE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    N_ALIGNED: tl.constexpr,
-    STRIDE_XN_IS_1: tl.constexpr,
-):
-    """Gather top-k scattered rows, multiply by routing weights, and sum in FP32."""
-    pid_m = tl.program_id(axis=0).to(tl.int64)
-    block_idx = tl.program_id(axis=1).to(tl.int64)
-    n = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_offset_x = n if STRIDE_XN_IS_1 else n * STRIDE_XN
-
-    y = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for i in tl.static_range(TOPK):
-        x_index = tl.load(index + pid_m * STRIDE_IM + i * STRIDE_IN).to(tl.int64)
-        w = tl.load(W + pid_m * STRIDE_WM + i * STRIDE_WN).to(tl.float32)
-        x = load_with_pred_1d(
-            X + x_index * STRIDE_XM + n_offset_x,
-            N_ALIGNED,
-            mask=n < N,
-            other=0,
-        ).to(tl.float32)
-        y += (x * w).to(PRODUCT_DTYPE).to(tl.float32)
-
-    out_ptrs = Y + pid_m * STRIDE_OM + n
-    store_with_pred_1d(out_ptrs, y.to(OUT_DTYPE), N_ALIGNED, mask=n < N)
-
-
 def moe_weighted_gather(
     x: torch.Tensor,
     weights: torch.Tensor,
@@ -423,10 +408,16 @@ def moe_weighted_gather(
 ) -> torch.Tensor:
     """Gather top-k scattered rows, apply routing weights, and reduce per token.
 
-    Preserves the staged product rounding of ``x * scattered_weights`` followed
-    by FP32 accumulation across top-k slots without materializing a
-    ``[tokens * topk, hidden]`` intermediate tensor on NVIDIA CUDA. Non-NVIDIA
-    backends (ROCm, MLU) retain the unfused ``moe_gather`` fallback.
+    Preserves the exact staged product rounding of ``x * scattered_weights``
+    followed by FP32 accumulation across top-k slots without materializing a
+    ``[tokens * topk, hidden]`` intermediate tensor on NVIDIA CUDA (bit-exact
+    with unfused ``moe_gather(x * scattered_weights, index)``).
+
+    Unlike :mod:`.unpermute_triton` (which handles variable-multiplicity EP
+    routes via ``sort`` + ``searchsorted``), non-EP routing always forms a
+    fixed ``[M, topk]`` dense permutation, so this helper dispatches directly
+    to :func:`_moe_gather_kernel` with ``HAS_W=True`` and zero sorting overhead.
+    Non-NVIDIA backends (ROCm, MLU) retain the unfused ``moe_gather`` fallback.
     """
     assert (
         is_moe_kernel_supported(x.device)
@@ -456,11 +447,13 @@ def moe_weighted_gather(
     out = torch.empty((M, N), dtype=out_dtype, device=x.device)
     grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa: E731
     with get_torch_device().device(x.device):
-        _moe_weighted_gather_kernel[grid](
+        _moe_gather_kernel[grid](
             x,
             weights,
             out,
             index,
+            num_elts_in=M * topk,
+            num_elts_out=M,
             N=N,
             TOPK=topk,
             STRIDE_XM=x.stride(0),
@@ -468,8 +461,10 @@ def moe_weighted_gather(
             STRIDE_WM=weights.stride(0),
             STRIDE_WN=weights.stride(1),
             STRIDE_OM=out.stride(0),
+            STRIDE_ON=out.stride(1),
             STRIDE_IM=index.stride(0),
             STRIDE_IN=index.stride(1),
+            HAS_W=True,
             PRODUCT_DTYPE=_DTYPE_TO_TL[product_dtype],
             OUT_DTYPE=_DTYPE_TO_TL[out_dtype],
             BLOCK_N=1024,
@@ -494,6 +489,7 @@ def _moe_weighted_gather_backward_kernel(
     index,
     DX,
     DW,
+    num_elts_out,
     N: tl.constexpr,
     TOPK: tl.constexpr,
     STRIDE_DYM,
@@ -515,12 +511,18 @@ def _moe_weighted_gather_backward_kernel(
     DY_STRIDE_N_IS_1: tl.constexpr,
     X_STRIDE_N_IS_1: tl.constexpr,
 ):
-    """Compute scattered ``grad_fc2_output`` and ``grad_gate_weights`` in one pass."""
+    """Compute scattered ``grad_fc2_output`` and ``grad_gate_weights`` in one pass.
+
+    Uses a 1-D grid of ``M * TOPK`` CTAs looping over hidden chunks of size
+    ``BLOCK_N`` so ``dw`` reduces in FP32 registers without cross-CTA atomics
+    or register spilling at large hidden sizes.
+    """
     pid = tl.program_id(axis=0).to(tl.int64)
     pid_m = pid // TOPK
     pid_k = pid % TOPK
 
     row = tl.load(index + pid_m * STRIDE_IM + pid_k * STRIDE_IN).to(tl.int64)
+    tl.device_assert((row >= 0) & (row < num_elts_out), "Output OOB")
     w = tl.load(W + pid_m * STRIDE_WM + pid_k * STRIDE_WN).to(tl.float32)
 
     dy_row_ptr = DY + pid_m * STRIDE_DYM
@@ -560,6 +562,10 @@ def moe_weighted_gather_backward(
     Produces ``grad_fc2_output`` and optionally ``grad_gate_weights`` directly
     from ``grad_output`` without materializing an intermediate unweighted
     ``[tokens * topk, hidden]`` scattered gradient buffer on NVIDIA CUDA.
+    ``grad_fc2_output`` is bit-exact with unfused ``moe_scatter * scattered_weights``;
+    ``grad_gate_weights`` preserves per-element ``prod_w_dtype`` product rounding
+    but reduces across ``BLOCK_N`` chunks in FP32 (so its reduction order differs
+    from a single ``torch.sum`` and may differ by ~1 low-precision ULP).
     Non-NVIDIA backends (ROCm, MLU) retain the unfused ``moe_scatter`` fallback.
     """
     assert (
@@ -607,6 +613,9 @@ def moe_weighted_gather_backward(
 
     grad_fc2 = torch.empty((M * topk, N), dtype=grad_fc2_dtype, device=grad_output.device)
     grad_weights = torch.empty((M, topk), dtype=prod_w_dtype, device=grad_output.device) if need_weights_grad else None
+    dw_ptr = (
+        grad_weights if grad_weights is not None else torch.empty((1,), dtype=prod_w_dtype, device=grad_output.device)
+    )
     block_n = min(1024, max(128, triton.next_power_of_2(N)))
     num_warps = 4 if block_n <= 512 else 8
     with get_torch_device().device(grad_output.device):
@@ -616,7 +625,8 @@ def moe_weighted_gather_backward(
             weights,
             index,
             grad_fc2,
-            grad_weights if grad_weights is not None else weights,
+            dw_ptr,
+            num_elts_out=M * topk,
             N=N,
             TOPK=topk,
             STRIDE_DYM=grad_output.stride(0),

@@ -232,7 +232,6 @@ class TritonFusedMoeExpertFunction(torch.autograd.Function):
         # top-k routes can make one expert receive more rows than the original
         # token count, so the total scattered row count is a safe bound.
         num_scattered_tokens = grad_fc2_output.shape[0]
-        del fc2_output
 
         # MOE Step 9
         # dgrad
@@ -504,7 +503,6 @@ class MergedFc1TritonFusedMoeExpertFunction(torch.autograd.Function):
         # Same-MN weight gradients retain the total scattered row count as
         # their K bound; same-NK dgrad reuses the forward launch bound.
         num_scattered_tokens = grad_fc2_output.shape[0]
-        del fc2_output
 
         # MOE Step 9 - dgrad
         grad_fc1_activation = group_gemm_same_nk(
@@ -643,6 +641,11 @@ def group_gemm_fused_moe_forward(
     device tile prefix without a host scalar read, including EP-local GEMMs.
     This flag does not change EP's original fallback row bounds.
     """
+    if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
+        raise ValueError(
+            "routing_weights must have 2-D shape [B*S, topk] matching selected_experts "
+            f"{tuple(selected_experts.shape)}, got {tuple(routing_weights.shape)}."
+        )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     # EP comm is outside the Function so all2all is not under no_grad.
     if get_parallel_state().ep_enabled:
@@ -680,7 +683,6 @@ def group_gemm_fused_moe_forward(
                 activation,
             )
     else:
-        routing_weights = routing_weights.reshape(selected_experts.shape)
         if fc1_1_2_weight is not None:
             if fc1_1_weight is not None or fc1_2_weight is not None:
                 raise ValueError("Provide either split fc1 weights or merged fc1_1_2_weight, not both.")

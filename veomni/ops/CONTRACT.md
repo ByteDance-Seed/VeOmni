@@ -23,6 +23,12 @@ Hard invariants for `OP_REGISTRY`, `OpEntry`, `VeomniOp`, quantization-aware tra
 - `gated_mlp` passes `activation=config.hidden_act` at call time (`veomni/ops/activation.py`); `moe_experts` rows also take `activation=`, with `apply_activation_backward` using exact ATen backward ops (`aten.silu_backward`, `aten.gelu_backward`) for `torch.compile` and activation-offload compatibility.
 - **DeepGEMM** (`moe_implementation: deepgemm`, CUDA SM90/SM100 only) requires one CUDA device per process (`GroupedLayout.from_counts()` enforces device context) and SiLU activation only.
 
+## MoE Weighted Gather (non-EP)
+
+- `moe_weighted_gather` and `moe_weighted_gather_backward` (`veomni/ops/kernels/moe_experts/shared/dispatch.py`) fuse post-FC2 routing-weight scaling with top-k gather/scatter for non-EP `moe_experts` (`standard`/`fused_triton`, `qat` via delegation, `gpt_oss`/`fused_quack`) and `moe_experts_lora` (`shared`/`fused_triton`, `independent`/`fused_triton`). `standard`/`fused_quack` scales pre-FC2 and calls unweighted `moe_gather`; EP paths use `shared/unpermute_triton.py` for variable-multiplicity token grouping.
+- **Precision contract**: forward output and `grad_fc2_output` match unfused `x * scattered_weights` + `moe_gather`/`moe_scatter` bit-for-bit (`enable_fp_fusion=False`, staged product rounding). `grad_gate_weights` preserves per-element `prod_w_dtype` rounding but reduces in FP32 across `BLOCK_N` chunks (so reduction order differs from a single `torch.sum`).
+- **Backend scope**: fused Triton weighted-gather kernels run on NVIDIA CUDA; ROCm and MLU retain the unfused `moe_gather`/`moe_scatter` fallback (not covered by GPU CI). `group_gemm_fused_moe_forward` enforces 2-D `[B*S, topk]` `routing_weights` matching `selected_experts` for both EP and non-EP.
+
 ## FlexAttention & RoPE Stability
 
 - **FlexAttention** (`veomni/ops/kernels/attention/standard/flex/`): reject `output_attentions=True` at entry; normalize 3D `[T,H,D]` / 4D `[B,H,S,D]` explicitly; compile with `dynamic=True, fullgraph=True` deriving bounds from post-Ulysses Q/K shapes; use device buffers indexed by token positions (never constant `buffer[0]` or symbolic row-width arithmetic); keep FA4 partial-tile bounds protection and separate JIT-cache namespaces intact.
