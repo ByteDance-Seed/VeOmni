@@ -1,4 +1,5 @@
 from functools import lru_cache
+from itertools import accumulate
 from typing import Optional
 
 import torch
@@ -421,6 +422,11 @@ def npu_sparse_flash_mla(
     contract where every segment's KV is exactly its query segment. Given, TND
     serves a query segment that is a suffix of a longer KV segment, which is the
     prefix a context-parallel shard still needs.
+
+    Only a packed call (more than one segment) can carry per-segment KV extents.
+    A single-segment call runs the BSND layout, which expresses the same prefix by
+    passing the longer KV buffer, so handing it ``cu_seqlens_ori_kv`` is refused
+    instead of silently ignored.
     """
     if cmp_ratio == 0:
         cmp_ratio = 1
@@ -443,41 +449,53 @@ def npu_sparse_flash_mla(
             )
     else:
         indices = None
+    use_tnd = packed_sequence_slices is not None and len(packed_sequence_slices) > 1
+    if cu_seqlens_ori_kv is not None and not use_tnd:
+        segments = 0 if packed_sequence_slices is None else len(packed_sequence_slices)
+        raise ValueError(
+            "cu_seqlens_ori_kv describes per-segment KV extents, so it needs a packed TND call with "
+            f"more than one segment; got {segments} segment(s). A single segment runs the BSND layout, "
+            "which states its prefix by passing the longer KV buffer."
+        )
     if _custom_ops() is None:
         raise ImportError("cann_ops_transformer is required for NPU sparse FlashMLA.")
 
-    use_tnd = packed_sequence_slices is not None and len(packed_sequence_slices) > 1
     if use_tnd:
         if batch != 1:
             raise ValueError(f"Packed TND sparse FlashMLA expects batch size 1, got {batch}")
-        lengths = torch.tensor(
-            [end - start for start, end in packed_sequence_slices], dtype=torch.int32, device=q.device
-        )
-        cu_seqlens_q = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
-        if int(cu_seqlens_q[-1].item()) != seq_len:
+        # Validate on the host from the boundaries the adapter already builds, so these
+        # checks add no device reads of their own; the provided ``cu_seqlens_ori_kv``
+        # is read once.
+        q_lengths = [end - start for start, end in packed_sequence_slices]
+        if sum(q_lengths) != seq_len:
             raise ValueError("Packed sequence slices must span the complete attention sequence")
         if cu_seqlens_ori_kv is None:
-            kv_lengths = lengths
-            cu_seqlens_ori_kv = cu_seqlens_q
+            kv_lengths = q_lengths
         else:
-            if cu_seqlens_ori_kv.numel() != lengths.numel() + 1:
+            boundaries = cu_seqlens_ori_kv.tolist()
+            if len(boundaries) != len(q_lengths) + 1:
                 raise ValueError(
                     "cu_seqlens_ori_kv must hold one boundary per packed sequence slice; "
-                    f"got {cu_seqlens_ori_kv.numel() - 1} segments over {lengths.numel()} slices"
+                    f"got {len(boundaries) - 1} segments over {len(q_lengths)} slices"
                 )
-            cu_seqlens_ori_kv = cu_seqlens_ori_kv.to(device=q.device, dtype=torch.int32)
-            if int(cu_seqlens_ori_kv[0].item()) != 0 or int(cu_seqlens_ori_kv[-1].item()) != ori_kv.shape[1]:
+            kv_lengths = [end - start for start, end in zip(boundaries, boundaries[1:])]
+            if boundaries[0] != 0 or boundaries[-1] != ori_kv.shape[1]:
                 raise ValueError(
                     "cu_seqlens_ori_kv must span the complete KV buffer; "
-                    f"got {int(cu_seqlens_ori_kv[-1].item())} rows over {ori_kv.shape[1]}"
+                    f"got {boundaries[-1] - boundaries[0]} rows over {ori_kv.shape[1]}"
                 )
-            kv_lengths = cu_seqlens_ori_kv[1:] - cu_seqlens_ori_kv[:-1]
-            if bool((kv_lengths < lengths).any()):
+            if any(kv < q_length for kv, q_length in zip(kv_lengths, q_lengths)):
                 raise ValueError("Each packed KV segment must cover its query segment")
+        cu_seqlens_q = torch.tensor([0, *accumulate(q_lengths)], dtype=torch.int32, device=q.device)
+        cu_seqlens_ori_kv = torch.tensor([0, *accumulate(kv_lengths)], dtype=torch.int32, device=q.device)
         cu_seqlens_cmp_kv, _ = get_cmp_cu_seqlens(cu_seqlens_ori_kv, cmp_ratio)
-        if has_cmp and int(cu_seqlens_cmp_kv[-1].item()) != cmp_kv.shape[1]:
+        if has_cmp and sum(length // cmp_ratio for length in kv_lengths) != cmp_kv.shape[1]:
             raise ValueError("Packed compressed boundaries do not match compressed KV length")
-        cmp_residual_kv = kv_lengths % cmp_ratio if has_cmp else None
+        cmp_residual_kv = (
+            torch.tensor([length % cmp_ratio for length in kv_lengths], dtype=torch.int32, device=q.device)
+            if has_cmp
+            else None
+        )
         q_in = q[0].contiguous()
         ori_kv_in = ori_kv[0].contiguous()
         cmp_kv_in = cmp_kv[0].contiguous() if has_cmp else None

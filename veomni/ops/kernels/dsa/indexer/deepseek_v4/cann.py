@@ -429,6 +429,11 @@ def _select_packed_context_parallel(
     only the two boundary samples are truncated, so nothing needs reordering.
     """
     batch, seq_len, num_heads, head_dim = q.shape
+    if batch != 1:
+        raise ValueError(
+            "dsa_indexer deepseek_v4 cann serves a packed context-parallel shard with one TND call, "
+            f"which needs batch size 1; got batch={batch}"
+        )
     if cu_seqlen_ks.shape != (seq_len,) or cu_seqlen_ke.shape != (seq_len,):
         raise ValueError(
             f"Packed indexer ranges must have shape ({seq_len},), got "
@@ -477,7 +482,7 @@ def _select_packed_context_parallel(
         # here): every selectable slot stays -1 / -inf, and the wrapper's padding
         # stays the single owner of the output width.
         empty = (batch, seq_len, 0)
-        return q.new_empty(empty, dtype=torch.float32), q.new_empty(empty, dtype=torch.int32)
+        return q.new_empty(empty, dtype=torch.int32), q.new_empty(empty, dtype=torch.float32)
     top_k = min(width, max(compressed))
     residual, cu_seqlens_q, cu_seqlens_k, metadata = _tnd_plan(
         tuple(q_lengths), tuple(kv_lengths), compress_ratio, num_heads, head_dim, top_k, q.device, True
