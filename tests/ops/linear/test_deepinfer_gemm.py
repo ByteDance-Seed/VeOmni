@@ -41,7 +41,8 @@ three orders of magnitude wrong.
 import pytest
 import torch
 
-from veomni.ops.qat import act_quant, fp4_act_quant, fp4_gemm, fp8_gemm, fp8_weight_quant
+from veomni.ops.kernels.linear.shared.deepinfer import fp4_gemm, fp8_gemm
+from veomni.ops.qat import act_quant, fp4_act_quant, fp8_weight_quant
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability
 
 

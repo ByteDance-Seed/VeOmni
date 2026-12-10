@@ -35,7 +35,23 @@ from torch.distributed.tensor import DTensor
 from .....utils.device import IS_CUDA_AVAILABLE, get_gpu_compute_capability, get_torch_device
 from .....utils.import_utils import is_package_available
 from ....activation import apply_activation, resolve, supports
-from ....qat import fp4_gemm, fp8_gemm
+from ....qat._hardware import require_tilelang_sm90
+
+
+def fp8_gemm(*args, **kwargs):
+    """Run the optional TileLang FP8 GEMM lazily."""
+    require_tilelang_sm90()
+    from ._deepinfer_tilelang import fp8_gemm as impl
+
+    return impl(*args, **kwargs)
+
+
+def fp4_gemm(*args, **kwargs):
+    """Run the optional TileLang FP8xFP4 GEMM lazily."""
+    require_tilelang_sm90()
+    from ._deepinfer_tilelang import fp4_gemm as impl
+
+    return impl(*args, **kwargs)
 
 
 #: Block width along the reduction (and FP8 output) axis for ``deepinfer`` weights.
@@ -517,6 +533,8 @@ __all__ = [
     "SCALE_FMT",
     "act_quant_ue8m0",
     "clamped_swiglu",
+    "fp4_gemm",
+    "fp8_gemm",
     "get_cat_weight_and_scale",
     "get_sm100_packed_sfb",
     "has_triton",

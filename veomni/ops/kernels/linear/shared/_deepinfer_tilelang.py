@@ -33,7 +33,7 @@
 
 Source: https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/inference/kernel.py
 
-These are the companions to :mod:`.quant`: that module turns a bf16 activation
+These are the companions to :mod:`veomni.ops.qat.quant`: that module turns a bf16 activation
 into fp8 plus a scale, and this one multiplies the result by a weight that was
 quantized offline and never dequantized. Training does not need them -- QAT
 fake-quantizes in bf16 and then calls an ordinary ``F.linear`` -- so they only
@@ -50,7 +50,7 @@ import tilelang
 import tilelang.language as T
 import torch
 
-from .quant import BF16, FE8M0, FP4, FP8, FP32, pass_configs
+from ....qat.quant import BF16, FE8M0, FP4, FP8, FP32, pass_configs
 
 
 #: TileLang names for the output dtypes the kernels can write.
