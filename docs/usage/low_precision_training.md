@@ -123,7 +123,7 @@ How the recipes line up with the two vLLM schemes:
 
 The two tests `test_float8_tensorwise_weight_codes_match_rollout_per_tensor_fp8` and
 `test_float8_rowwise_weight_codes_use_power_of_two_scales` in
-[`tests/models/test_float8_training.py`](../../tests/models/test_float8_training.py) pin these
+[`tests/models/test_low_precision_training.py`](../../tests/models/test_low_precision_training.py) pin these
 relationships on the training side: each one compares the codes the training forward casts with a
 reference cast written in the test, not with vLLM itself, so a change in vLLM is not caught by them.
 
