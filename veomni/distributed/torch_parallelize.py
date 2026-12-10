@@ -1360,9 +1360,10 @@ def build_parallelize_model(
             model,
             mxfp8_all_gather,
             mixed_precision,
-            fsdp_mode=parallel_state.dp_mode if parallel_state.fsdp_enabled else "none",
+            fsdp_mode=parallel_state.dp_mode,
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
+            sharded=parallel_state.fsdp_enabled,
         )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim, fsdp_mode=parallel_state.dp_mode)
     if expert_weight_fp8_all_gather is not False:

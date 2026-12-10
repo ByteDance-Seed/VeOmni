@@ -1,16 +1,25 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise low-precision FSDP2 AllGather transport through Qwen3 training and checkpoint calls."""
+"""Exercise low-precision FSDP2 AllGather transport.
+
+Two layers live here: the model-facing wiring (which projections a resolved
+``torchao``/``mxfp8`` row selects, and how shared weights are rejected) and the
+two-GPU Qwen3 training/checkpoint round trip. The raw transport contract itself
+belongs to ``tests/ops/linear/test_low_precision_all_gather.py``.
+"""
 
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
+from tests.models.compare import eager_ops_config
 from tests.models.test_qat_fsdp import _master_snapshot, _optimizer_snapshot
+from tests.models.tiny_configs import tiny_llama_config
 from tests.tools.launch_utils import torchrun
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability
@@ -237,3 +246,86 @@ def test_mxfp8_all_gather_two_gpu_checkpoint_resume(tmp_path, monkeypatch, emula
     pytest.importorskip("torchao")
     monkeypatch.setenv("MODELING_BACKEND", "veomni")
     torchrun(_worker, _LAUNCH.nproc, str(tmp_path), emulated)
+
+
+_cpu_mesh = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.fixture
+def gloo_mesh(tmp_path):
+    """Single-rank Gloo mesh: the wiring checks below never actually shard."""
+    if not dist.is_gloo_available():
+        pytest.skip("CPU FSDP test requires Gloo.")
+    dist.init_process_group("gloo", init_method=(tmp_path / "rdzv").as_uri(), rank=0, world_size=1)
+    try:
+        yield init_device_mesh("cpu", (1,))
+    finally:
+        dist.destroy_process_group()
+
+
+@_cpu_mesh
+def test_installs_only_the_resolved_llama_projections(gloo_mesh):
+    pytest.importorskip("torchao")
+    from torch import nn
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    from veomni.distributed.fsdp2.low_precision_all_gather import (
+        has_mxfp8_all_gather_targets,
+        register_mxfp8_all_gather,
+    )
+    from veomni.models.transformers.llama.modeling_llama import LlamaDecoderLayer
+
+    config = tiny_llama_config()
+    ops = eager_ops_config()
+    mxfp8 = {"name": "torchao", "kwargs": {"dtype": "mxfp8", "emulated": True}}
+    ops.linear_implementation = {"name": "eager", "overrides": [{"site": r"layers\.0\.k_proj", **mxfp8}]}
+    ops.gated_mlp_implementation = {"name": "eager", "overrides": [{"site": r"layers\.1\.mlp", **mxfp8}]}
+    config._set_ops_implementation(ops)
+    model = nn.Sequential(*(LlamaDecoderLayer(config, idx) for idx in range(2)))
+    assert has_mxfp8_all_gather_targets(model)
+    assert not has_mxfp8_all_gather_targets(model[0].mlp)
+    fully_shard(model, mesh=gloo_mesh, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
+
+    assert register_mxfp8_all_gather(model) == 4
+    assert {name for name, p in model.named_parameters() if hasattr(p._local_tensor, "fsdp_pre_all_gather")} == {
+        "0.self_attn.k_proj.weight",
+        "1.mlp.gate_proj.weight",
+        "1.mlp.up_proj.weight",
+        "1.mlp.down_proj.weight",
+    }
+
+
+@_cpu_mesh
+@pytest.mark.parametrize("both_selected, error", [(False, "also used by"), (True, "same FSDP unit")])
+def test_cross_block_shared_projection_weights(gloo_mesh, monkeypatch, both_selected, error):
+    """The Gloo fixture only establishes the process group that the parallel state reuses."""
+    pytest.importorskip("torchao")
+
+    from veomni.distributed import torch_parallelize
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+    from veomni.models.transformers.llama.modeling_llama import LlamaForCausalLM
+
+    config = tiny_llama_config()
+    ops = eager_ops_config()
+    ops.linear_implementation = {
+        "name": "eager",
+        "overrides": [
+            {
+                "site": r"layers\.\d+\.q_proj" if both_selected else r"layers\.0\.q_proj",
+                "name": "torchao",
+                "kwargs": {"dtype": "mxfp8", "emulated": True},
+            }
+        ],
+    }
+    config._set_ops_implementation(ops)
+    with torch.device("meta"):
+        model = LlamaForCausalLM(config)
+    first, second = model.model.layers
+    second.self_attn.q_proj.weight = first.self_attn.q_proj.weight
+    monkeypatch.setattr(torch_parallelize, "get_device_type", lambda: "cpu")
+    _init_parallel_state(device_type="cpu")
+    try:
+        with pytest.raises(ValueError, match=error):
+            torch_parallelize.parallelize_model_fsdp2(model, init_device="meta", mxfp8_all_gather=True)
+    finally:
+        clear_parallel_state()

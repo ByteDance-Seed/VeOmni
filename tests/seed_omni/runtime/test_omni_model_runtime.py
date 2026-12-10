@@ -607,6 +607,7 @@ def test_composed_wrap_for_inference_disables_mixed_precision(monkeypatch):
                     offload_pin_memory=False,
                     max_load_broadcast_size=20.0,
                     expert_weight_fp8_all_gather=False,
+                    mxfp8_all_gather=True,
                     expert_fsdp_shard_dim=None,
                 ),
                 gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),

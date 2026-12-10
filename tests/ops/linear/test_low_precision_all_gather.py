@@ -13,16 +13,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from tests.models.compare import eager_ops_config
-from tests.models.tiny_configs import tiny_llama_config
 from tests.ops.linear.test_linear import _mxfp8_reference, _mxfp8_roundtrip
-from veomni.distributed import torch_parallelize
 from veomni.distributed.fsdp2.low_precision_all_gather import (
-    has_mxfp8_all_gather_targets,
     register_mxfp8_all_gather,
 )
 from veomni.distributed.fsdp2.low_precision_weight import MXFP8AllGather, MXFP8GatheredWeight
-from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.torchao import torchao_mxfp8_linear
 
@@ -143,30 +138,6 @@ def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
         assert offload.unpack_hook(offload.pack_hook(weight)) is weight
 
 
-def test_installs_only_the_resolved_llama_projections(mesh):
-    pytest.importorskip("torchao")
-    from veomni.models.transformers.llama.modeling_llama import LlamaDecoderLayer
-
-    config = tiny_llama_config()
-    ops = eager_ops_config()
-    mxfp8 = {"name": "torchao", "kwargs": {"dtype": "mxfp8", "emulated": True}}
-    ops.linear_implementation = {"name": "eager", "overrides": [{"site": r"layers\.0\.k_proj", **mxfp8}]}
-    ops.gated_mlp_implementation = {"name": "eager", "overrides": [{"site": r"layers\.1\.mlp", **mxfp8}]}
-    config._set_ops_implementation(ops)
-    model = nn.Sequential(*(LlamaDecoderLayer(config, idx) for idx in range(2)))
-    assert has_mxfp8_all_gather_targets(model)
-    assert not has_mxfp8_all_gather_targets(model[0].mlp)
-    fully_shard(model, mesh=mesh, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
-
-    assert register_mxfp8_all_gather(model) == 4
-    assert {name for name, p in model.named_parameters() if hasattr(p._local_tensor, "fsdp_pre_all_gather")} == {
-        "0.self_attn.k_proj.weight",
-        "1.mlp.gate_proj.weight",
-        "1.mlp.up_proj.weight",
-        "1.mlp.down_proj.weight",
-    }
-
-
 def _linear_target(name, *, emulated=True):
     owner = nn.Module()
     setattr(owner, name, nn.Linear(64, 64, bias=False))
@@ -191,37 +162,6 @@ def test_shared_weight_consumers(mesh, shared):
         with pytest.raises(ValueError, match="conflicting emulated modes|also used by"):
             register_mxfp8_all_gather(model)
         assert not hasattr(model[0].q_b_proj.weight._local_tensor, "fsdp_pre_all_gather")
-
-
-@pytest.mark.parametrize("both_selected, error", [(False, "also used by"), (True, "same FSDP unit")])
-def test_cross_block_shared_projection_weights(mesh, monkeypatch, both_selected, error):
-    pytest.importorskip("torchao")
-    from veomni.models.transformers.llama.modeling_llama import LlamaForCausalLM
-
-    config = tiny_llama_config()
-    ops = eager_ops_config()
-    ops.linear_implementation = {
-        "name": "eager",
-        "overrides": [
-            {
-                "site": r"layers\.\d+\.q_proj" if both_selected else r"layers\.0\.q_proj",
-                "name": "torchao",
-                "kwargs": {"dtype": "mxfp8", "emulated": True},
-            }
-        ],
-    }
-    config._set_ops_implementation(ops)
-    with torch.device("meta"):
-        model = LlamaForCausalLM(config)
-    first, second = model.model.layers
-    second.self_attn.q_proj.weight = first.self_attn.q_proj.weight
-    monkeypatch.setattr(torch_parallelize, "get_device_type", lambda: "cpu")
-    _init_parallel_state(device_type="cpu")
-    try:
-        with pytest.raises(ValueError, match=error):
-            torch_parallelize.parallelize_model_fsdp2(model, init_device="meta", mxfp8_all_gather=True)
-    finally:
-        clear_parallel_state()
 
 
 def test_invalid_shard_leaves_all_hooks_uninstalled(mesh):
@@ -311,3 +251,50 @@ def test_non_checkpointing_fsdp2_reshard_and_unshard_lifecycle(mesh):
         opt_ordinary.zero_grad(set_to_none=True)
         for (_, pg), (_, po) in zip(gathered.named_parameters(), ordinary.named_parameters(), strict=True):
             torch.testing.assert_close(pg.to_local(), po.to_local(), rtol=0, atol=0)
+
+
+def _fake_fsdp_param(*, dtensor=False, local_shape=(64, 96), orig_shape=(128, 96), world=2, **overrides):
+    """Minimal stand-in for ``FSDPParam`` so each layout rejection is reachable on CPU."""
+    from types import SimpleNamespace
+
+    local = torch.empty(local_shape, dtype=torch.float32)
+    defaults = dict(
+        is_dtensor=dtensor,
+        fsdp_placement=SimpleNamespace(dim=0),
+        _orig_size=torch.Size(orig_shape),
+        _sharded_local_tensor=local,
+        shard_mesh_from_root=SimpleNamespace(size=lambda: world),
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_tensor_parallel_shards_get_their_own_rejection_message():
+    """A TP + FSDP2 wrap must not be reported as a 32-element-block problem.
+
+    ``is_dtensor`` is true whenever the wrap carries a TP spec, and folding it
+    into the shard-shape checks used to send readers looking at divisibility.
+    """
+    pytest.importorskip("torchao")
+    from veomni.distributed.fsdp2.low_precision_all_gather import _validate_mxfp8_param
+
+    with pytest.raises(ValueError, match=r"does not support tensor parallel; .*q_proj\.weight"):
+        _validate_mxfp8_param(_fake_fsdp_param(dtensor=True), "q_proj.weight")
+
+    # The shard-shape rejection still applies when TP is not involved.
+    with pytest.raises(ValueError, match="32-element blocks"):
+        _validate_mxfp8_param(_fake_fsdp_param(local_shape=(64, 48)), "q_proj.weight")
+
+
+def test_gathered_weight_repr_and_unsupported_op_messages():
+    """``print(model)`` must work, and unsupported ops must point at the master weights."""
+    pytest.importorskip("torchao")
+    payload = (torch.zeros(8, 4), torch.zeros(8, 1), torch.zeros(8, 4), torch.zeros(1, 4))
+    weight = MXFP8GatheredWeight(*payload)
+
+    text = repr(weight)
+    assert "MXFP8GatheredWeight" in text and "row=(8, 4)" in text and "col=(8, 4)" in text
+    assert "row=(8, 4)" in str(weight)
+
+    with pytest.raises(NotImplementedError, match="read the FP32 master parameter"):
+        weight.clone()

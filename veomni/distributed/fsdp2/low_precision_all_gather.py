@@ -191,11 +191,20 @@ def resolve_mxfp8_all_gather(
     fsdp_mode: str = "fsdp2",
     offload: bool = False,
     extra_parallel_only: bool = False,
+    sharded: bool = True,
 ) -> bool:
-    """Ignore the inherited policy without matching MXFP8 projections; validate it otherwise."""
+    """Ignore the inherited policy without matching MXFP8 projections; validate it otherwise.
+
+    ``sharded`` is whether the FSDP2 mesh actually shards the parameters. A
+    single-rank mesh shards nothing, so the flag degrades to the ordinary
+    all-gather there instead of failing, matching what the DeepGEMM FP8 expert
+    transport does on the same job.
+    """
     if not isinstance(enabled, bool):
         raise ValueError("mxfp8_all_gather must be a boolean.")
     if not enabled or not has_mxfp8_all_gather_targets(model):
+        return False
+    if fsdp_mode == "fsdp2" and not sharded:
         return False
     if (
         fsdp_mode != "fsdp2"
@@ -206,6 +215,7 @@ def resolve_mxfp8_all_gather(
         or mixed_precision.param_dtype != "bfloat16"
     ):
         raise ValueError("mxfp8_all_gather requires native FSDP2 with BF16 mixed precision and no CPU offload.")
+    return True
     return True
 
 
@@ -246,6 +256,37 @@ def shared_mxfp8_weight_aliases(model: nn.Module) -> dict[str, str]:
     return aliases
 
 
+def _validate_mxfp8_param(param, fqn: str) -> None:
+    """Reject an FSDP parameter whose layout the MXFP8 transport cannot serve.
+
+    Split out from :func:`register_mxfp8_all_gather` so each rejection is
+    reachable in a unit test; a tensor-parallel wrap in particular cannot be
+    built on a CPU-only Gloo mesh.
+    """
+    if param.is_dtensor:
+        # A DTensor parameter means the wrap also carries a TP spec; FSDP would
+        # re-wrap the gathered payload with that spec, which the compute-only
+        # MXFP8 view cannot express. Say so rather than letting it fall through
+        # to the shard-shape message below.
+        raise ValueError(
+            f"MXFP8 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
+    shape = param._orig_size
+    local = param._sharded_local_tensor
+    world = param.shard_mesh_from_root.size()
+    if (
+        param.fsdp_placement.dim != 0
+        or len(shape) != 2
+        or shape[0] % world
+        or tuple(local.shape) != (shape[0] // world, shape[1])
+        or any(n == 0 or n % MXFP8_BLOCK_SIZE for n in local.shape)
+        or not local.is_contiguous()
+        or local.is_meta
+        or local.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        raise ValueError(f"MXFP8 all-gather needs an even dim-0 shard of complete 32-element blocks: {fqn}.")
+
+
 def register_mxfp8_all_gather(model: nn.Module) -> int:
     """Bind native extensions after materialization and before the first unshard."""
     selected, _ = _selected_weights(model)
@@ -271,21 +312,8 @@ def register_mxfp8_all_gather(model: nn.Module) -> int:
                 raise ValueError(f"MXFP8 all-gather requires accelerator shards and full or no resharding: {fqn}.")
             if param.mp_policy.param_dtype != torch.bfloat16:
                 raise ValueError(f"MXFP8 all-gather requires BF16 mixed precision: {fqn}.")
-            shape = param._orig_size
+            _validate_mxfp8_param(param, fqn)
             local = param._sharded_local_tensor
-            world = param.shard_mesh_from_root.size()
-            if (
-                param.fsdp_placement.dim != 0
-                or param.is_dtensor
-                or len(shape) != 2
-                or shape[0] % world
-                or tuple(local.shape) != (shape[0] // world, shape[1])
-                or any(n == 0 or n % MXFP8_BLOCK_SIZE for n in local.shape)
-                or not local.is_contiguous()
-                or local.is_meta
-                or local.dtype not in (torch.float32, torch.bfloat16)
-            ):
-                raise ValueError(f"MXFP8 all-gather needs an even dim-0 shard of complete 32-element blocks: {fqn}.")
             if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
                 raise ValueError(f"An FSDP all-gather hook is already installed on {fqn}.")
             _require_mxfp8_runtime(None if emulated else local.device)

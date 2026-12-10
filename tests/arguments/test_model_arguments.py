@@ -200,7 +200,6 @@ def test_mxfp8_transport_checks_selected_rows_before_sharding(monkeypatch, optio
     ("fsdp_enabled", "dp_mode", "mixed_precision", "compile_enabled", "message"),
     [
         (True, "ddp", MixedPrecisionConfig(), False, "mxfp8_all_gather requires"),
-        (False, "fsdp2", MixedPrecisionConfig(), False, "mxfp8_all_gather requires"),
         (True, "fsdp2", None, False, "mxfp8_all_gather requires"),
         (True, "fsdp2", MixedPrecisionConfig(), True, "does not support torch.compile"),
     ],
@@ -253,6 +252,58 @@ def test_mxfp8_all_gather_validates_policies_only_for_matching_projections(
         assert torch_parallelize.build_parallelize_model(model, **options) is model
         if fsdp_enabled and dp_mode == "fsdp2":
             assert calls[0]["mxfp8_all_gather"] is False
+
+
+def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monkeypatch):
+    """A single-rank FSDP2 mesh shards nothing, so the flag falls back instead of raising.
+
+    The DeepGEMM FP8 expert transport already behaves this way on the same job
+    (it resolves against the unconditional ``dp_mode`` and is then skipped), so
+    an emulated single-GPU MXFP8 run should not fail on a flag that cannot do
+    anything.
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.distributed import torch_parallelize
+    from veomni.distributed.fsdp2.low_precision_all_gather import resolve_mxfp8_all_gather
+    from veomni.ops import OpsSelection, VeomniOp
+    from veomni.ops import registry as ops_registry
+
+    is_available = ops_registry.is_package_available
+    monkeypatch.setattr(ops_registry, "is_package_available", lambda name: name == "torchao" or is_available(name))
+    monkeypatch.setattr(ops_registry, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+
+    model = nn.Module()
+    model.q_proj = nn.Linear(64, 64)
+    model.veomni_q_proj = VeomniOp(
+        "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": True})
+    )
+    mixed_precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+
+    # The resolver itself treats "nothing sharded" as "no transport", not an error.
+    assert resolve_mxfp8_all_gather(model, True, mixed_precision, sharded=False) is False
+    # Without a sharded FSDP2 wrap it still refuses DDP.
+    with pytest.raises(ValueError, match="requires native FSDP2"):
+        resolve_mxfp8_all_gather(model, True, mixed_precision, fsdp_mode="ddp", sharded=False)
+
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(fsdp_enabled=False, tp_enabled=False, dp_mode="fsdp2"),
+    )
+    assert (
+        torch_parallelize.build_parallelize_model(
+            model,
+            mxfp8_all_gather=True,
+            mixed_precision=mixed_precision,
+            init_device="cuda",
+            enable_gradient_checkpointing=False,
+        )
+        is model
+    )
 
 
 def test_fp8_all_gather_is_opt_in():

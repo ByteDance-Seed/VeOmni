@@ -8,13 +8,36 @@ from torch.utils._python_dispatch import return_and_correct_aliasing
 
 
 class MXFP8GatheredWeight(torch.Tensor):
-    """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks."""
+    """BF16-facing weight backed by rowwise and independently columnwise MXFP8 blocks.
+
+    This is a **compute-only view** owned by FSDP's ``_unsharded_param``. Only the
+    ops FSDP and the MXFP8 GEMMs need are dispatched: ``detach``, ``alias``,
+    ``as_strided`` and the empty-bias ``new_empty`` sentinel. Everything else
+    raises rather than silently handing back dequantized values that would differ
+    from the FP32 master shard the optimizer, DCP and HF export work on -- a
+    lossy ``clone()`` or ``float()`` reaching a checkpoint would be worse than an
+    error. Inspect the master parameter (``model.get_parameter(fqn)`` on the
+    unwrapped module, or the sharded DTensor) for anything but debugging.
+    """
 
     @staticmethod
     def __new__(cls, row_data, row_scale, col_data, col_scale):
         result = torch.Tensor._make_wrapper_subclass(cls, row_data.shape, device=row_data.device, dtype=torch.bfloat16)
         result.payload = (row_data, row_scale, col_data, col_scale)
         return result
+
+    def __repr__(self) -> str:
+        """Describe the payload without materializing it.
+
+        A wrapper subclass would otherwise print through ``aten.view``, which is
+        not dispatched here, so ``repr(param)`` and ``str(param)`` raised.
+        """
+        row_data, row_scale, col_data, col_scale = self.payload
+        return (
+            f"MXFP8GatheredWeight(shape={tuple(self.shape)}, dtype=torch.bfloat16, "
+            f"row={tuple(row_data.shape)}/scale{tuple(row_scale.shape)}, "
+            f"col={tuple(col_data.shape)}/scale{tuple(col_scale.shape)})"
+        )
 
     def mx(self, *, transposed, emulated):
         from torchao.prototype.mx_formats.mx_tensor import MXTensor
@@ -48,7 +71,11 @@ class MXFP8GatheredWeight(torch.Tensor):
             return torch.empty(
                 args[1], device=kwargs.get("device", weight.device), dtype=kwargs.get("dtype", weight.dtype)
             )
-        raise NotImplementedError(f"Unsupported operation {func} on a gathered MXFP8 weight.")
+        raise NotImplementedError(
+            f"Unsupported operation {func} on a gathered MXFP8 weight. This wrapper only serves "
+            "FSDP's unshard plumbing and the MXFP8 GEMMs; read the FP32 master parameter instead "
+            "(the sharded DTensor on the wrapped module, or `model.get_parameter(fqn)` before wrapping)."
+        )
 
     __torch_function__ = torch._C._disabled_torch_function_impl
 

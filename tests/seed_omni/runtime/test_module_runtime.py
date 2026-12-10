@@ -675,6 +675,7 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     """With ``lora_config`` set the loader maps base keys onto ``base_model.model.*``;
     an unwrapped model has no such names, so its base weights would never load."""
     calls = []
+
     def parallelize(runtime):
         fsdp = runtime.args.accelerator.fsdp_config
         assert fsdp.mixed_precision.enable is False
@@ -894,7 +895,13 @@ def test_a_composed_wrap_module_leaves_the_wrap_to_the_composed_model(monkeypatc
 
 
 def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(monkeypatch):
-    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_accelerator`` disables mixed precision."""
+    """Under ``fsdp_scope='model'`` + ``for_inference=True``, ``mesh_accelerator`` disables mixed precision.
+
+    The override must reach the parent wrap (``mesh_accelerator``) without being
+    written back into the caller's module config: the same ``args`` object is
+    reused for the training build, so mutating it would leave mixed precision
+    off for a run that only asked for an inference build.
+    """
     observed: dict = {}
 
     def fake_build_model(self):
@@ -935,5 +942,8 @@ def test_composed_wrap_inference_disables_mixed_precision_on_global_accelerator(
 
     assert observed["mesh_acc"] is global_acc
     assert observed["mixed_precision_enable"] is False
-    assert module_acc.fsdp_config.mixed_precision.enable is False
+    # The override is applied to this module's own copy of the arguments, so the
+    # caller's shared ``args`` (also used for the training build) keeps mixed
+    # precision on, while the parent wrap it actually builds under is updated.
+    assert module_acc.fsdp_config.mixed_precision.enable is True
     assert global_acc.fsdp_config.mixed_precision.enable is False
