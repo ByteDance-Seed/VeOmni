@@ -1,8 +1,8 @@
 # Installation (NVIDIA GPU)
 
-VeOmni targets Python `>=3.11, <3.13`, CUDA 13.0, PyTorch 2.11 (`+cu130`), and `transformers==5.16.1`.
+VeOmni targets Python `>=3.11, <3.13`, CUDA 13.0, PyTorch 2.11 (`+cu130`), and `transformers==5.24.1`.
 
-For other accelerators, see [Ascend NPU](../../hardware_support/ascend_npu.md), [AMD ROCm](../../hardware_support/rocm.md), and [Cambricon MLU](../../hardware_support/mlu.md).
+For other accelerators, see [Ascend NPU](../../hardware_support/ascend_npu.md), [AMD ROCm](../../hardware_support/rocm.md), [Cambricon MLU](../../hardware_support/mlu.md), and [Intel GPU](../../hardware_support/xpu.md).
 
 ## Install with `uv` (Recommended)
 
@@ -34,6 +34,6 @@ source .venv/bin/activate
 git clone https://github.com/ByteDance-Seed/VeOmni.git
 cd VeOmni
 
-pip3 install -e ".[gpu]" "transformers==5.16.1" \
+pip3 install -e ".[gpu]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" \
   --find-links https://verl-project.github.io/verl-wheelhouse/cu130/torch2.11/simple/deep-gemm/
 ```

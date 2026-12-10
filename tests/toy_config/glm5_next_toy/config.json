@@ -57,8 +57,8 @@
         "router_aux_loss_coef": 0.001,
         "layer_types": [
             "linear_attention",
-            "deepseek_sparse_attention",
-            "deepseek_sparse_attention",
+            "indexed_attention",
+            "indexed_attention",
             "linear_attention"
         ],
         "mlp_layer_types": [

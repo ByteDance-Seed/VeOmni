@@ -2535,8 +2535,13 @@ class TestMiniMaxM3VLConverter:
         assert sorted(converted - model_keys) == []
 
 
-def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path):
-    """``moe_split.py`` splits Qwen3-Omni thinker fused experts while keeping ``thinker.`` keys."""
+@pytest.mark.parametrize(
+    "thinker_text_prefix",
+    ["thinker.model.language_model", "thinker.model"],
+    ids=["nested-5.23+", "flat-pre-5.23"],
+)
+def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path, thinker_text_prefix: str):
+    """``moe_split.py`` splits Qwen3-Omni thinker fused experts for both 5.23+ nested and pre-5.23 flat prefixes."""
     import importlib.util
 
     from safetensors.torch import load_file, save_file
@@ -2566,9 +2571,9 @@ def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path):
     embed = torch.ones((16, 8), dtype=torch.bfloat16)
     save_file(
         {
-            "thinker.model.embed_tokens.weight": embed,
-            "thinker.model.layers.0.mlp.experts.gate_up_proj": gate_up,
-            "thinker.model.layers.0.mlp.experts.down_proj": down,
+            f"{thinker_text_prefix}.embed_tokens.weight": embed,
+            f"{thinker_text_prefix}.layers.0.mlp.experts.gate_up_proj": gate_up,
+            f"{thinker_text_prefix}.layers.0.mlp.experts.down_proj": down,
         },
         str(fused_dir / "model.safetensors"),
     )
@@ -2577,14 +2582,18 @@ def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path):
     split_tensors = load_file(str(split_dir / "model.safetensors"))
 
     assert (split_dir / "config.json").is_file()
-    assert "thinker.model.layers.0.mlp.experts.gate_up_proj" not in split_tensors
-    assert "thinker.model.layers.0.mlp.experts.down_proj" not in split_tensors
-    assert torch.equal(split_tensors["thinker.model.embed_tokens.weight"], embed)
+    assert f"{thinker_text_prefix}.layers.0.mlp.experts.gate_up_proj" not in split_tensors
+    assert f"{thinker_text_prefix}.layers.0.mlp.experts.down_proj" not in split_tensors
+    assert torch.equal(split_tensors[f"{thinker_text_prefix}.embed_tokens.weight"], embed)
     for j in range(2):
         expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
-        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate)
-        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up)
-        assert torch.equal(split_tensors[f"thinker.model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
+        assert torch.equal(
+            split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate
+        )
+        assert torch.equal(
+            split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up
+        )
+        assert torch.equal(split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
 
     flat_fused_dir = tmp_path / "flat_fused"
     flat_split_dir = tmp_path / "flat_split"

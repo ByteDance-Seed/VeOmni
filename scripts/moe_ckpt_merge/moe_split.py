@@ -52,6 +52,12 @@ _VL_AND_FLAT_PREFIXES = (
     "model.layers",
     "layers",
 )
+# transformers 5.23+ nests Qwen3-Omni thinker under thinker.model.language_model.layers;
+# keep pre-5.23 thinker.model.layers as fallback for older checkpoints.
+_THINKER_PREFIXES = (
+    "thinker.model.language_model.layers",
+    "thinker.model.layers",
+)
 
 
 @dataclass
@@ -93,12 +99,16 @@ def _get_moe_config(config) -> Tuple[int, int]:
     return num_experts, moe_layer_start_idx
 
 
-def _resolve_layer_prefix(state_keys: Optional[Iterable[str]], default_prefix: str) -> str:
+def _resolve_layer_prefix(
+    state_keys: Optional[Iterable[str]],
+    default_prefix: str,
+    candidates: Tuple[str, ...] = _VL_AND_FLAT_PREFIXES,
+) -> str:
     """Match the checkpoint's actual MoE layer prefix when state_dict keys are available."""
     if state_keys is None:
         return default_prefix
     expert_keys = [k for k in state_keys if k.endswith(_EXPERT_SUFFIXES)]
-    for candidate in _VL_AND_FLAT_PREFIXES:
+    for candidate in candidates:
         marker = f"{candidate}."
         if any(k.startswith(marker) for k in expert_keys):
             return candidate
@@ -115,9 +125,12 @@ def _detect_moe_groups(config, state_keys: Optional[Iterable[str]] = None) -> Li
             thinker_cfg = config.thinker_config
             text_cfg = thinker_cfg.text_config if hasattr(thinker_cfg, "text_config") else thinker_cfg
             num_experts, moe_start = _get_moe_config(text_cfg)
+            thinker_prefix = _resolve_layer_prefix(
+                state_keys, "thinker.model.language_model.layers", _THINKER_PREFIXES
+            )
             groups.append(
                 MoEGroup(
-                    prefix="thinker.model.layers",
+                    prefix=thinker_prefix,
                     num_hidden_layers=text_cfg.num_hidden_layers,
                     num_experts=num_experts,
                     moe_layer_start_idx=moe_start,

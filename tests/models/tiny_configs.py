@@ -175,8 +175,8 @@ def tiny_glm5_next_text_config(architecture: str = "Glm5NextForCausalLM") -> Pre
         # Cover full→shared DSA top-k reuse (shared must immediately follow a full DSA).
         layer_types=[
             "linear_attention",
-            "deepseek_sparse_attention",
-            "deepseek_sparse_attention",
+            "indexed_attention",
+            "indexed_attention",
             "linear_attention",
         ],
         mlp_layer_types=["dense", "dense", "sparse", "sparse"],

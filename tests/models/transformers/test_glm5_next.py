@@ -199,8 +199,8 @@ def test_glm5_next_shared_dsa_and_attn_ops_sync():
     config = _tiny_config()
     ours = _build_ours(config)
     assert config._attn_implementation == config.ops_config.attn_implementation
-    assert ours.layers[1].block_type == "deepseek_sparse_attention"
-    assert ours.layers[2].block_type == "deepseek_sparse_attention"
+    assert ours.layers[1].block_type == "indexed_attention"
+    assert ours.layers[2].block_type == "indexed_attention"
     assert ours.layers[1].self_attn.indexer is not None
     assert ours.layers[2].self_attn.indexer is None
     assert ours.layers[1].self_attn.next_skip_topk
@@ -617,9 +617,9 @@ def test_glm5_next_rejects_orphan_shared_indexer():
     config = _tiny_config()
     config.layer_types = [
         "linear_attention",
-        "deepseek_sparse_attention",
+        "indexed_attention",
         "linear_attention",
-        "deepseek_sparse_attention",
+        "indexed_attention",
     ]
     config.indexer_types = ["full", "full", "full", "shared"]
     try:

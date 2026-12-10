@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm5_next.modeling_glm5_next
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import math
 import warnings
@@ -216,6 +216,9 @@ def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
         )
 
 
+_DSA_LAYER_TYPES = ("indexed_attention", "deepseek_sparse_attention")
+
+
 def _validate_glm5_next_text_layer_tables(config: Glm5NextTextConfig) -> None:
     """Construct-time checks for layer / MLP / indexer schedule tables."""
     n = config.num_hidden_layers
@@ -224,12 +227,12 @@ def _validate_glm5_next_text_layer_tables(config: Glm5NextTextConfig) -> None:
         if len(table) != n:
             raise ValueError(f"config.{name} length {len(table)} != num_hidden_layers={n}")
     for i, (layer_type, indexer_type) in enumerate(zip(config.layer_types, config.indexer_types, strict=True)):
-        if layer_type != "deepseek_sparse_attention" or indexer_type != "shared":
+        if layer_type not in _DSA_LAYER_TYPES or indexer_type != "shared":
             continue
-        if i == 0 or config.layer_types[i - 1] != "deepseek_sparse_attention" or config.indexer_types[i - 1] != "full":
+        if i == 0 or config.layer_types[i - 1] not in _DSA_LAYER_TYPES or config.indexer_types[i - 1] != "full":
             raise ValueError(
-                f"indexer_types[{i}]=shared requires the previous layer to be a "
-                f"deepseek_sparse_attention layer with indexer_types[{i - 1}]=full "
+                f"indexer_types[{i}]=shared requires the previous layer to be an "
+                f"indexed_attention layer with indexer_types[{i - 1}]=full "
                 f"(cross-layer top-k is only forwarded from an adjacent full DSA)."
             )
 
@@ -2056,6 +2059,7 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
             attention_mask = attention_mask.bool()
 
             causal_mask_mapping = {
+                "indexed_attention": attention_mask,
                 "deepseek_sparse_attention": attention_mask,
                 "linear_attention": attention_mask,
             }
@@ -3305,7 +3309,11 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             )
         attention_mask = attention_mask.bool()
 
-        return {"deepseek_sparse_attention": attention_mask, "linear_attention": attention_mask}
+        return {
+            "indexed_attention": attention_mask,
+            "deepseek_sparse_attention": attention_mask,
+            "linear_attention": attention_mask,
+        }
 
     # ── Parallel plans ───────────────────────────────────────────────────────
     def get_parallel_plan(self):
