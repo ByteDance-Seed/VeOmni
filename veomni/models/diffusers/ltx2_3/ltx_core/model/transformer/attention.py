@@ -95,7 +95,7 @@ class VeomniLTXAttention:
             handle = self.veomni_attn_masked
         else:
             # The flash adapter infers its cast target from module weights for FP32 queries; this adapter has none.
-            if self._is_flash and q.dtype == torch.float32 and not torch.is_autocast_enabled():
+            if self._is_flash and q.dtype == torch.float32 and not torch.is_autocast_enabled(q.device.type):
                 raise ValueError(
                     f"LTX-2.3 {self.config._attn_implementation} needs FP16/BF16 attention inputs or autocast, "
                     "got float32."

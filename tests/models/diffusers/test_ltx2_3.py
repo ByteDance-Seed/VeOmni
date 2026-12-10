@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 from types import SimpleNamespace
 
@@ -45,6 +46,7 @@ from tests.models.tiny_configs import tiny_ltx2_3_condition_config as _tiny_cond
 from tests.models.tiny_configs import tiny_ltx2_3_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from veomni.ops import resolve_op
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
 def _sdpa_ops_config() -> SimpleNamespace:
@@ -417,13 +419,114 @@ def test_ltx_condition_passes_no_context_mask_when_registers_fill_padding(monkey
         assert torch.is_tensor(context_mask) and context_mask.shape == (1, 4)
 
 
-def test_ltx_flash_rejects_full_precision_inputs_with_a_clear_error(available_nvidia_ops):
-    adapter = VeomniLTXAttention("veomni_flash_attention_2")
+def test_ltx_flash_rejects_full_precision_inputs_with_a_clear_error(monkeypatch, available_nvidia_ops):
+    """Reject FP32 queries outside autocast, while honoring device-local autocast."""
+    from transformers.integrations import flash_attention as hf_flash_backend
+
     query = torch.randn(1, 4, 16)
-    with pytest.raises(ValueError, match="needs FP16/BF16 attention inputs"):
-        adapter(query, query.bfloat16(), query.bfloat16(), heads=2)
-    # Masked calls run through SDPA, which accepts FP32.
-    assert adapter(query, query, query, heads=2, mask=torch.zeros(4, 4)).shape == (1, 4, 16)
+    for impl in ("flash_attention_2", "veomni_flash_attention_2"):
+        adapter = VeomniLTXAttention(impl)
+        with pytest.raises(ValueError, match="needs FP16/BF16 attention inputs"):
+            adapter(query, query.bfloat16(), query.bfloat16(), heads=2)
+        # Masked calls run through SDPA, which accepts FP32.
+        assert adapter(query, query, query, heads=2, mask=torch.zeros(4, 4)).shape == (1, 4, 16)
+    # Device-local autocast passes the FP32 guard.
+    flash_calls: list = []
+    monkeypatch.setattr(hf_flash_backend, "_flash_attention_forward", _dense_flash_forward(flash_calls))
+    with torch.amp.autocast(query.device.type, dtype=torch.bfloat16):
+        out = VeomniLTXAttention("flash_attention_2")(query, query, query, heads=2)
+    assert out.shape == (1, 4, 16)
+    assert flash_calls == ["flash_attention_2"]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("impl", ["flash_attention_2", "veomni_flash_attention_2"])
+def test_ltx_real_local_flash_matches_sdpa(monkeypatch, impl):
+    """Run real local FlashAttention-2 forward/backward on GPU against SDPA for DiT and connector."""
+    if not IS_CUDA_AVAILABLE or torch.version.hip is not None or importlib.util.find_spec("flash_attn") is None:
+        pytest.skip("requires NVIDIA CUDA and local flash_attn")
+
+    import ltx_core.model.transformer.attention as ltx_attention
+    from ltx_core.text_encoders.gemma.embeddings_connector import Embeddings1DConnector
+
+    warnings: list = []
+    monkeypatch.setattr(ltx_attention.logger, "warning_once", warnings.append)
+    monkeypatch.setattr(Attention, "forward", ltx_modeling.LTXSPAttention_forward)
+    monkeypatch.setattr(LTXModel, "forward", ltx_modeling.LTXVideoModel_forward)
+
+    device = torch.device(get_device_type())
+    dtype = torch.bfloat16
+    torch.manual_seed(11)
+
+    config = _tiny_config()
+    config._set_ops_implementation(_sdpa_ops_config())
+    reference = ltx_modeling.LTXVideoTransformerModel(config).to(device=device, dtype=dtype)
+    reference.apply(reference._init_weights)
+
+    flash_ops = _sdpa_ops_config()
+    flash_ops.attn_implementation = impl
+    config._set_ops_implementation(flash_ops)
+    flash_model = ltx_modeling.LTXVideoTransformerModel(config).to(device=device, dtype=dtype)
+    flash_model.load_state_dict(reference.state_dict())
+
+    inputs = {key: [value.to(device=device, dtype=dtype) for value in values] for key, values in _ltx_inputs().items()}
+    all_ones_mask = [torch.ones(1, 3, device=device, dtype=torch.long)]
+
+    # Unmasked FA2 matches pre-PR SDPA with an all-ones context mask (forward + backward) with no warning.
+    reference.zero_grad(set_to_none=True)
+    flash_model.zero_grad(set_to_none=True)
+    ref_out = reference(**inputs, context_mask=all_ones_mask).predictions[0]
+    act_out = flash_model(**inputs, context_mask=None).predictions[0]
+    torch.testing.assert_close(act_out, ref_out, atol=2e-2, rtol=2e-2)
+    assert not warnings
+
+    grad = torch.randn_like(ref_out)
+    ref_out.backward(grad)
+    act_out.backward(grad)
+    for (name, ref_p), (_, act_p) in zip(reference.named_parameters(), flash_model.named_parameters()):
+        if ref_p.grad is not None:
+            torch.testing.assert_close(act_p.grad, ref_p.grad, atol=2e-2, rtol=2e-2, msg=f"grad mismatch for {name}")
+
+    # A partial context mask falls back to SDPA and logs once.
+    partial_mask = [torch.tensor([[1, 1, 0]], device=device)]
+    with torch.no_grad():
+        ref_partial = reference(**inputs, context_mask=partial_mask).predictions[0]
+        act_partial = flash_model(**inputs, context_mask=partial_mask).predictions[0]
+    torch.testing.assert_close(act_partial, ref_partial, atol=2e-2, rtol=2e-2)
+    assert warnings and all("masked attention calls run through SDPA" in msg for msg in warnings)
+
+    # Register-filled Embeddings1DConnector stays on real FA2 with no warning and matches SDPA.
+    warnings.clear()
+    torch.manual_seed(13)
+    conn_ref_cfg = _tiny_config()
+    conn_ref_cfg._set_ops_implementation(_sdpa_ops_config())
+    conn_ref = Embeddings1DConnector(
+        attention_head_dim=8, num_attention_heads=2, num_layers=2, num_learnable_registers=4, config=conn_ref_cfg
+    ).to(device=device, dtype=dtype)
+
+    conn_fa_cfg = _tiny_config()
+    conn_fa_cfg._set_ops_implementation(flash_ops)
+    conn_fa = Embeddings1DConnector(
+        attention_head_dim=8, num_attention_heads=2, num_layers=2, num_learnable_registers=4, config=conn_fa_cfg
+    ).to(device=device, dtype=dtype)
+    conn_fa.load_state_dict(conn_ref.state_dict())
+
+    hidden_ref = torch.randn(1, 8, 16, device=device, dtype=dtype, requires_grad=True)
+    hidden_fa = hidden_ref.detach().clone().requires_grad_(True)
+    add_mask = torch.tensor(
+        [0.0, 0.0, 0.0, 0.0, 0.0, torch.finfo(dtype).min, torch.finfo(dtype).min, torch.finfo(dtype).min],
+        device=device,
+        dtype=dtype,
+    ).view(1, 1, 1, 8)
+    out_ref, mask_ref = conn_ref(hidden_ref, add_mask)
+    out_fa, mask_fa = conn_fa(hidden_fa, add_mask)
+    torch.testing.assert_close(out_fa, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(mask_fa, mask_ref)
+    assert not warnings
+    conn_grad = torch.randn_like(out_ref)
+    out_ref.backward(conn_grad)
+    out_fa.backward(conn_grad)
+    torch.testing.assert_close(hidden_fa.grad, hidden_ref.grad, atol=2e-2, rtol=2e-2)
 
 
 def test_ltx_automatic_eager_binds_registered_eager():
