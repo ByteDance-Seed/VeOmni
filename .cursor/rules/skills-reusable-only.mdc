@@ -1,7 +1,7 @@
 ---
 description: Only add reusable, maintainable skill definitions to .agents/skills/ following the Agent Skills standard
-globs: .agents/skills/**/*
-alwaysApply: true
+globs: .agents/skills/**
+alwaysApply: false
 ---
 
 # Skills Directory: Agent Skills Standard

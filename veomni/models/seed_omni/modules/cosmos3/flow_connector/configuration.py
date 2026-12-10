@@ -6,6 +6,20 @@ from typing import Optional
 from ...module_configuration_base import OmniModuleConfig
 
 
+# Shared with the HF layout's ``generation_kwargs``. ``_begin_denoise`` reads the
+# same dict, so a launcher that omits a key and a direct connector call agree.
+T2V_GENERATION_DEFAULTS = {
+    "num_frames": 17,
+    "height": 256,
+    "width": 448,
+    "num_inference_steps": 35,
+    "guidance_scale": 6.0,
+    "fps": 24,
+    "seed": 0,
+    "negative_prompt": "",
+}
+
+
 class Cosmos3FlowConnectorConfig(OmniModuleConfig):
     model_type = "cosmos3_flow_connector"
 
@@ -22,6 +36,7 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         resolution: str = "256",
         conditioning_config: Optional[dict] = None,
         seed: int = 42,
+        scheduler_config: Optional[dict] = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -40,6 +55,9 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         self.conditioning_config = conditioning_config if conditioning_config is not None else {0: 0.7, 1: 0.2, 2: 0.1}
         # The sampling stream is seeded ``seed + dp_rank``, so data-parallel ranks draw independently.
         self.seed = seed
+        # Release ``scheduler/scheduler_config.json`` when the checkpoint carries one.
+        # Inference prefers this over the in-code UniPC transcription.
+        self.scheduler_config = dict(scheduler_config) if scheduler_config else None
         self.shift_for_resolution()
         self.conditioning_probabilities()
 
