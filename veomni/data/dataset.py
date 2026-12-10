@@ -585,7 +585,9 @@ class WeightedMultiSourceDataset(IterableDataset):
     (possibly token-adjusted) weight distribution.
 
     It supports:
-    - Per-epoch deterministic randomness (seeded by epoch, dp rank, and worker id).
+    - Per-epoch deterministic randomness (seeded by epoch and worker id, plus the dp
+      rank when ``upstream_sharded`` is True; unsharded upstreams need every rank
+      to draw the same source sequence for the modulo split to stay disjoint).
     - Optional distributed sharding behavior controlled by ``upstream_sharded``.
     - Stopping strategies for how to behave when an upstream source is exhausted.
     - Optional resume-index passthrough for checkpointing buffers by index.
@@ -771,7 +773,12 @@ class WeightedMultiSourceDataset(IterableDataset):
             for ds in self._datasets:
                 _detach_hf_epoch_for_worker(ds)
         if not self._just_resumed:
-            seed_seq = np.random.SeedSequence([self._seed, self._epoch, self.dp_rank, worker_id])
+            # Without upstream sharding every rank reads the same full upstream
+            # streams and keeps every ``dp_size``-th draw, so all ranks must draw
+            # the same source sequence; otherwise their per-source cursors drift
+            # apart and the modulo split hands the same samples to several ranks.
+            rank_seed = self.dp_rank if self._upstream_sharded else 0
+            seed_seq = np.random.SeedSequence([self._seed, self._epoch, rank_seed, worker_id])
             current_seed = int(seed_seq.generate_state(1, dtype=np.uint32)[0])
             self._random_state = np.random.RandomState(current_seed)
             for idx, ds in enumerate(self._datasets):
