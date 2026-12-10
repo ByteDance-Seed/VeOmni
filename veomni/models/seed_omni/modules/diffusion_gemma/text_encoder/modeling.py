@@ -28,7 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......ops.batch_invariant.patch import is_batch_invariant_mode_enabled
 from ......utils.constants import IGNORE_INDEX
@@ -40,7 +40,11 @@ from ...llada.text_encoder.loss_utils import dllm_masked_cross_entropy, dllm_mic
 from ...module_modeling_base import PretrainedOmniModule
 from ..llm.modeling import _packs_samples, encoder_segments, sharded_ar_slice, sum_over_shards
 from .configuration import DiffusionGemmaTextEncoderConfig
-from .processing import DiffusionGemmaCollator, DiffusionGemmaTextEncoderPreprocessor
+from .processing import (
+    DiffusionGemmaCollator,
+    DiffusionGemmaTextEncoderPreprocessor,
+    _build_diffusion_gemma_decoder_targets,
+)
 
 
 _DECODE_KEYS = (
@@ -419,10 +423,53 @@ class TrainingMixin(TrainingModuleMixin):
         super().__init__(*args, **kwargs)
         self._collated_meta: dict[str, Any] = {}
         self._micro_batch_num_samples: int = 1
+        self._generator: torch.Generator | None = None
+
+    def _sampling_generator(self) -> torch.Generator:
+        if self._generator is None:
+            self._generator = torch.Generator(device="cpu")
+            dp_rank = get_parallel_state().dp_rank if is_parallel_state_initialized() else 0
+            self._generator.manual_seed(int(getattr(self.config, "corruption_seed", 0)) + dp_rank)
+        return self._generator
+
+    def rng_state_dict(self) -> dict[str, torch.Tensor]:
+        """Sampling RNG state to checkpoint per rank; see :meth:`OmniModuleRuntime.extra_state`."""
+        return {"generator": self._sampling_generator().get_state()}
+
+    def load_rng_state_dict(self, state: dict[str, torch.Tensor]) -> None:
+        self._sampling_generator().set_state(state["generator"])
+
+    def _materialize_decoder_targets(self, feature: dict[str, Any]) -> dict[str, Any]:
+        """Draw stochastic canvas corruption for uncorrupted preprocessor features using module RNG."""
+        if "decoder_input_ids" in feature or "answer_ids" not in feature:
+            return feature
+        canvas, canvas_labels, loss_weight, decoder_context_mask, encoder_prompt_mask = (
+            _build_diffusion_gemma_decoder_targets(
+                feature["answer_ids"].to(device="cpu", dtype=torch.long),
+                feature["answer_labels"].to(device="cpu", dtype=torch.long),
+                feature["input_ids"].to(device="cpu", dtype=torch.long),
+                int(self.config.canvas_length),
+                int(self.config.vocab_size),
+                float(getattr(self.config, "noise_eps", 1e-3)),
+                _first_eos_token_id(self.config.eos_token_id),
+                int(feature.get("blocks_in_encoder", 0)),
+                bool(self.config.compute_all_canvas_df_loss),
+                generator=self._sampling_generator(),
+            )
+        )
+        return {
+            "input_ids": feature["input_ids"],
+            "attention_mask": feature["attention_mask"],
+            "decoder_context_mask": decoder_context_mask,
+            "encoder_prompt_mask": encoder_prompt_mask,
+            "decoder_input_ids": canvas,
+            "labels": canvas_labels,
+            "loss_weight": loss_weight,
+        }
 
     @pre_forward("encode")
     def encode_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
-        """Collate carrier items and draw the self-conditioning mask."""
+        """Draw corruption targets with module RNG, collate carrier items, and draw self-conditioning."""
         if conversation_list is None:
             self._collated_meta = {}
             self._micro_batch_num_samples = 1
@@ -433,7 +480,7 @@ class TrainingMixin(TrainingModuleMixin):
             for item in sample:
                 value = getattr(item, "value", None)
                 if isinstance(value, dict) and "input_ids" in value:
-                    features.append(value)
+                    features.append(self._materialize_decoder_targets(value))
                     break
             else:
                 raise ValueError(
@@ -464,7 +511,7 @@ class TrainingMixin(TrainingModuleMixin):
         micro_batch["self_conditioning_batch_invariant"] = is_batch_invariant_mode_enabled()
         if sc_active:
             n_samples = _canvas_sample_count(micro_batch["decoder_input_ids"], int(self.config.canvas_length))
-            condition = torch.rand(n_samples, device=device) < prob
+            condition = (torch.rand(n_samples, generator=self._sampling_generator()) < prob).to(device)
             micro_batch["self_conditioning_mask"] = condition
 
         self._collated_meta = micro_batch

@@ -27,11 +27,6 @@ from ......data.data_collator import DataCollator
 from ......models.auto import build_tokenizer
 from ......utils.constants import IGNORE_INDEX
 from ....utils.conversation import ConversationItem
-from ...llada.text_encoder.processing import (
-    DllmCorruptionEpoch,
-    dllm_noise_generator,
-    dllm_sample_key,
-)
 from ...module_processing_base import ModulePreprocessorBase
 
 
@@ -207,7 +202,7 @@ def _build_diffusion_gemma_decoder_targets(
     eos_token_id: int,
     blocks_in_encoder: int,
     compute_all_canvas_df_loss: bool,
-    sample_key: bytes,
+    generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the decoder canvas(es) and the matching encoder-side masks."""
     encoder_len = int(encoder_ids.numel())
@@ -216,8 +211,7 @@ def _build_diffusion_gemma_decoder_targets(
     if compute_all_canvas_df_loss and blocks_in_encoder > 0:
         block_ids = list(range(blocks_in_encoder))
     elif blocks_in_encoder > 0:
-        block_generator = dllm_noise_generator(sample_key, -1)
-        block_ids = [int(torch.randint(0, blocks_in_encoder, (), generator=block_generator))]
+        block_ids = [int(torch.randint(0, blocks_in_encoder, (), generator=generator))]
     else:
         block_ids = [0]
 
@@ -231,7 +225,7 @@ def _build_diffusion_gemma_decoder_targets(
             canvas_length,
             vocab_size,
             noise_eps,
-            dllm_noise_generator(sample_key, block),
+            generator,
             eos_token_id,
         )
         canvases.append(canvas)
@@ -253,21 +247,18 @@ def process_diffusion_gemma_example(
     max_seq_len: int = 2048,
     canvas_length: int = 256,
     max_canvases: int = 8,
-    vocab_size: int | None = None,
-    noise_eps: float = 1e-3,
     pad_token_id: int = 0,
     eos_token_id: int = 1,
     text_keys: str | list[str] = "messages",
     canvas_start: int = 0,
-    compute_all_canvas_df_loss: bool = False,
-    corruption_seed: int = 0,
-    corruption_epoch: int | DllmCorruptionEpoch = 0,
     **kwargs: Any,
-) -> list[dict[str, torch.Tensor]]:
-    """Build one text-only block-diffusion training sample for DiffusionGemma."""
+) -> list[dict[str, Any]]:
+    """Build deterministic tokenized encoder/answer canvas layout for DiffusionGemma.
+
+    Stochastic corruption noise runs inside :class:`DiffusionGemmaTextEncoder`
+    using its checkpointed RNG state so DCP resume is bit-exact reproducible.
+    """
     del tokenizer, kwargs
-    if vocab_size is None:
-        raise ValueError("`vocab_size` is required to sample uniform corruption noise.")
 
     if isinstance(text_keys, str):
         text_example = example[text_keys]
@@ -311,29 +302,13 @@ def process_diffusion_gemma_example(
         encoder_ids = torch.full((1,), pad_token_id, dtype=torch.long)
         blocks_in_encoder = 0
 
-    canvas, canvas_labels, loss_weight, decoder_context_mask, encoder_prompt_mask = (
-        _build_diffusion_gemma_decoder_targets(
-            answer_ids,
-            answer_labels,
-            encoder_ids,
-            canvas_length,
-            vocab_size,
-            noise_eps,
-            eos_token_id,
-            blocks_in_encoder,
-            compute_all_canvas_df_loss,
-            dllm_sample_key(corruption_seed, corruption_epoch, encoder_ids),
-        )
-    )
     return [
         {
             "input_ids": encoder_ids,
             "attention_mask": torch.ones(encoder_ids.numel(), dtype=torch.long),
-            "decoder_context_mask": decoder_context_mask,
-            "encoder_prompt_mask": encoder_prompt_mask,
-            "decoder_input_ids": canvas,
-            "labels": canvas_labels,
-            "loss_weight": loss_weight,
+            "answer_ids": answer_ids,
+            "answer_labels": answer_labels,
+            "blocks_in_encoder": int(blocks_in_encoder),
         }
     ]
 
@@ -539,36 +514,25 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
         *,
         canvas_length: int,
         max_canvases: int,
-        vocab_size: int,
         max_seq_len: int,
+        vocab_size: int | None = None,
         text_keys: str | list[str] = "messages",
-        noise_eps: float = 1e-3,
         pad_token_id: int = 0,
         eos_token_id: int = 1,
         canvas_start: int = 0,
-        compute_all_canvas_df_loss: bool = False,
-        corruption_seed: int = 0,
         processor: Any = None,
     ) -> None:
+        del vocab_size
         self._chat_template = chat_template
         self._tokenizer = tokenizer
         self._processor = processor
         self._canvas_length = canvas_length
         self._max_canvases = max_canvases
-        self._vocab_size = vocab_size
         self._max_seq_len = max_seq_len
         self._text_keys = text_keys
-        self._noise_eps = noise_eps
         self._pad_token_id = pad_token_id
         self._eos_token_id = eos_token_id
         self._canvas_start = canvas_start
-        self._compute_all_canvas_df_loss = compute_all_canvas_df_loss
-        self._corruption_seed = corruption_seed
-        self._shared_epoch = torch.zeros((), dtype=torch.int64).share_memory_()
-
-    def set_epoch(self, epoch: int) -> None:
-        """Advance the shared-memory corruption epoch (visible across persistent DataLoader workers)."""
-        self._shared_epoch.fill_(int(epoch))
 
     @classmethod
     def from_pretrained(
@@ -591,6 +555,9 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
         else:
             tokenizer = build_tokenizer(module_path)
         overrides.pop("chat_template", None)
+        overrides.pop("noise_eps", None)
+        overrides.pop("corruption_seed", None)
+        overrides.pop("compute_all_canvas_df_loss", None)
         chat_template = DiffusionGemmaChatTemplate(tokenizer)
 
         from transformers import PretrainedConfig
@@ -614,25 +581,21 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
             tokenizer,
             canvas_length=int(_pick("canvas_length", 256)),
             max_canvases=int(_pick("max_canvases", 8)),
-            vocab_size=int(_pick("vocab_size", 262144)),
             max_seq_len=int(overrides.pop("max_seq_len", 2048)),
             text_keys=overrides.pop("text_keys", "messages"),
-            noise_eps=float(overrides.pop("noise_eps", 1e-3)),
             pad_token_id=int(_pick("pad_token_id", 0)),
             eos_token_id=_first_eos(_pick("eos_token_id", 1)),
             canvas_start=int(_pick("canvas_start", 0)),
-            compute_all_canvas_df_loss=bool(_pick("compute_all_canvas_df_loss", False)),
-            corruption_seed=int(_pick("corruption_seed", 0)),
             processor=processor,
         )
 
     def preprocess_conversations(
         self, conversation_list: list[list[Any]], inference: bool = False, **kwargs: Any
     ) -> None:
+        del kwargs
         if inference:
             self._encode_for_inference(conversation_list)
             return
-        corruption_epoch = kwargs.get("mask_epoch", int(self._shared_epoch.item()))
         for index, sample in enumerate(conversation_list):
             messages = [
                 {"role": getattr(item, "role", "user"), "content": getattr(item, "value", "")}
@@ -648,15 +611,10 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
                 max_seq_len=self._max_seq_len,
                 canvas_length=self._canvas_length,
                 max_canvases=self._max_canvases,
-                vocab_size=self._vocab_size,
-                noise_eps=self._noise_eps,
                 pad_token_id=self._pad_token_id,
                 eos_token_id=self._eos_token_id,
                 text_keys=self._text_keys,
                 canvas_start=self._canvas_start,
-                compute_all_canvas_df_loss=self._compute_all_canvas_df_loss,
-                corruption_seed=self._corruption_seed,
-                corruption_epoch=corruption_epoch,
             )
             item = ConversationItem(type="text", value=processed, role="assistant")
             item.meta["_omni_token_len"] = int(processed["input_ids"].numel())
@@ -699,6 +657,5 @@ __all__ = [
     "DiffusionGemmaCollator",
     "DiffusionGemmaTextEncoderPreprocessor",
     "_build_diffusion_gemma_decoder_targets",
-    "dllm_sample_key",
     "process_diffusion_gemma_example",
 ]

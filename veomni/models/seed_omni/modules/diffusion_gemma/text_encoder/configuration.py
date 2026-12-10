@@ -45,6 +45,7 @@ class DiffusionGemmaTextEncoderConfig(OmniModuleConfig):
         encoder_ar_loss: bool = True,
         mask_prompt_ar_loss: bool = False,
         mask_other_tail_eos: bool = False,
+        noise_eps: float = 1e-3,
         corruption_seed: int = 0,
         freeze: bool = False,
         **kwargs: Any,
@@ -65,6 +66,7 @@ class DiffusionGemmaTextEncoderConfig(OmniModuleConfig):
         self.encoder_ar_loss = bool(encoder_ar_loss)
         self.mask_prompt_ar_loss = bool(mask_prompt_ar_loss)
         self.mask_other_tail_eos = bool(mask_other_tail_eos)
+        self.noise_eps = float(noise_eps)
         self.corruption_seed = int(corruption_seed)
         self.freeze = bool(freeze)
         super().__init__(

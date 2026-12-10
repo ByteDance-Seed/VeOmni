@@ -34,14 +34,14 @@ from typing import Any
 import torch
 
 from ......data.data_collator import add_flash_attention_kwargs_from_position_ids
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......utils.constants import IGNORE_INDEX
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ...text_encoder.modeling import TextEncoder
 from .configuration import LladaTextEncoderConfig
 from .loss_utils import count_supervised_samples, dllm_masked_cross_entropy, dllm_micro_batch_mean_loss
-from .processing import LladaTextEncoderPreprocessor
+from .processing import LladaTextEncoderPreprocessor, apply_dllm_masking
 
 
 #: Emitted when the masked span is fully decoded (or truncated by EOS).
@@ -64,10 +64,58 @@ class TrainingMixin(TrainingModuleMixin):
         self._text_item_spans: list[tuple[Any, int]] = []
         self._pending_aux: tuple[torch.Tensor | None, float] = (None, 0.0)
         self._micro_batch_num_samples: int = 1
+        self._generator: torch.Generator | None = None
+
+    def _sampling_generator(self) -> torch.Generator:
+        if self._generator is None:
+            self._generator = torch.Generator(device="cpu")
+            dp_rank = get_parallel_state().dp_rank if is_parallel_state_initialized() else 0
+            self._generator.manual_seed(int(getattr(self.config, "mask_seed", 0)) + dp_rank)
+        return self._generator
+
+    def rng_state_dict(self) -> dict[str, torch.Tensor]:
+        """Sampling RNG state to checkpoint per rank; see :meth:`OmniModuleRuntime.extra_state`."""
+        return {"generator": self._sampling_generator().get_state()}
+
+    def load_rng_state_dict(self, state: dict[str, torch.Tensor]) -> None:
+        self._sampling_generator().set_state(state["generator"])
+
+    def _mask_sample_text_items(self, sample_text_items: list[Any]) -> None:
+        """Apply one per-sample dLLM mask draw across all unmasked text items in ``sample_text_items``."""
+        if all("loss_weight" in item.value for item in sample_text_items):
+            return
+        ids_list = [
+            item.value["input_ids"].to(device="cpu", dtype=torch.long).reshape(-1) for item in sample_text_items
+        ]
+        labels_list = [
+            item.value["labels"].to(device="cpu", dtype=torch.long).reshape(-1) for item in sample_text_items
+        ]
+        lengths = [int(t.numel()) for t in ids_list]
+        all_ids = torch.cat(ids_list, dim=0)
+        all_labels = torch.cat(labels_list, dim=0)
+        answer_mask = (all_labels != IGNORE_INDEX).long()
+        masked_ids, masked_labels, loss_weight = apply_dllm_masking(
+            all_ids,
+            all_labels,
+            mask_token_id=int(self.config.mask_token_id),
+            mask_eps=float(getattr(self.config, "mask_eps", 1e-3)),
+            generator=self._sampling_generator(),
+        )
+        offset = 0
+        for item, n in zip(sample_text_items, lengths, strict=True):
+            end = offset + n
+            item.value = {
+                **item.value,
+                "input_ids": masked_ids[offset:end].clone(),
+                "labels": masked_labels[offset:end].clone(),
+                "loss_weight": loss_weight[offset:end].clone(),
+                "answer_mask": answer_mask[offset:end].clone(),
+            }
+            offset = end
 
     @pre_forward("encode")
     def encode_pre(self, conversation_list: list[Any] = None, **kwargs: Any) -> dict[str, Any]:
-        """Gather all ``type == "text"`` items' ``input_ids`` into one batched embed call."""
+        """Mask uncorrupted text items with module RNG and gather ``input_ids`` into one batched embed call."""
         state = get_parallel_state()
         if state.sp_enabled:
             raise NotImplementedError(
@@ -83,7 +131,6 @@ class TrainingMixin(TrainingModuleMixin):
             return {"input_ids": ids} if ids is not None else {}
 
         device = self.embed_tokens.weight.device
-        self._micro_batch_num_samples = self._count_conversation_samples(conversation_list)
 
         input_ids: list[torch.Tensor] = []
         attention_mask: list[torch.Tensor] = []
@@ -105,6 +152,7 @@ class TrainingMixin(TrainingModuleMixin):
                     "LladaTextEncoder: no processed text item in this sample. The module's preprocessor "
                     "must run before the forward; check that `data_type: seedomni` and `processing.py` are wired."
                 )
+            self._mask_sample_text_items(sample_text_items)
             sample_len = 0
             for item in sample_text_items:
                 r = item.value
@@ -117,6 +165,8 @@ class TrainingMixin(TrainingModuleMixin):
                 item_spans.append((item, n))
                 sample_len += n
             position_ids.append(torch.arange(sample_len, device=device, dtype=torch.long))
+
+        self._micro_batch_num_samples = self._count_conversation_samples(conversation_list)
 
         packed: dict[str, Any] = {
             "attention_mask": torch.cat(attention_mask).unsqueeze(0),

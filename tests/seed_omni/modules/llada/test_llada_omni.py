@@ -311,6 +311,7 @@ def test_cache_is_empty_uses_seq_length_and_packed_mask():
 
 
 def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch():
+    from veomni.models.seed_omni.modules.llada.text_encoder.configuration import LladaTextEncoderConfig
     from veomni.models.seed_omni.modules.llada.text_encoder.processing import (
         LladaMoeTemplate,
         LladaTemplate,
@@ -364,20 +365,45 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
     # img2 (len 10) did not fit in remaining budget and was dropped whole rather than split.
     assert img2 not in interleaved[0]
 
-    # Shared-memory epoch advances corruption draws across epochs.
-    sample_a = [
-        [
-            ConversationItem(type="text", value="question prompt", role="user", meta={}),
-            ConversationItem(type="text", value=" ".join(f"w{i}" for i in range(20)), role="assistant", meta={}),
+    # Modeling owns the stochastic masking RNG (checkpointed via rng_state_dict / load_rng_state_dict).
+    def _make_clean_sample() -> list[list[ConversationItem]]:
+        conv = [
+            [
+                ConversationItem(type="text", value="question prompt", role="user", meta={}),
+                ConversationItem(type="text", value=" ".join(f"w{i}" for i in range(20)), role="assistant", meta={}),
+            ]
         ]
-    ]
-    sample_b = [[ConversationItem(type=it.type, value=it.value, role=it.role, meta={}) for it in sample_a[0]]]
-    preproc_e = LladaTextEncoderPreprocessor(LladaTemplate(tok), mask_token_id=999, max_seq_len=128)
-    preproc_e.set_epoch(0)
-    preproc_e.preprocess_conversations(sample_a, inference=False)
-    preproc_e.set_epoch(1)
-    preproc_e.preprocess_conversations(sample_b, inference=False)
-    assert not torch.equal(sample_a[0][0].value["input_ids"], sample_b[0][0].value["input_ids"])
+        preproc_e = LladaTextEncoderPreprocessor(LladaTemplate(tok), max_seq_len=128)
+        preproc_e.preprocess_conversations(conv, inference=False)
+        assert "loss_weight" not in conv[0][0].value
+        return conv
+
+    te = LladaTextEncoder(
+        LladaTextEncoderConfig(
+            vocab_size=1024, hidden_size=16, mask_token_id=999, mask_seed=7, tie_word_embeddings=False
+        )
+    )
+    torch.manual_seed(1234)
+    global_before = torch.get_rng_state()
+    conv_a = _make_clean_sample()
+    conv_b = _make_clean_sample()
+    te.encode_pre(conversation_list=conv_a)
+    rng_snapshot = te.rng_state_dict()
+    te.encode_pre(conversation_list=conv_b)
+    assert torch.equal(torch.get_rng_state(), global_before)
+    assert not torch.equal(conv_a[0][0].value["input_ids"], conv_b[0][0].value["input_ids"])
+
+    # Restoring rng_state_dict reproduces the exact next mask draw on resume.
+    te_resumed = LladaTextEncoder(
+        LladaTextEncoderConfig(
+            vocab_size=1024, hidden_size=16, mask_token_id=999, mask_seed=0, tie_word_embeddings=False
+        )
+    )
+    te_resumed.load_rng_state_dict(rng_snapshot)
+    conv_b_resumed = _make_clean_sample()
+    te_resumed.encode_pre(conversation_list=conv_b_resumed)
+    assert torch.equal(conv_b[0][0].value["input_ids"], conv_b_resumed[0][0].value["input_ids"])
+    assert torch.equal(conv_b[0][0].value["loss_weight"], conv_b_resumed[0][0].value["loss_weight"])
 
 
 def test_llada_hf_layout_olmo_routing_and_raw_configs(tmp_path: Path):

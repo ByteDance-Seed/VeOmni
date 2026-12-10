@@ -30,9 +30,13 @@ class LladaTextEncoderConfig(TextEncoderConfig):
     def __init__(
         self,
         mask_token_id: int = 126336,
+        mask_eps: float = 1e-3,
+        mask_seed: int = 0,
         **kwargs,
     ):
         self.mask_token_id = int(mask_token_id)
+        self.mask_eps = float(mask_eps)
+        self.mask_seed = int(mask_seed)
         super().__init__(**kwargs)
 
 

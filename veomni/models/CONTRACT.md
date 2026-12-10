@@ -51,7 +51,7 @@ Attach model checkpoint and LoRA hooks on `VeOmniPreTrainedModel` subclasses:
 - Comments in those modules, the dLLM kernels, and their tests say "constraint N" using the **source-numbered** list from the original DiffusionGemma work (24–46), not the VeOmni-wide numbers in these contract files. The load-bearing rules:
   - Self-conditioning Bernoulli: one draw per canvas via PyTorch's RNG, saved and restored by `GlobalStateCallback` (source 24); the last canvas is EOS-filled, not PAD (source 25).
   - `compute_all_canvas_df_loss` averages inside one example; decoder-pass count must match across ranks; `flat_seq` is the only mode that lowers attention materialisation (source 26).
-  - Corruption noise in offline preprocessing derives from `(seed, epoch, sample)` via `DllmCorruptionEpoch`, never `partial` keywords (source 27).
+  - Corruption noise and self-conditioning draws run inside the dLLM text-encoder modules using a module-owned CPU `torch.Generator` seeded per DP rank, checkpointed and restored through `OmniModuleRuntime`'s `rng_state_dict` / `load_rng_state_dict` hooks (matching `Cosmos3FlowConnector`).
   - `attn_ffpa` / `attn_dg_prefix` refuse rather than downgrade; FlashAttention is detected after both name rewrites (source 28).
   - `flex_attention` needs uncompiled BlockMasks, a raised Dynamo budget, and contiguous q/k/v; at the 26B recipe it is slower than sdpa, which stays the default (source 30–31). See `docs/seed_omni/models/diffusion_gemma.md`.
   - Packed encoder rows need `wide_varlen_attention`; `dyn_bsz` is refused without `canvas_batching: flat_seq_pack`; a sample costs `L + K*C`; images cannot pack; bf16 packed-vs-apart equivalence is not assertable (source 32–38).

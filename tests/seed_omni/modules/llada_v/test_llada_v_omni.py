@@ -250,9 +250,7 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
     # Preprocessors stay strictly modality-isolated and order-independent
     img_proc = SiglipImageProcessor(size={"height": 8, "width": 8}, image_mean=[0.5] * 3, image_std=[0.5] * 3)
     vis_prep = LladaVVisionPreprocessor(img_proc, image_seq_len=6)
-    txt_prep = LladaTextEncoderPreprocessor(
-        LladaTemplate(_tiny_tokenizer()), mask_token_id=31, max_seq_len=128, mask_seed=7
-    )
+    txt_prep = LladaTextEncoderPreprocessor(LladaTemplate(_tiny_tokenizer()), mask_token_id=31, max_seq_len=128)
     conv_prep = [
         [
             ConversationItem(type="image", value=Image.new("RGB", (8, 8)), role="user", meta={}),

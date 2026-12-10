@@ -454,7 +454,6 @@ def test_diffusion_gemma_config_update_freeze_router_sp_pad_ar_mask_vision_dummy
     )
     from veomni.models.seed_omni.modules.diffusion_gemma.vision.configuration import DiffusionGemmaVisionConfig
     from veomni.models.seed_omni.modules.diffusion_gemma.vision.modeling import DiffusionGemmaVision
-    from veomni.models.seed_omni.processing_omni import OmniProcessor
 
     # 1. Config update propagates forwarded launcher overrides into backbone_config + freeze_router
     text_cfg = DiffusionGemmaTextConfig(
@@ -563,15 +562,61 @@ def test_diffusion_gemma_config_update_freeze_router_sp_pad_ar_mask_vision_dummy
         (loss_df + loss_ar).backward()
     assert h.grad is not None and w.grad is not None and len(packed_tensors) > 0
 
-    # 6. OmniProcessor.set_epoch propagates shared-memory epoch to DiffusionGemmaTextEncoderPreprocessor
+    # 6. DiffusionGemmaTextEncoder owns corruption RNG via rng_state_dict / load_rng_state_dict
+    from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.configuration import (
+        DiffusionGemmaTextEncoderConfig,
+    )
+
+    class _FakeTemplate:
+        def encode_messages(self, messages, max_seq_len: int):
+            answer = [11] * 12
+            return {
+                "input_ids": ([7] * 4 + answer)[:max_seq_len],
+                "labels": ([-100] * 4 + answer)[:max_seq_len],
+            }
+
     preproc_dg = DiffusionGemmaTextEncoderPreprocessor(
-        chat_template=SimpleNamespace(tokenizer=None),
+        chat_template=_FakeTemplate(),
         tokenizer=None,
         canvas_length=4,
-        max_canvases=2,
-        vocab_size=64,
+        max_canvases=4,
         max_seq_len=32,
     )
-    omni_proc = OmniProcessor({"diffusion_gemma_text_encoder": preproc_dg})
-    omni_proc.set_epoch(7)
-    assert int(preproc_dg._shared_epoch.item()) == 7
+
+    def _make_dg_conv():
+        conv = [[ConversationItem(type="text", value="hi", role="assistant", meta={})]]
+        preproc_dg.preprocess_conversations(conv, inference=False)
+        assert "decoder_input_ids" not in conv[0][0].value and "answer_ids" in conv[0][0].value
+        return conv
+
+    te_dg = DiffusionGemmaTextEncoder(
+        DiffusionGemmaTextEncoderConfig(
+            vocab_size=64,
+            hidden_size=16,
+            canvas_length=4,
+            max_canvases=4,
+            compute_all_canvas_df_loss=True,
+            corruption_seed=42,
+        )
+    )
+    torch.manual_seed(1234)
+    global_before = torch.get_rng_state()
+    out_a = te_dg.encode_pre(conversation_list=_make_dg_conv())
+    rng_snap = te_dg.rng_state_dict()
+    out_b = te_dg.encode_pre(conversation_list=_make_dg_conv())
+    assert torch.equal(torch.get_rng_state(), global_before)
+    assert not torch.equal(out_a["decoder_input_ids"], out_b["decoder_input_ids"])
+
+    te_dg_resumed = DiffusionGemmaTextEncoder(
+        DiffusionGemmaTextEncoderConfig(
+            vocab_size=64,
+            hidden_size=16,
+            canvas_length=4,
+            max_canvases=4,
+            compute_all_canvas_df_loss=True,
+            corruption_seed=0,
+        )
+    )
+    te_dg_resumed.load_rng_state_dict(rng_snap)
+    out_b_resumed = te_dg_resumed.encode_pre(conversation_list=_make_dg_conv())
+    assert torch.equal(out_b["decoder_input_ids"], out_b_resumed["decoder_input_ids"])

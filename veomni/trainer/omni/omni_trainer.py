@@ -302,7 +302,6 @@ class OmniTrainer:
         dummy_dtype = torch.float32 if args.model.accelerator.fsdp_config.mixed_precision.enable else torch.bfloat16
         module_configs = {name: rt.model_config for name, rt in self.model.module_runtimes.items()}
         processor.bind_dummy_inputs(module_configs, dtype=dummy_dtype)
-        self._omni_processor = processor
         logger.info_rank0(f"SeedOmni data_transform with {len(processor)} worker-side CPU preprocessor(s).")
         self.data_transform = build_data_transform(
             args.data.data_type,
@@ -656,8 +655,6 @@ class OmniTrainer:
         for epoch in range(self.start_epoch, args.train.num_train_epochs):
             if hasattr(self.train_dataloader, "set_epoch"):
                 self.train_dataloader.set_epoch(epoch)
-            if getattr(self, "_omni_processor", None) is not None:
-                self._omni_processor.set_epoch(epoch)
             self.state.epoch = epoch
 
             self.on_epoch_begin()

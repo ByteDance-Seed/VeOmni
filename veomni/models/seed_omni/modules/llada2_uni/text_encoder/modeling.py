@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.utils.constants import IGNORE_INDEX
 from veomni.utils.tensor_utils import naflatten
 
@@ -65,7 +66,22 @@ class LladaUniTextEncoder(TextEncoder):
         self._eos_token_id: int | None = None
         self._chat_markers = LladaUniChatMarkers()
         self._micro_batch_num_samples: int = 1
+        self._generator: torch.Generator | None = None
         self._reset_diffusion_state()
+
+    def _sampling_generator(self) -> torch.Generator:
+        if self._generator is None:
+            self._generator = torch.Generator(device="cpu")
+            dp_rank = get_parallel_state().dp_rank if is_parallel_state_initialized() else 0
+            self._generator.manual_seed(int(getattr(self.config, "mask_seed", 0)) + dp_rank)
+        return self._generator
+
+    def rng_state_dict(self) -> dict[str, torch.Tensor]:
+        """Sampling RNG state to checkpoint per rank; see :meth:`OmniModuleRuntime.extra_state`."""
+        return {"generator": self._sampling_generator().get_state()}
+
+    def load_rng_state_dict(self, state: dict[str, torch.Tensor]) -> None:
+        self._sampling_generator().set_state(state["generator"])
 
     @property
     def tokenizer(self) -> Any:
@@ -108,6 +124,7 @@ class LladaUniTextEncoder(TextEncoder):
                     config=self.config,
                     markers=self._chat_markers,
                     device=self.device,
+                    generator=self._sampling_generator(),
                 )
             input_ids.extend(part.value for part in sample if part.type == "text" and not part.is_dummy)
         flat_ids, self._encode_batch_shape = naflatten(input_ids)
