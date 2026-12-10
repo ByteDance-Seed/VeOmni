@@ -95,11 +95,11 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "Optimizer-managed state offload. 'none' disables it (training state may still be "
-                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the moment states "
+                "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the optimizer states "
                 "in host buffers, lowering peak device memory (supported for type='adamw' and "
-                "type='muon': AdamW swaps its two moments in batches, and Muon streams its single "
-                "momentum buffer one parameter at a time while its AdamW leaf swaps in batches). "
-                "This cannot be combined with selective ExtraParallel CPU offload."
+                "type='muon': both optimizers stream their state in budget-sized batches; under "
+                "type='muon' the Muon leaves stream their momentum and the AdamW leaf its moments). "
+                "It cannot be combined with selective ExtraParallel CPU offload."
             )
         },
     )
@@ -165,10 +165,11 @@ class OptimizerConfig:
         metadata={
             "help": (
                 "With model.optimizer.state_offload='cpu', the fraction of currently free device memory "
-                "used to size one streamed batch of SwapAdamW optimizer states (for type='adamw', and for "
-                "the AdamW sibling leaf under type='muon'). It is recomputed every step; an AdamW parameter "
-                "whose states exceed it cannot be swapped in and step() raises. Muon's own momentum "
-                "streaming is not capped by this setting."
+                "used to size one streamed batch of optimizer states (both leaves under type='muon'). "
+                "It is recomputed every batch. A single parameter whose state exceeds the budget cannot "
+                "be swapped in and step() raises: raise this value if the free memory is there. If a step "
+                "runs out of memory for another reason, lower it: the fraction is the headroom for the "
+                "step's own temporaries."
             )
         },
     )
@@ -316,9 +317,8 @@ class OptimizerConfig:
                 # YAML resolves an exponent literal without a decimal point
                 # (``8e-1``) to a string, so coerce before the range check (same
                 # reason as ``_collect_muon_kwargs`` does for ``muon_lr``).
-                # ``muon`` reads the fraction for its AdamW leaf (embeddings,
-                # lm_head, norms); its own momentum streams one parameter at a
-                # time and needs no budget.
+                # Under ``muon`` both leaves read it: the AdamW sibling
+                # (embeddings, lm_head, norms) and Muon's own budgeted batches.
                 self.state_offload_device_memory_fraction = float(self.state_offload_device_memory_fraction)
                 if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
                     raise ValueError(
@@ -682,15 +682,21 @@ class MixedPrecisionConfig:
         _check_dtype(self.output_dtype)
 
 
+DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES = 64 * 1024**2
+
+
 def validate_low_precision_reduce_scatter_comm(
     enabled: bool,
     mixed_precision: MixedPrecisionConfig,
     *,
     fsdp_mode: str = "fsdp2",
+    hccl_min_input_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
 ) -> bool:
     """Validate the opt-in flag and precision settings; return whether a custom path is needed."""
     if not isinstance(enabled, bool):
         raise ValueError("low_precision_reduce_scatter_comm must be a boolean (true or false).")
+    if type(hccl_min_input_bytes) is not int or hccl_min_input_bytes < 0:
+        raise ValueError("low_precision_reduce_scatter_min_bytes must be a non-negative integer.")
     if not enabled:
         return False
     if (
@@ -750,7 +756,7 @@ class FSDPConfig:
         metadata={
             "help": (
                 "Data parallel mode. 'eager' skips every wrapper for the single-process "
-                "inference path an omni module takes via ModuleRuntime._init_eager_inference."
+                "inference path an omni module takes via OmniModuleRuntime._init_eager_inference."
             )
         },
     )
@@ -823,13 +829,17 @@ class FSDPConfig:
             "help": (
                 "Use mixed_precision.param_dtype for node-local FSDP2 ReduceScatter communication, while "
                 "keeping FP32 reduction buffers and accumulation. Disabled by default. Equal parameter and "
-                "reduction dtypes retain native communication. The custom path requires enabled mixed precision, "
-                "bfloat16 or float16 parameters, and float32 reduction. "
-                "Cross-node or unknown-placement shard groups fall back to native communication; "
-                "HSDP replica-linked groups make a consistent choice. FP32 modules excluded from mixed "
-                "precision keep native communication."
+                "reduction dtypes retain native communication. The custom path requires enabled mixed precision "
+                "and float32 reduction. CUDA/NCCL supports bfloat16 or float16 parameters and HSDP "
+                "replica-linked groups. Ascend/HCCL supports bfloat16 parameters with no HSDP replicas. "
+                "Cross-node or unknown-placement shard groups fall back to native communication. "
+                "FP32 modules excluded from mixed precision keep native communication."
             )
         },
+    )
+    low_precision_reduce_scatter_min_bytes: int = field(
+        default=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+        metadata={"help": "Minimum per-rank FP32 input size in bytes for BF16 ReduceScatter transport on Ascend."},
     )
     max_load_broadcast_size: float = field(
         default=20.0,
@@ -875,7 +885,10 @@ class FSDPConfig:
             raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
-            self.low_precision_reduce_scatter_comm, self.mixed_precision, fsdp_mode=self.fsdp_mode
+            self.low_precision_reduce_scatter_comm,
+            self.mixed_precision,
+            fsdp_mode=self.fsdp_mode,
+            hccl_min_input_bytes=self.low_precision_reduce_scatter_min_bytes,
         )
 
 
@@ -1015,10 +1028,10 @@ class AcceleratorConfig:
             "`conversation_list`. Global to the run: per-module overrides are ignored."
         },
     )
-    init_device: Literal["cuda", "meta", "npu", "mlu"] = field(
+    init_device: Literal["cuda", "meta", "npu", "mlu", "xpu"] = field(
         default="meta",
         metadata={
-            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU."
+            "help": "Device to initialize model weights. 1. `cuda`: Init parameters on GPU. 2. `meta`: Init parameters on meta (required for FSDP2). 3. `npu`: Init parameters on Ascend NPU. 4. `mlu`: Init parameters on Cambricon MLU. 5. `xpu`: Init parameters on Intel GPU."
         },
     )
     fsdp_config: FSDPConfig = field(default_factory=FSDPConfig)
@@ -1793,12 +1806,12 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang"] = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
-            "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', or "
-            "'tilelang'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer)."
+            "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
@@ -1809,13 +1822,15 @@ class OpsImplementationConfig:
             "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'cann' enables the "
-            "Ascend CANN fused pre/post path with a PyTorch final-head collapse (requires NPU BF16 "
-            "and cann_ops_transformer); 'eager' uses PyTorch."
+            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
+            "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
+            "'cann' enables the Ascend CANN fused pre/post path "
+            "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
+            "uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(

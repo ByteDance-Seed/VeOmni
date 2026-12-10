@@ -81,8 +81,11 @@ def test_image_packing_matches_serial_outputs_gradients_and_adamw(checkpointing)
     if checkpointing:
         packed_model.gradient_checkpointing_enable({"use_reentrant": False})
     block_calls = []
+    # Since transformers 5.23 moved GradientCheckpointingLayer's checkpoint
+    # from __call__ into forward, hook a child module inside each block so the
+    # backward recomputation pass is observed.
     handles = [
-        block.register_forward_pre_hook(lambda module, args: block_calls.append(module))
+        block.adaln_proj.register_forward_pre_hook(lambda module, args: block_calls.append(module))
         for block in packed_model.dit.blocks
     ]
     serial_outputs = [serial_model(**sample) for sample in serial_samples]

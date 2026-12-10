@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +22,8 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-from scripts.ci.accelerator.launch_plan import LaunchSpec
+from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_capabilities
+from tests.ops.tol import GDN_NPU_ATOL, GDN_NPU_RTOL
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
@@ -311,6 +314,62 @@ def test_qwen4_fla_npu_expanded_ratio_preserves_outputs_and_gradients(ratio, pac
         torch.testing.assert_close(actual.grad, expected.grad, atol=0, rtol=0)
     assert candidate.veomni_chunk_gated_delta_rule.query.grad.abs().sum() > 0
     assert candidate.veomni_chunk_gated_delta_rule.key.grad.abs().sum() > 0
+
+
+@pytest.mark.launch_plan(
+    provider=lambda context: LaunchSpec(device="accelerator" if context.capabilities.backend == "npu" else "cpu")
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_qwen4_native_fla_npu_expands_unsupported_ratio(packed):
+    from tests.models.compare import eager_ops_config
+
+    caps = runner_capabilities()
+    if caps.backend != "npu" or not caps.devices:
+        if os.environ.get("VEOMNI_REQUIRE_NPU_TESTS") == "1":
+            pytest.fail("Qwen4-Exp fla_npu dispatch requires an Ascend NPU")
+        pytest.skip("requires an Ascend NPU")
+    if os.environ.get("VEOMNI_REQUIRE_NPU_TESTS") == "1":
+        import fla_npu  # noqa: F401
+    else:
+        pytest.importorskip("fla_npu")
+
+    torch.manual_seed(0)
+    config = _make_config("qwen4_exp", value_heads=10)
+    config.linear_num_key_heads = 2
+    config.linear_key_head_dim = config.linear_value_head_dim = 128
+    ops = eager_ops_config()
+    ops.chunk_gated_delta_rule_implementation = "fla_npu"
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
+    candidate = Qwen4ExpTextGatedDeltaNet(config, layer_idx=0).to("npu", dtype=torch.bfloat16)
+    reference = deepcopy(candidate)
+    native_op = candidate.veomni_chunk_gated_delta_rule
+
+    class ExpandedReference:
+        # Select the grouped modeling branch, then expand Q/K independently
+        # before invoking the same real kernel as the candidate.
+        impl = "flash_qla"
+
+        def __call__(self, query, key, *args, **kwargs):
+            assert query.shape[2] == key.shape[2] == 2
+            expanded = [tensor.unsqueeze(3).expand(-1, -1, -1, 5, -1).flatten(2, 3) for tensor in (query, key)]
+            return native_op(*expanded, *args, **kwargs)
+
+    reference.veomni_chunk_gated_delta_rule = ExpandedReference()
+    boundaries = torch.tensor([0, 128, 224], dtype=torch.int32, device="npu") if packed else None
+    x = torch.randn(1, 224, config.hidden_size, dtype=torch.bfloat16, device="npu")
+    x_candidate, x_reference = (x.clone().requires_grad_() for _ in range(2))
+    actual = candidate(x_candidate, cu_seq_lens_q=boundaries)
+    expected = reference(x_reference, cu_seq_lens_q=boundaries)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    grad = torch.randn_like(actual)
+    actual.backward(grad)
+    expected.backward(grad)
+    torch.testing.assert_close(x_candidate.grad, x_reference.grad, atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
+    for param, ref_param in zip(candidate.parameters(), reference.parameters(), strict=True):
+        assert param.grad is not None and ref_param.grad is not None
+        torch.testing.assert_close(param.grad, ref_param.grad, atol=GDN_NPU_ATOL, rtol=GDN_NPU_RTOL)
+    for grad in candidate.in_proj_qkv.weight.grad[: 2 * candidate.key_dim].split(candidate.key_dim):
+        assert torch.count_nonzero(grad) > 0
 
 
 def test_gdn_precomputed_states_always_expand_qk_heads(

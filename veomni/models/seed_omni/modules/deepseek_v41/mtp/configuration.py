@@ -30,11 +30,14 @@ class DeepseekV41MtpConfig(DeepseekV41LlmConfig):
 
     model_type = "deepseek_v41_mtp"
 
-    def __init__(self, freeze: bool = False, **kwargs) -> None:
+    def __init__(self, freeze: bool = False, detach_backbone: bool = True, **kwargs) -> None:
         self.freeze = freeze
+        self.detach_backbone = detach_backbone
         super().__init__(**kwargs)
         if not isinstance(self.freeze, bool):
             raise ValueError(f"freeze must be a bool, got {self.freeze!r}")
+        if not isinstance(self.detach_backbone, bool):
+            raise ValueError(f"detach_backbone must be a bool, got {self.detach_backbone!r}")
 
 
 __all__ = ["DeepseekV41MtpConfig"]

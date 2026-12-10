@@ -163,11 +163,14 @@ def test_fp32_wgrad_keeps_bf16_forward_and_input_gradient(fake_npu):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_fp32_wgrad_flag_allows_a_frozen_expert_weight(fake_npu):
+@pytest.mark.parametrize("rematerialize", [False, True])
+def test_fp32_wgrad_flag_allows_a_frozen_expert_weight(fake_npu, rematerialize):
     x, master, dy = _cpu_inputs()
     counts = [6, 7]
     inp = x.requires_grad_()
-    GmmFunction.apply(inp, master, counts, True).backward(dy)
+    output = GmmFunction.apply(inp, master, counts, True, rematerialize)
+    assert output.grad_fn.saved_tensors[0] is None
+    output.backward(dy)
     expected = _grouped([dy], [master.bfloat16().transpose(1, 2)], group_list=counts, group_type=0)[0]
     torch.testing.assert_close(inp.grad, expected, atol=0, rtol=0)
     assert master.grad is None
@@ -205,7 +208,7 @@ def test_fp32_weight_rematerialization_falls_back_if_hook_query_fails(fake_npu, 
     monkeypatch.setattr(torch._C._autograd, "_top_saved_tensors_default_hooks", fail)
     x, master, dy = _cpu_inputs()
     param = master.requires_grad_(True)
-    output = GmmFunction.apply(x, param, [6, 7], True, True)
+    output = GmmFunction.apply(x.requires_grad_(), param, [6, 7], True, True)
     assert output.grad_fn.saved_tensors[1].dtype == torch.bfloat16
     output.backward(dy)
     assert torch.equal(param.grad, _reference(x, dy, [6, 7]))
