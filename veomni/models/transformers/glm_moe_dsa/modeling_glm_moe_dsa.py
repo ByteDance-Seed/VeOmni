@@ -440,10 +440,12 @@ class GlmMoeDsaAttention(nn.Module):
                 .unsqueeze(1)
             )
             if attention_mask is None:
-                key_positions = torch.arange(key_states.shape[2], device=hidden_states.device)
-                index_mask = index_mask | (key_positions[None, None, None, :] > position_ids[:, None, :, None])
-                attention_mask = hidden_states.new_zeros((batch_size, 1, seq_length, key_states.shape[2]))
-            attention_mask = attention_mask.masked_fill(index_mask, torch.finfo(hidden_states.dtype).min)
+                key_positions = torch.arange(kv_length, device=hidden_states.device)
+                attention_mask = key_positions[None, None, None, :] <= position_ids[:, None, :, None]
+            if attention_mask.dtype == torch.bool:
+                attention_mask = attention_mask & ~index_mask
+            else:
+                attention_mask = attention_mask.masked_fill(index_mask, float("-inf"))
             attn_output, attn_weights = self.veomni_attn(
                 self,
                 query_states,

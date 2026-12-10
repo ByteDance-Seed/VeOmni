@@ -105,6 +105,84 @@ def test_glm_moe_dsa_eager_matches_hf():
     assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
 
 
+@pytest.fixture(params=("sdpa", "veomni_sdpa"))
+def sdpa_mask_models(request, monkeypatch, index_topk):
+    # Keep the HF and VeOmni SDPA names distinct while constructing the VeOmni model directly.
+    monkeypatch.setenv("MODELING_BACKEND", "hf")
+    torch.manual_seed(0)
+
+    def build(implementation):
+        config = _tiny_config()
+        config.index_topk = index_topk
+        # Changing unrelated tokens can change MoE expert batch sizes and linear rounding.
+        config.mlp_layer_types = ["dense"] * config.num_hidden_layers
+        ops = eager_ops_config()
+        ops.attn_implementation = implementation
+        model = _build_ours(config, ops).eval()
+        assert model.config._attn_implementation == implementation
+        assert model.model.layers[0].self_attn.veomni_attn.impl == implementation
+        return model
+
+    eager = build("eager")
+    sdpa = build(request.param)
+    sdpa.load_state_dict(eager.state_dict())
+    return eager, sdpa
+
+
+def _logits_and_first_layer_topk(model, input_ids, **kwargs):
+    captured = []
+    indexer = model.model.layers[0].self_attn.indexer
+    with indexer.register_forward_hook(lambda _module, _args, output: captured.append(output)):
+        logits = model(input_ids=input_ids, **kwargs).logits
+    (indices,) = captured
+    return logits, indices
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_padding_and_causality(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[0, 5, 6, 7, 8, 0]])
+    attention_mask = torch.tensor([[0, 1, 1, 1, 1, 0]])
+    kwargs = {"attention_mask": attention_mask, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_padding = torch.tensor([[9, 5, 6, 7, 8, 10]])
+    padding_logits = sdpa(input_ids=changed_padding, **kwargs).logits
+    torch.testing.assert_close(padding_logits[:, 1:5], logits[:, 1:5], rtol=0.0, atol=0.0)
+
+    changed_future = torch.tensor([[0, 5, 6, 11, 12, 0]])
+    future_logits = sdpa(input_ids=changed_future, **kwargs).logits
+    torch.testing.assert_close(future_logits[:, 1:3], logits[:, 1:3], rtol=0.0, atol=0.0)
+
+    expected_counts = torch.tensor([[0, 1, 2, 3, 4, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_packed_document_isolation(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[5, 6, 7, 8]])
+    position_ids = torch.tensor([[0, 1, 0, 1]])
+    kwargs = {"position_ids": position_ids, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_first_document = torch.tensor([[9, 10, 7, 8]])
+    first_changed_logits = sdpa(input_ids=changed_first_document, **kwargs).logits
+    torch.testing.assert_close(first_changed_logits[:, 2:], logits[:, 2:], rtol=0.0, atol=0.0)
+
+    changed_second_document = torch.tensor([[5, 6, 11, 12]])
+    second_changed_logits = sdpa(input_ids=changed_second_document, **kwargs).logits
+    torch.testing.assert_close(second_changed_logits[:, :2], logits[:, :2], rtol=0.0, atol=0.0)
+
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), torch.tensor([[1, 2, 1, 2]]))
+
+
 def test_glm_moe_dsa_base_model_eager_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config("GlmMoeDsaModel")
