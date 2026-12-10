@@ -41,7 +41,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import (
     assert_eager_matches_hf,
     eager_ops_config,
-    ops_config_scope,
     qwen_image_inputs,
 )
 from tests.models.tiny_configs import tiny_qwen2_5_omni_thinker_config as _tiny_thinker_config
@@ -51,12 +50,12 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _build_ours(config: Qwen2_5OmniThinkerConfig, ops: SimpleNamespace | None = None):
-    from veomni.models.transformers.qwen2_5_omni.generated.patched_modeling_qwen2_5_omni_gpu import (
+    from veomni.models.transformers.qwen2_5_omni.modeling_qwen2_5_omni import (
         Qwen2_5OmniThinkerForConditionalGeneration,
     )
 
-    with ops_config_scope(ops if ops is not None else eager_ops_config()):
-        return Qwen2_5OmniThinkerForConditionalGeneration(config)
+    config._set_ops_implementation(ops if ops is not None else eager_ops_config())
+    return Qwen2_5OmniThinkerForConditionalGeneration(config)
 
 
 def _mask_kwargs(input_ids: torch.Tensor) -> dict:
@@ -132,6 +131,93 @@ def test_qwen2_5_omni_eager_matches_hf_image_and_text():
         ours_fwd_kwargs=ours_masks,
         logits_equal=True,
     )
+
+
+def test_qwen2_5_omni_vision_and_audio_attention_veomni_sdpa_matches_hf(available_nvidia_ops, monkeypatch):
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
+        Qwen2_5OmniAudioAttention as HFQwen2_5OmniAudioAttention,
+    )
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
+        Qwen2_5OmniVisionAttention as HFQwen2_5OmniVisionAttention,
+    )
+
+    from veomni.models.transformers.qwen2_5_omni.modeling_qwen2_5_omni import (
+        Qwen2_5OmniAudioAttention,
+        Qwen2_5OmniVisionAttention,
+    )
+
+    torch.manual_seed(0)
+    thinker_config = _tiny_thinker_config()
+    cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32)
+
+    vision_cfg_hf = thinker_config.vision_config
+    vision_cfg_hf._attn_implementation = "sdpa"
+    hf_vision_attn = HFQwen2_5OmniVisionAttention(vision_cfg_hf).eval()
+
+    vision_cfg_ours = _tiny_thinker_config().vision_config
+    ops = eager_ops_config()
+    ops.attn_implementation = "veomni_sdpa"
+    vision_cfg_ours._set_ops_implementation(ops)
+    ours_vision_attn = Qwen2_5OmniVisionAttention(vision_cfg_ours).eval()
+    ours_vision_attn.load_state_dict(hf_vision_attn.state_dict())
+
+    vision_hidden = torch.randn(7, vision_cfg_hf.hidden_size)
+    # transformers 5.23.0 switched the vision tower to the standard (cos, sin)
+    # rotary pair, already duplicated to the full head dim.
+    head_dim = vision_cfg_hf.hidden_size // vision_cfg_hf.num_heads
+    pos_emb = (torch.randn(7, head_dim), torch.randn(7, head_dim))
+    torch.testing.assert_close(
+        ours_vision_attn(vision_hidden, cu_seqlens=cu_seqlens, position_embeddings=pos_emb),
+        hf_vision_attn(vision_hidden, cu_seqlens=cu_seqlens, position_embeddings=pos_emb),
+        rtol=0,
+        atol=0,
+    )
+
+    audio_cfg_hf = thinker_config.audio_config
+    audio_cfg_hf._attn_implementation = "sdpa"
+    hf_audio_attn = HFQwen2_5OmniAudioAttention(audio_cfg_hf).eval()
+
+    audio_cfg_ours = _tiny_thinker_config().audio_config
+    audio_cfg_ours._set_ops_implementation(ops)
+    ours_audio_attn = Qwen2_5OmniAudioAttention(audio_cfg_ours).eval()
+    ours_audio_attn.load_state_dict(hf_audio_attn.state_dict())
+
+    audio_hidden = torch.randn(7, audio_cfg_hf.d_model)
+    torch.testing.assert_close(
+        ours_audio_attn(audio_hidden, cu_seqlens=cu_seqlens),
+        hf_audio_attn(audio_hidden, cu_seqlens=cu_seqlens),
+        rtol=0,
+        atol=0,
+    )
+
+    # Also verify ``veomni_sage_attention`` preserves segment isolation.
+    # Stub the underlying ``sageattn`` kernel so this model-level test exercises the
+    # wrapper's ``cu_seqlens`` splitting on CPU.
+    from veomni.ops.kernels.attention.standard import sage as sage_backend
+
+    def fake_sage(query, key, value, tensor_layout="HND", is_causal=False, sm_scale=None):
+        scale = (query.shape[-1] ** -0.5) if sm_scale is None else sm_scale
+        scores = torch.matmul(query, key.transpose(-2, -1)) * scale
+        weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
+        return torch.matmul(weights, value)
+
+    monkeypatch.setattr(sage_backend, "sageattn", fake_sage)
+    cfg = _tiny_thinker_config().audio_config
+    sage_ops = eager_ops_config()
+    sage_ops.attn_implementation = "veomni_sage_attention"
+    cfg._set_ops_implementation(sage_ops)
+    attn = Qwen2_5OmniAudioAttention(cfg).eval()
+    attn.load_state_dict(hf_audio_attn.state_dict())
+    h1 = torch.randn(4, cfg.d_model)
+    h2 = h1.clone()
+    h2[2:] += 10.0
+    with torch.no_grad():
+        # Single-segment ([0, 4]) and multi-segment ([0, 2, 4]) both succeed and isolate segments.
+        single_out = attn(h1, cu_seqlens=torch.tensor([0, 4], dtype=torch.int32))
+        assert single_out.shape == (4, cfg.d_model)
+        out1 = attn(h1, cu_seqlens=torch.tensor([0, 2, 4], dtype=torch.int32))
+        out2 = attn(h2, cu_seqlens=torch.tensor([0, 2, 4], dtype=torch.int32))
+        torch.testing.assert_close(out1[:2], out2[:2], rtol=1e-5, atol=1e-5)
 
 
 class _StubTokenizer:
@@ -212,3 +298,98 @@ def test_qwen2_5_omni_processor_interleaves_video_and_audio():
     assert processor.audio_token in sample
     assert sample.count(processor.video_token) == int(grid.prod()) // (processor.video_processor.merge_size**2)
     assert sample.count(processor.audio_token) == 4
+
+
+def test_qwen2_5_omni_processor_resolves_video_timing_kwarg(monkeypatch):
+    """`Qwen2_5OmniProcessor.__call__` resolves video timing from either location."""
+    processor = _stub_qwen2_5_omni_processor()
+    seen: list[tuple[float, float]] = []
+
+    def _capture(text, *args, position_id_per_seconds, seconds_per_chunk, **kwargs):
+        seen.append((position_id_per_seconds, seconds_per_chunk))
+        return text
+
+    monkeypatch.setattr(processor, "replace_multimodal_special_tokens", _capture)
+
+    # No override: the Qwen2.5-Omni family default (25.0, 2.0).
+    processor(text="hello", images=[], videos=[], audios=[])
+    assert seen[-1] == (25.0, 2.0)
+    # Explicit top-level kwargs.
+    processor(text="hello", images=[], videos=[], audios=[], position_id_per_seconds=20, seconds_per_chunk=4.0)
+    assert seen[-1] == (20, 4.0)
+    # Legacy per-modality location still honoured, and it wins over the defaults.
+    processor(
+        text="hello",
+        images=[],
+        videos=[],
+        audios=[],
+        videos_kwargs={"position_id_per_seconds": 20, "seconds_per_chunk": 4.0},
+    )
+    assert seen[-1] == (20, 4.0)
+
+
+def test_qwen2_5_omni_hf_export_keeps_every_released_key():
+    """A released (pre-5.23) index must survive a full HF export.
+
+    `save_hf_safetensor` filters the resolved index against the live
+    `state_dict` and only logs what it drops, so a missing export-side rename
+    writes a near-empty checkpoint and reports success. Count tensors on disk.
+    """
+    from tests.models.tiny_configs import tiny_qwen2_5_omni_config
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_exports_completely
+    from veomni.models.transformers.qwen2_5_omni import register_qwen2_5_omni_modeling
+
+    cls = register_qwen2_5_omni_modeling("Qwen2_5OmniForConditionalGeneration")
+    config = tiny_qwen2_5_omni_config()
+    config._set_ops_implementation(None)
+    model = cls(config).eval()
+
+    assert_released_checkpoint_exports_completely(model)
+
+
+def test_qwen2_5_omni_loads_a_released_flat_checkpoint():
+    """A released (pre-5.23) checkpoint must load into every parameter.
+
+    `load_model_weights` logs missing keys and initialises them instead of
+    raising, so a stale `_checkpoint_conversion_mapping` yields a model with
+    random towers and LLM layers and no error. Round-trip and compare tensors.
+    """
+    from tests.models.tiny_configs import tiny_qwen2_5_omni_config
+    from tests.tools.hf_export_roundtrip import assert_released_checkpoint_loads_completely
+    from veomni.models.transformers.qwen2_5_omni import register_qwen2_5_omni_modeling
+
+    cls = register_qwen2_5_omni_modeling("Qwen2_5OmniForConditionalGeneration")
+
+    def build():
+        config = tiny_qwen2_5_omni_config()
+        config._set_ops_implementation(None)
+        return cls(config).eval()
+
+    assert_released_checkpoint_loads_completely(build(), build)
+
+
+@pytest.mark.parametrize("registry", ("top", "thinker"))
+def test_qwen2_5_omni_conversion_mapping_leaves_current_keys_alone(registry):
+    """A checkpoint written by *this* version must reload unchanged.
+
+    `_convert_weight_key` applies the first matching pattern without checking
+    whether the key is already in the new spelling, and the load path logs
+    dropped keys instead of raising. A catch-all prefix rule that forgets to
+    exclude `audio_tower` / `visual` mangles a fresh checkpoint.
+    """
+    from tests.models.tiny_configs import tiny_qwen2_5_omni_config
+    from tests.tools.hf_export_roundtrip import assert_mapping_preserves_current_spelling
+    from veomni.models.transformers.qwen2_5_omni import (
+        register_qwen2_5_omni_modeling,
+        register_qwen2_5_omni_thinker_modeling,
+    )
+
+    if registry == "top":
+        cls = register_qwen2_5_omni_modeling("Qwen2_5OmniForConditionalGeneration")
+        config = tiny_qwen2_5_omni_config()
+    else:
+        cls = register_qwen2_5_omni_thinker_modeling(None)
+        config = _tiny_thinker_config()
+    config._set_ops_implementation(None)
+
+    assert_mapping_preserves_current_spelling(cls(config).eval())

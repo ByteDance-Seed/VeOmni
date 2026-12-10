@@ -14,6 +14,7 @@
 
 """FlashAttention backend loading and SP-aware adapter implementation."""
 
+import os
 from collections.abc import Callable
 from typing import Optional
 
@@ -22,12 +23,41 @@ from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
 from .....distributed.parallel_state import get_parallel_state
 from .....utils import logging
+from ..helper import ensure_npu_host_cu_seqlens
 from ..ulysses import (
     prepare_ulysses_qkv,
     restore_ulysses_output,
     should_apply_ulysses,
     slice_ulysses_head_auxiliary,
 )
+
+
+def _flash_deterministic(kwargs: dict) -> Optional[bool]:
+    """The ``deterministic`` value to hand FlashAttention for this call.
+
+    A caller may supply it explicitly -- ``wan`` resolves the flag itself and
+    puts it in ``kwargs`` -- so that value wins and the key is popped, because
+    passing it both explicitly and through ``**kwargs`` is a duplicate-keyword
+    ``TypeError``. Otherwise the env var decides, which is how
+    ``enable_full_determinism`` reaches this path.
+
+    The env route is not merely redundant with Transformers':
+    ``_flash_attention_forward`` reads ``FLASH_ATTENTION_DETERMINISTIC`` only
+    when its ``deterministic`` argument is ``None``, and it compares the raw
+    string with ``== "1"`` -- so ``"true"`` would silently mean "off", which is
+    the spelling ``enable_full_determinism`` uses on Ascend. One lenient parser
+    here covers both paths.
+
+    ``None`` when the caller said nothing and the variable is unset, leaving
+    Transformers' own default in place.
+    """
+    explicit = kwargs.pop("deterministic", None)
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("FLASH_ATTENTION_DETERMINISTIC")
+    if raw is None:
+        return None
+    return raw.strip().lower() not in ("", "0", "false", "no")
 
 
 logger = logging.get_logger(__name__)
@@ -37,9 +67,10 @@ def flash_kernel_implementation(implementation: str) -> str:
     """Map a selected VeOmni or Transformers flash name to the vendor token.
 
     FA2 and FA3 have dedicated branches in Transformers' ``_lazy_imports``, so
-    the plain names resolve without the hub-kernel path. Hub FA2/FA3 and FA4
+    the plain names resolve without the hub-kernel path. Hub FA2/FA3, FA4,
+    and AITER
     keep their VeOmni names so the ``load_and_register_attn_kernel``
-    monkey-patch can load a pinned Hub artifact or ``flash_attn.cute``.
+    monkey-patch can load a pinned Hub artifact or local vendor module.
     """
     if "flash_attention_2_hub" in implementation:
         return "veomni_flash_attention_2_hub"
@@ -51,6 +82,8 @@ def flash_kernel_implementation(implementation: str) -> str:
         return "flash_attention_3"
     if "flash_attention_4" in implementation:
         return implementation
+    if "flash_attention_aiter" in implementation:
+        return "veomni_flash_attention_aiter"
     raise ValueError(f"unknown attn_implementation for veomni_flash_attention: {implementation}")
 
 
@@ -130,10 +163,11 @@ def flash_attention_forward(
        * FA2/FA3 → plain name (``"flash_attention_2"`` / ``"flash_attention_3"``)
          because ``_lazy_imports`` has an explicit branch for each and resolves
          them without touching the hub-kernel path.
-       * Hub FA2/FA3 and FA4 keep their VeOmni names so Transformers v5's
+       * Hub FA2/FA3, FA4, and AITER keep their VeOmni names so Transformers v5's
          hub-kernel fallback is intercepted by VeOmni's monkey-patch of
          ``load_and_register_attn_kernel``. Hub names load a pinned
-         ``kernels-community`` artifact; FA4 loads ``flash_attn.cute`` locally.
+         ``kernels-community`` artifact; FA4 and AITER load their local
+         vendor modules.
     """
     if kwargs.get("output_attentions", False) or kwargs.get("head_mask") is not None:
         logger.warning_once(
@@ -230,6 +264,12 @@ def flash_attention_forward(
     if value_head_dim < head_dim:
         value = torch.nn.functional.pad(value, (0, head_dim - value_head_dim))
 
+    # The bare ``flash_attention_2`` name in attention/__init__.py calls this too.
+    kwargs = ensure_npu_host_cu_seqlens(kwargs, query.device.type)
+    # Popped, not read: a caller (`wan`) may already have set it, and passing it
+    # both explicitly and through ``**kwargs`` raises a duplicate-keyword TypeError.
+    deterministic = _flash_deterministic(kwargs)
+
     attn_output = _flash_attention_forward(
         query,
         key,
@@ -243,6 +283,7 @@ def flash_attention_forward(
         softcap=softcap,
         use_top_left_mask=False,
         target_dtype=target_dtype,
+        deterministic=deterministic,
         attn_implementation=fa_kernel_implementation,
         layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
         **kwargs,

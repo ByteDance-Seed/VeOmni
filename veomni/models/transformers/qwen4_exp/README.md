@@ -12,7 +12,8 @@ Supported in this correctness stage:
   exchange over the active SP/CP group, and only the merged features are
   gathered for the global placeholder scatter.
 - CP-style QSA selection plus main-attention KV all-gather. The indexer uses
-  local block pooling, compressed-row all-gather, and local queries to return
+  local block pooling, compressed-row all-gather, and local queries. Block
+  top-k is `qsa_indexer` (`qsa_indexer_implementation`, eager). It returns
   local `[B, S_local, K]` compact global token indices; `Qwen4ExpTextAttention`
   keeps `query_states` local (`[B, H_q, S_local, D]`) with all query heads intact
   and all-gathers only `key_states` and `value_states` (`[B, H_kv, S_global, D]`).
@@ -24,7 +25,12 @@ Supported in this correctness stage:
   Explicit cu-seqlens isolate packed samples consistently for SP/CP=1 and SP/CP>1.
 - PLE n-gram token halos and differentiable dilated-convolution halos across
   Ulysses or context-parallel shard boundaries, while persistent PLE table
-  routing remains on the independent `ple_fsdp × ple` mesh.
+  routing remains on the independent `ple_fsdp × ple` mesh. Packed metadata is
+  computed once per model forward; n-gram histories reset at local sample
+  offsets, and convolution correction is bounded to the first
+  `(kernel_size - 1) * dilation` outputs of each sample in fixed-size chunks.
+  Interior tokens retain the original convolution and SP halo, with no added
+  collective or checkpoint parameter.
 - VeOmni fused cross-entropy and fused MoE dispatch, with sequence-local router
   logits and padding masks for auxiliary load-balancing loss.
 - Concurrent PLE and MoE expert parallelism: PLE tables use the persistent
@@ -44,14 +50,12 @@ Supported in this correctness stage:
 
 The internal example uses `ple_size=8`, `ep_size=4`,
 `broadcast_model_weights_from_rank0=false`, and
-`ep_sharded_stream_load=true`. The world size and every padded PLE shard row
+`extra_parallel_stream_load=true`. The world size and every padded PLE shard row
 count must be divisible by `ple_size`; the number of experts must be divisible
 by `ep_size`. PLE and EP may be enabled together because their parameter sets
 and communication meshes are independent.
 
-The implementation details and constraints of this Qwen4-Exp-only local
-parallel path are documented in
-[Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
+See the [parallelism guide](../../../../docs/usage/parallelism.md) for mesh and sharding terminology.
 
 Known limitations:
 
@@ -68,9 +72,11 @@ Known limitations:
   chunk gated-delta-rule kernels. GatedDeltaNet head counts must be divisible by
   the active `ulysses_size`/`cp_size`; QSA attention has no head-divisibility
   constraint because it keeps all query heads local and all-gathers only KV.
-  When `chunk_gated_delta_rule_implementation=flash_qla`, GatedDeltaNet
+  With `chunk_gated_delta_rule_implementation=flash_qla`, GatedDeltaNet
   preserves grouped Q/K heads (`num_k_heads < num_v_heads`) directly into the
   FlashQLA chunk kernel instead of expanding Q/K with `repeat_interleave`.
+  Qwen4-Exp also passes grouped heads to `fla_npu` for `Hv/Hk <= 4`; larger
+  ratios and calls with precomputed recurrent state use expanded Q/K.
 - PLE n-gram history and its dilated convolution reset at explicit
   `cu_seq_lens_q` packed-sample boundaries. The halo-only fallback remains for
   direct component calls that do not provide packing metadata.
@@ -80,6 +86,21 @@ Known limitations:
 - The real checkpoint schema and shard reads plus two-process lookup/backward
   semantics are validated without materializing the 95 GiB table. A real
   multi-node load-and-train smoke run remains the final deployment gate.
+
+## Compact QSA indexing on Ascend
+
+The indexer uses INT8 for NPU visibility gathers (the resulting mask is still
+boolean) and bounded INT32 position arithmetic. Top-k scores and floating
+attention arithmetic are unchanged. Positions including compression padding
+must fit INT32, matching the output-index contract.
+
+A two-entry host-only LRU caches immutable block metadata keyed by the complete
+packed boundaries, compression ratio, local shard length and SP rank/group size.
+Blocks are bucketed by owner in one pass, and counts stay on the host. One model
+forward prepares the device metadata before the decoder loop and reuses it across
+QSA layers and checkpoint recomputation. Only rank-local query segment maps are
+materialized. Device tensors are not cached across forwards; direct indexer
+calls prepare their own metadata through the same validated path.
 
 ## Two-device pipeline regression
 

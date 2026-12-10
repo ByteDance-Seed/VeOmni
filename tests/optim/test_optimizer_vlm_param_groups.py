@@ -12,7 +12,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.optim.optimizer import (
     build_optimizer,
     filter_empty_param_groups,
-    restore_optimizer_param_group_defaults,
 )
 
 
@@ -53,56 +52,6 @@ def test_filter_empty_param_groups_drops_frozen_only_group():
     assert filtered[0]["params"] == [trainable]  # frozen dropped, trainable kept
 
 
-def test_filter_empty_param_groups_handles_generators():
-    """A generator params value must be materialized: an empty generator is
-    dropped (bool(generator) is always True), and a non-empty one survives
-    without being exhausted before optimizer construction."""
-    p = torch.nn.Parameter(torch.randn(2, 2))
-    groups = [
-        {"params": (x for x in []), "lr": 1e-6},  # empty generator -> dropped
-        {"params": (x for x in [p]), "lr": 2e-5},  # non-empty generator -> kept, materialized
-    ]
-    filtered = filter_empty_param_groups(groups)
-    assert len(filtered) == 1
-    assert filtered[0]["params"] == [p]  # materialized to a list, not exhausted
-
-
-def test_restore_defaults_recurses_multi_optimizer():
-    """restore_optimizer_param_group_defaults must reach sub-optimizers of a
-    MultiOptimizer-like container (optimizers_dict) that has no top-level
-    defaults/param_groups."""
-    p1 = torch.nn.Parameter(torch.randn(2, 2))
-    p2 = torch.nn.Parameter(torch.randn(2, 2))
-    sub1 = torch.optim.AdamW([p1], lr=2e-5, betas=(0.9, 0.95))
-    sub2 = torch.optim.AdamW([p2], lr=1e-6, betas=(0.9, 0.95))
-    # Simulate the betas loss on both sub-optimizers.
-    for opt in (sub1, sub2):
-        opt.param_groups[0].pop("betas")
-
-    class _FakeMultiOptimizer:
-        def __init__(self, opts):
-            self.optimizers_dict = opts
-
-    restore_optimizer_param_group_defaults(_FakeMultiOptimizer({"a": sub1, "b": sub2}))
-    assert "betas" in sub1.param_groups[0]
-    assert "betas" in sub2.param_groups[0]
-
-
-def test_restore_defaults_handles_dict_of_optimizers():
-    """PyTorch DCP APIs accept a plain dict of optimizers; restore must recurse
-    into dict values too."""
-    p1 = torch.nn.Parameter(torch.randn(2, 2))
-    p2 = torch.nn.Parameter(torch.randn(2, 2))
-    sub1 = torch.optim.AdamW([p1], lr=2e-5, betas=(0.9, 0.95))
-    sub2 = torch.optim.AdamW([p2], lr=1e-6, betas=(0.9, 0.95))
-    for opt in (sub1, sub2):
-        opt.param_groups[0].pop("betas")
-
-    restore_optimizer_param_group_defaults({"a": sub1, "b": sub2})
-    assert "betas" in sub1.param_groups[0]
-    assert "betas" in sub2.param_groups[0]
-
-
 def test_build_optimizer_skips_empty_vlm_param_groups():
     model = _TinyModel()
     opt = build_optimizer(
@@ -117,30 +66,74 @@ def test_build_optimizer_skips_empty_vlm_param_groups():
     assert opt.param_groups[0]["lr"] == 2e-5
 
 
-def test_vlm_trainer_style_param_groups_skip_empty_vit():
-    """Mirrors VLMModelRuntime.build_optimizer: only append groups that have
-    trainable params (freeze_vit -> vit_params == [] must not create a group).
-    """
-    model = _TinyModel()
-    vit_params, other_params = [], []
-    for name, param in model.named_parameters():
-        if param.requires_grad:
-            if "visual" in name:
-                vit_params.append(param)
-            else:
-                other_params.append(param)
+class _TinyVLM(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.visual = torch.nn.Linear(4, 4)
+        self.norm = torch.nn.LayerNorm(4)
+        self.lm_head = torch.nn.Linear(4, 4)
 
-    param_groups = []
-    if vit_params:
-        param_groups.append({"params": vit_params, "lr": 1e-6})
-    if other_params:
-        param_groups.append({"params": other_params, "lr": 2e-5})
 
-    assert vit_params == []
-    assert len(param_groups) == 1
-    opt = build_optimizer(model, lr=2e-5, param_groups=param_groups)
-    assert len(opt.param_groups) == 1
-    assert opt.param_groups[0]["lr"] == 2e-5
+def _vlm_param_groups(model):
+    return [
+        {"params": list(model.visual.parameters()), "lr": 1e-6},
+        {"params": list(model.norm.parameters()) + list(model.lm_head.parameters()), "lr": 2e-5},
+    ]
+
+
+def _lr_and_weight_decay_by_name(model, opt):
+    name_by_param = {p: n for n, p in model.named_parameters()}
+    return {
+        name_by_param[p]: (group["lr"], group["weight_decay"]) for group in opt.param_groups for p in group["params"]
+    }
+
+
+def test_build_optimizer_vlm_param_groups_honor_no_decay():
+    """VLM param groups must still exclude no_decay_* params from weight decay."""
+    model = _TinyVLM()
+    opt = build_optimizer(
+        model,
+        lr=2e-5,
+        weight_decay=0.1,
+        param_groups=_vlm_param_groups(model),
+        no_decay_modules=["LayerNorm"],
+        no_decay_params=["bias"],
+    )
+    assert _lr_and_weight_decay_by_name(model, opt) == {
+        "visual.weight": (1e-6, 0.1),
+        "visual.bias": (1e-6, 0.0),
+        "norm.weight": (2e-5, 0.0),
+        "norm.bias": (2e-5, 0.0),
+        "lm_head.weight": (2e-5, 0.1),
+        "lm_head.bias": (2e-5, 0.0),
+    }
+
+
+def test_build_optimizer_param_groups_keep_their_weight_decay():
+    """A caller group's own weight_decay still applies to its decayed params."""
+    model = _TinyVLM()
+    param_groups = _vlm_param_groups(model)
+    param_groups[0]["weight_decay"] = 0.7
+    opt = build_optimizer(
+        model,
+        lr=2e-5,
+        weight_decay=0.1,
+        param_groups=param_groups,
+        no_decay_modules=["LayerNorm"],
+        no_decay_params=["bias"],
+    )
+    weight_decay_by_name = {name: wd for name, (_, wd) in _lr_and_weight_decay_by_name(model, opt).items()}
+    assert weight_decay_by_name["visual.weight"] == 0.7
+    assert weight_decay_by_name["visual.bias"] == 0.0
+    assert weight_decay_by_name["lm_head.weight"] == 0.1
+
+
+def test_build_optimizer_vlm_param_groups_without_no_decay_keep_groups():
+    """Without no_decay_* the caller groups are kept one-to-one, so existing checkpoints resume."""
+    model = _TinyVLM()
+    opt = build_optimizer(model, lr=2e-5, weight_decay=0.1, param_groups=_vlm_param_groups(model))
+    assert [len(group["params"]) for group in opt.param_groups] == [2, 4]
+    assert [(group["lr"], group["weight_decay"]) for group in opt.param_groups] == [(1e-6, 0.1), (2e-5, 0.1)]
 
 
 def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
@@ -180,7 +173,6 @@ def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
         optim_state_dict=optim_sd,
         options=StateDictOptions(flatten_optimizer_state_dict=True),
     )
-    restore_optimizer_param_group_defaults(opt2)
 
     for group in opt2.param_groups:
         assert "betas" in group
@@ -188,21 +180,3 @@ def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
     loss2 = model2(torch.randn(2, 4)).sum()
     loss2.backward()
     opt2.step()
-
-
-def test_restore_defaults_fixes_corrupted_empty_group():
-    p = torch.nn.Parameter(torch.randn(2, 2))
-    opt = torch.optim.AdamW(
-        [
-            {"params": [], "lr": 1e-6},
-            {"params": [p], "lr": 2e-5},
-        ],
-        lr=2e-5,
-        betas=(0.9, 0.95),
-    )
-    opt.param_groups[0] = {"params": [], "lr": 1e-6}
-    restore_optimizer_param_group_defaults(opt)
-    assert "betas" in opt.param_groups[0]
-
-    p.grad = torch.randn_like(p)
-    opt.step()

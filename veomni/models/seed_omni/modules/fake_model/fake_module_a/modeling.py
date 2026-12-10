@@ -14,24 +14,53 @@
 
 from typing import Any
 
+import torch
 import torch.nn as nn
 
+from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin
+from ....mixins.training_module_mixin import TrainingModuleMixin, pre_forward
 from ...module_modeling_base import PretrainedOmniModule
 from .configuration import FakeModuleAConfig
 
 
-class FakeModuleA(PretrainedOmniModule):
+class TrainingMixin(TrainingModuleMixin):
+    """Turn a collated batch into the ``hidden`` the chain carries.
+
+    The module has no preprocessor, so the batch reaches it as the collator
+    left it: one ``conversation_list`` per sample. One ``hidden`` row per sample
+    is all the chain needs to produce a loss that backpropagates through both
+    modules.
+    """
+
+    @pre_forward("forward")
+    def forward_pre(
+        self,
+        conversation_list: list[Any] | None = None,
+        hidden: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        if hidden is None:
+            # No carrier (a plain chain with a pre-built ``hidden``) is a valid
+            # graph input: this module only synthesises one when it is absent.
+            weight = self.proj.weight
+            batch = len(conversation_list) if conversation_list is not None else 1
+            hidden = torch.ones(batch, self.config.hidden_size, device=weight.device, dtype=weight.dtype)
+        return {"hidden": hidden}
+
+
+class FakeModuleA(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniModule):
     """Identity-sized linear map: ``hidden → hidden``. No preprocessor / conversation."""
 
     config_class = FakeModuleAConfig
     base_model_prefix = "fake_module_a"
     supports_gradient_checkpointing = False
-    _no_split_modules = ["FakeModuleA"]
-    # No attention here at all, so every implementation is equally vacuous. The
-    # flag is what opens HF's `_sdpa_can_dispatch` gate, without which the omni
-    # load path cannot be exercised end to end with anything but `eager` --
-    # `attn_implementation` would raise before reaching this module's __init__.
-    _supports_sdpa = True
+    _no_split_modules: list[str] = []
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # This fixture module only projects hidden states and executes no attention.
+        return attn_implementation
 
     def __init__(self, config: FakeModuleAConfig, **kwargs):
         super().__init__(config, **kwargs)

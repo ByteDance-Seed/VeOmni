@@ -17,15 +17,15 @@
 import torch
 
 from . import tilelang_sparse_mla_bwd as sparse_mla_bwd
-from . import tilelang_sparse_mla_fwd as sparse_mla_fwd
+from . import tilelang_sparse_mla_fwd as sparse_mla_fwd  # noqa: F401
 
 
 class DeepSeekV4SparseAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, kv, attn_sink, topk_idxs, sm_scale=None, return_lse=False):
-        o, lse = sparse_mla_fwd.sparse_mqa_fwd_interface(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale)
+        o, lse = torch.ops.DSA.sparse_mqa_fwd(q, kv, attn_sink, topk_idxs, sm_scale)
 
-        ctx.save_for_backward(q, kv, attn_sink, topk_idxs, o.clone(), lse)
+        ctx.save_for_backward(q, kv, attn_sink, topk_idxs, o, lse)
         ctx.sm_scale = sm_scale
         ctx.return_lse = return_lse
 
@@ -66,6 +66,11 @@ def sparse_attn_tilelang(q, kv, attn_sink, topk_idxs, sm_scale=None, return_lse=
     Returns:
         [B, S, H, D] bf16, or that and the detached [B, S, H] fp32 base-2
         LSE when ``return_lse``
+
+    The LSE is **base two** -- the kernel exponentiates with ``exp2`` and does
+    not convert on the way out -- and includes the sink. A natural-log consumer
+    is wrong by ``log2(e) = 1.4427`` uniformly, which ``sparse_mqa_target_fwd``
+    would absorb into a still-normalized teacher distribution rather than reject.
     """
     # The kernels are compiled for bf16 operands. Callers run under autocast,
     # whose fp32 op policy (sum, rsqrt, ...) can silently promote an upstream

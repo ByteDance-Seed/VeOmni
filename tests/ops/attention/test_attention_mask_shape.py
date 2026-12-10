@@ -27,6 +27,7 @@ from transformers.masking_utils import (
     sliding_window_overlay,
 )
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.attention.attention_cases import flex_visible, materialize_magi_mask
 from veomni.ops.install import _VEOMNI_HF_PATCHES
 from veomni.ops.kernels.attention import ulysses as ulysses_mask
@@ -43,6 +44,9 @@ from veomni.ops.mask import (
     sdpa_attention_mask_builder,
     sliding_window_mask,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_flash_shapes_are_none():
@@ -81,6 +85,10 @@ def test_shape_masks_treat_veomni_prefix_as_the_stock_name():
     stock = causal_mask(4, 4, impl="sdpa", device="cpu")
     aliased = causal_mask(4, 4, impl="veomni_sdpa", device="cpu")
     torch.testing.assert_close(stock, aliased)
+    torch.testing.assert_close(
+        causal_mask(4, 4, impl="eager", device="cpu"),
+        causal_mask(4, 4, impl="veomni_eager", device="cpu"),
+    )
     torch.testing.assert_close(
         flex_visible(causal_mask(4, 4, impl="flex_attention", device="cpu"), 4, 4),
         flex_visible(causal_mask(4, 4, impl="veomni_flex_attention", device="cpu"), 4, 4),

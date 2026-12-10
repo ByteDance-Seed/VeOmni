@@ -19,7 +19,6 @@ are registered on that dict by ``apply_ops_patch``.
 Mask builders live under ``mask/`` and are not kernel rows.
 """
 
-import sys
 from collections.abc import Callable
 from typing import Optional
 
@@ -38,21 +37,23 @@ from ...platform import (
     NvidiaGpuPlatform,
 )
 from ...registry import register_op
-from .helper import strip_sdpa_packed_metadata
+from .helper import (
+    ensure_npu_host_cu_seqlens,
+    extract_packed_varlen_cu_seqlens,
+    packed_split_attention_forward,
+)
+from .ulysses import should_apply_ulysses
 
 
-def _module_eager_forward(module: torch.nn.Module) -> Callable | None:
-    """HF does not register ``eager`` on ``ALL_ATTENTION_FUNCTIONS``.
-
-    Each modeling file keeps a local ``eager_attention_forward`` (Gemma3
-    softcap, GPT-OSS sinks, ...). Resolve that from the Attention class
-    module so ``get_interface("eager", default)`` matches HF consume.
-    """
-    defining = sys.modules.get(type(module).__module__)
-    if defining is None:
-        return None
-    eager = getattr(defining, "eager_attention_forward", None)
-    return eager if callable(eager) else None
+_RAW_NON_SP_IMPLS = frozenset(
+    {
+        "eager",
+        "sdpa",
+        "flash_attention_2",
+        "flash_attention_3",
+        "flash_attention_4",
+    }
+)
 
 
 def lookup(impl: str) -> Callable:
@@ -71,16 +72,51 @@ def lookup(impl: str) -> Callable:
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Dispatch one attention call through the selected Transformers interface."""
-        if impl == "sdpa":
-            kwargs = strip_sdpa_packed_metadata(kwargs, batch_size=query.shape[0], dense_mask=attention_mask)
+        interface = "veomni_eager" if impl == "eager" else impl
+        if impl in _RAW_NON_SP_IMPLS:
+            skip_ulysses = bool(kwargs.pop("skip_ulysses", False))
+            if should_apply_ulysses(skip_ulysses=skip_ulysses):
+                raise ValueError(
+                    f"Attention implementation {impl!r} does not perform Ulysses sequence-parallel exchanges; "
+                    "use a 'veomni_*' attention implementation (such as 'veomni_sdpa') or pass skip_ulysses=True "
+                    "when Q/K/V are already gathered."
+                )
+            if interface == "veomni_eager":
+                kwargs["skip_ulysses"] = True
 
-        eager_default = _module_eager_forward(module)
-        forward = ALL_ATTENTION_FUNCTIONS.get_interface(impl, eager_default)
-        if forward is None:
-            raise KeyError(
-                f"attention impl {impl!r} is not registered and "
-                f"{type(module).__module__} has no eager_attention_forward"
+        packed_cu_seqlens = None
+        if interface == "sdpa":
+            kwargs, packed_cu_seqlens = extract_packed_varlen_cu_seqlens(
+                kwargs,
+                batch_size=query.shape[0],
+                attention_mask=attention_mask,
             )
+
+        forward = ALL_ATTENTION_FUNCTIONS.get_interface(interface, None)
+        if forward is None:
+            raise KeyError(f"attention impl {interface!r} is not registered")
+
+        if packed_cu_seqlens is not None:
+            cu_seqlens_q, cu_seqlens_k = packed_cu_seqlens
+            return packed_split_attention_forward(
+                forward,
+                module,
+                query,
+                key,
+                value,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                dropout=dropout,
+                scaling=scaling,
+                sliding_window=sliding_window,
+                softcap=softcap,
+                **kwargs,
+            )
+
+        if interface == "flash_attention_2":
+            # standard/flash.py calls the same helper for the bound veomni_* rows.
+            # A later NPU flash entry has to call it too; skipping it only drops the cache.
+            kwargs = ensure_npu_host_cu_seqlens(kwargs, query.device.type)
 
         return forward(
             module,
@@ -121,6 +157,9 @@ _FA3_HUB_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
 _FA4_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
     (GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,)), ("flash_attn.cute",)),
 )
+_AITER_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
+    (GpuKernelRequirement(platforms=(ROCM_GPU,)), ("aiter",)),
+)
 _FLEX_ROWS: tuple[tuple[KernelRequirement, tuple[str, ...]], ...] = (
     (GpuKernelRequirement(platforms=(NVIDIA_GPU,)), ()),
 )
@@ -157,7 +196,10 @@ def _register_attention(
         )
 
 
-_register_attention("eager", "Transformers model-local eager attention")
+_register_attention(
+    "eager",
+    "VeOmni pure-PyTorch eager attention without Ulysses sequence-parallel exchanges",
+)
 _register_attention("sdpa", "PyTorch scaled dot-product attention through Transformers")
 _register_attention("flash_attention_2", "FlashAttention 2 through Transformers", rows=_FA2_ROWS)
 _register_attention(
@@ -186,6 +228,7 @@ _register_attention(
     rows=_MAGI_ROWS,
     interface="veomni_magi_attention",
 )
+_register_attention("veomni_eager", "VeOmni pure-PyTorch eager attention adapter through Transformers")
 _register_attention(
     "veomni_flash_attention_2",
     "VeOmni FlashAttention 2 adapter through Transformers",
@@ -210,6 +253,11 @@ _register_attention(
     "veomni_flash_attention_4",
     "VeOmni FlashAttention 4 adapter through Transformers",
     rows=_FA4_ROWS,
+)
+_register_attention(
+    "veomni_flash_attention_aiter",
+    "VeOmni AITER FlashAttention adapter for AMD ROCm",
+    rows=_AITER_ROWS,
 )
 _register_attention(
     "veomni_flex_attention",

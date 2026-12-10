@@ -15,26 +15,33 @@
 """DeepSeek Sparse Attention compound kernels.
 
 ``dsa_attention`` / ``dsa_indexer`` each have ``deepseek_v4`` and ``glm``
-rows. Fused impls are opaque wrappers around TileLang or FlashMLA
-``Function.apply``. The ``deepseek_v4`` ``cann`` rows call the Ascend CANN
+rows. Fused impls are opaque wrappers around TileLang, Triton, or FlashMLA
+``Function.apply``. The ``deepseek_v4`` ``triton`` indexer is the AMD ROCm
+counterpart of the TileLang one; its Triton attention row implements the same
+sparse MQA contract. The ``deepseek_v4`` ``cann`` rows call the Ascend CANN
 Lightning Indexer and sparse FlashMLA.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .attention.deepseek_v4 import cann as dsv4_attn_cann
 from .attention.deepseek_v4 import eager as dsv4_attn_eager
 from .attention.deepseek_v4 import tilelang as dsv4_attn_tilelang
+from .attention.deepseek_v4 import triton as dsv4_attn_triton
 from .attention.glm import eager as glm_attn_eager
 from .attention.glm import flashmla_cudnn as glm_attn_flashmla
 from .indexer.deepseek_v4 import cann as dsv4_indexer_cann
 from .indexer.deepseek_v4 import eager as dsv4_indexer_eager
 from .indexer.deepseek_v4 import tilelang as dsv4_indexer_tilelang
+from .indexer.deepseek_v4 import triton as dsv4_indexer_triton
+from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
+from .indexer.deepseek_v41 import tilelang as dsv41_indexer_tilelang
 from .indexer.glm import cudnn as glm_indexer_cudnn
 from .indexer.glm import eager as glm_indexer_eager
 
 
 _TILELANG = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_ROCM = GpuKernelRequirement(platforms=(ROCM_GPU,))
 _GLM_FUSED = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 
 register_op(
@@ -53,6 +60,16 @@ register_op(
     wrapper=dsv4_attn_tilelang.wrapper,
     requirement=_TILELANG,
     requires=("tilelang",),
+)
+
+register_op(
+    "dsa_attention",
+    "deepseek_v4",
+    "triton",
+    description="Triton DeepSeek-V4 sparse attention for AMD ROCm",
+    wrapper=dsv4_attn_triton.wrapper,
+    requirement=_ROCM,
+    requires=("triton",),
 )
 
 register_op(
@@ -104,11 +121,48 @@ register_op(
 register_op(
     "dsa_indexer",
     "deepseek_v4",
+    "triton",
+    description="Triton DeepSeek-V4 sparse-attention indexer for AMD ROCm",
+    wrapper=dsv4_indexer_triton.wrapper,
+    requirement=_ROCM,
+    requires=("triton",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v4",
     "cann",
     description="Ascend CANN DeepSeek-V4 sparse-attention indexer",
     wrapper=dsv4_indexer_cann.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "eager",
+    description="PyTorch DeepSeek-V4.1 two-stage sparse-attention indexer",
+    wrapper=dsv41_indexer_eager.wrapper,
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "tilelang",
+    description="TileLang DeepSeek-V4.1 two-stage sparse-attention indexer",
+    wrapper=dsv41_indexer_tilelang.wrapper,
+    requirement=_TILELANG,
+    requires=("tilelang",),
+)
+
+register_op(
+    "dsa_indexer",
+    "deepseek_v41",
+    "cann",
+    description="PyTorch DeepSeek-V4.1 two-stage sparse-attention indexer for CANN builds",
+    wrapper=dsv41_indexer_eager.wrapper,
+    requirement=NpuKernelRequirement(),
 )
 
 register_op(

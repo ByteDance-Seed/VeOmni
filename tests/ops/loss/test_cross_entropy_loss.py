@@ -16,6 +16,13 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import types
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from threading import Barrier
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -23,6 +30,7 @@ from torch import Tensor
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import fixed_cross_entropy
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     CE_FUSED_ATOL,
     CE_FUSED_GRAD_ATOL,
@@ -35,7 +43,158 @@ from tests.ops.tol import (
 )
 from tests.ops.utils import make_grad_leaf
 from veomni.ops import resolve_op
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss as chunk_loss_impl
+from veomni.ops.kernels.loss.cross_entropy_loss.standard import npu
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_loss_standalone_does_not_import_trainer():
+    program = """
+import sys
+import torch
+from veomni.ops import resolve_op
+
+callback = 'veomni.trainer.callbacks.channel_loss_callback'
+assert callback not in sys.modules
+hidden = torch.randn(2, 4, requires_grad=True)
+weight = torch.randn(7, 4, requires_grad=True)
+loss = resolve_op('cross_entropy_loss', 'standard', 'chunk_loss').wrapper(
+    hidden, torch.tensor([1, 2]), weight, chunk_size=1
+)
+loss.backward()
+assert callback not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+@contextmanager
+def _capture_chunk_tokens(target):
+    capture = {}
+    token = chunk_loss_impl._CAPTURE.set(capture)
+    try:
+        yield
+        assert "error" not in capture, capture.get("error")
+        assert isinstance(capture.get("per_token"), torch.Tensor)
+        target.append(capture["per_token"])
+    finally:
+        chunk_loss_impl._CAPTURE.reset(token)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_capture_is_nested_and_thread_local():
+    barrier = Barrier(2)
+
+    def worker(seed):
+        outer, inner = {}, {}
+        outer_token = chunk_loss_impl._CAPTURE.set(outer)
+        try:
+            inner_token = chunk_loss_impl._CAPTURE.set(inner)
+            try:
+                barrier.wait(timeout=10)
+                hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4) + seed
+                weight = torch.arange(20, dtype=torch.float32).reshape(5, 4) / 11
+                labels = torch.tensor([0, 1, 2])
+                resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+                    hidden, labels, weight, chunk_size=2
+                )
+                expected = F.cross_entropy(F.linear(hidden, weight), labels, reduction="none")
+                torch.testing.assert_close(inner["per_token"], expected)
+                assert "per_token" not in outer
+            finally:
+                chunk_loss_impl._CAPTURE.reset(inner_token)
+            assert chunk_loss_impl._CAPTURE.get() is outer
+        finally:
+            chunk_loss_impl._CAPTURE.reset(outer_token)
+        assert chunk_loss_impl._CAPTURE.get() is None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(worker, [0, 1]))
+    assert chunk_loss_impl._CAPTURE.get() is None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunk_observer_failure_does_not_change_main_loss_or_gradients(monkeypatch):
+    hidden = torch.randn(5, 4, requires_grad=True)
+    weight = torch.randn(7, 4, requires_grad=True)
+    labels = torch.tensor([0, 1, 2, 3, -100])
+    reference_hidden = hidden.detach().clone().requires_grad_()
+    reference_weight = weight.detach().clone().requires_grad_()
+    op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
+    reference = op(reference_hidden, labels, reference_weight, chunk_size=2)
+    reference.backward()
+    original = F.cross_entropy
+
+    def fail_observer(*args, **kwargs):
+        if kwargs.get("reduction") == "none":
+            raise RuntimeError("injected observer failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(F, "cross_entropy", fail_observer)
+    capture = {}
+    token = chunk_loss_impl._CAPTURE.set(capture)
+    try:
+        actual = op(hidden, labels, weight, chunk_size=2)
+    finally:
+        chunk_loss_impl._CAPTURE.reset(token)
+    actual.backward()
+    assert "injected observer failure" in capture["error"]
+    assert "per_token" not in capture
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(hidden.grad, reference_hidden.grad, rtol=0, atol=0)
+    torch.testing.assert_close(weight.grad, reference_weight.grad, rtol=0, atol=0)
+    with pytest.raises(AssertionError, match="injected observer failure"), _capture_chunk_tokens([]):
+        op(hidden.detach(), labels, weight.detach(), chunk_size=2)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("bias_kind", ["full", "factored"])
+@pytest.mark.parametrize("trainable", ["all", "bias_only", "none"])
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_chunk_observer_preserves_logits_bias_and_gradients(bias_kind, trainable, all_ignored):
+    """Observation must preserve both bias forms, including bias-only gradients."""
+    from torch.autograd.graph import saved_tensors_hooks
+
+    torch.manual_seed(712)
+    hidden = torch.randn(2, 7, 8)
+    weight = torch.randn(19, 8)
+    bias = torch.randn(2, 7, 4 if bias_kind == "factored" else 19)
+    tensors = [hidden, weight, bias]
+    if bias_kind == "factored":
+        tensors.append(torch.randn(19, 4))
+    labels = torch.randint(0, 19, (2, 7))
+    labels[:, 1:3] = -100
+    if all_ignored:
+        labels.fill_(-100)
+
+    results, captured = [], []
+    for observe in (False, True):
+        args = [
+            tensor.detach().clone().requires_grad_(trainable == "all" or (trainable == "bias_only" and i >= 2))
+            for i, tensor in enumerate(tensors)
+        ]
+        context = _capture_chunk_tokens(captured) if observe else nullcontext()
+        with context, saved_tensors_hooks(lambda tensor: tensor.detach().clone(), lambda tensor: tensor):
+            loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+                args[0], labels, args[1], *args[2:], chunk_size=3
+            )
+            if loss.requires_grad:
+                loss.backward()
+        results.append((loss.detach(), *(arg.grad for arg in args)))
+
+    for actual, expected in zip(results[1], results[0], strict=True):
+        if expected is None:
+            assert actual is None
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    logits = F.linear(hidden, weight)
+    logits = logits + (F.linear(bias, tensors[3]) if bias_kind == "factored" else bias)
+    expected_tokens = F.cross_entropy(logits.reshape(-1, 19), labels.reshape(-1), reduction="none").reshape_as(labels)
+    assert len(captured) == 1
+    assert not captured[0].requires_grad
+    assert not torch._C._functorch.is_functorch_wrapped_tensor(captured[0])
+    torch.testing.assert_close(captured[0], expected_tokens)
 
 
 class _FullWeightAddCounter(TorchDispatchMode):
@@ -324,6 +483,80 @@ def test_liger_adapter_detaches_vendor_inputs_when_grad_disabled(monkeypatch: py
     assert loss.requires_grad is False
 
 
+def _install_fake_liger_ce_forward(monkeypatch: pytest.MonkeyPatch, forward_fn) -> None:
+    """Stub ``liger_kernel.ops.fused_linear_cross_entropy.fused_linear_cross_entropy_forward``."""
+    liger_pkg = types.ModuleType("liger_kernel")
+    liger_ops_pkg = types.ModuleType("liger_kernel.ops")
+    liger_ce_mod = types.ModuleType("liger_kernel.ops.fused_linear_cross_entropy")
+    liger_ce_mod.fused_linear_cross_entropy_forward = forward_fn
+    liger_ops_pkg.fused_linear_cross_entropy = liger_ce_mod
+    liger_pkg.ops = liger_ops_pkg
+
+    monkeypatch.setitem(sys.modules, "liger_kernel", liger_pkg)
+    monkeypatch.setitem(sys.modules, "liger_kernel.ops", liger_ops_pkg)
+    monkeypatch.setitem(sys.modules, "liger_kernel.ops.fused_linear_cross_entropy", liger_ce_mod)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("return_len", [6, 7])
+def test_liger_adapter_unpacks_6_and_7_tuple_forward_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    return_len: int,
+):
+    """Adapter handles both liger <0.8.0 (6-tuple) and >=0.8.0 (7-tuple with predicted_tokens)."""
+    from veomni.ops.kernels.loss.cross_entropy_loss.standard import liger_kernel as liger_row
+
+    expected_loss = torch.tensor(2.4)
+    expected_grad_hidden = torch.randn(8, 8)
+    expected_grad_weight = torch.randn(6, 8)
+    predicted_tokens_sentinel = torch.zeros(8, dtype=torch.long)
+
+    def spy(_input, weight, target, **kwargs):
+        if return_len == 6:
+            return expected_loss, None, None, expected_grad_hidden, expected_grad_weight, None
+        return (
+            expected_loss,
+            None,
+            None,
+            predicted_tokens_sentinel,
+            expected_grad_hidden,
+            expected_grad_weight,
+            None,
+        )
+
+    _install_fake_liger_ce_forward(monkeypatch, spy)
+
+    hidden = torch.randn(2, 4, 8, requires_grad=True)
+    weight = torch.randn(6, 8, requires_grad=True)
+    labels = torch.randint(0, 6, (2, 4))
+    loss, saved = liger_row.forward(hidden, labels, weight, num_items_in_batch=4, grad_enabled=True)
+
+    torch.testing.assert_close(loss, expected_loss / 4.0)
+    torch.testing.assert_close(saved.tensors[1], expected_grad_hidden / 4.0)
+    torch.testing.assert_close(saved.tensors[2], expected_grad_weight / 4.0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("return_len", [5, 8])
+def test_liger_adapter_rejects_unexpected_forward_tuple_length(
+    monkeypatch: pytest.MonkeyPatch,
+    return_len: int,
+):
+    """Adapter raises a clear RuntimeError on unsupported Liger return tuple lengths."""
+    from veomni.ops.kernels.loss.cross_entropy_loss.standard import liger_kernel as liger_row
+
+    def bad_spy(_input, weight, target, **kwargs):
+        return (torch.tensor(2.4),) + (None,) * (return_len - 1)
+
+    _install_fake_liger_ce_forward(monkeypatch, bad_spy)
+
+    hidden = torch.randn(2, 4, 8, requires_grad=True)
+    weight = torch.randn(6, 8, requires_grad=True)
+    labels = torch.randint(0, 6, (2, 4))
+    with pytest.raises(RuntimeError, match=f"Unexpected return tuple length {return_len}"):
+        liger_row.forward(hidden, labels, weight, grad_enabled=True)
+
+
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused CE needs a GPU")
 def test_liger_skips_vendor_weight_grad_buffer_under_no_grad(monkeypatch: pytest.MonkeyPatch):
     """Detach vendor inputs so Liger does not allocate the ``V×H`` weight buffer."""
@@ -339,8 +572,8 @@ def test_liger_skips_vendor_weight_grad_buffer_under_no_grad(monkeypatch: pytest
         result = real(*args, **kwargs)
         captured["input_requires_grad"] = hidden.requires_grad
         captured["weight_requires_grad"] = weight.requires_grad
-        captured["grad_hidden"] = result[3]
-        captured["grad_weight"] = result[4]
+        captured["grad_hidden"] = result[-3]
+        captured["grad_weight"] = result[-2]
         return result
 
     monkeypatch.setattr(liger_ce, "fused_linear_cross_entropy_forward", spy)
@@ -496,6 +729,132 @@ def test_chunk_loss_matches_eager_with_uneven_valid_tokens():
     assert torch.allclose(weight_e.grad, weight_o.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", [(13, 8), (2, 13, 8)])
+@pytest.mark.parametrize("frozen", [None, "hidden", "weight", "both"])
+@pytest.mark.parametrize("ignore_index", [-100, 2, 999])
+def test_npu_chunk_parity(monkeypatch, dtype, shape, frozen, ignore_index):
+    """Compare eager loss and gradients across dtypes, shapes and frozen inputs."""
+    torch.manual_seed(127)
+    hidden = torch.randn(shape, device="npu", dtype=dtype).requires_grad_(frozen not in ("hidden", "both"))
+    weight = torch.randn(19, 8, device="npu", dtype=dtype).requires_grad_(frozen not in ("weight", "both"))
+    labels = torch.randint(0, 19, shape[:-1], device="npu")
+    labels[..., :5] = ignore_index
+    logits = F.linear(hidden, weight).float()
+    reference = (
+        F.cross_entropy(logits.reshape(-1, 19), labels.reshape(-1), ignore_index=ignore_index, reduction="sum") / 31
+    )
+    native_forward = npu.torch_npu.npu_cross_entropy_loss
+    native_rows = []
+
+    def record_native_rows(logits, *args, **kwargs):
+        """Record the compacted row count passed to the real Ascend kernel."""
+        native_rows.append(logits.shape[0])
+        return native_forward(logits, *args, **kwargs)
+
+    monkeypatch.setattr(npu.torch_npu, "npu_cross_entropy_loss", record_native_rows)
+    op = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper
+    actual = op(hidden, labels, weight, ignore_index=ignore_index, num_items_in_batch=torch.tensor(31), chunk_size=4)
+    valid_rows = [(chunk != ignore_index).sum().item() for chunk in labels.cpu().split(4, dim=-1)]
+    assert native_rows
+    assert native_rows == [rows for rows in valid_rows if rows]
+    torch.testing.assert_close(actual, reference, atol=2e-5, rtol=2e-5)
+    inputs = tuple(value for value in (hidden, weight) if value.requires_grad)
+    if inputs:
+        expected = torch.autograd.grad(reference * 2.75, inputs)
+        grads = torch.autograd.grad(actual * 2.75, inputs)
+        for value, target in zip(grads, expected, strict=True):
+            torch.testing.assert_close(value, target, atol=2e-2 if dtype != torch.float32 else 2e-6, rtol=2e-2)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("count", [None, 0, 37, torch.tensor(0), torch.tensor(37)])
+def test_npu_all_ignore_compacts_before_projection(monkeypatch, count):
+    """Verify ignored chunks project zero rows and produce zero loss and gradients."""
+    hidden = torch.randn(2, 9, 7, device="npu", requires_grad=True)
+    weight = torch.randn(19, 7, device="npu", requires_grad=True)
+    labels = torch.full((2, 9), -100, device="npu")
+    original = F.linear
+    rows = []
+
+    def record(input, weight, bias=None):
+        """Record the compacted row count before forwarding to the real Linear."""
+        rows.append(input.shape[0])
+        return original(input, weight, bias)
+
+    monkeypatch.setattr(npu.F, "linear", record)
+    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(
+        hidden, labels, weight, chunk_size=4, num_items_in_batch=count
+    )
+    grads = torch.autograd.grad(loss, (hidden, weight))
+    assert rows == [0, 0, 0]
+    assert loss == 0
+    assert all(torch.count_nonzero(grad) == 0 for grad in grads)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", ["bias", "factored_bias", "observer"])
+def test_special_arguments_bypass_native_ce(monkeypatch, mode):
+    """Keep full/factored bias and token observation on the eager CE path."""
+    hidden, weight = torch.randn(3, 4), torch.randn(7, 4)
+    labels = torch.tensor([0, 1, 2])
+    monkeypatch.setattr(chunk_loss_impl, "can_use_fused_ce", lambda *args: True)
+
+    def fail(*args):
+        """Fail if a special-argument call reaches native CE."""
+        raise AssertionError("native CE must not consume bias or observer calls")
+
+    monkeypatch.setattr(chunk_loss_impl, "fused_linear_ce", fail)
+    kwargs = {}
+    if mode == "observer":
+        observed = []
+        kwargs["observe"] = lambda logits, labels: observed.append(logits.shape)
+    else:
+        kwargs["logits_bias"] = torch.randn(3, 2 if mode == "factored_bias" else 7)
+        if mode == "factored_bias":
+            kwargs["logits_bias_weight"] = torch.randn(7, 2)
+    loss = chunk_loss_impl._ce_loss_func(hidden, weight, labels, 3, -100, **kwargs)
+    assert torch.isfinite(loss)
+    if mode == "observer":
+        assert observed == [torch.Size([3, 7])]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_native_guard_rejects_cpu():
+    """Reject CPU tensors even when the optional native NPU backend is installed."""
+    assert not npu.can_use_fused_ce(torch.randn(3, 4), torch.randn(7, 4), torch.tensor([0, 1, 2]))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("ignore_index", [2, 999, -1])
+def test_custom_ignore_rejects_remaining_native_sentinel(ignore_index):
+    """Reject an unmasked native sentinel when the caller selects another ignore index."""
+    with pytest.raises(IndexError, match="out of bounds"):
+        npu.fused_linear_ce(
+            torch.randn(3, 4), torch.randn(7, 4), torch.tensor([0, -100, ignore_index]), 2, ignore_index
+        )
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires native NPU")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_native_guard_rejects_unsupported_inputs(monkeypatch):
+    """Reject unsupported labels, devices, dtypes, row counts and compilation."""
+    hidden = torch.randn(3, 4, device="npu")
+    weight = torch.randn(7, 4, device="npu")
+    labels = torch.tensor([0, 1, 2], device="npu")
+    assert npu.can_use_fused_ce(hidden, weight, labels)
+    assert not npu.can_use_fused_ce(hidden, weight, labels.to(torch.int32))
+    assert not npu.can_use_fused_ce(hidden, weight.cpu(), labels)
+    assert not npu.can_use_fused_ce(hidden.to(torch.bfloat16), weight, labels)
+    assert npu.can_use_fused_ce(hidden[:1].expand(200_000, -1), weight, labels[:1].expand(200_000))
+    assert not npu.can_use_fused_ce(hidden[:1].expand(200_001, -1), weight, labels[:1].expand(200_001))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert not npu.can_use_fused_ce(hidden, weight, labels)
+
+
 def test_chunk_loss_does_not_copy_full_noncontiguous_hidden():
     from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss
 
@@ -543,17 +902,34 @@ def test_chunk_loss_rejects_mismatched_empty_token_counts(hidden_shape, labels_s
         resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(hidden, labels, weight)
 
 
-def test_chunk_loss_empty_returns_connected_zero():
+@pytest.mark.parametrize("impl", ["eager", "chunk_loss"])
+def test_chunk_loss_empty_returns_connected_zero(impl):
     hidden = torch.empty(2, 0, 4, requires_grad=True)
     labels = torch.empty(2, 0, dtype=torch.long)
     weight = torch.randn(8, 4, requires_grad=True)
 
-    loss = resolve_op("cross_entropy_loss", "standard", "chunk_loss").wrapper(hidden, labels, weight)
+    loss = resolve_op("cross_entropy_loss", "standard", impl).wrapper(hidden, labels, weight)
 
     assert loss.item() == 0.0
     loss.backward()
     torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
     torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+
+def test_liger_empty_backward_returns_three_grads():
+    from veomni.ops.kernels.loss.cross_entropy_loss.standard import liger_kernel as liger_row
+
+    hidden = torch.empty(2, 0, 4, requires_grad=True)
+    labels = torch.empty(2, 0, dtype=torch.long)
+    weight = torch.randn(8, 4, requires_grad=True)
+
+    loss, saved = liger_row.forward(hidden, labels, weight, grad_enabled=True)
+    assert loss.item() == 0.0
+    grads = liger_row.backward(torch.ones_like(loss), saved)
+    assert len(grads) == 3
+    assert grads[0] is not None and grads[0].shape == hidden.shape
+    assert grads[1] is None
+    assert grads[2] is not None and grads[2].shape == weight.shape
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger fused CE needs a GPU")
