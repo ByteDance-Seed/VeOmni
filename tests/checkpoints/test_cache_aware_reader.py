@@ -287,7 +287,7 @@ def test_symlink_shard_still_loads_and_skips_advice(tmp_path):
 
 @pytest.mark.parametrize("layout", ["fused", "module", "trainable_only"])
 @pytest.mark.skipif(_NO_CACHE_ADVICE, reason="requires POSIX fadvise and O_NOFOLLOW")
-def test_enabled_reader_for_legacy_module_and_partial_model(tmp_path, monkeypatch, layout):
+def test_enabled_reader_for_checkpoint_layouts(tmp_path, monkeypatch, layout):
     from types import SimpleNamespace
 
     from veomni.checkpoint import dcp_checkpointer as module
@@ -321,6 +321,15 @@ def test_enabled_reader_for_legacy_module_and_partial_model(tmp_path, monkeypatc
     if layout == "trainable_only":
         restored.bias.requires_grad_(False)
     new_optimizer = torch.optim.AdamW([p for p in restored.parameters() if p.requires_grad], lr=0.001)
+    if layout == "fused":
+        original = restored.weight.detach().clone()
+        with pytest.raises(FileNotFoundError, match="split by state owner"):
+            module.DistributedCheckpointer.load(
+                str(checkpoint), {"model": restored, "optimizer": new_optimizer}, evict_source_cache=True
+            )
+        assert torch.equal(restored.weight, original)
+        assert not new_optimizer.state
+        return
     module.DistributedCheckpointer.load(
         str(checkpoint),
         {"model": restored, "optimizer": new_optimizer},

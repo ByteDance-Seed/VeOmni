@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import OmniModelRuntime
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.omni_model_runtime import OmniModelRuntime
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.trainer.callbacks.base import TrainerState
 from veomni.trainer.omni.omni_trainer import OmniTrainer, cascade_module_reshard
@@ -27,7 +27,7 @@ def test_the_export_stage_reaches_every_module_checkpoint_manager():
     managers = {name: MagicMock() for name in ("a", "b")}
     module_runtimes = {}
     for name, manager in managers.items():
-        runtime = ModuleRuntime.__new__(ModuleRuntime)
+        runtime = OmniModuleRuntime.__new__(OmniModuleRuntime)
         runtime.checkpoint = manager
         module_runtimes[name] = runtime
     trainer = OmniTrainer.__new__(OmniTrainer)
@@ -71,9 +71,11 @@ def _accumulate_grads(num_micro_steps: int) -> torch.Tensor:
     trainer.model_bwd_context = nullcontext()
     trainer.preforward = lambda micro_batch: micro_batch
 
-    micro_batch = {"x": torch.tensor([3.0, -1.0])}
+    # A fresh batch per micro-step: ``forward_backward_step`` clears the dict it is
+    # handed once the backward has consumed it, so reusing one would feed the
+    # second step an empty dict and raise KeyError('x').
     for _ in range(num_micro_steps):
-        trainer.forward_backward_step(micro_batch, num_micro_steps=num_micro_steps)
+        trainer.forward_backward_step({"x": torch.tensor([3.0, -1.0])}, num_micro_steps=num_micro_steps)
     return weight.grad
 
 

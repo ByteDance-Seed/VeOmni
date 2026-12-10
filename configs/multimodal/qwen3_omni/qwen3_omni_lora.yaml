@@ -1,7 +1,7 @@
 # LoRA fine-tuning config for Qwen3-Omni-MoE.
 #
 # Qwen3-Omni-MoE wraps the LM under a `thinker.` prefix; experts FQN is
-# `thinker.model.layers.*.mlp.experts.{gate_up_proj,down_proj}`. The wrapper
+# `thinker.model.language_model.layers.*.mlp.experts.{gate_up_proj,down_proj}`. The wrapper
 # auto-detects the fused experts layout regardless of where the experts module
 # sits in the model tree.
 # Tower freeze flags are ignored during LoRA training. LoRA targets determine
@@ -16,7 +16,7 @@ model:
     attn_implementation: flash_attention_2
     cross_entropy_loss_implementation: eager
     rms_norm_implementation: eager
-    swiglu_mlp_implementation: eager
+    gated_mlp_implementation: eager
     rotary_pos_emb_implementation: eager
   lora_config:
     rank: 16
@@ -28,8 +28,8 @@ model:
       - v_proj
       - o_proj
     target_parameters:
-      - thinker.model.layers.*.mlp.experts.gate_up_proj
-      - thinker.model.layers.*.mlp.experts.down_proj
+      - thinker.model.language_model.layers.*.mlp.experts.gate_up_proj
+      - thinker.model.language_model.layers.*.mlp.experts.down_proj
     share_expert_lora: true
   optimizer:
     lr: 1.0e-4
