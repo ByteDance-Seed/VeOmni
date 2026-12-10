@@ -15,17 +15,14 @@
 
 The decoder denoises K canvases against one clean encoder cache. Canvas ``k``
 may read a *prefix* of that cache and its own noisy tokens, nothing else -- the
-holes are the other canvases. ``dllm_attention`` serves the same semantics by
-materialising them: it gathers a private copy of every canvas's visible prefix
-and concatenates ``prefix || canvas`` into one contiguous KV per segment, so
-the KV it computes on grows as ``K*P + K^2*C/2`` and is built twice per layer.
-
-Here the cache is read where it already lives. Each query tile carries the
-half-open interval ``[lo, hi)`` of clean keys it may see, so the KV is
-``P + K*C`` and no copy is made. The interval is why this kernel needs no
-notion of prompts, blocks, padding or windows: left padding moves ``lo``, a
-sliding layer moves ``lo``, the future canvases move ``hi``, and the kernel
-only ever compares an index against two numbers.
+holes are the other canvases. Rather than gathering a private copy of every
+canvas's visible prefix and concatenating ``prefix || canvas`` per segment
+(which would grow KV to ``K*P + K^2*C/2``), the cache is read where it already
+lives. Each query tile carries the half-open interval ``[lo, hi)`` of clean keys
+it may see, so the KV stays ``P + K*C`` and no copy is made. The interval is why
+this kernel needs no notion of prompts, blocks, padding or windows: left padding
+moves ``lo``, a sliding layer moves ``lo``, the future canvases move ``hi``, and
+the kernel only ever compares an index against two numbers.
 
 A tile never straddles a canvas, so its interval is a scalar pair rather than a
 mask. That is what keeps the visibility out of the inner loop: the forward and
@@ -75,8 +72,7 @@ def _fwd_tiles(headdim: int, canvas_length: int, element_size: int) -> tuple[int
 
     The output accumulator is one ``BLOCK_M x head_dim`` fp32 tile in registers
     and the operands are resident in shared memory for the whole loop, so both
-    have to shrink as the head widens -- the same reason ``dllm_attention``
-    steps its own tiles down at 256 and 512, and these are its sizes there.
+    have to shrink as the head widens (stepping tiles down at 256 and 512).
     fp32 halves them again, being the same tile at twice the bytes.
 
     These are a starting point, not the final choice: `_schedule` narrows them
@@ -97,10 +93,9 @@ def _fwd_tiles(headdim: int, canvas_length: int, element_size: int) -> tuple[int
 def _dkdv_tiles(headdim: int, canvas_length: int, element_size: int) -> tuple[int, int, int | None]:
     """``(BLOCK_M, BLOCK_N, maxnreg)`` for ``dkdv``, which holds two accumulators.
 
-    The narrow-head row runs uncapped, as ``dllm_attention`` runs its own dK/dV
-    kernel. Two ``128 x 128`` fp32 accumulators are 128 registers per thread on
-    their own, so a 128 cap there would spend the whole budget on them and
-    spill everything else.
+    The narrow-head row runs uncapped: two ``128 x 128`` fp32 accumulators are
+    128 registers per thread on their own, so a 128 cap there would spend the
+    whole budget on them and spill everything else.
     """
     if headdim <= 128:
         block_m, block_n, maxnreg = 32, 128, None

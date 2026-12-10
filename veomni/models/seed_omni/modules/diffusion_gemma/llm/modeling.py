@@ -84,7 +84,6 @@ _FFPA_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 FLASH_HEAD_DIM_LIMIT = 256
 
 _HOLE_KERNEL: Callable | None = None
-_DG_PREFIX_KERNEL: Callable | None = None
 _FLASH_VARLEN: Callable | None = None
 _WIDE_VARLEN: Callable | None = None
 
@@ -96,15 +95,6 @@ def _load_hole_kernel() -> Callable:
 
         _HOLE_KERNEL = dllm_hole_attention
     return _HOLE_KERNEL
-
-
-def _load_dg_prefix_kernel() -> Callable:
-    global _DG_PREFIX_KERNEL
-    if _DG_PREFIX_KERNEL is None:
-        from ......ops.kernels.dllm_attention import dllm_attention
-
-        _DG_PREFIX_KERNEL = dllm_attention
-    return _DG_PREFIX_KERNEL
 
 
 def _load_flash_varlen() -> Callable:
@@ -585,80 +575,6 @@ def should_use_varlen_encoder(config: DiffusionGemmaTextConfig, device: torch.de
     if implementation not in _SDPA_ATTENTION_IMPLS:
         raise ValueError(f"a packed encoder row off CUDA requires sdpa, got {implementation!r}.")
     return False
-
-
-def encoder_visible_from_decoder_mask(
-    attention_mask: torch.Tensor | None,
-    cache_len: int,
-    batch_size: int,
-    device: torch.device,
-    sliding_window: int | None = None,
-) -> torch.Tensor:
-    if attention_mask is None:
-        if sliding_window is None:
-            return torch.ones(batch_size, cache_len, dtype=torch.bool, device=device)
-        visible = torch.zeros(batch_size, cache_len, dtype=torch.bool, device=device)
-        keep = min(max(sliding_window - 1, 0), cache_len)
-        if keep:
-            visible[:, -keep:] = True
-        return visible
-    if attention_mask.dim() == 4:
-        attention_mask = attention_mask[:, 0, 0, :]
-    if attention_mask.dim() != 2 or attention_mask.shape[-1] < cache_len:
-        raise ValueError(f"invalid decoder mask shape {tuple(attention_mask.shape)} for cache_len={cache_len}.")
-    encoder = attention_mask[:, :cache_len]
-    return encoder if encoder.dtype == torch.bool else (encoder >= 0)
-
-
-def should_use_dg_prefix_decoder(
-    config: DiffusionGemmaTextConfig, query_states: torch.Tensor, dropout: float | int
-) -> bool:
-    if not getattr(config, "attn_dg_prefix", False) or not query_states.is_cuda:
-        return False
-    if dropout:
-        raise ValueError("attn_dg_prefix does not support attention dropout; keep attention_dropout at 0.")
-    return True
-
-
-def dg_prefix_decoder_attention(
-    query_states: torch.Tensor,
-    canvas_key_states: torch.Tensor,
-    canvas_value_states: torch.Tensor,
-    encoder_key_states: torch.Tensor,
-    encoder_value_states: torch.Tensor,
-    encoder_visible: torch.Tensor,
-    sm_scale: float = 1.0,
-    canvas_groups: int = 1,
-) -> torch.Tensor:
-    kernel = _load_dg_prefix_kernel()
-    batch, heads, cache_len, dim = encoder_key_states.shape
-    segments = batch * canvas_groups
-    visible = encoder_visible.bool()
-    lengths = visible.sum(dim=-1)
-    coords = visible.nonzero(as_tuple=False)
-    if coords.numel() == 0:
-        prefix_k = encoder_key_states.new_empty(1, heads, 0, dim)
-        prefix_v = encoder_value_states.new_empty(1, heads, 0, dim)
-    else:
-        flat = torch.div(coords[:, 0], canvas_groups, rounding_mode="floor") * cache_len + coords[:, 1]
-        k_flat = encoder_key_states.permute(0, 2, 1, 3).reshape(batch * cache_len, heads, dim)
-        v_flat = encoder_value_states.permute(0, 2, 1, 3).reshape(batch * cache_len, heads, dim)
-        prefix_k = k_flat.index_select(0, flat).permute(1, 0, 2).unsqueeze(0).contiguous()
-        prefix_v = v_flat.index_select(0, flat).permute(1, 0, 2).unsqueeze(0).contiguous()
-    cu_prefix = torch.zeros(segments + 1, device=encoder_key_states.device, dtype=torch.int32)
-    cu_prefix[1:] = lengths.to(torch.int32).cumsum(0)
-
-    q_batch, q_heads, canvas, q_dim = query_states.shape
-    q_packed = query_states.permute(1, 0, 2, 3).contiguous().view(1, q_heads, q_batch * canvas, q_dim)
-    cu_q = torch.arange(0, (q_batch + 1) * canvas, canvas, device=query_states.device, dtype=torch.int32)
-    ck_packed = canvas_key_states.permute(1, 0, 2, 3).contiguous().view(1, heads, q_batch * canvas, dim)
-    cv_packed = canvas_value_states.permute(1, 0, 2, 3).contiguous().view(1, heads, q_batch * canvas, dim)
-
-    packed_out = kernel(q_packed, prefix_k, prefix_v, ck_packed, cv_packed, cu_q, cu_prefix, sm_scale=sm_scale)
-    output = packed_out.view(q_batch, canvas, packed_out.shape[2], packed_out.shape[3])
-    if prefix_k.numel() == 0:
-        output = output + (encoder_key_states.sum() + encoder_value_states.sum()) * 0
-    return output
 
 
 def hole_decoder_attention(
@@ -1459,7 +1375,6 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
         if past_key_values is not None:
             encoder_key_states = past_key_values.layers[self.layer_idx].keys
             encoder_value_states = past_key_values.layers[self.layer_idx].values
-            dropout = self.attention_dropout if self.training else 0.0
             if canvas_interval is not None:
                 clean_lo, clean_hi = canvas_interval
                 sharded_heads = get_parallel_state().sp_enabled
@@ -1486,31 +1401,6 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
                 if sharded_heads:
                     attn_output = gather_attention_heads(attn_output)
                 attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
-                return self.o_proj(attn_output), None
-
-            if should_use_dg_prefix_decoder(self.config, query_states, dropout):
-                refuse_decoder_path_under_sequence_parallelism(
-                    "`attn_dg_prefix` on the decoder",
-                    "it gathers each canvas's visible prefix out of the cache in one piece.",
-                )
-                encoder_visible = encoder_visible_from_decoder_mask(
-                    attention_mask,
-                    encoder_key_states.shape[2],
-                    query_states.shape[0],
-                    query_states.device,
-                    sliding_window=self.sliding_window if attention_mask is None else None,
-                )
-                attn_output = dg_prefix_decoder_attention(
-                    query_states,
-                    key_states,
-                    value_states,
-                    encoder_key_states,
-                    encoder_value_states,
-                    encoder_visible,
-                    sm_scale=self.scaling,
-                    canvas_groups=canvas_groups,
-                )
-                attn_output = attn_output.reshape(*input_shape, -1).contiguous()
                 return self.o_proj(attn_output), None
 
             refuse_decoder_path_under_sequence_parallelism(

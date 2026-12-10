@@ -779,12 +779,9 @@ def wide_varlen_attention(
 
     On the production path, where ``max_seqlen`` is known, ``cu_seqlens`` is
     taken on trust and the kernel clamps every bound into the row instead. That
-    is deliberate: ``dllm_attention``'s per-segment ``.item()`` loop is why
-    ``flat_seq`` beats ``flat_batch`` on the sliding layers by 3x, and a
-    validating read here would put the same synchronisation back into five
-    layers of every step. A malformed prefix sum therefore gives a wrong answer
-    rather than an out-of-bounds read, and the equivalence test is what stands
-    between the two.
+    avoids putting a host synchronisation into every layer on every step. A
+    malformed prefix sum therefore gives a wrong answer rather than an
+    out-of-bounds read, and the equivalence test is what stands between the two.
     """
     _validate(query, key, value, cu_seqlens, sm_scale)
     if max_seqlen is None:
