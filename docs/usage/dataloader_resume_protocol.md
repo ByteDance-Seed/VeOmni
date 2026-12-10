@@ -42,11 +42,11 @@ The built-in restore path is:
 2. The optional [main-process dynamic batcher](../../veomni/data/dynamic_batching.py#L413)
    forwards the hook to the [distributed loader](../../veomni/data/data_loader.py#L55),
    which forwards it to its dataset.
-3. The optional [worker-side batching dataset](../../veomni/data/dataset.py#L1571)
-   forwards it to the [multi-source dataset](../../veomni/data/dataset.py#L719).
+3. The optional [worker-side batching dataset](../../veomni/data/dataset.py#L1674)
+   forwards it to the [multi-source dataset](../../veomni/data/dataset.py#L785).
 4. The callback loads the loader state and then restores the saved trainer RNG
    state. The multi-source dataset consumes the supplied epoch when it
-   [loads legacy state](../../veomni/data/dataset.py#L914); depending on the
+   [loads legacy state](../../veomni/data/dataset.py#L1011); depending on the
    loader, that can happen during the load or when iteration starts later.
 
 The hook must not advance or reset a source cursor, create an iterator, consume

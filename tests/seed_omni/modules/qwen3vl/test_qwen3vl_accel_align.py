@@ -33,7 +33,6 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.data.seed_omni.collator import SeedOmniCollator
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.qwen3vl.text_encoder.chat_template import Qwen3VLChatTemplate
@@ -41,6 +40,7 @@ from veomni.models.seed_omni.modules.qwen3vl.text_encoder.processing import Qwen
 from veomni.models.seed_omni.modules.qwen3vl.vision.processing import Qwen3VLVisionPreprocessor
 from veomni.models.seed_omni.processing_omni import OmniProcessor
 from veomni.models.seed_omni.utils.conversation import ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
