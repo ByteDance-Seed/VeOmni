@@ -95,7 +95,8 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
     not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
     reason="CANN Lightning Indexer requires Ascend NPU and cann_ops_transformer",
 )
-def test_npu_ascendc_dispatch_matches_eager_selection():
+@pytest.mark.parametrize("give_cu", [True, False], ids=["packed-cu", "packed-only"])
+def test_npu_ascendc_dispatch_matches_eager_selection(give_cu: bool):
     """One indexer forward, both rows: the dispatch feeds each row its contract."""
     modeling = _load_qwen4_exp_modeling()
 
@@ -103,8 +104,8 @@ def test_npu_ascendc_dispatch_matches_eager_selection():
     device = "npu"
     hidden = torch.randn(1, 30, 8, device=device, dtype=torch.bfloat16)
     positions = (torch.ones(1, 30, 128, device=device), torch.zeros(1, 30, 128, device=device))
-    boundaries = torch.tensor([0, 9, 25, 30], dtype=torch.int32, device=device)
     packed = [9, 16, 5]
+    boundaries = torch.tensor([0, 9, 25, 30], dtype=torch.int32, device=device) if give_cu else None
     indexer = SimpleNamespace(
         index_kv_heads=1,
         index_n_heads=2,
