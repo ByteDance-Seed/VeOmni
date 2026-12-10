@@ -8,8 +8,8 @@
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_train.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_libero_lerobot_v3.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager

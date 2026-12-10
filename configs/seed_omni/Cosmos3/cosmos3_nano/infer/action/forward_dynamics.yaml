@@ -2,7 +2,7 @@
 # generation_kwargs.action_path is a JSON list of action rows; every row stays
 # clean while the later video frames are denoised.
 #
-#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/forward_dynamics.yaml \
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/forward_dynamics.yaml \
 #     --model.model_path /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano \
 #     --infer.prompt '<prompt>' \
 #     --infer.videos /path/to/clip.mp4 \
@@ -11,10 +11,10 @@
 model:
   model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer_forward_dynamics.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/modules_forward_dynamics.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
     infer_graph:
-      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_forward_dynamics.yaml
+      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_forward_dynamics.yaml
     infer_type: forward_dynamics
   ops_implementation:
     attn_implementation: flash_attention_2

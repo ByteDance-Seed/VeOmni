@@ -10,7 +10,7 @@ model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
     modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_droid.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
@@ -51,7 +51,7 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: /mnt/hdfs/user_dir/veomni_omni/datasets/cosmos3/DROID_mini/seedomni
+  train_path: /mnt/hdfs/veomni/datasets/DROID_mini/seedomni
   train_size: 1000000000000
   # mapping, not iterable: its sampler cursor resumes exactly. A plain iterable dataset sharded
   # over more than one dp rank saves no cursor, so a resumed run would restart the stream.

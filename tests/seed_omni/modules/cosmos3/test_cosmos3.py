@@ -1026,7 +1026,7 @@ def test_online_wam_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1103,7 +1103,7 @@ def test_online_forward_dynamics_graph_trains_the_video():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1180,7 +1180,7 @@ def test_online_inverse_dynamics_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1267,7 +1267,7 @@ def test_joint_batch_counts_each_drawn_mode():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1297,7 +1297,7 @@ def test_action_recipes_share_one_graph():
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
     expected = {
-        "libero_lerobot_v3_wam.yaml": ("cosmos3_libero_lerobot_v3", "wam", "modules_train.yaml"),
+        "libero_lerobot_v3_wam.yaml": ("cosmos3_libero_lerobot_v3", "wam", "modules_libero_lerobot_v3.yaml"),
         "droid_wam.yaml": ("cosmos3_droid", "wam", "modules_droid.yaml"),
         "droid_forward_dynamics.yaml": ("cosmos3_droid", "forward_dynamics", "modules_droid.yaml"),
     }
@@ -1308,8 +1308,8 @@ def test_action_recipes_share_one_graph():
         assert recipe["data"]["mm_configs"]["mode"] == mode
         assert recipe["model"]["model_config"]["modules"].endswith(modules_name)
         graphs.add(recipe["model"]["model_config"]["train_graph"])
-    assert graphs == {"configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online.yaml"}
-    libero = yaml.safe_load((root / "modules_train.yaml").read_text())
+    assert graphs == {"configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"}
+    libero = yaml.safe_load((root / "modules_libero_lerobot_v3.yaml").read_text())
     droid = yaml.safe_load((root / "modules_droid.yaml").read_text())
     assert libero["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
@@ -1323,8 +1323,8 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
     import yaml
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
-    t2v = yaml.safe_load((root / "t2v/modules_train.yaml").read_text())
-    action = yaml.safe_load((root / "action/modules_train.yaml").read_text())
+    t2v = yaml.safe_load((root / "t2v/modules_t2v.yaml").read_text())
+    action = yaml.safe_load((root / "action/modules_libero_lerobot_v3.yaml").read_text())
     assert t2v["cosmos3_flow_connector"]["model_config"]["freeze_action"] is True
     assert action["cosmos3_flow_connector"]["model_config"]["freeze_action"] is False
 
@@ -1332,10 +1332,10 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
 @pytest.mark.parametrize(
     "name",
     [
-        "t2v/modules_train.yaml",
-        "action/modules_train.yaml",
+        "t2v/modules_t2v.yaml",
+        "action/modules_libero_lerobot_v3.yaml",
         "action/modules_droid.yaml",
-        "t2v/modules_offline_embedding.yaml",
+        "t2v/modules_offline_embedding_t2v.yaml",
     ],
 )
 def test_only_the_mot_recomputes(name):

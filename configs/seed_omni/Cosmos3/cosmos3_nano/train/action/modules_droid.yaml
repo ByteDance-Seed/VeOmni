@@ -1,5 +1,5 @@
 # Cosmos3-Nano DROID action modules. Shared by droid_wam and droid_forward_dynamics.
-# LIBERO SFT uses modules_train.yaml (20 fps, resolution 256).
+# LIBERO SFT uses modules_libero_lerobot_v3.yaml (20 fps, resolution 256).
 #
 # Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
 # module with decoder blocks; the others have nothing to recompute and do not support it.
