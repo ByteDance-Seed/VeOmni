@@ -21,12 +21,11 @@ import torch
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
-from veomni.models.seed_omni.modules.janus.vqvae.accelerated.accelerated import _FUSED_CE_IMPLS
+from veomni.models.seed_omni.modules.janus.vqvae.modeling import _FUSED_CE_IMPLS
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
@@ -87,13 +86,23 @@ _VQ_CONFIG = {
 
 
 @_CPU
-def test_every_module_registers_config_model_accelerated_and_processor():
+def test_every_module_registers_config_model_and_processor():
+    """Each Janus module resolves through the config and model registries.
+
+    There is one class per module, so the useful check is that the registry
+    entries exist, build a class, and that class is a SeedOmni module carrying
+    its own graph hooks.
+    """
+    from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
+    from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
+
     for name in MODULES:
         assert name in OMNI_CONFIG_REGISTRY, name
         assert name in OMNI_MODEL_REGISTRY, name
-        assert name in OMNI_ACCELERATED_MODEL_REGISTRY, name
         # Registry lookups are factories, so the entry has to be called.
-        assert issubclass(OMNI_ACCELERATED_MODEL_REGISTRY[name](), OMNI_MODEL_REGISTRY[name]()), name
+        module_cls = OMNI_MODEL_REGISTRY[name]()
+        assert issubclass(module_cls, PretrainedOmniModule), name
+        assert issubclass(module_cls, BaseMixin), name
     # Only the towers bind a processor; the backbone and the vocabulary module
     # have nothing to preprocess on the CPU side.
     assert "janus_siglip" in OMNI_PROCESSOR_REGISTRY
@@ -125,7 +134,7 @@ def test_the_vq_head_scores_on_every_cross_entropy_backend(impl):
         else:
             pytest.importorskip("flash_attn", reason="chunk_loss needs the flash-attn kernels")
 
-    VQVAE = OMNI_ACCELERATED_MODEL_REGISTRY["janus_vqvae"]()
+    VQVAE = OMNI_MODEL_REGISTRY["janus_vqvae"]()
     cfg = OMNI_CONFIG_REGISTRY["janus_vqvae"]()(
         vq_config=_VQ_CONFIG,
         ops_implementation=make_eager_ops_config(cross_entropy_loss_implementation=impl),
@@ -181,7 +190,7 @@ def test_the_fused_vq_backend_accepts_the_batched_training_shape(impl):
         pytest.skip(f"{impl} needs a CUDA device")
 
     device = torch.device(get_device_type())
-    Acc = OMNI_ACCELERATED_MODEL_REGISTRY["janus_vqvae"]()
+    Acc = OMNI_MODEL_REGISTRY["janus_vqvae"]()
     cfg = OMNI_CONFIG_REGISTRY["janus_vqvae"]()(
         vq_config=_VQ_CONFIG,
         ops_implementation=make_eager_ops_config(cross_entropy_loss_implementation=impl),
@@ -217,7 +226,7 @@ def test_the_fused_vq_backend_matches_eager_with_the_real_head_bias(impl):
 
     def _module(backend: str, device: torch.device):
         torch.manual_seed(0)
-        Acc = OMNI_ACCELERATED_MODEL_REGISTRY["janus_vqvae"]()
+        Acc = OMNI_MODEL_REGISTRY["janus_vqvae"]()
         cfg = OMNI_CONFIG_REGISTRY["janus_vqvae"]()(
             vq_config=_VQ_CONFIG,
             ops_implementation=make_eager_ops_config(cross_entropy_loss_implementation=backend),
@@ -272,12 +281,12 @@ def test_the_training_hooks_accept_collated_multisource_metadata():
     A signature that only names ``conversation_list`` fails before the first
     media forward.
     """
-    siglip = OMNI_ACCELERATED_MODEL_REGISTRY["janus_siglip"]()(
+    siglip = OMNI_MODEL_REGISTRY["janus_siglip"]()(
         OMNI_CONFIG_REGISTRY["janus_siglip"]()(
             vision_config=_VISION_CONFIG, ops_implementation=make_eager_ops_config()
         )
     )
-    vqvae = OMNI_ACCELERATED_MODEL_REGISTRY["janus_vqvae"]()(
+    vqvae = OMNI_MODEL_REGISTRY["janus_vqvae"]()(
         OMNI_CONFIG_REGISTRY["janus_vqvae"]()(vq_config=_VQ_CONFIG, ops_implementation=make_eager_ops_config())
     )
     vqvae._image_processor = _vqvae_processor()

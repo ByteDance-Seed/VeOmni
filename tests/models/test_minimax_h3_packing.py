@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import inspect
 from datetime import timedelta
 
 import pytest
@@ -18,6 +19,7 @@ from veomni.models.diffusers.minimax_h3.minimax_h3_condition.modeling_minimax_h3
     MiniMaxH3ConditionModel,
 )
 from veomni.models.diffusers.minimax_h3.minimax_h3_core import minimax_h3_dit, packed_sequence
+from veomni.models.diffusers.minimax_h3.minimax_h3_core.batch_packing import pack_samples
 from veomni.models.diffusers.minimax_h3.minimax_h3_transformer.configuration_minimax_h3_transformer import (
     MiniMaxH3DiTModelConfig,
 )
@@ -133,6 +135,7 @@ def test_default_noise_sampling_preserves_rng():
 
 
 def raw_sample(text_len=3, task="fl2va", refs=None, latent_t=2, latent_h=4, latent_w=6, audio_t=3, keyframes=(0,)):
+    """Build synthetic target latents and modality-specific reference anchors."""
     geometry = dict(
         text_len=text_len, latent_t=latent_t, latent_h=latent_h, latent_w=latent_w, audio_t=audio_t, audio_channel=2
     )
@@ -151,6 +154,8 @@ def raw_sample(text_len=3, task="fl2va", refs=None, latent_t=2, latent_h=4, late
     )
     if pk["cond_rows"]:
         row[anchor_key] = torch.randn(pk["cond_rows"], 96)
+    if pk.get("audio_cond_rows", 0):
+        row["ref_audio_anchor"] = torch.randn(pk["audio_cond_rows"], 32)
     return row
 
 
@@ -378,7 +383,9 @@ def test_paired_cache_rejects_missing_visual_sources(task):
         condition_model().add_unconditional_cache(raw_sample(task=task))
 
 
-def test_ref_prompt_preserves_reference_order_and_video_timestamps(monkeypatch):
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_ref_prompt_preserves_reference_order_and_video_timestamps(monkeypatch, with_audio):
+    """Preserve multimodal reference order and sampled video timestamps in the prompt."""
     import numpy as np
 
     from veomni.models.diffusers.minimax_h3.minimax_h3_core import minimax_h3_text_encoder as text
@@ -403,10 +410,15 @@ def test_ref_prompt_preserves_reference_order_and_video_timestamps(monkeypatch):
         {"kind": "video", "prepared_frames": [np.zeros((2, 2, 3)) for _ in range(24)], "ref_audio_t": 0},
         {"kind": "image", "prepared_image": object()},
     ]
+    if with_audio:
+        refs[0].update(kind="video_audio", ref_audio_t=40)
+        refs.append({"kind": "audio", "ref_audio_t": 10})
     text.prepare_ref_prompt(None, None, " ", refs)
     assert observed == {
         "prompt": " ",
-        "labels": [("video", 1), ("image", 1)],
+        "labels": [("audio", 1), ("video", 1), ("image", 1), ("audio", 2)]
+        if with_audio
+        else [("video", 1), ("image", 1)],
         "images": [3],
         "videos": [[2]],
         "timestamps": [[0.25]],
@@ -645,10 +657,17 @@ def test_packed_outputs_losses_and_gradients_match_serial(task, checkpointing):
     expected = serial(base, samples)
     entries = {id(block): 0 for block in packed.dit.blocks}
 
-    def record(module, inputs):
-        entries[id(module)] += 1
+    def make_record(block):
+        def record(module, inputs):
+            entries[id(block)] += 1
 
-    handles = [block.register_forward_pre_hook(record) for block in packed.dit.blocks]
+        return record
+
+    # Hook each block's `adaln_proj` child rather than the block itself: transformers
+    # 5.23.0 moved `GradientCheckpointingLayer` checkpointing from `__call__` into a
+    # `forward` wrapper, so hooks on the checkpointed module no longer fire on the
+    # backward replay. Hooks inside it still see every recomputation.
+    handles = [block.adaln_proj.register_forward_pre_hook(make_record(block)) for block in packed.dit.blocks]
     calls = []
     handle = packed.dit.register_forward_hook(lambda *args: calls.append(1))
     actual = packed(**batch(samples))
@@ -824,35 +843,49 @@ def test_ref2va_variable_reference_layouts_and_target_only_loss():
     assert [p.shape for p in actual.predictions[1]] == [(2, 32, 3)] * 2
 
 
-def test_audio_refs_fail_closed():
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_audio_refs_reject_missing_or_mismatched_anchors():
+    """Reject audio anchors that disagree with the prepared reference layout."""
     cond = condition_model()
     row = raw_sample(task="ref2va")
     row["ref_audio_anchor"] = torch.ones(2, 32)
-    with pytest.raises(NotImplementedError, match="audio"):
+    with pytest.raises(ValueError, match="audio"):
         prepare(cond, [row])
-    with pytest.raises(NotImplementedError, match="audio"):
-        raw_sample(task="ref2va", refs=[{"kind": "audio", "ref_audio_t": 2}])
+    row = raw_sample(task="ref2va", refs=[{"kind": "audio", "ref_audio_t": 2}])
+    row.pop("ref_audio_anchor")
+    with pytest.raises(ValueError, match="audio"):
+        prepare(cond, [row])
 
 
 @pytest.mark.parametrize("audio_channel", [1, 2])
-def test_visual_ref_layout_matches_native_inference(audio_channel):
-    from veomni.models.diffusers.minimax_h3.inference import MiniMaxH3Unit_PackedSequenceBuilder
+@pytest.mark.parametrize("audio_refs", [False, True])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_inference_delegates_reference_packing(monkeypatch, audio_channel, audio_refs):
+    """Ensure the inference wrapper forwards all geometry to the shared builder."""
+    from veomni.models.diffusers.minimax_h3 import inference
 
     refs = [
         {"kind": "image", "latent_t": 1, "latent_h": 2, "latent_w": 4},
         {"kind": "video", "latent_t": 3, "latent_h": 6, "latent_w": 4},
     ]
+    if audio_refs:
+        refs[1].update(kind="video_audio", ref_audio_t=4)
+        refs += [{"kind": "audio", "ref_audio_t": 2}]
     kwargs = dict(
         text_len=7, latent_t=2, latent_h=4, latent_w=6, audio_t=3, ref_blocks=refs, audio_channel=audio_channel
     )
-    expected = MiniMaxH3Unit_PackedSequenceBuilder()._build_packed_ref2va(**kwargs)
-    actual = packed_sequence.build_packed_ref2va(**kwargs)
-    for key, value in expected.items():
-        if torch.is_tensor(value):
-            torch.testing.assert_close(actual[key], value, rtol=0, atol=1e-12)
-        else:
-            assert actual[key] == value
-    assert actual["cu_seqlens"].tolist() == [0, actual["seq_len"]]
+    expected = object()
+
+    def capture(*args, **forwarded):
+        """Check delegation independently of the shared layout implementation."""
+        bound = signature.bind(*args, **forwarded)
+        assert bound.arguments == kwargs
+        return expected
+
+    signature = inspect.signature(packed_sequence.build_packed_ref2va)
+    assert inference.build_packed_ref2va is packed_sequence.build_packed_ref2va
+    monkeypatch.setattr(inference, "build_packed_ref2va", capture)
+    assert inference.MiniMaxH3Unit_PackedSequenceBuilder()._build_packed_ref2va(**kwargs) is expected
 
 
 def test_host_bounds_match_packed_layouts():
@@ -931,8 +964,15 @@ def test_sequence_parallel_padding_remains_forward_local(monkeypatch, task):
 
 
 def _check_sequence_parallel_gradients(rank, init_method, cases):
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
+        # MiniMax owns the sequence exchange and passes skip_ulysses. The state
+        # still has to exist: veomni_sdpa and flash call get_parallel_state()
+        # before they honor skip_ulysses, and a default state does not multiply
+        # to this world size.
+        _init_parallel_state(dp_size=1, ulysses_size=2, device_type="cpu")
         minimax_h3_dit.get_ulysses_sequence_parallel_group = lambda: dist.group.WORLD
         for case, heads, state, sample, expected_loss, expected_grads in cases:
             model = tiny_model(heads)
@@ -947,11 +987,13 @@ def _check_sequence_parallel_gradients(rank, init_method, cases):
                 torch.testing.assert_close(grad / 2, expected_grads[name], rtol=2e-4, atol=2e-5, msg=f"{case} {name}")
     finally:
         dist.destroy_process_group()
+        clear_parallel_state()
 
 
 @pytest.mark.launch_plan(provider=_CI_CPU_2)
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo required")
 def test_sequence_parallel_gradients_match_single_rank_after_sp_average(tmp_path):
+    """Match packed SP predictions and averaged gradients to the unsharded model."""
     cases = []
     # Two heads leave one head block per SP rank; four heads exercise the pipelined multi-block exchange.
     for task, heads in (("fl2va", 2), ("ref2va", 2), ("fl2va", 4)):
@@ -962,6 +1004,14 @@ def test_sequence_parallel_gradients_match_single_rank_after_sp_average(tmp_path
         loss.backward()
         grads = {name: param.grad.clone() for name, param in model.named_parameters()}
         cases.append((f"{task} heads={heads}", heads, model.state_dict(), sample, loss.detach(), grads))
+    for audio_only in (False, True):
+        torch.manual_seed(5)
+        model = tiny_model()
+        sample = prepare(cfg_condition(), [audio_ref_raw(paired=True, audio_only=audio_only)])[0]
+        loss = sum(model(**sample).loss.values())
+        loss.backward()
+        grads = {name: param.grad.clone() for name, param in model.named_parameters()}
+        cases.append((f"audio-reference audio_only={audio_only}", 2, model.state_dict(), sample, loss.detach(), grads))
     mp.spawn(
         _check_sequence_parallel_gradients, args=((tmp_path / "rendezvous").as_uri(), cases), nprocs=_CI_CPU_2.nproc
     )
@@ -1065,6 +1115,15 @@ def test_flash_backend_defers_kernel_until_first_forward(monkeypatch, multisampl
     assert loads == ["veomni_flash_attention_2"]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("missing", ["packed_seq_params", "refiner_packed_seq_params"])
+def test_packed_forward_requires_both_sequence_bounds(missing):
+    inputs, _ = pack_samples(prepare(condition_model(), [raw_sample(3), raw_sample(7)]))
+    inputs[missing] = None
+    with pytest.raises(ValueError, match=missing):
+        tiny_model().dit(**inputs, packed_batch=True)
+
+
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_packed_sdpa_slices_with_host_bounds(monkeypatch, checkpointing):
     sdpa = minimax_h3_dit._sdpa_varlen_attention
@@ -1144,3 +1203,670 @@ def test_invalid_precision_and_legacy_tail_fail_closed():
         prepare(condition_model(), [row])
     with pytest.raises(ValueError, match="nonempty"):
         model(x=[])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_h3_foundation_loader_preserves_official_fp32_islands(dtype):
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.auto import build_foundation_model
+
+    model = build_foundation_model(
+        tiny_model().config, init_device="cpu", torch_dtype=dtype, ops_implementation=make_eager_ops_config()
+    )
+    ordinary_dtype = getattr(torch, dtype)
+    islands = (
+        model.dit.video_patch_proj,
+        model.dit.audio_patch_proj,
+        model.dit.time_embedder.proj_in,
+        model.dit.time_embedder.proj_out,
+        model.dit.final_layer.video_out,
+        model.dit.final_layer.audio_out,
+    )
+    assert all(p.dtype == torch.float32 for module in islands for p in module.parameters())
+    assert model.dit.condition_proj.weight.dtype == ordinary_dtype
+    assert model.dit.blocks[0].adaln_proj.linear.weight.dtype == ordinary_dtype
+    expected = tiny_model()
+    assert {k: v.shape for k, v in model.state_dict().items()} == {
+        k: v.shape for k, v in expected.state_dict().items()
+    }
+    sample = prepare(condition_model(), [raw_sample(text_len=9)])[0]
+    out = model(**sample)
+    assert all(value.dtype == torch.float32 for value in out.predictions)
+    sum(out.loss.values()).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_h3_adaln_activates_before_casting_fp32_time_embedding():
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import MiniMaxH3AdalnProj
+
+    torch.manual_seed(39)
+    module = MiniMaxH3AdalnProj(8, 8, 48, expand_ratio=6, modality_num=1).bfloat16()
+    time = torch.randn(5, 8, dtype=torch.float32, requires_grad=True)
+    actual = torch.cat(module(time), dim=-1)
+    expected = module.linear(F.silu(time).bfloat16())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.float().sum().backward()
+    assert time.grad.dtype == torch.float32 and torch.isfinite(time.grad).all()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_h3_rejects_rounded_inputs_and_fp32_island_lora():
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+
+    model = tiny_model()
+    sample = prepare(condition_model(), [raw_sample()])[0]
+    for key in ("unique_timesteps", "img_position_ids"):
+        for dtype in (torch.bfloat16, torch.float16):
+            rounded = dict(sample, **{key: sample[key].to(dtype)})
+            with pytest.raises(ValueError, match="cast_forward_inputs"):
+                model(**rounded)
+    float64_timesteps = dict(sample, unique_timesteps=sample["unique_timesteps"].double())
+    for actual, expected in zip(model(**float64_timesteps).predictions, model(**sample).predictions):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    lora = VeOmniLoraModel(tiny_model(), VeOmniLoraConfig(r=4, lora_alpha=8, target_modules=["video_patch_proj"]))
+    with pytest.raises(NotImplementedError, match="FP32 projections"):
+        lora.get_base_model().get_ignore_modules_in_mixed_precision()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("key", ["unique_timesteps", "img_position_ids"])
+def test_h3_packing_accepts_fp64_metadata(key):
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.batch_packing import pack_samples
+
+    model = tiny_model().eval()
+    samples = prepare(condition_model(), [raw_sample(text_len=3), raw_sample(text_len=7)])
+    samples[1][key] = samples[1][key].double()
+    packed_inputs, _ = pack_samples(samples)
+    assert packed_inputs[key].dtype == torch.float64
+    expected = [model(**sample).predictions for sample in samples]
+    actual = model(**batch(samples)).predictions
+    for index, predictions in enumerate(expected):
+        for modality in range(2):
+            torch.testing.assert_close(actual[modality][index], predictions[modality], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("key", ["unique_timesteps", "img_position_ids"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_h3_packing_rejects_rounded_sample_before_dtype_promotion(key, dtype):
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.batch_packing import pack_samples
+
+    samples = prepare(condition_model(), [raw_sample(), raw_sample()])
+    samples[1][key] = samples[1][key].to(dtype)
+    with pytest.raises(ValueError, match="cast_forward_inputs"):
+        pack_samples(samples)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_h3_async_offload_auto_discovers_blocks_only():
+    from veomni.distributed.async_offload import apply_async_activation_offload
+
+    model = tiny_model()
+    apply_async_activation_offload(model, [])
+
+    assert set(model._no_split_modules) == {"MiniMaxH3DiTBlock", "MiniMaxH3DiT"}
+    assert not hasattr(model.dit, "_veomni_offload_manager")
+    assert [block._veomni_offload_layer_idx for block in model.dit.blocks] == list(range(len(model.dit.blocks)))
+
+
+def _run_h3_precision_fsdp(checkpointing, lora, weights_path, offload=False, basic_modules=None):
+    import os
+
+    import torch.distributed as dist
+    from safetensors.torch import save_file
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.arguments import AcceleratorConfig, MixedPrecisionConfig
+    from veomni.distributed.async_offload import apply_async_activation_offload
+    from veomni.distributed.parallel_state import (
+        clear_parallel_state,
+        init_parallel_state_from_config,
+        use_parallel_state,
+    )
+    from veomni.distributed.torch_parallelize import build_parallelize_model
+    from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
+    from veomni.models.auto import build_foundation_model
+    from veomni.utils.device import get_device_type
+
+    os.environ["LOCAL_RANK"] = str(dist.get_rank())
+    os.environ["WORLD_SIZE"] = str(dist.get_world_size())
+    device = torch.device(get_device_type(), dist.get_rank())
+    init_parallel_state_from_config(AcceleratorConfig(), name="h3_precision")
+    try:
+        with use_parallel_state("h3_precision"):
+            config = tiny_model().config
+            model = build_foundation_model(
+                config,
+                init_device="meta",
+                torch_dtype="float32",
+                ops_implementation=make_eager_ops_config(),
+            )
+            reference = build_foundation_model(
+                copy.deepcopy(config),
+                init_device="cpu",
+                torch_dtype="bfloat16",
+                ops_implementation=make_eager_ops_config(),
+            )
+            torch.manual_seed(87)
+            for parameter in reference.parameters():
+                torch.nn.init.normal_(parameter, std=0.1)
+            if dist.get_rank() == 0:
+                save_file(reference.dit.state_dict(), os.path.join(weights_path, "model.safetensors"))
+            dist.barrier()
+            if lora:
+                lora_config = VeOmniLoraConfig(
+                    r=4,
+                    lora_alpha=8,
+                    target_modules=["qkv_proj", "out_proj", "fc1", "fc2"],
+                )
+                model = VeOmniLoraModel(model, lora_config)
+                reference = VeOmniLoraModel(reference, copy.deepcopy(lora_config))
+                for name, parameter in reference.named_parameters():
+                    if "lora_" in name:
+                        torch.nn.init.normal_(parameter, std=0.05)
+            if offload:
+                apply_async_activation_offload(model, [])
+            weights = {name: value.detach().clone().to(device) for name, value in reference.state_dict().items()}
+            model = build_parallelize_model(
+                model,
+                weights_path=weights_path,
+                init_device="meta",
+                basic_modules=basic_modules,
+                mixed_precision=MixedPrecisionConfig(enable=True, cast_forward_inputs=False),
+                is_peft_model=lora,
+                enable_gradient_checkpointing=checkpointing,
+            )
+            from torch.distributed.fsdp import FSDPModule
+
+            dit = (model.get_base_model() if lora else model).dit
+            islands = (
+                dit.video_patch_proj,
+                dit.audio_patch_proj,
+                dit.time_embedder.proj_in,
+                dit.time_embedder.proj_out,
+                dit.final_layer.video_out,
+                dit.final_layer.audio_out,
+            )
+            assert all(isinstance(module, FSDPModule) for module in (dit, *dit.blocks, *islands))
+            assert not isinstance(dit.condition_proj, FSDPModule)
+            if basic_modules:
+                assert isinstance(dit.final_layer, FSDPModule)
+            for name, parameter in model.named_parameters():
+                if "lora_" not in name:
+                    actual_weight = parameter.full_tensor()
+                    torch.testing.assert_close(actual_weight, weights[name].to(actual_weight.dtype), rtol=0, atol=0)
+            if lora:
+                set_model_state_dict(
+                    model,
+                    {name: value for name, value in weights.items() if "lora_" in name},
+                    options=StateDictOptions(full_state_dict=True, strict=False),
+                )
+            reference = reference.to(device)
+            torch.manual_seed(94)
+            samples = prepare(condition_model(), [raw_sample(17, task="ref2va"), raw_sample(9, latent_t=3)])
+            for i, sample in enumerate(samples):
+                sample["img_position_ids"] += 1025.333333333
+                sample["unique_timesteps"] = torch.full_like(sample["unique_timesteps"], 0.094339624 + i * 0.1)
+                sample["use_gradient_checkpointing"] = checkpointing
+
+            def to_device(value):
+                if torch.is_tensor(value):
+                    return value.to(device)
+                if isinstance(value, dict):
+                    return {key: to_device(item) for key, item in value.items()}
+                return value
+
+            samples = [to_device(sample) for sample in samples]
+            inputs = batch(samples)
+            seen, projection_dtypes, time_dtypes = [], [], []
+            from veomni.models.diffusers.minimax_h3.minimax_h3_core.minimax_h3_dit import MiniMaxH3FP32Linear
+
+            for module in model.modules():
+                if isinstance(module, MiniMaxH3FP32Linear):
+                    module.register_forward_pre_hook(
+                        lambda module, args: projection_dtypes.append(module.weight.dtype)
+                    )
+            inner = model.get_base_model() if lora else model
+            # Observe the block's dtype through a *child* module, not the block itself.
+            # transformers 5.23.0 moved `GradientCheckpointingLayer` checkpointing from
+            # `__call__` into a `forward` wrapper, so hooks on the checkpointed module
+            # no longer fire on the backward replay (hooks stay outside the checkpoint,
+            # which is the point of the change). A hook on a child inside the block
+            # still sees every recomputation, so `time_dtypes` keeps counting them.
+            # `adaln_proj` is the block's first child and receives `t_emb` directly.
+            inner.dit.blocks[0].adaln_proj.register_forward_pre_hook(
+                lambda module, args: time_dtypes.append(args[0].dtype)
+            )
+            hook = model.register_forward_pre_hook(
+                lambda module, args, kwargs: seen.append((kwargs["img_position_ids"], kwargs["unique_timesteps"])),
+                with_kwargs=True,
+            )
+            single = model(**samples[0])
+            single_reference = reference(**samples[0])
+            with torch.no_grad():
+                one_element = model(**batch([samples[0]]))
+            for output in (single, one_element):
+                for prediction, baseline in zip(output.predictions, single_reference.predictions):
+                    torch.testing.assert_close(prediction, baseline, rtol=0.02, atol=0.002)
+            forward_calls = len(time_dtypes)
+            sum(single.loss.values()).backward()
+            if checkpointing:
+                assert len(time_dtypes) > forward_calls, "checkpointed blocks must recompute during backward"
+            sum(single_reference.loss.values()).backward()
+            grads, ref_grads = [], []
+            ref_params = dict(reference.named_parameters())
+            for name, parameter in model.named_parameters():
+                if parameter.requires_grad:
+                    grads.append(parameter.grad.full_tensor().float().flatten())
+                    ref_grads.append(ref_params[name].grad.float().flatten())
+            grads, ref_grads = torch.cat(grads), torch.cat(ref_grads)
+            assert (grads - ref_grads).norm() / ref_grads.norm() < 0.05
+            model.zero_grad(set_to_none=True)
+            reference.zero_grad(set_to_none=True)
+            actual = model(**inputs)
+            hook.remove()
+            expected = serial(reference, samples)
+            for actual_positions, positions in zip(seen[-1][0], inputs["img_position_ids"]):
+                torch.testing.assert_close(actual_positions, positions, rtol=0, atol=0)
+            for actual_timesteps, timesteps in zip(seen[-1][1], inputs["unique_timesteps"]):
+                torch.testing.assert_close(actual_timesteps, timesteps, rtol=0, atol=0)
+            assert projection_dtypes and set(projection_dtypes) == {torch.float32}
+            assert time_dtypes and set(time_dtypes) == {torch.float32}
+            for i, output in enumerate(expected):
+                for modality, baseline in enumerate(output.predictions):
+                    prediction = actual.predictions[modality][i]
+                    assert prediction.dtype == torch.float32
+                    torch.testing.assert_close(prediction, baseline, rtol=0.02, atol=0.002)
+            sum(actual.loss.values()).backward()
+            torch.stack([sum(output.loss.values()) for output in expected]).mean().backward()
+            actual_grads, expected_grads = [], []
+            reference_params = dict(reference.named_parameters())
+            for name, parameter in model.named_parameters():
+                if not parameter.requires_grad:
+                    continue
+                gradient = parameter.grad.full_tensor().float()
+                assert torch.isfinite(gradient).all()
+                actual_grads.append(gradient.flatten())
+                expected_grads.append(reference_params[name].grad.float().flatten())
+            actual_grads, expected_grads = torch.cat(actual_grads), torch.cat(expected_grads)
+            relative = (actual_grads - expected_grads).norm() / expected_grads.norm()
+            assert relative < 0.05, relative
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+            before = {
+                name: parameter.full_tensor().clone()
+                for name, parameter in model.named_parameters()
+                if parameter.requires_grad
+            }
+            optimizer.step()
+            changed = [
+                not torch.equal(parameter.full_tensor(), before[name])
+                for name, parameter in model.named_parameters()
+                if parameter.requires_grad
+            ]
+            assert any(changed)
+            if not lora and not checkpointing:
+                rounded = build_parallelize_model(
+                    build_foundation_model(
+                        copy.deepcopy(config),
+                        init_device="meta",
+                        torch_dtype="float32",
+                        ops_implementation=make_eager_ops_config(),
+                    ),
+                    weights_path=weights_path,
+                    init_device="meta",
+                    mixed_precision=MixedPrecisionConfig(enable=True, cast_forward_inputs=True),
+                    enable_gradient_checkpointing=False,
+                )
+                with pytest.raises(ValueError, match="cast_forward_inputs"):
+                    rounded(**samples[0])
+            dist.barrier()
+    finally:
+        clear_parallel_state()
+
+
+def _h3_precision_launch(context):
+    """Reserve two CPU ranks locally or two accelerator cards in CI."""
+    device = "cpu" if context.capabilities.backend == "cpu" else "accelerator"
+    return LaunchSpec(nproc=2, device=device)
+
+
+@pytest.mark.launch_plan(provider=_h3_precision_launch)
+@pytest.mark.parametrize(
+    ("checkpointing", "lora", "offload", "basic_modules"),
+    [
+        (False, False, False, None),
+        (True, False, False, None),
+        (False, True, False, None),
+        (True, True, False, None),
+        (True, False, True, None),
+        pytest.param(False, False, False, ["MiniMaxH3FinalLayer"], id="nested-final-layer"),
+    ],
+)
+def test_h3_precision_through_production_fsdp(tmp_path, checkpointing, lora, offload, basic_modules):
+    from tests.tools.launch_utils import torchrun
+
+    torchrun(
+        _run_h3_precision_fsdp,
+        world_size=2,
+        checkpointing=checkpointing,
+        lora=lora,
+        weights_path=str(tmp_path),
+        offload=offload,
+        basic_modules=basic_modules,
+    )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("task", ["fl2va", "ref2va"])
+def test_h3_fp32_heads_support_multistep_bf16_anchors(task):
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.auto import build_foundation_model
+    from veomni.models.diffusers.minimax_h3.inference import model_fn_minimax_h3
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.flow_match_scheduler import FlowMatchScheduler
+
+    model = build_foundation_model(
+        tiny_model().config, init_device="cpu", torch_dtype="bfloat16", ops_implementation=make_eager_ops_config()
+    )
+    row = raw_sample(9, task=task)
+    row = {key: value.bfloat16() if torch.is_tensor(value) else value for key, value in row.items()}
+    anchor = row["keyframe_cond_anchor" if task == "fl2va" else "ref_visual_anchor"]
+    video, audio = row["input_latents"], row["audio_input_latents"]
+    scheduler = FlowMatchScheduler()
+    scheduler.set_timesteps(3)
+    for step, timestep in enumerate(scheduler.timesteps[:2]):
+        t = float(1.0 - scheduler.sigmas[step])
+        with torch.no_grad():
+            video_pred, audio_pred = model_fn_minimax_h3(
+                model,
+                video,
+                audio,
+                row["packed"],
+                row["prompt_embeds"],
+                t_video=t,
+                t_audio=t,
+                **{"keyframe_cond_anchor" if task == "fl2va" else "ref_visual_anchor": anchor},
+            )
+        assert video_pred.dtype == audio_pred.dtype == torch.float32
+        video = scheduler.step(video_pred, timestep, video)
+        audio = scheduler.step(audio_pred, timestep, audio)
+        assert torch.isfinite(video).all() and torch.isfinite(audio).all()
+    assert anchor.dtype == torch.bfloat16
+
+
+AUDIO_REFS = [
+    {"kind": "image", "latent_t": 1, "latent_h": 2, "latent_w": 4},
+    {"kind": "video_audio", "latent_t": 3, "latent_h": 6, "latent_w": 4, "ref_audio_t": 4},
+    {"kind": "audio", "ref_audio_t": 2},
+]
+
+
+def audio_ref_raw(text_len=3, *, paired=False, audio_only=False):
+    """Build mixed or audio-only references with an optional paired CFG cache."""
+    refs = AUDIO_REFS[-1:] if audio_only else AUDIO_REFS
+    row = raw_sample(text_len, "ref2va", refs)
+    if paired:
+        negative = raw_sample(2, "ref2va", refs)
+        row["unconditional_packed"] = negative["packed"]
+        row["unconditional_prompt_embeds"] = negative["prompt_embeds"]
+    return row
+
+
+@pytest.mark.parametrize("cfg", [False, True])
+@pytest.mark.parametrize("checkpointing", [False, True])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_audio_reference_packing_matches_serial_loss_and_gradients(cfg, checkpointing):
+    """Match packed audio-reference training to serial samples with CFG and recomputation."""
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core.cfg_conditioning import validate_unconditional
+
+    torch.manual_seed(77)
+    raws = [audio_ref_raw(paired=cfg), audio_ref_raw(5, paired=cfg, audio_only=True)]
+    # Missing target audio must not remove the reference audio from attention.
+    raws[1]["has_audio"] = False
+    for row in raws:
+        row["audio_cond_noise_aug"] = 0.98
+        if cfg:
+            validate_unconditional(
+                row["packed"], row["unconditional_packed"], row["unconditional_prompt_embeds"], row["prompt_embeds"]
+            )
+    samples = prepare(cfg_condition() if cfg else condition_model(), raws)
+    for row, sample in zip(raws, samples):
+        n = row["packed"]["audio_cond_rows"]
+        positions = sample["audio_pos_info"]["position_ids"][:n]
+        torch.testing.assert_close(sample["audio_x"][0, positions], row["ref_audio_anchor"])
+        times = sample["unique_timesteps"][sample["inverse_indices"]][positions]
+        torch.testing.assert_close(times, torch.full_like(times, max(sample["t_audio"], 0.98)))
+        if cfg:
+            negative = sample["unconditional_inputs"]
+            assert negative["audio_cond_rows"] == n
+            torch.testing.assert_close(
+                negative["audio_x"][0, negative["audio_pos_info"]["position_ids"][:n]], row["ref_audio_anchor"]
+            )
+    first, packed_model = tiny_model(), tiny_model()
+    packed_model.load_state_dict(first.state_dict())
+    if checkpointing:
+        packed_model.gradient_checkpointing_enable({"use_reentrant": False})
+    expected = serial(first, samples)
+    entries = {id(block): 0 for block in packed_model.dit.blocks}
+
+    def make_record(block):
+        def record(module, inputs):
+            """Count gradient-enabled block entries, including checkpoint recomputation."""
+            if torch.is_grad_enabled():
+                entries[id(block)] += 1
+
+        return record
+
+    # Hook each block's `adaln_proj` child rather than the block itself: transformers
+    # 5.23.0 moved `GradientCheckpointingLayer` checkpointing from `__call__` into a
+    # `forward` wrapper, so hooks on the checkpointed module no longer fire on the
+    # backward replay. Hooks inside it still see every recomputation.
+    handles = [block.adaln_proj.register_forward_pre_hook(make_record(block)) for block in packed_model.dit.blocks]
+    actual = packed_model(**batch(samples))
+    assert set(entries.values()) == {1}
+    assert expected[1].loss["mse_audio"].item() == 0
+    for i, out in enumerate(expected):
+        for modality in (0, 1):
+            torch.testing.assert_close(
+                actual.predictions[modality][i], out.predictions[modality], rtol=2e-5, atol=2e-5
+            )
+    torch.testing.assert_close(
+        actual.loss, {key: torch.stack([out.loss[key] for out in expected]).mean() for key in actual.loss}
+    )
+    sum(sum(out.loss.values()) for out in expected).div(len(samples)).backward()
+    sum(actual.loss.values()).backward()
+    assert set(entries.values()) == {2 if checkpointing else 1}
+    for handle in handles:
+        handle.remove()
+    for (name, a), (_, b) in zip(first.named_parameters(), packed_model.named_parameters()):
+        assert a.grad is not None, name
+        assert b.grad is not None, name
+        torch.testing.assert_close(a.grad, b.grad, rtol=2e-4, atol=2e-5, msg=name)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_reference_output_rows_are_excluded_from_supervision():
+    """Ensure reference predictions receive no direct video or audio loss gradient."""
+    video = torch.randn(5, 96, requires_grad=True)
+    audio = torch.randn(8, 32, requires_grad=True)
+    output = MiniMaxH3DiTModel._finish_outputs(
+        video,
+        audio,
+        cond_rows=1,
+        audio_cond_rows=2,
+        video_latent_shape=(1, 2, 2),
+        audio_latent_shape=(2, 3),
+        training_target=torch.randn(1, 24, 1, 4, 4),
+        training_target_audio=torch.randn(2, 32, 3),
+    )
+    sum(output.loss.values()).backward()
+    assert torch.count_nonzero(video.grad[:1]) == 0
+    assert torch.count_nonzero(audio.grad[:2]) == 0
+    assert torch.count_nonzero(video.grad[1:]) > 0
+    assert torch.count_nonzero(audio.grad[2:]) > 0
+
+
+@pytest.mark.parametrize("audio_channel", [1, 2])
+@pytest.mark.parametrize("reference_width", [2, 8])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_audio_reference_coordinates_match_native_convention(audio_channel, reference_width):
+    """Check mono/stereo positions, including reference widths unlike the target."""
+    pk = packed_sequence.build_packed_ref2va(
+        2,
+        1,
+        2,
+        4,
+        3,
+        [
+            {"kind": "image", "latent_t": 1, "latent_h": 2, "latent_w": 2},
+            {"kind": "video_audio", "latent_t": 2, "latent_h": 2, "latent_w": reference_width, "ref_audio_t": 2},
+            {"kind": "audio", "ref_audio_t": 1},
+        ],
+        audio_channel=audio_channel,
+    )
+    # Independent coordinates for these fixed geometries; no packing helpers.
+    ref_h, ref_w = (0, [0]) if reference_width == 2 else (8, [-16, 0, 16, 32])
+    target_h, target_w = 16 - 8 * 2**0.5, [16 - 16 * 2**0.5, 16]
+    ref_channels = [ref_w[0], ref_w[-1]][:audio_channel]
+    target_channels = target_w[:audio_channel]
+    groups = [
+        (1, [(0, 0, 0), (1, 0, 0)]),
+        (0, [(2, 0, 0)]),
+        (2, [(t, 0, w) for w in ref_channels for t in (3, 4)]),
+        (0, [(t, ref_h, w) for t in (3, 14 / 3) for w in ref_w]),
+        (2, [(34 / 3, 0, w) for w in target_channels]),
+        (2, [(37 / 3 + t, 0, w) for w in target_channels for t in (0, 1, 2)]),
+        (0, [(37 / 3, target_h, w) for w in target_w]),
+    ]
+    positions = [position for _, rows in groups for position in rows]
+    tags = [tag for tag, rows in groups for _ in rows]
+    torch.testing.assert_close(
+        pk["img_position_ids"][0], torch.tensor(positions, dtype=torch.float64), rtol=0, atol=1e-12
+    )
+    assert pk["token_tags"].tolist() == tags
+    assert pk["text_pos"].tolist() == [0, 1]
+    assert pk["img_pos"].tolist() == [i for i, tag in enumerate(tags) if tag == 0]
+    assert pk["audio_pos"].tolist() == [i for i, tag in enumerate(tags) if tag == 2]
+    cond_rows = 1 + 2 * len(ref_w)
+    assert (pk["cond_rows"], pk["audio_cond_rows"]) == (cond_rows, 3 * audio_channel)
+    assert pk["update_mask"].tolist() == [False] * cond_rows + [True, True]
+    assert pk["cu_seqlens"].tolist() == [0, len(tags)]
+    assert pk["seq_len"] == len(tags)
+
+
+@pytest.mark.parametrize("audio_only", [False, True])
+@pytest.mark.parametrize("t_video,t_audio", [(0.5, 0.4), (0.9, 0.85)])
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_inference_accepts_audio_references_and_returns_only_targets(audio_only, t_video, t_audio):
+    """Check inference row placement, timestep mapping, and reference influence on targets."""
+    from veomni.models.diffusers.minimax_h3.inference import model_fn_minimax_h3
+
+    torch.manual_seed(77)
+    row = audio_ref_raw(audio_only=audio_only)
+    model = tiny_model().eval()
+    inputs = dict(
+        video_latents=row["input_latents"],
+        audio_latents=row["audio_input_latents"],
+        packed=row["packed"],
+        prompt_embeds=row["prompt_embeds"],
+        t_video=t_video,
+        t_audio=t_audio,
+        imgvid_cond_noise_aug=0.8,
+        audio_cond_noise_aug=0.7,
+        ref_visual_anchor=row.get("ref_visual_anchor"),
+        ref_audio_anchor=row["ref_audio_anchor"],
+    )
+    captured = {}
+
+    def capture_inputs(module, args, kwargs):
+        """Observe the real wrapper inputs without replacing model execution."""
+        captured.update(kwargs)
+
+    handle = model.register_forward_pre_hook(capture_inputs, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            predictions = model_fn_minimax_h3(model, **inputs)
+    finally:
+        handle.remove()
+
+    pk = row["packed"]
+    expected_times = torch.full((pk["seq_len"],), t_video)
+    for key, positions, count, target_rows, anchor, timestep, augmentation in (
+        (
+            "x",
+            pk["img_pos"],
+            pk["cond_rows"],
+            minimax_h3_dit.patchify_video(row["input_latents"]),
+            row.get("ref_visual_anchor"),
+            t_video,
+            0.8,
+        ),
+        (
+            "audio_x",
+            pk["audio_pos"],
+            pk["audio_cond_rows"],
+            minimax_h3_dit.pack_audio(row["audio_input_latents"]),
+            row["ref_audio_anchor"],
+            t_audio,
+            0.7,
+        ),
+    ):
+        expected = torch.zeros(1, pk["seq_len"], target_rows.shape[-1])
+        expected[0, positions[count:]] = target_rows
+        if count:
+            expected[0, positions[:count]] = anchor
+        torch.testing.assert_close(captured[key], expected, rtol=0, atol=0)
+        expected_times[positions] = timestep
+        expected_times[positions[:count]] = max(timestep, augmentation)
+    torch.testing.assert_close(
+        captured["unique_timesteps"][captured["inverse_indices"]], expected_times, rtol=0, atol=0
+    )
+    assert captured["cond_rows"] == pk["cond_rows"]
+    assert captured["audio_cond_rows"] == pk["audio_cond_rows"]
+    assert predictions[0].shape == row["input_latents"].shape
+    assert predictions[1].shape == row["audio_input_latents"].shape
+    assert all(torch.isfinite(prediction).all() for prediction in predictions)
+
+    with torch.no_grad():
+        shifted = model_fn_minimax_h3(model, **{**inputs, "ref_audio_anchor": row["ref_audio_anchor"] + 1.0})
+    assert not torch.allclose(shifted[1], predictions[1])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_audio_only_paired_cache_preserves_audio_sources(monkeypatch):
+    """Reuse original audio sources when constructing the negative CFG cache."""
+    from veomni.models.diffusers.minimax_h3.minimax_h3_core import minimax_h3_text_encoder as text
+
+    row = audio_ref_raw(audio_only=True)
+    refs = [{"kind": "audio", "ref_audio_t": 2}]
+
+    def encode(*args, ref_blocks, **kwargs):
+        """Verify that negative prompt encoding receives the original audio references."""
+        assert ref_blocks is refs
+        return {"prompt_embeds": torch.ones(2, 32), "text_token_tags": torch.ones(2, dtype=torch.long)}
+
+    monkeypatch.setattr(text, "encode_prompt", encode)
+    cond = cfg_condition()
+    cond._text_encoder = torch.nn.Linear(1, 1)
+    cond._tokenizer = object()
+    with pytest.raises(ValueError, match="original prepared ref_blocks"):
+        cond.add_unconditional_cache(row)
+    paired = cond.add_unconditional_cache(row, ref_blocks=refs)
+    assert paired["ref_audio_anchor"] is row["ref_audio_anchor"]
+    output = tiny_model()(**prepare(cond, [paired])[0])
+    assert all(torch.isfinite(value) for value in output.loss.values())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_audio_condition_augmentation_defaults_to_config():
+    """Apply the configured minimum conditioning timestep to reference audio."""
+    row = audio_ref_raw(audio_only=True)
+    sample = prepare(
+        MiniMaxH3ConditionModel(MiniMaxH3ConditionModelConfig(skip_encoder_load=True, audio_cond_noise_aug=0.95)),
+        [row],
+    )[0]
+    pk = row["packed"]
+    actual = sample["unique_timesteps"][sample["inverse_indices"]][pk["audio_pos"][: pk["audio_cond_rows"]]]
+    torch.testing.assert_close(actual, torch.full_like(actual, max(sample["t_audio"], 0.95)))

@@ -22,10 +22,10 @@ Three independent contracts are covered:
 The split checkpoint the converter writes stores experts **already fused**
 (``experts.gate_up_proj`` / ``experts.down_proj``), so the attached per-expert
 converter is a no-op there; it only acts on a plain per-expert HF release. That
-the two layouts coincide is what makes ``ep_sharded_stream_load``'s dim-0 slice
+the two layouts coincide is what makes ``extra_parallel_stream_load``'s dim-0 slice
 valid; the converter's fuse/no-op behaviour is covered by
 ``tests/models/base/test_checkpoint_tensor_converter.py``, the streaming loader by
-``tests/utils/test_ep_sharded_expert_stream_load.py``, and this file only pins the
+``tests/utils/test_extra_parallel.py``, and this file only pins the
 wiring that attaches it (``num_experts`` lives on ``config.text_config``).
 """
 
@@ -39,18 +39,19 @@ import pytest
 import torch
 import torch.nn as nn
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.arguments.arguments_types import AcceleratorConfig, ModelArguments
 from veomni.arguments.omni_arguments_types import build_omni_module_runtime_args
 from veomni.models.checkpoint.convert import get_checkpoint_tensor_converter
 from veomni.models.checkpoint.weights import post_process_after_weight_loading
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.qwen3.text_encoder.chat_template import Qwen3ChatTemplate
 from veomni.models.seed_omni.modules.qwen3.text_encoder.configuration import Qwen3TextEncoderConfig
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 
 
 _QWEN3_MOE_TRAIN_CONFIG_DIR = "configs/seed_omni/Qwen/moe/train"
@@ -130,8 +131,8 @@ def _build_conversation_list() -> list[list[ConversationItem]]:
 
 def _build_qwen3_moe_modules(dtype: torch.dtype = torch.float32, *, moe_overrides: dict | None = None):
     """A fresh ``qwen3_text_encoder`` + ``qwen3_moe_llm`` pair on tiny configs."""
-    TextEncoderAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_text_encoder"]()
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    TextEncoderAcc = OMNI_MODEL_REGISTRY["qwen3_text_encoder"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     te_cfg = Qwen3TextEncoderConfig(
@@ -172,11 +173,10 @@ def _run_graph(text_encoder: torch.nn.Module, moe: torch.nn.Module) -> torch.Ten
 # --------------------------------------------------------------------------- wiring
 
 
-def test_qwen3_moe_registers_config_model_and_accelerated_factories():
-    """A split-checkpoint subfolder resolves through all three registries."""
+def test_qwen3_moe_registers_config_and_model_factories():
+    """A split-checkpoint subfolder resolves through both registries."""
     assert "qwen3_moe_llm" in set(OMNI_CONFIG_REGISTRY.valid_keys())
     assert "qwen3_moe_llm" in set(OMNI_MODEL_REGISTRY.valid_keys())
-    assert "qwen3_moe_llm" in set(OMNI_ACCELERATED_MODEL_REGISTRY.valid_keys())
     # The vocabulary half is MoE-agnostic and must stay the dense module.
     assert "qwen3_text_encoder" in set(OMNI_MODEL_REGISTRY.valid_keys())
 
@@ -203,7 +203,7 @@ def test_qwen3_moe_builds_under_each_dense_attention_backend(attn_implementation
 
 def test_qwen3_moe_declares_the_expert_parallel_plan():
     """Both fused expert tensors are ``Shard(0)`` over ``ep``, keyed module-locally."""
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
     model = MoeAcc(MoeConfig(text_config=_tiny_qwen3_moe_cfg(), ops_implementation=make_eager_ops_config()))
 
@@ -217,8 +217,8 @@ def test_qwen3_moe_declares_the_expert_parallel_plan():
     assert all(spec.dim == 0 for spec in plan["ep"].values())
 
 
-def test_qwen3_moe_ep_sharded_stream_load_applies_to_the_backbone_only():
-    """``ep_sharded_stream_load`` is opt-in per module, so the text encoder keeps the broadcast load.
+def test_qwen3_moe_extra_parallel_stream_load_applies_to_the_backbone_only():
+    """``extra_parallel_stream_load`` is opt-in per module, so the text encoder keeps the broadcast load.
 
     This is the per-module accelerator override the split config depends on: the
     flag reads each rank's own expert rows, and the encoder has none.
@@ -241,16 +241,17 @@ def test_qwen3_moe_ep_sharded_stream_load_applies_to_the_backbone_only():
     encoder = modules["qwen3_text_encoder"]
 
     def effective_ep_dim(args) -> int:
-        return dict(zip(args.accelerator.extra_parallel_names, args.accelerator.extra_parallel_sizes)).get("ep", 1)
+        extra_parallel_names, extra_parallel_sizes, _ = args.accelerator.resolved_extra_parallel
+        return dict(zip(extra_parallel_names, extra_parallel_sizes)).get("ep", 1)
 
     assert effective_ep_dim(backbone) == 4
     assert effective_ep_dim(encoder) == 1
 
-    assert backbone.ep_sharded_stream_load is True
+    assert backbone.extra_parallel_stream_load is True
     # Streaming reads every rank's own slice, so rank0-broadcast must be off.
     assert backbone.broadcast_model_weights_from_rank0 is False
 
-    assert encoder.ep_sharded_stream_load is False
+    assert encoder.extra_parallel_stream_load is False
     assert encoder.broadcast_model_weights_from_rank0 is True
 
 
@@ -302,9 +303,8 @@ def test_qwen3_moe_inference_configs_resolve_the_intended_ep_dim():
             modules=f"{_QWEN3_MOE_TRAIN_CONFIG_DIR.rsplit('/', 1)[0]}/infer/{filename}",
         )
         backbone = modules["qwen3_moe_llm"]
-        effective = dict(
-            zip(backbone.accelerator.extra_parallel_names, backbone.accelerator.extra_parallel_sizes)
-        ).get("ep", 1)
+        extra_parallel_names, extra_parallel_sizes, _ = backbone.accelerator.resolved_extra_parallel
+        effective = dict(zip(extra_parallel_names, extra_parallel_sizes)).get("ep", 1)
         expected = 1 if "eager" in filename else 4
         assert effective == expected, (filename, effective)
 
@@ -321,7 +321,7 @@ def test_qwen3_moe_backbone_never_ties_embeddings():
     caller set is preserved — ``qwen3_text_encoder`` reads it for the one tie that
     is real.
     """
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     cfg = MoeConfig(
@@ -589,7 +589,7 @@ def test_qwen3_moe_flops_account_for_dense_layers_mixed_into_the_stack():
     ``intermediate_size`` (2048), so a dense layer is *cheaper* than a sparse one.
     Counting every layer as sparse over-reports FLOPs for those configs.
     """
-    MoeAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeAcc = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
     MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
 
     base = {
@@ -619,20 +619,14 @@ def test_qwen3_moe_flops_account_for_dense_layers_mixed_into_the_stack():
 
 
 def test_qwen3_moe_shipped_base_yaml_targets_a_split_root():
-    """``base.yaml`` must not point at an upstream root while streaming is on.
-
-    The HF-view validator rejects ``ep_sharded_stream_load`` because streaming reads
-    raw checkpoint slices and cannot apply the layout's key renames, so an upstream
-    ``model_path`` plus the shipped streaming overlay fails at startup. Guard the
-    pairing here rather than in a doc note a reader can miss.
-    """
+    """``base.yaml`` ships with the split root placeholder matching ``modules_train.yaml``."""
     import yaml
 
     config_dir = Path(__file__).resolve().parents[4] / "configs/seed_omni/Qwen/moe/train"
     base = yaml.safe_load((config_dir / "base.yaml").read_text(encoding="utf-8"))
     modules = yaml.safe_load((config_dir / "modules_train.yaml").read_text(encoding="utf-8"))
 
-    assert modules["qwen3_moe_llm"]["ep_sharded_stream_load"] is True
+    assert modules["qwen3_moe_llm"]["extra_parallel_stream_load"] is True
     # A split root: the converted output, not the upstream checkpoint directory.
     assert str(base["model"]["model_path"]).endswith("-split"), base["model"]["model_path"]
 
@@ -730,3 +724,84 @@ def test_qwen3_moe_runtime_freeze_step_leaves_nothing_trainable():
     VeOmniModelRuntime._freeze_model_module(SimpleNamespace(model=moe, _setup_lora=lambda: None))
 
     assert not any(p.requires_grad for p in moe.language_model.parameters())
+
+
+def _qwen3_moe_sp2_router_loss_worker(rank: int, rendezvous: str, out_file: str) -> None:
+    import torch.distributed as dist
+
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", world_size=2, rank=rank)
+    try:
+        _init_parallel_state(dp_size=1, dp_shard_size=1, ulysses_size=2, dp_mode="ddp", device_type="cpu")
+
+        torch.manual_seed(1234)
+        text_cfg = {**_tiny_qwen3_moe_cfg(), "output_router_logits": True, "router_aux_loss_coef": 0.1}
+        Moe = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
+        MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
+        moe = Moe(MoeConfig(text_config=text_cfg, ops_implementation=make_eager_ops_config())).train()
+
+        # Uneven token count (5 tokens) with sp_size=2 forces SP padding to 6.
+        torch.manual_seed(5678)
+        embeds = torch.randn(5, text_cfg["hidden_size"], requires_grad=True)
+        conv = [[ConversationItem(type="text", value=embeds, role="user")]]
+
+        inputs = moe.pre_forward("forward", conversation_list=conv)
+        outputs = moe(**inputs)
+        post = moe.post_forward("forward", **outputs)
+        aux_loss = post["_loss"]
+        aux_loss.backward()
+
+        # Simulate DDP/FSDP2 gradient averaging over the 2 SP ranks.
+        avg_grads: dict[str, torch.Tensor] = {}
+        for name, param in moe.named_parameters():
+            grad = param.grad.detach().clone() if param.grad is not None else torch.zeros_like(param)
+            dist.all_reduce(grad, op=dist.ReduceOp.AVG)
+            avg_grads[name] = grad
+
+        if rank == 0:
+            torch.save({"loss": aux_loss.detach().clone(), "grads": avg_grads}, out_file)
+    finally:
+        clear_parallel_state()
+        dist.destroy_process_group()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_qwen3_moe_router_aux_loss_sp2_matches_sp1_with_uneven_tokens(tmp_path):
+    """SP=2 router auxiliary loss and averaged parameter gradients match SP=1 on uneven token counts."""
+    import torch.multiprocessing as mp
+
+    # SP=1 reference
+    torch.manual_seed(1234)
+    text_cfg = {**_tiny_qwen3_moe_cfg(), "output_router_logits": True, "router_aux_loss_coef": 0.1}
+    Moe = OMNI_MODEL_REGISTRY["qwen3_moe_llm"]()
+    MoeConfig = OMNI_CONFIG_REGISTRY["qwen3_moe_llm"]()
+    ref_moe = Moe(MoeConfig(text_config=text_cfg, ops_implementation=make_eager_ops_config())).train()
+
+    torch.manual_seed(5678)
+    ref_embeds = torch.randn(5, text_cfg["hidden_size"], requires_grad=True)
+    ref_conv = [[ConversationItem(type="text", value=ref_embeds, role="user")]]
+    ref_inputs = ref_moe.pre_forward("forward", conversation_list=ref_conv)
+    ref_outputs = ref_moe(**ref_inputs)
+    ref_post = ref_moe.post_forward("forward", **ref_outputs)
+    ref_loss = ref_post["_loss"]
+    ref_loss.backward()
+
+    out_file = str(tmp_path / "sp2_router_out.pt")
+    mp.spawn(
+        _qwen3_moe_sp2_router_loss_worker,
+        args=(str(tmp_path / "rendezvous"), out_file),
+        nprocs=2,
+        join=True,
+    )
+    sp2 = torch.load(out_file, weights_only=True)
+
+    torch.testing.assert_close(sp2["loss"], ref_loss.detach(), rtol=1e-5, atol=1e-5)
+    gate_checked = 0
+    for name, param in ref_moe.named_parameters():
+        ref_grad = param.grad.detach() if param.grad is not None else torch.zeros_like(param)
+        torch.testing.assert_close(sp2["grads"][name], ref_grad, rtol=1e-5, atol=1e-5, msg=f"grad mismatch on {name}")
+        if "mlp.gate" in name:
+            assert ref_grad.abs().sum().item() > 0.0
+            gate_checked += 1
+    assert gate_checked > 0

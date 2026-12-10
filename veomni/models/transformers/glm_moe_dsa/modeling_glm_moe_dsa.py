@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm_moe_dsa.modeling_glm_moe_dsa
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import math
 from collections.abc import Callable
@@ -41,11 +41,9 @@ from veomni.models.loss_utils import ForCausalLMLoss
 
 # Additional imports for patches
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
-from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.attention.ulysses import should_apply_ulysses
 from veomni.ops.kernels.dsa.mask import copy_dsa_mask_provenance, create_standard_causal_mask, translate_fused_dsa_mask
-from veomni.ops.kernels.moe_experts import reject_quantizing_act_fn
-from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs
 from veomni.utils.moe_monitor import record_router_indices
 
@@ -169,12 +167,11 @@ class GlmMoeDsaIndexer(nn.Module):
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
         self.veomni_rope = VeomniOp("rope", "interleave", "eager")
-        if not IS_NPU_AVAILABLE:
-            self.veomni_dsa_indexer = VeomniOp(
-                "dsa_indexer",
-                "glm",
-                config.ops_config.dsa_indexer_implementation,
-            )
+        self.veomni_dsa_indexer = VeomniOp(
+            "dsa_indexer",
+            "glm",
+            config.ops_config.dsa_indexer_implementation,
+        )
 
     @torch.no_grad()
     def forward(
@@ -204,19 +201,6 @@ class GlmMoeDsaIndexer(nn.Module):
             k = past_key_values.update_indexer(k, self.layer_idx)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-        if IS_NPU_AVAILABLE:
-            scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1)) * self.softmax_scale
-            scores = F.relu(scores)
-            index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-            if attention_mask is not None:
-                index_scores = index_scores + attention_mask
-            else:
-                key_positions = torch.arange(index_scores.shape[-1], device=index_scores.device)
-                causal = key_positions[None, None, :] > position_ids[:, :, None]
-                index_scores = index_scores.masked_fill(causal, float("-inf"))
-            topk = min(self.index_topk, index_scores.shape[-1])
-            return index_scores.topk(topk, dim=-1).indices.to(torch.int32)
-
         kv_len = k.shape[1]
         attention_mask = translate_fused_dsa_mask(
             attention_mask,
@@ -225,10 +209,13 @@ class GlmMoeDsaIndexer(nn.Module):
             fused=self.veomni_dsa_indexer.impl != "eager",
             what="cuDNN GLM sparse-attention indexer",
         )
+        # Keep FP32 weights on the eager backend (matching HF 5.24.1); cuDNN
+        # expects weights in `q.dtype`.
+        indexer_weights = weights if self.veomni_dsa_indexer.impl == "eager" else weights.to(q.dtype)
         return self.veomni_dsa_indexer(
             q,
             k,
-            weights.to(q.dtype),
+            indexer_weights,
             self.index_topk,
             ratio=1,
             qhead_per_kv_head=self.n_heads,
@@ -237,43 +224,6 @@ class GlmMoeDsaIndexer(nn.Module):
             position_ids=position_ids,
             use_cache=past_key_values is not None,
         ).to(torch.int32)
-
-
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
 
 
 def yarn_get_mscale(scale=1, mscale=1):
@@ -375,10 +325,10 @@ class GlmMoeDsaAttention(nn.Module):
             # only the eager and SDPA rows consume; any other row would silently
             # run dense attention.
             attn_impl = config.ops_config.attn_implementation
-            if attn_impl not in ("eager", "sdpa", "veomni_sdpa"):
+            if attn_impl not in ("eager", "veomni_eager", "sdpa", "veomni_sdpa"):
                 raise ValueError(
                     "GLM-MoE-DSA with dsa_attention_implementation='eager' requires attn_implementation "
-                    f"'eager' or 'sdpa', got {attn_impl!r}."
+                    f"'eager', 'veomni_eager', 'sdpa', or 'veomni_sdpa', got {attn_impl!r}."
                 )
             self.veomni_attn = VeomniOp("attention", "standard", attn_impl)
 
@@ -432,6 +382,14 @@ class GlmMoeDsaAttention(nn.Module):
 
         eager_attention = self.veomni_dsa_attention.impl == "eager"
         if eager_attention:
+            if should_apply_ulysses(skip_ulysses=False):
+                # Top-k indices address the local sequence. Gathering Q/K/V inside
+                # attention leaves this mask too small, and skip_ulysses would only
+                # attend inside each rank.
+                raise ValueError(
+                    "GLM-MoE-DSA eager top-k attention does not support Ulysses sequence parallelism; "
+                    "the top-k mask uses local sequence coordinates and cannot be applied to gathered Q/K/V."
+                )
             # Eager keeps Hugging Face's expanded MLA: kv_b_proj K/V on the cache and
             # standard attention over the top-k mask, so it matches HF bitwise.
             query_states = torch.cat((q_nope, q_pe), dim=-1)
@@ -578,7 +536,7 @@ class GlmMoeDsaTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
@@ -629,7 +587,7 @@ class GlmMoeDsaExperts(nn.Module):
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
         self.act_fn = ACT2FN[config.hidden_act]
-        self.use_swiglu = config.hidden_act in {"silu", "swish"}
+        self.activation = config.hidden_act
         self.veomni_moe = VeomniOp("moe_experts", "standard", config.ops_config.moe_implementation)
 
     def forward(
@@ -638,17 +596,6 @@ class GlmMoeDsaExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if not self.use_swiglu:
-            reject_quantizing_act_fn(self)
-            return merged_experts_act_fn_forward(
-                hidden_states,
-                top_k_index,
-                top_k_weights,
-                self.gate_up_proj,
-                self.down_proj,
-                self.act_fn,
-                self.num_experts,
-            )
         unused = self.gate_up_proj.new_empty(0)
         return self.veomni_moe(
             hidden_states,
@@ -659,6 +606,7 @@ class GlmMoeDsaExperts(nn.Module):
             self.down_proj,
             self.gate_up_proj,
             num_experts=self.num_experts,
+            activation=self.activation,
         )
 
 
@@ -760,9 +708,13 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
         "hidden_states": GlmMoeDsaDecoderLayer,
         "attentions": GlmMoeDsaAttention,
     }
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
     _keep_in_fp32_modules = ["indexer.weights_proj"]
+
+    def get_ignore_modules_in_mixed_precision(self):
+        """Keep FP32 MoE router weights in a dedicated FSDP unit so decoder layers stay uniform-dtype."""
+        return (GlmMoeDsaTopkRouter,)
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -834,7 +786,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 "past_key_values": past_key_values,
                 "position_ids": position_ids,
             }
-            causal_mask_mapping = {"deepseek_sparse_attention": create_causal_mask(**mask_kwargs)}
+            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)

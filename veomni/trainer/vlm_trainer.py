@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
@@ -24,7 +25,6 @@ from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..distributed.torch_compile import (
     CompileConfig,
     mark_compile_step_begin,
-    validate_compile_model,
     validate_compile_runtime,
 )
 from ..models import build_foundation_model
@@ -95,12 +95,9 @@ class VLMTrainingArguments(TrainingArguments):
 
     def __post_init__(self):
         """Validate VLM freeze settings and initialize inherited training options."""
-        if not isinstance(self.freeze_ple_embeddings, bool):
-            raise ValueError("freeze_ple_embeddings must be a boolean (true or false).")
-        if self.frozen_ple_dtype is not None and (
-            not self.freeze_ple_embeddings or self.frozen_ple_dtype not in ("float32", "bfloat16")
-        ):
-            raise ValueError("frozen_ple_dtype requires freeze_ple_embeddings and must be float32 or bfloat16")
+        from ..models.frozen_ple import validate_frozen_ple_config
+
+        validate_frozen_ple_config(self.freeze_ple_embeddings, self.frozen_ple_dtype)
         super().__post_init__()
 
 
@@ -161,12 +158,6 @@ class VLMModelRuntime(VeOmniModelRuntime):
         compile_config = CompileConfig(
             **{field.name: getattr(accelerator.torch_compile, field.name) for field in fields(CompileConfig)}
         )
-        validate_compile_model(
-            self.model,
-            compile_config,
-            sequence_parallel_enabled=accelerator.ulysses_size > 1 or accelerator.cp_size > 1,
-            async_enabled=accelerator.enable_async,
-        )
         parallel_state = get_parallel_state()
         validate_compile_runtime(
             compile_config,
@@ -175,6 +166,8 @@ class VLMModelRuntime(VeOmniModelRuntime):
             fsdp_mode=parallel_state.dp_mode,
             any_extra_parallel_enabled=parallel_state.any_extra_parallel_enabled,
             enable_reshard_after_forward=accelerator.fsdp_config.reshard_after_forward,
+            sequence_parallel_enabled=parallel_state.sp_enabled,
+            async_parallel_enabled=bool(accelerator.enable_async),
         )
 
     def _freeze_model_module(self):
@@ -188,17 +181,22 @@ class VLMModelRuntime(VeOmniModelRuntime):
         if lora_enabled:
             self._setup_lora()
 
-        visual = self.model.thinker.visual if is_omni else _get_vlm_visual_module(self.model)
+        # transformers 5.23.0 inserted `*ThinkerModel` between the thinker and its
+        # towers, so the visual/audio modules now hang off `thinker.model.`, not
+        # `thinker.` directly. Resolve once and reuse.
+        omni_visual = self.model.thinker.model.visual if is_omni else None
+        omni_audio_tower = self.model.thinker.model.audio_tower if is_omni else None
+        visual = omni_visual if is_omni else _get_vlm_visual_module(self.model)
 
         # LoRA setup is authoritative for trainability. It already freezes every
         # untargeted parameter, so the legacy tower flags apply only to full tuning.
         if not lora_enabled:
             if train_args.freeze_vit:
                 if is_omni:
-                    self.model.thinker.visual.requires_grad_(False)
+                    omni_visual.requires_grad_(False)
                     # Preserve the existing full-tuning policy: freeze the
                     # visual backbone while continuing to train the merger.
-                    self.model.thinker.visual.merger.requires_grad_(True)
+                    omni_visual.merger.requires_grad_(True)
                 else:
                     # Resolve both flat and nested visual-module layouts to cover
                     # both the plain `model.visual` shape and Qwen3.5-VL's nested
@@ -208,15 +206,19 @@ class VLMModelRuntime(VeOmniModelRuntime):
                     visual.requires_grad_(False)
 
             if train_args.freeze_audio_tower and is_omni:
-                self.model.thinker.audio_tower.requires_grad_(False)
+                omni_audio_tower.requires_grad_(False)
                 # Qwen2.5-Omni uses audio_tower.proj; Qwen3-Omni-MoE uses audio_tower.proj1.
-                audio_proj = (
-                    getattr(self.model.thinker.audio_tower, "proj1", None) or self.model.thinker.audio_tower.proj
-                )
+                audio_proj = getattr(omni_audio_tower, "proj1", None) or omni_audio_tower.proj
                 audio_proj.requires_grad_(True)
 
         if getattr(train_args, "freeze_ple_embeddings", False):
-            from ..models.frozen_ple import freeze_ple_embeddings
+            from ..models.frozen_ple import freeze_ple_embeddings, validate_frozen_ple_config
+
+            validate_frozen_ple_config(
+                train_args.freeze_ple_embeddings,
+                train_args.frozen_ple_dtype,
+                enable_fsdp_offload=self.args.accelerator.fsdp_config.offload,
+            )
 
             count = freeze_ple_embeddings(self.model)
             logger.info_rank0("Frozen PLE: %d tables", count)
@@ -238,7 +240,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
         model_config = self.model_config
         is_omni = model_config.model_type in ("qwen2_5_omni", "qwen3_omni_moe")
-        visual = self.model.thinker.visual if is_omni else _get_vlm_visual_module(self.model)
+        visual = self.model.thinker.model.visual if is_omni else _get_vlm_visual_module(self.model)
         visual_param_ids = {id(param) for param in visual.parameters()} if visual is not None else set()
 
         vit_params, other_params = [], []
@@ -263,6 +265,20 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
 class VLMTrainer:
     def __init__(self, args: VeOmniVLMArguments):
+        if (
+            args.model.accelerator.fsdp_config.fsdp_mode == "hyper_fsdp2"
+            or args.model.optimizer.type == "hyper_muon"
+            or sys.modules.get("hyper_parallel.integration.veomni") is not None
+        ):
+            try:
+                from hyper_parallel.integration.veomni import apply_hyper_parallel_patch
+            except ModuleNotFoundError as exc:
+                if exc.name != "hyper_parallel":
+                    raise
+                raise ImportError(
+                    "HyperParallel is required for the selected backend. Add `--extra hyper` to your uv sync command."
+                ) from exc
+            apply_hyper_parallel_patch(args.model)
         # BaseTrainer.__init__ is NOT called here; we call its private
         # helpers one-by-one so the sequence is explicit.
         self.base = BaseTrainer.__new__(BaseTrainer)

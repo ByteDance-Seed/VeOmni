@@ -263,14 +263,15 @@ class OptimizerState(Stateful):
 
     On save, only optimizer state that actually exists is persisted — params
     that never received a gradient (e.g. unused MoE experts, frozen LoRA
-    base weights) are simply absent from the checkpoint.  ``SwapAdamW`` is the
-    exception for the parameters it owns as trainable: it allocates their state
-    at construction, so those entries are dense and never-stepped ones carry
-    zero moments and ``step`` 0 — fresh state, as a newly built optimizer has
-    it.  A parameter it was built with frozen (or added while frozen) has no
-    state until its first gradient, like a stock optimizer's, and is absent
-    from the checkpoint until then.  A stock optimizer resumed through this
-    class instead ends an absent param at ``step`` 1 (the checkpoint
+    base weights) are simply absent from the checkpoint.  ``SwapAdamW`` and
+    ``DistributedMuon(state_offload=True)`` are the exceptions for the
+    parameters they own as trainable: they allocate host-resident state at
+    construction, so those entries are dense and never-stepped ones carry
+    zero moments (and ``step`` 0 for ``SwapAdamW``) — fresh state, as a newly
+    built optimizer has it.  A parameter built frozen (or added while frozen)
+    has no state until its first gradient, like a stock optimizer's, and is
+    absent from the checkpoint until then.  A stock optimizer resumed through
+    this class instead ends an absent param at ``step`` 1 (the checkpoint
     machinery's eager zero-grad initialization); a direct ``load_state_dict``
     that omits the param leaves it stateless until its next ``step()``.
 
@@ -371,6 +372,17 @@ class OptimizerState(Stateful):
         )
 
 
+def _fsdp_dim_placement(placement, fsdp_shard_dim: int):
+    """Placement on the ``ep_fsdp`` mesh dim for a tensor crossing the DCP boundary.
+
+    Parameters and most optimizer states are ``Shard(fsdp_shard_dim)`` there, but a
+    reduced optimizer statistic (Adafactor's factored column state, the mean over the
+    FSDP-sharded dim) is ``Replicate()``; forcing it to ``Shard`` would misdescribe
+    its global shape.
+    """
+    return Replicate() if isinstance(placement, Replicate) else Shard(fsdp_shard_dim)
+
+
 def drop_extra_parallel_dim(loaded_tensor: torch.Tensor, device_mesh: DeviceMesh, fsdp_shard_dim: int = 1):
     """
     Drop ExtraParallel dims after loading from DCP so that ExtraParallel-FSDP would not be confused.
@@ -382,10 +394,11 @@ def drop_extra_parallel_dim(loaded_tensor: torch.Tensor, device_mesh: DeviceMesh
     reflects the full saved mesh:
 
     * 1 placement: pure ExtraParallel, no FSDP -> return the plain local tensor.
-    * 2 placements: ``(ep_fsdp, ep)`` -> keep FSDP ``Shard(fsdp_shard_dim)`` on
-      the 1D sub-mesh.
+    * 2 placements: ``(ep_fsdp, ep)`` -> keep FSDP ``Shard(fsdp_shard_dim)`` (or
+      ``Replicate()`` for reduced optimizer states) on the 1D sub-mesh.
     * 3 placements: ``(ep_replicate, ep_fsdp, ep)`` (HSDP) -> keep
-      ``[Replicate(), Shard(fsdp_shard_dim)]`` on the 2D sub-mesh.
+      ``[Replicate(), Shard(fsdp_shard_dim)]`` (or ``[Replicate(), Replicate()]``
+      for reduced optimizer states) on the 2D sub-mesh.
     """
 
     num_placements = len(loaded_tensor.placements)
@@ -395,13 +408,13 @@ def drop_extra_parallel_dim(loaded_tensor: torch.Tensor, device_mesh: DeviceMesh
         tensor_to_put = rewrap_dtensor_local(
             loaded_tensor._local_tensor,
             mesh=device_mesh,
-            placements=[Shard(fsdp_shard_dim)],
+            placements=[_fsdp_dim_placement(loaded_tensor.placements[0], fsdp_shard_dim)],
         )
     elif num_placements == 3:
         tensor_to_put = rewrap_dtensor_local(
             loaded_tensor._local_tensor,
             mesh=device_mesh,
-            placements=[Replicate(), Shard(fsdp_shard_dim)],
+            placements=[Replicate(), _fsdp_dim_placement(loaded_tensor.placements[1], fsdp_shard_dim)],
         )
     else:
         raise RuntimeError(
@@ -433,7 +446,8 @@ def restore_extra_parallel_dim(
             ``(ep_fsdp, ep)`` for plain FSDP or 3D
             ``(ep_replicate, ep_fsdp, ep)`` for HSDP.
         extra_parallel_fsdp_mesh (DeviceMesh): The FSDP sub-mesh (ExtraParallel
-            dim excluded), used for the pure-ExtraParallel (no FSDP) path.
+            dim excluded). Unused: a plain (unwrapped) tensor shards on the
+            ExtraParallel dim of ``fsdp_mesh`` alone.
         ep_shard_dim (int): Tensor dim the ExtraParallel dim shards along.
         fsdp_shard_dim (int): Tensor dim FSDP shards along.
 
@@ -448,13 +462,19 @@ def restore_extra_parallel_dim(
 
     if isinstance(orgin_tensor, DTensor):
         # ExtraParallel+FSDP2. mesh order is (ep_fsdp, ep) or, for HSDP,
-        # (ep_replicate, ep_fsdp, ep): ep_fsdp -> Shard(fsdp_shard_dim),
-        # ep -> Shard(ep_shard_dim), ep_replicate -> Replicate().
-        fsdp_placement = (
-            _StridedShard(fsdp_shard_dim, split_factor=fsdp_mesh.size(-1))
-            if ep_shard_dim == fsdp_shard_dim and fsdp_mesh.size(-1) > 1
-            else Shard(fsdp_shard_dim)
+        # (ep_replicate, ep_fsdp, ep): ep_fsdp -> Shard(fsdp_shard_dim) (or
+        # Replicate() for reduced optimizer states), ep -> Shard(ep_shard_dim),
+        # ep_replicate -> Replicate().
+        assert len(orgin_tensor.placements) == fsdp_mesh.ndim - 1, (
+            f"Expected an FSDP DTensor with {fsdp_mesh.ndim - 1} placement(s) before restoring "
+            f"ExtraParallel, got {orgin_tensor.placements}"
         )
+        if isinstance(orgin_tensor.placements[-1], Replicate):
+            fsdp_placement = Replicate()
+        elif ep_shard_dim == fsdp_shard_dim and fsdp_mesh.size(-1) > 1:
+            fsdp_placement = _StridedShard(fsdp_shard_dim, split_factor=fsdp_mesh.size(-1))
+        else:
+            fsdp_placement = Shard(fsdp_shard_dim)
         if fsdp_mesh.ndim == 3:
             placements = [Replicate(), fsdp_placement, Shard(ep_shard_dim)]
         else:
@@ -465,14 +485,16 @@ def restore_extra_parallel_dim(
             placements=placements,
         )
     elif torch.is_tensor(orgin_tensor):
-        # If there is no FSDP but only ExtraParallel. Use the helper here too:
-        # ``DTensor.from_local`` copies a host-resident local onto the mesh
-        # device, which would materialize the swap optimizer's host state on the
-        # accelerator during a save.
+        # No FSDP wrap (``extra_parallel_only``): the plain tensor is this rank's
+        # slice along the ExtraParallel dim alone. Placing it on the FSDP sub-mesh,
+        # which has size 1 there, would save one rank's slice as the whole tensor.
+        # Use ``rewrap_dtensor_local`` so a host-resident local tensor is not copied
+        # onto the mesh device during a save.
+        para_mesh = fsdp_mesh[fsdp_mesh.mesh_dim_names[-1]]
         dtensor = rewrap_dtensor_local(
             orgin_tensor,
-            mesh=extra_parallel_fsdp_mesh,
-            placements=[Shard(0)],
+            mesh=para_mesh,
+            placements=[Shard(ep_shard_dim)],
         )
     else:
         raise RuntimeError(f"origin_tensor - {orgin_tensor} is not a tensor!")

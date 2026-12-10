@@ -40,7 +40,7 @@ WORKDIR /app
 COPY . .
 
 RUN pip install -e .[npu_aarch64] && \
-    pip install transformers==5.2.0
+    pip install "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0"
 
 RUN git clone https://github.com/meta-pytorch/torchcodec.git
 

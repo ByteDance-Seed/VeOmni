@@ -34,7 +34,7 @@ from veomni.arguments.omni_arguments_types import (
     _validate_hf_view_modules,
 )
 from veomni.models.checkpoint.weights import init_empty_weights, load_model_weights
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY
+from veomni.models.seed_omni import OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.bagel.flow_connector.modeling import BagelFlowConnector
@@ -151,6 +151,26 @@ def _save_tokenizer(path: Path) -> None:
     ).save_pretrained(path)
 
 
+def _split_fused_qkv(state: dict, mot) -> dict:
+    """Rewrite fused ``qkv_proj_{und,gen}`` keys as the released split Q/K/V schema."""
+    out = {}
+    attn = mot.model.layers[0].self_attn
+    sizes = list(attn.qkv_split_sizes)
+    for key, value in state.items():
+        if ".self_attn.qkv_proj_" not in key:
+            out[key] = value
+            continue
+        branch = "gen" if "qkv_proj_gen" in key else "und"
+        suffix = "_moe_gen" if branch == "gen" else ""
+        kind = key.rsplit(".", 1)[1]
+        q, k, v = value.split(sizes, dim=0)
+        base = key.split(".self_attn.")[0]
+        out[f"{base}.self_attn.q_proj{suffix}.{kind}"] = q
+        out[f"{base}.self_attn.k_proj{suffix}.{kind}"] = k
+        out[f"{base}.self_attn.v_proj{suffix}.{kind}"] = v
+    return out
+
+
 def _write_bagel_hf_checkpoint(
     root: Path,
     *,
@@ -183,7 +203,13 @@ def _write_bagel_hf_checkpoint(
 
     ema_tensors: dict[str, torch.Tensor] = {}
     for mod_name, mod in ((SIGLIP, siglip), (TEXT_ENCODER, text_encoder), (FLOW, flow), (MOT, mot)):
-        for key, value in mod.state_dict().items():
+        state = mod.state_dict()
+        if mod_name == MOT:
+            # The module keeps one fused projection per MoT branch, while the
+            # released checkpoint stores split Q/K/V keys: write what upstream
+            # ships so the loader's fused-adapter path is exercised.
+            state = _split_fused_qkv(state, mod)
+        for key, value in state.items():
             source_key = BAGEL_HF_LAYOUT.source_key(mod_name, key)
             assert source_key is not None, (mod_name, key)
             ema_tensors[source_key] = value.detach().clone().contiguous()
@@ -297,7 +323,12 @@ def test_omni_model_loads_from_hf_root_with_or_without_index(tmp_path: Path, wit
 
     compared = set()
     for name, module in model.modules_dict.items():
-        for key, value in module.state_dict().items():
+        state = module.state_dict()
+        if name == MOT:
+            # The fused runtime layout is what the module holds; the source
+            # checkpoint carries the released split Q/K/V keys.
+            state = _split_fused_qkv(state, module)
+        for key, value in state.items():
             source_key = layout.source_key(name, key)
             assert source_key in all_source_tensors, (name, key, source_key)
             assert torch.equal(value, all_source_tensors[source_key]), (name, key)
@@ -316,7 +347,7 @@ def test_accelerated_mot_fuses_qkv_on_load_and_splits_back_on_export(tmp_path: P
     mot_cfg = omni_cfg._module_configs[MOT]
     mot_cfg.ops_implementation["attn_implementation"] = "eager"
 
-    mot_accel_cls = OMNI_ACCELERATED_MODEL_REGISTRY[MOT]()
+    mot_accel_cls = OMNI_MODEL_REGISTRY[MOT]()
     with init_empty_weights():
         mot_accel = mot_accel_cls._from_config(mot_cfg, torch_dtype=torch.bfloat16, attn_implementation="eager")
     attach_hf_source_converter(mot_accel, source, MOT)
@@ -428,7 +459,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         OmniInferArguments,
         OmniModelRuntimeArguments,
     )
-    from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
     from veomni.trainer.omni.omni_inferencer import OmniInferencer
 
     monkeypatch.setattr(accelerate.utils, "get_max_memory", lambda max_memory=None: {"cpu": 10**10})
@@ -464,7 +495,7 @@ def test_eager_inference_preserves_per_module_dtypes(hf_root, tmp_path, monkeypa
         omni_cfg = inferencer.omni_model_runtime.to_hf_config()
         omni_cfg.load_checkpoint_sidecars(inferencer.checkpoint_root)
         for name in (VAE, TEXT_ENCODER):
-            rt = ModuleRuntime(
+            rt = OmniModuleRuntime(
                 inferencer.omni_model_runtime.modules[name],
                 name,
                 module_config=omni_cfg._module_configs[name],
