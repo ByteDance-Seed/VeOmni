@@ -78,15 +78,15 @@ def prepare_qsa_metadata(
 ) -> PreparedQSAMetadata:
     """Prepare rank-local metadata once; direct indexer calls use the same path."""
     global_seq_len = local_seq_len * world_size
-    if cu_seq_lens_q is None and packed_seq_lens is None:
+    if cu_seq_lens_q is None:
         segments = tuple((batch_idx, 0, global_seq_len) for batch_idx in range(batch_size))
     else:
-        if packed_seq_lens is not None:
+        if packed_seq_lens is None:
+            boundaries = cu_seq_lens_q.tolist()
+        else:
             boundaries = [0]
             for length in packed_seq_lens:
                 boundaries.append(boundaries[-1] + length)
-        else:
-            boundaries = cu_seq_lens_q.tolist()
         if not boundaries or boundaries[0] != 0 or boundaries[-1] != batch_size * global_seq_len:
             raise ValueError(
                 "Qwen4-Exp compact QSA requires cu_seq_lens_q to cover the complete padded batch; "

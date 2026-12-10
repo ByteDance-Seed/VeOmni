@@ -214,7 +214,8 @@ def wrapper(
 
     *q* is the rotated queries ``[B, S, H, D]`` (``B=1`` for a packed batch),
     *pooled_keys* the pooled blocks ``[1, blocks, D]``, and *cu_seq_lens_q* /
-    *packed_seq_lens* the packed layout (both ``None`` means equal-length).
+    *packed_seq_lens* the packed layout (``packed_seq_lens`` requires ``cu_seq_lens_q``;
+    both ``None`` means equal-length).
     Returns the pre-tail ``[B, S, K]`` int32 token lanes, ``-1`` where a slot
     is unused. Out-of-contract shapes and sequence parallelism raise; use
     ``qsa_indexer_implementation='eager'``.
@@ -228,7 +229,12 @@ def wrapper(
         )
     batch_size, local_seq_len = q.shape[0], q.shape[1]
 
-    if cu_seq_lens_q is None and packed_seq_lens is None:
+    if packed_seq_lens is not None and cu_seq_lens_q is None:
+        raise ValueError(
+            "Qwen4-Exp compact QSA CANN indexer takes packed_seq_lens together with cu_seq_lens_q; "
+            "supply the cumulative boundaries or use the equal-length layout."
+        )
+    if cu_seq_lens_q is None:
         selected = qsa_lightning_selected_token_ids(
             q,
             pooled_keys,

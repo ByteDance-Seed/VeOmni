@@ -90,12 +90,8 @@ def _ascendc_inputs(batch: int, seq_len: int, blocks: int) -> tuple[torch.Tensor
     )
 
 
-@pytest.mark.parametrize(
-    ("give_cu", "give_packed"),
-    [(True, False), (True, True), (False, True)],
-    ids=["cu_only", "packed", "packed_only"],
-)
-def test_ascendc_rejects_packed_layout_with_batch(give_cu: bool, give_packed: bool):
+@pytest.mark.parametrize("give_packed", [False, True], ids=["cu_only", "packed"])
+def test_ascendc_rejects_packed_layout_with_batch(give_packed: bool):
     """The packed layout requires batch_size=1, whatever the segment lengths are."""
     q, pooled_keys = _ascendc_inputs(batch=2, seq_len=8, blocks=4)
 
@@ -103,8 +99,22 @@ def test_ascendc_rejects_packed_layout_with_batch(give_cu: bool, give_packed: bo
         npu_ascendc.wrapper(
             q,
             pooled_keys,
-            cu_seq_lens_q=torch.tensor([0, 8, 16], dtype=torch.int32) if give_cu else None,
+            cu_seq_lens_q=torch.tensor([0, 8, 16], dtype=torch.int32),
             packed_seq_lens=[8, 8] if give_packed else None,
+            compress_ratio=4,
+            block_topk=2,
+        )
+
+
+def test_ascendc_rejects_packed_without_cu():
+    """Packed segment lengths arrive with cumulative boundaries, never alone."""
+    q, pooled_keys = _ascendc_inputs(batch=1, seq_len=30, blocks=7)
+
+    with pytest.raises(ValueError, match="together with cu_seq_lens_q"):
+        npu_ascendc.wrapper(
+            q,
+            pooled_keys,
+            packed_seq_lens=[9, 16, 5],
             compress_ratio=4,
             block_topk=2,
         )
