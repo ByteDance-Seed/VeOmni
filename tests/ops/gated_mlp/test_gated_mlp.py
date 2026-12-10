@@ -1401,3 +1401,65 @@ def test_gated_mlp_deepinfer_and_non_deepinfer_fail_fast_contracts():
     for impl in ("eager", "liger_kernel", *sorted(QUANTIZING_IMPLS)):
         with pytest.raises(ValueError, match="gated_mlp_implementation='deepinfer'"):
             render(quant_mlp, impl=impl, activation="silu")
+
+
+@_cpu
+def test_gated_mlp_deepinfer_inference_mode_does_not_poison_paired_cache(monkeypatch):
+    """``get_cat_weight_and_scale`` + ``get_sm100_packed_sfb`` stay version-tracked under ``inference_mode``."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.ops.kernels.linear.shared import deepinfer as linear_deepinfer
+
+    transform_calls = 0
+
+    def _fake_transform_sf(sf, *, mn, k, recipe, is_sfa):
+        nonlocal transform_calls
+        transform_calls += 1
+        return sf.contiguous()
+
+    fake_deep_gemm = SimpleNamespace(transform_sf_into_required_layout=_fake_transform_sf)
+    monkeypatch.setitem(sys.modules, "deep_gemm", fake_deep_gemm)
+    monkeypatch.setattr(
+        linear_deepinfer,
+        "get_torch_device",
+        lambda: SimpleNamespace(device=lambda _dev: contextlib.nullcontext()),
+    )
+
+    def _quant_linear(in_f: int, out_f: int) -> nn.Linear:
+        proj = nn.Linear(in_f, out_f, bias=False)
+        proj.weight = nn.Parameter(torch.zeros(out_f, in_f, dtype=torch.float8_e4m3fn), requires_grad=False)
+        proj.weight_scale = nn.Parameter(
+            torch.ones(out_f // 32, in_f // 32, dtype=torch.float8_e8m0fnu), requires_grad=False
+        )
+        return proj
+
+    gate = _quant_linear(64, 32)
+    up = _quant_linear(64, 32)
+
+    with torch.inference_mode():
+        w_cat, s_cat = linear_deepinfer.get_cat_weight_and_scale(gate, up)
+        assert not w_cat.is_inference()
+        assert not s_cat.is_inference()
+        sfb1 = linear_deepinfer.get_sm100_packed_sfb(w_cat, s_cat)
+        assert not sfb1.is_inference()
+
+    # Subsequent no_grad call reuses both caches cleanly.
+    with torch.no_grad():
+        w_cat2, s_cat2 = linear_deepinfer.get_cat_weight_and_scale(gate, up)
+        assert w_cat2 is w_cat and s_cat2 is s_cat
+        sfb2 = linear_deepinfer.get_sm100_packed_sfb(w_cat2, s_cat2)
+        assert sfb2 is sfb1
+    assert transform_calls == 1
+
+    # Direct inference-tensor weights/scales also work without raising version-counter errors.
+    with torch.inference_mode():
+        inf_w = torch.zeros(32, 64, dtype=torch.float8_e4m3fn)
+        inf_s = torch.ones(1, 2, dtype=torch.float8_e8m0fnu)
+        assert inf_s.is_inference()
+        sfb_inf = linear_deepinfer.get_sm100_packed_sfb(inf_w, inf_s)
+        assert not sfb_inf.is_inference()
+    assert transform_calls == 2

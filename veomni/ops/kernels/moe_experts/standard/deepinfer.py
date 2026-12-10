@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
@@ -167,7 +166,7 @@ class DeepInferEPExperts:
 
             from ...linear.shared._deepinfer_triton import _grouped_fp8_fp4_gemm_kernel
 
-            max_m = max(end - start for _, start, end in active_slices) if active_slices else min(n_tokens, 16)
+            max_m = max(end - start for _, start, end in active_slices) if active_slices else n_tokens
             is_sm100 = get_gpu_compute_capability(permute_tokens.device) == 100
             block_m = 16 if (max_m <= 16 or is_sm100) else (32 if max_m <= 32 else 64)
             max_bn = 64 if n_tokens <= 64 else 128
@@ -266,7 +265,11 @@ def wrapper(
     """Run routed MoE experts over pre-quantized packed FP4 (``torch.int8``) slabs.
 
     Refuses BF16/unquantized weights, missing scales, split fc1 weights,
-    unsupported recipes, DTensors, and autograd inputs.
+    unsupported recipes, DTensors, and autograd inputs. When expert parallelism
+    is enabled (``ps.ep_enabled`` and ``num_experts > n_local``), always
+    dispatches through ``dispatch_to_ep_class`` (VeOmni's standard rank-local EP
+    all-to-all layout) so outputs are consistent across batch sizes, sequence
+    parallelism settings, and grad modes.
     """
     del assume_distinct_experts
     op_label = "moe_experts/standard/deepinfer"
@@ -351,7 +354,7 @@ def wrapper(
     if not use_ep and n_local != num_experts:
         raise ValueError(f"{op_label} expert weight count ({n_local}) != num_experts ({num_experts}) without EP.")
 
-    if use_ep and (torch.is_grad_enabled() or ps.sp_enabled or hidden_states.shape[0] > 64):
+    if use_ep:
         return dispatch_to_ep_class(
             DeepInferEPExperts,
             num_experts,
@@ -368,14 +371,8 @@ def wrapper(
     if hidden_states.shape[0] == 0:
         return torch.zeros_like(hidden_states)
 
-    if use_ep:
-        ep_rank = dist.get_rank(ps.ep_group)
-        local_top_k = selected_experts - ep_rank * n_local
-        flat_experts = local_top_k.reshape(-1)
-        clamped_experts = torch.where((flat_experts >= 0) & (flat_experts < n_local), flat_experts, n_local)
-    else:
-        flat_experts = selected_experts.reshape(-1)
-        clamped_experts = flat_experts.clamp(min=0, max=n_local)
+    flat_experts = selected_experts.reshape(-1)
+    clamped_experts = flat_experts.clamp(min=0, max=n_local)
 
     order = torch.argsort(clamped_experts, stable=True)
     if not torch.is_grad_enabled() and flat_experts.numel() <= 128 and n_local <= 512:
@@ -399,10 +396,7 @@ def wrapper(
     weights = routing_weights.reshape(-1).index_select(0, order).to(expert_outputs.dtype)
     valid_sorted = (clamped_experts.index_select(0, order) < n_local).unsqueeze(-1)
     weighted = (torch.where(valid_sorted, expert_outputs, 0) * weights[:, None]).to(hidden_states.dtype)
-    out = torch.zeros_like(hidden_states).index_add_(0, token_indices, weighted)
-    if use_ep:
-        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=ps.ep_group)
-    return out
+    return torch.zeros_like(hidden_states).index_add_(0, token_indices, weighted)
 
 
 __all__ = ["SUPPORTED_DTYPES", "DeepInferEPExperts", "wrapper"]

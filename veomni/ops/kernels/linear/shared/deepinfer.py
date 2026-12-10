@@ -186,6 +186,11 @@ def act_quant_ue8m0(rows: Tensor) -> tuple[Tensor, Tensor]:
     return quantized.reshape(rows.shape).contiguous(), scales.reshape(n_rows, n_blocks).to(SCALE_DTYPE).contiguous()
 
 
+def tensor_version(tensor: Tensor) -> int | None:
+    """Return ``tensor._version`` for normal tensors, or ``None`` for inference tensors."""
+    return None if tensor.is_inference() else tensor._version
+
+
 def get_sm100_packed_sfb(weight: Tensor, scale: Tensor) -> Tensor:
     """Pre-pack and cache TMA-aligned ``int32`` weight scaling factors on ``scale`` for SM100 ``tcgen05``."""
     import deep_gemm
@@ -193,18 +198,22 @@ def get_sm100_packed_sfb(weight: Tensor, scale: Tensor) -> Tensor:
     w_gemm = weight if weight.dtype == torch.float8_e4m3fn else weight.view(torch.int8)
     n = w_gemm.shape[0]
     k = w_gemm.shape[1] * (2 if w_gemm.dtype == torch.int8 else 1)
-    key = (scale._version, n, k, scale.device.index or 0)
-    cached = getattr(scale, "_sm100_sfb_cache", None)
+    version = tensor_version(scale)
+    key = (version, n, k, scale.device.index or 0)
+    cached = None if version is None else getattr(scale, "_sm100_sfb_cache", None)
     if cached is None or cached[0] != key:
         gran_n = QUANT_BLOCK_SIZE if w_gemm.dtype == torch.float8_e4m3fn else 1
-        with get_torch_device().device(scale.device):
+        with torch.inference_mode(False), torch.no_grad(), get_torch_device().device(scale.device):
+            scale_src = scale.clone() if scale.is_inference() else scale
             packed_sfb = deep_gemm.transform_sf_into_required_layout(
-                ue8m0_to_fp32(scale),
+                ue8m0_to_fp32(scale_src),
                 mn=n,
                 k=k,
                 recipe=(1, gran_n, QUANT_BLOCK_SIZE),
                 is_sfa=False,
             )
+        if version is None:
+            return packed_sfb
         cached = (key, packed_sfb)
         scale._sm100_sfb_cache = cached
     return cached[1]
@@ -393,20 +402,32 @@ def quantized_matmul(
 
 def get_cat_weight_and_scale(linear_a: nn.Module, linear_b: nn.Module) -> tuple[Tensor, Tensor]:
     """Lazily concatenate and cache ``(weight, weight_scale)`` for two quantized linears sharing an input."""
+    versions = (
+        tensor_version(linear_a.weight),
+        tensor_version(linear_b.weight),
+        tensor_version(linear_a.weight_scale),
+        tensor_version(linear_b.weight_scale),
+    )
+    if any(v is None for v in versions):
+        with torch.inference_mode(False), torch.no_grad():
+            w_cat = torch.cat([linear_a.weight.clone(), linear_b.weight.clone()], dim=0).contiguous()
+            s_cat = torch.cat([linear_a.weight_scale.clone(), linear_b.weight_scale.clone()], dim=0).contiguous()
+        return w_cat, s_cat
     key = (
         linear_a.weight.data_ptr(),
         linear_b.weight.data_ptr(),
-        linear_a.weight._version,
-        linear_b.weight._version,
+        versions[0],
+        versions[1],
         linear_a.weight_scale.data_ptr(),
         linear_b.weight_scale.data_ptr(),
-        linear_a.weight_scale._version,
-        linear_b.weight_scale._version,
+        versions[2],
+        versions[3],
     )
     cached = linear_a.__dict__.get("_paired_weight_cache")
     if cached is None or cached[0] != key:
-        w_cat = torch.cat([linear_a.weight, linear_b.weight], dim=0).contiguous()
-        s_cat = torch.cat([linear_a.weight_scale, linear_b.weight_scale], dim=0).contiguous()
+        with torch.inference_mode(False), torch.no_grad():
+            w_cat = torch.cat([linear_a.weight, linear_b.weight], dim=0).contiguous()
+            s_cat = torch.cat([linear_a.weight_scale, linear_b.weight_scale], dim=0).contiguous()
         cached = (key, w_cat, s_cat)
         linear_a.__dict__["_paired_weight_cache"] = cached
     return cached[1], cached[2]
@@ -503,6 +524,7 @@ __all__ = [
     "quantized_matmul_from_quantized_act",
     "quantized_matmul_rows",
     "require_quantized_linear",
+    "tensor_version",
     "try_sm100_deepgemm_matmul",
     "ue8m0_to_fp32",
     "validate_optional_bias",

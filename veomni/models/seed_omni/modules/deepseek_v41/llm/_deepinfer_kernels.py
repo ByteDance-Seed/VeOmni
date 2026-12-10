@@ -633,12 +633,16 @@ def try_sm100_mega_mhc(
     fn_f, base_f, scale_f = hc_module._get_fp32_params()
     norm_w = norm_module.weight
     if norm_w.dtype != torch.bfloat16 or not norm_w.is_contiguous():
-        w_key = (norm_w.data_ptr(), norm_w._version)
-        w_cached = norm_module.__dict__.get("_bf16_weight_cache")
-        if w_cached is None or w_cached[0] != w_key:
-            w_cached = (w_key, norm_w.to(torch.bfloat16).contiguous())
-            norm_module.__dict__["_bf16_weight_cache"] = w_cached
-        norm_w = w_cached[1]
+        if norm_w.is_inference():
+            norm_w = norm_w.to(torch.bfloat16).contiguous()
+        else:
+            w_key = (norm_w.data_ptr(), norm_w._version)
+            w_cached = norm_module.__dict__.get("_bf16_weight_cache")
+            if w_cached is None or w_cached[0] != w_key:
+                with torch.inference_mode(False), torch.no_grad():
+                    w_cached = (w_key, norm_w.to(torch.bfloat16).contiguous())
+                norm_module.__dict__["_bf16_weight_cache"] = w_cached
+            norm_w = w_cached[1]
 
     new_residual = torch.empty_like(res_3d)
     new_prev_mix = torch.empty((num_tokens, 4, 1), dtype=torch.float32, device=device)

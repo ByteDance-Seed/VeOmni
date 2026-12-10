@@ -26,6 +26,7 @@ from ..shared.deepinfer import (
     has_triton,
     quantized_matmul_from_quantized_act,
     require_quantized_linear,
+    tensor_version,
     ue8m0_to_fp32,
     validate_optional_bias,
 )
@@ -35,17 +36,19 @@ from ..standard.deepinfer import SUPPORTED_DTYPES, _validate_recipe
 def _get_sm100_grouped_sfb(weight_scale: Tensor, n_groups: int, out_per_group: int, hidden_dim: int) -> Tensor:
     import deep_gemm
 
+    version = tensor_version(weight_scale)
     key = (
-        weight_scale._version,
+        version,
         n_groups,
         out_per_group,
         hidden_dim,
         weight_scale.device.index or 0,
     )
-    cached = getattr(weight_scale, "_sm100_grouped_sfb_cache", None)
+    cached = None if version is None else getattr(weight_scale, "_sm100_grouped_sfb_cache", None)
     if cached is None or cached[0] != key:
-        with get_torch_device().device(weight_scale.device):
-            sf_3d = ue8m0_to_fp32(weight_scale).view(
+        with torch.inference_mode(False), torch.no_grad(), get_torch_device().device(weight_scale.device):
+            scale_src = weight_scale.clone() if weight_scale.is_inference() else weight_scale
+            sf_3d = ue8m0_to_fp32(scale_src).view(
                 n_groups, out_per_group // QUANT_BLOCK_SIZE, hidden_dim // QUANT_BLOCK_SIZE
             )
             packed_sfb = deep_gemm.transform_sf_into_required_layout(
@@ -56,6 +59,8 @@ def _get_sm100_grouped_sfb(weight_scale: Tensor, n_groups: int, out_per_group: i
                 num_groups=n_groups,
                 is_sfa=False,
             )
+        if version is None:
+            return packed_sfb
         cached = (key, packed_sfb)
         weight_scale._sm100_grouped_sfb_cache = cached
     return cached[1]

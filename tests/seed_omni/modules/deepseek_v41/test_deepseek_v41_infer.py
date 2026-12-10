@@ -329,6 +329,78 @@ class TestDecodeCacheAndGenerate:
                 for c, base_end in zip(dspark_caches, base_window_ends):
                     assert c._window_end == base_end + step_idx + 1
 
+    @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton sparse-MQA decode rollback test")
+    def test_cuda_decode_block_triton_sparse_mqa_head_dim_64(self, monkeypatch):
+        from veomni.models.seed_omni.modules.deepseek_v41.llm import modeling as llm_modeling
+        from veomni.ops.kernels.linear.shared.deepinfer import has_triton
+
+        if not has_triton():
+            pytest.skip("Triton required for _triton_sparse_mqa_fwd_kernel")
+
+        torch.manual_seed(4)
+        device = torch.device(get_device_type())
+        dtype = torch.bfloat16
+        # head_dim=64 exercises dense_sparse_attn's Triton fast path (head_dim in {64, 128, 256, 512}).
+        cfg = _tiny_llm_config(
+            hidden_size=256,
+            head_dim=64,
+            qk_rope_head_dim=32,
+            index_head_dim=64,
+            ops_implementation={"moe_implementation": "fused_triton"},
+        )
+        backbone = DeepseekV41Llm(cfg).to(device=device, dtype=dtype).eval().model
+        engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+
+        prefill_len = 8
+        total_len = 11
+        hidden = torch.randn(1, total_len, cfg.hidden_size, device=device, dtype=dtype)
+        pos = torch.arange(total_len, device=device).unsqueeze(0)
+        ng_all = [torch.randn(1, total_len, 1, engram_dim, device=device, dtype=dtype)]
+
+        orig_kernel = llm_modeling._triton_sparse_mqa_fwd_kernel
+        triton_launches = 0
+
+        class _KernelSpy:
+            def __getitem__(self, grid):
+                nonlocal triton_launches
+                triton_launches += 1
+                return orig_kernel[grid]
+
+        monkeypatch.setattr(llm_modeling, "_triton_sparse_mqa_fwd_kernel", _KernelSpy())
+
+        with torch.inference_mode():
+            full_out = backbone(hidden, pos, ngram_embeds=ng_all)["hidden_states"]
+
+            dcache = DeepseekV41DecodeCache.empty(cfg)
+            backbone(
+                hidden[:, :prefill_len],
+                pos[:, :prefill_len],
+                ngram_embeds=[ng_all[0][:, :prefill_len]],
+                capture=dcache.layers,
+            )
+
+            triton_launches = 0
+            blk1, fin1 = decode_backbone_block(
+                backbone,
+                hidden[:, prefill_len : prefill_len + 2],
+                prefill_len,
+                dcache,
+                ngram_embeds=[ng_all[0][:, prefill_len : prefill_len + 2]],
+            )
+            assert triton_launches > 0, "Expected _triton_sparse_mqa_fwd_kernel to run for head_dim=64"
+            torch.testing.assert_close(blk1, full_out[:, prefill_len : prefill_len + 2], atol=5e-2, rtol=5e-2)
+            fin1(1)
+
+            blk2, fin2 = decode_backbone_block(
+                backbone,
+                hidden[:, prefill_len + 1 : total_len],
+                prefill_len + 1,
+                dcache,
+                ngram_embeds=[ng_all[0][:, prefill_len + 1 : total_len]],
+            )
+            fin2(2)
+            torch.testing.assert_close(blk2, full_out[:, prefill_len + 1 : total_len], atol=5e-2, rtol=5e-2)
+
     def test_decode_topk_masks_excluded_candidates_to_minus_one(self):
         from veomni.models.seed_omni.modules.deepseek_v41.llm.decode import _decode_topk
         from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import SharedAttentionState
