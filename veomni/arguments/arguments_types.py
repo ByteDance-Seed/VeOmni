@@ -1779,19 +1779,19 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"] | OpsSelection = (
-        field(
-            default="eager",
-            metadata={
-                "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
-                "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-                "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm; 'deepinfer' is the "
-                "inference-only Triton DeepSeek-V4.1 indexer."
-            },
-        )
+    dsa_indexer_implementation: (
+        Optional[Literal["eager", "cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
+    ) = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
+            "'tilelang', 'triton', or 'deepinfer'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm; 'deepinfer' is the "
+            "inference-only Triton DeepSeek-V4.1 indexer."
+        },
     )
     dsa_attention_implementation: (
-        Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"] | OpsSelection
+        Optional[Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "deepinfer"]] | OpsSelection
     ) = field(
         default="eager",
         metadata={
