@@ -1,6 +1,6 @@
 # MiniMax M3 VL
 
-MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.16.1`: `transformers.models.minimax_m3_vl` first shipped in 5.12, but 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`, and the VeOmni patches target that version.
+MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.24.1`: `transformers.models.minimax_m3_vl` first shipped in 5.12, and 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`. The VeOmni patches target the 5.24.1 API (5.23.0 split the vision rotary embedding into a separate class).
 
 GPU:
 

@@ -41,7 +41,7 @@ class StateDictIterator:
 
 @dataclass
 class MoEGroup:
-    prefix: str  # e.g. "model.layers", "thinker.model.layers", "talker.model.layers"
+    prefix: str  # e.g. "model.layers", "thinker.model.language_model.layers", "talker.model.layers"
     num_hidden_layers: int
     num_experts: int
     moe_layer_start_idx: int = 0
@@ -76,7 +76,11 @@ def _detect_moe_groups(config) -> List[MoEGroup]:
             num_experts, moe_start = _get_moe_config(text_cfg)
             groups.append(
                 MoEGroup(
-                    prefix="thinker.model.layers",
+                    # transformers 5.23.0 inserted the `*ThinkerModel` hop, so the
+                    # backbone sits at `thinker.model.language_model.layers`. Both
+                    # spellings are accepted on the way in: `_merge_experts_for_group`
+                    # falls back when one yields no keys.
+                    prefix="thinker.model.language_model.layers",
                     num_hidden_layers=text_cfg.num_hidden_layers,
                     num_experts=num_experts,
                     moe_layer_start_idx=moe_start,
@@ -90,6 +94,9 @@ def _detect_moe_groups(config) -> List[MoEGroup]:
                 num_experts, moe_start = _get_moe_config(text_cfg)
                 groups.append(
                     MoEGroup(
+                        # The talker has no intermediate `*ThinkerModel` hop: its backbone
+                        # is `Qwen3OmniMoeTalkerModel` directly, so the keys stay at
+                        # `talker.model.layers.*` in 5.24.1 as they were in 5.16.1.
                         prefix="talker.model.layers",
                         num_hidden_layers=text_cfg.num_hidden_layers,
                         num_experts=num_experts,
@@ -123,6 +130,22 @@ def _merge_experts_for_group(state_dict: dict, group: MoEGroup):
         f"Merging experts for '{prefix}': layers {group.moe_layer_start_idx}-{group.num_hidden_layers - 1}, "
         f"{group.num_experts} experts"
     )
+
+    # Accept the pre-5.23 flat spelling too: a checkpoint released before 5.23.0
+    # spells the backbone `...model.layers.*`, and the script is pointed at such
+    # checkpoints by design.
+    if not any(key.startswith(f"{prefix}.") for key in state_dict):
+        legacy_prefix = prefix.replace(".language_model.", ".")
+        if legacy_prefix != prefix and any(key.startswith(f"{legacy_prefix}.") for key in state_dict):
+            print(f"  '{prefix}' not found; using the pre-5.23 spelling '{legacy_prefix}'")
+            prefix = legacy_prefix
+        else:
+            tried = (
+                f"'{prefix}' or its pre-5.23 spelling '{legacy_prefix}'"
+                if legacy_prefix != prefix
+                else f"'{prefix}'"
+            )
+            raise ValueError(f"no expert weights found under {tried}; nothing to merge for {group!r}")
 
     for i in range(group.moe_layer_start_idx, group.num_hidden_layers):
         for proj in ("gate_proj", "up_proj", "down_proj"):
