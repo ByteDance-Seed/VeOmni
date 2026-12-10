@@ -668,15 +668,21 @@ class MixedPrecisionConfig:
         _check_dtype(self.output_dtype)
 
 
+DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES = 64 * 1024**2
+
+
 def validate_low_precision_reduce_scatter_comm(
     enabled: bool,
     mixed_precision: MixedPrecisionConfig,
     *,
     fsdp_mode: str = "fsdp2",
+    hccl_min_input_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
 ) -> bool:
     """Validate the opt-in flag and precision settings; return whether a custom path is needed."""
     if not isinstance(enabled, bool):
         raise ValueError("low_precision_reduce_scatter_comm must be a boolean (true or false).")
+    if type(hccl_min_input_bytes) is not int or hccl_min_input_bytes < 0:
+        raise ValueError("low_precision_reduce_scatter_min_bytes must be a non-negative integer.")
     if not enabled:
         return False
     if (
@@ -801,13 +807,17 @@ class FSDPConfig:
             "help": (
                 "Use mixed_precision.param_dtype for node-local FSDP2 ReduceScatter communication, while "
                 "keeping FP32 reduction buffers and accumulation. Disabled by default. Equal parameter and "
-                "reduction dtypes retain native communication. The custom path requires enabled mixed precision, "
-                "bfloat16 or float16 parameters, and float32 reduction. "
-                "Cross-node or unknown-placement shard groups fall back to native communication; "
-                "HSDP replica-linked groups make a consistent choice. FP32 modules excluded from mixed "
-                "precision keep native communication."
+                "reduction dtypes retain native communication. The custom path requires enabled mixed precision "
+                "and float32 reduction. CUDA/NCCL supports bfloat16 or float16 parameters and HSDP "
+                "replica-linked groups. Ascend/HCCL supports bfloat16 parameters with no HSDP replicas. "
+                "Cross-node or unknown-placement shard groups fall back to native communication. "
+                "FP32 modules excluded from mixed precision keep native communication."
             )
         },
+    )
+    low_precision_reduce_scatter_min_bytes: int = field(
+        default=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+        metadata={"help": "Minimum per-rank FP32 input size in bytes for BF16 ReduceScatter transport on Ascend."},
     )
     max_load_broadcast_size: float = field(
         default=20.0,
@@ -846,7 +856,10 @@ class FSDPConfig:
             raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
-            self.low_precision_reduce_scatter_comm, self.mixed_precision, fsdp_mode=self.fsdp_mode
+            self.low_precision_reduce_scatter_comm,
+            self.mixed_precision,
+            fsdp_mode=self.fsdp_mode,
+            hccl_min_input_bytes=self.low_precision_reduce_scatter_min_bytes,
         )
 
 
@@ -1786,13 +1799,15 @@ class OpsImplementationConfig:
             },
         )
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "deepinfer"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "deepinfer"] = field(
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'cann' enables the "
-            "Ascend CANN fused pre/post path with a PyTorch final-head collapse (requires NPU BF16 "
-            "and cann_ops_transformer); 'deepinfer' enables inference-only Triton kernels; 'eager' uses PyTorch."
+            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
+            "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
+            "'cann' enables the Ascend CANN fused pre/post path with a PyTorch final-head collapse "
+            "(requires NPU BF16 and cann_ops_transformer); 'deepinfer' enables inference-only Triton kernels; "
+            "'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(

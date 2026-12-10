@@ -31,6 +31,15 @@ Select `triton` for both DSA indexer and attention on AMD ROCm, or `tilelang`
 for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
 `ulysses_size: 1` and `cp_size: 1`.
 
+## DeepSeek-V4 mHC on ROCm
+
+Set `model.ops_implementation.mhc_implementation: triton` to use the ROCm
+Triton backend for DeepSeek-V4 `pre`, `post`, and `head`. The kernels are adapted
+from AMD Primus. The mix projection stays in FP32 `F.linear`, and the mix
+coefficients stay in FP32. The backend supports `hc_mult` values 1, 2, 4, 8, and
+16 and first-order gradients only. DeepSeek-V4.1 staggered mHC is not supported.
+This setting is independent of the DSA indexer and attention implementations.
+
 ## Quantization-Aware Training & Low-Precision Kernels
 
 - **Per-family QAT**: `linear`, `gated_mlp`, `moe_experts`, and `kv_round` are selected independently (`qat` uses TileLang on NVIDIA SM90+ and Triton on AMD ROCm `gfx942`/`gfx950` for `dtype=fp8`; `dtype=fp4` is NVIDIA SM90+ only). Example (`configs/text/deepseek_v4_qat.yaml`):
