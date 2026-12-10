@@ -65,7 +65,27 @@ def test_fsdp_turbo_patch_bindings(monkeypatch):
         adapter.apply_fsdp_turbo_patch(args)
         assert tp_mod.fully_shard is orig_shard
         assert tp_mod.parallelize_model_fsdp2 is not orig_parallelize
-        assert moe_layer_mod.all_to_all is not orig_all_to_all
+        assert moe_layer_mod.all_to_all is orig_all_to_all
+    finally:
+        adapter.remove_fsdp_turbo_patch()
+    assert tp_mod.fully_shard is orig_shard
+    assert tp_mod.parallelize_model_fsdp2 is orig_parallelize
+    assert moe_layer_mod.all_to_all is orig_all_to_all
+
+    custom_args = ModelArguments(
+        model_path="unused",
+        accelerator=AcceleratorConfig(
+            fsdp_config=FSDPConfig(
+                fsdp_mode="turbo_fsdp2",
+                fsdp_turbo=FSDPTurboConfig(fsdp_implementation="custom"),
+            ),
+        ),
+    )
+    try:
+        adapter.apply_fsdp_turbo_patch(custom_args)
+        assert tp_mod.fully_shard is not orig_shard
+        assert tp_mod.parallelize_model_fsdp2 is not orig_parallelize
+        assert moe_layer_mod.all_to_all is orig_all_to_all
     finally:
         adapter.remove_fsdp_turbo_patch()
     assert tp_mod.fully_shard is orig_shard

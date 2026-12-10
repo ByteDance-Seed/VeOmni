@@ -887,11 +887,6 @@ class FSDPConfig:
         if not isinstance(self.expert_weight_fp8_all_gather, bool):
             raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
         if self.fsdp_mode == "turbo_fsdp2":
-            if self.fsdp_turbo.fsdp_implementation == "custom":
-                raise ValueError(
-                    "fsdp_turbo.fsdp_implementation='custom' is not yet supported with fsdp_mode='turbo_fsdp2'; "
-                    "use 'native'."
-                )
             if self.extra_parallel_only:
                 raise ValueError("fsdp_config.extra_parallel_only is not supported with fsdp_mode='turbo_fsdp2'.")
             if self.expert_weight_fp8_all_gather:

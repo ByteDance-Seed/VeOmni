@@ -126,8 +126,13 @@ def test_fsdp_turbo_config_validation_and_exclusions(monkeypatch):
             FSDPTurboConfig(**bad_kwargs)
 
     assert FSDPConfig(fsdp_mode="turbo_fsdp2", expert_fsdp_shard_dim=0).expert_fsdp_shard_dim == 0
-    with pytest.raises(ValueError, match="not yet supported"):
-        FSDPConfig(fsdp_mode="turbo_fsdp2", fsdp_turbo=FSDPTurboConfig(fsdp_implementation="custom"))
+    assert (
+        FSDPConfig(
+            fsdp_mode="turbo_fsdp2",
+            fsdp_turbo=FSDPTurboConfig(fsdp_implementation="custom"),
+        ).fsdp_turbo.fsdp_implementation
+        == "custom"
+    )
     with pytest.raises(ValueError, match="extra_parallel_only"):
         FSDPConfig(fsdp_mode="turbo_fsdp2", extra_parallel_only=True)
     with pytest.raises(ValueError, match="expert_weight_fp8_all_gather"):

@@ -31,11 +31,17 @@ class TestTextTrainer(TextTrainer):
 
             assert isinstance(self.base.model.model, HSDPModule)
         if args.model.accelerator.fsdp_config.fsdp_mode == "turbo_fsdp2":
+            from fsdp_turbo.distributed.fine_grained_fully_shard.state import FSDPState as TurboFSDPState
             from fsdp_turbo.integration.veomni.adapter import _ADAPTER
             from torch.distributed.fsdp import FSDPModule
 
             assert isinstance(self.base.model.model, FSDPModule)
             assert _ADAPTER.is_patched
+            impl = args.model.accelerator.fsdp_config.fsdp_turbo.fsdp_implementation
+            if impl == "custom":
+                assert isinstance(self.base.model.model._get_fsdp_state(), TurboFSDPState)
+            else:
+                assert not isinstance(self.base.model.model._get_fsdp_state(), TurboFSDPState)
         if args.model.optimizer.type == "hyper_muon":
             from hyper_parallel.core.optimizer.muon import Muon
 
