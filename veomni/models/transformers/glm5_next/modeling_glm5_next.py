@@ -1370,10 +1370,9 @@ class Glm5NextTextIndexer(nn.Module):
         )  # nan to num for full invalid pools
         pool_keys = (probabilities * grouped_keys).sum(dim=2)
 
-        # Avoids static cache allocated positions
-        keep = pool_valid.any(0)
-
-        return pool_keys[:, keep], pool_indices[:, keep], pool_valid[:, keep]
+        # Keep fixed pool dimension to avoid GPU->CPU sync from boolean indexing;
+        # callers mask invalid pools via pool_valid.
+        return pool_keys, pool_indices, pool_valid
 
     def append_visible_tail(
         self,
