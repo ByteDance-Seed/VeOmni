@@ -400,7 +400,10 @@ def QwenImageTransformer2DModel_forward(
     before the output head so that the prediction is identical across SP ranks.
     """
     if encoder_hidden_states_mask is not None:
-        encoder_hidden_states_mask = _as_joint_keep_mask(encoder_hidden_states_mask)
+        if self.transformer_blocks and getattr(self.transformer_blocks[0].attn.processor, "flash_varlen", False):
+            encoder_hidden_states_mask = _as_joint_keep_mask(encoder_hidden_states_mask)
+        else:
+            encoder_hidden_states_mask = encoder_hidden_states_mask.to(torch.bool)
     sp_enabled = get_parallel_state().sp_enabled
 
     hidden_states = self.img_in(hidden_states)

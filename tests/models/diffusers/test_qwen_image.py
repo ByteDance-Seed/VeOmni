@@ -30,7 +30,13 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_qwen_image_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_qwen_image_config as _tiny_config
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability, get_torch_device
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_NPU_AVAILABLE,
+    get_device_type,
+    get_gpu_compute_capability,
+    get_torch_device,
+)
 
 
 _OFFICIAL_FORWARD = OfficialQwenImageTransformer2DModel.forward
@@ -60,7 +66,8 @@ def test_qwen_image_condition_builds_from_registered_class_without_assets(monkey
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_qwen_image_public_forward_matches_official_without_sp(monkeypatch, training):
+@pytest.mark.parametrize("mask_dtype", [pytest.param(torch.bool, id="bool"), pytest.param(torch.float32, id="float")])
+def test_qwen_image_public_forward_matches_official_without_sp(monkeypatch, training, mask_dtype):
     """Compare public inference and ragged supervised batches with upstream math."""
     from veomni.models import get_model_class
 
@@ -78,7 +85,7 @@ def test_qwen_image_public_forward_matches_official_without_sp(monkeypatch, trai
         {
             "hidden_states": torch.randn(1, height * width, 16, requires_grad=True),
             "encoder_hidden_states": torch.randn(1, text_len, 32, requires_grad=True),
-            "encoder_hidden_states_mask": torch.tensor([[True] * (text_len - 1) + [False]]),
+            "encoder_hidden_states_mask": torch.tensor([[1] * (text_len - 1) + [0]], dtype=mask_dtype),
             "timestep": torch.tensor([timestep]),
             "img_shapes": [[(1, height, width)]],
         }
@@ -476,66 +483,82 @@ def test_qwen_image_real_fa2_varlen_matches_sdpa_on_cuda(checkpointing):
     except Exception as exc:
         pytest.skip(f"flash-attn is not available: {exc}")
 
+    with _spy_flash_attn_varlen() as varlen_calls:
+        _assert_qwen_image_real_fa2_varlen_parity(
+            torch.device(get_device_type()), checkpointing=checkpointing, varlen_calls=varlen_calls
+        )
+
+
+def _assert_qwen_image_real_fa2_varlen_parity(device, *, checkpointing=False, varlen_calls=None):
     from veomni.models import get_model_class
     from veomni.models.diffusers.qwen_image.qwen_image_transformer import modeling_qwen_image_transformer as modeling
 
-    with _spy_flash_attn_varlen() as varlen_calls:
-        device = torch.device(get_device_type())
-        dtype = torch.bfloat16
-        torch.manual_seed(0)
-        config = _tiny_config(
-            num_layers=2,
-            attention_head_dim=32,
-            num_attention_heads=4,
-            axes_dims_rope=(8, 12, 12),
-        )
-        config._set_ops_implementation(_sdpa_ops_config())
-        reference = get_model_class(config)(config).to(device=device, dtype=dtype)
-        config._set_ops_implementation(_flash_ops_config())
-        flash_model = get_model_class(config)(config).to(device=device, dtype=dtype)
-        flash_model.load_state_dict(reference.state_dict())
-        processor = flash_model.transformer_blocks[0].attn.processor
-        assert processor.veomni_attn.impl == "veomni_flash_attention_2"
-        assert processor.veomni_attn_masked is processor.veomni_attn
-        if checkpointing:
-            reference.gradient_checkpointing_enable()
-            flash_model.gradient_checkpointing_enable()
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+    config = _tiny_config(
+        num_layers=2,
+        attention_head_dim=32,
+        num_attention_heads=4,
+        axes_dims_rope=(8, 12, 12),
+    )
+    config._set_ops_implementation(_sdpa_ops_config())
+    reference = get_model_class(config)(config).to(device=device, dtype=dtype)
+    config._set_ops_implementation(_flash_ops_config())
+    flash_model = get_model_class(config)(config).to(device=device, dtype=dtype)
+    flash_model.load_state_dict(reference.state_dict())
+    processor = flash_model.transformer_blocks[0].attn.processor
+    assert processor.veomni_attn.impl == "veomni_flash_attention_2"
+    assert processor.veomni_attn_masked is processor.veomni_attn
+    if checkpointing:
+        reference.gradient_checkpointing_enable()
+        flash_model.gradient_checkpointing_enable()
 
-        height, width, text_len = 2, 3, 5
-        text_mask = torch.tensor([[1, 1, 0, 1, 1], [1, 1, 1, 0, 0]], device=device, dtype=torch.int64)
-        hidden_states = torch.randn(2, height * width, 16, device=device, dtype=dtype)
-        encoder_hidden_states = torch.randn(2, text_len, 32, device=device, dtype=dtype)
-        weight = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+    height, width, text_len = 2, 3, 5
+    text_mask = torch.tensor([[1, 1, 0, 1, 1], [1, 1, 1, 0, 0]], device=device, dtype=torch.int64)
+    hidden_states = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+    encoder_hidden_states = torch.randn(2, text_len, 32, device=device, dtype=dtype)
+    weight = torch.randn(2, height * width, 16, device=device, dtype=dtype)
 
-        def run(model):
-            model.zero_grad(set_to_none=True)
-            hs = hidden_states.clone().requires_grad_()
-            enc = encoder_hidden_states.clone().requires_grad_()
-            out = modeling.QwenImageTransformer2DModel_forward(
-                model,
-                hidden_states=hs,
-                encoder_hidden_states=enc,
-                encoder_hidden_states_mask=text_mask,
-                timestep=torch.tensor([0.25, 0.75], device=device, dtype=dtype),
-                img_shapes=[[(1, height, width)]] * 2,
-                return_dict=False,
-            )[0]
-            (out * weight).sum().backward()
-            grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
-            return out.float(), hs.grad.float(), enc.grad.float(), grads
+    def run(model):
+        model.zero_grad(set_to_none=True)
+        hs = hidden_states.clone().requires_grad_()
+        enc = encoder_hidden_states.clone().requires_grad_()
+        out = modeling.QwenImageTransformer2DModel_forward(
+            model,
+            hidden_states=hs,
+            encoder_hidden_states=enc,
+            encoder_hidden_states_mask=text_mask,
+            timestep=torch.tensor([0.25, 0.75], device=device, dtype=dtype),
+            img_shapes=[[(1, height, width)]] * 2,
+            return_dict=False,
+        )[0]
+        (out * weight).sum().backward()
+        grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+        return out.float(), hs.grad.float(), enc.grad.float(), grads
 
-        expected = run(reference)
-        actual = run(flash_model)
+    expected = run(reference)
+    actual = run(flash_model)
 
+    if varlen_calls is not None:
         joint_len = text_len + height * width
         assert len(varlen_calls) == config.num_layers * (1 + checkpointing)
         assert varlen_calls == [[0, joint_len - 1, 2 * joint_len - 3]] * len(varlen_calls)
-        torch.testing.assert_close(actual[0], expected[0], atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(actual[1], expected[1], atol=3e-2, rtol=3e-2)
-        torch.testing.assert_close(actual[2], expected[2], atol=3e-2, rtol=3e-2)
-        assert actual[3].keys() == expected[3].keys()
-        for name, grad in expected[3].items():
-            torch.testing.assert_close(actual[3][name], grad, atol=5e-2, rtol=5e-2, msg=name)
+    torch.testing.assert_close(actual[0], expected[0], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(actual[1], expected[1], atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(actual[2], expected[2], atol=3e-2, rtol=3e-2)
+    assert actual[3].keys() == expected[3].keys()
+    for name, grad in expected[3].items():
+        torch.testing.assert_close(actual[3][name], grad, atol=5e-2, rtol=5e-2, msg=name)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or get_device_type() != "npu",
+    reason="Real FlashAttention-2 varlen parity requires the active backend to be Ascend NPU",
+)
+def test_qwen_image_real_fa2_varlen_matches_sdpa_on_npu():
+    """Exercise the real NPU FlashAttention-2 varlen path with middle text padding."""
+    _assert_qwen_image_real_fa2_varlen_parity(torch.device("npu"))
 
 
 def _qwen_image_fa2_sp2_worker():
