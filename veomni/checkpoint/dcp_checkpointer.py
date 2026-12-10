@@ -2368,7 +2368,7 @@ def _single_swap_frozen_resume(model, optimizer, reader, *, group=None, trainabl
                     raise RuntimeError(f"SwapAdamW frozen state {name}.{field} has incompatible shape or dtype")
             if param not in optimizer._host_states:
                 allocated.append(param)
-                optimizer._ensure_param_state(param, bool(optimizer._group_by_param[param]["amsgrad"]))
+                optimizer._ensure_param_state(param)
             param.requires_grad_(True)
             changed.append(param)
     except BaseException as exc:
@@ -2381,6 +2381,7 @@ def _single_swap_frozen_resume(model, optimizer, reader, *, group=None, trainabl
         for param in allocated:
             optimizer._host_states.pop(param, None)
             optimizer._device_states.pop(param, None)
+            optimizer._device_shells.pop(param, None)
             optimizer.state.pop(param, None)
         raise
     try:

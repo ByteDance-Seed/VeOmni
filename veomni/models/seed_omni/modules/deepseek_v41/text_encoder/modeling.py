@@ -91,9 +91,16 @@ class TrainingMixin(TrainingModuleMixin):
             )
             for sample in conversation_list or []:
                 for part in sample:
-                    if not part.is_dummy and "dspark_markov_head_weight" in part.meta:
+                    if part.is_dummy:
+                        continue
+                    if "dspark_markov_head_weight" in part.meta:
                         packed["dspark_markov_head_weight"] = part.meta.pop("dspark_markov_head_weight")
-                        break
+                    if "dspark_detach_lm_head" in part.meta:
+                        packed["dspark_detach_lm_head"] = bool(part.meta.pop("dspark_detach_lm_head"))
+                    break
+                else:
+                    continue
+                break
             if sp_sharded:
                 packed["mtp_labels"] = self._mask_sharded_dspark_labels(packed["shift_labels"], conversation_list, ps)
             else:
@@ -207,6 +214,7 @@ class TrainingMixin(TrainingModuleMixin):
         dspark_hidden_states: torch.Tensor | None = None,
         dspark_markov_bias: torch.Tensor | None = None,
         dspark_markov_head_weight: torch.Tensor | None = None,
+        dspark_detach_lm_head: bool = False,
         mtp_labels: torch.LongTensor | None = None,
         **kwargs: Any,
     ) -> dict:
@@ -227,7 +235,11 @@ class TrainingMixin(TrainingModuleMixin):
                 "the draft CE is only defined with the Markov residual on the draft-slot labels."
             )
         mtp_loss, mtp_loss_tokens = self._dspark_loss(
-            dspark_hidden_states, dspark_markov_bias, mtp_labels, dspark_markov_head_weight
+            dspark_hidden_states,
+            dspark_markov_bias,
+            mtp_labels,
+            dspark_markov_head_weight,
+            detach_lm_head=dspark_detach_lm_head,
         )
         outputs["mtp_loss"] = mtp_loss
         outputs["mtp_loss_tokens"] = mtp_loss_tokens
@@ -245,6 +257,8 @@ class TrainingMixin(TrainingModuleMixin):
         markov_bias: torch.Tensor,
         labels: torch.LongTensor,
         markov_head_weight: torch.Tensor | None = None,
+        *,
+        detach_lm_head: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``CE(lm_head(h) + markov(x), labels)``, token-mean over the ``dp_sp`` mesh like the main head.
 
@@ -262,13 +276,14 @@ class TrainingMixin(TrainingModuleMixin):
             and self.lm_head is not None
             and self.lm_head.bias is None
         ):
+            lm_head_weight = self.lm_head.weight.detach() if detach_lm_head else self.lm_head.weight
             loss, _, _ = ForCausalLMLoss(
                 logits=None,
                 labels=None,
                 shift_labels=labels,
                 vocab_size=self.config.vocab_size,
                 hidden_states=hidden_states,
-                weights=self.lm_head.weight,
+                weights=lm_head_weight,
                 chunk_size=_DSPARK_CHUNK_SIZE,
                 ignore_index=IGNORE_INDEX,
                 loss_reduction_group=fsdp_group,
@@ -290,8 +305,17 @@ class TrainingMixin(TrainingModuleMixin):
                 labels = labels.reshape(-1)[:1]
             if markov_head_weight is not None:
                 markov_bias = torch.nn.functional.linear(markov_bias, markov_head_weight)
+            if detach_lm_head:
+                if self.config.tie_word_embeddings or self.lm_head is None:
+                    raise NotImplementedError(
+                        "DSpark detach_backbone=True requires an untied lm_head (tie_word_embeddings=False)."
+                    )
+                bias = None if self.lm_head.bias is None else self.lm_head.bias.detach()
+                base_logits = torch.nn.functional.linear(hidden_states, self.lm_head.weight.detach(), bias)
+            else:
+                base_logits = self._project(hidden_states)
             loss, _, _ = ForCausalLMLoss(
-                logits=self._project(hidden_states) + markov_bias,
+                logits=base_logits + markov_bias,
                 labels=None,
                 shift_labels=labels,
                 vocab_size=self.config.vocab_size,

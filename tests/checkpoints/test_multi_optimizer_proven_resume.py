@@ -1359,7 +1359,8 @@ def test_multi_model_generation_keeps_standard_torch_export_strictly_loadable(tm
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_multi_optimizer_rejects_changed_scheduler_before_loading_weights(tmp_path):
+@pytest.mark.parametrize("changed_field", ["train_steps", "lr_decay_ratio"])
+def test_multi_optimizer_rejects_changed_scheduler_before_loading_weights(tmp_path, changed_field):
     model, optimizer = _model_and_optimizer()
     scheduler = build_lr_scheduler(optimizer, train_steps=100, lr_decay_style="linear", lr_warmup_ratio=0.1)
     model.weight.grad = torch.ones_like(model.weight)
@@ -1380,7 +1381,13 @@ def test_multi_optimizer_rejects_changed_scheduler_before_loading_weights(tmp_pa
     )
 
     target, restored = _model_and_optimizer()
-    different = build_lr_scheduler(restored, train_steps=200, lr_decay_style="linear", lr_warmup_ratio=0.1)
+    different = build_lr_scheduler(
+        restored,
+        train_steps=200 if changed_field == "train_steps" else 100,
+        lr_decay_style="linear",
+        lr_warmup_ratio=0.1,
+        lr_decay_ratio=0.5 if changed_field == "lr_decay_ratio" else 1.0,
+    )
     original = target.weight.detach().clone()
     with pytest.raises(RuntimeError, match="(?i)optimizer.*scheduler.*layout"):
         DistributedCheckpointer.load(

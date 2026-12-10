@@ -357,3 +357,37 @@ def test_the_voice_assistant_layout_is_speech_in_text_out():
 
     assert [(item.role, item.type) for item in items] == [("user", "audio"), ("assistant", "text")]
     assert "what is your name" not in str([item.value for item in items if item.type == "text"])
+
+
+def test_hf_audio_dict_inputs_keep_native_rate(tmp_path):
+    """HF ``Audio`` feature dicts (bytes, array+sampling_rate, path) unwrap at native rate."""
+    wav_44k = _wav_bytes(0.5, 44100)
+    samples_b, rate_b = load_audio({"bytes": wav_44k})
+    assert rate_b == 44100
+    assert samples_b.size == 22050
+
+    tone = np.sin(2 * np.pi * 440 * np.arange(8000) / 8000).astype(np.float32)
+    samples_a, rate_a = load_audio({"array": tone, "sampling_rate": 8000})
+    assert rate_a == 8000
+    assert samples_a.size == 8000
+
+    path = tmp_path / "native.wav"
+    path.write_bytes(wav_44k)
+    samples_p, rate_p = load_audio({"path": str(path)})
+    assert rate_p == 44100
+    assert samples_p.size == 22050
+
+    with pytest.raises(ValueError, match="integer waveform"):
+        load_audio({"array": [0, 12000, -12000], "sampling_rate": 16000})
+
+
+@pytest.mark.parametrize("bad_rate", [-8000, 0, True, 16000.5])
+def test_load_audio_rejects_invalid_sampling_rate(bad_rate):
+    """Negative, zero, boolean, or non-integer rates must fail instead of entering AudioMetadata."""
+    tone = np.zeros(100, dtype=np.float32)
+    with pytest.raises(ValueError, match="audio_sampling_rate"):
+        load_audio(tone, audio_sampling_rate=bad_rate)
+    # Even when a valid fallback is passed, an explicitly invalid rate on the
+    # mapping must be rejected rather than silently overridden.
+    with pytest.raises(ValueError, match="audio_sampling_rate"):
+        load_audio({"array": tone, "sampling_rate": bad_rate}, audio_sampling_rate=16000)

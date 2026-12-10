@@ -184,17 +184,22 @@ class VLMModelRuntime(VeOmniModelRuntime):
         if lora_enabled:
             self._setup_lora()
 
-        visual = self.model.thinker.visual if is_omni else _get_vlm_visual_module(self.model)
+        # transformers 5.23.0 inserted `*ThinkerModel` between the thinker and its
+        # towers, so the visual/audio modules now hang off `thinker.model.`, not
+        # `thinker.` directly. Resolve once and reuse.
+        omni_visual = self.model.thinker.model.visual if is_omni else None
+        omni_audio_tower = self.model.thinker.model.audio_tower if is_omni else None
+        visual = omni_visual if is_omni else _get_vlm_visual_module(self.model)
 
         # LoRA setup is authoritative for trainability. It already freezes every
         # untargeted parameter, so the legacy tower flags apply only to full tuning.
         if not lora_enabled:
             if train_args.freeze_vit:
                 if is_omni:
-                    self.model.thinker.visual.requires_grad_(False)
+                    omni_visual.requires_grad_(False)
                     # Preserve the existing full-tuning policy: freeze the
                     # visual backbone while continuing to train the merger.
-                    self.model.thinker.visual.merger.requires_grad_(True)
+                    omni_visual.merger.requires_grad_(True)
                 else:
                     # Resolve both flat and nested visual-module layouts to cover
                     # both the plain `model.visual` shape and Qwen3.5-VL's nested
@@ -204,11 +209,9 @@ class VLMModelRuntime(VeOmniModelRuntime):
                     visual.requires_grad_(False)
 
             if train_args.freeze_audio_tower and is_omni:
-                self.model.thinker.audio_tower.requires_grad_(False)
+                omni_audio_tower.requires_grad_(False)
                 # Qwen2.5-Omni uses audio_tower.proj; Qwen3-Omni-MoE uses audio_tower.proj1.
-                audio_proj = (
-                    getattr(self.model.thinker.audio_tower, "proj1", None) or self.model.thinker.audio_tower.proj
-                )
+                audio_proj = getattr(omni_audio_tower, "proj1", None) or omni_audio_tower.proj
                 audio_proj.requires_grad_(True)
 
         if getattr(train_args, "freeze_ple_embeddings", False):
@@ -240,7 +243,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
         model_config = self.model_config
         is_omni = model_config.model_type in ("qwen2_5_omni", "qwen3_omni_moe")
-        visual = self.model.thinker.visual if is_omni else _get_vlm_visual_module(self.model)
+        visual = self.model.thinker.model.visual if is_omni else _get_vlm_visual_module(self.model)
         visual_param_ids = {id(param) for param in visual.parameters()} if visual is not None else set()
 
         vit_params, other_params = [], []

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.gemma3.modeling_gemma3
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 from collections.abc import Callable
 from dataclasses import dataclass

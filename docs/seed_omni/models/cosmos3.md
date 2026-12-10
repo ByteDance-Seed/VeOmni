@@ -1,6 +1,6 @@
 # Cosmos3-Nano (SeedOmni)
 
-SFT recipe for **Cosmos3-Nano**, a mixture-of-towers text-to-video diffusion
+SFT and text-to-video inference for **Cosmos3-Nano**, a mixture-of-towers diffusion
 transformer, as a SeedOmni graph model. It follows the open-source
 `cosmos-framework` `vision_sft_nano` recipe. This is an independent
 implementation written from the released checkpoint layout: it copies no
@@ -11,10 +11,10 @@ The checkpoint is split into four OmniModules:
 
 | Module | Holds | Role |
 |--------|-------|------|
-| `cosmos3_text_encoder` | `embed_tokens`, `lm_head` (never trained), tokenizer | Tokenizes the prompt in the DataLoader worker and embeds it |
-| `cosmos3_vae` | Wan2.2 `AutoencoderKLWan` | Cuts and resizes the clip in the worker, then encodes it to a normalized latent. Frozen, cacheable |
+| `cosmos3_text_encoder` | `embed_tokens`, `lm_head` (never trained), tokenizer | Tokenizes and embeds prompts; inference also embeds the negative prompt for CFG |
+| `cosmos3_vae` | Wan2.2 `AutoencoderKLWan` | Encodes training clips to normalized latents and decodes generated latents to video. Frozen, cacheable |
 | `cosmos3_mot` | the 36 decoder blocks of both towers, the final norms, the 3-D mRoPE | Runs the prompt and the noised latent through the joint two-pass attention |
-| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder` | Draws sigma / noise / clean-prefix mask, embeds the noised latent, returns the loss |
+| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder` | Computes the training loss or prepares denoising inputs, combines CFG velocities and steps UniPC |
 
 Both towers stay in `cosmos3_mot` because each block's two passes share one
 attention softmax: the generation queries read the reasoner's keys of the same
@@ -30,9 +30,9 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/modules_train.yaml` | Per-module settings shared by the two training recipes, including the freeze switch. |
 | `train/modules_offline_embedding.yaml` | The VAE alone, for stage 1. |
 | `train/graph_*.yaml` | One training DAG per recipe. |
-
-There is no generation graph: the model is training-only for now, see
-[What is not supported](#5-what-is-not-supported).
+| `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
+| `infer/modules_infer.yaml` | Per-module eager loading and disabled gradient checkpointing. |
+| `infer/t2v.yaml` | Single-process eager launcher for that FSM. |
 
 ---
 
@@ -57,6 +57,8 @@ An existing split checkpoint remains usable as `model.model_path`. On direct
 load and conversion the layout checks parameter names and shapes. The training
 modules intentionally skip the vision encoder and the audio/action paths in
 the transformer shards; a source-layout HF export preserves those tensors.
+Verify downloaded shard hashes against the checkpoint release: name and shape
+checks cannot detect corrupted tensor values.
 
 ## 2. The freeze switch
 
@@ -186,10 +188,82 @@ cursor is saved exactly. Keep it: with `datasets_type: iterable` on more than
 one dp rank the stream is wrapped in `ShardedIterableDataset`, which saves no
 cursor, so a resumed run starts the data over.
 
-## 5. What is not supported
+## 5. Text-to-video inference
 
-- **Generation.** There is no flow sampler, so the recipes and the converted
-  checkpoint declare no generation graph, and `OmniModel.generate` says so.
+Run from the repository root with a complete checkpoint, including its VAE
+and tokenizer. The launcher uses BF16 weights and FlashAttention 2 on one GPU.
+Override `model.model_path` to select your local checkpoint:
+
+```bash
+python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
+  --model.model_path pretrained_models/Cosmos3-Nano \
+  --infer.prompt '<json caption>'
+```
+
+The default clip is 17 frames at 256x448, with 35 denoising steps, guidance 6,
+24 fps and seed 0. A single H20 96 GB has also been verified with 25 frames at
+480x832 using the released Karras schedule in the existing VeOmni environment
+(PyTorch 2.11, Diffusers 0.37):
+
+```bash
+python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
+  --model.model_path pretrained_models/Cosmos3-Nano \
+  --infer.prompt '<json caption>' \
+  --infer.output_dir outputs/cosmos3_nano_t2v_480 \
+  --infer.generation_kwargs.num_frames 25 \
+  --infer.generation_kwargs.height 480 \
+  --infer.generation_kwargs.width 832
+```
+
+Replace `<json caption>` with the JSON text training reads from `caption_json`.
+The video is written to `<infer.output_dir>/t2v/generated_video_0.mp4`; the
+default output directory is `outputs/cosmos3_nano_t2v`. Pixel sides must be
+multiples of 32 and the frame count must be `4k+1`. A 720-class run uses
+704x1280; 720 itself is not a legal pixel height.
+The released VAE fixes spatial compression at 16 and temporal compression at 4;
+incompatible `spatial_scale` or `temporal_scale` request overrides are rejected
+before denoising.
+
+The FSM runs `prompt_encode`, loops over `denoise_step`, then enters
+`video_decode` when the flow connector signals `video_complete`.
+`encode_prompt` embeds the prompt once, and embeds `negative_prompt` the same
+way for CFG. Each denoise step reruns both towers: the generation queries and the
+reasoner keys share a softmax, and this MoT has no KV cache. The flow connector
+packs the two prompts as two samples, predicts the training velocity
+`noise - clean`, combines them with `guidance_scale`, and steps the release
+UniPC scheduler, preserving the checkpoint's Karras sigmas. `resolution` is not
+read. `flow_shift` is forwarded into the scheduler config and does not change
+the active Karras schedule: UniPC selects it before the shifted-flow branch.
+The generation FSM, including the MoT forward, runs under `torch.no_grad`.
+The VAE denormalizes the latent and decodes it
+to a uint8 clip at `fps` (24), preserving that rate in the video metadata.
+`num_inference_steps` must be from 1 through `num_train_timesteps` (1000). The
+connector pins the UniPC begin index to 0 after `set_timesteps`, so a repeated
+first timestep still finishes the last step. The connector rejects a fractional
+`fps` before denoising. The shared video
+writer requires the same whole-number rate and rejects a fractional one rather
+than silently truncating it. RoPE
+inverse frequencies and sinusoidal timestep frequencies stay FP32 across model
+casts and materialization. Split-checkpoint loading rebuilds both tables in
+`_init_weights`, because Transformers replaces non-persistent buffers without
+calling `_apply`. A RoPE buffer left on another device is rebuilt and written
+back on the next forward.
+
+The CPU tests under `tests/seed_omni/modules/cosmos3/` cover the T2V FSM, CFG,
+latent shapes, VAE denormalization, direct checkpoint loading, and frequency
+precision across dtype casts and meta materialization. The inference tests also
+exercise modules with different dtypes and independently placed MoT/connector
+devices; the latter case requires an accelerator:
+
+```bash
+pytest tests/seed_omni/modules/cosmos3/ -q
+```
+
+## 6. What is not supported
+
+- **Image-to-video, video-to-video, audio, and action.** Training can mask a
+  clean latent prefix; the inference graph does not.
+- **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
   module runs with `ulysses_size: 1`; the MoT raises otherwise.
 - **Several clips, or windows, per sample.** One prompt and one clip per sample.
