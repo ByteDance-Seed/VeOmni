@@ -10,9 +10,9 @@ from veomni.arguments.omni_arguments_types import OmniArguments, build_omni_modu
 from veomni.arguments.omni_parser import parse_omni_args
 from veomni.distributed import torch_parallelize
 from veomni.distributed.parallel_state import clear_parallel_state
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modules.fake_model.fake_module_a.modeling import FakeModuleA
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.trainer.omni import OmniTrainer
 
 
@@ -46,13 +46,13 @@ def _assert_all_parameters_equal_sentinel(model: torch.nn.Module) -> None:
 
 
 def main() -> None:
-    """Build a frozen ModuleRuntime under DCP resume and verify HF weights are loaded."""
+    """Build a frozen OmniModuleRuntime under DCP resume and verify HF weights are loaded."""
     args = parse_omni_args(OmniArguments)
     fsdp_config = args.model.accelerator.fsdp_config
     assert fsdp_config.fsdp_mode == "fsdp2"
     assert fsdp_config.forward_prefetch is False
 
-    # ModuleRuntime assumes the orchestrator has already initialized distributed
+    # OmniModuleRuntime assumes the orchestrator has already initialized distributed
     # state. Only that setup half is needed for this focused runner — the graphs,
     # data pipeline and train loop are irrelevant to weight loading.
     OmniTrainer._setup(args, save_launch_args=False)
@@ -85,7 +85,7 @@ def main() -> None:
                 wraps=original_load_model_weights,
             ) as load_model_weights,
         ):
-            module_runtime = ModuleRuntime(
+            module_runtime = OmniModuleRuntime(
                 module_args,
                 module_name=MODULE_NAME,
                 module_config=omni_config._module_configs[MODULE_NAME],

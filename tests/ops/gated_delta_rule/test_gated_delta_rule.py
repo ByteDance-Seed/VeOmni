@@ -27,7 +27,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated, torch_chunk_gated_delta_rule
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNormGated
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_capabilities
@@ -48,6 +48,7 @@ from tests.ops.tol import (
     GDN_NPU_RTOL,
 )
 from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves
+from tests.tools.gdn_reference import torch_gdn_reference
 from veomni.ops import resolve_op
 from veomni.ops.registry import OpEntry
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
@@ -436,6 +437,17 @@ def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
 
 
 def test_chunk_gated_delta_rule_eager_matches_hf():
+    """VeOmni's eager kernel against HF's *pure-torch* reference.
+
+    The decorated `torch_chunk_gated_delta_rule` is whatever the environment
+    resolved: with `fla` installed, transformers 5.22+ binds FLA's Triton kernel
+    there, and FLA's own rounding (~1e-3 at float32) is two to three orders of
+    magnitude above `EAGER_ATOL`. Compare against the `__wrapped__` pure-torch
+    implementation instead, which is the math VeOmni reimplements and runs on
+    CPU without Triton.
+    """
+    reference = torch_gdn_reference()
+
     torch.manual_seed(2)
     batch, seq, heads, dim = 1, 32, 2, 16
     q = torch.randn(batch, seq, heads, dim, dtype=torch.float32)
@@ -445,7 +457,7 @@ def test_chunk_gated_delta_rule_eager_matches_hf():
     beta = torch.rand(batch, seq, heads, dtype=torch.float32)
 
     q_h, k_h, v_h, g_h, b_h = make_grad_leaves(q, k, v, g, beta)
-    out_h, _ = torch_chunk_gated_delta_rule(
+    out_h, _ = reference(
         q_h,
         k_h,
         v_h,
