@@ -700,16 +700,12 @@ class LladaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMod
         if embeds.dim() == 2:
             embeds = embeds.unsqueeze(0)
         attention_mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=embeds.device)
-        forward_kwargs: dict[str, Any] = {}
-        if self.config.text_config.is_moe:
-            forward_kwargs["output_router_logits"] = False
-        outputs = self.language_model(
+        outputs = self.forward(
             inputs_embeds=embeds,
             attention_mask=attention_mask,
-            use_cache=False,
-            **forward_kwargs,
+            output_router_logits=False,
         )
-        return {"llada_hidden_states": outputs.last_hidden_state}
+        return {"llada_hidden_states": outputs["hidden_states"]}
 
 
 class LLaDACheckpointTensorConverter:

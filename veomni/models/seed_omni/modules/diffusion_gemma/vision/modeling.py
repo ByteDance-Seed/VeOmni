@@ -163,14 +163,12 @@ class DiffusionGemmaVision(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretr
         if pixel_values is None or self.vision_tower is None:
             return {}
         target_device = self.embed_vision.embedding_projection.weight.device
-        return {
-            "image_embeds": self.get_image_features(
-                pixel_values=pixel_values.to(target_device),
-                image_position_ids=(
-                    image_position_ids.to(target_device) if isinstance(image_position_ids, torch.Tensor) else None
-                ),
-            )
-        }
+        return self.forward(
+            pixel_values=pixel_values.to(target_device),
+            image_position_ids=(
+                image_position_ids.to(target_device) if isinstance(image_position_ids, torch.Tensor) else None
+            ),
+        )
 
 
 __all__ = ["DiffusionGemmaMultimodalEmbedder", "DiffusionGemmaVision"]

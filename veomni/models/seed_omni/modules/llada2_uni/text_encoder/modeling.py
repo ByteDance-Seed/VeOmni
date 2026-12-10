@@ -276,7 +276,7 @@ class LladaUniTextEncoder(TextEncoder):
         bl = self._diff_block_length
         cwe = (self._diff_block_idx + 1) * bl
         embed_device = self.get_input_embeddings().weight.device
-        embeds = self._embed_tokens(self._diff_x[:cwe].to(embed_device).unsqueeze(0)).squeeze(0)
+        embeds = self.encode(self._diff_x[:cwe].to(embed_device).unsqueeze(0))["inputs_embeds"].squeeze(0)
         return {"llada_inputs_embeds": embeds, "llada_attention_mask": self._diff_attn[:, :, :cwe, :cwe]}
 
     def _build_prompt_ids(self, conversation_list: list[ConversationItem] | None) -> torch.Tensor:
@@ -353,7 +353,7 @@ class LladaUniTextEncoder(TextEncoder):
         bl = self._diff_block_length
         b = self._diff_block_idx
         start, end = b * bl, (b + 1) * bl
-        logits = self._project(hidden[-bl:]).float()
+        logits = self.decode(hidden_states=hidden[-bl:])["logits"].float()
         dev = logits.device
         mask_id = int(self.config.mask_token_id)
         xb = self._diff_x[start:end].to(dev)
@@ -656,7 +656,7 @@ class LladaUniTextEncoder(TextEncoder):
         uncond_x = cond_x.clone()
         uncond_x[: self._diff_prompt_len] = self._t2i_uncond
         batch = torch.stack([cond_x, uncond_x]).to(embed_device)
-        embeds = self._embed_tokens(batch)
+        embeds = self.encode(batch)["inputs_embeds"]
         return {
             "llada_inputs_embeds": embeds,
             "llada_attention_mask": self._diff_attn[:, :, :cwe, :cwe],
@@ -712,7 +712,7 @@ class LladaUniTextEncoder(TextEncoder):
         if llada_hidden is None or llada_hidden.dim() != 3 or llada_hidden.size(0) != 2:
             raise RuntimeError("llada2_uni T2I expects batch-2 (cond/uncond) hidden states from the backbone.")
         bl = self._diff_block_length
-        logits = self._project(llada_hidden[:, -bl:, :]).float()
+        logits = self.decode(hidden_states=llada_hidden[:, -bl:, :])["logits"].float()
         cond_l, unc_l = logits[0], logits[1]
 
         active = unc_l + self._t2i_cfg_scale * (cond_l - unc_l)
@@ -867,7 +867,7 @@ class LladaUniTextEncoder(TextEncoder):
         ui_x = cond_x.clone()
         ui_x[: self._diff_prompt_len] = self._edit_ui
         batch = torch.stack([cond_x, ut_x, ui_x]).to(embed_device)
-        embeds = self._embed_tokens(batch)
+        embeds = self.encode(batch)["inputs_embeds"]
         return {
             "llada_inputs_embeds": embeds,
             "llada_attention_mask": self._diff_attn[:, :, :cwe, :cwe],
@@ -880,7 +880,7 @@ class LladaUniTextEncoder(TextEncoder):
                 "llada2_uni edit expects batch-3 (full/no_text/no_img) hidden states from the backbone."
             )
         bl = self._diff_block_length
-        logits = self._project(llada_hidden[:, -bl:, :]).float()
+        logits = self.decode(hidden_states=llada_hidden[:, -bl:, :])["logits"].float()
         full_l, no_text_l, no_img_l = logits[0], logits[1], logits[2]
 
         active = no_text_l + self._edit_cfg_text * (full_l - no_text_l) + self._edit_cfg_image * (no_text_l - no_img_l)

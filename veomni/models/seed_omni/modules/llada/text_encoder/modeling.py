@@ -492,7 +492,7 @@ class LladaTextEncoder(TrainingMixin, TextEncoder):
         if self._diff_x is None:
             return self._diffusion_init(conversation_list, generation_kwargs)
         if llada_logits is None and llada_hidden_states is not None:
-            llada_logits = self._project(llada_hidden_states.to(self.device))
+            llada_logits = self.decode(hidden_states=llada_hidden_states.to(self.device))["logits"]
         return self._diffusion_step(llada_logits, generation_kwargs)
 
     def finalize(self, *, ctx: dict[str, Any]) -> dict[str, Any]:

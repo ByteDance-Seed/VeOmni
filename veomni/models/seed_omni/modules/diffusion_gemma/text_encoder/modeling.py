@@ -916,7 +916,7 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
             self._dg_step = 0
             self._dg_prev_prediction = None
             return {
-                "decoder_inputs_embeds": self.embed_tokens(self._dg_canvas),
+                "decoder_inputs_embeds": self.encode(decoder_input_ids=self._dg_canvas)["decoder_inputs_embeds"],
                 "self_conditioning_embeddings": None,
                 "commit_canvas_embeds": None,
                 "is_prompt_prefill": False,
@@ -926,7 +926,7 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
             raise RuntimeError("DiffusionGemmaTextEncoder.generate expects `dg_hidden_states`.")
 
         sampler = self._dg_sampler or EntropyBoundedSamplerConfig()
-        logits = self._project_softcapped(dg_hidden_states)
+        logits = self.decode(hidden_states=dg_hidden_states, return_logits=True)["logits"]
         prediction = logits.argmax(dim=-1)
         self._dg_last_prediction = prediction
 
@@ -959,7 +959,7 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
             renoised = self._sample_fresh_canvas(batch_size=1)
             self._dg_canvas = torch.where(accepted, sampled, renoised)
             return {
-                "decoder_inputs_embeds": self.embed_tokens(self._dg_canvas),
+                "decoder_inputs_embeds": self.encode(decoder_input_ids=self._dg_canvas)["decoder_inputs_embeds"],
                 "self_conditioning_embeddings": soft_embeds,
                 "commit_canvas_embeds": None,
                 "is_prompt_prefill": False,
@@ -971,14 +971,14 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         if end is not None or self._dg_block >= self._dg_max_blocks - 1:
             return self._finish_generation()
 
-        commit_canvas_embeds = self.embed_tokens(prediction)
         self._dg_block += 1
         self._dg_step = 0
         self._dg_prev_prediction = None
         self._dg_canvas = self._sample_fresh_canvas(batch_size=1)
+        enc = self.encode(input_ids=prediction, decoder_input_ids=self._dg_canvas)
         return {
-            "commit_canvas_embeds": commit_canvas_embeds,
-            "decoder_inputs_embeds": self.embed_tokens(self._dg_canvas),
+            "commit_canvas_embeds": enc["encoder_inputs_embeds"],
+            "decoder_inputs_embeds": enc["decoder_inputs_embeds"],
             "self_conditioning_embeddings": None,
             "is_prompt_prefill": False,
         }

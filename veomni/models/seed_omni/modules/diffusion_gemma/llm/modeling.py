@@ -1982,7 +1982,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         self,
         *,
         encoder_inputs_embeds: torch.FloatTensor | None,
-        decoder_inputs_embeds: torch.FloatTensor,
+        decoder_inputs_embeds: torch.FloatTensor | None,
         attention_mask: torch.Tensor | dict | None,
         position_ids: torch.LongTensor | None,
         mm_token_type_ids: torch.LongTensor | None,
@@ -1990,39 +1990,43 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         decoder_position_ids: torch.LongTensor | None,
         self_conditioning_embeddings: torch.FloatTensor | None = None,
         self_conditioning_mask: torch.BoolTensor | None = None,
-        pack_samples: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        pack_samples = _packs_samples(self._inner_config, pack_samples)
-        if pack_samples and _canvas_mode(self._inner_config) != "flat_seq":
+        pack_samples: bool | None = None,
+        past_key_values: Cache | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, Cache | None]:
+        use_pack = False if pack_samples is False else _packs_samples(self._inner_config, bool(pack_samples))
+        if use_pack and _canvas_mode(self._inner_config) != "flat_seq":
             raise ValueError(
                 f"packing samples needs `flat_seq` or `flat_seq_pack`, got {self._inner_config.canvas_batching!r}."
             )
-        if pack_samples and encoder_inputs_embeds is None:
+        if use_pack and encoder_inputs_embeds is None:
             raise ValueError("packing samples needs `encoder_inputs_embeds`.")
 
         encoder_last_hidden_state = None
-        past_key_values = None
         if encoder_inputs_embeds is not None:
             encoder_outputs = self._run_encoder(
                 encoder_inputs_embeds,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 mm_token_type_ids=mm_token_type_ids,
-                pack_samples=pack_samples,
+                past_key_values=past_key_values,
+                pack_samples=use_pack,
             )
             past_key_values = encoder_outputs.past_key_values
             encoder_last_hidden_state = encoder_outputs.last_hidden_state
 
-        decoder_outputs = self._decode_canvases(
-            decoder_inputs_embeds,
-            past_key_values=past_key_values,
-            self_conditioning_embeddings=self_conditioning_embeddings,
-            self_conditioning_mask=self_conditioning_mask,
-            decoder_attention_mask=decoder_attention_mask,
-            decoder_position_ids=decoder_position_ids,
-            packed_position_ids=position_ids if pack_samples else None,
-        )
-        return decoder_outputs.last_hidden_state, encoder_last_hidden_state
+        decoder_last_hidden_state = None
+        if decoder_inputs_embeds is not None:
+            decoder_outputs = self._decode_canvases(
+                decoder_inputs_embeds,
+                past_key_values=past_key_values,
+                self_conditioning_embeddings=self_conditioning_embeddings,
+                self_conditioning_mask=self_conditioning_mask,
+                decoder_attention_mask=decoder_attention_mask,
+                decoder_position_ids=decoder_position_ids,
+                packed_position_ids=position_ids if use_pack else None,
+            )
+            decoder_last_hidden_state = decoder_outputs.last_hidden_state
+        return decoder_last_hidden_state, encoder_last_hidden_state, past_key_values
 
     def self_cond(
         self,
@@ -2035,7 +2039,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         mm_token_type_ids: torch.LongTensor | None = None,
         decoder_attention_mask: torch.Tensor | dict | None = None,
         decoder_position_ids: torch.LongTensor | None = None,
-        pack_samples: bool = False,
+        pack_samples: bool | None = None,
         self_conditioning_active: bool = False,
         self_conditioning_batch_invariant: bool = False,
         **kwargs: Any,
@@ -2045,7 +2049,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             return {"self_cond_hidden_states": None}
         merged_encoder = _merge_image_embeds(encoder_inputs_embeds, image_embeds, image_mask)
         with torch.no_grad(), set_batch_invariant_mode(bool(self_conditioning_batch_invariant)):
-            hidden_states, _ = self._forward_encoder_decoder(
+            hidden_states, _, _ = self._forward_encoder_decoder(
                 encoder_inputs_embeds=merged_encoder.detach() if merged_encoder is not None else None,
                 decoder_inputs_embeds=decoder_inputs_embeds.detach(),
                 attention_mask=attention_mask,
@@ -2071,7 +2075,9 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         decoder_position_ids: torch.LongTensor | None = None,
         self_conditioning_embeddings: torch.FloatTensor | None = None,
         self_conditioning_mask: torch.BoolTensor | None = None,
-        pack_samples: bool = False,
+        pack_samples: bool | None = None,
+        past_key_values: Cache | None = None,
+        return_cache: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -2080,7 +2086,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             merged_encoder = merged_encoder + dummy_image_embeds.to(
                 device=merged_encoder.device, dtype=merged_encoder.dtype
             )
-        hidden_states, encoder_hidden_states = self._forward_encoder_decoder(
+        hidden_states, encoder_hidden_states, past_key_values = self._forward_encoder_decoder(
             encoder_inputs_embeds=merged_encoder,
             decoder_inputs_embeds=decoder_inputs_embeds,
             attention_mask=attention_mask,
@@ -2091,8 +2097,12 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             self_conditioning_embeddings=self_conditioning_embeddings,
             self_conditioning_mask=self_conditioning_mask,
             pack_samples=pack_samples,
+            past_key_values=past_key_values,
         )
-        return {"hidden_states": hidden_states, "encoder_hidden_states": encoder_hidden_states}
+        result: dict[str, Any] = {"hidden_states": hidden_states, "encoder_hidden_states": encoder_hidden_states}
+        if return_cache:
+            result["past_key_values"] = past_key_values
+        return result
 
     @torch.no_grad()
     def generate(
@@ -2112,18 +2122,22 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         if is_prompt_prefill:
             if encoder_inputs_embeds is None:
                 raise RuntimeError("DiffusionGemmaLlm.generate: `prompt_encode` requires `encoder_inputs_embeds`.")
-            embeds = _merge_image_embeds(encoder_inputs_embeds.to(self.device), image_embeds, image_mask)
+            embeds = encoder_inputs_embeds.to(self.device)
             context_mask = (
                 torch.ones(embeds.shape[:2], dtype=torch.bool, device=embeds.device)
                 if attention_mask is None
                 else attention_mask.to(device=embeds.device, dtype=torch.bool)
             )
-            encoder_outputs = self._run_encoder(
-                embeds,
+            out = self.forward(
+                encoder_inputs_embeds=embeds,
+                image_embeds=image_embeds,
+                image_mask=image_mask,
                 attention_mask=context_mask,
                 mm_token_type_ids=mm_token_type_ids.to(embeds.device) if mm_token_type_ids is not None else None,
+                pack_samples=False,
+                return_cache=True,
             )
-            self._infer_kv_cache = encoder_outputs.past_key_values
+            self._infer_kv_cache = out["past_key_values"]
             self._infer_context_mask = context_mask
             return {}
 
@@ -2132,11 +2146,11 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         if self._infer_kv_cache is None or self._infer_context_mask is None:
             raise RuntimeError("DiffusionGemmaLlm.generate: `diffuse` entered before `prompt_encode`.")
 
-        if commit_canvas_embeds is not None:
-            commit_embeds = commit_canvas_embeds.to(self.device)
-            new_mask = torch.nn.functional.pad(self._infer_context_mask, (0, commit_embeds.shape[1]), value=True)
-            self._run_encoder(commit_embeds, attention_mask=new_mask, past_key_values=self._infer_kv_cache)
-            self._infer_context_mask = new_mask
+        commit_embeds = commit_canvas_embeds.to(self.device) if commit_canvas_embeds is not None else None
+        if commit_embeds is not None:
+            self._infer_context_mask = torch.nn.functional.pad(
+                self._infer_context_mask, (0, commit_embeds.shape[1]), value=True
+            )
 
         canvas_embeds = decoder_inputs_embeds.to(self.device)
         decoder_attention_mask = torch.nn.functional.pad(
@@ -2147,13 +2161,18 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             if isinstance(self_conditioning_embeddings, torch.Tensor)
             else None
         )
-        outputs = self._run_decoder(
-            canvas_embeds,
-            past_key_values=self._infer_kv_cache,
-            self_conditioning_embeddings=sc_embeds,
+        out = self.forward(
+            encoder_inputs_embeds=commit_embeds,
+            attention_mask=self._infer_context_mask if commit_embeds is not None else None,
+            decoder_inputs_embeds=canvas_embeds,
             decoder_attention_mask=decoder_attention_mask,
+            self_conditioning_embeddings=sc_embeds,
+            pack_samples=False,
+            past_key_values=self._infer_kv_cache,
+            return_cache=True,
         )
-        return {"dg_hidden_states": outputs.last_hidden_state}
+        self._infer_kv_cache = out["past_key_values"]
+        return {"dg_hidden_states": out["hidden_states"]}
 
 
 __all__ = [

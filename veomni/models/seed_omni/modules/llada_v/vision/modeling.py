@@ -270,7 +270,7 @@ class LladaVVision(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmn
                 pixels = getattr(item, "value", None)
                 if isinstance(pixels, torch.Tensor) and pixels.numel():
                     batch = pixels.unsqueeze(0) if pixels.dim() == 3 else pixels
-                    rows = self.encode(batch.to(device=self.device, dtype=tower_dtype))["image_embeds"]
+                    rows = self.forward(pixel_values=batch.to(device=self.device, dtype=tower_dtype))["image_embeds"]
                     item.value = rows
         return {"conversation_list": conversation_list}
 

@@ -258,41 +258,48 @@ class LladaVLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmniMo
         segments = self._infer_segments or []
         if not segments:
             attention_mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=embeds.device)
-            outputs = self.language_model(
-                inputs_embeds=embeds,
-                attention_mask=attention_mask,
-                use_cache=False,
-            )
-            return {"llada_hidden_states": outputs.last_hidden_state}
+            outputs = self.forward(inputs_embeds=embeds, attention_mask=attention_mask)
+            return {"llada_hidden_states": outputs["hidden_states"]}
 
         cursor = 0
         merged_offset = 0
-        merged_parts: list[torch.Tensor] = []
+        embed_parts: list[torch.Tensor] = []
+        mask_parts: list[torch.Tensor] = []
+        image_parts: list[torch.Tensor] = []
         keep_slices: list[tuple[int, int]] = []
         for kind, payload in segments:
             if kind == "text":
-                merged_parts.append(embeds[:, cursor : cursor + payload, :])
+                chunk = embeds[:, cursor : cursor + payload, :]
+                embed_parts.append(chunk)
+                mask_parts.append(torch.zeros((1, payload), dtype=torch.bool, device=embeds.device))
                 keep_slices.append((merged_offset, merged_offset + payload))
                 cursor += payload
                 merged_offset += payload
             else:
-                img = payload.to(device=embeds.device, dtype=embeds.dtype).unsqueeze(0)
-                merged_parts.append(img)
-                merged_offset += int(img.shape[1])
+                img = payload.to(device=embeds.device, dtype=embeds.dtype)
+                n_img = int(img.shape[0])
+                embed_parts.append(embeds.new_zeros((1, n_img, embeds.shape[-1])))
+                mask_parts.append(torch.ones((1, n_img), dtype=torch.bool, device=embeds.device))
+                image_parts.append(img)
+                merged_offset += n_img
 
         if cursor < embeds.shape[1]:
             rem = int(embeds.shape[1]) - cursor
-            merged_parts.append(embeds[:, cursor:, :])
+            embed_parts.append(embeds[:, cursor:, :])
+            mask_parts.append(torch.zeros((1, rem), dtype=torch.bool, device=embeds.device))
             keep_slices.append((merged_offset, merged_offset + rem))
 
-        merged_embeds = torch.cat(merged_parts, dim=1)
-        attention_mask = torch.ones(merged_embeds.shape[:2], dtype=torch.long, device=merged_embeds.device)
-        outputs = self.language_model(
-            inputs_embeds=merged_embeds,
+        full_embeds = torch.cat(embed_parts, dim=1)
+        image_mask = torch.cat(mask_parts, dim=1)
+        image_embeds = torch.cat(image_parts, dim=0) if image_parts else None
+        attention_mask = torch.ones(full_embeds.shape[:2], dtype=torch.long, device=full_embeds.device)
+        outputs = self.forward(
+            inputs_embeds=full_embeds,
             attention_mask=attention_mask,
-            use_cache=False,
+            image_embeds=image_embeds,
+            image_mask=image_mask,
         )
-        hidden = outputs.last_hidden_state
+        hidden = outputs["hidden_states"]
         text_hidden = torch.cat([hidden[:, s:e, :] for s, e in keep_slices], dim=1)
         return {"llada_hidden_states": text_hidden}
 
