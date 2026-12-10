@@ -29,6 +29,7 @@ from torch.utils.checkpoint import noop_context_fn
 
 from ..arguments import MixedPrecisionConfig
 from ..arguments.arguments_types import (
+    DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     validate_expert_fsdp_shard_dim,
     validate_low_precision_reduce_scatter_comm,
 )
@@ -613,6 +614,8 @@ def parallelize_model_fsdp2(
     expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
+    *,
+    low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
 ) -> "nn.Module":
     """
@@ -666,11 +669,14 @@ def parallelize_model_fsdp2(
         )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim)
     use_low_precision_transport = validate_low_precision_reduce_scatter_comm(
-        low_precision_reduce_scatter_comm, mixed_precision
+        low_precision_reduce_scatter_comm, mixed_precision, hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes
     )
     if use_low_precision_transport:
-        if get_device_type() != "cuda":
-            raise RuntimeError("Low-precision ReduceScatter transport is only supported on CUDA/NCCL.")
+        device_type = get_device_type()
+        if device_type not in ("cuda", "npu"):
+            raise RuntimeError("Low-precision ReduceScatter transport requires CUDA/NCCL or Ascend/HCCL.")
+        if device_type == "npu" and (mixed_precision.param_dtype != "bfloat16" or parallel_state.dp_replicate_enabled):
+            raise ValueError("Ascend/HCCL low-precision ReduceScatter requires BF16 transport without HSDP replicas.")
     elif low_precision_reduce_scatter_comm:
         logger.info_rank0("Parameter dtype matches reduce dtype; using the native PyTorch collective.")
 
@@ -1026,7 +1032,9 @@ def parallelize_model_fsdp2(
                 gradient_divide_factor = parallel_state.extra_parallel_gradient_divide_factor(para)
                 para_rs_size = _fsdp_reduce_scatter_size(extra_parallel_fsdp_kwargs[para]["mesh"])
                 logger.info(f"setting grad divide factor for {para} module to {gradient_divide_factor}")
-                if IS_NPU_AVAILABLE:
+                if IS_NPU_AVAILABLE and (
+                    transport_reduction_scales is None or not extra_parallel_transport_enabled[para]
+                ):
                     para_kwargs = extra_parallel_fsdp_kwargs[para]
                     para_mp_policy = para_kwargs.get("mp_policy")
                     if not configure_singleton_gradient_scaling(
@@ -1101,10 +1109,14 @@ def parallelize_model_fsdp2(
             model,
             transport_dtype=getattr(torch, mixed_precision.param_dtype),
             reduction_scales=transport_reduction_scales,
+            hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes if device_type == "npu" else None,
+        )
+        threshold = (
+            f" for buckets of at least {low_precision_reduce_scatter_min_bytes} bytes" if device_type == "npu" else ""
         )
         logger.info_rank0(
             f"Registered {mixed_precision.param_dtype} ReduceScatter transport with FP32 output on "
-            f"{registered} FSDP module{'s' if registered != 1 else ''}."
+            f"{registered} FSDP module{'s' if registered != 1 else ''}{threshold}."
         )
 
     # configure manual prefetching when needed
@@ -1290,6 +1302,8 @@ def build_parallelize_model(
     should_skip_hf_weight_load: bool = False,
     freeze_ple_embeddings: bool = False,
     frozen_ple_dtype: Optional[str] = None,
+    *,
+    low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
@@ -1334,7 +1348,10 @@ def build_parallelize_model(
     if low_precision_reduce_scatter_comm is not False:
         # Only literal False bypasses validation; false-like non-booleans must still raise.
         validate_low_precision_reduce_scatter_comm(
-            low_precision_reduce_scatter_comm, mixed_precision, fsdp_mode=parallel_state.dp_mode
+            low_precision_reduce_scatter_comm,
+            mixed_precision,
+            fsdp_mode=parallel_state.dp_mode,
+            hccl_min_input_bytes=low_precision_reduce_scatter_min_bytes,
         )
     compile_config = compile_config or CompileConfig()
     if expert_weight_fp8_all_gather and compile_config.enable:
@@ -1426,6 +1443,7 @@ def build_parallelize_model(
                 basic_modules=basic_modules,
                 muon_expert_zero_comm=muon_expert_zero_comm,
                 low_precision_reduce_scatter_comm=low_precision_reduce_scatter_comm,
+                low_precision_reduce_scatter_min_bytes=low_precision_reduce_scatter_min_bytes,
                 expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
                 expert_fsdp_shard_dim=expert_fsdp_shard_dim,
                 compile_config=compile_config,
