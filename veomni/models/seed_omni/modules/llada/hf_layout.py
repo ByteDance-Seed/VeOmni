@@ -240,6 +240,7 @@ def _text_encoder_config(hf: Any) -> LladaTextEncoderConfig:
         lm_head_bias=False,
         pad_token_id=getattr(hf, "pad_token_id", None),
         mask_token_id=getattr(hf, "mask_token_id", 126336),
+        chat_template="llada_moe" if getattr(hf, "is_moe", False) else "llada",
         **kwargs,
     )
 

@@ -341,11 +341,20 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
         LladaMoeTemplate(tok),
         mask_token_id=999,
         max_seq_len=64,
+        text_keys=["messages", "conversations"],
     )
     conv_moe = [[ConversationItem(type="text", value="hello world", role="user", meta={})]]
     moe_preproc.preprocess_conversations(conv_moe, inference=True)
     moe_ids = conv_moe[0][0].value["input_ids"].tolist()
     assert moe_ids[-len(tok.encode("<role>ASSISTANT</role>")) :] == tok.encode("<role>ASSISTANT</role>")
+    conv_moe_train = [
+        [
+            ConversationItem(type="text", value="hello", role="user", meta={}),
+            ConversationItem(type="text", value="world", role="assistant", meta={}),
+        ]
+    ]
+    moe_preproc.preprocess_conversations(conv_moe_train, inference=False)
+    assert conv_moe_train[0][0].value["input_ids"].numel() > 0
 
     # Interleaved max_seq_len truncates without splitting an image span.
     preproc = LladaTextEncoderPreprocessor(LladaTemplate(tok), mask_token_id=999, max_seq_len=12)
@@ -650,6 +659,15 @@ def test_llada_convert_from_raw_dense_sparse_and_idempotent(tmp_path: Path):
     with patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTokenizer()):
         convert_checkpoint(str(raw_sparse_dir), str(omni_sparse_dir), attn_implementation="eager")
     assert (omni_sparse_dir / "llada_text_encoder" / "config.json").is_file()
+    sparse_te_cfg = json.loads((omni_sparse_dir / "llada_text_encoder" / "config.json").read_text())
+    assert sparse_te_cfg["chat_template"] == "llada_moe"
+    from veomni.models.seed_omni.modules.llada.text_encoder import processing as llada_te_proc
+
+    with patch.object(llada_te_proc, "build_tokenizer", return_value=_DummyTokenizer()):
+        auto_moe_preproc = llada_te_proc.LladaTextEncoderPreprocessor.from_pretrained(
+            str(omni_sparse_dir / "llada_text_encoder")
+        )
+    assert isinstance(auto_moe_preproc._chat_template, llada_te_proc.LladaMoeTemplate)
     assert (omni_sparse_dir / "llada_moe_llm" / "config.json").is_file()
     assert not (omni_sparse_dir / "llada_llm").exists()
     sparse_llm_cfg = json.loads((omni_sparse_dir / "llada_moe_llm" / "config.json").read_text())

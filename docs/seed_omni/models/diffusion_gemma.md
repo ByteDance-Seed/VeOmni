@@ -78,7 +78,10 @@ builds `(decoder_input_ids, labels, loss_weight, decoder_context_mask)` and
 draws both the per-canvas corruption noise and the per-micro-batch
 self-conditioning Bernoulli mask from a module-owned CPU `torch.Generator`
 seeded with `corruption_seed + dp_rank` (checkpointed and restored through
-`OmniModuleRuntime`'s `rng_state_dict` / `load_rng_state_dict` hooks).
+`OmniModuleRuntime`'s `rng_state_dict` / `load_rng_state_dict` hooks; note that
+if `diffusion_gemma_text_encoder` is fully frozen with no trainable parameters,
+`OmniModuleRuntime` skips creating a checkpoint manager for it, so its RNG state
+is not saved or restored and resume restarts the seeded stream instead).
 `DiffusionGemmaCollator` then packs samples according to `canvas_batching`
 (`flat_seq_pack`, `flat_seq`, or `flat_batch`).
 

@@ -249,10 +249,22 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
         **kwargs: Any,
     ) -> LladaTextEncoderPreprocessor:
         """Build from the checkpoint subfolder alone, mirroring HF's ``from_pretrained``."""
+        import json
+        from pathlib import Path
+
         overrides = dict(config_overrides or {})
         del kwargs
         tokenizer = build_tokenizer(module_path)
-        template_name = overrides.pop("chat_template", "llada")
+        default_template = "llada"
+        cfg_file = Path(module_path) / "config.json"
+        if cfg_file.is_file():
+            try:
+                cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict) and cfg_data.get("chat_template"):
+                    default_template = str(cfg_data["chat_template"])
+            except (OSError, ValueError):
+                pass
+        template_name = overrides.pop("chat_template", default_template)
         template_cls = _LLADA_CHAT_TEMPLATES.get(template_name)
         if template_cls is None:
             raise ValueError(
@@ -298,15 +310,19 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             for item in sample
             if getattr(item, "type", None) == "text"
         ]
-        example = {self._text_keys: messages}
+        if isinstance(self._text_keys, (list, tuple)):
+            text_key = self._text_keys[0] if self._text_keys else "messages"
+        else:
+            text_key = self._text_keys
+        example = {text_key: messages}
         if inference:
-            processed = self._encode_for_inference(example)
+            processed = self._encode_for_inference(example, text_key=text_key)
         else:
             (processed,) = process_llada_example(
                 example,
                 self._chat_template,
                 self._max_seq_len,
-                text_keys=self._text_keys,
+                text_keys=text_key,
             )
         item = ConversationItem(type="text", value=processed, role="assistant")
         item.meta[_OMNI_TOKEN_LEN] = int(processed_len(processed))
@@ -426,9 +442,12 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             out.append(item)
         return out
 
-    def _encode_for_inference(self, example: dict[str, Any]) -> dict[str, torch.Tensor]:
+    def _encode_for_inference(
+        self, example: dict[str, Any], *, text_key: str | list[str] | None = None
+    ) -> dict[str, torch.Tensor]:
         """Tokenize without corrupting, and open the assistant turn."""
-        (tokenized,) = process_conversation_example(example, self._chat_template, self._max_seq_len, self._text_keys)
+        keys = self._text_keys if text_key is None else text_key
+        (tokenized,) = process_conversation_example(example, self._chat_template, self._max_seq_len, keys)
         input_ids = tokenized["input_ids"]
         labels = tokenized["labels"]
         tokenizer = self._chat_template.tokenizer
