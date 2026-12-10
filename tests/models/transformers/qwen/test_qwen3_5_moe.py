@@ -354,6 +354,7 @@ def test_qwen3_5_moe_attention_binds_ops_and_runs_eager_forward_without_npu_varl
 
 
 def test_qwen3_5_moe_causal_aux_loss_slices_mask_under_sp_and_cached_decode(monkeypatch):
+    import torch.distributed as dist
     from transformers.modeling_outputs import MoeModelOutputWithPast
 
     from veomni.models.transformers.qwen3_5_moe import modeling_qwen3_5_moe as modeling
@@ -364,12 +365,11 @@ def test_qwen3_5_moe_causal_aux_loss_slices_mask_under_sp_and_cached_decode(monk
     model = _build_causal(config)
     pin_eager_attn_implementation(model)
 
-    # 1. Under Ulysses SP, router logits hold local tokens while attention_mask is full-length.
-    full_mask = torch.tensor([[1, 1, 1, 0, 1, 0, 0, 0]])
-    expected_local_mask = full_mask[:, 4:]
+    # 1. Under Ulysses SP, exercise the real slice_input_tensor across both ranks.
+    full_mask = torch.tensor([[1, 1, 0, 0, 0, 1, 1, 0]])
     local_hidden = torch.randn(1, 4, config.hidden_size)
     local_router_logits = (torch.randn(4, config.num_experts, requires_grad=True),)
-    backbone_masks: list[torch.Tensor] = []
+    backbone_masks: list[object] = []
 
     def fake_backbone(*, attention_mask=None, **kwargs):
         backbone_masks.append(attention_mask)
@@ -379,38 +379,45 @@ def test_qwen3_5_moe_causal_aux_loss_slices_mask_under_sp_and_cached_decode(monk
         )
 
     sp_group = object()
-    slice_calls: list[tuple[torch.Tensor, int, bool, object]] = []
-
-    def fake_slice(x, dim=-1, padding=True, padding_value=0, group=None):
-        slice_calls.append((x, dim, padding, group))
-        return expected_local_mask
-
     monkeypatch.setattr(model.model, "forward", fake_backbone)
     monkeypatch.setattr(
         modeling,
         "get_parallel_state",
         lambda: SimpleNamespace(sp_enabled=True, sp_group=sp_group),
     )
-    monkeypatch.setattr(modeling, "slice_input_tensor", fake_slice)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
 
-    sp_out = model(
-        input_ids=torch.randint(3, config.vocab_size, (1, 4)),
-        attention_mask=full_mask,
-        use_cache=False,
-    )
-    assert backbone_masks == [full_mask]
-    assert len(slice_calls) == 1
-    assert slice_calls[0][1:] == (-1, False, sp_group)
-    expected_sp_aux = model.load_balancing_loss(
-        local_router_logits,
-        config.num_experts,
-        config.num_experts_per_tok,
-        expected_local_mask,
-    )
-    torch.testing.assert_close(sp_out.aux_loss, expected_sp_aux, atol=1e-6, rtol=1e-6)
+    rank_losses: list[torch.Tensor] = []
+    for rank, expected_local_mask in ((0, full_mask[:, :4]), (1, full_mask[:, 4:])):
+        monkeypatch.setattr(dist, "get_rank", lambda group=None, r=rank: r)
+        sp_out = model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 4)),
+            attention_mask=full_mask,
+            use_cache=False,
+        )
+        expected_sp_aux = model.load_balancing_loss(
+            local_router_logits,
+            config.num_experts,
+            config.num_experts_per_tok,
+            expected_local_mask,
+        )
+        torch.testing.assert_close(sp_out.aux_loss, expected_sp_aux, atol=1e-6, rtol=1e-6)
+        rank_losses.append(sp_out.aux_loss)
+    assert backbone_masks == [full_mask, full_mask]
+    assert not torch.allclose(rank_losses[0], rank_losses[1])
 
-    # 2. During cached decode (no SP), cumulative attention_mask is longer than query length.
+    # 2. Dict and 4D causal attention_mask values stay untouched for the backbone.
     monkeypatch.undo()
+    mask_mapping = {"full_attention": None}
+    mapped_out = model(
+        input_ids=torch.randint(3, config.vocab_size, (1, 4)),
+        attention_mask=mask_mapping,
+        use_cache=False,
+        cu_seq_lens_q=_empty_cu_seq_lens(),
+    )
+    assert mapped_out.aux_loss is not None and torch.isfinite(mapped_out.aux_loss)
+
+    # 3. During cached decode (no SP), cumulative attention_mask is longer than query length.
     prefill_ids = torch.randint(3, config.vocab_size, (1, 4))
     prefill_mask = torch.ones_like(prefill_ids)
     prefill = model(

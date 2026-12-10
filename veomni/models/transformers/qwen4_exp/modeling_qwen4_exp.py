@@ -3809,7 +3809,9 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # Ulysses, consistent with Qwen3.5-MoE.
         aux_loss = None
         if output_router_logits:
-            router_attention_mask = attention_mask
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
             parallel_state = get_parallel_state()
             sp_enabled, sp_group, _, _ = _qwen4_exp_sequence_parallel_state(parallel_state)
             if (
@@ -3825,7 +3827,6 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
                 )
             elif (
                 router_attention_mask is not None
-                and router_attention_mask.ndim == 2
                 and outputs.last_hidden_state.shape[1] > 0
                 and router_attention_mask.shape[-1] > outputs.last_hidden_state.shape[1]
             ):
