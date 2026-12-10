@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from functools import wraps
 from types import SimpleNamespace
 
 import pytest
@@ -24,10 +26,11 @@ import torch.nn.functional as F
 from diffusers import QwenImageTransformer2DModel as OfficialQwenImageTransformer2DModel
 from torch import nn
 
-from scripts.ci.accelerator.launch_plan import LaunchSpec
+from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_qwen_image_condition_config as _tiny_condition_config
 from tests.models.tiny_configs import tiny_qwen_image_config as _tiny_config
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
 
 
 _OFFICIAL_FORWARD = OfficialQwenImageTransformer2DModel.forward
@@ -322,6 +325,21 @@ def test_qwen_image_flash_keeps_configured_row_for_middle_text_padding(
             return_dict=False,
         )
 
+    # A caller-supplied 4-D attention_mask must fail the shape check before varlen metadata runs.
+    mask_4d = torch.ones((2, 1, joint_len, joint_len), dtype=torch.bool)
+    with pytest.raises(ValueError, match="Broadcast masks are not supported"):
+        modeling.QwenImageTransformer2DModel_forward(
+            flash,
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_hidden_states_mask=None,
+            timestep=torch.tensor([0.25, 0.75]),
+            img_shapes=[[(1, height, width)]] * 2,
+            attention_kwargs={"attention_mask": mask_4d},
+            return_dict=False,
+        )
+    assert metadata_calls == [1]
+
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_qwen_image_flash_processor_packs_mask_without_precomputed_metadata(monkeypatch, available_nvidia_ops):
@@ -353,6 +371,17 @@ def test_qwen_image_flash_processor_packs_mask_without_precomputed_metadata(monk
     torch.testing.assert_close(actual_txt[text_keep], expected_txt[text_keep])
     assert not actual_txt[~text_keep].any()
 
+    # An all-False mask returns zeros with zero gradients without invoking the flash kernel.
+    all_false = torch.zeros((2, 7), dtype=torch.bool)
+    hidden_grad = hidden.clone().requires_grad_(True)
+    encoder_grad = encoder.clone().requires_grad_(True)
+    zero_img, zero_txt = flash(attn, hidden_grad, encoder_grad, attention_mask=all_false)
+    assert not zero_img.any() and not zero_txt.any()
+    (zero_img.sum() + zero_txt.sum()).backward()
+    assert hidden_grad.grad is not None and not hidden_grad.grad.any()
+    assert encoder_grad.grad is not None and not encoder_grad.grad.any()
+    assert len(calls) == 1
+
     with pytest.raises(ValueError, match="Broadcast masks are not supported"):
         flash(attn, hidden, encoder, attention_mask=mask[:1])
 
@@ -367,6 +396,221 @@ def test_qwen_image_flash_processor_packs_mask_without_precomputed_metadata(monk
         with pytest.raises(ValueError, match="boolean or binary-integer keep-mask"):
             flash(attn, hidden, encoder, attention_mask=invalid)
     assert len(calls) == 1
+
+
+@contextmanager
+def _spy_flash_attn_varlen():
+    """Observe real ``flash_attn.flash_attn_varlen_func`` calls without stubbing the kernel."""
+    import flash_attn
+    import transformers.modeling_flash_attention_utils as fa_utils
+
+    real_varlen = flash_attn.flash_attn_varlen_func
+    prev_loaded = getattr(fa_utils, "_loaded_implementation", None)
+    calls: list[list[int]] = []
+
+    @wraps(real_varlen)
+    def spy(*args, **kwargs):
+        cu_q = kwargs.get("cu_seqlens_q")
+        if cu_q is None and len(args) > 3:
+            cu_q = args[3]
+        calls.append(cu_q.detach().cpu().tolist())
+        return real_varlen(*args, **kwargs)
+
+    flash_attn.flash_attn_varlen_func = spy
+    fa_utils._loaded_implementation = None
+    try:
+        yield calls
+    finally:
+        flash_attn.flash_attn_varlen_func = real_varlen
+        fa_utils._loaded_implementation = None
+        if prev_loaded is not None:
+            fa_utils.lazy_import_flash_attention(prev_loaded)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Real FlashAttention-2 varlen test requires CUDA")
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_qwen_image_real_fa2_varlen_matches_sdpa_on_cuda(checkpointing):
+    """Exercise the real CUDA FlashAttention-2 varlen kernel with middle text padding."""
+    try:
+        __import__("flash_attn")
+    except Exception as exc:
+        pytest.skip(f"flash-attn is not available: {exc}")
+
+    from veomni.models import get_model_class
+    from veomni.models.diffusers.qwen_image.qwen_image_transformer import modeling_qwen_image_transformer as modeling
+
+    with _spy_flash_attn_varlen() as varlen_calls:
+        device = torch.device(get_device_type())
+        dtype = torch.bfloat16
+        torch.manual_seed(0)
+        config = _tiny_config(
+            num_layers=2,
+            attention_head_dim=32,
+            num_attention_heads=4,
+            axes_dims_rope=(8, 12, 12),
+        )
+        config._set_ops_implementation(_sdpa_ops_config())
+        reference = get_model_class(config)(config).to(device=device, dtype=dtype)
+        config._set_ops_implementation(_flash_ops_config())
+        flash_model = get_model_class(config)(config).to(device=device, dtype=dtype)
+        flash_model.load_state_dict(reference.state_dict())
+        processor = flash_model.transformer_blocks[0].attn.processor
+        assert processor.veomni_attn.impl == "veomni_flash_attention_2"
+        assert processor.veomni_attn_masked is processor.veomni_attn
+        if checkpointing:
+            reference.gradient_checkpointing_enable()
+            flash_model.gradient_checkpointing_enable()
+
+        height, width, text_len = 2, 3, 5
+        text_mask = torch.tensor([[1, 1, 0, 1, 1], [1, 1, 1, 0, 0]], device=device, dtype=torch.int64)
+        hidden_states = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+        encoder_hidden_states = torch.randn(2, text_len, 32, device=device, dtype=dtype)
+        weight = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+
+        def run(model):
+            model.zero_grad(set_to_none=True)
+            hs = hidden_states.clone().requires_grad_()
+            enc = encoder_hidden_states.clone().requires_grad_()
+            out = modeling.QwenImageTransformer2DModel_forward(
+                model,
+                hidden_states=hs,
+                encoder_hidden_states=enc,
+                encoder_hidden_states_mask=text_mask,
+                timestep=torch.tensor([0.25, 0.75], device=device, dtype=dtype),
+                img_shapes=[[(1, height, width)]] * 2,
+                return_dict=False,
+            )[0]
+            (out * weight).sum().backward()
+            grads = {name: p.grad.float() for name, p in model.named_parameters() if p.grad is not None}
+            return out.float(), hs.grad.float(), enc.grad.float(), grads
+
+        expected = run(reference)
+        actual = run(flash_model)
+
+        joint_len = text_len + height * width
+        assert len(varlen_calls) == config.num_layers * (1 + checkpointing)
+        assert varlen_calls == [[0, joint_len - 1, 2 * joint_len - 3]] * len(varlen_calls)
+        torch.testing.assert_close(actual[0], expected[0], atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(actual[1], expected[1], atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(actual[2], expected[2], atol=3e-2, rtol=3e-2)
+        assert actual[3].keys() == expected[3].keys()
+        for name, grad in expected[3].items():
+            torch.testing.assert_close(actual[3][name], grad, atol=5e-2, rtol=5e-2, msg=name)
+
+
+def _qwen_image_fa2_sp2_worker():
+    import copy
+
+    from veomni.arguments.arguments_types import AcceleratorConfig, FSDPConfig
+    from veomni.distributed import parallel_state
+    from veomni.models import get_model_class
+    from veomni.models.diffusers.qwen_image.qwen_image_transformer import modeling_qwen_image_transformer as modeling
+
+    device = torch.device(get_device_type(), get_torch_device().current_device())
+    dtype = torch.bfloat16
+
+    with _spy_flash_attn_varlen() as varlen_calls:
+        parallel_state.init_parallel_state_from_config(
+            AcceleratorConfig(ulysses_size=2, fsdp_config=FSDPConfig(fsdp_mode="ddp")), name=None
+        )
+        try:
+            torch.manual_seed(7)
+            config = _tiny_config(
+                num_layers=2,
+                attention_head_dim=32,
+                num_attention_heads=4,
+                axes_dims_rope=(8, 12, 12),
+            )
+            config._set_ops_implementation(_flash_ops_config())
+            sp_model = get_model_class(config)(config).to(device=device, dtype=dtype)
+            ref_model = copy.deepcopy(sp_model)
+
+            # Both image_seq_len=9 and text_len=5 are non-divisible by sp_size=2 (img_pad=1, txt_pad=1),
+            # plus middle text padding.
+            height, width, text_len = 3, 3, 5
+            text_mask = torch.tensor([[1, 1, 0, 1, 1], [1, 1, 1, 0, 0]], device=device, dtype=torch.int64)
+            hidden_states = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+            encoder_hidden_states = torch.randn(2, text_len, 32, device=device, dtype=dtype)
+            weight = torch.randn(2, height * width, 16, device=device, dtype=dtype)
+            timestep = torch.tensor([0.25, 0.75], device=device, dtype=dtype)
+
+            sp_model.zero_grad(set_to_none=True)
+            sp_hs = hidden_states.clone().requires_grad_()
+            sp_enc = encoder_hidden_states.clone().requires_grad_()
+            sp_out = modeling.QwenImageTransformer2DModel_forward(
+                sp_model,
+                hidden_states=sp_hs,
+                encoder_hidden_states=sp_enc,
+                encoder_hidden_states_mask=text_mask,
+                timestep=timestep,
+                img_shapes=[[(1, height, width)]] * 2,
+                return_dict=False,
+            )[0]
+            (sp_out * weight).sum().backward()
+            # Kept tokens per sample: sample0 = 4 text + 9 img = 13, sample1 = 3 text + 9 img = 12 -> [0, 13, 25].
+            assert varlen_calls == [[0, 13, 25], [0, 13, 25]]
+
+            with parallel_state.use_parallel_state(
+                parallel_state.ParallelState(device_type=get_device_type(), dp_size=2, dp_shard_size=2)
+            ):
+                ref_model.zero_grad(set_to_none=True)
+                ref_hs = hidden_states.clone().requires_grad_()
+                ref_enc = encoder_hidden_states.clone().requires_grad_()
+                ref_out = modeling.QwenImageTransformer2DModel_forward(
+                    ref_model,
+                    hidden_states=ref_hs,
+                    encoder_hidden_states=ref_enc,
+                    encoder_hidden_states_mask=text_mask,
+                    timestep=timestep,
+                    img_shapes=[[(1, height, width)]] * 2,
+                    return_dict=False,
+                )[0]
+                (ref_out * weight).sum().backward()
+
+            torch.testing.assert_close(sp_out.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+            for grad_tensor, ref_tensor, label in (
+                (sp_hs.grad.float(), ref_hs.grad.float(), "hidden_states.grad"),
+                (sp_enc.grad.float(), ref_enc.grad.float(), "encoder_hidden_states.grad"),
+            ):
+                torch.distributed.all_reduce(grad_tensor)
+                grad_tensor.div_(2)
+                torch.testing.assert_close(grad_tensor, ref_tensor, atol=3e-2, rtol=3e-2, msg=label)
+            compared = 0
+            for (name, param), (_, ref_param) in zip(
+                sp_model.named_parameters(), ref_model.named_parameters(), strict=True
+            ):
+                assert (param.grad is None) == (ref_param.grad is None), name
+                if param.grad is None:
+                    continue
+                compared += 1
+                grad = param.grad.float()
+                torch.distributed.all_reduce(grad)
+                grad.div_(2)
+                torch.testing.assert_close(grad, ref_param.grad.float(), atol=5e-2, rtol=5e-2, msg=name)
+            assert compared > 0
+        finally:
+            parallel_state.clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2))
+@pytest.mark.skipif(
+    not IS_CUDA_AVAILABLE or runner_device_count() < 2,
+    reason="Two accessible CUDA GPUs are required",
+)
+def test_qwen_image_real_fa2_varlen_sp2_matches_sp1_on_cuda():
+    """Verify real CUDA FA2 varlen under Ulysses SP2 with non-divisible sequence lengths."""
+    try:
+        __import__("flash_attn")
+    except Exception as exc:
+        pytest.skip(f"flash-attn is not available: {exc}")
+
+    from tests.tools.launch_utils import torchrun
+
+    accelerator = get_torch_device()
+    if not accelerator.is_available() or accelerator.device_count() < 2:
+        pytest.skip("Two accessible CUDA GPUs are required")
+    torchrun(_qwen_image_fa2_sp2_worker, world_size=2)
 
 
 def test_qwen_image_processor_uses_primary_handle_without_mask(monkeypatch):

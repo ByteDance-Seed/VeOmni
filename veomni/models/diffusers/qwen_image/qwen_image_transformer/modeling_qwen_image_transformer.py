@@ -90,6 +90,15 @@ def _as_joint_keep_mask(mask: torch.Tensor) -> torch.Tensor:
     return mask.bool()
 
 
+def _validate_flash_joint_mask_shape(attention_mask: torch.Tensor, batch_size: int, joint_len: int) -> None:
+    """Require an explicit 2-D ``(batch_size, joint_len)`` keep-mask without broadcasting."""
+    if attention_mask.shape != (batch_size, joint_len):
+        raise ValueError(
+            f"Qwen-Image flash joint mask shape must be {(batch_size, joint_len)}, "
+            f"got {tuple(attention_mask.shape)}. Broadcast masks are not supported."
+        )
+
+
 def _joint_varlen_metadata(keep_mask: torch.Tensor) -> dict[str, Any]:
     """Varlen metadata for the tokens a boolean ``[B, S]`` joint keep-mask retains.
 
@@ -324,16 +333,24 @@ class QwenImageSPAttnProcessor:
     ) -> torch.Tensor:
         """Run the configured flash row on the tokens ``attention_mask`` keeps; ``(B, S, H, D)`` in and out."""
         batch_size, joint_len = query.shape[:2]
-        if attention_mask.shape != (batch_size, joint_len):
-            raise ValueError(
-                f"Qwen-Image flash joint mask shape must be {(batch_size, joint_len)}, "
-                f"got {tuple(attention_mask.shape)}. Broadcast masks are not supported."
-            )
+        _validate_flash_joint_mask_shape(attention_mask, batch_size, joint_len)
         if joint_varlen_metadata is None:
             joint_varlen_metadata = _joint_varlen_metadata(attention_mask)
         indices = joint_varlen_metadata["indices"]
         cu_seqlens = joint_varlen_metadata["cu_seqlens"]
         max_seqlen = joint_varlen_metadata["max_seqlen"]
+        if indices.numel() == 0:
+            # All tokens masked out: avoid invoking FlashAttention with a zero-length sequence
+            # while keeping the autograd graph connected without reading masked values.
+            out = query.new_zeros(batch_size * joint_len, *query.shape[2:])
+            if torch.is_grad_enabled() and any(x.requires_grad for x in (query, key, value)):
+                empty = (
+                    query.flatten(0, 1).index_select(0, indices)
+                    + key.flatten(0, 1).index_select(0, indices)
+                    + value.flatten(0, 1).index_select(0, indices)
+                )
+                out = out.index_copy(0, indices, empty)
+            return out.unflatten(0, (batch_size, joint_len))
         # [B, S, H, D] -> kept tokens of all samples as one [1, H, T, D] sequence.
         packed_q, packed_k, packed_v = (
             x.flatten(0, 1).index_select(0, indices).unsqueeze(0).transpose(1, 2) for x in (query, key, value)
@@ -479,19 +496,20 @@ def QwenImageTransformer2DModel_forward(
             block_attention_kwargs["attention_mask"] = joint_mask
 
     # This forward is also patched onto the diffusers class, so consult the installed processor.
-    if getattr(self.transformer_blocks[0].attn.processor, "flash_varlen", False):
-        effective_mask = block_attention_kwargs.get("attention_mask")
-        if effective_mask is not None:
-            block_attention_kwargs["joint_varlen_metadata"] = _joint_varlen_metadata(effective_mask)
-    elif "attention_mask" in block_attention_kwargs:
+    if "attention_mask" in block_attention_kwargs and block_attention_kwargs["attention_mask"] is not None:
         joint_sequence_length = hidden_states.shape[1] + encoder_hidden_states.shape[1]
         if sp_enabled:
             joint_sequence_length *= sp_size
-        # Reuse one full-query mask across blocks instead of allocating one
-        # quadratic mask per layer. Include communication padding under SP.
-        block_attention_kwargs["attention_mask"] = _prepare_qwen_attention_mask(
-            block_attention_kwargs["attention_mask"], joint_sequence_length, hidden_states.device.type, batch_size
-        )
+        if getattr(self.transformer_blocks[0].attn.processor, "flash_varlen", False):
+            effective_mask = block_attention_kwargs["attention_mask"]
+            _validate_flash_joint_mask_shape(effective_mask, batch_size, joint_sequence_length)
+            block_attention_kwargs["joint_varlen_metadata"] = _joint_varlen_metadata(effective_mask)
+        else:
+            # Reuse one full-query mask across blocks instead of allocating one
+            # quadratic mask per layer. Include communication padding under SP.
+            block_attention_kwargs["attention_mask"] = _prepare_qwen_attention_mask(
+                block_attention_kwargs["attention_mask"], joint_sequence_length, hidden_states.device.type, batch_size
+            )
 
     for index_block, block in enumerate(self.transformer_blocks):
         if torch.is_grad_enabled() and self.gradient_checkpointing:
