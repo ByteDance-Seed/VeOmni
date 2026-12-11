@@ -897,6 +897,11 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel):
     def get_position_id_func(self):
         return get_gemma4_position_ids
 
+    def get_parallel_plan(self):
+        from .parallel_plan import get_parallel_plan as _get_parallel_plan
+
+        return _get_parallel_plan(text_module_prefix="model")
+
 
 __all__ = [
     "Gemma4PreTrainedModel",
