@@ -288,6 +288,3 @@ Update the proxy settings in both the build and run commands to match your envir
 ### Environment Activation Issues (x86 Only)
 - If you encounter "command not found" errors, ensure you've activated the virtual environment with `source /app/.venv/bin/activate`
 - Verify the virtual environment directory exists at `/app/.venv/`
-
-## Support
-See the [Ascend FAQ](../FAQ.md) for device visibility, multi-node training and operator configuration.

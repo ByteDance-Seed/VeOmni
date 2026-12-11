@@ -304,6 +304,3 @@ The Dockerfile performs the following operations:
 - Check network connectivity for pulling dependencies
 - Ensure sufficient disk space is available
 - Review the full build log for specific error messages
-
-## Support
-See the [Ascend FAQ](../FAQ.md) for device visibility, multi-node training and operator configuration.

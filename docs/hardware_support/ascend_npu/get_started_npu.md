@@ -10,8 +10,7 @@ This guide provides comprehensive information for using VeOmni framework with As
 - **Installation**: Step-by-step instructions for setting up VeOmni on Ascend NPU platforms
 - **Supported Models**: List of multi-modal models that can be trained on Ascend NPUs
 - **Environment Configuration**: Important environment variables and settings for optimal performance
-- **Typical Usage**: Complete example for training a Qwen3-VL 8B model on Ascend NPUs
-- **FAQ**: Common questions and solutions for Ascend NPU usage
+- **Precision and profiling**: Troubleshoot numerical differences and analyze NPU performance
 
 ## Supported Hardware
 
@@ -70,12 +69,6 @@ For detailed configuration files and training examples, please refer to the [con
 
 [Ascend Environment Variables Configuration Guide](npu_variables.md)
 
-## Typical Usage
-
-For a complete step-by-step guide on training the Qwen3-VL 8B model on Ascend NPUs, including dataset preparation, model configuration, training, and checkpoint management, please refer to our dedicated documentation:
-
-[Typical Usage: Qwen3-VL 8B Training on Ascend NPU](typical_usage.md)
-
 ## Common Precision Issues and Solutions
 
 For detailed guidance on how to identify and resolve precision issues on Ascend NPUs, including version compatibility checks, debugging tools, and common issue patterns, please refer to our dedicated documentation:
@@ -87,12 +80,6 @@ For detailed guidance on how to identify and resolve precision issues on Ascend 
 For detailed guidance on how to collect and analyze profiling data on Ascend NPUs, including configuration settings, key metrics, and performance optimization strategies, please refer to our dedicated documentation:
 
 [Profiling Collection, Analysis and Optimization Guide](profiling_analysis.md)
-
-## FAQ
-
-For answers to frequently asked questions about using VeOmni with Ascend NPUs, including memory management, multi-node training configuration, operator selection, and more, please refer to our dedicated FAQ document:
-
-[FAQ: Common Issues and Solutions for Ascend NPU](FAQ.md)
 
 ## Declarations
 

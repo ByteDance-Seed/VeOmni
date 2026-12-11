@@ -4,6 +4,8 @@
 
 Download the [COCO2017](https://images.cocodataset.org/zips/train2017.zip) dataset and download the data annotation JSON file [sharegpt4v_instruct_gpt4-vision_cap100k.json](https://huggingface.co/datasets/Lin-Chen/ShareGPT4V/tree/main).
 
+Extract the images with `unzip train2017.zip -d coco` so the paths in the annotations resolve under `coco/train2017/`.
+
 Modify the sharegpt4v_instruct_gpt4-vision_cap100k.json
 
 ```python
@@ -50,8 +52,7 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml
     --data.dataloader.type native \
     --data.datasets_type iterable \
     --data.source_name sharegpt4v_sft \
-    --data.dataloader.num_workers 8 \
-    --train.micro_batch_size 3
+    --data.dataloader.num_workers 8
 ```
 
 ### Qwen3-VL-30B

@@ -8,10 +8,8 @@ VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Asce
 Get Started with Ascend NPU <ascend_npu/get_started_npu.md>
 Docker images <ascend_npu/AscendDockerUsage/overview.md>
 Environment variables <ascend_npu/npu_variables.md>
-Qwen3-VL training <ascend_npu/typical_usage.md>
 Precision troubleshooting <ascend_npu/precision_analysis.md>
 Profiling <ascend_npu/profiling_analysis.md>
-FAQ <ascend_npu/FAQ.md>
 ```
 
 ## Installation
@@ -89,9 +87,8 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 
 ## Typical Launch & Profiling
 
-Follow the [Qwen3-VL 8B training example](ascend_npu/typical_usage.md) for dataset
-preparation, the launch command and checkpoint configuration.
+See the [Qwen3-VL training example](../examples/qwen3_vl.md) for dataset
+preparation and the 8B and 30B launch commands.
 
-For common errors, see the [Ascend FAQ](ascend_npu/FAQ.md).
 For performance analysis, see [profiling with MindStudio Insight](ascend_npu/profiling_analysis.md).
 For numerical differences, start with the [precision troubleshooting guide](ascend_npu/precision_analysis.md).
