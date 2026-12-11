@@ -67,9 +67,9 @@ def test_without_resume_path_hf_weights_are_always_loaded() -> None:
     assert _build_module_runtime(nn.Linear(2, 2), load_path=None).skip_hf_weight_load is False
 
 
-@pytest.mark.parametrize("expert_weight_fp8_all_gather", [False, True])
+@pytest.mark.parametrize("low_precision_all_gather", [[], ["fp8"], ["fp8", "mxfp8"]])
 def test_parallelize_forwards_module_skip_decision(
-    monkeypatch: pytest.MonkeyPatch, expert_weight_fp8_all_gather: bool
+    monkeypatch: pytest.MonkeyPatch, low_precision_all_gather: list[str]
 ) -> None:
     parallelize = MagicMock(side_effect=lambda model, **kwargs: model)
     # ``VeOmniModelRuntime._build_parallelized_model`` imports the builder inside
@@ -106,7 +106,7 @@ def test_parallelize_forwards_module_skip_decision(
                 cpu_offload_exclude_module_patterns=[],
                 low_precision_reduce_scatter_comm=False,
                 low_precision_reduce_scatter_min_bytes=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
-                expert_weight_fp8_all_gather=expert_weight_fp8_all_gather,
+                low_precision_all_gather=low_precision_all_gather,
                 expert_fsdp_shard_dim=0,
                 max_load_broadcast_size=20.0,
                 extra_parallel_only=False,
@@ -118,7 +118,7 @@ def test_parallelize_forwards_module_skip_decision(
     runtime._build_parallelized_model()
 
     assert parallelize.call_args.kwargs["should_skip_hf_weight_load"] is False
-    assert parallelize.call_args.kwargs["expert_weight_fp8_all_gather"] is expert_weight_fp8_all_gather
+    assert parallelize.call_args.kwargs["low_precision_all_gather"] == low_precision_all_gather
     assert parallelize.call_args.kwargs["expert_fsdp_shard_dim"] == 0
     assert (
         parallelize.call_args.kwargs["low_precision_reduce_scatter_min_bytes"] == DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES

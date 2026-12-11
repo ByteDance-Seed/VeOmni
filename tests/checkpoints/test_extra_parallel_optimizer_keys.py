@@ -144,13 +144,17 @@ def _plain_extra_parallel_roundtrip(rank, root):
         mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("ep_fsdp", "ep"))
         submesh = mesh["ep_fsdp"]
         local = torch.full((2, 3), float(rank + 1))
-        saved = dcp_checkpointer.restore_extra_parallel_dim(local, mesh, submesh, ep_shard_dim=0)
+        saved = dcp_checkpointer.restore_extra_parallel_dim(
+            local, mesh, submesh, ep_shard_dim=0, extra_parallel_only=True
+        )
         expected = torch.cat([torch.ones((2, 3)), torch.full((2, 3), 2.0)])
         torch.testing.assert_close(saved.full_tensor(), expected, rtol=0, atol=0)
         dcp.save({"expert": saved}, checkpoint_id=f"{root}/checkpoint")
-        restored = dcp_checkpointer.restore_extra_parallel_dim(torch.zeros_like(local), mesh, submesh, ep_shard_dim=0)
+        restored = dcp_checkpointer.restore_extra_parallel_dim(
+            torch.zeros_like(local), mesh, submesh, ep_shard_dim=0, extra_parallel_only=True
+        )
         dcp.load({"expert": restored}, checkpoint_id=f"{root}/checkpoint")
-        dropped = dcp_checkpointer.drop_extra_parallel_dim(restored, submesh)
+        dropped = dcp_checkpointer.drop_extra_parallel_dim(restored, submesh, extra_parallel_only=True)
         assert not isinstance(dropped, torch.distributed.tensor.DTensor)
         torch.testing.assert_close(dropped, local, rtol=0, atol=0)
     finally:
