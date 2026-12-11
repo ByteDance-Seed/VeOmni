@@ -55,12 +55,10 @@ def test_omni_training_args_rejects_unknown_training_task(training_task) -> None
         OmniTrainingArguments(training_task=training_task)
 
 
-def test_data_args_accepts_cached_and_lerobot_seedomni() -> None:
+def test_data_args_accepts_cached_seedomni() -> None:
     cached = OmniDataArguments(data_type="seedomni_cached", train_path="/tmp/cache")
-    lerobot = OmniDataArguments(data_type="seedomni_lerobot", train_path="/tmp/lerobot")
 
     assert cached.data_type == "seedomni_cached"
-    assert lerobot.data_type == "seedomni_lerobot"
 
 
 def test_an_offline_embedding_run_reads_each_sample_once() -> None:
@@ -72,12 +70,9 @@ def test_an_offline_embedding_run_reads_each_sample_once() -> None:
     ("training_task", "data_type", "ok"),
     [
         ("online_training", "seedomni", True),
-        ("online_training", "seedomni_lerobot", True),
         ("offline_embedding", "seedomni", True),
-        ("offline_embedding", "seedomni_lerobot", True),
         ("offline_training", "seedomni_cached", True),
         ("offline_training", "seedomni", False),
-        ("offline_training", "seedomni_lerobot", False),
         ("online_training", "seedomni_cached", False),
         ("offline_embedding", "seedomni_cached", False),
     ],

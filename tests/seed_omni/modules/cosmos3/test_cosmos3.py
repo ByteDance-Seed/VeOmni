@@ -669,6 +669,73 @@ def _clip_item(frames: int, height: int, width: int, stride: int = 1, fps: float
     )
 
 
+def test_vae_preprocessor_stitches_camera_items_before_selecting_frames():
+    """Camera items that carry a stitch place become one clip, then frames are selected.
+
+    The text value is already a token tensor, which is what the chat template
+    leaves behind when it runs first. A cached latent is not stitched again.
+    """
+    from veomni.data.seed_omni.utils.action_meta import (
+        CAMERA_KEY,
+        STITCH_COL_KEY,
+        STITCH_ROW_KEY,
+        STITCH_SIZE_KEY,
+    )
+    from veomni.data.seed_omni.utils.video import VideoInputs
+
+    preprocessor = Cosmos3VaePreprocessor(
+        Cosmos3VaeConfig(
+            vae_config={"scale_factor_spatial": 16, "scale_factor_temporal": 4},
+            sample_fps=5.0,
+        )
+    )
+    left, right = _clip_item(5, 32, 32, fps=5.0), _clip_item(5, 32, 32, fps=5.0)
+    left.value.video.fill_(3)
+    right.value.video.fill_(9)
+    left.value = VideoInputs(video=left.value.video)
+    right.value = VideoInputs(video=right.value.video)
+    left.meta.update({CAMERA_KEY: "left", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 0, STITCH_SIZE_KEY: [32, 32]})
+    right.meta.update({CAMERA_KEY: "right", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 1, STITCH_SIZE_KEY: [32, 32]})
+    sample = [
+        ConversationItem(type="text", value=torch.tensor([7, 8]), role="user"),
+        left,
+        right,
+        ConversationItem(type="action", value=torch.zeros(2, 4), role="user"),
+    ]
+    cached_left = ConversationItem(
+        type="video",
+        value=torch.zeros(4, 1, 2, 2),
+        role="user",
+        meta={LATENT_KEY: True, CAMERA_KEY: "left", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 0, STITCH_SIZE_KEY: [2, 2]},
+    )
+    cached_right = ConversationItem(
+        type="video",
+        value=torch.zeros(4, 1, 2, 2),
+        role="user",
+        meta={LATENT_KEY: True, CAMERA_KEY: "right", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 1, STITCH_SIZE_KEY: [2, 2]},
+    )
+    cached = [
+        ConversationItem(type="text", value="cached", role="user"),
+        cached_left,
+        cached_right,
+        ConversationItem(type="action", value=torch.zeros(1, 4), role="user"),
+    ]
+    preprocessor.preprocess_conversations([sample, cached])
+
+    assert [item.type for item in sample] == ["text", "video", "action"]
+    assert sample[0].value.tolist() == [7, 8]
+    assert STITCH_ROW_KEY not in sample[1].meta
+    assert tuple(sample[1].value.shape) == (3, 5, 32, 64)
+    assert CAMERA_KEY not in sample[1].meta
+    left_pixel = (3 / 255.0) * 2.0 - 1.0
+    right_pixel = (9 / 255.0) * 2.0 - 1.0
+    assert torch.allclose(sample[1].value[:, :, :, :32], torch.full((3, 5, 32, 32), left_pixel))
+    assert torch.allclose(sample[1].value[:, :, :, 32:], torch.full((3, 5, 32, 32), right_pixel))
+    assert sample[2].type == "action" and tuple(sample[2].value.shape) == (2, 4)
+    assert [item.type for item in cached] == ["text", "video", "video", "action"]
+    assert cached[1] is cached_left and cached[2] is cached_right
+
+
 def test_vae_preprocessor_cuts_resizes_and_prices_the_clip():
     preprocessor = Cosmos3VaePreprocessor(
         Cosmos3VaeConfig(vae_config={"scale_factor_spatial": 16, "scale_factor_temporal": 4})

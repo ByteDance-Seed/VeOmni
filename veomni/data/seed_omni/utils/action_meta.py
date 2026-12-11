@@ -17,9 +17,16 @@ RAW_ACTION_DIM_KEY = "raw_action_dim"
 ACTION_FPS_KEY = "action_fps"
 ACTION_MODE_KEY = "action_mode"
 
-# Pipeline-owned, like ``_img_tag``. Present only while two camera clips are
-# still separate. The transform that concatenates them removes it.
+# Pipeline-owned, like ``_img_tag``. Present only while camera clips are still
+# separate. The Cosmos3 VAE preprocessor that concatenates them removes them.
+# ``_stitch_row`` / ``_stitch_col`` place that one camera. ``_stitch_size`` is the
+# absolute ``[height, width]``. ``_stitch_scale`` is a fraction of the camera at
+# row 0, column 0. A clip carries one of those two, not both.
 CAMERA_KEY = "_camera"
+STITCH_ROW_KEY = "_stitch_row"
+STITCH_COL_KEY = "_stitch_col"
+STITCH_SIZE_KEY = "_stitch_size"
+STITCH_SCALE_KEY = "_stitch_scale"
 
 WAM_ACTION_MODE = "wam"
 FORWARD_DYNAMICS_ACTION_MODE = "forward_dynamics"

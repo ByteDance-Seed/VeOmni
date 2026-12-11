@@ -569,12 +569,12 @@ class OmniDataArguments:
             "help": "Number of samples for training to compute training steps for non-dynamic batch dataloader."
         },
     )
-    data_type: Literal["seedomni", "seedomni_lerobot", "seedomni_cached"] = field(
+    data_type: Literal["seedomni", "seedomni_cached"] = field(
         default="seedomni",
         metadata={
             "help": (
-                "Type of the training data. `seedomni_lerobot` reads a LeRobot shard and stitches "
-                "the camera grid its preprocessor declared. `seedomni_cached` reads an offline-cache dataset."
+                "Type of the training data. `seedomni` reads a raw shard. `seedomni_cached` reads an "
+                "offline-cache dataset."
             )
         },
     )
@@ -618,7 +618,7 @@ class OmniDataArguments:
     )
 
     def __post_init__(self):
-        if self.data_type not in {"seedomni", "seedomni_lerobot", "seedomni_cached"}:
+        if self.data_type not in {"seedomni", "seedomni_cached"}:
             raise ValueError(
                 f"OmniTrainer only builds the seedomni transforms; got data.data_type={self.data_type!r}."
             )
@@ -898,7 +898,7 @@ def _validate_omni_accelerator(accelerator: AcceleratorConfig) -> None:
         )
 
 
-_RAW_DATA_TYPES = {"seedomni", "seedomni_lerobot"}
+_RAW_DATA_TYPES = {"seedomni"}
 
 
 def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArguments) -> None:

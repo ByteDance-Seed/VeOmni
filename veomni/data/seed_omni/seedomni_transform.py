@@ -66,10 +66,10 @@ item while the backbone reads the timeline after that. It also means a rate
 reads the same whether the sound came in as its own item or inside a clip: both
 spell it ``meta["audio_metadata"].sampling_rate``.
 
-Registered as ``data_type: seedomni`` and ``data_type: seedomni_lerobot`` in
-``veomni/data/data_transform.py``. ``seedomni_lerobot`` also stitches the camera
-grid a LeRobot preprocessor declared. ``seedomni_cached`` reads a conversation
-that was already materialized::
+Registered as ``data_type: seedomni`` and ``data_type: seedomni_cached`` in
+``veomni/data/data_transform.py``. A camera item may carry its Cosmos3 stitch
+place. The VAE preprocessor reads that and concatenates the cameras.
+``seedomni_cached`` reads a conversation that was already materialized::
 
     args:
       data:
@@ -86,7 +86,6 @@ from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
 from .preprocess.cosmos3_libero_lerobot_v3 import configured_action_mode
-from .utils.lerobot_compose import compose_lerobot_views
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 
@@ -258,24 +257,6 @@ def process_seedomni_example(
     # Non-destructive read — datasets often share dict references and a
     # subsequent ``__getitem__`` would otherwise see the key gone.
     conversation_list = _load_seedomni_conversation(example, **kwargs)
-    if processor is not None:
-        return [processor.preprocess(conversation_list)]
-    return [{"conversation_list": conversation_list}]
-
-
-@DATA_TRANSFORM_REGISTRY.register("seedomni_lerobot")
-def process_seedomni_lerobot_example(
-    example: dict[str, Any],
-    processor: Any = None,
-    **kwargs,
-) -> list[dict[str, Any]]:
-    """SeedOmni LeRobot transform. Same as ``seedomni``, then one camera grid.
-
-    The grid is ``lerobot_compose`` on the text item. Which cameras, and whether
-    a cell is an absolute size or a scale of the first cell, is the preprocessor's
-    decision.
-    """
-    conversation_list = compose_lerobot_views(_load_seedomni_conversation(example, **kwargs))
     if processor is not None:
         return [processor.preprocess(conversation_list)]
     return [{"conversation_list": conversation_list}]

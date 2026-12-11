@@ -28,10 +28,13 @@ from veomni.data.seed_omni.utils.action_meta import (
     CAMERA_KEY,
     DOMAIN_ID_KEY,
     RAW_ACTION_DIM_KEY,
+    STITCH_COL_KEY,
+    STITCH_ROW_KEY,
+    STITCH_SIZE_KEY,
     WAM_ACTION_MODE,
 )
-from veomni.data.seed_omni.utils.lerobot_compose import LEROBOT_COMPOSE_KEY, compose_lerobot_views
 from veomni.data.seed_omni.utils.video import VideoInputs
+from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 
 
@@ -92,15 +95,13 @@ def test_cosmos3_libero_lerobot_v3_row_cuts_one_policy_window():
     constructed, media = conv_preprocess("cosmos3_libero_lerobot_v3", json.dumps(payload), {})
     assert constructed[0][0] == "user"
     assert constructed[0][1][0] == "text"
-    assert constructed[0][1][1] == "pick the mug"
-    assert constructed[0][1][2][LEROBOT_COMPOSE_KEY] == {
-        "rows": [
-            [
-                {"camera": COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, "size": [256, 256]},
-                {"camera": COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA, "size": [256, 256]},
-            ]
-        ]
-    }
+    assert constructed[0][1] == ("text", "pick the mug")
+    assert constructed[1][1][2][STITCH_ROW_KEY] == 0
+    assert constructed[1][1][2][STITCH_COL_KEY] == 0
+    assert constructed[2][1][2][STITCH_ROW_KEY] == 0
+    assert constructed[2][1][2][STITCH_COL_KEY] == 1
+    assert constructed[1][1][2][STITCH_SIZE_KEY] == [256, 256]
+    assert constructed[2][1][2][STITCH_SIZE_KEY] == [256, 256]
     assert [turn[1][0] for turn in constructed[1:]] == ["video", "video", "action"]
     span = COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES / 20.0
     assert media["video"][0]["path"].endswith("observation.images.image/chunk-000/file-001.mp4")
@@ -115,7 +116,7 @@ def test_cosmos3_libero_lerobot_v3_row_cuts_one_policy_window():
     assert constructed[-1][1][2][RAW_ACTION_DIM_KEY] == _POLICY_RAW_DIM
     assert constructed[-1][1][2][ACTION_FPS_KEY] == 20.0
     assert constructed[-1][1][2][ACTION_MODE_KEY] == WAM_ACTION_MODE
-    assert set(constructed[1][1][2]) == {CAMERA_KEY}
+    assert set(constructed[1][1][2]) == {CAMERA_KEY, STITCH_ROW_KEY, STITCH_COL_KEY, STITCH_SIZE_KEY}
     # The wrist was listed first in the shard. The turns put third-person first.
     assert constructed[1][1][2][CAMERA_KEY] == COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA
     assert constructed[2][1][2][CAMERA_KEY] == COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA
@@ -146,15 +147,15 @@ def test_relative_video_paths_require_train_path():
 def test_concat_puts_the_third_person_view_on_the_left():
     payload = _payload()
     constructed, _ = conv_preprocess("cosmos3_libero_lerobot_v3", payload, {})
-    for cell in constructed[0][1][2][LEROBOT_COMPOSE_KEY]["rows"][0]:
-        cell["size"] = [4, 4]
+    for turn in constructed[1:3]:
+        turn[1][2][STITCH_SIZE_KEY] = [4, 4]
     decoded = {
         "video": [
             (_frames(3), {}),
             (_frames(9), {}),
         ]
     }
-    items = compose_lerobot_views(_build_conversation_list(constructed, decoded))
+    items = stitch_camera_items(_build_conversation_list(constructed, decoded))
     assert [item.type for item in items] == ["text", "video", "action"]
     frames = items[1].value.video
     assert frames.shape == (COSMOS3_LIBERO_LEROBOT_V3_VIDEO_FRAMES, 3, 4, 8)

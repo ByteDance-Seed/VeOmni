@@ -5,6 +5,9 @@ null``, no ``max_frames``) with its timeline. What is Cosmos3's own business
 happens here, on the CPU, before ``dyn_bsz`` prices the sample — the same frames,
 pixels and price the DiT port computed:
 
+* stitch video items that carry ``_stitch_row`` into one clip and drop the
+  other camera items. A clip without that meta, and a cached latent, stay as
+  they are;
 * keep ``duration * sample_fps`` frames, aligned to ``frame_factor * k +
   frame_factor_remainder`` within ``[min_frames, max_frames]``, as a fixed-stride
   prefix of the source clip, padded with the last frame when it is too short;
@@ -27,6 +30,7 @@ from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem, iter_desir
 from ...module_processing_base import ModulePreprocessorBase
 from ..item_meta import FPS_KEY, LATENT_KEY
 from .configuration import Cosmos3VaeConfig
+from .stitch import stitch_camera_items
 
 
 # What a sample costs beyond its prompt and its latent patches, as the reference's
@@ -102,6 +106,8 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
         **kwargs: Any,
     ) -> None:
         del inference, kwargs
+        for sample in conversation_list or []:
+            self._stitch_cameras(sample)
         for item in iter_desired_items(conversation_list or [], types=["video"]):
             if item.meta.get(LATENT_KEY):
                 # Replayed from the offline cache: already a latent, already priced.
@@ -110,6 +116,17 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             item.value = self.to_vae_input(frames)
             item.meta[FPS_KEY] = fps
             item.meta[_OMNI_TOKEN_LEN] = self.token_count(tuple(frames.shape))
+
+    def _stitch_cameras(self, sample: list[ConversationItem]) -> None:
+        """Replace camera items that carry ``_stitch_row`` with one clip.
+
+        The camera at row 0, column 0 keeps its timeline, so ``select_frames``
+        still indexes one decode. A cached latent is already one clip.
+        """
+        videos = [item for item in sample if item.type == "video"]
+        if not videos or any(item.meta.get(LATENT_KEY) for item in videos):
+            return
+        stitch_camera_items(sample)
 
     def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, float | None]:
         """The kept ``(T, C, H, W)`` frames and their rate (source fps / stride), which the mRoPE spaces them by.

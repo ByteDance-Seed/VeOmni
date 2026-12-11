@@ -113,7 +113,7 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`train/action/libero_lerobot_v3_wam.yaml` sets `data.source_name: cosmos3_libero_lerobot_v3` and `data.train_path` to `/mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni`. One episode becomes the task text, one 17-frame clip (third-person on the left, wrist on the right), and a `[16, 64]` action. A relative mp4 path is joined to `data.train_path`. `mm_configs.mode` is `wam`. The local tree includes `libero_90`. The official `libero_10`-only run and the equal mix of four suites are subsets of that tree, and this checkout does not split them into separate configs.
+`train/action/libero_lerobot_v3_wam.yaml` sets `data.source_name: cosmos3_libero_lerobot_v3` and `data.train_path` to `/mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni`. One episode becomes the task text, one camera clip per view, and a `[16, 64]` action. The VAE preprocessor stitches third-person on the left and wrist on the right into one 17-frame clip. A relative mp4 path is joined to `data.train_path`. `mm_configs.mode` is `wam`. The local tree includes `libero_90`. The official `libero_10`-only run and the equal mix of four suites are subsets of that tree, and this checkout does not split them into separate configs.
 
 `train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta. Each episode contributes every stride-1 window that fits the chunk.
 
@@ -123,6 +123,7 @@ Where each step of the data pipeline happens:
 |---|---|---|
 | CFG dropout: one prompt in ten becomes empty | dataset preprocessor, a per-sample draw | `mm_configs.cfg_dropout_rate`, `mm_configs.cfg_dropout_seed` |
 | Decode every source frame | SeedOmni video loader | `mm_configs.fps: null`, no `max_frames` |
+| Stitch video items that carry `_stitch_row` into one clip and drop the other camera items. A clip without that meta is unchanged | `cosmos3_vae` preprocessor | `_stitch_row`, `_stitch_col`, and `_stitch_size` or `_stitch_scale` on each camera item |
 | Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. A decoded clip already at `sample_fps` and already `4k + 1` is kept whole, so a 33-frame or 17-frame action window stays that length. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.model_config` |
 | Map to `[-1, 1]` and resize to a multiple of 32 (VAE stride 16 x patch 2) | `cosmos3_vae` preprocessor | — |
 | Chat template with the generation prompt, truncate to 2048, append `[eos, <\|vision_start\|>]` | `cosmos3_text_encoder` preprocessor | `max_sequence_length` |

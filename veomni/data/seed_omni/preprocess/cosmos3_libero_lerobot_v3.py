@@ -17,9 +17,11 @@ from ..utils.action_meta import (
     DEFAULT_ACTION_MODE,
     DOMAIN_ID_KEY,
     RAW_ACTION_DIM_KEY,
+    STITCH_COL_KEY,
+    STITCH_ROW_KEY,
+    STITCH_SIZE_KEY,
     resolve_action_mode,
 )
-from ..utils.lerobot_compose import LEROBOT_COMPOSE_KEY
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY
 
 
@@ -32,6 +34,10 @@ _POLICY_RAW_DIM = 10
 _LIBERO_DOMAIN_ID = 5
 COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA = "observation.images.image"
 COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA = "observation.images.wrist_image"
+_LIBERO_PLACEMENT = {
+    COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA: (0, 0),
+    COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA: (0, 1),
+}
 
 COSMOS3_LIBERO_LEROBOT_V3_SOURCE = "cosmos3_libero_lerobot_v3"
 
@@ -76,8 +82,8 @@ def cosmos3_libero_lerobot_v3_preprocess(
     """One LIBERO episode, cut to one action window.
 
     The turns are the task, the third-person clip, the wrist clip, and the
-    padded action. The text item carries the camera grid: both views become a
-    256 square and sit side by side, third-person on the left. A relative mp4
+    padded action. Each camera item records its place: third-person at row 0
+    column 0 and wrist at row 0 column 1, both a 256 square. A relative mp4
     path is joined to ``data.train_path``.
     ``window_start`` is a source-frame offset. The default is the first window
     of the episode. ``mode`` is written on the action item; ``joint`` is resolved
@@ -111,26 +117,7 @@ def cosmos3_libero_lerobot_v3_preprocess(
         fps=fps,
         window_start=start,
     )
-    square = [COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE, COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE]
-    turns: list = [
-        [
-            "user",
-            (
-                "text",
-                payload["task"],
-                {
-                    LEROBOT_COMPOSE_KEY: {
-                        "rows": [
-                            [
-                                {"camera": COSMOS3_LIBERO_LEROBOT_V3_THIRD_PERSON_CAMERA, "size": list(square)},
-                                {"camera": COSMOS3_LIBERO_LEROBOT_V3_WRIST_CAMERA, "size": list(square)},
-                            ]
-                        ]
-                    }
-                },
-            ),
-        ]
-    ]
+    turns: list = [["user", ("text", payload["task"])]]
     refs = []
     for ref, meta in views:
         turns.append(["user", ("video", None, meta)])
@@ -209,7 +196,13 @@ def _policy_video_refs(
         window_start_s = cam_start + start / float(fps)
         window_end_s = window_start_s + span
         ref = {"path": path, "start": window_start_s, "end": window_end_s}
-        meta = {CAMERA_KEY: name}
+        row, col = _LIBERO_PLACEMENT[name]
+        meta = {
+            CAMERA_KEY: name,
+            STITCH_ROW_KEY: row,
+            STITCH_COL_KEY: col,
+            STITCH_SIZE_KEY: [COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE, COSMOS3_LIBERO_LEROBOT_V3_IMAGE_SIZE],
+        }
         refs.append((ref, meta))
     return refs
 

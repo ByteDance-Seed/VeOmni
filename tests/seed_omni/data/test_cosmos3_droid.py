@@ -30,10 +30,13 @@ from veomni.data.seed_omni.utils.action_meta import (
     CAMERA_KEY,
     DOMAIN_ID_KEY,
     RAW_ACTION_DIM_KEY,
+    STITCH_COL_KEY,
+    STITCH_ROW_KEY,
+    STITCH_SCALE_KEY,
     WAM_ACTION_MODE,
 )
-from veomni.data.seed_omni.utils.lerobot_compose import LEROBOT_COMPOSE_KEY, compose_lerobot_views
 from veomni.data.seed_omni.utils.video import VideoInputs
+from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
 
 
 def _frames(fill: int, count: int, height: int = 4, width: int = 4) -> VideoInputs:
@@ -98,16 +101,10 @@ def test_droid_row_orders_wrist_then_exteriors_and_joins_train_path():
     payload = _payload()
     train_path = "/data/DROID_mini/seedomni"
     constructed, media = conv_preprocess("cosmos3_droid", json.dumps(payload), {}, train_path=train_path)
-    assert constructed[0][1][1] == "pour the cup"
-    assert constructed[0][1][2][LEROBOT_COMPOSE_KEY] == {
-        "rows": [
-            [{"camera": COSMOS3_DROID_WRIST_CAMERA}],
-            [
-                {"camera": COSMOS3_DROID_LEFT_CAMERA, "scale": 0.5},
-                {"camera": COSMOS3_DROID_RIGHT_CAMERA, "scale": 0.5},
-            ],
-        ]
-    }
+    assert constructed[0][1] == ("text", "pour the cup")
+    assert [turn[1][2][STITCH_ROW_KEY] for turn in constructed[1:4]] == [0, 1, 1]
+    assert [turn[1][2][STITCH_COL_KEY] for turn in constructed[1:4]] == [0, 0, 1]
+    assert [turn[1][2][STITCH_SCALE_KEY] for turn in constructed[1:4]] == [1.0, 0.5, 0.5]
     assert [turn[1][0] for turn in constructed[1:]] == ["video", "video", "video", "action"]
     assert [turn[1][2][CAMERA_KEY] for turn in constructed[1:4]] == [
         COSMOS3_DROID_WRIST_CAMERA,
@@ -201,7 +198,7 @@ def test_concat_puts_the_wrist_above_the_exterior_row():
             (_frames(3, COSMOS3_DROID_POLICY_VIDEO_FRAMES), {}),
         ]
     }
-    items = compose_lerobot_views(_build_conversation_list(constructed, decoded))
+    items = stitch_camera_items(_build_conversation_list(constructed, decoded))
     assert [item.type for item in items] == ["text", "video", "action"]
     frames = items[1].value.video
     assert frames.shape == (COSMOS3_DROID_POLICY_VIDEO_FRAMES, 3, 6, 4)

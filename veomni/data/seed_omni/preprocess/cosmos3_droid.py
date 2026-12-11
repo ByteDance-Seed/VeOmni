@@ -30,10 +30,12 @@ from ..utils.action_meta import (
     FORWARD_DYNAMICS_ACTION_MODE,
     INVERSE_DYNAMICS_ACTION_MODE,
     RAW_ACTION_DIM_KEY,
+    STITCH_COL_KEY,
+    STITCH_ROW_KEY,
+    STITCH_SCALE_KEY,
     WAM_ACTION_MODE,
     resolve_action_mode,
 )
-from ..utils.lerobot_compose import LEROBOT_COMPOSE_KEY
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY
 
 
@@ -52,6 +54,11 @@ COSMOS3_DROID_WRIST_CAMERA = "observation.image.wrist_image_left"
 COSMOS3_DROID_LEFT_CAMERA = "observation.image.exterior_image_1_left"
 COSMOS3_DROID_RIGHT_CAMERA = "observation.image.exterior_image_2_left"
 _CAMERAS = (COSMOS3_DROID_WRIST_CAMERA, COSMOS3_DROID_LEFT_CAMERA, COSMOS3_DROID_RIGHT_CAMERA)
+_DROID_PLACEMENT = {
+    COSMOS3_DROID_WRIST_CAMERA: (0, 0, 1.0),
+    COSMOS3_DROID_LEFT_CAMERA: (1, 0, 0.5),
+    COSMOS3_DROID_RIGHT_CAMERA: (1, 1, 0.5),
+}
 _JOINT_ACTION = "action.joint_position"
 _GRIPPER_ACTION = "action.gripper_position"
 _JOINT_STATE = "observation.state.joint_positions"
@@ -115,9 +122,9 @@ def cosmos3_droid_preprocess(
     delta ``[pos_delta(3), rot6d_delta(6), gripper]`` for 16 steps.
     ``inverse_dynamics`` uses the same 16-step joint command without the state
     row. The gripper column of this schema is stored closed-high, so it is
-    flipped before either action is built. The text item carries the camera
-    grid: the wrist stays full size, and the two exterior views sit under it
-    at half scale.
+    flipped before either action is built. Each camera item records its place:
+    the wrist is row 0 column 0 at full scale, and the two exterior views are
+    row 1 at half of that size.
     """
     del kwargs
     payload = _payload(conversations)
@@ -141,26 +148,7 @@ def cosmos3_droid_preprocess(
         ACTION_MODE_KEY: resolved,
     }
     views = _video_refs(payload, train_path, start, chunk + 1)
-    turns: list = [
-        [
-            "user",
-            (
-                "text",
-                _caption(payload["task"]),
-                {
-                    LEROBOT_COMPOSE_KEY: {
-                        "rows": [
-                            [{"camera": COSMOS3_DROID_WRIST_CAMERA}],
-                            [
-                                {"camera": COSMOS3_DROID_LEFT_CAMERA, "scale": 0.5},
-                                {"camera": COSMOS3_DROID_RIGHT_CAMERA, "scale": 0.5},
-                            ],
-                        ]
-                    }
-                },
-            ),
-        ]
-    ]
+    turns: list = [["user", ("text", _caption(payload["task"]))]]
     refs = []
     for ref, meta in views:
         turns.append(["user", ("video", None, meta)])
@@ -254,7 +242,13 @@ def _video_refs(
         if start + frames > available:
             raise ValueError(f"{name} window holds {available} frames, the DROID window needs {start + frames}.")
         window_start_s = cam_start + start / fps
-        refs.append(({"path": path, "start": window_start_s, "end": window_start_s + span}, {CAMERA_KEY: name}))
+        row, col, scale = _DROID_PLACEMENT[name]
+        refs.append(
+            (
+                {"path": path, "start": window_start_s, "end": window_start_s + span},
+                {CAMERA_KEY: name, STITCH_ROW_KEY: row, STITCH_COL_KEY: col, STITCH_SCALE_KEY: scale},
+            )
+        )
     return refs
 
 
