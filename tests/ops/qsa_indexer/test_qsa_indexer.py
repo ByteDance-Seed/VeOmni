@@ -154,6 +154,14 @@ def test_ascendc_rejects_non_npu_tensors():
         npu_ascendc.wrapper(q, pooled_keys, compress_ratio=4, block_topk=2)
 
 
+def test_ascendc_rejects_block_topk_above_2048():
+    """Budgets above the contiguous CANN range reject up front, not per segment."""
+    q, pooled_keys = _ascendc_inputs(batch=1, seq_len=8, blocks=2)
+
+    with pytest.raises(ValueError, match="up to 2048"):
+        npu_ascendc.wrapper(q, pooled_keys, compress_ratio=4, block_topk=3072)
+
+
 # --- npu_ascendc row: Ascend parity against the eager reference.
 
 

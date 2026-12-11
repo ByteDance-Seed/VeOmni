@@ -35,7 +35,10 @@ def _ops():
 _CACHE_MAXSIZE = 128
 
 # LightningIndexerV2 accepts topk in [1, 2048] and, above that, only the
-# 1024-multiples up to 8192 (Atlas A2/A3); other widths are rejected host-side.
+# 1024-multiples up to 8192 (Atlas A2/A3). The row restricts block_topk to
+# the contiguous range up front: per-segment widths above 2048 fall in the
+# gap between the two, so larger budgets reject at the wrapper entry and
+# point at eager instead of failing on the first unlucky segment.
 _TOPK_CONTIGUOUS_MAX = 2048
 _TOPK_LARGE = (3072, 4096, 5120, 6144, 7168, 8192)
 
@@ -226,6 +229,12 @@ def wrapper(
     if bool(getattr(parallel_state, "ulysses_enabled", False)) or bool(getattr(parallel_state, "cp_enabled", False)):
         raise RuntimeError(
             "qsa_indexer 'npu_ascendc' does not support sequence parallelism; use qsa_indexer_implementation='eager'"
+        )
+    if block_topk > _TOPK_CONTIGUOUS_MAX:
+        raise ValueError(
+            "Qwen4-Exp compact QSA CANN indexer serves block_topk up to "
+            f"{_TOPK_CONTIGUOUS_MAX}; per-segment widths above it fall outside the CANN "
+            "topk set. Use qsa_indexer_implementation='eager' for larger budgets."
         )
     batch_size, local_seq_len = q.shape[0], q.shape[1]
 
