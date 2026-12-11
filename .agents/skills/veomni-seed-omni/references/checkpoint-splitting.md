@@ -145,17 +145,26 @@ Validate layouts with a round trip: load the upstream root, export via
      divisibility across ranks:
      - Implement the converter's padding and row-crop hooks
        (`is_dim0_zero_pad()`, `checkpoint_row_counts()`,
-       `crop_hf_export_tensor()`) so streaming load and DCP
-       (`veomni/checkpoint/row_crop.py`) stay consistent.
-     - Register `export_state` on `OmniHFModuleLayout` to crop padded slices
-       back to logical checkpoint shapes (narrowing `DTensor` shards locally
-       without a full-table all-gather).
+       `crop_hf_export_tensor()`) so streaming load and DCP training checkpoints
+       (`veomni/checkpoint/row_crop.py` `RowCropSavePlanner`) stay consistent.
+     - For source-layout HF export (`save_hf_source_checkpoint`), note that the
+       exporter calls `dcp.save` with the default planner, which derives chunk
+       offsets and sizes from each `DTensor`'s global shape and placements
+       rather than from locally narrowed shard tensors. Do **not** locally
+       narrow a padded `Shard(0)` `DTensor` in `export_state` — its shard sizes
+       will disagree with the planner's offsets when `logical_rows` is not
+       evenly divisible across ranks. Either emit tensors whose global
+       shape/placements match the logical layout `dcp.save` derives, or
+       explicitly refuse source-layout export in `export_state` when a huge
+       frozen table should instead be carried directly from the source
+       checkpoint.
      - In `validate_module_state`, check logical-vs-padded dim bounds plus
        trailing shape equality.
-     - In round-trip tests, choose dimensions where `padded_rows > logical_rows`
-       so padding and cropping actually execute, and construct unpadded source
-       fixtures **independently** of the export helper under test (never
-       tautologically).
+     - In round-trip tests, choose uneven logical dimensions where
+       `padded_rows > logical_rows` so padding and cropping actually execute,
+       construct unpadded source fixtures **independently** of the export helper
+       under test (never tautologically), and verify the saved row values and
+       order (not just tensor shape).
 
 6. **Safetensors vs `.bin` & upstream config aliases.**
    - `safe_open` cannot read PyTorch pickle `.bin` files. Either load `.bin`

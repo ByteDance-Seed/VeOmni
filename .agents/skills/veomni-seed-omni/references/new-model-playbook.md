@@ -42,7 +42,8 @@ Check:
 - Do **not** create a family-level `carrier.py` or stash batch/step-level state
   onto `conversation_list[0][0].meta`: pass cross-module auxiliary activations
   via explicit `batch` keys (`post_forward` → `pre_forward`, cleared to `None`
-  after consumption) and FSM step state via explicit `ctx` kwargs/return dicts.
+  after the last consumer) and FSM step state via explicit `ctx` kwargs/return
+  dicts.
 - Every compute module's `generate()` (and custom FSM endpoints) delegates
   through `self.forward(...)` (or `self.encode()`/`self.decode()` on
   `TextEncoder`) — never bypasses `self.forward(...)` to call inner submodules
@@ -144,12 +145,16 @@ Run a short training + DCP resume smoke test, then verify:
 Bring up one scenario end to end before adding others.
 
 Check:
-- Every compute module's `generate()` delegates through `self.forward(...)`
-  (pinned by a spy test); cross-module tensors move to `(self.device, self.dtype)`.
+- Every compute module's `generate()` delegates through `self.forward(...)` (or
+  `self.encode()`/`self.decode()` on `TextEncoder`), verified with a spy test
+  plus wrapped dispatch via `call_graph_endpoint` / `wrapped.__call__`;
+  cross-module floating-point activations move to `(self.device, self.dtype)`,
+  while integer and boolean tensors move to `self.device` only.
 - Generation prompts align token-for-token with training prefixes (including any
   forced modality-start tokens).
-- Every token-emitting endpoint honors `generation_kwargs["max_new_tokens"]`
-  and checks stop tokens and remaining budget per emitted token.
+- Every **text-emitting** endpoint honors `generation_kwargs["max_new_tokens"]`
+  and checks stop tokens and remaining budget per emitted token (non-text
+  decoders enforce their own modality-specific budget).
 - Every non-terminal FSM state ends with a `default` transition; test real
   `GenerationGraph` execution directly against the shipped `infer/graph_infer*.yaml` files.
 - Generation paths that do not shard prompts refuse `sp_size > 1` explicitly.

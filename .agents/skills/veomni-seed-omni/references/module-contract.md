@@ -43,13 +43,14 @@ modules/<family>/<submodule>/
   accept `**kwargs` (test with a collated multisource batch).
 - **Inter-module state handoff (explicit `batch` / `ctx`, never `carrier.py` or `conversation_list[0][0].meta`)**:
   - `ConversationItem.value` / `meta` carries **per-item modality payloads and immutable CPU item metadata** (`_OMNI_TOKEN_LEN`, `labels`, per-item CPU geometry or raw IDs).
-  - **Training auxiliary activations and handoff state** flow through SeedOmni's native `batch` dict: producer `post_forward` returns `{"conversation_list": conv, "<key>": value}` (`TrainingGraph` runs `batch.update(outputs)`), consumer `pre_forward` declares explicit keyword parameters (`<key>=None, **kwargs`), and consumer `post_forward` clears consumed keys to `None` so activations are freed immediately.
+  - **Training auxiliary activations and handoff state** flow through SeedOmni's native `batch` dict: producer `post_forward` returns `{"conversation_list": conv, "<key>": value}` (`TrainingGraph` runs `batch.update(outputs)`), consumer `pre_forward` declares explicit keyword parameters (`<key>=None, **kwargs`), and the **last** consumer's `post_forward` clears the key to `None` so activations are freed immediately (for fan-out graphs with multiple sibling consumers of one producer, clear only after the last declared consumer or assign distinct keys per consumer).
   - **Inference FSM step state** flows through the FSM `ctx` dict via explicit keyword arguments and return dict keys on `generate*` endpoints (`OmniModel._run_generation_node` runs `ctx.update(out)`).
   - **Never** stash batch-level tensors or FSM step state onto `conversation_list[0][0].meta` or introduce a `carrier.py` anchor helper.
 - **`generate()` MUST delegate through `self.forward(...)`**:
-  - Every compute module's `generate()` (and custom FSM endpoints) must call `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`) rather than invoking inner submodules directly. Bypassing `self.forward(...)` skips FSDP2/DDP hooks and lets training and inference silently diverge. Pin this with a spy test.
-  - Every token-emitting FSM endpoint must enforce both stop tokens and `generation_kwargs.get("max_new_tokens")` per emitted token (truncating multi-token steps to the remaining budget) before emitting `FSM_SIGNAL_KEY`.
-- **Cross-device safety**: in `pre_forward`, `forward`, and `generate`, move incoming cross-module tensors to `(self.device, self.dtype)` rather than assuming the upstream module ran on the same device.
+  - `call_graph_endpoint` enters non-`forward` endpoints via `wrapped.__call__` (running root FSDP/DDP hooks) and temporarily restores `raw.forward` so the endpoint can call `self.forward(...)` without recursing into `self(...)`.
+  - Every compute module's `generate()` (and custom FSM endpoints) must delegate through `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`) rather than bypassing it to call inner submodules or raw sharded weights directly — bypassing skips nested wrap-unit hooks and lets training and inference silently diverge. Verify both delegation (via a spy test) and wrapped dispatch (running the endpoint through `call_graph_endpoint` / `wrapped.__call__`).
+  - Every **text-emitting** FSM endpoint must enforce both stop tokens and `generation_kwargs.get("max_new_tokens")` per emitted token (truncating multi-token steps to the remaining budget) before emitting `FSM_SIGNAL_KEY`; non-text decoders enforce their own modality-specific step/frame budget instead.
+- **Cross-device safety**: in `pre_forward`, `forward`, and `generate`, move incoming cross-module **floating-point** activations to `(self.device, self.dtype)`, and move **integer and boolean** tensors (indices, lengths, masks) to `self.device` only — never cast integer or boolean tensors to `self.dtype`.
 - **Zero implicit host-device syncs**:
   - Keep control-flow and shape metadata (sequence lengths, geometric grids, supervised target counts) on CPU **before** calling `.to(device, non_blocking=True)`.
   - Never read device tensors back to Python (`.tolist()`, `.item()`, or GPU scalar conditions) inside `pre_forward`, `forward`, loss helpers, or `generate` metadata preparation.
@@ -72,9 +73,14 @@ modules/<family>/<submodule>/
   - `OmniModuleRuntime` calls `freeze_model()` **before** `_build_parallelized_model()`,
     where `mixed_precision.enable=True` runs `model.float()`. If a frozen module
     supports a custom parameter storage dtype, enforce it across/after
-    parallelization (via `build_parallelize_model(weights_path=..., args=...)`
-    and `torch.utils.swap_tensors` on `DTensor` shards, never mutating
-    `DTensor.data`).
+    parallelization: under per-module wrapping (`fsdp_scope='module'`), override
+    `build_parallelize_model(weights_path=..., args=...)` using
+    `torch.utils.swap_tensors` on `DTensor` shards (never mutating
+    `DTensor.data`). Note that composed wrapping (`fsdp_scope='model'`) bypasses
+    per-module `build_parallelize_model` and wraps in `OmniModelRuntime`, so
+    modules needing custom frozen storage dtypes must either restore them
+    post-wrap or require per-module wrapping (or remain unwrapped when fully
+    frozen).
 - **Custom ops & kernels**:
   - Register missing or custom kernels through `/veomni-new-op` (`VeomniOp`)
     and dispatch strictly from `self.config.ops_config`. Never inline ad-hoc

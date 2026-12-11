@@ -121,10 +121,14 @@ backbone:
 - **Mixed-precision `model.float()` vs frozen storage dtypes**:
   `OmniModuleRuntime` invokes `freeze_model()` before
   `_build_parallelized_model()`, where `mixed_precision.enable=True` casts the
-  module via `model.float()`. Modules supporting a custom frozen parameter
-  storage dtype must enforce it across/after parallelization (via
+  module via `model.float()`. Under per-module wrapping (`fsdp_scope='module'`),
+  modules supporting a custom frozen parameter storage dtype can enforce it via
   `build_parallelize_model(weights_path=..., args=...)` and
-  `torch.utils.swap_tensors` for `DTensor` shards, never `param.data = ...`).
+  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`).
+  Under composed wrapping (`fsdp_scope='model'`), `OmniModuleRuntime` skips the
+  child module's `build_parallelize_model` and defers wrapping to
+  `OmniModelRuntime`, so enforce the frozen dtype post-wrap or require
+  per-module wrapping (or keep fully frozen modules unwrapped).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
