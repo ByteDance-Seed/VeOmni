@@ -324,6 +324,12 @@ _MODEL_CASES = (
         ),
         isolation_op_path="model.layers.0.self_attn.veomni_attn",
         config_factory=_tiny_gemma4_text_config,
+        # `gemma4/__init__.py` registers a VeOmni config for this model_type
+        # (MODEL_CONFIG_REGISTRY.register("gemma4_text")), exactly like gemma3_text.
+        # Leaving this at the default False makes the registry gate assert that the
+        # key is absent, which it is not -- the case was simply never flipped when
+        # the config landed.
+        has_registered_config=True,
         architectures=("Gemma4ForCausalLM", "Gemma4TextModel"),
     ),
     _ModelCase(
