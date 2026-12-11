@@ -122,6 +122,13 @@ seed_omni/models/bagel.md
 seed_omni/models/deepseek_v41_flash.md
 ```
 
+```{toctree}
+:maxdepth: 1
+:caption: Design Notes
+
+design/qwen4_frozen_prefix.md
+```
+
 ---
 
 ## Citation
