@@ -34,7 +34,7 @@ Use this file as a routing entrypoint and load only the references needed for th
 - **Single compute path**: every compute module's `generate()` (and custom FSM endpoints) must delegate through `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`), never bypassing it to call inner submodules directly.
 - **Zero implicit host-device syncs**: compute sequence lengths, geometric metadata, and supervision counts on CPU before `.to(device, non_blocking=True)`; never read device tensors back to Python in hooks or loss branching.
 - Training graphs are flat edge lists (`module[.method]`, virtual sink `to: end`), executed in topological order.
-- Generation graphs are FSMs (`initial` + `states`; `done` is framework-injected; every non-terminal state ends with a `default` transition). **Each endpoint runs at most once per state body** — express a second pass as a separate state.
+- Generation graphs are FSMs (`initial` + `states`; `done` is framework-injected; when a state declares a `default` transition it must be last, while signal-only wait states may omit `default`). **Each endpoint runs at most once per state body** — express a second pass as a separate state.
 - Store tokenizers, processors, and extractors inside the owning module's subfolder via `attach_module_assets`.
 
 ## Templates & Sibling Skills

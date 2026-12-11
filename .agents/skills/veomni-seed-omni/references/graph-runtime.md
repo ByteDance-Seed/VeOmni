@@ -49,9 +49,10 @@ Flat edge list at the top level:
 FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- Transitions match `module_signal` strings emitted by modules, and **every
-  non-terminal state must end with a `{ condition: { type: default }, next_state: ... }`
-  transition** (including self-looping decode states).
+- Transitions match `module_signal` strings emitted by modules. Signal-only
+  wait states may omit a `default` transition; whenever a state includes a
+  `{ condition: { type: default }, next_state: ... }` transition, it **must be
+  last** in `transitions` (`generation_graph.py`).
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same

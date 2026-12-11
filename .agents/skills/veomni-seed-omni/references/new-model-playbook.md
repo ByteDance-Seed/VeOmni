@@ -145,17 +145,22 @@ Run a short training + DCP resume smoke test, then verify:
 Bring up one scenario end to end before adding others.
 
 Check:
-- Every compute module's `generate()` delegates through `self.forward(...)` (or
-  `self.encode()`/`self.decode()` on `TextEncoder`), verified with a spy test
-  plus wrapped dispatch via `call_graph_endpoint` / `wrapped.__call__`;
-  cross-module floating-point activations move to `(self.device, self.dtype)`,
-  while integer and boolean tensors move to `self.device` only.
+- Every compute module's implemented generation/FSM endpoints delegate through
+  `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`),
+  verified with a spy test on each implemented endpoint plus wrapped dispatch
+  via `call_graph_endpoint` / `wrapped.__call__`; cross-module floating-point
+  activations move to `(self.device, self.dtype)`, while integer and boolean
+  tensors move to `self.device` only.
 - Generation prompts align token-for-token with training prefixes (including any
   forced modality-start tokens).
 - Every **text-emitting** endpoint honors `generation_kwargs["max_new_tokens"]`
-  and checks stop tokens and remaining budget per emitted token (non-text
-  decoders enforce their own modality-specific budget).
-- Every non-terminal FSM state ends with a `default` transition; test real
+  and checks stop tokens and remaining budget per emitted token. The FSM also
+  counts every graph pass across all states against `max_new_tokens`
+  (`modeling_omni.py`), so states running after text completes consume the same
+  budget and a non-text decoder's modality-specific budget does not exempt it
+  from that pass cap.
+- Signal-only wait states may omit `default`; whenever an FSM state declares a
+  `default` transition, it must be last (`generation_graph.py`). Test real
   `GenerationGraph` execution directly against the shipped `infer/graph_infer*.yaml` files.
 - Generation paths that do not shard prompts refuse `sp_size > 1` explicitly.
 - Codecs whose decode bypasses FSDP2 unshard hooks (e.g. direct codebook lookup)

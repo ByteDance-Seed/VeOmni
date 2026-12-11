@@ -147,6 +147,11 @@ Validate layouts with a round trip: load the upstream root, export via
        (`is_dim0_zero_pad()`, `checkpoint_row_counts()`,
        `crop_hf_export_tensor()`) so streaming load and DCP training checkpoints
        (`veomni/checkpoint/row_crop.py` `RowCropSavePlanner`) stay consistent.
+       Note that during direct-HF loading, `HFSourceKeyConverter` currently
+       wraps the module's inner converter without forwarding
+       `checkpoint_row_counts()`, so verify DCP row-cropping on the actual
+       loading path (forwarding `checkpoint_row_counts()` if direct-HF DCP
+       row-cropped saves are needed).
      - For source-layout HF export (`save_hf_source_checkpoint`), note that the
        exporter calls `dcp.save` with the default planner, which derives chunk
        offsets and sizes from each `DTensor`'s global shape and placements

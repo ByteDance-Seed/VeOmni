@@ -112,9 +112,11 @@ backbone:
     `ps.sp_size > 1 and ps.skip_sp_gather_between_modules`, not on whether
     inputs arrived sliced.
   - When a module hands off auxiliary activations to a downstream module under
-    SP, pass the padded SP window alongside host-side sequence lengths so
-    boundary shifts/masks match single-rank execution without reading device
-    metadata back to host.
+    SP, pass the padded SP window alongside host-side sequence lengths without
+    reading device metadata back to host; if the downstream consumer needs
+    neighboring positions across rank boundaries (e.g. shifted states), perform
+    a halo exchange, gather, or shift before sharding (or explicitly refuse SP)
+    rather than relying on local padding alone.
 - **Keep every collective owner participating on empty shards**: any module
   running distributed collectives over sharded weights must execute them
   symmetrically on every rank even when a rank's local token slice is empty.
@@ -124,11 +126,12 @@ backbone:
   module via `model.float()`. Under per-module wrapping (`fsdp_scope='module'`),
   modules supporting a custom frozen parameter storage dtype can enforce it via
   `build_parallelize_model(weights_path=..., args=...)` and
-  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`).
-  Under composed wrapping (`fsdp_scope='model'`), `OmniModuleRuntime` skips the
-  child module's `build_parallelize_model` and defers wrapping to
-  `OmniModelRuntime`, so enforce the frozen dtype post-wrap or require
-  per-module wrapping (or keep fully frozen modules unwrapped).
+  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`),
+  and fully frozen online modules stay unwrapped. Under composed wrapping
+  (`fsdp_scope='model'`), `OmniModuleRuntime` skips the child module's
+  `build_parallelize_model`, wraps all online children (including fully frozen
+  ones), and rejects eager children — so restore the frozen dtype post-wrap or
+  use per-module wrapping (`fsdp_scope='module'`).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
