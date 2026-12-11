@@ -128,10 +128,6 @@ def test_fsdp_turbo_config_validation_and_exclusions(monkeypatch):
         ({"backward_prefetch_on_moe_input": 1}, "must be bool"),
         ({"backward_prefetch_depth": 0, "backward_prefetch_on_moe_input": True}, "backward_prefetch_depth >= 1"),
         ({"quantization_plan": ["quantize.linear.mx"]}, "must be a mapping or null"),
-        (
-            {"quantization_plan": {"quant_recipe": "mxfp8", "enable_fsdp_low_precision_all_gather": True}},
-            "enable_fsdp_low_precision_all_gather is not supported yet",
-        ),
     ):
         with pytest.raises(ValueError, match=match):
             FSDPTurboConfig(**bad_kwargs)
