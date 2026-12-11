@@ -18,6 +18,7 @@ from .mot_rope import (
     build_segmented_text_position_ids,
     build_text_position_ids,
     latent_temporal_positions,
+    policy_action_alignment,
 )
 from .packed_layout import PackedLayout, build_packed_layout
 from .timestep_embedder import TimestepEmbedder, add_time_conditioning
@@ -42,6 +43,7 @@ __all__ = [
     "flow_matching_loss",
     "interpolate",
     "latent_temporal_positions",
+    "policy_action_alignment",
     "patch_row_count",
     "patchify_latent",
     "unpatchify_latent",

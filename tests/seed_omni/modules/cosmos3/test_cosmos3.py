@@ -41,7 +41,7 @@ from veomni.models.seed_omni.modules.cosmos3.core import (
 from veomni.models.seed_omni.modules.cosmos3.core.timestep_embedder import TimestepEmbedder
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import COSMOS3_HF_LAYOUT
-from veomni.models.seed_omni.modules.cosmos3.item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_KEY
+from veomni.models.seed_omni.modules.cosmos3.item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_KEY, LATENT_SHAPE_KEY
 from veomni.models.seed_omni.modules.cosmos3.mot.configuration import Cosmos3MotConfig
 from veomni.models.seed_omni.modules.cosmos3.mot.modeling import LAST_LAYER_REASONER_ONLY_KEYS, TRAINABLE_NAME_KEYS
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.chat_template import Cosmos3ChatTemplate
@@ -620,6 +620,23 @@ def test_prefix_frame_indices_match_the_dit_port(total, video_fps, indices, pad)
     )
 
 
+def test_an_action_window_at_the_sample_rate_keeps_every_frame():
+    """A 33-frame or 17-frame window stays whole when the container rate is one ulp above 15.
+
+    Dividing by that rate used to land just under the frame count, and the 4k+1 floor
+    then dropped 33 frames to 29. A window at a different rate is still resampled.
+    """
+    container_fps = 15.000000000000002
+    for total in (33, 17):
+        indices, pad = prefix_frame_indices(
+            total, container_fps, fps=15.0, min_frames=5, max_frames=117, factor=4, remainder=1
+        )
+        assert indices == list(range(total))
+        assert pad == 0
+    resampled, pad = prefix_frame_indices(33, 30.0, fps=15.0, min_frames=5, max_frames=117, factor=4, remainder=1)
+    assert len(resampled) + pad == 13
+
+
 def test_prefix_frame_count_is_calculate_frame_indices():
     try:
         from veomni.data.multimodal import video_utils
@@ -834,6 +851,50 @@ def test_policy_sample_keeps_the_pad_clean_and_frame_zero_clean():
     assert torch.count_nonzero(noisy[0]) > 0
 
 
+def test_wam_with_an_initial_state_keeps_that_row_clean():
+    modules = _modules()
+    connector = modules["cosmos3_flow_connector"]
+    latent = torch.randn(LATENT_CHANNELS, 9, 4, 4)
+    action = torch.randn(33, connector.config.action_dim)
+    action[:, 8:] = 0
+    _, _, video_masks, action_noisy, _, action_masks, _ = connector.sample_policy(
+        [latent], [action], [8], [WAM_ACTION_MODE]
+    )
+    assert float(video_masks[0][0]) == 1.0
+    assert torch.count_nonzero(video_masks[0][1:]) == 0
+    assert float(action_masks[0][0]) == 1.0
+    assert torch.count_nonzero(action_masks[0][1:]) == 0
+    expected = action.clone()
+    expected[:, 8:] = 0
+    torch.testing.assert_close(action_noisy[0][:1], expected[:1])
+    assert torch.count_nonzero(action_noisy[0][1:, :8] - expected[1:, :8]) > 0
+    conversation = [
+        [
+            ConversationItem(type="text", value=torch.randn(4, 64), role="user"),
+            ConversationItem(
+                type="video",
+                value=torch.randn(9 * 2 * 2, 64),
+                role="user",
+                meta={LATENT_KEY: True, FPS_KEY: 15.0, LATENT_SHAPE_KEY: tuple(latent.shape)},
+            ),
+            ConversationItem(
+                type="action",
+                value=action,
+                role="user",
+                meta={
+                    DOMAIN_ID_KEY: 8,
+                    RAW_ACTION_DIM_KEY: 8,
+                    ACTION_FPS_KEY: 15.0,
+                    ACTION_MODE_KEY: WAM_ACTION_MODE,
+                },
+            ),
+        ]
+    ]
+    packed = modules["cosmos3_mot"].forward_pre(conversation_list=conversation)
+    assert packed["action_start_frame_offset"] == [0]
+    assert packed["action_lengths"] == [33]
+
+
 def test_forward_dynamics_sample_keeps_frame_zero_and_the_action_clean():
     connector = _modules()["cosmos3_flow_connector"]
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
@@ -919,7 +980,7 @@ def test_policy_losses_are_finite_and_the_action_projection_learns():
     assert int(clip.value.shape[0]) == 5 * 2 * 2
     packed = mot.forward_pre(conversation_list=conversation)
     assert packed["action_lengths"] == [16]
-    assert packed["action_start_frame_offset"] == 1
+    assert packed["action_start_frame_offset"] == [1]
     assert int(packed["hidden_gen"].shape[0]) == 5 * 2 * 2 + 16
     mot.forward_post(**mot(**packed))
     assert conversation[0][1].meta[GEN_LENGTH_KEY] == 5 * 2 * 2
@@ -1312,7 +1373,7 @@ def test_action_recipes_share_one_graph():
     libero = yaml.safe_load((root / "modules_libero_lerobot_v3.yaml").read_text())
     droid = yaml.safe_load((root / "modules_droid.yaml").read_text())
     assert libero["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
-    assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
+    assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert libero["cosmos3_flow_connector"]["model_config"]["resolution"] == "256"
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
     assert libero["cosmos3_vae"]["model_config"]["sample_fps"] == 20

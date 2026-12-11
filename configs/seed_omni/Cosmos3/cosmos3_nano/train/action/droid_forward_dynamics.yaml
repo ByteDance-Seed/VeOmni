@@ -1,7 +1,7 @@
 # Cosmos3-Nano DROID forward-dynamics SFT. mode is forward_dynamics.
-# The 16-step window matches the official forward-dynamics chunk. DROID_mini mixes
-# success/ and failure/, which is the split this recipe trains on. Relative mp4
-# paths join data.train_path.
+# 16-step end-effector delta, 17 video frames, success/ and failure/.
+# Every stride-1 start in the episode is a sample. DROID_mini is still a subset.
+# Relative mp4 paths join data.train_path.
 #
 #   bash train.sh tasks/omni/train_omni.py \
 #     configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
@@ -67,9 +67,9 @@ data:
     num_workers: 1
     drop_last: true
   mm_configs:
-    # The preprocessor already cut a 17-frame window. fps null keeps every one of
-    # those frames. A set fps would subsample them and the 16 action steps would
-    # no longer line up.
+    # The preprocessor already cut the 17-frame window. fps null keeps every
+    # frame. A set fps would subsample them and the 16 action steps would no
+    # longer line up.
     fps: null
     mode: forward_dynamics
     action_mode_seed: 42

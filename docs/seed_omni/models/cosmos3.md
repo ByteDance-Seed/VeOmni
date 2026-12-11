@@ -25,11 +25,11 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/offline_embedding_t2v.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/t2v/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
 | `train/action/libero_lerobot_v3_wam.yaml` | LIBERO LeRobot v3 policy SFT. `mode` is `wam`. |
-| `train/action/droid_wam.yaml` | DROID policy SFT. `mode` is `wam`. The local shards still mix `success/` and `failure/`. |
+| `train/action/droid_wam.yaml` | DROID policy SFT. `mode` is `wam`. 32 joint steps plus the first-frame joint state, `success/` only. |
 | `train/action/droid_forward_dynamics.yaml` | DROID forward-dynamics SFT. `mode` is `forward_dynamics`. |
 | `train/t2v/modules_t2v.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
 | `train/action/modules_libero_lerobot_v3.yaml` | LIBERO action modules. `sample_fps: 20`, `resolution: "256"`. `freeze_action: false`. `loss_scale: 0` drops a wam video term. A forward-dynamics sample still counts later video frames at 10. |
-| `train/action/modules_droid.yaml` | DROID action modules. Same loss rule, with `sample_fps: 15` and `resolution: "480"`. |
+| `train/action/modules_droid.yaml` | DROID action modules. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
 | `train/t2v/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
 | `train/t2v/graph_online_t2v.yaml` | T2V online DAG. |
 | `train/action/graph_online_action.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |
@@ -115,7 +115,7 @@ Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
 `train/action/libero_lerobot_v3_wam.yaml` sets `data.source_name: cosmos3_libero_lerobot_v3` and `data.train_path` to `/mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni`. One episode becomes the task text, one 17-frame clip (third-person on the left, wrist on the right), and a `[16, 64]` action. A relative mp4 path is joined to `data.train_path`. `mm_configs.mode` is `wam`. The local tree includes `libero_90`. The official `libero_10`-only run and the equal mix of four suites are subsets of that tree, and this checkout does not split them into separate configs.
 
-`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`) and the same 17-frame window. `wam` builds the 8-D joint command. `forward_dynamics` builds the 10-D end-effector delta. The shards mix `success/` and `failure/`.
+`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta. Each episode contributes every stride-1 window that fits the chunk.
 
 Where each step of the data pipeline happens:
 
@@ -123,7 +123,7 @@ Where each step of the data pipeline happens:
 |---|---|---|
 | CFG dropout: one prompt in ten becomes empty | dataset preprocessor, a per-sample draw | `mm_configs.cfg_dropout_rate`, `mm_configs.cfg_dropout_seed` |
 | Decode every source frame | SeedOmni video loader | `mm_configs.fps: null`, no `max_frames` |
-| Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.model_config` |
+| Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. A decoded clip already at `sample_fps` and already `4k + 1` is kept whole, so a 33-frame or 17-frame action window stays that length. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.model_config` |
 | Map to `[-1, 1]` and resize to a multiple of 32 (VAE stride 16 x patch 2) | `cosmos3_vae` preprocessor | — |
 | Chat template with the generation prompt, truncate to 2048, append `[eos, <\|vision_start\|>]` | `cosmos3_text_encoder` preprocessor | `max_sequence_length` |
 
@@ -175,7 +175,7 @@ bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/tr
 bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
 ```
 
-The official DROID policy uses `success/` only, a 32-step joint action, and proprioceptive state. `droid_wam.yaml` still reads the mixed `DROID_mini` shards, keeps the shared 16-step window, and does not prepend state. The official forward-dynamics recipe uses both splits and a 16-step chunk. `droid_forward_dynamics.yaml` matches that window and that split mix, on the subset rather than the full release.
+`droid_wam.yaml` follows the DROID policy window: `success/` only, 32 joint steps, the first-frame joint state prepended, and vision `loss_scale` 10. `droid_forward_dynamics.yaml` follows the forward-dynamics window: both splits and a 16-step chunk. Both still train on `DROID_mini` rather than the full release.
 
 There is no inverse-dynamics SFT config, no RoboCasa config, and no `joint` SFT config. `joint` is the mid-training draw that picks one of the three modes per sample. RL is not part of this reproduction.
 

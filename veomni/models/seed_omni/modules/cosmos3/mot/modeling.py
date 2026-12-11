@@ -33,6 +33,7 @@ from ..core import (
     build_packed_layout,
     build_segmented_latent_position_ids,
     build_segmented_text_position_ids,
+    policy_action_alignment,
 )
 from ..item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_SHAPE_KEY
 from .configuration import Cosmos3MotConfig
@@ -40,8 +41,18 @@ from .configuration import Cosmos3MotConfig
 
 logger = logging.get_logger(__name__)
 
-# Policy with no action history: action 0 lines up with source frame 1.
+# Policy with no action history and no initial state: action 0 lines up with source frame 1.
 POLICY_ACTION_START_FRAME_OFFSET = 1
+
+
+def _action_start_offsets(offset: int | Sequence[int], count: int) -> list[int]:
+    """One frame offset per packed sample. A single int applies to every sample."""
+    if isinstance(offset, int):
+        return [offset] * count
+    values = [int(item) for item in offset]
+    if len(values) != count:
+        raise ValueError(f"action_start_frame_offset has {len(values)} samples, the video pack has {count}.")
+    return values
 
 
 # Substring whitelist of the parameters trained when the reasoner tower is frozen:
@@ -86,7 +97,7 @@ class TrainingMixin(TrainingModuleMixin):
             )
         patch = (1, self.config.latent_patch_size, self.config.latent_patch_size)
         hidden_und, hidden_gen, und_lengths, latent_grids, fps = [], [], [], [], []
-        action_lengths, action_fps = [], []
+        action_lengths, action_fps, action_offsets = [], [], []
         self._gen_items = []
         saw_action = False
         for index, sample in enumerate(conversation_list or []):
@@ -113,12 +124,20 @@ class TrainingMixin(TrainingModuleMixin):
                 hidden_gen.append(action.value)
                 action.meta[GEN_LENGTH_KEY] = int(action.value.shape[0])
                 self._gen_items.append(action)
-                action_lengths.append(int(action.value.shape[0]))
+                action_length = int(action.value.shape[0])
+                action_lengths.append(action_length)
                 action_fps.append(float(action.meta[ACTION_FPS_KEY]))
+                _, offset = policy_action_alignment(
+                    latent_grids[-1][0],
+                    action_length,
+                    temporal_compression_factor=self.config.temporal_compression_factor,
+                )
+                action_offsets.append(offset)
                 saw_action = True
             else:
                 action_lengths.append(0)
                 action_fps.append(None)
+                action_offsets.append(POLICY_ACTION_START_FRAME_OFFSET)
         self._conversation_carrier = conversation_list
         packed = {
             "hidden_und": torch.cat(hidden_und, dim=0),
@@ -132,7 +151,7 @@ class TrainingMixin(TrainingModuleMixin):
         if saw_action:
             packed["action_lengths"] = action_lengths
             packed["action_fps"] = action_fps
-            packed["action_start_frame_offset"] = POLICY_ACTION_START_FRAME_OFFSET
+            packed["action_start_frame_offset"] = action_offsets
         return packed
 
     @post_forward("forward")
@@ -208,7 +227,7 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         fps: Optional[Sequence[Optional[float]]] = None,
         action_lengths: Optional[Sequence[int]] = None,
         action_fps: Optional[Sequence[Optional[float]]] = None,
-        action_start_frame_offset: int = POLICY_ACTION_START_FRAME_OFFSET,
+        action_start_frame_offset: int | Sequence[int] = POLICY_ACTION_START_FRAME_OFFSET,
         **kwargs: Any,
     ) -> Dict[str, torch.Tensor]:
         """Packed ``(sum L_und, H)`` prompt embeddings + ``(sum L_gen, H)`` latent rows in.
@@ -282,7 +301,7 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         action_lengths: Sequence[int],
         action_fps: Optional[Sequence[Optional[float]]],
         temporal_offsets: Sequence[float],
-        start_frame_offset: int,
+        start_frame_offset: int | Sequence[int],
         device,
     ) -> tuple[torch.Tensor, list[int]]:
         """Append action ids after each sample's video ids. A 0 length leaves that sample unchanged."""
@@ -292,10 +311,13 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         rates: Sequence[Optional[float]] = list(action_fps) if action_fps is not None else [None] * len(lengths)
         if len(rates) != len(lengths):
             raise ValueError(f"action_fps has {len(rates)} samples, action_lengths has {len(lengths)}.")
+        offsets = _action_start_offsets(start_frame_offset, len(lengths))
         parts = []
         cursor = 0
         gen_lengths = []
-        for video_length, action_length, offset, rate in zip(video_lengths, lengths, temporal_offsets, rates):
+        for video_length, action_length, offset, rate, frame_offset in zip(
+            video_lengths, lengths, temporal_offsets, rates, offsets
+        ):
             if action_length < 0:
                 raise ValueError(f"action length must be >= 0, got {action_length}.")
             video_part = video_ids[:, cursor : cursor + video_length]
@@ -309,7 +331,7 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
                     fps=action_rate,
                     base_fps=self.config.base_fps,
                     base_temporal_compression_factor=self.config.temporal_compression_factor,
-                    start_frame_offset=int(start_frame_offset),
+                    start_frame_offset=frame_offset,
                     temporal_offset=offset,
                     device=device,
                 )

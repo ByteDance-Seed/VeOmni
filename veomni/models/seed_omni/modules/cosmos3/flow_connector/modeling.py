@@ -41,6 +41,7 @@ from ..core import (
     interpolate,
     patch_row_count,
     patchify_latent,
+    policy_action_alignment,
     unpatchify_latent,
 )
 from ..item_meta import LATENT_KEY, LATENT_SHAPE_KEY
@@ -80,7 +81,8 @@ def _condition_masks(
 
     ``wam`` and ``forward_dynamics`` keep latent frame 0. ``inverse_dynamics``
     keeps every latent frame. ``wam`` and ``inverse_dynamics`` keep the action
-    history. ``forward_dynamics`` keeps every action step.
+    history, and one more row when the action count includes the initial state.
+    ``forward_dynamics`` keeps every action step.
     """
     if mode not in (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE, INVERSE_DYNAMICS_ACTION_MODE):
         raise ValueError(f"no condition mask for action_mode {mode!r}.")
@@ -92,8 +94,11 @@ def _condition_masks(
     action = torch.zeros((steps, 1), device=device, dtype=torch.float32)
     if mode == FORWARD_DYNAMICS_ACTION_MODE:
         action.fill_(1.0)
-    elif history:
-        action[:history] = 1.0
+    else:
+        has_initial_state, _ = policy_action_alignment(frames, steps, num_history_actions=history)
+        clean = history + (1 if has_initial_state else 0)
+        if clean:
+            action[:clean] = 1.0
     return video, action
 
 
@@ -507,8 +512,9 @@ class Cosmos3FlowConnector(
 
         ``wam`` uses ``config.loss_scale``, so a recipe can drop that video term.
         ``forward_dynamics`` keeps the video term when that scale is 0, at the
-        connector default of 10. ``inverse_dynamics`` covers every latent frame,
-        so its video term is 0 at either scale. The action term stays at scale 1
+        connector default of 10; a non-zero scale is used as written.
+        ``inverse_dynamics`` covers every latent frame, so its video term is 0
+        at either scale. The action term stays at scale 1
         and drops the padded tail (``raw_action_dim:``), which the noise left at 0.
         ``_loss`` is the sum of the two means.
         """
@@ -562,8 +568,8 @@ class Cosmos3FlowConnector(
     def _policy_video_loss_scale(self, mode: str) -> float:
         """Video multiplier for one sample.
 
-        The action recipe sets ``loss_scale`` to 0, so a ``wam`` sample drops its
-        video term. A ``forward_dynamics`` sample still counts the later video
+        A ``wam`` sample uses ``loss_scale`` as written, so 0 drops its video term.
+        A ``forward_dynamics`` sample with scale 0 still counts the later video
         frames, at the connector default of 10. A non-zero recipe scale is kept.
         """
         scale = float(self.config.loss_scale)

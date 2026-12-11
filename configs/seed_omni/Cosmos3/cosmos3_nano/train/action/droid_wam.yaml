@@ -1,7 +1,7 @@
 # Cosmos3-Nano DROID policy SFT. mode is wam.
-# The reader keeps the shared 16-step window. The official policy predicts 32.
-# DROID_mini mixes success/ and failure/. The official policy uses success/ only,
-# and this recipe does not filter the split. Relative mp4 paths join data.train_path.
+# 32 joint steps plus the joint state at the first frame, 33 video frames,
+# success/ only. Every stride-1 start in the episode is a sample.
+# DROID_mini is still a subset. Relative mp4 paths join data.train_path.
 #
 #   bash train.sh tasks/omni/train_omni.py \
 #     configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_wam.yaml
@@ -67,9 +67,9 @@ data:
     num_workers: 1
     drop_last: true
   mm_configs:
-    # The preprocessor already cut a 17-frame window. fps null keeps every one of
-    # those frames. A set fps would subsample them and the 16 action steps would
-    # no longer line up.
+    # The preprocessor already cut the 33-frame window. fps null keeps every
+    # frame. A set fps would subsample them and the action rows would no longer
+    # line up.
     fps: null
     mode: wam
     action_mode_seed: 42

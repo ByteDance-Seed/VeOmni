@@ -78,6 +78,41 @@ def build_latent_position_ids(grid_t: int, grid_h: int, grid_w: int, *, device=N
     )
 
 
+def policy_action_alignment(
+    latent_frames: int,
+    action_steps: int,
+    *,
+    num_history_actions: int = 0,
+    temporal_compression_factor: int = 4,
+) -> tuple[bool, int]:
+    """Whether the action stream starts with a state row, and its frame offset.
+
+    Source frames are ``(latent_frames - 1) * compression + 1``. After the
+    history block, that many action rows is the initial-state layout: the row
+    just after history stays clean and sits on source frame 0. One fewer row
+    is the plain layout, and the first predicted action sits on source frame 1.
+    """
+    frames = int(latent_frames)
+    steps = int(action_steps)
+    history = int(num_history_actions)
+    factor = int(temporal_compression_factor)
+    if frames < 1:
+        raise ValueError(f"latent frames must be positive, got {latent_frames}.")
+    if factor < 1:
+        raise ValueError(f"temporal_compression_factor must be positive, got {temporal_compression_factor}.")
+    if history < 0:
+        raise ValueError(f"num_history_actions must be >= 0, got {num_history_actions}.")
+    if history > steps:
+        raise ValueError(f"num_history_actions {history} exceeds the {steps} action steps.")
+    pixel_frames = (frames - 1) * factor + 1
+    base = steps - history
+    if base < 1:
+        raise ValueError(f"action steps after history must be positive, got {base}.")
+    has_initial_state = pixel_frames > 1 and (base - 1) % (pixel_frames - 1) == 0
+    offset = -history if has_initial_state else 1 - history
+    return has_initial_state, offset
+
+
 def build_action_position_ids(
     num_actions: int,
     *,

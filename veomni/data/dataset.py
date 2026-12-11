@@ -1789,6 +1789,13 @@ def build_mapping_dataset(
     with main_process_first():
         dataset = load_dataset(file_extenstion, data_files=data_files, split=namespace)
 
+    if source_name == "cosmos3_droid":
+        from .seed_omni.preprocess.cosmos3_droid import index_droid_windows
+
+        mode = (kwargs.get("mm_configs") or {}).get("mode")
+        dataset = index_droid_windows(dataset, mode)
+        logger.info_rank0(f"DROID windows: {len(dataset)} from mode {mode!r}")
+
     if transform:
         transform = partial(transform, source_name=source_name)
     return MappingDataset(data=dataset, transform=transform, seed=seed)

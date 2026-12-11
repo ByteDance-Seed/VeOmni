@@ -21,8 +21,9 @@ cosmos3_vae:
     gradient_checkpointing:
       enable: false
   model_config:
-    # The preprocessor already cut a 17-frame, 15 fps window. Sampling at that
-    # rate keeps every frame (17 = 4k+1), so the 16 action steps stay aligned.
+    # The preprocessor cuts the window (33 frames for wam, 17 for forward
+    # dynamics) at 15 fps. A window already at that rate and already 4k+1 is
+    # kept whole, so the action steps stay aligned with those frames.
     sample_fps: 15
     min_frames: 5
     max_frames: 117
@@ -39,9 +40,8 @@ cosmos3_flow_connector:
       enable: false
   model_config:
     freeze_action: false
-    # Drops the wam and inverse-dynamics video terms. A forward_dynamics sample
-    # with this 0 still counts its later video frames at the connector default, 10.
-    loss_scale: 0
+    # Official DROID policy and forward dynamics both scale the vision loss by 10.
+    loss_scale: 10
     num_train_timesteps: 1000
     train_time_video_distribution: waver
     resolution: "480"
