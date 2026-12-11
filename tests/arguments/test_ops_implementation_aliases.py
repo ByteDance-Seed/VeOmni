@@ -37,6 +37,8 @@ def warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     # Cambricon MLU rejects non-MLU values for the same reason; a simulated NPU or GPU host must
     # not inherit a real MLU runtime when these tests run on an MLU machine.
     monkeypatch.setattr(import_utils, "is_torch_mlu_available", lambda: False)
+    # Likewise, the legacy ``fused`` MoE name resolves per host; keep a real Intel GPU out of it.
+    monkeypatch.setattr(device, "IS_XPU_AVAILABLE", False)
     return messages
 
 
@@ -74,6 +76,12 @@ def test_legacy_fused_moe_resolves_per_host(
     monkeypatch.setattr(import_utils, "is_apex_mlu_available", lambda: apex)
     assert OpsImplementationConfig(moe_implementation="fused").moe_implementation == expected
     assert len(warnings) == 1 and expected in warnings[0]
+
+
+def test_legacy_fused_moe_resolves_to_fused_triton_on_xpu(warnings: list[str], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(device, "IS_XPU_AVAILABLE", True)
+    assert OpsImplementationConfig(moe_implementation="fused").moe_implementation == "fused_triton"
+    assert len(warnings) == 1 and "fused_triton" in warnings[0]
 
 
 @pytest.mark.parametrize("on_npu", [False, True], ids=["gpu", "npu"])

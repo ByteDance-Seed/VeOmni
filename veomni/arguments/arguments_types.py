@@ -2015,13 +2015,15 @@ class OpsImplementationConfig:
         def _resolve_fused_moe(name: str) -> str:
             if name != "fused":
                 return name
-            from ..utils.device import IS_NPU_AVAILABLE
+            from ..utils.device import IS_NPU_AVAILABLE, IS_XPU_AVAILABLE
             from ..utils.import_utils import is_apex_mlu_available, is_torch_mlu_available
 
             if IS_NPU_AVAILABLE:
                 resolved = "fused_npu"
             elif is_torch_mlu_available():
                 resolved = "fused_mlu" if is_apex_mlu_available() else "fused_triton"
+            elif IS_XPU_AVAILABLE:
+                resolved = "fused_triton"
             else:
                 resolved = "fused_quack"
             self._warn_deprecated("moe_implementation", "fused", resolved)
