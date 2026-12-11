@@ -38,6 +38,7 @@ IS_XPU_AVAILABLE = hasattr(torch, "xpu") and torch.xpu.is_available()
 
 if IS_NPU_AVAILABLE:
     torch.npu.config.allow_internal_format = False
+    torch.npu.set_compile_mode(jit_compile=False)
 
 MOE_TRITON_DEVICE_TYPES = ("cuda", "mlu")
 # Backends whose torch build registers a ``torch._fused_adamw_`` kernel.
