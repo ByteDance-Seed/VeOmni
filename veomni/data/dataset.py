@@ -591,6 +591,12 @@ class WeightedMultiSourceDataset(IterableDataset):
     - Optional distributed sharding behavior controlled by ``upstream_sharded``.
     - Stopping strategies for how to behave when an upstream source is exhausted.
     - Optional resume-index passthrough for checkpointing buffers by index.
+
+    New snapshots record whether this dataset instance has initialized its
+    sampling RNG and, when known, its epoch. Legacy snapshots cannot guarantee a
+    not-yet-started worker's first sample; provide their epoch before sampling
+    if the epoch will later be changed. The dataset state alone does not
+    identify one of multiple active or restarted iterators.
     """
 
     def __init__(
@@ -664,7 +670,7 @@ class WeightedMultiSourceDataset(IterableDataset):
         self._random_state = np.random.RandomState(seed=self._seed)
         self._iters: List[Any] = []
         self._epoch = 0
-        self._shared_epoch = torch.tensor(0, dtype=torch.int64).share_memory_()
+        self._shared_epoch = torch.tensor(0, dtype=torch.int64, device="cpu").share_memory_()
         self._reset_counts = [0 for _ in range(self._ds_num)]
         self._exhausted = [False for _ in range(self._ds_num)]
         if self._weights.shape[0] != self._ds_num:
@@ -687,6 +693,10 @@ class WeightedMultiSourceDataset(IterableDataset):
         self.output_index_for_resume = output_index_for_resume
 
         self._just_resumed = False
+        self._sampling_initialized = False
+        self._resume_epoch_unknown = False
+        self._pending_epoch = None
+        self._restored_epoch_pending = False
 
     @property
     def output_index_for_resume(self) -> bool:
@@ -751,12 +761,30 @@ class WeightedMultiSourceDataset(IterableDataset):
         Args:
             epoch: Current epoch number.
         """
+        if self._resume_epoch_unknown:
+            if not self._just_resumed:
+                raise ValueError("a legacy multi-source checkpoint needs its epoch before sampling")
+            # The caller supplies the epoch missing from a legacy snapshot.
+            self._resume_epoch_unknown = False
+        elif epoch != self._epoch:
+            self._sampling_initialized = False
+            self._just_resumed = False
+            self._restored_epoch_pending = False
         self._epoch = epoch
-        self._shared_epoch.fill_(epoch)
-        for dataset in self._datasets:
+        if get_worker_info() is None:
+            self._shared_epoch.fill_(epoch)
+        for index, dataset in enumerate(self._datasets):
             set_epoch_fn = getattr(dataset, "set_epoch", None)
             if callable(set_epoch_fn):
-                set_epoch_fn(epoch)
+                source_epoch = epoch + self._reset_counts[index] if self._just_resumed else epoch
+                set_epoch_fn(source_epoch)
+        # StatefulDataLoader may restore the dataset only when its iterator is
+        # constructed, after the trainer has supplied the current epoch.
+        self._pending_epoch = epoch
+
+    def prepare_resume_epoch(self, epoch: int) -> None:
+        """Supply a legacy checkpoint's missing epoch without resetting any source."""
+        self._pending_epoch = epoch
 
     def __iter__(self):
         """Iterate and yield samples from multiple sources.
@@ -766,12 +794,15 @@ class WeightedMultiSourceDataset(IterableDataset):
             If ``output_index_for_resume`` is True, yields
             ``(sample, (source_id, output_index))``.
         """
+        self._pending_epoch = None
         worker_info = get_worker_info()
         worker_id = worker_info.id if worker_info is not None else 0
         if worker_info is not None:
-            self._epoch = int(self._shared_epoch.item())
+            if not self._restored_epoch_pending:
+                self._epoch = int(self._shared_epoch.item())
             for ds in self._datasets:
                 _detach_hf_epoch_for_worker(ds)
+        self._restored_epoch_pending = False
         if not self._just_resumed:
             # Without upstream sharding every rank reads the same full upstream
             # streams and keeps every ``dp_size``-th draw, so all ranks must draw
@@ -792,6 +823,7 @@ class WeightedMultiSourceDataset(IterableDataset):
             self._avg_len_sum = [0.0 for _ in range(self._ds_num)]
             self._avg_len_count = [0 for _ in range(self._ds_num)]
             self._global_sample_idx = 0
+            self._sampling_initialized = True
         else:
             self._just_resumed = False
             for idx, ds in enumerate(self._datasets):
@@ -964,6 +996,8 @@ class WeightedMultiSourceDataset(IterableDataset):
                 "stopping_strategy": self._stopping_strategy,
             },
             "runtime": {
+                **({} if self._resume_epoch_unknown else {"epoch": self._epoch}),
+                "sampling_initialized": self._sampling_initialized,
                 "random_state": self._random_state.get_state(),
                 "avg_len_sum": avg_len_sum_by_id,
                 "avg_len_count": avg_len_count_by_id,
@@ -996,6 +1030,9 @@ class WeightedMultiSourceDataset(IterableDataset):
             raise ValueError("state_dict missing required keys: topology/runtime")
         runtime = state["runtime"]
         topology = state["topology"]
+        initialized = runtime.get("sampling_initialized", True)
+        if type(initialized) is not bool:
+            raise ValueError("runtime.sampling_initialized must be a bool")
         if "source_ids" not in topology:
             raise ValueError("state_dict missing topology.source_ids")
         saved_source_ids = topology["source_ids"]
@@ -1052,7 +1089,14 @@ class WeightedMultiSourceDataset(IterableDataset):
         else:
             self._reset_counts = [0 for _ in range(self._ds_num)]
 
-        self._just_resumed = True
+        epoch_supplied = self._pending_epoch is not None
+        fallback_epoch = self._pending_epoch if epoch_supplied else self._epoch
+        self._epoch = runtime.get("epoch", fallback_epoch)
+        self._sampling_initialized = initialized
+        self._just_resumed = initialized
+        self._restored_epoch_pending = True
+        self._resume_epoch_unknown = "epoch" not in runtime and not epoch_supplied
+        self._pending_epoch = None
 
 
 class _MapStyleSamplerWrapper(IterableDataset):
@@ -1626,6 +1670,12 @@ class DynamicBatchingSizeDataset(IterableDataset):
             self.dataset.load_state_dict(state_dict["dynamic_batch_upstream_dataset_state"])
 
         self._just_resumed = True
+
+    def prepare_resume_epoch(self, epoch: int) -> None:
+        """Forward a resume-only epoch hint to the upstream dataset when supported."""
+        prepare = getattr(self.dataset, "prepare_resume_epoch", None)
+        if callable(prepare):
+            prepare(epoch)
 
     def set_epoch(self, epoch: int):
         """Set the epoch for the upstream dataset.

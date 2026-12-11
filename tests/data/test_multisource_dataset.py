@@ -647,6 +647,7 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
     assert ds1.epochs == [5, 6, 7]
 
     # Save/restore preserves reset_counts and reconciles added/removed sources.
+    dataset._sampling_initialized = True
     state = dataset.state_dict()
     assert state["runtime"]["reset_counts"] == {"id_a": 2, "id_b": 0}
 

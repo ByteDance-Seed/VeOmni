@@ -1270,7 +1270,7 @@ def parallelize_model_ddp(
     # in `.agents/knowledge/constraints.md`.
     return DDP(
         model,
-        device_ids=[parallel_state.local_rank],
+        device_ids=None if get_device_type() == "cpu" else [parallel_state.local_rank],
         process_group=parallel_state.dp_group,
         broadcast_buffers=False,
     )

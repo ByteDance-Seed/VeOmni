@@ -25,6 +25,8 @@ checkpoints/global_step_{N}/
 
 ## Async Save & Resume
 
+- [Data loader resume protocol](dataloader_resume_protocol.md) — forwarding the saved epoch before restoring a legacy multi-source cursor.
+
 - Enable asynchronous DCP writes via `train.checkpoint.save_async: true` (in-flight saves are drained automatically before the next save or exit).
 - Full DCP resume (`train.checkpoint.load_path` without LoRA) skips redundant HF base weight loading (`should_skip_hf_weight_load=True`). LoRA resume still loads frozen base weights from `model.model_path`.
 - All ranks participate in DCP save/load collectives.
