@@ -42,7 +42,7 @@ from ..distributed.parallel_state import get_parallel_state
 from ..utils import logging
 from .adafactor import DistributedAdafactor
 from .cpu_offload_adamw import CPUOffloadAdamW, resolve_moment_dtype, select_cpu_offload_groups
-from .master_fp32_adamw import FullFP32AdamW, MasterFP32AdamW
+from .master_fp32_adamw import FullFP32AdamW, MasterFP32AdamW, _proven_dcp_state_layout
 from .muon import DistributedMuon, infer_head_block_counts, split_muon_adamw_params
 from .qwen38_muon import Qwen38MuonAdamW, _cuda_step_preflight, _optimizer_uses_cuda, add_qwen38_plans
 
@@ -673,6 +673,7 @@ class MultiOptimizer(Optimizer, Stateful):
                 with (
                     rank_local_adamw_context(optimizer),
                     _dcp_restore_frozen_ownership(optimizer),
+                    _proven_dcp_state_layout(),
                     _dcp_swap_load_template(optimizer),
                     _dcp_reuse_owned_anyprecision_state(optimizer),
                     _dcp_avoid_synthetic_optimizer_step(optimizer),

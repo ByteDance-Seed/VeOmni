@@ -166,7 +166,15 @@ def _model_with_experts(*, model_type="qwen4_exp", impl="fused_npu", swiglu=True
 def test_fp8_policy_is_ignored_for_npu_experts_without_skipping_fp32_validation(monkeypatch):
     from veomni.distributed import torch_parallelize
 
-    state = SimpleNamespace(dp_mode="fsdp2", tp_size=1, pp_size=1, tp_enabled=False, fsdp_enabled=True)
+    state = SimpleNamespace(
+        dp_mode="fsdp2",
+        tp_size=1,
+        pp_size=1,
+        tp_enabled=False,
+        fsdp_enabled=True,
+        dp_shard_enabled=True,
+        dp_shard_size=2,
+    )
     monkeypatch.setattr(torch_parallelize, "get_parallel_state", lambda: state)
     calls = []
     monkeypatch.setattr(
@@ -176,11 +184,11 @@ def test_fp8_policy_is_ignored_for_npu_experts_without_skipping_fp32_validation(
     mixed = MixedPrecisionConfig(npu_expert_fp32_wgrad=True)
     assert (
         torch_parallelize.build_parallelize_model(
-            model, mixed_precision=mixed, enable_gradient_checkpointing=False, expert_weight_fp8_all_gather=True
+            model, mixed_precision=mixed, enable_gradient_checkpointing=False, low_precision_all_gather=["fp8"]
         )
         is model
     )
-    assert calls[0]["expert_weight_fp8_all_gather"] is False
+    assert calls[0]["low_precision_all_gather"] == ()
     assert calls[0]["mixed_precision"].npu_expert_fp32_wgrad is True
 
     calls.clear()
@@ -189,7 +197,7 @@ def test_fp8_policy_is_ignored_for_npu_experts_without_skipping_fp32_validation(
             model,
             mixed_precision=MixedPrecisionConfig(npu_expert_fp32_wgrad=True, reduce_dtype="bfloat16"),
             enable_gradient_checkpointing=False,
-            expert_weight_fp8_all_gather=True,
+            low_precision_all_gather=["fp8"],
         )
     assert not calls
 
