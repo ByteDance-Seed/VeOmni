@@ -17,7 +17,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.utils import require_nvidia_cuda
-from veomni.utils.device import get_device_type
+from veomni.utils.device import IS_XPU_AVAILABLE, get_device_type
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -58,6 +58,14 @@ def _inputs(device):
     return a, b, cumsum_k, len(ks), m, n, max(ks)
 
 
+def _require_triton_gpu():
+    """Run on NVIDIA CUDA or Intel XPU, where both fallbacks are measured; skip ROCm and the rest."""
+    pytest.importorskip("triton")
+    if IS_XPU_AVAILABLE:
+        return
+    require_nvidia_cuda()
+
+
 def _rel_err(c, ref):
     return ((c.float() - ref).norm() / ref.norm().clamp_min(1e-9)).item()
 
@@ -65,7 +73,7 @@ def _rel_err(c, ref):
 @pytest.mark.parametrize("kernel_name", ["group_gemm_same_mn_ptr_kernel", "group_gemm_same_mn_td_kernel"])
 def test_fallback_kernels_match_reference(kernel_name, monkeypatch):
     """Both fallback kernels reproduce the per-expert ``a_g.T @ b_g`` reference."""
-    require_nvidia_cuda("triton")
+    _require_triton_gpu()
     from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
 
     device = get_device_type()
@@ -73,12 +81,13 @@ def test_fallback_kernels_match_reference(kernel_name, monkeypatch):
     monkeypatch.setattr(gemm, "_SAME_MN_KERNEL", getattr(gemm, kernel_name))
     c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
     gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
+    assert gemm._SAME_MN_KERNEL is getattr(gemm, kernel_name)  # the requested kernel ran, no fallback
     assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
 
 
 def test_block_pointer_removal_switches_kernel_and_stays_correct(monkeypatch):
     """A 'Block pointers have been removed' compile error selects the device's first fallback for good."""
-    require_nvidia_cuda("triton")
+    _require_triton_gpu()
     from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
 
     class RemovedBlockPtrKernel:
