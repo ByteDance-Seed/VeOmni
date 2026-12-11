@@ -128,6 +128,43 @@ def _copy_linear(src: nn.Linear) -> nn.Linear:
     return dst
 
 
+@_cpu
+@pytest.mark.parametrize("swiglu_limit", [None, 0.25])
+@pytest.mark.parametrize("activation", ["silu", "gelu_pytorch_tanh"])
+def test_torchao_ascend_projects_gate_up_down_and_preserves_gradients(monkeypatch, swiglu_limit, activation):
+    from veomni.ops.kernels.gated_mlp.standard import torchao_ascend
+
+    mlp = _mlp_of(nn.Linear(32, 64), nn.Linear(32, 64, bias=False), nn.Linear(64, 32))
+    x = torch.randn(2, 3, 32, requires_grad=True)
+    weights = []
+
+    def bind(weight_dtype, act_dtype, grad_dtype, block_size):
+        assert (weight_dtype, act_dtype, grad_dtype, block_size) == ("mxfp8", "mxfp8", "mxfp8_e5m2", 32)
+
+        def project(x, weight, bias):
+            weights.append(weight)
+            return F.linear(x, weight, bias)
+
+        return project
+
+    monkeypatch.setattr(torchao_ascend, "linear_projection", bind)
+    actual = torchao_ascend.wrapper(
+        mlp,
+        x,
+        weight_dtype="mxfp8",
+        act_dtype="mxfp8",
+        grad_dtype="mxfp8_e5m2",
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+    )
+    expected = _reference(mlp, x, tanh_gelu=activation == "gelu_pytorch_tanh", swiglu_limit=swiglu_limit)
+    assert [id(w) for w in weights] == [id(p.weight) for p in (mlp.gate_proj, mlp.up_proj, mlp.down_proj)]
+    torch.testing.assert_close(actual, expected)
+    params = (x, *mlp.parameters())
+    grad = torch.randn_like(actual)
+    torch.testing.assert_close(torch.autograd.grad(actual, params, grad), torch.autograd.grad(expected, params, grad))
+
+
 def test_eager_matches_hf():
     torch.manual_seed(0)
     mlp_h = _tiny_qwen3_mlp()

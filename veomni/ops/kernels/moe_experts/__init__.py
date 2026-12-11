@@ -41,6 +41,7 @@ from .standard import mlu as standard_mlu
 from .standard import npu as standard_npu
 from .standard import qat as standard_qat
 from .standard import quack as standard_quack
+from .standard import torchao_ascend as standard_torchao_ascend
 from .standard import triton as standard_triton
 from .swiglu_oai import eager as swiglu_oai_eager
 from .swiglu_oai import npu as swiglu_oai_npu
@@ -63,7 +64,7 @@ _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 #: while the config said ``deepgemm``. The remaining rows (``fused_triton``,
 #: ``fused_quack``, ``fused_npu``, ``fused_mlu``, ``eager``) do bf16 math and
 #: ignore ``dtype``, so falling back changes nothing for them.
-QUANTIZING_IMPLS = frozenset({"qat", "deepgemm"})
+QUANTIZING_IMPLS = frozenset({"qat", "deepgemm", "torchao_ascend"})
 
 
 register_op(
@@ -166,6 +167,16 @@ register_op(
     wrapper=standard_npu.wrapper,
     requirement=NpuKernelRequirement(),
     default=True,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "torchao_ascend",
+    description="Ascend 950 low-precision grouped projections for routed SwiGLU experts via torchao-ascend",
+    wrapper=standard_torchao_ascend.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("torchao_ascend", "torchao"),
 )
 
 register_op(
