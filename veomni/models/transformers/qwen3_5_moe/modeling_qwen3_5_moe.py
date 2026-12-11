@@ -2765,15 +2765,29 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             logits = self.lm_head(hidden_states)
 
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
+            if (
+                get_parallel_state().sp_enabled
+                and router_attention_mask is not None
+                and router_attention_mask.shape[-1] != outputs.last_hidden_state.shape[1]
+            ):
+                router_attention_mask = slice_input_tensor(
+                    router_attention_mask,
+                    dim=-1,
+                    padding=False,
+                    group=get_parallel_state().sp_group,
+                )
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.num_experts,
                 self.config.num_experts_per_tok,
-                attention_mask,
+                router_attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
-                loss += self.config.router_aux_loss_coef * aux_loss.to(loss.device)
+                loss = loss + self.config.router_aux_loss_coef * aux_loss.to(loss.device)
 
         return MoeCausalLMOutputWithLogProbs(
             loss=loss,
