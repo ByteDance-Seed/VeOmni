@@ -90,3 +90,13 @@ Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `d
 `TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig` in `veomni/trainer/text_dpo_trainer.py`: `beta`, `loss_type`, `label_smoothing`, etc.), cloning a frozen reference runtime from `model`.
 
 For complete general field lists and defaults, inspect `veomni/arguments/arguments_types.py` (and `veomni/trainer/text_dpo_trainer.py` for `DPOConfig`).
+
+## Additional configuration
+
+- `model.optimizer.type` additionally accepts `master_fp32_adamw` (BF16 moments), `full_fp32_adamw` (FP32 moments), and `cpu_offload_adamw` for FP32 masters with selective CPU state offload.
+
+- Optimizer-managed state offload and selective ExtraParallel parameter CPU offload cannot be combined.
+
+- `train.checkpoint.extra_parallel_canonical_layout` opts into the [canonical EP/PLE checkpoint layout](checkpoint.md#versioned-extraparallel-layout).
+
+- Standard AdamW state offload keeps moment and update precision tied to the parameter dtype. Use an explicit FP32-master optimizer when FP32 state is required.
