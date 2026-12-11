@@ -36,6 +36,7 @@ from .kimi_k3 import eager as kimi_k3_eager
 from .kimi_k3 import fused_npu as kimi_k3_fused_npu
 from .shared import unpermute
 from .standard import deepgemm as standard_deepgemm
+from .standard import deepinfer as standard_deepinfer
 from .standard import eager as standard_eager
 from .standard import mlu as standard_mlu
 from .standard import npu as standard_npu
@@ -156,6 +157,16 @@ register_op(
     ),
     requires=("deep_gemm", "triton"),
     all_gather=standard_deepgemm.all_gather_spec,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "deepinfer",
+    description="Pre-quantized FP4 inference routed MoE experts (SM100 DeepGEMM, Triton, or TileLang)",
+    wrapper=standard_deepinfer.wrapper,
+    requirement=_NVIDIA_SM90_PLUS,
+    requires=("triton",),
 )
 
 register_op(

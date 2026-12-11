@@ -201,7 +201,7 @@ def _rotary_launch(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, conjug
 
 def _is_supported(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int) -> bool:
     """Return whether the fused kernel can consume these tensors."""
-    if not (unsqueeze_dim == 1 and x.is_cuda and x.ndim == 4 and cos.ndim == 3):
+    if not (unsqueeze_dim in (1, 2) and x.is_cuda and x.ndim == 4 and cos.ndim == 3):
         return False
     if not (cos.shape == sin.shape and cos.dtype == sin.dtype):
         return False
@@ -209,7 +209,9 @@ def _is_supported(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsquee
         return False
     if cos.requires_grad or sin.requires_grad:
         return False
-    batch, _, seqlen, headdim = x.shape
+    batch = x.shape[0]
+    seqlen = x.shape[2] if unsqueeze_dim == 1 else x.shape[1]
+    headdim = x.shape[3]
     rope_dim = 2 * cos.shape[-1]
     # ``nope_dim`` must be even for the ``rd ^ 1`` partner indexing to hold.
     # A zero-width ``rope_dim`` is rejected so the fallback keeps matching eager,
@@ -229,16 +231,29 @@ class _Meta:
 
     fused: bool
     unsqueeze_dim: int
+    conjugate: bool = False
 
 
-def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> tuple[Tensor, SavedState]:
+def forward(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    *,
+    unsqueeze_dim: int = 1,
+    inplace: bool = False,
+    conjugate: bool = False,
+) -> tuple[Tensor, SavedState]:
     """Fused trailing-interleaved RoPE. Unsupported shapes fall back to eager."""
+    del inplace
     if x.numel() == 0 or not _is_supported(x, cos, sin, unsqueeze_dim):
-        output, saved = _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
-        return output, SavedState(saved.tensors, _Meta(False, unsqueeze_dim))
+        output, saved = _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim, conjugate=conjugate)
+        return output, SavedState(saved.tensors, _Meta(False, unsqueeze_dim, conjugate))
 
-    output = _rotary_launch(x, cos, sin, conjugate=False)
-    return output, SavedState((cos, sin), _Meta(True, unsqueeze_dim))
+    x_bhsd = x.transpose(1, 2) if unsqueeze_dim == 2 else x
+    output = _rotary_launch(x_bhsd, cos, sin, conjugate=conjugate)
+    if unsqueeze_dim == 2:
+        output = output.transpose(1, 2)
+    return output, SavedState((cos, sin), _Meta(True, unsqueeze_dim, conjugate))
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | None, Tensor | None]:
@@ -251,8 +266,12 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
         table_gradients = len(saved.tensors) == 3
         return _eager.backward(
             grad_output,
-            SavedState(saved.tensors, _eager._Meta(empty, meta.unsqueeze_dim, table_gradients)),
+            SavedState(saved.tensors, _eager._Meta(empty, meta.unsqueeze_dim, table_gradients, meta.conjugate)),
         )
 
     cos, sin = saved.tensors
-    return _rotary_launch(grad_output, cos, sin, conjugate=True), None, None
+    g_bhsd = grad_output.transpose(1, 2) if meta.unsqueeze_dim == 2 else grad_output
+    dx = _rotary_launch(g_bhsd, cos, sin, conjugate=not meta.conjugate)
+    if meta.unsqueeze_dim == 2:
+        dx = dx.transpose(1, 2)
+    return dx, None, None

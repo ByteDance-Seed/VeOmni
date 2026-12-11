@@ -31,6 +31,7 @@ at full precision while the config still claimed otherwise.
 from __future__ import annotations
 
 from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 
 
 __all__ = [
@@ -71,8 +72,35 @@ def resolve_projection(
             Reading ``module.weight`` would bypass the module's ``forward``,
             and calling the fallback would train at full precision under a
             low-precision config.
+        RuntimeError: when the row quantizes and the projection is currently
+            sharded as a ``DTensor``.
     """
+    if getattr(module, "is_quantized", False) or getattr(module, "weight_scale", None) is not None:
+        raise ValueError(
+            f"linear_implementation={op_impl!r} cannot run on pre-quantized projection "
+            f"{type(module).__name__!r} (holds `weight_scale`). Set linear_implementation='deepinfer' "
+            "for quantized inference, or clear `weight_quantization` to dequantize weights at load."
+        )
+    weight = getattr(module, "weight", None)
+    if isinstance(weight, DTensor) and op_impl in QUANTIZING_IMPLS:
+        raise RuntimeError(
+            f"linear_implementation={op_impl!r} read a sharded weight from {type(module).__name__!r}: "
+            "the row quantizes the projection without calling its `forward`, so the unshard hook "
+            "`fully_shard` installs there never runs, and the GEMM would multiply one rank's slice. "
+            "Either drop this projection from `basic_modules` (so it is unsharded by its parent "
+            "block's forward) or set linear_implementation='eager'."
+        )
     if type(module) is nn.Linear:
+        return module.weight, None
+    # Delegating ``nn.Linear`` subclasses (such as ``DeepseekV41Linear`` when
+    # holding plain BF16 weights) explicitly opt in on their own class dict so
+    # dynamic FSDP2 wrapper subclasses (``FSDPDeepseekV41Linear``) and LoRA
+    # wrappers do not inherit it.
+    if (
+        isinstance(module, nn.Linear)
+        and bool(type(module).__dict__.get("_veomni_plain_linear", False))
+        and not getattr(module, "is_quantized", False)
+    ):
         return module.weight, None
     if allow_linear_subclass and isinstance(module, nn.Linear):
         return module.weight, None

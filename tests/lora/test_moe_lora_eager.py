@@ -354,21 +354,22 @@ def test_wrapper_rejects_deepgemm_before_moving_parameters(mode: str):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("impl", ["qat", "deepinfer"])
 @pytest.mark.parametrize("mode", _MODE_CASES)
-def test_moe_lora_rejects_a_quantizing_expert_row(mode: str):
-    """`qat` has no `moe_experts_lora` row, so substituting `eager` would round nothing.
+def test_moe_lora_rejects_a_quantizing_expert_row(impl: str, mode: str):
+    """`qat` and `deepinfer` have no `moe_experts_lora` row, so substituting `eager` is refused.
 
     The adapter forward multiplies the base weights it is handed; silently falling
-    back to a full-precision base while `moe_implementation='qat'` is set is the
-    same silent-precision-loss failure the `deepgemm` guard covers.
+    back to a full-precision base while `moe_implementation='qat'` or `'deepinfer'`
+    is set is the same silent-precision-loss failure the `deepgemm` guard covers.
     """
     from types import SimpleNamespace
 
     from veomni.lora.moe_layers import _moe_lora_op
 
-    base_layer = SimpleNamespace(veomni_moe=SimpleNamespace(impl="qat"))
+    base_layer = SimpleNamespace(veomni_moe=SimpleNamespace(impl=impl))
 
-    with pytest.raises(ValueError, match="qat.*does not support MoE-LoRA"):
+    with pytest.raises(ValueError, match=f"{impl}.*does not support MoE-LoRA"):
         _moe_lora_op(base_layer, mode)
 
 

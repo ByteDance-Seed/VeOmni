@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
@@ -60,6 +61,49 @@ from ..checkpoint_tensor_converter import (
     quantized_storage_dtype,
 )
 from .configuration import DeepseekV41NgramConfig
+
+
+@dataclass
+class DeepseekV41NgramCache:
+    """The trailing compressed ids an n-gram can still reach, plus where we are."""
+
+    lookback: int
+    history: torch.Tensor | None = None
+    start_pos: int = 0
+
+    @classmethod
+    def from_config(cls, config: DeepseekV41NgramConfig) -> DeepseekV41NgramCache:
+        return cls(lookback=config.max_ngram_size - 1)
+
+    def snapshot(self) -> tuple[torch.Tensor | None, int]:
+        """Clone the tail so a rejected speculative token can rewind the hash."""
+        history = None if self.history is None else self.history.clone()
+        return history, self.start_pos
+
+    def restore(self, snap: tuple[torch.Tensor | None, int]) -> None:
+        history, start_pos = snap
+        self.history = None if history is None else history.clone()
+        self.start_pos = start_pos
+
+    def advance(self, compressed: torch.Tensor) -> None:
+        """Absorb a step's compressed ids, keeping only the reachable tail."""
+        self.history = compressed if self.history is None else torch.cat([self.history, compressed], dim=1)
+        keep = self.history.shape[1] - self.lookback
+        if keep > 0:
+            self.history = self.history[:, keep:]
+        self.start_pos += int(compressed.shape[1])
+
+
+def ngram_lookup_step(
+    module: DeepseekV41Ngram,
+    input_ids: torch.Tensor,
+    cache: DeepseekV41NgramCache,
+    token_mask: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """One n-gram lookup against the carried tail, advancing the cache."""
+    outputs = module(input_ids, token_mask=token_mask, history=cache.history, start_pos=cache.start_pos)
+    cache.advance(outputs["ngram_compressed"])
+    return outputs
 
 
 # ---------------------------------------------------------------------------
@@ -779,10 +823,69 @@ class DeepseekV41Ngram(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModul
             "ngram_compressed": compressed,
         }
 
+    def reset_local_inference_state(self) -> None:
+        return
+
+    def reset_global_inference_state(self) -> None:
+        self.reset_local_inference_state()
+        self._ngram_cache = None
+
+    def generate(
+        self,
+        conversation_list: list[ConversationItem] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        if getattr(self, "_ngram_cache", None) is None:
+            self._ngram_cache = DeepseekV41NgramCache.from_config(self.config)
+            input_ids, token_mask, _ = pack_ngram_inputs([conversation_list], self.device, self.config.pad_token_id)
+        else:
+            input_ids, token_mask = self._sampled_token(conversation_list)
+
+        snapshot = self._ngram_cache.snapshot()
+        n_tokens = int(input_ids.shape[1])
+        outputs = self.forward(
+            input_ids,
+            token_mask,
+            history=snapshot[0],
+            start_pos=snapshot[1],
+        )
+        compressed = outputs["ngram_compressed"]
+
+        def dspark_ngram_commit(n_accepted: int) -> None:
+            """Rewind hashes of rejected draft tokens. Prefill never calls this."""
+            if n_accepted >= n_tokens:
+                return
+            self._ngram_cache.restore(snapshot)
+            if n_accepted > 0:
+                self._ngram_cache.advance(compressed[:, :n_accepted])
+
+        self._ngram_cache.advance(compressed)
+        return {
+            "conversation_list": conversation_list,
+            "ngram_embeds": outputs["ngram_embeds"],
+            "dspark_ngram_commit": dspark_ngram_commit,
+        }
+
+    def _sampled_token(self, conversation_list: list[ConversationItem]) -> tuple[torch.Tensor, torch.Tensor]:
+        """The ids the text encoder just sampled, and their always-true mask."""
+        tail = conversation_list[-1]
+        token_ids = tail.meta.get("input_ids")
+        if token_ids is None:
+            raise ValueError(
+                "deepseek_v41_ngram needs meta['input_ids'] on the carrier tail to hash a decode step: it "
+                "hashes token ids, and the text encoder overwrites `value` with the sampled token's "
+                "embedding. DeepseekV41TextEncoder.generate stashes the copy -- a tail without it means the "
+                "FSM body ran this node before the sampler."
+            )
+        input_ids = token_ids.reshape(1, -1).to(self.device)
+        return input_ids, torch.ones_like(input_ids, dtype=torch.bool)
+
 
 __all__ = [
     "DEAD",
     "DeepseekV41Ngram",
+    "DeepseekV41NgramCache",
     "DeepseekV41NgramTable",
     "NgramTableDequant",
     "NgramTablePadding",
@@ -793,6 +896,7 @@ __all__ = [
     "dequantize_rows",
     "find_next_prime",
     "gather_lookback",
+    "ngram_lookup_step",
     "pack_ngram_inputs",
     "padded_rows",
     "rolling_hash",

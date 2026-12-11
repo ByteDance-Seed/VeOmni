@@ -299,7 +299,7 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
         )
 
     def validate_build_prerequisites(self) -> None:
-        """Refuse Ulysses before any weight is read; the backbone shards over ``cp_size``.
+        """Refuse unsupported parallelism and inconsistent ``deepinfer`` GEMM configs before weight loading.
 
         ``build_foundation_model`` calls this inside the module's own parallel
         state. Ulysses would replicate the row across its group: the backbone
@@ -311,6 +311,9 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
                 f"ulysses_size={get_parallel_state().ulysses_size}. Set cp_size instead "
                 "(the single KV head is gathered, query heads never move)."
             )
+        from ..checkpoint_tensor_converter import validate_deepinfer_gemm_ops
+
+        validate_deepinfer_gemm_ops(self)
 
     def validate_layer_schedule(self) -> None:
         """Refuse a schedule whose pieces disagree with each other.

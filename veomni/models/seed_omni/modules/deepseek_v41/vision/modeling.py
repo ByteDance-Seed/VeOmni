@@ -578,6 +578,31 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
             )
         return torch.cat(spans, dim=0)
 
+    def generate(
+        self,
+        conversation_list: list[ConversationItem] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Encode user images in ``conversation_list`` and scatter visual spans in place."""
+        del kwargs
+        if not getattr(self.config, "enable_vision", True):
+            return {"conversation_list": conversation_list}
+        items = [p for p in conversation_list if p.type == "image" and p.role == "user"]
+        if not items:
+            return {"conversation_list": conversation_list}
+        patches, grids, token_types, slots = build_deepseek_v41_vit_batch(items, device=self.device, dtype=self.dtype)
+        metadata = build_deepseek_v41_vit_metadata(grids, self.config.rope_dim, self.config.rope_theta, self.device)
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
+            patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+        spans = self.forward(
+            pixel_values=patches,
+            grids=grids,
+            token_types=token_types,
+            vit_metadata=metadata,
+        )["image_embeds"]
+        scatter_deepseek_v41_visual_embeds(slots, spans)
+        return {"conversation_list": conversation_list}
+
     def forward(  # type: ignore[override]
         self,
         pixel_values: torch.Tensor | None = None,

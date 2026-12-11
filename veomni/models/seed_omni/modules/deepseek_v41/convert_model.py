@@ -665,7 +665,7 @@ def convert_deepseek_v41_checkpoint(
     training_graphs, generation_graphs = load_family_graphs(
         "configs/seed_omni/DeepSeek/deepseek_v41_flash",
         training="graph_train.yaml",
-        generation={},
+        generation={"vision_understanding": "infer/graph_infer.yaml"},
         training_graph=training_graph,
         generation_graph=generation_graph,
     )

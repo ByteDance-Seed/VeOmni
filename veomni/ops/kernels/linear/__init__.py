@@ -40,19 +40,22 @@ The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
 FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 """
 
-from ...platform import GpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
+from .grouped import deepinfer as grouped_deepinfer
 from .grouped import eager as grouped_eager
 from .grouped import qat as grouped_qat
 from .standard import deepgemm as standard_deepgemm
+from .standard import deepinfer as standard_deepinfer
 from .standard import eager as standard_eager
 from .standard import qat as standard_qat
 from .standard import torchao as standard_torchao
 
 
 _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
+_NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 #: DeepGEMM ships Hopper and Blackwell kernels only. SM90 and SM100 are named
 #: explicitly so an SM89 host -- which has an E4M3 type but no DeepGEMM kernel --
 #: is refused at resolve time instead of failing inside the first launch.
@@ -124,3 +127,80 @@ register_op(
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
 )
+
+register_op(
+    "linear",
+    "standard",
+    "deepinfer",
+    description="Pre-quantized FP8 inference dense linear (SM100 DeepGEMM, Triton, or TileLang)",
+    wrapper=standard_deepinfer.wrapper,
+    requirement=_NVIDIA_SM90_PLUS,
+    requires=("triton",),
+)
+
+register_op(
+    "linear",
+    "grouped",
+    "deepinfer",
+    description="Pre-quantized FP8 inference grouped linear (SM100 DeepGEMM, Triton, or TileLang)",
+    wrapper=grouped_deepinfer.wrapper,
+    requirement=_NVIDIA_SM90_PLUS,
+    requires=("triton",),
+)
+
+
+def paired_linear(x, linear_a, linear_b, *, op_a=None, op_b=None):
+    """Run two projections sharing input ``x``, fusing work when both handles match.
+
+    Dispatches purely on the bound ``veomni_linear`` handles (or explicitly passed
+    ``op_a`` / ``op_b`` handles): fuses paired ``deepinfer`` (FP8 inference) or
+    ``deepgemm`` (BF16 FP8-training) projections when eligible, and otherwise
+    invokes each projection individually.
+    """
+    import torch
+
+    if op_a is None:
+        op_a = getattr(linear_a, "veomni_linear", None)
+    if op_b is None:
+        op_b = getattr(linear_b, "veomni_linear", None)
+    if op_a is not None and op_b is not None and op_a.impl == op_b.impl and op_a.kwargs == op_b.kwargs:
+        if op_a.impl == "deepinfer":
+            return standard_deepinfer.paired_wrapper(linear_a, linear_b, x, **op_a.kwargs)
+        if (
+            op_a.impl == "deepgemm"
+            and op_a.kwargs.get("dtype", "fp8") == "fp8"
+            and op_a.kwargs.get("block_size", 128) == 128
+        ):
+            from ._module import resolve_projection
+
+            weight_a, _ = resolve_projection("deepgemm", linear_a, x)
+            weight_b, _ = resolve_projection("deepgemm", linear_b, x)
+            if (
+                weight_a is not None
+                and weight_b is not None
+                and linear_a.bias is None
+                and linear_b.bias is None
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and weight_a.dtype == torch.bfloat16
+                and weight_b.dtype == torch.bfloat16
+                and weight_a.shape[0] % 128 == 0
+                and weight_b.shape[0] % 128 == 0
+                and weight_a.shape[1] % 128 == 0
+            ):
+                from ..moe_experts.shared.deepgemm import GroupedLinear, get_uniform_layout
+
+                in_shape = x.shape
+                hidden = in_shape[-1]
+                out_a = weight_a.shape[0]
+                out_b = weight_b.shape[0]
+                x_2d = x.reshape(-1, hidden)
+                layout = get_uniform_layout(x_2d.shape[0], 1, x.device)
+                w_cat = torch.cat((weight_a, weight_b), dim=0).unsqueeze(0).contiguous()
+                out_cat = GroupedLinear.apply(x_2d, w_cat, layout, False)
+                res_a, res_b = out_cat.split([out_a, out_b], dim=-1)
+                return res_a.reshape(*in_shape[:-1], out_a), res_b.reshape(*in_shape[:-1], out_b)
+
+    out_a = op_a(linear_a, x) if op_a is not None else linear_a(x)
+    out_b = op_b(linear_b, x) if op_b is not None else linear_b(x)
+    return out_a, out_b

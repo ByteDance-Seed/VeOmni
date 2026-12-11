@@ -543,6 +543,8 @@ def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
         tied_source_keys=tied_mtp_names(num_stages),
         graph_dir=_GRAPH_DIR,
         training_graphs="graph_train.yaml",
+        generation_graphs={"vision_understanding": "infer/graph_infer.yaml"},
+        infer_type="vision_understanding",
         load_hf_config=_read_release_config,
     )
     return layout

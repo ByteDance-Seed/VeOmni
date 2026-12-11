@@ -852,7 +852,6 @@ class TestReviewRegressions:
             DeepseekV41Llm,
             SharedAttentionState,
             build_compression_plans,
-            resolve_module_op_impl,
         )
 
         # Mapping-form OpsSelection and per-site overrides resolve cleanly in both directions.
@@ -865,9 +864,7 @@ class TestReviewRegressions:
             "kv_round_implementation": "eager",
         }
         cfg = tiny_llm_config(ops_implementation={**base_ops, "dsa_indexer_implementation": {"name": "tilelang"}})
-        assert (
-            resolve_module_op_impl(cfg, "dsa_indexer_implementation").resolve(site="layers.1.indexer")[0] == "tilelang"
-        )
+        assert cfg.ops_config.dsa_indexer_implementation.resolve(site="layers.1.indexer")[0] == "tilelang"
 
         cfg_override_tl = tiny_llm_config(
             ops_implementation={
@@ -878,7 +875,7 @@ class TestReviewRegressions:
                 },
             }
         )
-        sel_tl = resolve_module_op_impl(cfg_override_tl, "dsa_indexer_implementation")
+        sel_tl = cfg_override_tl.ops_config.dsa_indexer_implementation
         assert sel_tl.resolve(site="layers.0.indexer")[0] == "eager"
         assert sel_tl.resolve(site="layers.1.indexer")[0] == "tilelang"
         assert DeepseekV41Indexer(cfg_override_tl, layer_idx=0).veomni_dsa_indexer.impl == "eager"
@@ -892,7 +889,7 @@ class TestReviewRegressions:
                 },
             }
         )
-        sel_eager = resolve_module_op_impl(cfg_override_eager, "dsa_indexer_implementation")
+        sel_eager = cfg_override_eager.ops_config.dsa_indexer_implementation
         assert sel_eager.resolve(site="layers.0.indexer")[0] == "tilelang"
         assert sel_eager.resolve(site="layers.1.indexer")[0] == "eager"
         assert DeepseekV41Indexer(cfg_override_eager, layer_idx=1).veomni_dsa_indexer.impl == "eager"

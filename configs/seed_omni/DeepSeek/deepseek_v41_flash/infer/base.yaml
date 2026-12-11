@@ -1,0 +1,20 @@
+# DeepSeek-V4.1-Flash inference base config (8 GPUs, checkpoint FP8/FP4 precision).
+#
+# Launch via tasks/omni/infer_omni.py:
+#   torchrun --nnodes=1 --nproc-per-node=8 --standalone tasks/omni/infer_omni.py \
+#     configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/base.yaml \
+#     --model.model_path /path/to/DeepSeek-V4.1-Flash \
+#     --infer.prompt "Describe this image." --infer.images /path/to/image.jpg
+
+model:
+  model_path: DeepSeek-V4.1-Flash
+  model_config:
+    modules: configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/modules_infer_fsdp.yaml
+    infer_graph:
+      vision_understanding: configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/graph_infer.yaml
+    infer_type: vision_understanding
+  ops_implementation:
+    attn_implementation: flash_attention_2
+
+  accelerator:
+    init_device: meta
