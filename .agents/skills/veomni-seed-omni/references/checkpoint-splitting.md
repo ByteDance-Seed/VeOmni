@@ -154,17 +154,21 @@ Validate layouts with a round trip: load the upstream root, export via
        narrow a padded `Shard(0)` `DTensor` in `export_state` — its shard sizes
        will disagree with the planner's offsets when `logical_rows` is not
        evenly divisible across ranks. Either emit tensors whose global
-       shape/placements match the logical layout `dcp.save` derives, or
-       explicitly refuse source-layout export in `export_state` when a huge
-       frozen table should instead be carried directly from the source
-       checkpoint.
+       shape/placements match the logical layout `dcp.save` derives, or raise
+       in `export_state` when a **trained** table cannot be exported safely;
+       when the table remains **frozen**, omit the frozen module from the
+       `modules` mapping passed to `save_hf_source_checkpoint` so the exporter
+       carries its source tensors verbatim instead of invoking `export_state`.
      - In `validate_module_state`, check logical-vs-padded dim bounds plus
        trailing shape equality.
      - In round-trip tests, choose uneven logical dimensions where
-       `padded_rows > logical_rows` so padding and cropping actually execute,
-       construct unpadded source fixtures **independently** of the export helper
-       under test (never tautologically), and verify the saved row values and
-       order (not just tensor shape).
+       `padded_rows > logical_rows` so padding and cropping actually execute
+       (via `save_hf_source_checkpoint` where source-layout export is
+       supported, or via the supported DCP/row-crop save path where trained
+       source-layout export is intentionally refused), construct unpadded source
+       fixtures **independently** of the export helper under test (never
+       tautologically), and verify the saved row values and order (not just
+       tensor shape).
 
 6. **Safetensors vs `.bin` & upstream config aliases.**
    - `safe_open` cannot read PyTorch pickle `.bin` files. Either load `.bin`
