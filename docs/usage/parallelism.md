@@ -16,9 +16,14 @@ Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequ
 - **Sharded Embedding (`extra_parallel_names: ["emb"]`)**: shards large vocabulary embeddings across the `emb` group with all-to-all lookup and tied projection support (`veomni/distributed/emb_parallel/`).
 - **ExtraParallel-only (`fsdp_config.extra_parallel_only: true`)**: applies `ParallelPlan` without FSDP2 wrapping (requires `fsdp_mode: fsdp2`, `fsdp_scope: module` on Omni jobs, `mixed_precision.enable: false`, `<para>_fsdp_size == 1`, and no CPU offload or `torch.compile`).
 
-### DeepGEMM FP8 Parameter All-Gather
+### Low-Precision FSDP2 Parameter All-Gather (`low_precision_all_gather`)
 
-`fsdp_config.expert_weight_fp8_all_gather: true` transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) across FSDP2 all-gathers as FP8 `uint8` views with separate block scales. Requires `fsdp_mode: fsdp2`, BF16 mixed precision, and no CPU offload, and is incompatible with `torch.compile` (modules without DeepGEMM experts skip registration).
+By default (`fsdp_config.low_precision_all_gather: []`), FSDP2 gathers parameters in `mixed_precision.param_dtype` (for example BF16). Opt in to quantized all-gather transports with `fsdp_config.low_precision_all_gather`, which accepts one or more of `fp8`, `mxfp8`, `auto` (enable every supported transport whose ops are bound on the model), or `none`/empty to disable:
+
+- **`fp8` (DeepGEMM routed experts)**: transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) across FSDP2 all-gathers as FP8 `uint8` views with separate block scales. Requires `fsdp_mode: fsdp2`, BF16 mixed precision, and no CPU offload, and is incompatible with `torch.compile` (modules without DeepGEMM experts skip registration).
+- **`mxfp8` (dense torchao projections)**: quantizes each rank's local master shard before the collective, so the same weights used by a `torchao` row with `dtype: mxfp8` arrive already in their E4M3/E8M0 block form instead of BF16. Forward and the input-gradient GEMM consume their own layout (rowwise and transposed, 2.0625 bytes per element before collective padding, against 2 for BF16), and the optimizer, DCP checkpoints and HF export keep operating on the ordinary master shards.
+
+`low_precision_all_gather` requires eager native FSDP2 (`fsdp_size > 1`), BF16 mixed precision, accelerator-resident parameters, and no `torch.compile` or partial resharding. For `mxfp8`, weights must be evenly dim-0 sharded with both local dimensions divisible by 32, and all aliases of a shared projection weight must land in the same FSDP unit with the same emulation setting. Modules without matching bound ops ignore the setting. Both per-module (`fsdp_scope: module`) and composed (`fsdp_scope: model`) wraps disable `low_precision_all_gather` during inference and fall back to ordinary all-gather. See [low-precision training](low_precision_training.md#optional-fsdp2-allgather) for the op selection it pairs with.
 
 ## Memory, Compile & Adapter Features
 
