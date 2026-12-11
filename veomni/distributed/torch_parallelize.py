@@ -1292,6 +1292,28 @@ def parallelize_model_ddp(
     )
 
 
+def _fsdp_shard_axis_enabled(parallel_state) -> bool:
+    """Whether the native FSDP2 wrap shards parameters across > 1 rank.
+
+    Unlike ``parallel_state.fsdp_enabled`` (which is true for replica-only HSDP
+    such as ``dp_replicate=2, dp_shard=1, sp=1``), this inspects the effective
+    shard axis of ``fsdp_mesh`` (including any SP contribution).
+    """
+    if not parallel_state.fsdp_enabled:
+        return False
+    if getattr(parallel_state, "device_mesh", None) is not None:
+        if getattr(parallel_state, "dp_replicate_enabled", False) and not getattr(
+            parallel_state, "dp_shard_enabled", True
+        ):
+            return False
+        fsdp_mesh = parallel_state.fsdp_mesh
+        return fsdp_mesh.size(fsdp_mesh.ndim - 1) > 1
+    dp_shard_size = getattr(parallel_state, "dp_shard_size", None)
+    if dp_shard_size is not None:
+        return dp_shard_size * getattr(parallel_state, "sp_size", 1) > 1
+    return True
+
+
 def build_parallelize_model(
     model: "nn.Module",
     weights_path: Optional[str | Mapping[str, str]] = None,
@@ -1355,7 +1377,7 @@ def build_parallelize_model(
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
             extra_parallel_only=extra_parallel_only,
             compile_enabled=compile_config.enable,
-            sharded=parallel_state.fsdp_enabled,
+            sharded=_fsdp_shard_axis_enabled(parallel_state),
         )
     validate_expert_fsdp_shard_dim(expert_fsdp_shard_dim, fsdp_mode=parallel_state.dp_mode)
     if low_precision_reduce_scatter_comm is not False:

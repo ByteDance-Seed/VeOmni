@@ -129,13 +129,20 @@ def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
         torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn),
         torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
     )
+    seen = []
+
+    def record_check(tensor):
+        seen.append(tensor)
+        return tensor.data_ptr() != 0
+
     sync = custom_save_on_cpu(pin_memory=True)
-    offload = async_save_on_cpu(0, 2, manager=None, custom_check_fn=lambda tensor: tensor.data_ptr() != 0)
+    offload = async_save_on_cpu(0, 2, manager=None, custom_check_fn=record_check)
     for weight in (mxfp8_weight, fp8_weight):
         packed = sync.pack_hook(weight)
         assert packed[0] is OffloadPolicy.IGNORE
         assert sync.unpack_hook(packed) is weight
         assert offload.unpack_hook(offload.pack_hook(weight)) is weight
+    assert seen == []
 
 
 def _linear_target(name, *, emulated=True):

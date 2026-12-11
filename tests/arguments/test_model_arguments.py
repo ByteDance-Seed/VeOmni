@@ -328,10 +328,11 @@ def test_mxfp8_all_gather_validates_policies_only_for_matching_projections(
         with pytest.raises(ValueError, match=message):
             torch_parallelize.build_parallelize_model(model, **options)
         assert not calls
-    elif not compile_enabled:
+    else:
         assert torch_parallelize.build_parallelize_model(model, **options) is model
         if fsdp_enabled and dp_mode == "fsdp2":
             assert calls[0]["low_precision_all_gather"] == ()
+            assert calls[0]["compile_config"].enable is compile_enabled
 
 
 def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monkeypatch):
@@ -384,6 +385,68 @@ def test_mxfp8_all_gather_degrades_to_ordinary_all_gather_on_a_single_rank(monke
         )
         is model
     )
+
+    # Replica-only HSDP (dp_replicate=2, dp_shard=1, sp=1) still wraps with FSDP2
+    # (fsdp_enabled=True), but its shard axis has size 1, so low_precision_all_gather
+    # must degrade instead of rejecting disabled mixed precision.
+    class _StubMesh:
+        def __init__(self, shape):
+            self._shape = shape
+            self.ndim = len(shape)
+
+        def size(self, dim=None):
+            return self._shape[dim] if dim is not None else self._shape
+
+    calls = []
+    monkeypatch.setattr(torch_parallelize, "parallelize_model_fsdp2", lambda **kw: calls.append(kw) or kw["model"])
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(
+            fsdp_enabled=True,
+            tp_enabled=False,
+            dp_mode="fsdp2",
+            dp_replicate_enabled=True,
+            dp_shard_enabled=True,
+            device_mesh=object(),
+            fsdp_mesh=_StubMesh((2, 1)),
+        ),
+    )
+    assert (
+        torch_parallelize.build_parallelize_model(
+            model,
+            low_precision_all_gather=["mxfp8"],
+            mixed_precision=MixedPrecisionConfig(enable=False),
+            init_device="meta",
+            enable_gradient_checkpointing=False,
+        )
+        is model
+    )
+    assert calls[0]["low_precision_all_gather"] == ()
+
+    # When the shard axis spans > 1 rank (e.g. dp_replicate=2 with dp_shard_sp=2),
+    # validation still applies and rejects disabled mixed precision.
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(
+            fsdp_enabled=True,
+            tp_enabled=False,
+            dp_mode="fsdp2",
+            dp_replicate_enabled=True,
+            dp_shard_enabled=True,
+            device_mesh=object(),
+            fsdp_mesh=_StubMesh((2, 2)),
+        ),
+    )
+    with pytest.raises(ValueError, match="requires native FSDP2"):
+        torch_parallelize.build_parallelize_model(
+            model,
+            low_precision_all_gather=["mxfp8"],
+            mixed_precision=MixedPrecisionConfig(enable=False),
+            init_device="meta",
+            enable_gradient_checkpointing=False,
+        )
 
 
 def test_fp8_all_gather_is_opt_in():
