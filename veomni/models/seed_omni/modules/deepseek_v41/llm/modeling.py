@@ -78,7 +78,13 @@ from ...base.sp_shard import (
     split_sp_sharded_tensor,
 )
 from ...module_modeling_base import PretrainedOmniModule
-from ..checkpoint_tensor_converter import QUANT_BLOCK_SIZE, SCALE_DTYPE, SCALE_FMT, quantized_storage_dtype
+from ..checkpoint_tensor_converter import (
+    QUANT_BLOCK_SIZE,
+    SCALE_DTYPE,
+    SCALE_FMT,
+    quantized_storage_dtype,
+    validate_deepinfer_gemm_ops,
+)
 from .configuration import DeepseekV41LlmConfig
 
 
@@ -2013,6 +2019,7 @@ class DeepseekV41Backbone(nn.Module):
 
     def __init__(self, config: DeepseekV41LlmConfig) -> None:
         super().__init__()
+        validate_deepinfer_gemm_ops(config)
         self.config = config
         self.layers = nn.ModuleList(
             [DeepseekV41DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
@@ -2900,6 +2907,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         return create_deepseek_v41_llm_checkpoint_tensor_converter(model)
 
     def __init__(self, config: DeepseekV41LlmConfig) -> None:
+        validate_deepinfer_gemm_ops(config)
         super().__init__(config)
         self.config = config
         self.model = DeepseekV41Backbone(config)

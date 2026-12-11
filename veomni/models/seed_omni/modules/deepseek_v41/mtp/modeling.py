@@ -44,7 +44,7 @@ from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, 
 from ....utils.conversation import ConversationItem
 from ...base.sp_shard import split_sp_sharded_tensor
 from ...module_modeling_base import PretrainedOmniModule
-from ..checkpoint_tensor_converter import quantized_storage_dtype
+from ..checkpoint_tensor_converter import quantized_storage_dtype, validate_deepinfer_gemm_ops
 from ..llm.modeling import (
     DeepseekV4RMSNorm,
     DeepseekV41Attention,
@@ -387,6 +387,7 @@ class DeepseekV41MtpBackbone(nn.Module):
 
     def __init__(self, config: DeepseekV41MtpConfig) -> None:
         super().__init__()
+        validate_deepinfer_gemm_ops(config)
         self.config = config
         self.mtp = build_dspark_blocks(config)
         self.rotary_emb = DeepseekV41RotaryEmbedding(config)
@@ -662,6 +663,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         return create_deepseek_v41_mtp_checkpoint_tensor_converter(model)
 
     def __init__(self, config: DeepseekV41MtpConfig) -> None:
+        validate_deepinfer_gemm_ops(config)
         super().__init__(config)
         self.config = config
         self.model = DeepseekV41MtpBackbone(config)
