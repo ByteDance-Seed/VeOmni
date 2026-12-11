@@ -132,6 +132,7 @@ from . import (  # noqa: F401  E402
     qwen3_moe,
     qwen3omni,
     qwen3vl,
+    qwen4,
     text_encoder,
 )
 

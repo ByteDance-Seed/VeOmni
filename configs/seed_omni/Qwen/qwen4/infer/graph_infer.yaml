@@ -1,0 +1,25 @@
+# Qwen4 standard autoregressive inference FSM (text + image + video understanding).
+#
+# prompt_encode: vision encodes media -> text_encoder embeds prompt -> ple looks up
+# prompt n-gram embeddings -> llm prefills 40-layer hybrid GDN/QSA cache.
+# text_ar: text_encoder samples next token (emits text_done on EOS / <|im_end|>) ->
+# ple looks up new token -> llm decodes 1 token.
+initial: prompt_encode
+
+states:
+  prompt_encode:
+    body:
+      - { from: qwen4_vision,       to: qwen4_ple }
+      - { from: qwen4_text_encoder, to: qwen4_ple }
+      - { from: qwen4_ple,          to: qwen4_llm }
+      - { from: qwen4_llm,          to: end }
+    transitions:
+      - { condition: { type: default }, next_state: text_ar }
+
+  text_ar:
+    body:
+      - { from: qwen4_text_encoder, to: qwen4_ple }
+      - { from: qwen4_ple,          to: qwen4_llm }
+      - { from: qwen4_llm,          to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
