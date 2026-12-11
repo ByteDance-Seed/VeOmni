@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.arguments import GradientCheckpointingConfig
+from veomni.arguments import GradientCheckpointingConfig, MixedPrecisionConfig
 from veomni.arguments.arguments_types import DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES
 from veomni.distributed.torch_compile import CompileConfig
 from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
@@ -98,10 +98,12 @@ def test_parallelize_forwards_module_skip_decision(
                 fsdp_mode="fsdp2",
                 fsdp_scope="module",
                 reshard_after_forward=True,
-                mixed_precision=SimpleNamespace(enable=False),
+                mixed_precision=MixedPrecisionConfig(enable=False),
                 forward_prefetch=False,
                 offload=False,
                 offload_pin_memory=False,
+                cpu_offload_extra_parallel_names=[],
+                cpu_offload_exclude_module_patterns=[],
                 low_precision_reduce_scatter_comm=False,
                 low_precision_reduce_scatter_min_bytes=DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
                 low_precision_all_gather=low_precision_all_gather,
