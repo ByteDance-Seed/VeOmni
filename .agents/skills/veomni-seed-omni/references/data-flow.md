@@ -74,9 +74,9 @@ chat templates, raw data transforms, or request preprocessing.
     geometry/raw IDs).
   - Pass **cross-module auxiliary activations and handoff state** via explicit
     `batch` keys returned from `post_forward` and consumed as explicit kwargs in
-    `pre_forward`, clearing each key to `None` only after its **last** consumer
-    runs (or using distinct per-consumer keys for fan-out edges). Pass **FSM
-    step state** via explicit `ctx` keys returned from and accepted by
+    `pre_forward`, assigning a distinct key per consumer on fan-out edges so
+    each consumer safely clears its own key to `None` in `post_forward`. Pass
+    **FSM step state** via explicit `ctx` keys returned from and accepted by
     `generate*` endpoints. Do **not** create a `carrier.py` side-channel or
     stash batch/step-level state onto `conversation_list[0][0].meta`.
 - **Zero-sync host metadata**:
