@@ -98,7 +98,8 @@ class OptimizerConfig:
                 "offloaded by model.accelerator.fsdp_config.offload); 'cpu' keeps the optimizer states "
                 "in host buffers, lowering peak device memory (supported for type='adamw' and "
                 "type='muon': both optimizers stream their state in budget-sized batches; under "
-                "type='muon' the Muon leaves stream their momentum and the AdamW leaf its moments)."
+                "type='muon' the Muon leaves stream their momentum and the AdamW leaf its moments). "
+                "It cannot be combined with selective ExtraParallel CPU offload."
             )
         },
     )
@@ -839,6 +840,14 @@ class FSDPConfig:
             )
         },
     )
+    cpu_offload_extra_parallel_names: List[str] = field(
+        default_factory=list,
+        metadata={"help": "CPU-offload selected ExtraParallel parameter/gradient groups (currently ep only)."},
+    )
+    cpu_offload_exclude_module_patterns: List[str] = field(
+        default_factory=list,
+        metadata={"help": "Keep matching selected expert modules resident on the accelerator; complete FQN patterns."},
+    )
     expert_fsdp_shard_dim: Optional[int] = field(
         default=None,
         metadata={
@@ -901,6 +910,13 @@ class FSDPConfig:
     hyper_parallel: HyperParallelFSDPConfig = field(default_factory=HyperParallelFSDPConfig)
 
     def __post_init__(self):
+        if self.cpu_offload_exclude_module_patterns and not self.cpu_offload_extra_parallel_names:
+            raise ValueError("Resident module exclusions require selective ExtraParallel CPU offload")
+        if self.cpu_offload_extra_parallel_names:
+            if self.fsdp_mode != "fsdp2" or self.offload or self.extra_parallel_only:
+                raise ValueError("Selective ExtraParallel CPU offload requires FSDP2 and global offload=False")
+            if self.cpu_offload_extra_parallel_names != ["ep"]:
+                raise ValueError("Only the ep ExtraParallel axis supports selective CPU offload")
         if self.fsdp_mode not in ("ddp", "fsdp2", "hyper_fsdp2", "eager"):
             raise ValueError(
                 f"Unsupported fsdp_mode={self.fsdp_mode!r}. FSDP1 has been removed; "
@@ -2286,6 +2302,10 @@ class ModelArguments(BaseModelArguments):
             raise ValueError(
                 "model.optimizer.state_offload='cpu' cannot be combined with "
                 "model.accelerator.fsdp_config.offload; both move training state to host."
+            )
+        if self.optimizer.state_offload == "cpu" and self.accelerator.fsdp_config.cpu_offload_extra_parallel_names:
+            raise ValueError(
+                "model.optimizer.state_offload='cpu' cannot be combined with selective ExtraParallel CPU offload."
             )
         # extra_parallel_stream_load only runs on the every-rank-reads path, so it is
         # mutually exclusive with broadcast_model_weights_from_rank0. Fail early
