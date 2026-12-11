@@ -74,3 +74,7 @@ Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `d
 `TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig` in `veomni/trainer/text_dpo_trainer.py`: `beta`, `loss_type`, `label_smoothing`, etc.), cloning a frozen reference runtime from `model`.
 
 For complete general field lists and defaults, inspect `veomni/arguments/arguments_types.py` (and `veomni/trainer/text_dpo_trainer.py` for `DPOConfig`).
+
+## Additional configuration
+
+- `train.profile.start_step` and `end_step` count completed steps from the restored `global_step`. See [Ascend profiling](../hardware_support/ascend_npu.md#ascend-trace-analysis) for the analysis and upload options.
