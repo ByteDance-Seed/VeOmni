@@ -377,16 +377,18 @@ class Glm5NextTextTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        # Keep router math in FP32 under BF16/FP16 model dtype (matches HF).
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_group = config.n_group
         self.topk_group = config.topk_group
         self.norm_topk_prob = config.norm_topk_prob
-        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts))
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.view(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
         scores = router_logits.sigmoid()
         scores_for_choice = scores + self.e_score_correction_bias
         group_scores = (
@@ -493,12 +495,13 @@ class Glm5NextTextHyperConnection(nn.Module):
         self.input_norm = Glm5NextTextUnweightedRMSNorm(eps=config.rms_norm_eps)
         mix = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
-        self.base = nn.Parameter(torch.empty(mix))
+        # base/scale stay FP32 under low-precision model dtype (matches HF).
+        self.base = nn.Parameter(torch.empty(mix, dtype=torch.float32))
         # 3 = number of outputs from the mHC mapping: `pre` (input projection
         # weights), `post` (sublayer output projection weights), `comb` (the
         # H×H residual combine matrix that gets Sinkhorn-projected onto the
         # doubly-stochastic manifold). Each output gets its own learned scale.
-        self.scale = nn.Parameter(torch.empty(3))
+        self.scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         self.veomni_mhc_pre = VeomniOp("mhc", "pre", config.ops_config.mhc_implementation)
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -544,8 +547,9 @@ class Glm5NextTextForgetGate(nn.Module):
 
         self.f_a_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
         self.f_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
-        self.dt_bias = nn.Parameter(torch.empty(self.qkv_dim))
-        self.A_log = nn.Parameter(torch.empty(self.num_heads))
+        # Forget-gate rate parameters stay FP32 under low-precision model dtype.
+        self.dt_bias = nn.Parameter(torch.empty(self.qkv_dim, dtype=torch.float32))
+        self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
 
         self.safe_gate_lower_bound = config.linear_lower_bound
 
@@ -863,6 +867,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         self.v_proj = nn.Linear(self.hidden_size, self.qkv_dim, bias=False)
 
         self.conv_dim = self.qkv_dim * 3
+        # Short-conv weights stay FP32 under BF16/FP16 model dtype (matches HF).
         self.conv1d = nn.Conv1d(
             in_channels=self.conv_dim,
             out_channels=self.conv_dim,
@@ -870,6 +875,7 @@ class Glm5NextTextLinearAttention(nn.Module):
             kernel_size=self.conv_kernel_size,
             groups=self.conv_dim,
             padding=self.conv_kernel_size - 1,
+            dtype=torch.float32,
         )
 
         self.forget_gate = Glm5NextTextForgetGate(config)
@@ -1918,8 +1924,23 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
         "hidden_states": Glm5NextTextDecoderLayer,
         "router_logits": OutputRecorder(Glm5NextTextTopkRouter, index=0),
     }
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "conv1d", "dt_bias", "A_log"]
+    # Mirror HF 5.24.1: these stay FP32 when the rest of the model is BF16/FP16.
+    _keep_in_fp32_modules_strict = [
+        "e_score_correction_bias",
+        "gate.weight",
+        "conv1d",
+        "dt_bias",
+        "A_log",
+        "attn_hc.base",
+        "attn_hc.scale",
+        "ffn_hc.base",
+        "ffn_hc.scale",
+    ]
     _keys_to_ignore_on_load_unexpected = [r"layers\.45\.", r"layers\.\d+\.shared_head\."]
+
+    def get_ignore_modules_in_mixed_precision(self):
+        """Shard FP32 MoE router weights in a dedicated FSDP unit outside mixed-precision downcasting."""
+        return (Glm5NextTextTopkRouter,)
 
     @torch.no_grad()
     def _init_weights(self, module):

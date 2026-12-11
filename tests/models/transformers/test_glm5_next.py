@@ -82,6 +82,31 @@ def test_glm5_next_text_mlp_bf16_matches_hf():
             assert torch.equal(hf_param.grad, our_param.grad)
 
 
+def test_glm5_next_keeps_hf_fp32_modules_under_bf16():
+    """BF16 init must retain HF's FP32-strict modules (conv1d, router, mHC, forget-gate)."""
+    model = build_foundation_model(
+        config_path=_tiny_mm_config(),
+        weights_path=None,
+        init_device="cpu",
+        torch_dtype="bfloat16",
+        attn_implementation="sdpa",
+        ops_implementation=eager_ops_config(),
+    )
+    text = model.model.language_model
+    linear = next(layer.self_attn for layer in text.layers if layer.block_type == "linear_attention")
+    sparse = next(layer.mlp for layer in text.layers if layer.mlp.__class__.__name__ == "Glm5NextTextMoE")
+    assert linear.conv1d.weight.dtype == torch.float32
+    assert linear.forget_gate.A_log.dtype == torch.float32
+    assert linear.forget_gate.dt_bias.dtype == torch.float32
+    assert sparse.gate.weight.dtype == torch.float32
+    assert sparse.gate.e_score_correction_bias.dtype == torch.float32
+    assert text.layers[0].attn_hc.base.dtype == torch.float32
+    assert text.layers[0].attn_hc.scale.dtype == torch.float32
+    assert text.layers[0].ffn_hc.base.dtype == torch.float32
+    assert text.layers[0].ffn_hc.scale.dtype == torch.float32
+    assert model.get_ignore_modules_in_mixed_precision() == (type(sparse.gate),)
+
+
 def test_glm5_next_text_eager_matches_hf(monkeypatch):
     import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
 
