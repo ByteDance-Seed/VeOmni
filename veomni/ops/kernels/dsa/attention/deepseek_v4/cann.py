@@ -187,7 +187,7 @@ def _packed_context_parallel_call(
     boundary may fall inside it. The gathered KV is in global row order, hence the
     samples that intersect the shard cover a contiguous KV range: the KV range is
     handed over as packed segments that are longer than their query segments by the
-    prefix rows each query still attends to (``cu_seqlens_ori_kv``), which is the
+    prefix rows each query still attends to (``packed_kv_lengths``), which is the
     shape MindSpeed-LLM calls prefix KV. Queries and mask modes keep counting from
     each sample's first row, so causality and the sliding window are unchanged.
 
@@ -286,11 +286,13 @@ def _packed_context_parallel_call(
                 segment_topk,
                 softmax_scale=sm_scale,
                 cmp_ratio=compress_ratio,
-                # The compressed table is aligned to each segment's KV prefix, not to its
-                # query count, so the mask's pre-compression remainder is the KV remainder --
-                # the same value the TND branch of the wrapper derives from cu_seqlens.
-                cmp_residual_kv=torch.tensor(
-                    [length % compress_ratio for length in kv_lengths], dtype=torch.int32, device=q.device
+                # Only the single-segment BSND row reads this: the compressed table is
+                # aligned to the KV prefix there, and a run with more than one segment
+                # states the same extents through ``packed_kv_lengths``.
+                cmp_residual_kv=(
+                    torch.tensor([kv_lengths[0] % compress_ratio], dtype=torch.int32, device=q.device)
+                    if len(q_slices) == 1
+                    else None
                 ),
                 ori_mask_mode=_ORI_SLIDING_CAUSAL_MASK_MODE,
                 cmp_mask_mode=_CMP_SEGMENT_CAUSAL_MASK_MODE,
@@ -298,13 +300,9 @@ def _packed_context_parallel_call(
                 ori_win_right=0,
                 sinks=attn_sink.to(dtype=torch.float32),
                 packed_sequence_slices=tuple(q_slices),
-                # A single segment cannot express a prefix through boundaries: the
-                # vendor's BSND row takes the longer KV buffer as the prefix instead.
-                cu_seqlens_ori_kv=(
-                    torch.tensor([0, *accumulate(kv_lengths)], dtype=torch.int32, device=q.device)
-                    if len(q_slices) > 1
-                    else None
-                ),
+                # A single segment cannot express a prefix through lengths: the vendor's
+                # BSND row takes the longer KV buffer as the prefix instead.
+                packed_kv_lengths=tuple(kv_lengths) if len(q_slices) > 1 else None,
             )
         )
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)

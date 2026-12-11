@@ -980,8 +980,10 @@ def test_attention_packed_context_parallel_serves_the_shard_with_one_tnd_call(
     assert cann_idx[0, :, 0].tolist() == [0] * 12
     assert cann_idx.shape[-1] == 1
     assert kwargs["packed_sequence_slices"] == ((0, 6), (6, 12))
-    assert kwargs["cu_seqlens_ori_kv"].tolist() == [0, 6, 12]
-    assert kwargs["cmp_residual_kv"].tolist() == [6 % _RATE, 6 % _RATE]
+    # Each segment's KV extent is the Python length the adapter already knows, so the
+    # vendor derives the boundaries, the remainder and the metadata on the host.
+    assert kwargs["packed_kv_lengths"] == (6, 6)
+    assert kwargs["cmp_residual_kv"] is None
 
 
 def test_attention_packed_context_parallel_leaves_short_samples_to_eager(flash_mla: _FlashMlaRecorder, cp_shard: None):
@@ -1236,10 +1238,9 @@ def test_sparse_flash_mla_rejects_kv_extents_without_packed_segments():
     # A single segment runs the BSND layout, which states the prefix by passing the
     # longer KV buffer; a per-segment extent list would be silently dropped there.
     q = ori_kv = cmp_kv = torch.zeros(1, 1, 1, 8, dtype=torch.bfloat16)
-    cu_seqlens_ori_kv = torch.tensor([0, 1], dtype=torch.int32)
 
     with pytest.raises(ValueError, match="needs a packed TND call"):
-        vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, cmp_kv, None, cu_seqlens_ori_kv=cu_seqlens_ori_kv)
+        vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, cmp_kv, None, packed_kv_lengths=(1,))
     with pytest.raises(ValueError, match="needs a packed TND call"):
         vendor_flash_mla.npu_sparse_flash_mla(
             q,
@@ -1247,8 +1248,42 @@ def test_sparse_flash_mla_rejects_kv_extents_without_packed_segments():
             cmp_kv,
             None,
             packed_sequence_slices=((0, 1),),
-            cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+            packed_kv_lengths=(1,),
         )
+
+
+def test_sparse_flash_mla_builds_the_tnd_plan_once_per_geometry(monkeypatch: pytest.MonkeyPatch):
+    class _VendorOps:
+        def __init__(self) -> None:
+            self.metadata_calls: list[dict[str, Any]] = []
+
+        def sparse_flash_mla_metadata(self, **kwargs: Any) -> Tensor:
+            self.metadata_calls.append(kwargs)
+            return torch.empty(1, dtype=torch.int32)
+
+    ops = _VendorOps()
+    monkeypatch.setattr(vendor_flash_mla, "_custom_ops", lambda: ops)
+    try:
+        plan = vendor_flash_mla.get_sparse_flash_mla_tnd_plan(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+
+        # The extents stay on the host, so boundaries, remainder and maxima all come
+        # out of the Python lengths: two segments, the first longer than its queries.
+        assert plan.cu_seqlens_q.tolist() == [0, 6, 12]
+        assert plan.cu_seqlens_ori_kv.tolist() == [0, 9, 15]
+        assert plan.cu_seqlens_cmp_kv.tolist() == [0, 2, 3]
+        assert plan.cmp_residual_kv.tolist() == [9 % _RATE, 6 % _RATE]
+        assert (plan.max_seqlen_q, plan.max_seqlen_ori_kv, plan.max_seqlen_cmp_kv) == (6, 9, 2)
+        assert len(ops.metadata_calls) == 1
+        # The same geometry reuses the plan, so per-layer steady state runs no metadata
+        # op and reads no device value.
+        vendor_flash_mla.get_sparse_flash_mla_tnd_plan(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+        assert len(ops.metadata_calls) == 1
+    finally:
+        vendor_flash_mla.get_sparse_flash_mla_tnd_plan.cache_clear()
 
 
 def test_indexer_canonical_position_ids_uses_causal_plan(fake_ops: _FakeOps):
