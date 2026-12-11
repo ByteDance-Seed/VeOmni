@@ -2591,3 +2591,13 @@ def test_direct_multi_checkpoint_applies_returned_scheduler_state(tmp_path):
     for actual, expected in zip(target.parameters(), model.parameters(), strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert scheduler.state_dict() == target_scheduler.state_dict()
+
+
+@pytest.mark.parametrize("parameters", [{"nested": [{1: 1}]}, {"tuple": (1, 2)}, {"float": float("inf")}])
+def test_scheduler_recipe_rejects_noncanonical_values(parameters):
+    from veomni.optim.lr_scheduler import register_checkpoint_scheduler
+
+    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.ones(2))])
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda index: 1.0)
+    with pytest.raises(ValueError, match="finite JSON"):
+        register_checkpoint_scheduler(scheduler, name="test", version=1, parameters=parameters)

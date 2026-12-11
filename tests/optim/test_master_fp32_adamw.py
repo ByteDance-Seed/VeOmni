@@ -158,3 +158,25 @@ def test_full_fp32_moments_reference_and_reload():
             for key in ("master_weight", "exp_avg", "exp_avg_sq"):
                 assert torch.equal(resumed.state[p][key], opt.state[p][key])
             opt = resumed
+
+
+@pytest.mark.parametrize("chunk_size", [-1, 0, 1.5, True])
+def test_invalid_group_chunk_size_leaves_optimizer_unchanged(chunk_size):
+    from veomni.optim.master_fp32_adamw import MasterFP32AdamW
+
+    parameter = torch.nn.Parameter(torch.ones(2))
+    other = torch.nn.Parameter(torch.ones(2))
+    with pytest.raises(ValueError, match="chunk_size"):
+        MasterFP32AdamW([{"params": [parameter], "chunk_size": chunk_size}])
+
+    optimizer = MasterFP32AdamW([parameter])
+    parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+    saved = optimizer.state_dict()
+    invalid = optimizer.state_dict()
+    invalid["param_groups"][0]["chunk_size"] = chunk_size
+    with pytest.raises(ValueError, match="chunk_size"):
+        optimizer.add_param_group({"params": [other], "chunk_size": chunk_size})
+    with pytest.raises(ValueError, match="chunk_size"):
+        optimizer.load_state_dict(invalid)
+    torch.testing.assert_close(optimizer.state_dict(), saved, rtol=0, atol=0)

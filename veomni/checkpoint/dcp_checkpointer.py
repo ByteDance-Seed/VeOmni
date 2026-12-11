@@ -2612,7 +2612,7 @@ class DistributedCheckpointer(CheckpointerBase):
             cls._save_extra_state(checkpoint_dir=write_root, state=state)
         except BaseException as exc:
             error = exc
-        raise_if_any_rank_failed(error, "preparing checkpoint files")
+        raise_if_any_rank_failed(error, "preparing checkpoint files", group=stage_group)
         extra_digest = None
         if multi:
             error = None
@@ -2622,9 +2622,9 @@ class DistributedCheckpointer(CheckpointerBase):
                     raise RuntimeError("MultiOptimizer checkpoint sidecar presence does not match this save")
             except BaseException as exc:
                 error = exc
-            raise_if_any_rank_failed(error, "hashing MultiOptimizer extra state")
+            raise_if_any_rank_failed(error, "hashing MultiOptimizer extra state", group=stage_group)
             try:
-                initial_layout = finish_multi_layout(captured_layout, extra_digest)
+                initial_layout = finish_multi_layout(captured_layout, extra_digest, group=stage_group)
             except BaseException:
                 if stage_path is not None and _local_rank() == 0:
                     shutil.rmtree(stage_path, ignore_errors=True)

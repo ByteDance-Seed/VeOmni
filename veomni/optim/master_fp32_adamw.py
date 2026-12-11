@@ -11,7 +11,8 @@ including decoupled weight decay; only the compute copy is rounded.
 import copy
 import math
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from itertools import chain
 
 import torch
@@ -52,6 +53,18 @@ def _wrap_local_like_parameter(local, param):
     )
 
 
+_PROVEN_DCP_STATE_LAYOUT = ContextVar("_PROVEN_DCP_STATE_LAYOUT", default=False)
+
+
+@contextmanager
+def _proven_dcp_state_layout():
+    token = _PROVEN_DCP_STATE_LAYOUT.set(True)
+    try:
+        yield
+    finally:
+        _PROVEN_DCP_STATE_LAYOUT.reset(token)
+
+
 def _align_state_to_parameter(tensor, param):
     """Restore an ExtraParallel-dropped DTensor to the parameter's runtime mesh.
 
@@ -71,6 +84,9 @@ def _align_state_to_parameter(tensor, param):
     if tensor.device_mesh == param.device_mesh and tensor.placements == param.placements:
         return tensor
 
+    if not _PROVEN_DCP_STATE_LAYOUT.get():
+        raise RuntimeError("Optimizer checkpoint DTensor mesh/placements do not match parameter")
+
     # A single ExtraParallel dimension is removed on load. Keep the FSDP/HSDP
     # prefix placements and reject every other mismatch rather than guessing.
     if len(tensor.placements) + 1 != len(param.placements):
@@ -86,16 +102,26 @@ def _align_state_to_parameter(tensor, param):
     return _wrap_local_like_parameter(local, param)
 
 
+def _validate_chunk_size(chunk_size):
+    if type(chunk_size) is not int or chunk_size <= 0:
+        raise ValueError("AdamW chunk_size must be a positive integer")
+
+
 class MasterFP32AdamW(Optimizer):
     requires_exact_state_dtypes = True
     moment_dtype = torch.bfloat16
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0, chunk_size=4194304):
-        if lr < 0 or eps < 0 or weight_decay < 0 or chunk_size <= 0:
+        _validate_chunk_size(chunk_size)
+        if lr < 0 or eps < 0 or weight_decay < 0:
             raise ValueError("Invalid AdamW hyperparameters")
         if not all(0 <= beta < 1 for beta in betas):
             raise ValueError("Invalid AdamW betas")
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, chunk_size=chunk_size))
+
+    def add_param_group(self, param_group):
+        _validate_chunk_size(param_group.get("chunk_size", self.defaults["chunk_size"]))
+        super().add_param_group(param_group)
 
     def load_state_dict(self, state_dict):
         # PyTorch's default loader casts floating-point state to the compute
@@ -111,6 +137,8 @@ class MasterFP32AdamW(Optimizer):
 
         groups = self.param_groups
         saved_groups = copy.deepcopy(state_dict["param_groups"])
+        for saved in saved_groups:
+            _validate_chunk_size(saved.get("chunk_size"))
         if len(groups) != len(saved_groups):
             raise ValueError("loaded state dict has a different number of parameter groups")
         if any(
