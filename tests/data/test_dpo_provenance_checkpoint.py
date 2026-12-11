@@ -11,6 +11,7 @@
 import copy
 import io
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -501,7 +502,7 @@ def test_dpo_epoch_end_refreshes_checkpoint_position_without_changing_sft_behavi
     callback.save_global_state.assert_not_called()
 
 
-def test_dpo_epoch_refresh_capture_failure_invalidates_the_step(tmp_path):
+def test_dpo_epoch_refresh_capture_failure_preserves_the_step(tmp_path):
     from tests.checkpoints.test_multi_optimizer_trainer_step import _complete_stub_checkpoint, _trainer
     from veomni.checkpoint import layout
 
@@ -513,9 +514,11 @@ def test_dpo_epoch_refresh_capture_failure_invalidates_the_step(tmp_path):
     callback.trainer = trainer
     callback._last_saved_step = 3
     callback.state_dict = MagicMock(side_effect=ValueError("injected cursor failure"))
+    before = Path(layout.manifest_path(root)).read_bytes()
     with pytest.raises(ValueError, match="injected cursor failure"):
         callback.save_global_state(SimpleNamespace(global_step=3, epoch=0), refresh_epoch_state=True)
-    assert not layout.checkpoint_is_complete(root)
+    assert layout.checkpoint_is_complete(root)
+    assert Path(layout.manifest_path(root)).read_bytes() == before
 
 
 @pytest.mark.parametrize("same_output", [False, True])
@@ -1332,7 +1335,6 @@ def test_strict_multi_dpo_pending_epoch_sidecar_survives_second_resume(tmp_path,
         return trainer
 
     monkeypatch.setattr(layout, "checkpoint_is_complete", lambda _: True)
-    monkeypatch.setattr(layout, "read_manifest", lambda _: {"model_state": True, "global_step": 3, "world_size": 1})
     original = make_trainer(False)
     iterator = iter(original.train_dataloader)
     for _ in range(3):
@@ -1353,7 +1355,9 @@ def test_strict_multi_dpo_pending_epoch_sidecar_survives_second_resume(tmp_path,
     assert resumed.model.checkpoint._last_saved_optimizer_generation == "source"
     resumed._dpo_epoch_complete = True
     first.on_epoch_end(resumed.state)
-    extra = torch.load(layout.extra_state_path(root, 0), map_location="cpu", weights_only=False)
+    extra = torch.load(
+        layout.extra_state_path(layout.trainer_state_root(root), 0), map_location="cpu", weights_only=False
+    )
     assert extra["_veomni_optimizer_generations"] == {"model": "source"}
     assert extra["dpo_position"]["epoch_complete"] is True
 

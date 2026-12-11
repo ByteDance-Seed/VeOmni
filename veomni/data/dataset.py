@@ -1333,7 +1333,7 @@ class WeightedMultiSourceDataset(IterableDataset):
             source_state = states.get(source_id)
             if source_state is None or not callable(getattr(dataset, "load_state_dict", None)):
                 raise ValueError(f"multi-source checkpoint cannot restore source {source_id!r}")
-            if isinstance(dataset, IterativeDataset):
+            if type(dataset) is IterativeDataset:
                 dataset.validate_state_dict(
                     source_state,
                     worker_geometry=geometry,

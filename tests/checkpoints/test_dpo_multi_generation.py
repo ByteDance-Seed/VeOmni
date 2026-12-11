@@ -63,7 +63,9 @@ def test_dpo_pending_epoch_refresh_preserves_loaded_generation_and_cursor(tmp_pa
     resumed = GlobalStateCallback(trainer)
     resumed._last_saved_step = 3
     resumed.on_epoch_end(state)
-    root = layout.step_dir(str(tmp_path), 3)
+    step_root = layout.step_dir(str(tmp_path), 3)
+    root = layout.trainer_state_root(step_root)
+    assert root != step_root
     extra = torch.load(layout.extra_state_path(root, 0), map_location="cpu", weights_only=False)
     cursor = torch.load(layout.loader_path(root, 0), map_location="cpu", weights_only=False)
     assert extra["_veomni_optimizer_generations"] == {"model": "source"}
@@ -79,6 +81,22 @@ def test_dpo_pending_epoch_refresh_preserves_loaded_generation_and_cursor(tmp_pa
     with pytest.raises(RuntimeError, match="same-step MultiOptimizer checkpoint generation"):
         resumed.on_epoch_end(state)
     assert extra_path.read_bytes() == before
+    assert layout.trainer_state_root(step_root) == root
+
+    # A failed epoch refresh keeps the preceding manifest and cursor usable.
+    manager._last_saved_step = 3
+    manager._last_saved_optimizer_generation = "source"
+    from unittest.mock import patch
+
+    with patch.object(torch, "save", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            resumed.on_epoch_end(state)
+    assert layout.trainer_state_root(step_root) == root
+    assert resumed._read_current(step_root)["train_dataloader"] == {"buffer": [1, 2]}
+
+    torch.save(cursor | {"_veomni_trainer_cursor_identity": {"step": 4}}, layout.loader_path(root, 0))
+    with pytest.raises(ValueError, match="cursor identity"):
+        resumed._read_current(step_root)
 
 
 def test_dpo_verified_loaded_receipt_prevents_rewriting_same_epoch_step(tmp_path):

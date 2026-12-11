@@ -3811,8 +3811,12 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen4ExpCausalLMOutputWithLogProbs:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
         # --- Patch.1: Forward the packed position-id layout to the VLM model. ---
         position_ids_layout, loss_weights = kwargs.pop("qwen4_exp_position_ids_layout", None), pop_loss_weights(kwargs)
         # --- Patch.1 ---
@@ -3828,6 +3832,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             qwen4_exp_position_ids_layout=position_ids_layout,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -3857,8 +3862,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # the sequence-local padding mask that matches local router logits under
         # Ulysses, consistent with Qwen3.5-MoE.
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
-            router_attention_mask = attention_mask
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
             parallel_state = get_parallel_state()
             sp_enabled, sp_group, _, _ = _qwen4_exp_sequence_parallel_state(parallel_state)
             if (
