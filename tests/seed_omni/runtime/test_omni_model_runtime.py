@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.arguments import MixedPrecisionConfig
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
 from veomni.models.seed_omni.mixins.inference_module_mixin import InferenceModuleMixin, post_generate, pre_generate
@@ -450,10 +451,12 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
                 # the compile path reachable (a `ddp` wrap would select no child).
                 fsdp_mode="fsdp2",
                 reshard_after_forward=True,
-                mixed_precision=SimpleNamespace(enable=False),
+                mixed_precision=MixedPrecisionConfig(enable=False),
                 forward_prefetch=False,
                 offload=False,
                 offload_pin_memory=False,
+                cpu_offload_extra_parallel_names=[],
+                cpu_offload_exclude_module_patterns=[],
                 max_load_broadcast_size=20.0,
                 low_precision_all_gather=["fp8", "mxfp8"],
                 expert_fsdp_shard_dim=0,
@@ -493,7 +496,7 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
         lambda name: nullcontext(),
     )
     monkeypatch.setattr(
-        "veomni.models.seed_omni.omni_module_runtime.composed_model_owns_wrap",
+        "veomni.models.seed_omni.omni_model_runtime.composed_model_owns_wrap",
         lambda acc: True,
     )
     monkeypatch.setattr(
@@ -605,6 +608,8 @@ def test_composed_wrap_for_inference_disables_mixed_precision(monkeypatch):
                     max_load_broadcast_size=20.0,
                     low_precision_all_gather=["mxfp8"],
                     expert_fsdp_shard_dim=None,
+                    cpu_offload_extra_parallel_names=[],
+                    cpu_offload_exclude_module_patterns=[],
                 ),
                 gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),
                 torch_compile=SimpleNamespace(enable=False),

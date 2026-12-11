@@ -173,6 +173,9 @@ class OmniModuleRuntime(VeOmniModelRuntime):
         self.lr_scheduler = None
         self._global_accelerator = global_accelerator
 
+        if getattr(args.accelerator.fsdp_config.mixed_precision, "npu_expert_fp32_wgrad", False):
+            raise ValueError("NPU expert FP32 wgrad is unsupported by SeedOmni module runtime")
+
         if for_inference:
             if self.is_eager:
                 self._init_eager_inference()
