@@ -271,6 +271,10 @@ def _local_layout(
             SwapAdamW,
         ):
             raise RuntimeError("MultiOptimizer checkpoint requires an explicitly supported optimizer leaf")
+        if type(leaf) is DistributedAdafactor and (
+            leaf._optimizer_load_state_dict_pre_hooks or leaf._optimizer_load_state_dict_post_hooks
+        ):
+            raise RuntimeError("Proven Adafactor checkpoint restore does not support optimizer load hooks")
         groups = []
         for group_index, group in enumerate(leaf.param_groups):
             if not group["params"]:
