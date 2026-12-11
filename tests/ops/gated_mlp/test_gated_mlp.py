@@ -677,6 +677,10 @@ def test_qat_row_keeps_the_clamp_in_the_model_dtype(monkeypatch):
     widened = (F.silu(x.float().clamp(max=limit)) * x.float().clamp(min=-limit, max=limit)).bfloat16()
     assert not torch.equal(expected, widened)
 
+    # Explicit clamp_dtype="fp32" widens the clamp before casting back to x.dtype.
+    actual_fp32 = qat_impl.wrapper(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    torch.testing.assert_close(actual_fp32, widened, rtol=0, atol=0)
+
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
@@ -1191,6 +1195,45 @@ def test_torchao_fp8_validates_and_dispatches_three_projections(monkeypatch):
         (mlp.up_proj.weight.shape, "rowwise_with_gw_hp", False),
         (mlp.down_proj.weight.shape, "rowwise_with_gw_hp", False),
     ]
+
+
+@_cpu
+def test_torchao_fp8_honors_explicit_fp32_clamp(monkeypatch):
+    """The TorchAO row widens an explicit FP32 clamp and preserves its gradients."""
+    from veomni.ops.kernels.gated_mlp.standard import torchao as gated_torchao
+
+    def fake_fp8(inp, weight, bias=None, *, recipe, emulated):
+        return F.linear(inp, weight, bias)
+
+    monkeypatch.setattr(gated_torchao, "torchao_fp8_linear", fake_fp8)
+    hidden_dim = 64
+    limit = 10.0
+    eye = torch.eye(hidden_dim, dtype=torch.bfloat16)
+    empty = eye.new_empty(0)
+    mlp = _mlp_from_tensors(eye, empty, eye, empty, eye, empty)
+    torch.manual_seed(0)
+    x = (torch.randn(1, hidden_dim, dtype=torch.bfloat16) * 40).requires_grad_(True)
+
+    actual = gated_torchao.wrapper(
+        mlp,
+        x,
+        dtype="fp8",
+        recipe="rowwise",
+        emulated=True,
+        swiglu_limit=limit,
+        clamp_dtype="fp32",
+    )
+    expected = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    default_width = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, default_width)
+
+    leaves = (x, *mlp.parameters())
+    actual_grads = torch.autograd.grad(actual.sum(), leaves, retain_graph=True)
+    expected_grads = torch.autograd.grad(expected.sum(), leaves)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
 
 
 @_requires_torchao

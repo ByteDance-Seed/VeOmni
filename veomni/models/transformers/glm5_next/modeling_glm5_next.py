@@ -1768,6 +1768,10 @@ class Glm5NextTextAttention(nn.Module):
             scaling=self.scaling,
             **kwargs,
         )
+        # SDPA backends do not consistently zero a query whose sparse mask has
+        # no selected keys. Enforce the same empty-row contract as eager DSA.
+        empty_query_rows = ~topk_indices.ge(0).logical_and(topk_indices.lt(key_states.shape[2])).any(dim=-1)
+        attn_output = attn_output.masked_fill(empty_query_rows[..., None, None], 0.0)
 
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self.o_proj(attn_output)
@@ -2479,10 +2483,11 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
             position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
 
         if precomputed_cu_seqlens is not None:
+            cu_device = torch.device("cpu") if IS_NPU_AVAILABLE else hidden_states.device
             cu_seqlens = precomputed_cu_seqlens.to(
-                hidden_states.device,
+                cu_device,
                 dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-                non_blocking=True,
+                non_blocking=cu_device.type != "cpu",
             )
             max_seqlen = precomputed_max_seqlen
         else:
@@ -2527,7 +2532,7 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
             max_seqlen = max((int(c2 - c1) for c1, c2 in zip(cu_seqlens[:-1], cu_seqlens[1:])), default=0)
 
         # --- Patch.4 ---
-        if IS_NPU_AVAILABLE:
+        if IS_NPU_AVAILABLE and cu_seqlens.device.type != "cpu":
             cu_seqlens = cu_seqlens.cpu()
         # --- Patch.4 ---
 
@@ -3283,6 +3288,14 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             return dict_to_expand
 
         model_kwargs = _expand_dict_for_generation_visual(model_kwargs)
+        if model_kwargs.get("multimodal_metadata") is not None and (
+            model_kwargs.get("image_grid_thw") is not None or model_kwargs.get("video_grid_thw") is not None
+        ):
+            # Visual tensors/grids have been repeated per beam; cached ViT
+            # boundaries must describe the expanded grids rather than the
+            # pre-expansion batch.
+            model_kwargs.pop("multimodal_metadata")
+            collate_multimodal_metadata(model_kwargs, {})
 
         if input_ids is not None:
             input_ids = input_ids.repeat_interleave(expand_size, dim=0)

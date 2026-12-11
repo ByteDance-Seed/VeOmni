@@ -676,6 +676,15 @@ class TestGlm5NextConverter:
         assert converter.num_experts == 16
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_rejects_fp8_release_scale_before_silent_cast(self):
+        converter = Glm5NextCheckpointTensorConverter(num_experts=2)
+        name = "model.layers.0.self_attn.q_b_proj.weight_scale_inv"
+
+        assert converter.can_handle(name)
+        with pytest.raises(ValueError, match="Convert the checkpoint to BF16"):
+            converter.convert(name, torch.ones(1))
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_per_expert_checkpoint_loads_into_fused_experts(self, tmp_path, monkeypatch):
         """Released Flash checkpoints may ship per-expert routed experts under language_model."""
         monkeypatch.setenv("MODELING_BACKEND", "veomni")

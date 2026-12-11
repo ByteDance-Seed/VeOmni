@@ -15,10 +15,12 @@
 """standard gated-MLP blockwise-FP8 QAT implementation.
 
 Mirrors ``standard/eager.py`` except that every projection consumes fake-quantized
-operands. The clamp and ``act_fn(gate) * up`` run in the model dtype on the
-dequantized projection outputs, not in the FP32 space ``eager`` uses: a deployment
-fused kernel consumes BF16 projection outputs and clamps them there, so widening
-to FP32 would train a slightly different function than the one that will run.
+operands. By default (``clamp_dtype='input'``), the clamp and
+``act_fn(gate) * up`` run in the model dtype on the dequantized projection
+outputs, not in the FP32 space ``eager`` uses: a deployment fused kernel consumes
+BF16 projection outputs and clamps them there, so widening to FP32 would train a
+slightly different function than the one that will run. Pass
+``clamp_dtype='fp32'`` explicitly to widen an active clamp to FP32.
 
 The activation is a call argument, not part of the row. Quantization touches only
 the GEMM operands -- ``act_fn`` is an elementwise step between them -- so
@@ -45,7 +47,7 @@ def wrapper(
     dtype: str = "fp8",
     block_size: int = 128,
     activation: str = "silu",
-    clamp_dtype: _eager.ClampDtype = "fp32",
+    clamp_dtype: _eager.ClampDtype = "input",
 ) -> Tensor:
     """Run a gated MLP with blockwise FP8 fake-quantized projections.
 
@@ -55,9 +57,9 @@ def wrapper(
     computes, and refuses an activation no quantizing row evaluates rather than
     falling back to full precision.
 
-    An active clamp always runs in the model dtype (``clamp_dtype='input'``),
-    matching deployment fused kernels. ``clamp_dtype='fp32'`` is accepted for API
-    compatibility with eager callers but does not widen the clamp here.
+    An active clamp defaults to the model dtype (``clamp_dtype='input'``),
+    matching deployment fused kernels; pass ``clamp_dtype='fp32'`` to widen
+    the clamp to FP32 before casting back to ``x.dtype``.
     """
     from .._module import render
 

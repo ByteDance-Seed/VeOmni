@@ -45,6 +45,19 @@ class Glm5NextCheckpointTensorConverter(PerExpertFusedCheckpointTensorConverter)
 
     model_name = "Glm5Next"
 
+    def can_handle(self, name: str) -> bool:
+        """Consume split experts and reject unsupported release FP8 scales."""
+        return name.endswith(".weight_scale_inv") or super().can_handle(name)
+
+    def convert(self, name, tensor):
+        """Convert split BF16 experts or reject an FP8 release checkpoint."""
+        if name.endswith(".weight_scale_inv"):
+            raise ValueError(
+                f"{name}: VeOmni does not dequantize GLM-5.3-Flash FP8 release checkpoints. "
+                "Convert the checkpoint to BF16 before loading it."
+            )
+        return super().convert(name, tensor)
+
 
 def create_glm5_next_checkpoint_tensor_converter(model):
     """Factory registered on model classes via ``_create_checkpoint_tensor_converter``."""

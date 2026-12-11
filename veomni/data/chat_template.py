@@ -612,7 +612,7 @@ class Glm5NextTextChatTemplate(_Glm5NextNativeEncodeMixin, ChatTemplate):
         self._require_glm_native_tokens(required)
         self._require_apply_chat_template(tokenizer_or_processor)
 
-    def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, torch.Tensor]:
+    def encode_messages(self, messages: Sequence[Dict[str, str]], max_seq_len: int = 8192) -> Dict[str, List[int]]:
         normalized = []
         for message in messages:
             item: Dict[str, Any] = {"role": message["role"], "content": message["content"]}
@@ -620,7 +620,7 @@ class Glm5NextTextChatTemplate(_Glm5NextNativeEncodeMixin, ChatTemplate):
                 item["loss_mask"] = message["loss_mask"]
             normalized.append(item)
         tokenized = self._tokenize_and_label(normalized)
-        return {key: value[-max_seq_len:] for key, value in tokenized.items()}
+        return {key: value[-max_seq_len:].tolist() for key, value in tokenized.items()}
 
     def get_jinja_template(self) -> str:
         if not getattr(self.tokenizer, "chat_template", None):

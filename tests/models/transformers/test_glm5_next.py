@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import torch
@@ -81,7 +82,19 @@ def test_glm5_next_text_mlp_bf16_matches_hf():
             assert torch.equal(hf_param.grad, our_param.grad)
 
 
-def test_glm5_next_text_eager_matches_hf():
+def test_glm5_next_text_eager_matches_hf(monkeypatch):
+    import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
+
+    import veomni.models.transformers.glm5_next.modeling_glm5_next as veomni_glm5_next
+
+    # Under transformers>=5.24.1, @use_kernel_func_from_hub_with_fallback dispatches
+    # KDA/conv1d to fla/causal_conv1d GPU kernels when installed, which reject CPU
+    # tensors; unwrap both HF and VeOmni to compare pure-PyTorch eager parity on CPU.
+    for mod in (hf_glm5_next, veomni_glm5_next):
+        for fn_name in ("chunk_kimi_delta_attention", "causal_conv1d_fn"):
+            fn = getattr(mod, fn_name, None)
+            if fn is not None:
+                monkeypatch.setattr(mod, fn_name, inspect.unwrap(fn))
     torch.manual_seed(0)
     config = _tiny_config()
     hf = HFGlm5NextTextModel(config)
@@ -195,6 +208,32 @@ def test_glm5_next_vlm_hooks_and_vision_ops():
     assert batch["multimodal_metadata"]["vit_image_max_seqlen"] == 16
 
 
+def test_glm5_next_beam_expansion_rebuilds_multimodal_metadata():
+    config = _tiny_mm_config()
+    model = _build_ours(config, architecture="Glm5NextForConditionalGeneration")
+    input_ids = torch.tensor([[config.image_start_token_id, config.image_token_id, config.image_end_token_id]])
+    model_kwargs = {
+        "pixel_values": torch.randn(4, 8),
+        "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+    }
+    model.get_metadata_collate_func()(model_kwargs, {})
+    assert model_kwargs["multimodal_metadata"]["vit_image_cu_seqlens"].tolist() == [0, 4]
+
+    expanded_ids, expanded = model._expand_inputs_for_generation(
+        expand_size=2,
+        input_ids=input_ids,
+        **model_kwargs,
+    )
+
+    assert expanded_ids.shape[0] == 2
+    assert expanded["pixel_values"].shape[0] == 8
+    assert expanded["image_grid_thw"].tolist() == [[1, 2, 2], [1, 2, 2]]
+    metadata = expanded["multimodal_metadata"]
+    assert metadata["image_grid_thw_list"] == [[1, 2, 2], [1, 2, 2]]
+    assert metadata["vit_image_cu_seqlens"].tolist() == [0, 4, 8]
+    assert metadata["vit_image_max_seqlen"] == 4
+
+
 def test_glm5_next_shared_dsa_and_attn_ops_sync():
     config = _tiny_config()
     ours = _build_ours(config)
@@ -253,6 +292,8 @@ def test_glm5_next_text_registry_binds_checkpoint_hooks():
 def test_chunk_kda_full_chunk_keeps_finite_grads():
     from veomni.models.transformers.glm5_next.modeling_glm5_next import chunk_kimi_delta_attention
 
+    chunk_kda_eager = inspect.unwrap(chunk_kimi_delta_attention)
+
     torch.manual_seed(0)
     batch, seq, heads, dim = 1, 64, 2, 4
     query = torch.randn(batch, seq, heads, dim, requires_grad=True)
@@ -263,7 +304,7 @@ def test_chunk_kda_full_chunk_keeps_finite_grads():
     g = torch.full((batch, seq, heads, dim), -2.5, requires_grad=True)
     beta = torch.ones(batch, seq, heads)
 
-    out, _ = chunk_kimi_delta_attention(
+    out, _ = chunk_kda_eager(
         query,
         key,
         value,
@@ -587,6 +628,41 @@ def test_eager_dsa_zeros_empty_query_rows():
     assert attn_output.shape == (1, 2, 1, 4)
 
 
+def test_glm5_next_sdpa_backends_zero_only_empty_dsa_query_rows(monkeypatch):
+    hidden_states = torch.randn(1, 4, 64)
+    attention_mask = torch.ones(1, 4, dtype=torch.bool)
+
+    for impl in ("sdpa", "veomni_sdpa"):
+        ops = eager_ops_config()
+        ops.attn_implementation = impl
+        config = _tiny_config()
+        model = _build_ours(config, ops=ops)
+        attention = model.layers[1].self_attn
+
+        def one_invalid_topk_row(_topk=config.index_topk, **kwargs):
+            batch, seq = kwargs["hidden_states"].shape[:2]
+            topk = torch.zeros(
+                (batch, seq, _topk),
+                dtype=torch.int32,
+                device=kwargs["hidden_states"].device,
+            )
+            topk[:, 0] = -1
+            return topk
+
+        monkeypatch.setattr(attention.indexer, "forward", one_invalid_topk_row)
+        projected = {}
+
+        def capture_o_proj_input(module, args, _projected=projected):
+            _projected["hidden_states"] = args[0]
+
+        hook = attention.o_proj.register_forward_pre_hook(capture_o_proj_input)
+        attention(hidden_states, attention_mask=attention_mask)
+        hook.remove()
+
+        assert torch.equal(projected["hidden_states"][:, 0], torch.zeros_like(projected["hidden_states"][:, 0]))
+        assert torch.count_nonzero(projected["hidden_states"][:, 1:]) > 0
+
+
 def test_glm5_next_rejects_context_parallel(monkeypatch):
     from veomni.models.transformers.glm5_next import modeling_glm5_next as gen
 
@@ -655,7 +731,14 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
     class _FakeModel(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(image_token_id=1, video_token_id=2)
+            self.config = SimpleNamespace(
+                image_token_id=1,
+                video_token_id=2,
+                return_dict=True,
+                output_attentions=False,
+                output_hidden_states=False,
+                use_cache=False,
+            )
             self.language_model = _FakeTextTower()
             self.embed = torch.nn.Embedding(32, 8)
 

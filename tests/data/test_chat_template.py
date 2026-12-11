@@ -383,8 +383,10 @@ def test_glm5_next_text_template_matches_native_prefix_and_supervises_stop():
         ],
         max_seq_len=8192,
     )
-    input_ids = encoded["input_ids"].tolist()
-    labels = encoded["labels"].tolist()
+    input_ids = encoded["input_ids"]
+    labels = encoded["labels"]
+    assert isinstance(input_ids, list)
+    assert isinstance(labels, list)
     expected_messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
     expected_ids = tokenizer.encode(
         _render_fake_glm_chat_template(expected_messages, add_generation_prompt=False),
@@ -407,7 +409,7 @@ def test_glm5_next_text_template_built_from_processor_uses_tokenizer():
     template = build_chat_template("glm5_next_text", _Glm5NextNativeProcessor(tokenizer))
     assert template.tokenizer is tokenizer
     encoded = template.encode_messages([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
-    assert encoded["input_ids"][0].item() == tokenizer._SPECIALS["[gMASK]"]
+    assert encoded["input_ids"][0] == tokenizer._SPECIALS["[gMASK]"]
 
 
 def test_glm5_next_text_template_preserves_explicit_loss_mask():
@@ -422,8 +424,8 @@ def test_glm5_next_text_template_preserves_explicit_loss_mask():
         ],
         max_seq_len=8192,
     )
-    input_ids = encoded["input_ids"].tolist()
-    labels = encoded["labels"].tolist()
+    input_ids = encoded["input_ids"]
+    labels = encoded["labels"]
     messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "skip"},
@@ -456,9 +458,9 @@ def test_glm5_next_text_template_preserves_explicit_loss_mask():
         ],
         max_seq_len=8192,
     )
-    assert masked_last["input_ids"][-1].item() == tokenizer.eos_token_id
-    assert masked_last["labels"][-1].item() == IGNORE_INDEX
-    assert all(label == IGNORE_INDEX for label in masked_last["labels"].tolist())
+    assert masked_last["input_ids"][-1] == tokenizer.eos_token_id
+    assert masked_last["labels"][-1] == IGNORE_INDEX
+    assert all(label == IGNORE_INDEX for label in masked_last["labels"])
 
 
 def test_glm5_next_template_appends_eos_only_after_final_assistant():
