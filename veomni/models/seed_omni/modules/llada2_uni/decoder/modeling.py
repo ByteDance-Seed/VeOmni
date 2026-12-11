@@ -907,9 +907,29 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
         import torch.distributed as dist
         from PIL import Image
 
-        if dist.is_initialized() and dist.get_rank() != 0:
-            dist.barrier()
-            return {"image": Image.new("RGB", (int(w) * 16, int(h) * 16))}
+        if dist.is_initialized():
+            err_box: list[str | None] = [None]
+            image = None
+            if dist.get_rank() == 0:
+                try:
+                    image = decode_vq_tokens(
+                        codes,
+                        int(h),
+                        int(w),
+                        asset_dir,
+                        self.device,
+                        resolution_multiplier=int(self.config.resolution_multiplier),
+                        num_steps=int(self.config.decoder_num_steps),
+                        decode_mode=str(self.config.decode_mode),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    err_box[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(err_box, src=0)
+            if err_box[0] is not None:
+                raise RuntimeError(f"LladaUniDecoder rank 0 failed during decode_vq_tokens: {err_box[0]}")
+            if dist.get_rank() != 0:
+                image = Image.new("RGB", (int(w) * 16, int(h) * 16))
+            return {"image": image}
 
         image = decode_vq_tokens(
             codes,
@@ -921,8 +941,6 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
             num_steps=int(self.config.decoder_num_steps),
             decode_mode=str(self.config.decode_mode),
         )
-        if dist.is_initialized():
-            dist.barrier()
         return {"image": image}
 
     def forward(self, **kwargs: Any) -> dict[str, Any]:  # type: ignore[override]
@@ -939,10 +957,27 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
         )
         if os.path.isdir(path_str) and not has_weights:
             config = kwargs.pop("config", None)
+            device_map = kwargs.pop("device_map", None)
             if config is None:
                 config = cls.config_class.from_pretrained(path_str)
             model = cls(config)
             model.name_or_path = path_str
+            target_device: Any = None
+            if isinstance(device_map, (str, torch.device)):
+                if str(device_map) not in ("auto", "balanced", "balanced_low_0", "sequential"):
+                    target_device = device_map
+            elif isinstance(device_map, dict):
+                target_device = device_map.get("", device_map.get("_anchor"))
+                if target_device is None and device_map:
+                    unique = set(device_map.values())
+                    if len(unique) == 1:
+                        target_device = next(iter(unique))
+            if isinstance(target_device, int):
+                from veomni.utils.device import get_device_type
+
+                target_device = f"{get_device_type()}:{target_device}"
+            if target_device is not None and str(target_device) != "disk":
+                model = model.to(target_device)
             return model
         return super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
 

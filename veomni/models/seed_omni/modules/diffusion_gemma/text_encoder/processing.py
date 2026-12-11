@@ -605,6 +605,16 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
             self._encode_for_inference(conversation_list)
             return
         for index, sample in enumerate(conversation_list):
+            non_text = [
+                getattr(item, "type", None)
+                for item in sample
+                if not getattr(item, "is_dummy", False) and getattr(item, "type", None) != "text"
+            ]
+            if non_text:
+                raise ValueError(
+                    "DiffusionGemmaTextEncoderPreprocessor training currently supports text-only samples; "
+                    f"received non-text item types {non_text}. Use inference=True for multimodal vision prompts."
+                )
             messages = [
                 {"role": getattr(item, "role", "user"), "content": getattr(item, "value", "")}
                 for item in sample

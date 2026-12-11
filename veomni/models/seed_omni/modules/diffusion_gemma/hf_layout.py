@@ -96,11 +96,15 @@ def _build_text_encoder_config(hf: Any) -> DiffusionGemmaTextEncoderConfig:
         tie_word_embeddings=bool(getattr(hf, "tie_word_embeddings", True)),
         final_logit_softcapping=get_t("final_logit_softcapping", 30.0),
         canvas_length=int(getattr(hf, "canvas_length", 256)),
+        max_canvases=int(getattr(hf, "max_canvases", 8)),
+        canvas_start=int(getattr(hf, "canvas_start", 0)),
         canvas_batching=str(getattr(hf, "canvas_batching", "flat_seq")),
+        compute_all_canvas_df_loss=bool(getattr(hf, "compute_all_canvas_df_loss", False)),
         self_conditioning_prob=float(getattr(hf, "self_conditioning_prob", 0.0)),
         encoder_ar_loss=bool(getattr(hf, "encoder_ar_loss", True)),
         mask_prompt_ar_loss=bool(getattr(hf, "mask_prompt_ar_loss", False)),
         mask_other_tail_eos=bool(getattr(hf, "mask_other_tail_eos", False)),
+        noise_eps=float(getattr(hf, "training_noise_eps", 1e-3)),
         **kwargs,
     )
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ...platform import GpuKernelRequirement
+from ...platform import NVIDIA_GPU, GpuKernelRequirement
 from ...registry import register_op
 
 
@@ -100,7 +100,7 @@ register_op(
     "triton",
     description="Triton hole attention over packed canvases",
     wrapper=dllm_hole_attention_triton,
-    requirement=GpuKernelRequirement(),
+    requirement=GpuKernelRequirement((NVIDIA_GPU,)),
     requires=("triton",),
 )
 

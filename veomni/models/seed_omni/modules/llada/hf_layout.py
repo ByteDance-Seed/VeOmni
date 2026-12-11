@@ -59,12 +59,19 @@ _OLMO_BLOCK_SUFFIX_MAP = {
     "attn_norm.weight": "input_layernorm.weight",
     "ff_norm.weight": "post_attention_layernorm.weight",
     "q_proj.weight": "self_attn.q_proj.weight",
+    "q_proj.bias": "self_attn.q_proj.bias",
     "k_proj.weight": "self_attn.k_proj.weight",
+    "k_proj.bias": "self_attn.k_proj.bias",
     "v_proj.weight": "self_attn.v_proj.weight",
+    "v_proj.bias": "self_attn.v_proj.bias",
     "attn_out.weight": "self_attn.o_proj.weight",
+    "attn_out.bias": "self_attn.o_proj.bias",
     "ff_proj.weight": "mlp.gate_proj.weight",
+    "ff_proj.bias": "mlp.gate_proj.bias",
     "up_proj.weight": "mlp.up_proj.weight",
+    "up_proj.bias": "mlp.up_proj.bias",
     "ff_out.weight": "mlp.down_proj.weight",
+    "ff_out.bias": "mlp.down_proj.bias",
 }
 
 #: Values the sparse block implements only at these exact settings.
@@ -159,7 +166,7 @@ def _normalize_sparse_config(src_cfg: Mapping[str, Any]) -> dict[str, Any]:
         "attention_dropout": src_cfg.get("attention_dropout", 0.0),
         "tie_word_embeddings": bool(src_cfg.get("tie_word_embeddings", False)),
         "router_aux_loss_coef": src_cfg.get("router_aux_loss_coef", 0.001),
-        "output_router_logits": False,
+        "output_router_logits": bool(src_cfg.get("output_router_logits", False)),
         "sliding_window": None,
         "torch_dtype": src_cfg.get("torch_dtype", "bfloat16"),
         "mask_token_id": src_cfg.get("mask_token_id", _DEFAULT_SPARSE_MASK_TOKEN_ID),

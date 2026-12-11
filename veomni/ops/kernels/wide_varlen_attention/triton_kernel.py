@@ -177,6 +177,19 @@ def _schedule(
         block_n = max(MIN_BLOCK, block_n // 2)
 
 
+_INT32_MAX = (1 << 31) - 1
+
+
+def _check_grid_bounds(grid: tuple[int, int, int]) -> None:
+    """Reject 3-D Triton launch grids whose signed 32-bit product would overflow."""
+    gx, gy, gz = grid
+    if gx * gy * gz > _INT32_MAX:
+        raise ValueError(
+            f"wide_varlen_attention launch grid {grid} exceeds int32 program count ({_INT32_MAX}); "
+            "split the packed row into fewer segments."
+        )
+
+
 @triton.jit
 def _segment_bounds(CuSeqlens, off_seg, total_tokens, cap):
     """This segment's ``[start, length)``, clamped into the row and to ``cap``.
@@ -539,7 +552,9 @@ class _WideVarlenAttention(torch.autograd.Function):
         # against a multi-millisecond attention call buys that determinism.
         lse = torch.zeros((nheads_q, total_tokens), dtype=torch.float32, device=query.device)
 
-        _varlen_fwd_kernel[(triton.cdiv(max_seqlen, block_m), segments, nheads_q)](
+        fwd_grid = (triton.cdiv(max_seqlen, block_m), segments, nheads_q)
+        _check_grid_bounds(fwd_grid)
+        _varlen_fwd_kernel[fwd_grid](
             query,
             key,
             value,
@@ -602,7 +617,9 @@ class _WideVarlenAttention(torch.autograd.Function):
         block_m, block_n, stages = _schedule(
             block_m, block_n, block_d, query.element_size(), query.device, resident=(2, 0), streamed=(0, 2)
         )
-        _varlen_bwd_dq_kernel[(triton.cdiv(max_seqlen, block_m), segments, nheads_q)](
+        dq_grid = (triton.cdiv(max_seqlen, block_m), segments, nheads_q)
+        _check_grid_bounds(dq_grid)
+        _varlen_bwd_dq_kernel[dq_grid](
             query,
             key,
             value,
@@ -643,7 +660,9 @@ class _WideVarlenAttention(torch.autograd.Function):
         block_m, block_n, stages = _schedule(
             block_m, block_n, block_d, query.element_size(), query.device, resident=(0, 2), streamed=(2, 0)
         )
-        _varlen_bwd_dkdv_kernel[(triton.cdiv(max_seqlen, block_n), segments, nheads_kv)](
+        dkdv_grid = (triton.cdiv(max_seqlen, block_n), segments, nheads_kv)
+        _check_grid_bounds(dkdv_grid)
+        _varlen_bwd_dkdv_kernel[dkdv_grid](
             query,
             key,
             value,

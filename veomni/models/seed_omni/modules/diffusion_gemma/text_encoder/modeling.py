@@ -25,10 +25,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from ......ops import VeomniOp
 from ......ops.batch_invariant import set_batch_invariant_mode
 from ......ops.batch_invariant.patch import is_batch_invariant_mode_enabled
@@ -466,11 +468,28 @@ class TrainingMixin(TrainingModuleMixin):
         del kwargs
         if not isinstance(loss, torch.Tensor):
             return {}
-        num_samples = self._micro_batch_num_samples
-        mean_loss = loss * 0.0 if num_samples <= 0 else loss / int(num_samples)
+        num_samples = max(int(self._micro_batch_num_samples), 0)
+        local_mean = loss * 0.0 if num_samples <= 0 else loss / num_samples
+        local_n = torch.tensor(num_samples, dtype=torch.long, device=local_mean.device)
+        if is_parallel_state_initialized() and dist.is_available() and dist.is_initialized():
+            ps = get_parallel_state()
+            fsdp_group = ps.fsdp_group
+            if fsdp_group is not None:
+                mean_loss = reduce_sequence_parallel_loss(local_mean, local_n.clone(), group=fsdp_group)
+                global_n = local_n.clone()
+                dist.all_reduce(global_n, op=dist.ReduceOp.SUM, group=fsdp_group)
+                sp_size = max(int(getattr(ps, "sp_size", 1) or 1), 1)
+                if sp_size > 1:
+                    global_n = global_n // sp_size
+            else:
+                mean_loss = local_mean
+                global_n = local_n
+        else:
+            mean_loss = local_mean
+            global_n = local_n
         return {
             "_loss": mean_loss,
-            "_loss_tokens": torch.tensor(num_samples, dtype=torch.long, device=mean_loss.device),
+            "_loss_tokens": global_n,
         }
 
 

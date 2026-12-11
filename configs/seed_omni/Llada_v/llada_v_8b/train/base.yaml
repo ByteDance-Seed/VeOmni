@@ -80,7 +80,7 @@ train:
 
   checkpoint:
     output_dir: outputs/omni_llada_v_8b
-    save_steps: 1000
+    save_steps: 5
     save_epochs: 0
     save_hf_weights: false
 

@@ -1536,9 +1536,10 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         self.config = config
         inner_cfg = copy.deepcopy(config.backbone_config)
         inner_cfg.vision_config = None
-        if config._attn_implementation is not None:
-            inner_cfg._attn_implementation = config._attn_implementation
-            inner_cfg.text_config._attn_implementation = config._attn_implementation
+        outer_attn = config.ops_implementation.get("attn_implementation")
+        if outer_attn is not None:
+            inner_cfg._attn_implementation = outer_attn
+            inner_cfg.text_config._attn_implementation = outer_attn
         self._inner_config: DiffusionGemmaConfig = inner_cfg
         self.decoder = DiffusionGemmaSharedBackbone(inner_cfg)
         self.encoder_layers = nn.ModuleList(
@@ -1666,6 +1667,9 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             if past_key_values is not None and past_key_values.get_seq_length() != 0:
                 raise ValueError("a packed encoder row must prefill into an empty cache.")
             if precomputed_packed:
+                # Trusted producer contract: `DiffusionGemmaCollator` builds monotone
+                # `encoder_cu_seqlens` (cumsum of positive lengths) and exact
+                # `encoder_max_seqlen` on CPU; skip GPU-side validation to avoid host sync.
                 packed_segments = (
                     encoder_cu_seqlens.to(device=inputs_embeds.device, dtype=torch.int32),
                     int(encoder_max_seqlen),
@@ -1956,6 +1960,12 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             canvas_intervals = {"full_attention": (full_lo, full_hi), "sliding_attention": (sliding_lo, sliding_hi)}
             mask_mapping = {"full_attention": None, "sliding_attention": None}
         else:
+            if text_cfg._attn_implementation in _FLEX_ATTENTION_IMPLS:
+                raise ValueError(
+                    "DiffusionGemma stacked-canvas (`flat_seq`/`flat_seq_pack`) decoder attention without "
+                    "`attn_dg_prefix=True` does not support FlexAttention; use `sdpa`, `eager`, or enable "
+                    "`attn_dg_prefix: true`."
+                )
             canvas_intervals = None
             mask_mapping = {
                 "full_attention": _flat_seq_sdpa_mask(

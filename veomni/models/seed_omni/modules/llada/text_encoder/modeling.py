@@ -32,9 +32,11 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
-from ......distributed.parallel_state import get_parallel_state
+from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from ......distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from ......ops import VeomniOp
 from ......utils.constants import IGNORE_INDEX
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
@@ -228,19 +230,36 @@ class TrainingMixin(TrainingModuleMixin):
 
     @post_forward("decode")
     def decode_post(self, loss: torch.Tensor | None = None, **kwargs: Any) -> dict[str, Any]:
-        """Return per-micro-batch sample-mean masked CE (plus any MoE aux loss)."""
+        """Return globally sample-weighted masked CE across ``fsdp_group`` (plus any MoE aux loss)."""
         del kwargs
         aux_loss, aux_coef = self._pending_aux
         self._pending_aux = (None, 0.0)
         if not isinstance(loss, torch.Tensor):
             return {}
-        num_samples = self._micro_batch_num_samples
-        loss = loss * 0.0 if num_samples <= 0 else loss / int(num_samples)
+        num_samples = max(int(self._micro_batch_num_samples), 0)
+        local_mean = loss * 0.0 if num_samples <= 0 else loss / num_samples
+        local_n = torch.tensor(num_samples, dtype=torch.long, device=loss.device)
+        if is_parallel_state_initialized() and dist.is_available() and dist.is_initialized():
+            ps = get_parallel_state()
+            fsdp_group = ps.fsdp_group
+            if fsdp_group is not None:
+                loss = reduce_sequence_parallel_loss(local_mean, local_n.clone(), group=fsdp_group)
+                global_n = local_n.clone()
+                dist.all_reduce(global_n, op=dist.ReduceOp.SUM, group=fsdp_group)
+                sp_size = max(int(getattr(ps, "sp_size", 1) or 1), 1)
+                if sp_size > 1:
+                    global_n = global_n // sp_size
+            else:
+                loss = local_mean
+                global_n = local_n
+        else:
+            loss = local_mean
+            global_n = local_n
         if isinstance(aux_loss, torch.Tensor):
             loss = loss + aux_coef * aux_loss.to(loss.device)
         return {
             "_loss": loss,
-            "_loss_tokens": torch.tensor(num_samples, dtype=torch.long, device=loss.device),
+            "_loss_tokens": global_n,
         }
 
     @staticmethod
@@ -455,6 +474,9 @@ class LladaTextEncoder(TrainingMixin, TextEncoder):
         mask_id = int(self.config.mask_token_id)
         active = xb == mask_id
 
+        if 0 <= mask_id < span.shape[-1]:
+            span = span.clone()
+            span[..., mask_id] = float("-inf")
         x0 = span.argmax(dim=-1)
         probs = torch.softmax(span, dim=-1)
         confidence = probs.gather(-1, x0.unsqueeze(-1)).squeeze(-1)

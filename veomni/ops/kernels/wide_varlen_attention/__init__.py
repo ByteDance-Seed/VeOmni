@@ -23,7 +23,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ...platform import GpuKernelRequirement
+from ...platform import NVIDIA_GPU, GpuKernelRequirement
 from ...registry import register_op
 
 
@@ -84,7 +84,7 @@ register_op(
     "triton",
     description="Triton packed varlen causal attention for wide heads",
     wrapper=wide_varlen_attention_triton,
-    requirement=GpuKernelRequirement(),
+    requirement=GpuKernelRequirement((NVIDIA_GPU,)),
     requires=("triton",),
 )
 

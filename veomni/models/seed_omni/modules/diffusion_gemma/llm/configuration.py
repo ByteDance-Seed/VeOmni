@@ -262,6 +262,15 @@ class DiffusionGemmaLlmConfig(OmniModuleConfig):
         self.canvas_length = int(self.backbone_config.canvas_length)
         self.canvas_batching = self.backbone_config.canvas_batching
 
+    def _refresh_mirrors_from_backbone(self) -> None:
+        """Refresh top-level forwarded mirrors from ``self.backbone_config``."""
+        for key in _FORWARDED_BACKBONE_KEYS:
+            if hasattr(self.backbone_config, key):
+                setattr(self, key, getattr(self.backbone_config, key))
+        self.tie_word_embeddings = bool(self.backbone_config.tie_word_embeddings)
+        self.canvas_length = int(self.backbone_config.canvas_length)
+        self.canvas_batching = self.backbone_config.canvas_batching
+
     def update(self, config_dict: dict[str, Any]) -> None:
         incoming = dict(config_dict)
         nested = incoming.pop("backbone_config", None)
@@ -272,9 +281,11 @@ class DiffusionGemmaLlmConfig(OmniModuleConfig):
                     self.backbone_config.text_config.update(value)
                 elif key != "vision_config":
                     setattr(self.backbone_config, key, value)
+            self._refresh_mirrors_from_backbone()
         elif isinstance(nested, DiffusionGemmaConfig):
             self.backbone_config = nested
             self.backbone_config.vision_config = None
+            self._refresh_mirrors_from_backbone()
         super().update(incoming)
         self._sync_backbone_config()
 

@@ -305,11 +305,15 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
                 conversation_list[index] = self._preprocess_interleaved(sample, inference=inference)
 
     def _preprocess_text_only(self, sample: list[Any], *, inference: bool) -> list[ConversationItem]:
-        messages = [
-            {"role": getattr(item, "role", "user"), "content": getattr(item, "value", "")}
-            for item in sample
-            if getattr(item, "type", None) == "text"
-        ]
+        messages: list[dict[str, Any]] = []
+        for item in sample:
+            if getattr(item, "type", None) != "text":
+                continue
+            msg: dict[str, Any] = {"role": getattr(item, "role", "user"), "content": getattr(item, "value", "")}
+            meta = getattr(item, "meta", None)
+            if isinstance(meta, dict) and "loss_mask" in meta and meta["loss_mask"] is not None:
+                msg["loss_mask"] = int(meta["loss_mask"])
+            messages.append(msg)
         if isinstance(self._text_keys, (list, tuple)):
             text_key = self._text_keys[0] if self._text_keys else "messages"
         else:
@@ -367,11 +371,17 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             if turn_idx == 0 and bos_token:
                 header = bos_token + header
             append_text(role, header, False)
-            is_target = (not inference) and (role == "assistant")
+            default_target = (not inference) and (role == "assistant")
+            last_text_target = default_target
             after_non_text = False
             for part_idx, item in enumerate(items):
+                meta = getattr(item, "meta", None)
+                if not inference and isinstance(meta, dict) and "loss_mask" in meta and meta["loss_mask"] is not None:
+                    item_target = int(meta["loss_mask"]) == 1
+                else:
+                    item_target = default_target
                 if getattr(item, "type", None) != "text":
-                    if is_target:
+                    if item_target:
                         raise ValueError("LladaTextEncoder supervises text only; non-text items cannot be targets.")
                     entries.append(("other", item))
                     after_non_text = True
@@ -383,9 +393,10 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
                     text = text.rstrip()
                 if after_non_text and not text.startswith("\n"):
                     text = "\n" + text
-                append_text(role, text, is_target)
+                append_text(role, text, item_target)
+                last_text_target = item_target
                 after_non_text = False
-            append_text(role, eot, is_target)
+            append_text(role, eot, last_text_target)
 
         if inference:
             append_text("assistant", _generation_prompt_header(self._chat_template), False)

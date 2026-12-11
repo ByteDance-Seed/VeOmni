@@ -1,6 +1,6 @@
 # DiffusionGemma-26B-A4B inference: 3-module block diffusion (`vision` + `text_encoder` + `llm`).
 #
-#   bash train.sh tasks/omni/infer_omni.py configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/base.yaml \
+#   python tasks/omni/infer_omni.py configs/seed_omni/DiffusionGemma/diffusion_gemma_26b/infer/base.yaml \
 #     --model.model_path diffusiongemma-26B-A4B-it \
 #     --infer.prompt "What is the capital of France? Answer in one sentence."
 #

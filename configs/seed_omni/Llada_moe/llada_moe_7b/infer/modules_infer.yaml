@@ -7,9 +7,6 @@ llada_text_encoder:
 
 llada_moe_llm:
   model_path: llada_moe_llm
-  ops_implementation:
-    attn_implementation: flash_attention_2
-    moe_implementation: fused_triton
   accelerator:
     gradient_checkpointing:
       enable: false

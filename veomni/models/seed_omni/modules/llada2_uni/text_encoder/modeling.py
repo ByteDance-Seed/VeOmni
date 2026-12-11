@@ -20,9 +20,11 @@ import re
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+from veomni.distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from veomni.ops import VeomniOp
 from veomni.utils.constants import IGNORE_INDEX
 from veomni.utils.tensor_utils import naflatten
@@ -157,14 +159,27 @@ class LladaUniTextEncoder(TextEncoder):
 
     @post_forward("decode")
     def decode_post(self, loss: torch.Tensor | None, logits: torch.Tensor | None) -> dict[str, Any]:
-        out = super().decode_post(loss=loss, logits=logits)
         if isinstance(loss, torch.Tensor):
-            out["_loss_tokens"] = torch.tensor(
-                int(self._micro_batch_num_samples),
-                dtype=torch.long,
-                device=loss.device,
-            )
-        return out
+            num_samples = max(int(self._micro_batch_num_samples), 0)
+            local_n = torch.tensor(num_samples, dtype=torch.long, device=loss.device)
+            if is_parallel_state_initialized() and dist.is_available() and dist.is_initialized():
+                ps = get_parallel_state()
+                fsdp_group = ps.fsdp_group
+                if fsdp_group is not None:
+                    loss = reduce_sequence_parallel_loss(loss, local_n.clone(), group=fsdp_group)
+                    global_n = local_n.clone()
+                    dist.all_reduce(global_n, op=dist.ReduceOp.SUM, group=fsdp_group)
+                    sp_size = max(int(getattr(ps, "sp_size", 1) or 1), 1)
+                    if sp_size > 1:
+                        global_n = global_n // sp_size
+                else:
+                    global_n = local_n
+            else:
+                global_n = local_n
+            out = super().decode_post(loss=loss, logits=logits)
+            out["_loss_tokens"] = global_n
+            return out
+        return super().decode_post(loss=loss, logits=logits)
 
     def _prepare_dllm_decode_inputs(
         self,
@@ -250,6 +265,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_num_transfer: list[int] = []
         self._diff_attn: torch.Tensor | None = None
         self._diff_done: bool = False
+        self._infer_phase: str = "text"
         self._t2i_conv: Any = None
         self._t2i_uncond: torch.Tensor | None = None
         self._t2i_pad_len: int = 0
@@ -351,6 +367,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_num_transfer = self._make_num_transfer_schedule(block_length, max(1, steps))
         self._diff_attn = self._build_block_causal_mask(total_length, block_length)
         self._diff_done = False
+        self._infer_phase = "text"
         return self._i2t_emit()
 
     def _diffusion_step(
@@ -435,6 +452,11 @@ class LladaUniTextEncoder(TextEncoder):
         del ctx
         if self._diff_x is None or self._diff_done:
             return {}
+        if self._infer_phase == "vq":
+            self._diff_done = True
+            if self._think_text:
+                return {"generated": {"type": "text", "value": self._think_text}}
+            return {}
         return {"generated": self._finish_diffusion()["generated"]}
 
     # ── Thinking-mode T2I & CFG VQ generation (T2I / Edit) ─────────────────────
@@ -484,6 +506,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_attn = self._build_block_causal_mask(total_length, block_length)
         self._diff_done = False
         self._think_active = True
+        self._infer_phase = "think"
         return self._i2t_emit()
 
     def _parse_header_grid(self, seq: torch.Tensor, boi_pos: int):
@@ -511,11 +534,17 @@ class LladaUniTextEncoder(TextEncoder):
                 "increase thinking_gen_length or adjust the prompt."
             )
         boi_pos = int(boi_pos_t[0].item())
+        grid = self._parse_header_grid(seq, boi_pos)
+        if grid is None:
+            raise RuntimeError(
+                "llada2_uni thinking-T2I: <boi> was not preceded by a valid "
+                "<|image|><|reserved_token_h|><|reserved_token_w|> header."
+            )
         self._think_prefix = seq[: boi_pos + 1].detach().clone()
         thinking_ids = seq[self._diff_prompt_len : boi_pos].tolist()
         self._think_text = self._tokenizer.decode(thinking_ids, skip_special_tokens=True)
         self._think_active = False
-        self._think_grid = self._parse_header_grid(seq, boi_pos)
+        self._think_grid = grid
         self._diff_x = None
         return {
             FSM_SIGNAL_KEY: self.SIGNAL_THINK_DONE,
@@ -639,6 +668,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_attn = self._t2i_build_masks(total, block_length, pad_len)
         self._t2i_pos = self._t2i_build_pos(total, pad_len)
         self._diff_done = False
+        self._infer_phase = "vq"
         return self._t2i_emit()
 
     def _t2i_build_masks(self, total: int, block_length: int, pad_len: int) -> torch.Tensor:
@@ -844,6 +874,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_attn = self._edit_build_masks(total, block_length, pad_t, pad_i)
         self._t2i_pos = self._edit_build_pos(total, pad_t, pad_i)
         self._diff_done = False
+        self._infer_phase = "vq"
         return self._edit_emit()
 
     def _edit_build_masks(self, total: int, block_length: int, pad_t: int, pad_i: int) -> torch.Tensor:

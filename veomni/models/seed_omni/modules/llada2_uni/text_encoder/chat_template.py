@@ -79,10 +79,17 @@ def apply_lladauni_chat_template(
         out.append(_text_item(header, role, loss_mask=0))
 
         for item in run:
+            item_loss_mask = (
+                int(item.meta["loss_mask"])
+                if isinstance(item.meta, dict) and item.meta.get("loss_mask") is not None
+                else is_answer
+            )
             if item.type == "image":
-                out.append(ConversationItem(type="image", value=item.value, role=role, meta=dict(item.meta)))
+                img_meta = dict(item.meta) if isinstance(item.meta, dict) else {}
+                img_meta["loss_mask"] = item_loss_mask
+                out.append(ConversationItem(type="image", value=item.value, role=role, meta=img_meta))
             elif item.type == "text":
-                out.append(_text_item(str(item.value), role, loss_mask=is_answer))
+                out.append(_text_item(str(item.value), role, loss_mask=item_loss_mask))
             else:
                 raise ValueError(f"LLaDA2.0-Uni text encoder: unsupported part type {item.type!r}")
 
@@ -148,8 +155,14 @@ def prepare_llada2_uni_sample_training(
             continue
         if part.type == "image":
             ids = build_image_segment_ids(part, tokenizer, config, device)
+            loss_mask = int(part.meta.pop("loss_mask", 1 if part.role == "assistant" else 0))
             id_chunks.append(ids)
-            label_chunks.append(torch.full((ids.shape[0],), IGNORE_INDEX, dtype=torch.long, device=device))
+            labels = (
+                ids.clone()
+                if loss_mask
+                else torch.full((ids.shape[0],), IGNORE_INDEX, dtype=torch.long, device=device)
+            )
+            label_chunks.append(labels)
         elif part.type == "text":
             text = str(part.value)
             loss_mask = int(part.meta.pop("loss_mask", 0))

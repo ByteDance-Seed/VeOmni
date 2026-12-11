@@ -145,6 +145,11 @@ def bidirectional_attention_mask(
             return attention_mask
         return None
     if is_packed and segment_ids is not None:
+        if config._attn_implementation in ("flex_attention", "veomni_flex_attention"):
+            raise ValueError(
+                "Packed bidirectional LLaDA sequences are not supported with FlexAttention; "
+                "use flash_attention_2, sdpa, or eager."
+            )
         allowed = segment_ids[:, :, None] == segment_ids[:, None, :]
         if attention_mask is not None and attention_mask.dim() == 2:
             allowed = allowed & attention_mask[:, None, :].bool()
