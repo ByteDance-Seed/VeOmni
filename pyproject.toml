@@ -24,7 +24,7 @@ dependencies = [
   "torchdata>=0.8.0,<1.0",
   "tiktoken>=0.9.0",
   # transformers is pinned by the `transformers-stable` dependency group for
-  # uv users; pip users should `pip install transformers==5.24.1` themselves.
+  # uv users; pip users should `pip install transformers==5.27.0` themselves.
   "psutil",
   "timm",
   "wandb",
@@ -63,7 +63,7 @@ gpu = [
   # x86_64/aarch64.
   "flash-attn; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "flash-attn-3; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
-  "kernels==0.16.0; sys_platform == 'linux'",
+  "kernels==0.19.1; sys_platform == 'linux'",
   "flash-mla; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
   # 4.0.0b16 is available from PyPI; newer fa4-v4.0.0.beta17 is tag-only
   # and not yet published as a package release.
@@ -90,7 +90,7 @@ gpu = [
   "av>=14.0.0,<14.3; python_version == '3.12'",
   "librosa>=0.11.0,<0.12",
   "soundfile>=0.13.1,<0.14",
-  "diffusers==0.37.0",
+  "diffusers==0.43.0",
   "ftfy",
   "peft==0.18.1",
   "megatron-energon>=7.2.1",
@@ -136,7 +136,7 @@ npu = [
   "av>=14.0.0,<14.3; python_version == '3.12'",
   "librosa>=0.11.0,<0.12",
   "soundfile>=0.13.1,<0.14",
-  "diffusers==0.37.0",
+  "diffusers==0.43.0",
   "ftfy",
   "peft==0.18.1",
   "megatron-energon>=7.2.1",
@@ -156,7 +156,7 @@ npu_aarch64 = [
   "av>=14.0.0,<14.3; python_version == '3.12'",
   "librosa>=0.11.0,<0.12",
   "soundfile>=0.13.1,<0.14",
-  "diffusers==0.37.0",
+  "diffusers==0.43.0",
   "ftfy",
   "peft==0.18.1",
   "megatron-energon>=7.2.1",
@@ -177,17 +177,15 @@ test = [
   "pytest",
   "expecttest",
 ]
-# In default-groups so `uv sync` always installs transformers==5.24.1.
+# In default-groups so `uv sync` always installs transformers==5.27.0.
 # Kept out of [project.dependencies] so pip users are not forced into a
 # specific 5.x patch release.
 #
-# huggingface-hub is held below 2.0 to match the range the 5.24.1 upgrade was
-# validated against. transformers itself allows `<3.0`, and hub 2.x does work
-# (it pulls `httpx2`, which is the supported successor to `httpx`), so this
-# bound is a deliberate reproducibility choice, not a compatibility fix.
+# transformers==5.27.0 requires huggingface-hub>=2.4.0,<3.0 (which also
+# requires diffusers>=0.42; pinned to diffusers==0.43.0 and kernels==0.19.1).
 transformers-stable = [
-  "transformers==5.24.1",
-  "huggingface-hub>=1.31.0,<2.0",
+  "transformers==5.27.0",
+  "huggingface-hub>=2.4.0,<3.0",
 ]
 
 [tool.uv]

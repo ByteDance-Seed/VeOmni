@@ -197,6 +197,67 @@ def test_glm_moe_dsa_cache_reorder_matches_hf():
     torch.testing.assert_close(ours_decode.logits, hf_swapped_decode.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
+def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf():
+    from transformers import StaticCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    hf = _build_hf(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    hf_cache = StaticCache(config=config, max_cache_len=8)
+    ours_cache = StaticCache(config=config, max_cache_len=8)
+    steps = [
+        torch.tensor([[1, 2]]),
+        torch.tensor([[3]]),
+        torch.tensor([[4, 5]]),
+    ]
+    with torch.no_grad():
+        for ids in steps:
+            hf_out = hf(input_ids=ids, past_key_values=hf_cache, use_cache=True).logits
+            ours_out = ours(input_ids=ids, past_key_values=ours_cache, use_cache=True).logits
+            torch.testing.assert_close(ours_out, hf_out, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
+    torch.manual_seed(0)
+    config = _tiny_config()
+    hf = _build_hf(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    input_ids = torch.tensor([[5, 6, 7, 8]])
+    attention_mask = torch.tensor([[0, 1, 1, 1]])
+    position_ids = torch.tensor([[0, 1, 2, 3]])
+    cu_seq_lens = torch.tensor([0, 4], dtype=torch.int32)
+    with torch.no_grad():
+        hf_out = hf(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+        ).logits
+        ours_no_cu = ours(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+        ).logits
+        ours_with_cu = ours(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cu_seq_lens_q=cu_seq_lens,
+            cu_seq_lens_k=cu_seq_lens,
+            max_length_q=4,
+            max_length_k=4,
+            use_cache=False,
+        ).logits
+    torch.testing.assert_close(ours_with_cu, ours_no_cu, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(ours_with_cu[:, 1:], hf_out[:, 1:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
 class _FusedAttentionSpy:
     impl = "flashmla_cudnn"
 

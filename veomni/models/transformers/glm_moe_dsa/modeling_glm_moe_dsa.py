@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm_moe_dsa.modeling_glm_moe_dsa
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 from collections.abc import Callable
@@ -198,7 +198,17 @@ class GlmMoeDsaIndexer(nn.Module):
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
         if past_key_values is not None:
-            k = past_key_values.update_indexer(k, self.layer_idx)
+            kv_len = past_key_values.get_seq_length(self.layer_idx)
+            layer_cache = past_key_values.layers[self.layer_idx] if hasattr(past_key_values, "layers") else None
+            max_cache_len = layer_cache.get_max_length() if layer_cache is not None else -1
+            if max_cache_len is not None and max_cache_len > 0:
+                write_offset = kv_len - seq_len
+                compression_mask = torch.full(
+                    (batch_size, max_cache_len + 1), write_offset, device=k.device, dtype=torch.long
+                )
+            else:
+                compression_mask = torch.arange(kv_len + 1, device=k.device).expand(batch_size, -1)
+            k = past_key_values.update_compressed_states(k, self.layer_idx, compression_mask, seq_len)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
         kv_len = k.shape[1]
@@ -779,11 +789,23 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
+            # When packed varlen metadata (``cu_seq_lens_q``) is supplied alongside a 2D
+            # all-ones mask, drop the 2D mask so ``create_causal_mask`` detects packed
+            # sequence boundaries from ``position_ids`` (matching HF 5.27.0's
+            # ``create_compression_mask(..., cu_seq_lens_q=...)``). Preserve any 2D mask
+            # that actually contains padding zeros.
+            mask_for_causal = attention_mask
+            if kwargs.get("cu_seq_lens_q") is not None and attention_mask is not None and attention_mask.ndim == 2:
+                is_all_ones = kwargs.get("attention_mask_is_all_ones")
+                if is_all_ones is None:
+                    is_all_ones = bool(attention_mask.all())
+                if is_all_ones:
+                    mask_for_causal = None
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "attention_mask": mask_for_causal,
+                "cache": past_key_values,
                 "position_ids": position_ids,
             }
             causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}

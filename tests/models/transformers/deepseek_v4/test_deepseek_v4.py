@@ -153,9 +153,11 @@ def test_deepseek_v4_attention_preserves_q_norm_and_rope_dtype_modes():
     )
     rstd = torch.rsqrt(q_raw.float().square().mean(-1, keepdim=True) + config.rms_norm_eps)
     expected = q_raw * rstd.to(q_raw.dtype)
-    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), cos, sin)
+    hf_cos = cos.repeat_interleave(2, dim=-1)
+    hf_sin = sin.repeat_interleave(2, dim=-1)
+    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), hf_cos, hf_sin)
     wrong_fp32_multiply = (q_raw.float() * rstd).to(q_raw.dtype)
-    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), cos, sin)
+    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), hf_cos, hf_sin)
 
     torch.testing.assert_close(captured["query"], expected, rtol=0, atol=0)
     assert not torch.equal(captured["query"], wrong_fp32_multiply)
@@ -302,7 +304,9 @@ def test_deepseek_v4_eager_matches_hf(seq_len):
     ours.load_state_dict(hf.state_dict())
 
     input_ids = torch.randint(3, config.vocab_size, (2, seq_len))
-    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
+    # HF 5.27.0's ``compress_kv`` uses ``unfold().transpose(-1, -2)`` on concatenated
+    # ``(kv, gate)``, changing fp32 reduction order by ~2e-7 vs VeOmni's contiguous view.
+    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=False, atol=1e-6, rtol=1e-6)
 
     if seq_len >= config.compress_rates["heavily_compressed_attention"]:
         # Every attention layer must train its compressor, not just match an unused branch.

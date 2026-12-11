@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.minimax_m3_vl.modeling_minimax_m3_vl
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.cache_utils import Cache, DynamicLayer, StaticLayer
+from transformers.cache_utils import Cache
 from transformers.generation import GenerationMixin
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, MoeModelOutputWithPast
@@ -39,7 +39,6 @@ from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs, auto_docstring, torch_compilable_check
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import can_return_tuple, maybe_autocast, merge_with_config_defaults
-from transformers.utils.import_utils import is_torchdynamo_compiling
 from transformers.utils.output_capturing import capture_outputs
 from transformers.vision_utils import get_vision_position_ids
 
@@ -247,95 +246,6 @@ def _minimax_m3_sparse_attention(
     if parallel_state.ulysses_enabled:
         attn_output = restore_ulysses_output(attn_output, group=parallel_state.ulysses_group)
     return attn_output
-
-
-class MiniMaxM3VLSparseCacheLayer(DynamicLayer):
-    _layer_type = "minimax_m3_sparse"
-
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.idx_keys: torch.Tensor | None = None
-
-    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
-        """Append the new token's `idx_k` to the cache and return the full history."""
-        self.idx_keys = idx_k if self.idx_keys is None else torch.cat([self.idx_keys, idx_k], dim=-2)
-        return self.idx_keys
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        super().batch_repeat_interleave(repeats)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.repeat_interleave(repeats, dim=0)
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        super().batch_select_indices(indices)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys[indices, ...]
-
-    @deprecate_kwarg("max_length", new_name="tokens_to_remove", version="5.18")
-    def crop(self, tokens_to_remove: int) -> None:
-        super().crop(tokens_to_remove)
-        if tokens_to_remove > 0:
-            current_length = self.idx_keys.shape[-2]
-            if tokens_to_remove >= current_length:
-                return
-            tokens_to_remove = current_length - tokens_to_remove
-        if tokens_to_remove == 0:
-            return
-        self.idx_keys = self.idx_keys[..., : -abs(tokens_to_remove), :]
-
-
-class MiniMaxM3VLSparseStaticCacheLayer(StaticLayer):
-    _layer_type = "minimax_m3_sparse"
-
-    def __init__(self, max_cache_len: int, **kwargs):
-        super().__init__(max_cache_len)
-        self.idx_keys: torch.Tensor | None = None
-        # Tensor (not int) so it can be marked as a static address for cudagraphs, like `cumulative_length`.
-        self.idx_cumulative_length = torch.tensor([0], dtype=int)
-
-    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
-        """Write the new token's `idx_k` into the static buffer in place and return the whole buffer.
-
-        The buffer's unfilled tail holds zeros, but those slots sit at key positions ahead of every
-        current query, so the indexer's block- and token-level causal masking discards them — the
-        returned `[B, 1, max_cache_len, D]` history is therefore safe to score against directly.
-        """
-        if self.idx_keys is None:
-            self.idx_keys = torch.zeros(
-                (idx_k.shape[0], idx_k.shape[1], self.max_cache_len, idx_k.shape[-1]),
-                dtype=idx_k.dtype,
-                device=idx_k.device,
-            )
-            self.idx_cumulative_length = self.idx_cumulative_length.to(idx_k.device)
-            if not is_torchdynamo_compiling():
-                torch._dynamo.mark_static_address(self.idx_keys)
-                torch._dynamo.mark_static_address(self.idx_cumulative_length)
-
-        kv_len = idx_k.shape[-2]
-        cache_position = torch.arange(kv_len, device=self.idx_keys.device) + self.idx_cumulative_length
-        self.idx_cumulative_length.add_(kv_len)
-        try:
-            self.idx_keys.index_copy_(2, cache_position, idx_k)
-        except NotImplementedError:
-            # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.idx_keys[:, :, cache_position] = idx_k
-        return self.idx_keys
-
-    def reset(self) -> None:
-        super().reset()
-        if self.idx_keys is not None:
-            self.idx_keys.zero_()
-        self.idx_cumulative_length.zero_()
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
 
 
 class MiniMaxM3VLRMSNorm(nn.Module):
@@ -580,7 +490,7 @@ class MiniMaxM3VLAttention(nn.Module):
         self.q_norm = MiniMaxM3VLRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = MiniMaxM3VLRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = (
-            MiniMaxM3VLIndexer(config, layer_idx) if config.layer_types[layer_idx] == "minimax_m3_sparse" else None
+            MiniMaxM3VLIndexer(config, layer_idx) if config.layer_types[layer_idx] == "indexed_attention" else None
         )
         # Bind instance-local attention VeomniOps: standard attention for dense layers, MSA for sparse ones
         self.q_norm = MiniMaxM3VLRMSNorm(self.head_dim, eps=self.config.rms_norm_eps, config=self.config)
