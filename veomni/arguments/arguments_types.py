@@ -1832,7 +1832,7 @@ class OpsImplementationConfig:
     moe_implementation: Optional[str] | OpsSelection = field(
         default=None,
         metadata={
-            "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
+            "help": "MoE experts forward. 'fused_triton' (GPU SM70+, MLU or Intel XPU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
             "'fused_hyper_megamoe' (NPU, EP > 1, megamoe extra) | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
