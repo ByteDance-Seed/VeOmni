@@ -181,7 +181,10 @@ class LladaMoeTemplate:
                 ]
             else:
                 prefix = self.system_prefix if message["role"] == "system" else self.human_prefix
-                segments.append((prefix + str(message["content"]) + self.role_end, False))
+                segments += [
+                    (prefix, False),
+                    (str(message["content"]) + self.role_end, _is_target(message)),
+                ]
         return _encode_segments(self.tokenizer, segments, max_seq_len)
 
     def get_jinja_template(self) -> str:
@@ -372,7 +375,7 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
                 header = bos_token + header
             append_text(role, header, False)
             default_target = (not inference) and (role == "assistant")
-            last_text_target = default_target
+            last_text_target = False
             after_non_text = False
             for part_idx, item in enumerate(items):
                 meta = getattr(item, "meta", None)

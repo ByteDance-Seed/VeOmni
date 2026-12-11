@@ -964,7 +964,12 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
             model.name_or_path = path_str
             target_device: Any = None
             if isinstance(device_map, (str, torch.device)):
-                if str(device_map) not in ("auto", "balanced", "balanced_low_0", "sequential"):
+                if str(device_map) in ("auto", "balanced", "balanced_low_0", "sequential"):
+                    from veomni.utils.device import get_device_id, get_device_type
+
+                    dev_type = get_device_type()
+                    target_device = f"{dev_type}:{get_device_id()}" if dev_type != "cpu" else "cpu"
+                else:
                     target_device = device_map
             elif isinstance(device_map, dict):
                 target_device = device_map.get("", device_map.get("_anchor"))

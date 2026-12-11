@@ -454,8 +454,6 @@ class LladaUniTextEncoder(TextEncoder):
             return {}
         if self._infer_phase == "vq":
             self._diff_done = True
-            if self._think_text:
-                return {"generated": {"type": "text", "value": self._think_text}}
             return {}
         return {"generated": self._finish_diffusion()["generated"]}
 
