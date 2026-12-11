@@ -1389,7 +1389,12 @@ def build_parallelize_model(
 
     if not parallel_state.fsdp_enabled:
         if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
-            raise ValueError("Only FSDP training supports `init_device=meta`.")
+            raise ValueError(
+                "`init_device=meta` needs a wrapper (FSDP2 or DDP) to materialize the model, and a wrapper "
+                "is applied only with more than one rank. On a single rank use fsdp_config.fsdp_mode: ddp "
+                "with an accelerator init_device (e.g. cuda) and fsdp_config.mixed_precision.enable: false. "
+                "Without the FSDP2 wrap nothing casts the float32 weights back for the forward."
+            )
 
     if parallel_state.dp_mode == "fsdp2" and extra_parallel_only and mixed_precision.enable:
         raise ValueError(

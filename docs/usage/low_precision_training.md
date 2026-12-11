@@ -191,9 +191,10 @@ scored the same way:
 The other three pairings stay close together at 2.2e-2 to 2.3e-2. On this checkpoint every float8
 KL is lower than on the pretrained weights (the single float8 paths score 1.09e-2 to 1.28e-2 against
 its BF16 forward), while that BF16 forward itself has moved: it differs from the pretrained one by
-0.94 mean \|Δlog p\| on the same prompts. The run was a standalone single-GPU job that follows the
-stock Qwen3 SFT recipe (`fsdp_mode: ddp`, `init_device: cuda`, mixed precision off), so the weights
-stayed BF16 instead of an FSDP float32 master copy.
+0.94 mean \|Δlog p\| on the same prompts. The run was a standalone single-GPU job: the stock Qwen3
+SFT recipe with the [single-rank settings](arguments.md#single-rank-runs) (`fsdp_mode: ddp`,
+`init_device: cuda`, mixed precision off), so the weights stayed BF16 instead of an FSDP float32
+master copy.
 
 These are forward-path numbers for two small models, one prompt set and one GPU generation; the
 multi-GPU FSDP2 setup was not measured. A QAT recipe trains against its own rounding and is not

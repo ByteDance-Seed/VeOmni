@@ -601,3 +601,28 @@ def test_expert_fsdp_shard_dim_rejects_ddp():
 
     with pytest.raises(ValueError, match="expert_fsdp_shard_dim"):
         FSDPConfig(expert_fsdp_shard_dim=0, fsdp_mode="ddp")
+
+
+def test_fsdp2_init_device_error_names_the_single_rank_config():
+    # FSDP2 needs meta but is applied only with more than one rank, so the message
+    # has to name a configuration that starts on one.
+    with pytest.raises(AssertionError, match="fsdp_mode: ddp"):
+        AcceleratorConfig(fsdp_config=FSDPConfig(fsdp_mode="fsdp2"), init_device="cuda")
+
+
+def test_meta_init_without_fsdp_names_the_single_rank_config(monkeypatch):
+    # One rank applies no wrapper, so nothing materializes meta parameters there; the
+    # error is the only place that can say what to use instead.
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from veomni.distributed import torch_parallelize
+
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(fsdp_enabled=False, tp_enabled=False, dp_mode="fsdp2"),
+    )
+    with pytest.raises(ValueError, match="mixed_precision.enable: false"):
+        torch_parallelize.build_parallelize_model(nn.Sequential(nn.Linear(2, 2)), init_device="meta")
