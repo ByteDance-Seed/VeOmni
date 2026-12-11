@@ -29,7 +29,7 @@ from tests.ops.tol import ATTN_ATOL, ATTN_GRAD_ATOL, ATTN_GRAD_RTOL, ATTN_RTOL
 from tests.ops.utils import is_nvidia_cuda_available
 from veomni.ops import OP_REGISTRY, resolve_op
 from veomni.ops.kernels.attention.standard import flash as flash_backend
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
 class _FakeAttentionModule(nn.Module):
@@ -313,6 +313,34 @@ def test_flash_attention_preserves_layout_and_backend_contract(monkeypatch):
     assert attention_weights is None
 
 
+@pytest.mark.parametrize("device_type", sorted({"cpu", get_device_type()}))
+def test_flash_attention_fp32_query_follows_autocast_of_the_query_device(monkeypatch, device_type):
+    """An fp32 query under autocast must be cast to that device's autocast dtype.
+
+    ``torch.is_autocast_enabled()`` without a device only reflects CUDA autocast, so this
+    used to fall through to the fp32 ``Linear`` weight dtype on every non-CUDA backend (XPU, NPU, CPU).
+    """
+    captured = {}
+
+    def replacement_backend(query, key, value, attention_mask, **kwargs):
+        captured.update(kwargs)
+        return query
+
+    monkeypatch.setattr(flash_backend, "_flash_attention_forward", replacement_backend)
+    monkeypatch.setattr(flash_backend, "should_apply_ulysses", lambda *, skip_ulysses=False: False)
+
+    module = _FakeAttentionModule("veomni_flash_attention_2")  # fp32 Linear weight: the fallback dtype
+    query = torch.randn(2, 4, 3, 4, dtype=torch.float32, device=device_type)
+    key, value = query.clone(), query.clone()
+
+    flash_backend.flash_attention_forward(module, query, key, value, None)
+    assert captured["target_dtype"] == torch.float32  # no autocast: weight dtype
+
+    with torch.autocast(device_type, dtype=torch.bfloat16):
+        flash_backend.flash_attention_forward(module, query, key, value, None)
+    assert captured["target_dtype"] == torch.bfloat16
+
+
 def test_flash_attention_delegates_active_ulysses_to_shared_helpers(monkeypatch):
     group = object()
     state = SimpleNamespace(ulysses_group=group, ulysses_size=2)
@@ -574,14 +602,9 @@ def test_gpt_oss_attention_passes_learnable_sinks_through_hf_dict():
     assert captured["sliding_window"] == 8
 
 
-@pytest.mark.parametrize(
-    ("implementation", "repository"),
-    [
-        ("veomni_flash_attention_2_hub", "kernels-community/flash-attn2"),
-        ("veomni_flash_attention_3_hub", "kernels-community/flash-attn3"),
-    ],
-)
-def test_hub_flash_loader_uses_pinned_kernels_artifact(monkeypatch, implementation, repository):
+@pytest.fixture
+def fake_hub_kernel(monkeypatch):
+    """Replace ``kernels.get_kernel`` and record each ``(repository, version)`` it is asked for."""
     import sys
 
     from veomni.ops import install as install_backend
@@ -595,13 +618,61 @@ def test_hub_flash_loader_uses_pinned_kernels_artifact(monkeypatch, implementati
 
     monkeypatch.setitem(sys.modules, "kernels", SimpleNamespace(get_kernel=get_kernel))
     install_backend._load_hub_flash_kernel.cache_clear()
-    try:
-        loaded = install_backend._load_veomni_local_flash_kernel(implementation)
-        assert loaded is kernel
-        assert install_backend._load_veomni_local_flash_kernel(implementation) is kernel
-        assert calls == [(repository, 1)]
-    finally:
-        install_backend._load_hub_flash_kernel.cache_clear()
+    yield kernel, calls
+    install_backend._load_hub_flash_kernel.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("implementation", "repository"),
+    [
+        ("veomni_flash_attention_2_hub", "kernels-community/flash-attn2"),
+        ("veomni_flash_attention_3_hub", "kernels-community/flash-attn3"),
+    ],
+)
+def test_hub_flash_loader_uses_pinned_kernels_artifact(monkeypatch, fake_hub_kernel, implementation, repository):
+    import transformers.integrations.hub_kernels as hub_kernels
+
+    from veomni.ops import install as install_backend
+
+    def unexpected(repo):
+        raise AssertionError("the Transformers resolver must not decide the artifact version off XPU")
+
+    kernel, calls = fake_hub_kernel
+    monkeypatch.setattr(install_backend, "IS_XPU_AVAILABLE", False)
+    monkeypatch.setattr(hub_kernels, "get_attn_kernel_version", unexpected)
+
+    assert install_backend._load_veomni_local_flash_kernel(implementation) is kernel
+    assert install_backend._load_veomni_local_flash_kernel(implementation) is kernel
+    assert calls == [(repository, 1)]
+
+
+def test_hub_flash_loader_requests_the_transformers_selected_version_on_xpu(monkeypatch, fake_hub_kernel):
+    import transformers.integrations.hub_kernels as hub_kernels
+
+    from veomni.ops import install as install_backend
+
+    repository = "kernels-community/flash-attn2"
+    kernel, calls = fake_hub_kernel
+    monkeypatch.setattr(install_backend, "IS_XPU_AVAILABLE", True)
+    monkeypatch.setattr(hub_kernels, "get_attn_kernel_version", lambda repo: 7 if repo == repository else -1)
+
+    assert install_backend._load_veomni_local_flash_kernel("veomni_flash_attention_2_hub") is kernel
+    assert calls == [(repository, 7)]
+
+
+def test_hub_flash_kernel_version_defaults_to_one_on_xpu_without_a_resolved_version(monkeypatch):
+    import transformers.integrations.hub_kernels as hub_kernels
+
+    from veomni.ops import install as install_backend
+
+    monkeypatch.setattr(install_backend, "IS_XPU_AVAILABLE", True)
+    repository = "kernels-community/flash-attn2"
+
+    monkeypatch.setattr(hub_kernels, "get_attn_kernel_version", lambda repo: None)
+    assert install_backend._hub_flash_kernel_version(repository) == 1
+
+    monkeypatch.delattr(hub_kernels, "get_attn_kernel_version")
+    assert install_backend._hub_flash_kernel_version(repository) == 1
 
 
 def test_hub_flash_loader_reports_missing_kernels_dependency(monkeypatch):

@@ -25,6 +25,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ..utils import logging
+from ..utils.device import IS_XPU_AVAILABLE
 from ..utils.env import get_env
 from .kernels.attention.mask.eager import eager_attention_mask_builder
 from .kernels.attention.mask.flash import flash_attention_mask_builder
@@ -101,15 +102,36 @@ _original_load_and_register_attn_kernel: Callable | None = None
 _veomni_hub_kernel_loader_patch_applied = False
 
 
+_HUB_FLASH_KERNEL_DEFAULT_VERSION = 1
+
+
+def _hub_flash_kernel_version(repository: str) -> int:
+    """Major Hub version of ``repository`` to load.
+
+    CUDA keeps the pinned default: a newer artifact has not been validated on SM90/SM100 or with the
+    pinned ``kernels`` release. Intel XPU follows Transformers' own routing for Hub attention kernels
+    so the artifact matches the installed torch and XPU builds. The default is also used when the
+    installed Transformers does not expose the resolver or the resolver returns no version.
+    """
+    if not IS_XPU_AVAILABLE:
+        return _HUB_FLASH_KERNEL_DEFAULT_VERSION
+    try:
+        from transformers.integrations.hub_kernels import get_attn_kernel_version
+    except ImportError:
+        return _HUB_FLASH_KERNEL_DEFAULT_VERSION
+    version = get_attn_kernel_version(repository)
+    return _HUB_FLASH_KERNEL_DEFAULT_VERSION if version is None else version
+
+
 @lru_cache(maxsize=None)
 def _load_hub_flash_kernel(repository: str):
-    """Load a pinned Hub FlashAttention artifact through ``kernels``."""
+    """Load a Hub FlashAttention artifact through ``kernels`` at the version ``_hub_flash_kernel_version`` picks."""
     try:
         from kernels import get_kernel
     except ImportError as e:
         raise ImportError("VeOmni Hub FlashAttention implementations require `kernels` to be installed.") from e
 
-    return get_kernel(repository, version=1)
+    return get_kernel(repository, version=_hub_flash_kernel_version(repository))
 
 
 def _load_veomni_local_flash_kernel(implementation: str) -> SimpleNamespace | object:
