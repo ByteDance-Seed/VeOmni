@@ -18,7 +18,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `fla` (GPU) |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
-| Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
+| Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu`, `fla_npu_reuse` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
@@ -64,3 +64,21 @@ FlashAttention (`flash_attention_2`/`3`/`4`), `flex_attention`, and `magi_attent
 - **FlexAttention (`attn_implementation: flex_attention`)**: models construct a native `BlockMask` (head-broadcast `BlockMask.shape[1] == 1` required under Ulysses SP); the adapter slices 1D `s_aux` tensors to rank-local query heads and restores LSE layout.
 - **Ulysses SP transport**: exchanges local-sequence/global-head Q/K/V to full-sequence/local-head tensors before kernel execution and reverses the layout afterward; pass `skip_ulysses=True` for submodules that execute independently of the active Ulysses group.
 - **Qwen-Image masked joint attention**: on FlashAttention rows (`flash_attention_2`/`3`/`4`, `veomni_flash_attention_*`), masked joint attention packs kept tokens into one varlen call without attending to padding and requires an exact 2-D `(batch_size, joint_len)` boolean or binary-integer keep-mask; select `sdpa` / `veomni_sdpa` for 4-D query-specific masks.
+
+## AscendC GDN activation reuse
+
+To retain AscendC forward intermediates for backward instead of recomputing
+them, explicitly set `model.ops_implementation.chunk_gated_delta_rule_implementation`
+to `fla_npu_reuse`. This opt-in row requires both `fla_npu` and
+`triton-ascend`; it trades additional activation memory for less backward
+recomputation. The reuse path requires Ascend 910C and the decomposed GDN
+entries in a current `fla_npu` build. Both AscendC paths remove empty packed
+segments before kernel dispatch and restore their final-state slots afterward.
+The default backend selection is unchanged, and the memory and
+throughput impact depends on the model and configuration.
+
+Both AscendC rows reject an `initial_state` requiring gradients. They also
+reject `output_final_state=True` whenever any of Q/K/V/g/beta requires
+gradients, even if the caller does not use the final state. Qwen3.5
+shared-prefix training is rejected for these rows because it requires
+recurrent-state gradients; use `triton` on NPU for that training mode.
