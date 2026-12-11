@@ -208,7 +208,10 @@ class Gemma4RMSNorm(nn.Module):
             # offset 0 + fp32 affine multiply is exactly `Gemma3nRMSNorm`.
             self.veomni_rms_norm = VeomniOp("rms_norm", "deepseek_v4", impl)
         else:
-            self.veomni_rms_norm = VeomniOp("rms_norm", "unweighted", impl)
+            # `gemma4`, not `unweighted`: HF's Gemma4RMSNorm casts once on the
+            # final product, while the shared `unweighted` row rounds `rstd`
+            # first (DeepSeek-V4's contract). The two differ by ~1 bf16 ulp.
+            self.veomni_rms_norm = VeomniOp("rms_norm", "gemma4", impl)
 
     def _norm(self, x):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)

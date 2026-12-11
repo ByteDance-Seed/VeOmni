@@ -127,11 +127,11 @@ def test_gemma4_structure_binds_per_layer_geometry():
     # `q_norm` / `k_norm` replace the `1/sqrt(d)` scaling
     assert sliding.self_attn.scaling == 1.0
     # op bindings: offset-0 fp32 norm, full-channel rope, GeGLU dense MLP, standard MoE
-    assert sliding.self_attn.v_norm.veomni_rms_norm.variant == "unweighted"
+    assert sliding.self_attn.v_norm.veomni_rms_norm.variant == "gemma4"
     assert sliding.self_attn.veomni_rope.variant == "full"
     assert sliding.mlp.veomni_gated_mlp.variant == "geglu"
     assert sliding.experts.veomni_moe.variant == "standard"
-    assert sliding.router.norm.veomni_rms_norm.variant == "unweighted"
+    assert sliding.router.norm.veomni_rms_norm.variant == "gemma4"
     # `layer_scalar` is a persistent buffer, so the checkpoint carries one per layer
     assert len([k for k in ours.state_dict() if k.endswith("layer_scalar")]) == config.num_hidden_layers
 

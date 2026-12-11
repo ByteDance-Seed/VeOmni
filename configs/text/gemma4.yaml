@@ -10,13 +10,26 @@ model:
     # logits: eager is the only backend that has that path. The modeling raises
     # at construction if this is left at a fused-linear-only backend.
     cross_entropy_loss_implementation: eager
-    # moe_implementation is intentionally unset: it resolves to `fused_npu` on
-    # Ascend. The fused MoE row is selected, but the activation inside it still
-    # runs eager for `gelu_pytorch_tanh` (space-to-depth GELU fusion is the
-    # Phase 2 work item, see docs/08_FUSED_OPERATOR_GAP.md).
+    # The fused `rms_norm/deepseek_v4` row resolves to `torch_npu` on Ascend and
+    # rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
+    # normalizes in fp32, while the mixed-precision policy casts the affine
+    # weight to bf16, and `aclnnRmsNorm` has no fp32-activation + bf16-gamma
+    # overload -- the first layernorm dies with 161002. The eager row keeps both
+    # sides in fp32 and is the only row validated on this checkpoint geometry;
+    # pin it until the fused row selects a supported dtype pair (ISSUE-029).
+    rms_norm_implementation: eager
+    # moe_implementation is intentionally unset; it resolves to `fused_npu` on
+    # Ascend, but that row delegates the whole non-SiLU path to the eager expert
+    # loop (`moe_experts/standard/npu.py`). Gemma 4's `gelu_pytorch_tanh`
+    # experts therefore run as the reference eager loop today -- no grouped-GEMM
+    # is exercised. The fused GELU row is the Phase 2 work item
+    # (docs/08_FUSED_OPERATOR_GAP.md A1).
     # attn_implementation is left at the default `flash_attention_2`, which maps
     # to the Ascend kernel on NPU; per-layer head_dim 256/512 on the real
-    # checkpoint has not been profiled there yet.
+    # checkpoint has not been profiled there yet. It is not numerically
+    # interchangeable with the eager attention used for the HF parity tests:
+    # measured loss/grad_norm drift is 1e-3..2e-2, so the 1e-4/1e-3 acceptance
+    # bounds do not apply across implementations (ISSUE-038).
   optimizer:
     type: adamw
     lr: 1.0e-4
@@ -26,12 +39,15 @@ model:
     gradient_checkpointing:
       enable: true
     init_device: meta
-    # Ulysses SP has not been validated for Gemma 4's per-layer head geometry
-    # and k_eq_v full layers; keep it off rather than risk a silent wrong answer.
+    # Ulysses SP is verified only at sp <= 2: the full-attention layers have two
+    # KV heads with head_dim 512, so sp=4 would split a single KV head across
+    # ranks and the result is not a defined layout. Keep 1 unless the run fits
+    # on sp <= 2.
     ulysses_size: 1
-    # Expert parallelism is the intended layout for the A4B checkpoint but the
-    # EP weight converter for `experts.gate_up_proj` / `down_proj` is not
-    # written yet; keep 1 until it lands.
+    # Expert parallelism is landed: `gemma4/parallel_plan.py` shards
+    # `experts.gate_up_proj` / `down_proj` on the expert axis, and ep=2/4 were
+    # verified equivalent on the reduced fixture. Keep 1 unless the memory win
+    # is needed.
     ep_size: 1
     fsdp_config:
       fsdp_mode: fsdp2
@@ -39,7 +55,12 @@ model:
         enable: true
     offload_config:
       enable_activation: false
-  chat_template: tokenizer
+  # The released checkpoint ships no chat template (`tokenizer.chat_template` is
+  # None and the repo carries no `chat_template.jinja`), so `tokenizer` mode
+  # raises by design. `chatml` is the layout the real-data baseline runs use; it
+  # is a runnable stand-in, not Gemma 4's native turn/channel layout
+  # (ISSUE-039). Switch back to `tokenizer` once a native template is supplied.
+  chat_template: chatml
 
 data:
   train_path: tulu-3-sft-mixture

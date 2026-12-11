@@ -233,6 +233,7 @@ _BUILTIN_ENTRIES = (
     ("rms_norm", "offset", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("rms_norm", "offset", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("rms_norm", "offset", "torch_npu", "npu", _NPU, ()),
+    ("rms_norm", "gemma4", "eager", "any", _ANY, ()),
     ("rms_norm", "unweighted", "eager", "any", _ANY, ()),
     ("rms_norm", "unweighted", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("rms_norm", "unweighted", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),

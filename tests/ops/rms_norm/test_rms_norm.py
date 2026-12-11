@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4UnweightedRMSNorm
+from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
@@ -164,6 +165,49 @@ def test_unweighted_eager_matches_hf():
     out_h.backward(go)
     out_e.backward(go)
     assert torch.allclose(x_e.grad, x_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+def test_gemma4_eager_matches_hf_bitwise():
+    """The `gemma4` row is bitwise-equal to `Gemma4RMSNorm`, in fp32 and bf16.
+
+    `Gemma4RMSNorm` normalizes in fp32 and casts the final product once. The
+    shared `unweighted` row rounds `rstd` first, which costs about one bf16 ulp
+    per element, so Gemma 4 binds its weightless norms to this row instead.
+    """
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+
+    for dtype in (torch.float32, torch.bfloat16):
+        x = torch.randn(2, 16, hidden, dtype=dtype)
+        reference = Gemma4RMSNorm(hidden, eps=eps, with_scale=False).to(dtype=dtype)
+        with torch.no_grad():
+            expected = reference(x)
+        actual = resolve_op("rms_norm", "gemma4", "eager").wrapper(x, eps=eps)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if dtype is torch.bfloat16:
+            shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x, eps=eps)
+            assert not torch.equal(actual, shared), "the two weightless rows must not collapse"
+
+
+def test_gemma4_eager_gradient_matches_unweighted_row():
+    """The duplicated backward must stay the same analytic gradient as `unweighted`."""
+    torch.manual_seed(0)
+    hidden = 64
+    eps = 1e-6
+    x = torch.randn(2, 16, hidden, dtype=torch.float32)
+
+    x_gemma4 = x.detach().requires_grad_(True)
+    out_gemma4 = resolve_op("rms_norm", "gemma4", "eager").wrapper(x_gemma4, eps=eps)
+    grad_output = torch.randn_like(out_gemma4)
+    out_gemma4.backward(grad_output)
+
+    x_shared = x.detach().requires_grad_(True)
+    out_shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x_shared, eps=eps)
+    out_shared.backward(grad_output)
+
+    torch.testing.assert_close(x_gemma4.grad, x_shared.grad, rtol=0, atol=0)
 
 
 def _fused_matches_eager(
