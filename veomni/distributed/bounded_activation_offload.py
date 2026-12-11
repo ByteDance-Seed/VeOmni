@@ -26,7 +26,6 @@ import threading
 import time
 import weakref
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 
@@ -739,39 +738,52 @@ def apply_bounded_activation_offload(model, patterns, config):
                 return _original(self, *args, **kwargs)
             if not getattr(self, "gradient_checkpointing", False):
                 raise RuntimeError("Bounded activation offload requires checkpointing on every selected module")
-            if not args:
-                raise RuntimeError(
-                    "Bounded activation offload requires hidden_states as the first positional argument"
-                )
-            hidden = args[0]
-            if not isinstance(hidden, torch.Tensor):
-                raise ValueError("Selected checkpoint module must expose its hidden_states input")
-            if hidden.numel() and not hidden.is_contiguous():
-                raise RuntimeError("Bounded activation offload requires a contiguous hidden_states input")
             if not _uses_supported_full_checkpoint(self):
                 raise RuntimeError("Bounded activation offload requires a supported full nonreentrant checkpoint")
-            # Autograd retains the pack hook until backward. Capturing hidden
-            # itself would keep the original device activation alive as well.
-            hidden_ptr = hidden.data_ptr()
-            packed = 0
+            checkpoint = self._gradient_checkpointing_func
 
-            def pack(value):
-                """Offload the matching checkpoint input and leave unrelated saved tensors unchanged."""
-                nonlocal packed
-                if value.data_ptr() == hidden_ptr and manager.transfers.accepts(value):
-                    if not value.is_contiguous():
-                        raise RuntimeError("Bounded activation offload cannot preserve this checkpoint input layout")
-                    packed += 1
-                    return manager.pack(value, _block)
-                return value
+            def checkpoint_with_offload(function, *checkpoint_args, **checkpoint_kwargs):
+                # The checkpoint binding receives the inputs after any FSDP
+                # cast. Keep the saved-tensor context outside that binding.
+                if not checkpoint_args:
+                    raise RuntimeError(
+                        "Bounded activation offload requires hidden_states as the first positional argument"
+                    )
+                hidden = checkpoint_args[0]
+                if not isinstance(hidden, torch.Tensor):
+                    raise ValueError("Selected checkpoint module must expose its hidden_states input")
+                if not hidden.numel():
+                    return checkpoint(function, *checkpoint_args, **checkpoint_kwargs)
+                if not hidden.is_contiguous():
+                    raise RuntimeError("Bounded activation offload requires a contiguous hidden_states input")
 
-            if manager.transfers is None:
-                manager.transfers = _NativeTransfers()
-            with saved_tensors_hooks(pack, manager.unpack) if hidden.numel() else nullcontext():
-                result = _original(self, *args, **kwargs)
-            if hidden.numel() and packed == 0:
-                raise RuntimeError("Bounded activation offload did not capture the checkpoint input")
-            return result
+                hidden_ptr = hidden.data_ptr()
+                packed = 0
+
+                def pack(value):
+                    nonlocal packed
+                    if value.data_ptr() == hidden_ptr and manager.transfers.accepts(value):
+                        if not value.is_contiguous():
+                            raise RuntimeError(
+                                "Bounded activation offload cannot preserve this checkpoint input layout"
+                            )
+                        packed += 1
+                        return manager.pack(value, _block)
+                    return value
+
+                if manager.transfers is None:
+                    manager.transfers = _NativeTransfers()
+                with saved_tensors_hooks(pack, manager.unpack):
+                    result = checkpoint(function, *checkpoint_args, **checkpoint_kwargs)
+                if packed == 0:
+                    raise RuntimeError("Bounded activation offload did not capture the checkpoint input")
+                return result
+
+            self._gradient_checkpointing_func = checkpoint_with_offload
+            try:
+                return _original(self, *args, **kwargs)
+            finally:
+                self._gradient_checkpointing_func = checkpoint
 
         module._veomni_offload_manager = manager
         module.__class__ = type(original_class.__name__, (original_class,), {"__call__": wrapped})

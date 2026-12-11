@@ -284,6 +284,14 @@ def _mxfp8_wgrad_operand(rows: Tensor, emulated: bool) -> Tensor:
     return _quantize_mxfp8(rows.t(), emulated)
 
 
+def _mxfp8_weight_operand(weight: Tensor, emulated: bool, *, transposed: bool = False) -> Tensor:
+    from ..distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
+
+    if isinstance(weight, MXFP8GatheredWeight):
+        return weight.mx(transposed=transposed, emulated=emulated)
+    return _quantize_mxfp8(weight.t() if transposed else weight, emulated)
+
+
 @torch._dynamo.allow_in_graph
 class _MXFP8LinearFunction(torch.autograd.Function):
     """Quantize both operands along the reduction axis of each training GEMM."""
@@ -299,7 +307,7 @@ class _MXFP8LinearFunction(torch.autograd.Function):
             return x.new_empty(shape, dtype=torch.bfloat16)
         ctx.save_for_backward(x if ctx.needs_input_grad[1] else None, weight if ctx.needs_input_grad[0] else None)
         x_rows = x.reshape(-1, x.shape[-1])
-        output = torch.mm(_quantize_mxfp8(x_rows, emulated), _quantize_mxfp8(weight, emulated).t())
+        output = torch.mm(_quantize_mxfp8(x_rows, emulated), _mxfp8_weight_operand(weight, emulated).t())
         return output.reshape(shape)
 
     @staticmethod
@@ -319,7 +327,8 @@ class _MXFP8LinearFunction(torch.autograd.Function):
         grad_rows = grad_output.reshape(-1, grad_output.shape[-1])
         if weight is not None:
             grad_input = torch.mm(
-                _quantize_mxfp8(grad_rows, ctx.emulated), _quantize_mxfp8(weight.t(), ctx.emulated).t()
+                _quantize_mxfp8(grad_rows, ctx.emulated),
+                _mxfp8_weight_operand(weight, ctx.emulated, transposed=True).t(),
             )
             grad_input = grad_input.reshape(ctx.input_shape).to(ctx.input_dtype)
         if x is not None:
@@ -333,9 +342,9 @@ class _MXFP8LinearFunction(torch.autograd.Function):
 def torchao_mxfp8_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, *, emulated: bool = False) -> Tensor:
     """Compute a BF16 dense projection using 32-wide MXFP8 blocks for all three training GEMMs.
 
-    Accepts local FP32 or BF16 inputs and a plain weight whose dimensions are
-    positive multiples of 32. Arbitrary leading token dimensions, including
-    empty batches, are supported. Set ``emulated=True`` to run without SM100+.
+    Accepts local FP32 or BF16 inputs and a plain or FSDP2-gathered MXFP8
+    weight with positive dimensions divisible by 32. Arbitrary leading token
+    dimensions, including empty batches, are supported. Set ``emulated=True`` to run without SM100+.
     """
     if type(emulated) is not bool:
         raise ValueError(f"MXFP8 emulated flag must be a bool, got {emulated!r}.")
@@ -455,3 +464,48 @@ def torchao_fake_quant(dtype: str):
 def nvfp4_fake_quant(x: Tensor, block_size: int = NVFP4_BLOCK_SIZE) -> Tensor:
     """Fake-quantize ``x`` in NVFP4, differentiably into ``x`` via straight-through estimation."""
     return torchao_fake_quant("nvfp4")(x, block_size)
+
+
+def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *, get_child_names):
+    """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
+
+    Inspects the handle's resolved ``dtype`` so one torchao op row can serve
+    multiple low-precision formats independently. Currently MXFP8 provides a
+    gathered weight transport; other torchao dtypes (``fp8``, ``nvfp4``,
+    ``mxfp4``) return ``None`` and keep ordinary mixed-precision all-gather.
+    """
+    dtype = op.kwargs.get("dtype", "nvfp4")
+    if dtype != "mxfp8":
+        return None
+
+    from functools import partial
+
+    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook
+    from .registry import AllGatherSpec
+
+    emulated = op.kwargs.get("emulated")
+    if emulated is None:
+        emulated = False
+    elif type(emulated) is not bool:
+        raise ValueError(f"MXFP8 emulated must be a bool or None: {path}.")
+
+    def collect_targets():
+        targets = []
+        for name in get_child_names(path, attr):
+            child_path = f"{path}.{name}" if path else name
+            fqn = f"{child_path}.weight"
+            layer = getattr(owner, name, None)
+            if layer is None:
+                raise ValueError(f"MXFP8 all-gather could not find child projection module at '{child_path}'.")
+            if type(layer) is not torch.nn.Linear:
+                raise ValueError(f"MXFP8 all-gather requires a plain nn.Linear at {fqn}, got {type(layer).__name__}.")
+            targets.append((fqn, layer.weight))
+        return tuple(targets)
+
+    return AllGatherSpec(
+        dtype="mxfp8",
+        collect_targets=collect_targets,
+        build_hook=partial(build_mxfp8_dense_hook, emulated=emulated),
+        key=("torchao_mxfp8", emulated),
+        reject_unselected_aliases=True,
+    )

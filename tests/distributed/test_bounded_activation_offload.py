@@ -796,7 +796,8 @@ def test_ring_and_pageable_capacity_do_not_grow_across_microbatches(prefetch, pi
 
 @pytest.mark.parametrize("pipeline", [False, True])
 @pytest.mark.parametrize("prefetch", [0, 1])
-def test_checkpoint_hook_values_and_gradients_on_cpu(monkeypatch, prefetch, pipeline):
+@pytest.mark.parametrize("cast_input", [False, True])
+def test_checkpoint_hook_values_and_gradients_on_cpu(monkeypatch, prefetch, pipeline, cast_input):
     """Match checkpoint input values and gradients using the CPU transfer backend."""
     from torch.utils.checkpoint import checkpoint
     from transformers.modeling_layers import GradientCheckpointingLayer
@@ -804,6 +805,15 @@ def test_checkpoint_hook_values_and_gradients_on_cpu(monkeypatch, prefetch, pipe
     import veomni.distributed.bounded_activation_offload as staging
 
     monkeypatch.setattr(staging, "_NativeTransfers", CPUTransfers)
+
+    if cast_input:
+        original_call = GradientCheckpointingLayer.__call__
+
+        def cast_then_checkpoint(module, hidden_states):
+            # Simulate a mixed-precision FSDP layer receiving FP32 activations.
+            return original_call(module, hidden_states.to(torch.bfloat16)).float()
+
+        monkeypatch.setattr(GradientCheckpointingLayer, "__call__", cast_then_checkpoint)
 
     class Block(GradientCheckpointingLayer):
         def __init__(self):
@@ -815,7 +825,16 @@ def test_checkpoint_hook_values_and_gradients_on_cpu(monkeypatch, prefetch, pipe
 
         def forward(self, hidden_states):
             self.input_refs.append(weakref.ref(hidden_states))
-            return hidden_states + self.projection(hidden_states).tanh()
+            projection = (
+                torch.nn.functional.linear(
+                    hidden_states,
+                    self.projection.weight.to(hidden_states.dtype),
+                    self.projection.bias.to(hidden_states.dtype),
+                )
+                if cast_input
+                else self.projection(hidden_states)
+            )
+            return hidden_states + projection.tanh()
 
     def make():
         return torch.nn.Sequential(Block(), Block(), Block()).train()
@@ -1077,6 +1096,9 @@ def test_bounded_offload_rejects_nonterminal_wildcard(pattern):
 
 def test_bounded_offload_rejects_noncontiguous_checkpoint_input(monkeypatch):
     """Reject checkpoint inputs whose layout cannot be preserved by staging."""
+    from functools import partial
+
+    from torch.utils.checkpoint import checkpoint
     from transformers.modeling_layers import GradientCheckpointingLayer
 
     import veomni.distributed.bounded_activation_offload as staging
@@ -1089,18 +1111,24 @@ def test_bounded_offload_rejects_noncontiguous_checkpoint_input(monkeypatch):
 
     monkeypatch.setattr(staging, "_NativeTransfers", CPUTransfers)
     model = torch.nn.Sequential(Block()).train()
+    checkpoint_fn = partial(checkpoint, use_reentrant=False)
+    model[0]._gradient_checkpointing_func = checkpoint_fn
     manager = staging.apply_bounded_activation_offload(
         model, ["0"], staging.StagingConfig(buffer_bytes=1024, pageable_limit_bytes=8192)
     )
     try:
         with pytest.raises(RuntimeError, match="contiguous hidden_states"):
             model(torch.randn(4, 8)[:, ::2].requires_grad_())
+        assert model[0]._gradient_checkpointing_func is checkpoint_fn
     finally:
         manager.close()
 
 
 def test_bounded_offload_rejects_keyword_only_checkpoint_input(monkeypatch):
     """Require the hidden state as the first positional checkpoint input."""
+    from functools import partial
+
+    from torch.utils.checkpoint import checkpoint
     from transformers.modeling_layers import GradientCheckpointingLayer
 
     import veomni.distributed.bounded_activation_offload as staging
@@ -1113,10 +1141,13 @@ def test_bounded_offload_rejects_keyword_only_checkpoint_input(monkeypatch):
 
     monkeypatch.setattr(staging, "_NativeTransfers", CPUTransfers)
     model = torch.nn.Sequential(Block()).train()
+    checkpoint_fn = partial(checkpoint, use_reentrant=False)
+    model[0]._gradient_checkpointing_func = checkpoint_fn
     manager = staging.apply_bounded_activation_offload(model, ["0"], staging.StagingConfig())
     try:
         with pytest.raises(RuntimeError, match="first positional argument"):
             model[0](hidden_states=torch.randn(4, requires_grad=True))
+        assert model[0]._gradient_checkpointing_func is checkpoint_fn
     finally:
         manager.close()
 
