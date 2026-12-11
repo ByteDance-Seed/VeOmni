@@ -250,5 +250,35 @@
       "-x",
       "tests/utils/test_save_safetensor_utils.py"
     ]
+  },
+  {
+    "name": "xpu-unit-29",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/ops/moe_experts/test_moe_experts.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-30",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/ops/moe_experts/test_moe_experts_ep.py"
+    ]
+  },
+  {
+    "name": "xpu-unit-31",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/ops/moe_experts/test_group_gemm_wgrad_fallback.py"
+    ]
   }
 ]
