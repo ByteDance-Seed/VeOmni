@@ -10,7 +10,7 @@ Use this file as a routing entrypoint and load only the references needed for th
 ## First Checks
 
 1. Confirm the task touches SeedOmni (`veomni/models/seed_omni/`, `configs/seed_omni/`, SeedOmni data/collator, checkpoint splitting, or module registration).
-2. Treat current source and live configs as the source of truth (`fake_model`, Janus, Qwen3/Qwen3-VL/Qwen3-Omni, BAGEL, Cosmos3).
+2. Treat current source and live configs as the source of truth (`fake_model`, Janus, Qwen3/Qwen3-VL/Qwen3-Omni, BAGEL, Cosmos3, DeepSeek-V4.1).
 3. Load the smallest applicable reference set from the table below.
 
 ## Routing
@@ -30,14 +30,17 @@ Use this file as a routing entrypoint and load only the references needed for th
 
 - Samples use `{"conversation_list": [...]}`. `seedomni_transform` runs ordered CPU preprocessors (`OmniProcessor`) per sample in the Dataset stage; `SeedOmniCollator` groups them into a micro-batch.
 - `ModulePreprocessorBase` is shared by training and inference (Dataset stage in training; once before FSM in inference).
-- Modules communicate by mutating and returning `{"conversation_list": ...}`.
+- **Two-channel handoff**: per-item payloads and immutable CPU metadata live on `ConversationItem`; cross-module auxiliary activations and FSM step state pass via explicit `batch` / `ctx` keys (never a `carrier.py` side-channel or `conversation_list[0][0].meta`).
+- **Single compute path**: compute-performing inference endpoints delegate through `self.forward(...)` (or `encode()`/`decode()` on `TextEncoder`) rather than duplicating forward logic.
+- **Zero implicit host-device syncs**: compute sequence lengths, geometry, and supervision counts on CPU before `.to(device, non_blocking=True)`.
 - Training graphs are flat edge lists (`module[.method]`, virtual sink `to: end`), executed in topological order.
-- Generation graphs are FSMs (`initial` + `states`; `done` is framework-injected; `default` transition last). **Each endpoint runs at most once per state body** — express a second pass as a separate state.
+- Generation graphs are FSMs (`initial` + `states`; `done` is framework-injected; `default` last when present). **Each endpoint runs at most once per state body** — express a second pass as a separate state.
 - Store tokenizers, processors, and extractors inside the owning module's subfolder via `attach_module_assets`.
 
 ## Templates & Sibling Skills
 
 - `templates/*.yaml` are skeletons; compare against live configs before committing.
 - Use `/veomni-new-model` first when adding a standalone HF model under `veomni/models/transformers/`.
+- Use `/veomni-new-op` when a model needs new or missing kernels instead of writing inline kernel wrappers or workarounds.
 - Use `/veomni-seed-omni` to wrap it as SeedOmni modules and wire Omni graphs.
-- Use `/veomni-develop` for framework work outside SeedOmni.
+- Use `/veomni-pr` for the pre-PR subagent review gate and PR creation/update.

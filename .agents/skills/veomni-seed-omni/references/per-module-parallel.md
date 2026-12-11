@@ -92,7 +92,8 @@ backbone:
 - **Batch-dim (non-Ulysses towers)**: encoders like SigLIP / VQVAE shard the
   replicated image batch (`dim=0`). DDP modules average param grads over
   `fsdp_group` under SP and set `broadcast_buffers=False`
-  (`.agents/knowledge/veomni-seed-omni.md` constraint 7a).
+  (`.agents/knowledge/veomni-seed-omni.md` constraint 5,
+  `veomni/distributed/CONTRACT.md`).
 - **Avoid double-sharding batch-sharded towers**: pass `skip_ulysses=True` into
   the tower's attention call, and verify every intermediate wrapper forwards
   `**kwargs` all the way to the attention entry point. Pin with a test asserting
@@ -102,7 +103,7 @@ backbone:
   mixed-modality batches, call `gather_sp_sharded_groups` per producer (in exact
   producer concat order, including audio and dummy items) before the packer
   slices the full row. Keep the direct path only for single-modality batches.
-- **Mask & sequence-length consistency**:
+- **Mask, sequence-length, & downstream SP window consistency**:
   - Under shard handoff, build masks over the full packed length (not local
     `inputs_embeds.size(1)`) and slice once.
   - Reuse the packer's own item-inclusion predicate when computing full packed
@@ -110,6 +111,21 @@ backbone:
   - Gate whether output must be a local window on
     `ps.sp_size > 1 and ps.skip_sp_gather_between_modules`, not on whether
     inputs arrived sliced.
+  - When passing auxiliary activations across modules under SP, keep host-side
+    sequence lengths alongside the SP window; if the consumer needs neighboring
+    positions across rank boundaries, exchange halos, gather, or shift before
+    sharding (or refuse SP) rather than relying on local padding alone.
+- **Collective symmetry on empty shards**: any module running distributed
+  collectives over sharded weights must participate symmetrically on every rank
+  even when a local slice is empty.
+- **Frozen storage dtypes & `fsdp_scope`**: `OmniModuleRuntime` runs
+  `freeze_model()` before parallelization (`mixed_precision` calls
+  `model.float()`), and `fsdp_scope='model'` skips child
+  `build_parallelize_model` (`veomni/models/seed_omni/omni_module_runtime.py`,
+  `veomni/models/seed_omni/omni_model_runtime.py`,
+  `veomni/distributed/torch_parallelize.py`). Verify wrap/dtype behavior on the
+  target `fsdp_scope` and `fsdp_mode`, using `torch.utils.swap_tensors` on the
+  converted `DTensor` parameter (not its local shard or `.data`).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
@@ -127,8 +143,12 @@ backbone:
 - Eager inference is the default for modules without a distributed accelerator;
   keep separate eager and FSDP module configs when both are supported.
 - Under `torchrun`, pin eager full-replica modules to each rank's local device.
-- Generation paths that only slice in `pre_forward` must explicitly refuse
-  `sp_size > 1` (since `generate` feeds replicated prompts on all ranks).
+- **SP in `generate()`**: if a module's `generate()` supports `sp_size > 1`
+  (e.g. Ulysses-aware ViTs), pad+slice inputs and gather+narrow outputs around
+  `self.forward(...)` using the exact same SP logic as training and verify it
+  with a multi-rank `sp_size=2` parity test. Generation paths that do not shard
+  prompts must explicitly refuse `sp_size > 1` (since `generate` feeds
+  replicated prompts on all ranks).
 - Codecs whose decode bypasses FSDP2 unshard hooks (e.g. direct attribute access
   on a sharded codebook table) must either register unsharding or explicitly
   refuse FSDP2 inference.

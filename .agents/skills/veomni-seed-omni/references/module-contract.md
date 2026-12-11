@@ -27,22 +27,58 @@ modules/<family>/<submodule>/
     the class for readability.
   - Do **not** create an `accelerated/` directory or an `XxxAccelerated` class.
     There is one class per module.
+  - Do **not** create a family-level `carrier.py` side-channel module. Keep
+    per-item metadata key constants in the producing submodule.
 - **Registration** (the module's own `__init__.py`, keyed by
   `config.model_type`): `OMNI_CONFIG_REGISTRY`, `OMNI_MODEL_REGISTRY`, and
   optional `OMNI_PROCESSOR_REGISTRY`. There is no accelerated registry.
 
-## 2. Runtime & Hook Rules
+## 2. Runtime, Handoff & Hook Rules
 
 - Graph endpoints and hooks return `dict[str, Any]`.
-- **Accept `**kwargs` in pre-hooks**: `WeightedMultiSourceDataset` appends extra
-  batch keys (`ds_idx`, `source_name`) and `SeedOmniCollator` forwards the full
-  batch to every node. `forward_pre` / `encode_pre` / `decode_pre` must accept
-  `**kwargs` (test with a collated multisource batch).
+- **Accept `**kwargs` in pre-hooks and FSM endpoints**: `WeightedMultiSourceDataset`
+  and `GenerationGraph` forward extra `batch` / `ctx` keys to every node (test
+  with a collated multisource batch).
+- **Two-channel state handoff**: keep per-item payloads and CPU metadata on
+  `ConversationItem`; pass training cross-module auxiliary activations via
+  explicit `batch` keys (distinct per consumer on fan-out so each consumer
+  clears its own key to `None`) and inference activations / FSM step state via
+  explicit `ctx` keys. Never create a `carrier.py` side-channel or stash
+  batch/step state on `conversation_list[0][0].meta`.
+- **Single compute path & wrapped dispatch**: `call_graph_endpoint`
+  (`veomni/models/seed_omni/utils/dispatch.py`) routes non-`forward` endpoints
+  through `wrapped.__call__` and restores `raw.forward` inside the body. Route
+  compute-performing generation/FSM endpoints through `self.forward(...)` (or
+  `encode()`/`decode()` on `TextEncoder`) so training and inference share one
+  path and nested wrap-unit hooks are not bypassed by direct `.forward()` /
+  raw-weight calls.
+- **Inference budgets & stopping**: text-emitting endpoints enforce stop tokens
+  and `generation_kwargs.get("max_new_tokens")` per emitted token; check
+  `veomni/models/seed_omni/modeling_omni.py` (`_generate_fsm`) for how the FSM
+  pass cap interacts with multi-state graphs and silent prefill passes.
+- **Cross-device & zero-sync discipline**: move incoming floating-point
+  activations to `(self.device, self.dtype)` and integer/boolean tensors to
+  `self.device` only. Compute sequence lengths, geometry, and supervision
+  counts on CPU before `.to(device, non_blocking=True)` — never read device
+  tensors back to Python in hooks or loss branching.
 - Use `@pre_forward("<method>")` and `@post_forward("<method>")` when a module
   has multiple graph call-sites.
-- Return loss under `"_loss"` (`LOSS_KEY = "_loss"`), reduced to a scalar over
-  the module's micro-batch (decode losses reduce over `ps.fsdp_group`; see
-  `.agents/knowledge/veomni-seed-omni.md` constraint 2).
+- **Losses & `_loss_tokens`**: return loss under `"_loss"` (reduced over
+  `ps.fsdp_group` for decode losses; see `.agents/knowledge/veomni-seed-omni.md`
+  constraint 2). Multi-loss modules return matching `{loss_name: tensor}` dicts
+  for `"_loss"` and `"_loss_tokens"` and implement `count_loss_tokens(...)`
+  (`docs/seed_omni/mixins/loss_tokens.md`).
+- **Per-module freezing & custom storage dtypes**: use standard `freeze: bool`
+  + `freeze_model(self)`. Because `OmniModuleRuntime` calls `freeze_model()`
+  before parallelization (`mixed_precision` runs `model.float()`; see
+  `veomni/models/seed_omni/omni_module_runtime.py` &
+  `veomni/models/seed_omni/omni_model_runtime.py`), any module preserving a
+  custom frozen storage dtype must enforce it across/after parallelization
+  using `torch.utils.swap_tensors` on the converted `DTensor` parameter (not
+  its local shard or `.data`) and account for `fsdp_scope`.
+- **Custom ops & kernels**: register missing or custom kernels through
+  `/veomni-new-op` (`VeomniOp`) and dispatch from `self.config.ops_config`
+  instead of inline kernel wrappers or `inspect.unwrap` workarounds.
 - Mutate `ConversationItem` fields in place and return `{"conversation_list": conversation}`.
 - Store tokenizers/processors in the owning module subfolder via `get_assets()` /
   `attach_module_assets`. Bind extractors under `_processor` as well as
@@ -55,8 +91,10 @@ modules/<family>/<submodule>/
 - Verify every auxiliary loss (router load-balancing, VQ loss, etc.) is wired
   into `"_loss"` rather than computed and discarded.
 - For fused CE / LM head decode paths: pass head `bias` if the head has one,
-  support 3D `[1, T, H]` training shapes (not just 2D `[N, H]`), and handle
-  `liger_kernel` / `chunk_loss` / `eager` cleanly.
+  support 3D `[1, T, H]` training shapes (not just 2D `[N, H]`), count
+  supervised tokens on CPU in `decode_pre` to route zero-count spans to the
+  eager fallback without a GPU sync, and handle `liger_kernel` / `chunk_loss` /
+  `eager` cleanly.
 - Attention-owning wrappers should declare `_supports_sdpa` / `_supports_flash_attn`
   truthfully so default attention selection does not silently fall back to
   `eager`. Only attention-free modules (e.g. `TextEncoder`) may override
@@ -114,7 +152,7 @@ inherits):
 ## 6. Ops Configuration Base
 
 `OmniConfig` and `OmniModuleConfig` inherit `VeOmniPretrainedConfig`
-(`docs/design/module_config.md`):
+(`veomni/models/CONTRACT.md`):
 
 - Forward `ops_implementation` to `super().__init__` in custom constructors.
 - Declare `sub_configs = {"<name>": <Cfg>}` on top-level configs wrapping nested
