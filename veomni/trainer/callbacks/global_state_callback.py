@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -413,22 +414,6 @@ class GlobalStateCallback(Callback):
         args: "VeOmniArguments" = self.trainer.args
         step_root = layout.step_dir(args.train.checkpoint.save_path, state.global_step)
 
-        # A restarted run reaching this step again overwrites the cursor files, so
-        # the manifest an earlier attempt left has to go before the first of them
-        # lands -- otherwise a rewrite that dies half-way leaves a step that still
-        # reads as complete. Only this file: DCP's markers belong to
-        # ``DistributedCheckpointer``, which drops them when it rewrites a module.
-        # Rank 0 owns it, so rank 0 clears it, and every rank waits for that
-        # before writing anything of its own.
-        remove_error: Optional[Exception] = None
-        if self.rank == 0:
-            try:
-                layout.remove_manifest(step_root)
-            except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
-                logger.error(f"[RANK {self.rank}] failed to remove the manifest under {step_root}", exc_info=True)
-                remove_error = e
-        raise_if_any_rank_failed(remove_error, "removing the stale checkpoint manifest")
-
         payload, state_error = None, None
         try:
             payload = self.state_dict(state)
@@ -456,11 +441,37 @@ class GlobalStateCallback(Callback):
             extra_payload["_veomni_optimizer_generations"] = generations
         else:
             extra_payload.pop("_veomni_optimizer_generations", None)
+        trainer_generation = None
+        state_root = step_root
+        if refresh_epoch_state:
+            # Publish the new cursor pair only after every rank has staged it.
+            # A failed refresh leaves the step-end manifest and files readable.
+            generation = [uuid.uuid4().hex if self.rank == 0 else None]
+            if dist.is_initialized():
+                dist.broadcast_object_list(generation, src=0)
+            trainer_generation = generation[0]
+            state_root = layout.trainer_generation_root(step_root, trainer_generation)
+        else:
+            remove_error = None
+            if self.rank == 0:
+                try:
+                    layout.remove_manifest(step_root)
+                except Exception as exc:  # noqa: BLE001 - every rank must leave before sidecar writes
+                    remove_error = exc
+            raise_if_any_rank_failed(remove_error, "removing the stale checkpoint manifest")
+
+        if generations or refresh_epoch_state:
+            loader_payload["_veomni_trainer_cursor_identity"] = {
+                "step": state.global_step,
+                "rank": self.rank,
+                "optimizer_generations": generations,
+                "trainer_generation": trainer_generation,
+            }
         write_error: Optional[Exception] = None
         try:
             for path, blob in (
-                (layout.loader_path(step_root, self.rank), loader_payload),
-                (layout.extra_state_path(step_root, self.rank), extra_payload),
+                (layout.loader_path(state_root, self.rank), loader_payload),
+                (layout.extra_state_path(state_root, self.rank), extra_payload),
             ):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 torch.save(blob, path)
@@ -482,6 +493,7 @@ class GlobalStateCallback(Callback):
                     global_step=state.global_step,
                     world_size=args.train.world_size,
                     model_state=bool(getattr(self.trainer, "saves_model_state", True)),
+                    **({"trainer_generation": trainer_generation} if trainer_generation is not None else {}),
                 )
             except Exception as e:  # noqa: BLE001 - re-raised once every rank has agreed
                 logger.error(f"[RANK {self.rank}] failed to write the manifest under {step_root}", exc_info=True)
@@ -498,14 +510,31 @@ class GlobalStateCallback(Callback):
         resume. A missing ``loader/`` leaves the cursor absent; exact SFT resume
         rejects it.
         """
-        extra_path = layout.extra_state_path(load_path, self.rank)
+        manifest = layout.read_manifest(load_path)
+        generation = manifest.get("trainer_generation") if manifest is not None else None
+        state_root = load_path if generation is None else layout.trainer_generation_root(load_path, generation)
+        extra_path = layout.extra_state_path(state_root, self.rank)
         if not os.path.exists(extra_path):
             return None
         merged = torch.load(extra_path, map_location="cpu", weights_only=False)
 
-        loader_file = layout.loader_path(load_path, self.rank)
+        loader_file = layout.loader_path(state_root, self.rank)
         if os.path.exists(loader_file):
-            merged.update(torch.load(loader_file, map_location="cpu", weights_only=False))
+            loader_state = torch.load(loader_file, map_location="cpu", weights_only=False)
+            optimizer_generations = merged.get("_veomni_optimizer_generations", {})
+            cursor_identity = loader_state.pop("_veomni_trainer_cursor_identity", None)
+            if (generation is not None or optimizer_generations) and cursor_identity != {
+                "step": merged.get("global_step"),
+                "rank": self.rank,
+                "optimizer_generations": optimizer_generations,
+                "trainer_generation": generation,
+            }:
+                raise ValueError("Trainer checkpoint loader cursor identity differs from its checkpoint generation")
+            if any(key not in _LOADER_KEYS for key in loader_state):
+                raise ValueError("Trainer checkpoint loader sidecar contains unexpected fields")
+            merged.update(loader_state)
+        if generation is not None:
+            merged["_veomni_trainer_generation"] = generation
         else:
             logger.warning(f"No dataloader cursor at {loader_file}; exact data continuation is unavailable.")
         return merged
@@ -1060,6 +1089,7 @@ class GlobalStateCallback(Callback):
                 position["epoch"],
                 position["step_in_epoch"],
                 position["epoch_complete"],
+                global_state.get("_veomni_trainer_generation"),
             )
             dist.all_gather_object(steps, local_position)
             if len(set(steps)) != 1:

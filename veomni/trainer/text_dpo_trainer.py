@@ -444,6 +444,7 @@ def _dpo_recovery_geometry(args: Any) -> dict[str, Any]:
     result["reference_model"] = {
         key: getattr(args.model, key, None) for key in ("model_path", "config_path", "tokenizer_path")
     }
+    result["reference_model"]["model_config"] = copy.deepcopy(getattr(args.model, "model_config", None))
     # Per-site selections can change frozen reference log-probs, even with FSDP
     # mixed precision disabled. Older checkpoints cannot attest these selections.
     from ..ops.registry import OpsSelection
@@ -609,6 +610,7 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         # policy (any low-precision op rows configured there also apply to the
         # reference model unless changed explicitly in the caller's config).
         args.accelerator.fsdp_config.mixed_precision.enable = False
+        args.accelerator.fsdp_config.low_precision_all_gather = []
         # The frozen reference never computes expert weight gradients; the
         # policy's FP32-wgrad option requires mixed precision and must not be
         # passed to this separate, non-AMP reference build.
@@ -880,7 +882,7 @@ class TextDPOTrainer:
                 },
             }
         return {
-            "version": 10,
+            "version": 11,
             "enabled": self.base.args.dpo_config.explicit_segment_provenance,
             "plaintext_transform_version": 1,
             "conversation_transform_version": 1,
@@ -957,7 +959,7 @@ class TextDPOTrainer:
                 "steps_per_epoch",
             }
             or type(saved["version"]) is not int
-            or saved["version"] != 10
+            or saved["version"] != 11
             or type(saved["enabled"]) is not bool
             or type(saved["plaintext_transform_version"]) is not int
             or saved["plaintext_transform_version"] != 1

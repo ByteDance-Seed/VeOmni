@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 from typing import Any, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
@@ -172,6 +173,8 @@ def write_manifest(
     global_step: int,
     world_size: int,
     model_state: bool = True,
+    *,
+    trainer_generation: str | None = None,
 ) -> str:
     """Record that the step's trainer-level state is down. Rank 0 only, and last.
 
@@ -192,6 +195,9 @@ def write_manifest(
         "world_size": world_size,
         "model_state": model_state,
     }
+    if trainer_generation is not None:
+        trainer_generation_root(step_root, trainer_generation)
+        payload["trainer_generation"] = trainer_generation
     path = manifest_path(step_root)
     os.makedirs(step_root, exist_ok=True)
     # Write-then-rename: a reader must never see a half-written marker, since the
@@ -232,6 +238,20 @@ def read_manifest(step_root: str) -> dict[str, Any] | None:
             return json.load(handle)
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def trainer_generation_root(step_root: str, generation: str) -> str:
+    if not isinstance(generation, str) or re.fullmatch(r"[0-9a-f]{32}", generation) is None:
+        raise ValueError("Invalid trainer checkpoint generation")
+    return os.path.join(step_root, "trainer_generations", generation)
+
+
+def trainer_state_root(step_root: str) -> str:
+    """Find the committed pair of loader and extra-state sidecars."""
+    manifest = read_manifest(step_root)
+    if manifest is None or "trainer_generation" not in manifest:
+        return step_root
+    return trainer_generation_root(step_root, manifest["trainer_generation"])
 
 
 def discover_modules(step_root: str) -> list[str]:

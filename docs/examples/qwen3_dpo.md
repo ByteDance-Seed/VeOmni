@@ -302,6 +302,12 @@ Resume only with the same data-semantics version and provenance option recorded
 in trainer state. An old or missing trainer state is rejected: plaintext prompt-masking semantics changed, so a legacy loader buffer can
 mix old labels with newly transformed labels. Start a fresh run from model weights
 without restoring optimizer, scheduler, or loader state for a consistent objective.
+DPO trainer-state protocol v11 also binds the frozen reference's `model_config`
+overrides. Earlier versions lack that proof; start from model weights with a
+new data cursor or use a validated migration. When a completed epoch refreshes
+a checkpoint saved by its final step, the refreshed rank-local sidecars are
+published together through the checkpoint manifest after all writes succeed.
+
 Unversioned legacy checkpoints cannot resume through this required provenance
 path; use model weights for a fresh run or an independently validated migration.
 The streamlined provenance collator has a different recorded callable identity
