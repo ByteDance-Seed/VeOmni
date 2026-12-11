@@ -976,7 +976,10 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.q_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps, config=config)
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps, config=config)
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
-        self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
+        if config.ops_config.qsa_indexer_implementation == "npu_ascendc":
+            self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "fused", "npu_ascendc")
+        else:
+            self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
         self.qsa_indexer_implementation = config.ops_config.qsa_indexer_implementation
 
     def forward(

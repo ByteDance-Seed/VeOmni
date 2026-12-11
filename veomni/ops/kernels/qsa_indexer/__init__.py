@@ -17,10 +17,11 @@
 
 ``qsa_indexer`` selects the top-k visible compressed blocks per query;
 projections, RoPE, packed metadata, and the compressed-row gather stay in
-the model. ``eager`` takes the already-projected ReLU block scores and a
-visibility mask and runs PyTorch topk. ``npu_ascendc`` fuses the score
-computation and the top-k into the CANN LightningIndexerV2 operator (Ascend
-NPU with ``cann_ops_transformer``).
+the model. Two variants carry the two tensor contracts: ``standard`` keeps
+the scores-based topk row — ``eager`` takes the already-projected ReLU
+block scores and a visibility mask and runs PyTorch topk — and ``fused``
+carries the CANN LightningIndexerV2 row ``npu_ascendc``, which fuses the
+score computation and the top-k (Ascend NPU with ``cann_ops_transformer``).
 """
 
 from ...platform import NpuKernelRequirement
@@ -39,7 +40,7 @@ register_op(
 
 register_op(
     "qsa_indexer",
-    "standard",
+    "fused",
     "npu_ascendc",
     description="Ascend CANN Lightning Indexer QSA block selection",
     wrapper=qsa_indexer_npu_ascendc.wrapper,

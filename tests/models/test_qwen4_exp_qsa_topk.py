@@ -129,7 +129,7 @@ def test_npu_ascendc_dispatch_matches_eager_selection():
         cu_seq_lens_q=boundaries,
         packed_seq_lens=packed,
     )
-    indexer.veomni_qsa_indexer = resolve_op("qsa_indexer", "standard", "npu_ascendc").wrapper
+    indexer.veomni_qsa_indexer = resolve_op("qsa_indexer", "fused", "npu_ascendc").wrapper
     indexer.qsa_indexer_implementation = "npu_ascendc"
     ascendc = modeling.Qwen4ExpTextQSAIndexer.forward(
         indexer,
