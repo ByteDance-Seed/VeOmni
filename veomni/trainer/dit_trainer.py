@@ -15,6 +15,7 @@
 import math
 import os
 import pickle as pk
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, Sequence
@@ -40,6 +41,7 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
+from ..utils.loss_utils import contains_padding, fetch_training_micro_batches, synchronize_step_begin_error
 from .base import BaseTrainer, VeOmniIter
 
 
@@ -517,6 +519,8 @@ class DiTTrainer:
         return [{k: batch[k][idx] for k in keys} for idx in range(num_items)]
 
     def forward_backward_step(self, micro_batch: Dict[str, torch.Tensor]) -> tuple:
+        if contains_padding(micro_batch):
+            raise ValueError("DiT does not support padded micro-batches")
         micro_batch = self.preforward(micro_batch)
         if self.training_task == "online_training" or self.training_task == "offline_embedding":
             with torch.no_grad():
@@ -547,28 +551,49 @@ class DiTTrainer:
         return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        self.base.state.global_step += 1
-
-        # SP broadcast of micro_batches
         with use_parallel_state(self.base.model.parallel_state):
-            if get_parallel_state().sp_enabled:
-                if get_parallel_state().sp_rank == 0:
-                    micro_batches = next(data_iterator)
-                else:
-                    micro_batches = None
-
-                obj_list = [micro_batches]
+            parallel_state = get_parallel_state()
+            if parallel_state.sp_enabled:
+                message, local_error = None, None
+                if parallel_state.sp_rank == 0:
+                    try:
+                        message = ("batch", next(data_iterator))
+                    except StopIteration:
+                        message = ("eof", None)
+                    except Exception as exc:  # noqa: BLE001 - share reader outcome before world preflight
+                        local_error = exc
+                        message = ("error", f"{type(exc).__name__}: {exc}")
+                obj_list = [message]
                 dist.broadcast_object_list(
                     obj_list,
-                    src=dist.get_global_rank(get_parallel_state().sp_group, 0),
-                    group=get_parallel_state().sp_group,
+                    src=dist.get_global_rank(parallel_state.sp_group, 0),
+                    group=parallel_state.sp_group,
                 )
-                micro_batches = obj_list[0]
-            else:
-                micro_batches = next(data_iterator)
+                kind, payload = obj_list[0]
 
-        self.base._reset_async_activation_offload_if_enabled(self.base.model)
-        self.on_step_begin(micro_batches=micro_batches)
+                def sp_batch():
+                    if kind == "error":
+                        raise RuntimeError(f"DiT SP reader failed: {payload}") from local_error
+                    if kind == "batch":
+                        yield payload
+
+                data_iterator = sp_batch()
+            micro_batches = fetch_training_micro_batches(data_iterator, objective="DiT")
+
+        self.base._step_preflight_start_time = time.time()
+        previous_step = self.base.state.global_step
+        self.base.state.global_step += 1
+        try:
+            error = None
+            try:
+                self.base._reset_async_activation_offload_if_enabled(self.base.model)
+                self.on_step_begin(micro_batches=micro_batches)
+            except Exception as exc:  # noqa: BLE001 - synchronize before distributed model collectives
+                error = exc
+            synchronize_step_begin_error(error, "DiT")
+        except BaseException:
+            self.base.state.global_step = previous_step
+            raise
 
         self.base.sync_before_train_step()
 
