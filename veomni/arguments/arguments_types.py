@@ -723,6 +723,7 @@ class FSDPTurboConfig:
     backward_prefetch_depth: int = 1
     prefetch_wait_a2a: bool = False
     backward_prefetch_on_moe_input: bool = False
+    quantization_plan: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         if self.fsdp_implementation not in ("native", "custom"):
@@ -741,6 +742,14 @@ class FSDPTurboConfig:
             raise ValueError("fsdp_turbo.backward_prefetch_on_moe_input requires fsdp_implementation='native'.")
         if self.backward_prefetch_on_moe_input and self.backward_prefetch_depth < 1:
             raise ValueError("fsdp_turbo.backward_prefetch_on_moe_input requires backward_prefetch_depth >= 1.")
+        if self.quantization_plan is not None:
+            if not isinstance(self.quantization_plan, dict):
+                raise ValueError("fsdp_turbo.quantization_plan must be a mapping or null.")
+            if self.quantization_plan.get("enable_fsdp_low_precision_all_gather") is True:
+                raise ValueError(
+                    "fsdp_turbo.quantization_plan.enable_fsdp_low_precision_all_gather is not supported yet; "
+                    "set it to false."
+                )
 
 
 @dataclass

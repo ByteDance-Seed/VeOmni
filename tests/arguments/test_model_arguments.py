@@ -102,9 +102,15 @@ def test_fsdp_turbo_config_validation_and_exclusions(monkeypatch):
     assert default_cfg.backward_prefetch_depth == 1
     assert default_cfg.prefetch_wait_a2a is False
     assert default_cfg.backward_prefetch_on_moe_input is False
+    assert default_cfg.quantization_plan is None
 
     custom_cfg = FSDPTurboConfig(fsdp_implementation="custom")
     assert custom_cfg.fsdp_implementation == "custom"
+
+    quant_cfg = FSDPTurboConfig(
+        quantization_plan={"quant_recipe": "mxfp8", "converters": ["quantize.linear.mx", "quantize.moe.mx"]}
+    )
+    assert quant_cfg.quantization_plan["quant_recipe"] == "mxfp8"
 
     zero_cfg = FSDPTurboConfig(forward_prefetch_depth=0, backward_prefetch_depth=0)
     assert zero_cfg.forward_prefetch_depth == 0
@@ -121,6 +127,11 @@ def test_fsdp_turbo_config_validation_and_exclusions(monkeypatch):
         ({"prefetch_wait_a2a": "false"}, "must be bool"),
         ({"backward_prefetch_on_moe_input": 1}, "must be bool"),
         ({"backward_prefetch_depth": 0, "backward_prefetch_on_moe_input": True}, "backward_prefetch_depth >= 1"),
+        ({"quantization_plan": ["quantize.linear.mx"]}, "must be a mapping or null"),
+        (
+            {"quantization_plan": {"quant_recipe": "mxfp8", "enable_fsdp_low_precision_all_gather": True}},
+            "enable_fsdp_low_precision_all_gather is not supported yet",
+        ),
     ):
         with pytest.raises(ValueError, match=match):
             FSDPTurboConfig(**bad_kwargs)

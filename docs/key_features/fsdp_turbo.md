@@ -47,6 +47,7 @@ model:
 - `backward_prefetch_depth` (`>= 0`): number of preceding blocks to prefetch during backward (`0` disables all backward prefetch, including PyTorch FSDP2's implicit 1-unit default).
 - `prefetch_wait_a2a`: order forward prefetch after the most recent expert forward returns, including its combine and unpermute. With MoE input gradient prefetch, backward waits on a separate event recorded when the input gradient is ready (requires `ep_size > 1`).
 - `backward_prefetch_on_moe_input`: issue MoE-layer backward parameter prefetches from the MoE input tensor gradient hook right after reverse dispatch All-to-All (requires `fsdp_implementation: native`, `ep_size > 1`, and `backward_prefetch_depth >= 1`).
+- `quantization_plan` (optional mapping, default `null`): pass an FSDPTurbo `QuantizeConfig` mapping (`quant_recipe`, `quant_format`, `block_size`, `converters`, `quant_apply_modules`, `quant_ignored_modules`, `extra_args`) so FSDPTurbo applies JIT quantization / QAT to matching dense and MoE layers and reversibly replaces quantized MoE experts' `forward` with FSDPTurbo's EP/local dispatcher while preserving VeOmni's `ParallelPlan`, FSDP2 wrapping, weight loading, and DCP checkpointing. Leave VeOmni's native low-precision ops off (`linear_implementation: eager`, `gated_mlp_implementation: eager`) and keep `enable_fsdp_low_precision_all_gather: false`.
 
 `turbo_fsdp2` requires `model.accelerator.init_device: meta` and cannot be combined with
 `torch_compile.enable: true`, `fsdp_config.extra_parallel_only: true`,
