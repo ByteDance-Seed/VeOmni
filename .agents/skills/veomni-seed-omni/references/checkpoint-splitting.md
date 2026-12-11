@@ -156,13 +156,15 @@ Validate layouts with a round trip: load the upstream root, export via
        evenly divisible across ranks. Either emit tensors whose global
        shape/placements match the logical layout `dcp.save` derives, or raise
        in `export_state` when a **trained** table cannot be exported safely.
-       When **every** tensor of the module stays frozen, omit that module from
-       the `modules` mapping passed to `save_hf_source_checkpoint` so the
-       exporter carries its source tensors verbatim instead of invoking
+       When **every** tensor of the module remains unmodified relative to the
+       source checkpoint (frozen throughout training from source), omit that
+       module from the `modules` mapping passed to `save_hf_source_checkpoint`
+       so the exporter carries its source tensors verbatim instead of invoking
        `export_state`; if a mixed module also holds trained weights, keep the
-       module in `modules` and omit only the frozen padded table from the dict
-       `export_state` returns on every rank so the exporter writes the trained
-       weights and carries the frozen table from source.
+       module in `modules` and omit the frozen padded table from the dict
+       `export_state` returns on every rank **only** when that table still
+       matches the source checkpoint (otherwise export it safely or refuse
+       export so prior training updates are not overwritten by source weights).
      - In `validate_module_state`, check logical-vs-padded dim bounds plus
        trailing shape equality.
      - In round-trip tests, choose uneven logical dimensions where
