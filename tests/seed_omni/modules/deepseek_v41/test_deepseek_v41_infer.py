@@ -726,6 +726,7 @@ class TestDeepInferStoragePolicy:
                 "moe_implementation": "deepinfer",
             },
         )
+        cfg_infer.validate_build_prerequisites()
         assert not _llm_uses_bf16_gemm_ops(cfg_infer)
         assert quantized_storage_dtype(cfg_infer) == torch.float8_e4m3fn
 
@@ -733,8 +734,103 @@ class TestDeepInferStoragePolicy:
             weight_quantization=quant_scheme,
             ops_implementation={"linear_implementation": "eager"},
         )
+        cfg_eager.validate_build_prerequisites()
         assert _llm_uses_bf16_gemm_ops(cfg_eager)
         assert quantized_storage_dtype(cfg_eager) is None
+
+        # Unset GEMM ops with weight_quantization keeps quantized storage (checkpoint conversion/loading).
+        cfg_unset = _tiny_llm_config(weight_quantization=quant_scheme, ops_implementation={})
+        cfg_unset.validate_build_prerequisites()
+        assert not _llm_uses_bf16_gemm_ops(cfg_unset)
+        assert quantized_storage_dtype(cfg_unset) == torch.float8_e4m3fn
+
+    @pytest.mark.parametrize(
+        "ops_implementation",
+        [
+            # Partial deepinfer: unset gated_mlp/moe resolve to non-deepinfer defaults.
+            {"linear_implementation": "deepinfer"},
+            {"linear_implementation": "deepinfer", "gated_mlp_implementation": "deepinfer"},
+            # Explicit mixed deepinfer + non-deepinfer.
+            {
+                "linear_implementation": "deepinfer",
+                "gated_mlp_implementation": "deepinfer",
+                "moe_implementation": "eager",
+            },
+            # Per-site OpsSelection mixing deepinfer with non-deepinfer or unset default.
+            {
+                "linear_implementation": {
+                    "name": "deepinfer",
+                    "overrides": [{"site": r"layers\.0\.q_a_proj", "name": "eager"}],
+                },
+                "gated_mlp_implementation": "deepinfer",
+                "moe_implementation": "deepinfer",
+            },
+            {
+                "linear_implementation": {
+                    "name": None,
+                    "overrides": [{"site": r"layers\.0\.q_a_proj", "name": "deepinfer"}],
+                },
+                "gated_mlp_implementation": "deepinfer",
+                "moe_implementation": "deepinfer",
+            },
+        ],
+    )
+    def test_partial_or_mixed_deepinfer_gemm_ops_rejected_up_front(self, ops_implementation):
+        from veomni.models.seed_omni.modules.deepseek_v41.mtp.configuration import DeepseekV41MtpConfig
+
+        quant_scheme = {"weight_block_size": [32, 32], "scale_fmt": "ue8m0", "dtype": "fp8_e4m3"}
+        cfg_llm = _tiny_llm_config(weight_quantization=quant_scheme, ops_implementation=ops_implementation)
+        with pytest.raises(ValueError, match="cannot mix 'deepinfer'"):
+            cfg_llm.validate_build_prerequisites()
+        with pytest.raises(ValueError, match="cannot mix 'deepinfer'"):
+            quantized_storage_dtype(cfg_llm)
+
+        cfg_mtp = DeepseekV41MtpConfig(
+            hidden_size=32,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            head_dim=32,
+            qk_rope_head_dim=16,
+            q_lora_rank=16,
+            o_lora_rank=16,
+            o_groups=2,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            sliding_window=4,
+            compress_ratios=[0, 0, 0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            engram_layer_ids=[],
+            candidate_source_layer_id=0,
+            num_nextn_predict_layers=1,
+            dspark_target_layer_ids=[0],
+            dspark_n_routed_experts=2,
+            dspark_num_experts_per_tok=1,
+            weight_quantization=quant_scheme,
+            ops_implementation=ops_implementation,
+        )
+        with pytest.raises(ValueError, match="cannot mix 'deepinfer'"):
+            cfg_mtp.validate_build_prerequisites()
+        with pytest.raises(ValueError, match="cannot mix 'deepinfer'"):
+            quantized_storage_dtype(cfg_mtp)
+
+    def test_deepinfer_without_weight_quantization_rejected_up_front(self):
+        cfg = _tiny_llm_config(
+            weight_quantization=None,
+            ops_implementation={
+                "linear_implementation": "deepinfer",
+                "gated_mlp_implementation": "deepinfer",
+                "moe_implementation": "deepinfer",
+            },
+        )
+        with pytest.raises(ValueError, match="weight_quantization is not set"):
+            cfg.validate_build_prerequisites()
+        with pytest.raises(ValueError, match="weight_quantization is not set"):
+            quantized_storage_dtype(cfg)
+        with pytest.raises(ValueError, match="weight_quantization is not set"):
+            DeepseekV41Llm(cfg)
 
 
 class TestGenerateCallsForwardAndDeepInferOps:

@@ -72,22 +72,73 @@ SCALE_DTYPE = torch.float8_e8m0fnu
 _GEMM_FIELDS = ("moe_implementation", "linear_implementation", "gated_mlp_implementation")
 
 
+def _gemm_family_impls(config) -> dict[str, list[str | None]]:
+    """Return every reachable implementation name for each GEMM family on ``config``.
+
+    Unset fields map to ``[None]``, which ``VeomniOp`` resolves to a BF16 default
+    (never ``"deepinfer"``).
+    """
+    from .....ops import OpsSelection
+
+    ops_impl = getattr(config, "ops_implementation", None)
+    if not isinstance(ops_impl, dict):
+        ops_cfg = getattr(config, "ops_config", None)
+        if ops_cfg is None:
+            return {field: [None] for field in _GEMM_FIELDS}
+        ops_impl = {field: getattr(ops_cfg, field, None) for field in _GEMM_FIELDS}
+
+    return {field: OpsSelection.from_config_value(ops_impl.get(field)).all_impls() for field in _GEMM_FIELDS}
+
+
+def validate_deepinfer_gemm_ops(config) -> None:
+    """Reject partial/mixed ``deepinfer`` GEMM selections or ``deepinfer`` without quantized storage.
+
+    :func:`quantized_storage_dtype` selects a single module-wide storage format for
+    ``deepseek_v41_llm`` and ``deepseek_v41_mtp`` (either pre-quantized FP8/FP4
+    tensors or dequantized BF16 master parameters). Because ``deepinfer`` GEMM ops
+    require pre-quantized weights while every other GEMM op (including unset
+    defaults) requires BF16 parameters, mixing ``"deepinfer"`` with unset or
+    non-``"deepinfer"`` GEMM ops cannot run and must fail before model allocation
+    or checkpoint loading.
+    """
+    model_type = getattr(config, "model_type", None)
+    if model_type not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
+        return
+
+    family_impls = _gemm_family_impls(config)
+    has_deepinfer = any("deepinfer" in impls for impls in family_impls.values())
+    if not has_deepinfer:
+        return
+
+    non_deepinfer = {
+        field: [impl if impl is not None else "<default>" for impl in impls if impl != "deepinfer"]
+        for field, impls in family_impls.items()
+        if any(impl != "deepinfer" for impl in impls)
+    }
+    if non_deepinfer:
+        details = ", ".join(f"{field}={impls!r}" for field, impls in non_deepinfer.items())
+        raise ValueError(
+            f"{model_type} cannot mix 'deepinfer' with non-'deepinfer' or unset GEMM ops "
+            f"(non-deepinfer families: {details}). Pre-quantized storage is module-wide: set all three "
+            f"of {', '.join(_GEMM_FIELDS)} exclusively to 'deepinfer' for quantized inference, or use "
+            "non-'deepinfer' GEMM ops across all three for BF16 storage."
+        )
+
+    if not getattr(config, "weight_quantization", None):
+        raise ValueError(
+            f"{model_type} selected 'deepinfer' GEMM ops, which require pre-quantized FP8/FP4 "
+            "weights, but config.weight_quantization is not set. Use BF16 GEMM ops (e.g. 'eager') "
+            "for non-quantized weights, or load a quantized checkpoint."
+        )
+
+
 def _llm_uses_bf16_gemm_ops(config) -> bool:
     """Whether any GEMM family on ``config`` explicitly selects a bf16-parameter op."""
     if getattr(config, "model_type", None) not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
         return False
-    ops_impl = getattr(config, "ops_implementation", None)
-    if not isinstance(ops_impl, dict):
-        return False
-    from .....ops import OpsSelection
-
-    for field in _GEMM_FIELDS:
-        selection = ops_impl.get(field)
-        if selection is None:
-            continue
-        if any(impl != "deepinfer" for impl in OpsSelection.from_config_value(selection).all_impls()):
-            return True
-    return False
+    validate_deepinfer_gemm_ops(config)
+    family_impls = _gemm_family_impls(config)
+    return any(impl is not None and impl != "deepinfer" for impls in family_impls.values() for impl in impls)
 
 
 def quantized_storage_dtype(config) -> torch.dtype | None:
@@ -107,8 +158,9 @@ def quantized_storage_dtype(config) -> torch.dtype | None:
     quantized on a different block width would not fail to run -- it would read
     the wrong scale for every block and return plausible nonsense.
     """
+    uses_bf16 = _llm_uses_bf16_gemm_ops(config)
     declared = getattr(config, "weight_quantization", None)
-    if not declared or _llm_uses_bf16_gemm_ops(config):
+    if not declared or uses_bf16:
         return None
 
     block_size = declared.get("weight_block_size", [QUANT_BLOCK_SIZE, QUANT_BLOCK_SIZE])
@@ -907,6 +959,7 @@ __all__ = [
     "quantized_storage_dtype",
     "remap_shrunk_checkpoint_key",
     "scale_key",
+    "validate_deepinfer_gemm_ops",
     "split_block_shape",
     "stack_experts",
     "weight_name_from_scale_name",
