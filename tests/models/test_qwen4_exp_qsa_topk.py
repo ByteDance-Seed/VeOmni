@@ -34,6 +34,7 @@ def test_compact_qsa_finite_mask_matches_inf_packed_selection(monkeypatch):
         q_layernorm=torch.nn.Identity(),
         k_layernorm=torch.nn.Identity(),
         veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
+        veomni_kv_round_index=lambda x: x,  # the ``kv_round`` "none" row
         veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
     )
     positions = (torch.ones(1, 25, 2), torch.zeros(1, 25, 2))
@@ -120,6 +121,7 @@ def _native_indexer_worker(rank, world_size, endpoint):
             q_layernorm=torch.nn.Identity(),
             k_layernorm=torch.nn.Identity(),
             veomni_rope=lambda q, k, cos, sin, **kwargs: (q, k),
+            veomni_kv_round_index=lambda x: x,  # the ``kv_round`` "none" row
             veomni_qsa_indexer=resolve_op("qsa_indexer", "standard", "eager").wrapper,
         )
         gather = torch.Tensor.gather
