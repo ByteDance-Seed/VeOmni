@@ -48,8 +48,8 @@ modules/<family>/<submodule>/
   - **Never** stash batch-level tensors or FSM step state onto `conversation_list[0][0].meta` or introduce a `carrier.py` anchor helper.
 - **`generate()` MUST delegate through `self.forward(...)`**:
   - `call_graph_endpoint` enters non-`forward` endpoints via `wrapped.__call__` (running root FSDP/DDP hooks) and temporarily restores `raw.forward` so the endpoint can call `self.forward(...)` without recursing into `self(...)`.
-  - Every compute module's implemented generation/FSM endpoints (`generate()` or custom FSM methods) must delegate through `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`) rather than bypassing it to call inner submodules or raw sharded weights directly — bypassing skips nested wrap-unit hooks and lets training and inference silently diverge. Verify both delegation (via a spy test on each implemented endpoint) and wrapped dispatch (running the endpoint through `call_graph_endpoint` / `wrapped.__call__`).
-  - Every **text-emitting** FSM endpoint must enforce both stop tokens and `generation_kwargs.get("max_new_tokens")` per emitted token (truncating multi-token steps to the remaining budget) before emitting `FSM_SIGNAL_KEY`. Note that the FSM loop itself also counts every graph pass across all states against `max_new_tokens` (`modeling_omni.py`), so a non-text decoder's modality-specific step/frame budget does not exempt later states from that global pass cap.
+  - Every compute module's implemented **compute-performing** generation/FSM endpoints (`generate()` or custom compute endpoints) must delegate through `self.forward(...)` (or `self.encode()`/`self.decode()` on `TextEncoder`) so training and inference share one compute path; calling `self.child.forward(...)` or reading sharded weights directly can also skip nested wrap-unit hooks (whereas `self.child(...)` still diverges from the module's shared forward). Verify delegation with a spy test on each compute-performing endpoint, and verify wrapped dispatch (including for state-only FSM endpoints that do not run model compute) through `call_graph_endpoint` / `wrapped.__call__`.
+  - Every **text-emitting** FSM endpoint must enforce both stop tokens and `generation_kwargs.get("max_new_tokens")` per emitted token (truncating multi-token steps to the remaining budget) before emitting `FSM_SIGNAL_KEY`. Note that the FSM loop itself also counts every graph pass across all states against `max_new_tokens` (`modeling_omni.py`), except when pass 1 emits no artifact (prompt prefill), which increments the pass limit by 1; a non-text decoder's modality-specific step/frame budget does not exempt later states from that global pass cap.
 - **Cross-device safety**: in `pre_forward`, `forward`, and `generate`, move incoming cross-module **floating-point** activations to `(self.device, self.dtype)`, and move **integer and boolean** tensors (indices, lengths, masks) to `self.device` only — never cast integer or boolean tensors to `self.dtype`.
 - **Zero implicit host-device syncs**:
   - Keep control-flow and shape metadata (sequence lengths, geometric grids, supervised target counts) on CPU **before** calling `.to(device, non_blocking=True)`.
@@ -76,12 +76,14 @@ modules/<family>/<submodule>/
     parallelization: under per-module wrapping (`fsdp_scope='module'`), override
     `build_parallelize_model(weights_path=..., args=...)` using
     `torch.utils.swap_tensors` on `DTensor` shards (never mutating
-    `DTensor.data`).     Note that composed wrapping (`fsdp_scope='model'`) bypasses
-    per-module `build_parallelize_model`, wraps all online children (including
-    fully frozen ones), and rejects eager children — so modules needing custom
-    frozen storage dtypes (or wanting a fully frozen online module left
-    unwrapped) must either restore the dtype post-wrap or use per-module
-    wrapping (`fsdp_scope='module'`).
+    `DTensor.data`).     Note that during training, `fsdp_scope='module'` with `fsdp_mode='fsdp2'`
+    still calls `fully_shard` on frozen online modules (only frozen DDP,
+    custom parallelization, or inference `eager` mode leaves them unwrapped),
+    and composed wrapping (`fsdp_scope='model'`) bypasses per-module
+    `build_parallelize_model`, wraps all online children, and rejects eager
+    children — so modules needing custom frozen storage dtypes must restore
+    them post-wrap or use per-module `build_parallelize_model` under
+    `fsdp_scope='module'`.
 - **Custom ops & kernels**:
   - Register missing or custom kernels through `/veomni-new-op` (`VeomniOp`)
     and dispatch strictly from `self.config.ops_config`. Never inline ad-hoc

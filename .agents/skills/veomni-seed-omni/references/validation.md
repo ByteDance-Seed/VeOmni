@@ -17,7 +17,7 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
 
 | File | Scope |
 |---|---|
-| `test_<family>_modules.py` | Unit & behavioral parity for all submodules: `pre_forward`/`forward`/`post_forward` (with multisource `**kwargs`), implemented generation/FSM endpoint delegation (`forward()`, or `encode()`/`decode()` on `TextEncoder`) spy assertions + wrapped dispatch, packed multi-sample isolation, multi-loss + zero-supervision fallback, inference stopping & stateful cache handling, host-side metadata checks |
+| `test_<family>_modules.py` | Unit & behavioral parity for all submodules: `pre_forward`/`forward`/`post_forward` (with multisource `**kwargs`), compute-performing generation/FSM endpoint delegation (`forward()`, or `encode()`/`decode()` on `TextEncoder`) spy assertions + wrapped dispatch (including for state-only FSM endpoints), packed multi-sample isolation, multi-loss + zero-supervision fallback, inference stopping & stateful cache handling, host-side metadata checks |
 | `test_<family>_hf_layout.py` | `route()` module-key round-trip (`route(source_key(module, key)) == (module, key)`) & unknown-key rejection, `validate_module_state()`, real-module load with `assign=True`, independent-fixture `save_hf_source_checkpoint` round-trip for modules supporting source-layout export (exercising repacking transforms, plus padding/cropping with uneven `padded_rows > logical_rows` checking row order through `save_hf_source_checkpoint` or the supported DCP/row-crop save path when trained source-layout export is refused) |
 | `test_<family>_accel_align.py` | Shipped launcher/graph YAML parsing + real `GenerationGraph` FSM execution, `OmniModuleRuntime` freeze/parallel hook tests, `sp_size=2` vs `sp_size=1` numerical parity (training with media items, and `generate()` for SP-capable inference modules) |
 | `test_<family>_chat_template.py` | *(Optional)* Dedicated token-ID & supervision-label parity tests against upstream Jinja using the real `tokenizer.json` when chat template logic is substantial |
@@ -37,11 +37,13 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
   `LaunchSpec` hides `CUDA_VISIBLE_DEVICES` and skips accelerator tests in CI.
   Note that `tests/seed_omni` is collected wholesale by GPU/NPU CI manifests.
 - **Exercise the real branch**:
-  - Pin delegation from every implemented generation/FSM endpoint (including
-    custom endpoints, not unimplemented inherited `generate()`) through
+  - Pin delegation from every implemented **compute-performing** generation/FSM
+    endpoint (including custom compute endpoints, excluding state-only FSM
+    endpoints and unimplemented inherited `generate()`) through
     `self.forward(...)` (or `encode()`/`decode()` on `TextEncoder`) with a
-    monkeypatched spy counter, and verify wrapped dispatch through
-    `call_graph_endpoint` / `wrapped.__call__`.
+    monkeypatched spy counter, and verify wrapped dispatch (for both compute
+    and state-only FSM endpoints) through `call_graph_endpoint` /
+    `wrapped.__call__`.
   - Test shipped `infer/graph_infer*.yaml` FSMs directly through
     `GenerationGraph` / `OmniModel.generate()` (including fixed `max_new_tokens`
     parity across alternative decoding graphs when multiple exist).

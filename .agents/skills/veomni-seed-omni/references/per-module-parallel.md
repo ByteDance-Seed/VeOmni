@@ -126,12 +126,14 @@ backbone:
   module via `model.float()`. Under per-module wrapping (`fsdp_scope='module'`),
   modules supporting a custom frozen parameter storage dtype can enforce it via
   `build_parallelize_model(weights_path=..., args=...)` and
-  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`),
-  and fully frozen online modules stay unwrapped. Under composed wrapping
-  (`fsdp_scope='model'`), `OmniModuleRuntime` skips the child module's
-  `build_parallelize_model`, wraps all online children (including fully frozen
-  ones), and rejects eager children — so restore the frozen dtype post-wrap or
-  use per-module wrapping (`fsdp_scope='module'`).
+  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`).
+  Note that during training, `fsdp_mode='fsdp2'` still calls `fully_shard` on
+  frozen online modules (frozen modules stay unwrapped only on the DDP path,
+  via custom parallelization, or in inference `eager` mode). Under composed
+  wrapping (`fsdp_scope='model'`), `OmniModuleRuntime` skips the child module's
+  `build_parallelize_model`, wraps all online children (including frozen ones),
+  and rejects eager children — so restore the frozen dtype post-wrap or use
+  per-module wrapping (`fsdp_scope='module'`).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
