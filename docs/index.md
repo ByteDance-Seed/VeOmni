@@ -24,6 +24,8 @@ usage/arguments.md
 usage/ops.md
 usage/parallelism.md
 usage/checkpoint.md
+usage/checkpoint_scheduler_recipes.md
+usage/qwen38_muon.md
 usage/trainer.md
 usage/adding_models.md
 usage/multimodal_data_processing.md
@@ -120,6 +122,14 @@ seed_omni/models/qwen3omni.md
 seed_omni/models/qwen3vl.md
 seed_omni/models/bagel.md
 seed_omni/models/deepseek_v41_flash.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Design Notes
+
+design/rank_local_adamw_checkpoint_adapter.md
+design/selective_expert_cpu_offload.md
 ```
 
 ---
