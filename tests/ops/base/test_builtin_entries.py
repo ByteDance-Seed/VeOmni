@@ -26,6 +26,7 @@ from veomni.ops.platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
     RocmGpuPlatform,
+    XpuKernelRequirement,
 )
 
 
@@ -52,6 +53,7 @@ _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
 _MLU = ("mlu", ())
+_XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
@@ -185,6 +187,7 @@ _BUILTIN_ENTRIES = (
     ("moe_experts", "standard", "eager", "any", _ANY, ()),
     ("moe_experts", "standard", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
     ("moe_experts", "standard", "fused_triton", "mlu", _MLU, ("triton",)),
+    ("moe_experts", "standard", "fused_triton", "xpu", _XPU, ("triton",)),
     ("moe_experts", "standard", "fused_quack", "cuda", _GPU_NVIDIA_SM90, ("quack",)),
     ("moe_experts", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ("triton",)),
     ("moe_experts", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
@@ -286,6 +289,8 @@ def _requirement_metadata(requirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):
         return "mlu", ()
+    if isinstance(requirement, XpuKernelRequirement):
+        return "xpu", ()
     raise AssertionError(f"unexpected requirement type: {type(requirement).__name__}")
 
 
@@ -322,6 +327,7 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("moe_experts", "standard", "fused_triton", "cuda"),
     ("moe_experts", "standard", "fused_mlu", "mlu"),
     ("moe_experts", "standard", "fused_triton", "mlu"),
+    ("moe_experts", "standard", "fused_triton", "xpu"),
     ("moe_experts", "standard", "fused_npu", "npu"),
     ("moe_experts", "swiglu_oai", "fused_triton", "cuda"),
     ("moe_experts", "swiglu_oai", "fused_npu", "npu"),
