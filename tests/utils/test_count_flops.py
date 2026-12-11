@@ -725,6 +725,19 @@ class TestQwen4ExpFlops:
 
         assert actual_flops == expected_flops
 
+    def test_indexed_attention_layer_type(self, qwen4_exp_counter):
+        """transformers' Qwen4ExpTextConfig names QSA layers "indexed_attention"."""
+        expected_flops, _ = qwen4_exp_counter.estimate_flops([12, 5], delta_time=1.0)
+        config = deepcopy(qwen4_exp_counter.config)
+        config.text_config.layer_types = [
+            "indexed_attention" if layer_type == "full_attention" else layer_type
+            for layer_type in config.text_config.layer_types
+        ]
+
+        actual_flops, _ = VeomniFlopsCounter(config).estimate_flops([12, 5], delta_time=1.0)
+
+        assert actual_flops == expected_flops
+
     def test_qsa_selected_token_budget(self, qwen4_exp_counter):
         counter = qwen4_exp_counter
 

@@ -979,6 +979,18 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps, config=config)
         self.veomni_rope = VeomniOp("rope", "partial", config.ops_config.rotary_pos_emb_implementation)
         self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", config.ops_config.qsa_indexer_implementation)
+        # --- Patch.6: Round the indexer operands the way vLLM's FP8 indexer cache stores them. ---
+        # With ``--attention-config.indexer_kv_dtype fp8`` the rollout casts the RMSNormed, rotated
+        # query and compressed key to bare E4M3 (no scale) before scoring. This rounds the same
+        # operands alike; scoring precision and tie-breaking can still differ from the rollout.
+        # ``kv_round_implementation`` ``"none"`` (the default) keeps the BF16 operands.
+        self.veomni_kv_round_index = VeomniOp(
+            "kv_round",
+            "plain_e4m3",
+            config.ops_config.kv_round_implementation,
+            site=f"layers.{layer_idx}.qsa_indexer",
+        )
+        # --- Patch.6 ---
 
     def forward(
         self,
@@ -1025,6 +1037,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             )
         local_start = rank * local_seq_len
         q, _ = self.veomni_rope(q, q, local_cos, local_sin, unsqueeze_dim=2)
+        q = self.veomni_kv_round_index(q)  # Patch.6
 
         # Reuse tensors prepared once outside the decoder/checkpointed layer loop.
         # Direct component callers retain the same boundary validation and layout.
@@ -1085,6 +1098,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             # Keep both the projection and RMSNorm parameters in the autograd graph
             # on ranks that own no complete block.
             pooled_keys = self.k_layernorm(extended_keys[:, :0]).reshape(1, 0, self.index_head_dim)
+        pooled_keys = self.veomni_kv_round_index(pooled_keys)  # Patch.6
 
         if world_size > 1:
             pooled_keys = all_gather_compressed_rows(pooled_keys, qsa_metadata.counts, group)
@@ -1182,6 +1196,17 @@ class Qwen4ExpTextAttention(nn.Module):
         self.veomni_qsa_attn = VeomniOp(
             "qsa_attention", "standard", self.config.ops_config.qsa_attention_implementation
         )
+        # --- Patch.5: Round post-RoPE K/V the way the rollout's NVFP4 KV cache stores them. ---
+        # The checkpoint is trained for ``--kv-cache-dtype nvfp4``: vLLM stores each 16-wide group of
+        # post-RoPE K and V as E2M1 with an E4M3 scale amax/6 and no global scale, which is the
+        # ``fp4`` kv_round row with ``scale_fmt="e4m3"``. ``"none"`` (the default) keeps BF16 K/V.
+        self.veomni_kv_round_fp4 = VeomniOp(
+            "kv_round",
+            "fp4",
+            self.config.ops_config.kv_round_implementation,
+            site=f"layers.{layer_idx}.qsa_kv",
+        )
+        # --- Patch.5 ---
 
     def forward(
         self,
@@ -1237,6 +1262,10 @@ class Qwen4ExpTextAttention(nn.Module):
         cos, sin = (tensor[:, -hidden_states.shape[1] :, :] for tensor in position_embeddings)
         query_states, key_states = self.veomni_rope(query_states, key_states, cos, sin, unsqueeze_dim=2)
         # --- Patch.2 ---
+        # --- Patch.5 ---
+        key_states = self.veomni_kv_round_fp4(key_states, block_size=16, scale_fmt="e4m3")
+        value_states = self.veomni_kv_round_fp4(value_states, block_size=16, scale_fmt="e4m3")
+        # --- Patch.5 ---
 
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(
