@@ -132,8 +132,10 @@ class MediaSaver(NamedTuple):
     save: Callable[[str, Any, Mapping[str, Any] | None], None]
 
 
-# The write side of :data:`MEDIA_FETCHERS`, keyed the same way. Every saver is
-# ``save(path, value, meta)`` with ``meta`` the item's whole
+# The write side of :data:`MEDIA_FETCHERS`. Every readable modality has a saver.
+# ``action`` is output-only: training places the tensor on the sample, and
+# inference writes the generated tensor, so there is no action fetcher.
+# Every saver is ``save(path, value, meta)`` with ``meta`` the item's whole
 # ``ConversationItem.meta``: the caller does not pick fields out of it, each
 # saver reads what its modality needs. So a modality that gains a fact on meta
 # (a colour space, a channel layout) is written correctly without the caller
