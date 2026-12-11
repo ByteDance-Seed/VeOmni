@@ -69,11 +69,11 @@ chat templates, raw data transforms, or request preprocessing.
 ## Item Routing, Handoff, & Zero-Sync Metadata
 
 - **Carrier vs `batch` / `ctx` ownership**: keep per-item modality payloads and
-  immutable CPU item metadata on `ConversationItem`; pass cross-module auxiliary
-  activations via explicit `batch` keys (using distinct keys per consumer on
-  fan-out so each consumer can clear its own key to `None`) and FSM step state
-  via `ctx` keys — never a `carrier.py` side-channel or
-  `conversation_list[0][0].meta`.
+  immutable CPU item metadata on `ConversationItem`; pass training cross-module
+  auxiliary activations via explicit `batch` keys (distinct per consumer on
+  fan-out so each consumer clears its own key to `None`) and inference
+  activations / FSM step state via `ctx` keys — never a `carrier.py`
+  side-channel or `conversation_list[0][0].meta`.
 - **Zero-sync host metadata**: compute sequence lengths, per-item geometric
   metadata, and supervised target counts on CPU **before**
   `.to(device, non_blocking=True)`, and keep host copies alongside device

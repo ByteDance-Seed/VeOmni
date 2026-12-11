@@ -49,8 +49,9 @@ Flat edge list at the top level:
 FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- Transitions match `module_signal` strings (`generation_graph.py`): `default`
-  is optional for signal-only wait states, and must be last when present.
+- Transitions match `module_signal` strings
+  (`veomni/models/seed_omni/graphs/generation_graph.py`): `default` is optional
+  for signal-only wait states, and must be last when present.
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same

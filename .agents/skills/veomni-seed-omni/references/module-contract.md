@@ -40,21 +40,22 @@ modules/<family>/<submodule>/
   and `GenerationGraph` forward extra `batch` / `ctx` keys to every node (test
   with a collated multisource batch).
 - **Two-channel state handoff**: keep per-item payloads and CPU metadata on
-  `ConversationItem`; pass cross-module auxiliary activations via explicit
-  `batch` keys (distinct per consumer on fan-out so each consumer clears its
-  own key to `None`) and FSM step state via explicit `ctx` keys. Never create a
-  `carrier.py` side-channel or stash batch/step state on
-  `conversation_list[0][0].meta`.
+  `ConversationItem`; pass training cross-module auxiliary activations via
+  explicit `batch` keys (distinct per consumer on fan-out so each consumer
+  clears its own key to `None`) and inference activations / FSM step state via
+  explicit `ctx` keys. Never create a `carrier.py` side-channel or stash
+  batch/step state on `conversation_list[0][0].meta`.
 - **Single compute path & wrapped dispatch**: `call_graph_endpoint`
-  (`utils/dispatch.py`) routes non-`forward` endpoints through `wrapped.__call__`
-  and restores `raw.forward` inside the body. Route compute-performing
-  generation/FSM endpoints through `self.forward(...)` (or `encode()`/`decode()`
-  on `TextEncoder`) so training and inference share one path and nested
-  wrap-unit hooks are not bypassed by direct `.forward()` / raw-weight calls.
+  (`veomni/models/seed_omni/utils/dispatch.py`) routes non-`forward` endpoints
+  through `wrapped.__call__` and restores `raw.forward` inside the body. Route
+  compute-performing generation/FSM endpoints through `self.forward(...)` (or
+  `encode()`/`decode()` on `TextEncoder`) so training and inference share one
+  path and nested wrap-unit hooks are not bypassed by direct `.forward()` /
+  raw-weight calls.
 - **Inference budgets & stopping**: text-emitting endpoints enforce stop tokens
   and `generation_kwargs.get("max_new_tokens")` per emitted token; check
-  `modeling_omni.py` (`_generate_fsm`) for how the FSM pass cap interacts with
-  multi-state graphs and silent prefill passes.
+  `veomni/models/seed_omni/modeling_omni.py` (`_generate_fsm`) for how the FSM
+  pass cap interacts with multi-state graphs and silent prefill passes.
 - **Cross-device & zero-sync discipline**: move incoming floating-point
   activations to `(self.device, self.dtype)` and integer/boolean tensors to
   `self.device` only. Compute sequence lengths, geometry, and supervision
@@ -70,10 +71,11 @@ modules/<family>/<submodule>/
 - **Per-module freezing & custom storage dtypes**: use standard `freeze: bool`
   + `freeze_model(self)`. Because `OmniModuleRuntime` calls `freeze_model()`
   before parallelization (`mixed_precision` runs `model.float()`; see
-  `omni_module_runtime.py` & `omni_model_runtime.py`), any module preserving a
+  `veomni/models/seed_omni/omni_module_runtime.py` &
+  `veomni/models/seed_omni/omni_model_runtime.py`), any module preserving a
   custom frozen storage dtype must enforce it across/after parallelization
-  using `torch.utils.swap_tensors` for `DTensor` shards (never mutating
-  `DTensor.data`) and account for `fsdp_scope`.
+  using `torch.utils.swap_tensors` on the converted `DTensor` parameter (not
+  its local shard or `.data`) and account for `fsdp_scope`.
 - **Custom ops & kernels**: register missing or custom kernels through
   `/veomni-new-op` (`VeomniOp`) and dispatch from `self.config.ops_config`
   instead of inline kernel wrappers or `inspect.unwrap` workarounds.

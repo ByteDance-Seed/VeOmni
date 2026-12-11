@@ -121,9 +121,11 @@ backbone:
 - **Frozen storage dtypes & `fsdp_scope`**: `OmniModuleRuntime` runs
   `freeze_model()` before parallelization (`mixed_precision` calls
   `model.float()`), and `fsdp_scope='model'` skips child
-  `build_parallelize_model` (`omni_module_runtime.py`, `omni_model_runtime.py`,
-  `torch_parallelize.py`). Verify wrap/dtype behavior on the target `fsdp_scope`
-  and `fsdp_mode`, using `torch.utils.swap_tensors` on `DTensor` shards.
+  `build_parallelize_model` (`veomni/models/seed_omni/omni_module_runtime.py`,
+  `veomni/models/seed_omni/omni_model_runtime.py`,
+  `veomni/distributed/torch_parallelize.py`). Verify wrap/dtype behavior on the
+  target `fsdp_scope` and `fsdp_mode`, using `torch.utils.swap_tensors` on the
+  converted `DTensor` parameter (not its local shard or `.data`).
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.
