@@ -1,0 +1,65 @@
+# Cosmos3-Nano wam inference. The clip is one LIBERO window: 17 frames, third-person
+# on the left and wrist on the right. Latent frame 0 conditions the denoise.
+#
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/wam.yaml \
+#     --model.model_path /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano \
+#     --infer.prompt '<task text>' \
+#     --infer.videos /path/to/window.mp4
+
+model:
+  model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
+  model_config:
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/modules_wam.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
+    infer_graph:
+      wam: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_wam.yaml
+    infer_type: wam
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+      mixed_precision:
+        enable: false
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+
+data:
+  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
+  datasets_type: mapping
+  data_type: seedomni_lerobot
+  source_name: cosmos3_libero_lerobot_v3
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  max_steps: 1
+  seed: 0
+
+infer:
+  output_dir: outputs/cosmos3_nano_wam_infer
+  videos: []
+  prompt: ""
+  mm_configs:
+    fps: null
+  generation_kwargs:
+    num_inference_steps: 20
+    guidance_scale: 6.0
+    fps: 20
+    seed: 0
+    negative_prompt: ""
+    domain_id: 5
+    raw_action_dim: 10
+    action_steps: 16
+    action_fps: 20
+    num_history_actions: 0

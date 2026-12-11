@@ -1,0 +1,35 @@
+# Eager load for one wam request. The VAE keeps a 17-frame, 20 fps LIBERO window.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+  model_config:
+    sample_fps: 20
+    min_frames: 5
+    max_frames: 17
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager

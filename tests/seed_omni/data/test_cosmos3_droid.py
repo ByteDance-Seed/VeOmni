@@ -1,0 +1,212 @@
+"""A Cosmos3-DROID episode row becomes one action window per valid start."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+import torch
+
+from veomni.data.seed_omni.preprocess import conv_preprocess
+from veomni.data.seed_omni.preprocess.cosmos3_droid import (
+    _ACTION_DIM,
+    _DYNAMICS_CHUNK,
+    _EE_RAW_DIM,
+    _JOINT_RAW_DIM,
+    _POLICY_CHUNK,
+    COSMOS3_DROID_DYNAMICS_VIDEO_FRAMES,
+    COSMOS3_DROID_LEFT_CAMERA,
+    COSMOS3_DROID_POLICY_VIDEO_FRAMES,
+    COSMOS3_DROID_RIGHT_CAMERA,
+    COSMOS3_DROID_WRIST_CAMERA,
+    _ee_action,
+    _joint_action,
+    index_droid_windows,
+)
+from veomni.data.seed_omni.seedomni_transform import _build_conversation_list
+from veomni.data.seed_omni.utils.action_meta import (
+    ACTION_FPS_KEY,
+    ACTION_MODE_KEY,
+    CAMERA_KEY,
+    DOMAIN_ID_KEY,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+)
+from veomni.data.seed_omni.utils.lerobot_compose import LEROBOT_COMPOSE_KEY, compose_lerobot_views
+from veomni.data.seed_omni.utils.video import VideoInputs
+
+
+def _frames(fill: int, count: int, height: int = 4, width: int = 4) -> VideoInputs:
+    frame = torch.full((count, 3, height, width), fill, dtype=torch.uint8)
+    return VideoInputs(video=frame)
+
+
+def _payload(frames: int = 40, split: str = "success") -> dict:
+    return {
+        "task": "pour the cup | pour the cup into the bowl",
+        "fps": 15.0,
+        "episode_index": 3,
+        "split": split,
+        "video_keys": [COSMOS3_DROID_RIGHT_CAMERA, COSMOS3_DROID_WRIST_CAMERA, COSMOS3_DROID_LEFT_CAMERA],
+        "videos": [
+            "../success/videos/observation.image.exterior_image_2_left/chunk-000/file-001.mp4",
+            "../success/videos/observation.image.wrist_image_left/chunk-000/file-000.mp4",
+            "../success/videos/observation.image.exterior_image_1_left/chunk-000/file-002.mp4",
+        ],
+        "video_from_timestamps": [0.0, 0.0, 0.0],
+        "video_to_timestamps": [frames / 15.0, frames / 15.0, frames / 15.0],
+        "action": {
+            "action.joint_position": [[0.1 * index] * 7 for index in range(frames)],
+            "action.gripper_position": [[0.25] for _ in range(frames)],
+        },
+        "state": {
+            "observation.state.joint_positions": [[10.0 + index] * 7 for index in range(frames)],
+            "observation.state.gripper_position": [[0.25] for _ in range(frames)],
+            "observation.state.cartesian_position": [
+                [0.01 * index, 0.0, 0.0, 0.0, 0.0, 0.0] for index in range(frames)
+            ],
+        },
+    }
+
+
+def test_joint_action_prepends_state_flips_the_gripper_and_pads():
+    action, raw_dim = _joint_action(_payload(), 0, _POLICY_CHUNK, include_state=True)
+    assert raw_dim == _JOINT_RAW_DIM
+    assert action.shape == (_POLICY_CHUNK + 1, _ACTION_DIM)
+    assert torch.count_nonzero(action[:, _JOINT_RAW_DIM:]) == 0
+    torch.testing.assert_close(action[0, :7], torch.full((7,), 10.0))
+    torch.testing.assert_close(action[0, 7], torch.tensor(0.75))
+    torch.testing.assert_close(action[1, :7], torch.zeros(7))
+    torch.testing.assert_close(action[1:, 7], torch.full((_POLICY_CHUNK,), 0.75))
+
+
+def test_ee_action_is_the_opencv_corrected_frame_delta():
+    action, raw_dim = _ee_action(_payload(), 0, _DYNAMICS_CHUNK)
+    assert raw_dim == _EE_RAW_DIM
+    assert action.shape == (_DYNAMICS_CHUNK, _ACTION_DIM)
+    # Identity euler, +1 cm along x each frame. The OpenCV correction rotates that step.
+    torch.testing.assert_close(action[:, 0], torch.zeros(_DYNAMICS_CHUNK))
+    torch.testing.assert_close(action[:, 1], torch.full((_DYNAMICS_CHUNK,), -0.01))
+    torch.testing.assert_close(action[:, 2], torch.zeros(_DYNAMICS_CHUNK))
+    torch.testing.assert_close(
+        action[:, 3:9], torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).expand(_DYNAMICS_CHUNK, -1)
+    )
+    torch.testing.assert_close(action[:, 9], torch.full((_DYNAMICS_CHUNK,), 0.75))
+
+
+def test_droid_row_orders_wrist_then_exteriors_and_joins_train_path():
+    payload = _payload()
+    train_path = "/data/DROID_mini/seedomni"
+    constructed, media = conv_preprocess("cosmos3_droid", json.dumps(payload), {}, train_path=train_path)
+    assert constructed[0][1][1] == "pour the cup"
+    assert constructed[0][1][2][LEROBOT_COMPOSE_KEY] == {
+        "rows": [
+            [{"camera": COSMOS3_DROID_WRIST_CAMERA}],
+            [
+                {"camera": COSMOS3_DROID_LEFT_CAMERA, "scale": 0.5},
+                {"camera": COSMOS3_DROID_RIGHT_CAMERA, "scale": 0.5},
+            ],
+        ]
+    }
+    assert [turn[1][0] for turn in constructed[1:]] == ["video", "video", "video", "action"]
+    assert [turn[1][2][CAMERA_KEY] for turn in constructed[1:4]] == [
+        COSMOS3_DROID_WRIST_CAMERA,
+        COSMOS3_DROID_LEFT_CAMERA,
+        COSMOS3_DROID_RIGHT_CAMERA,
+    ]
+    span = COSMOS3_DROID_POLICY_VIDEO_FRAMES / 15.0
+    assert media["video"][0]["path"] == (
+        "/data/DROID_mini/success/videos/observation.image.wrist_image_left/chunk-000/file-000.mp4"
+    )
+    assert media["video"][0]["start"] == pytest.approx(0.0)
+    assert media["video"][0]["end"] == pytest.approx(span)
+    assert media["video"][1]["path"].endswith("exterior_image_1_left/chunk-000/file-002.mp4")
+    assert media["video"][2]["path"].endswith("exterior_image_2_left/chunk-000/file-001.mp4")
+    action = constructed[-1][1][1]
+    meta = constructed[-1][1][2]
+    assert tuple(action.shape) == (_POLICY_CHUNK + 1, _ACTION_DIM)
+    assert meta[DOMAIN_ID_KEY] == 8
+    assert meta[RAW_ACTION_DIM_KEY] == _JOINT_RAW_DIM
+    assert meta[ACTION_FPS_KEY] == 15.0
+    assert meta[ACTION_MODE_KEY] == WAM_ACTION_MODE
+
+
+def test_unannotated_task_placeholder_is_an_empty_caption():
+    payload = _payload()
+    payload["task"] = "|  |"
+    constructed, _ = conv_preprocess("cosmos3_droid", json.dumps(payload), {}, train_path="/data/DROID_mini/seedomni")
+    assert constructed[0][1][1] == ""
+
+
+def test_forward_dynamics_uses_the_ten_dimensional_delta():
+    constructed, media = conv_preprocess(
+        "cosmos3_droid",
+        _payload(split="failure"),
+        {},
+        train_path="/data/DROID_mini/seedomni",
+        mode="forward_dynamics",
+    )
+    assert constructed[-1][1][2][ACTION_MODE_KEY] == "forward_dynamics"
+    assert constructed[-1][1][2][RAW_ACTION_DIM_KEY] == _EE_RAW_DIM
+    assert tuple(constructed[-1][1][1].shape) == (_DYNAMICS_CHUNK, _ACTION_DIM)
+    assert media["video"][0]["end"] == pytest.approx(COSMOS3_DROID_DYNAMICS_VIDEO_FRAMES / 15.0)
+
+
+def test_policy_refuses_a_failure_episode():
+    with pytest.raises(ValueError, match="success/"):
+        conv_preprocess("cosmos3_droid", _payload(split="failure"), {}, train_path="/data/DROID_mini/seedomni")
+
+
+def test_a_later_window_starts_at_that_frame():
+    constructed, media = conv_preprocess(
+        "cosmos3_droid",
+        _payload(),
+        {"window_start": 2},
+        train_path="/data/DROID_mini/seedomni",
+    )
+    assert media["video"][0]["start"] == pytest.approx(2 / 15.0)
+    action = constructed[-1][1][1]
+    torch.testing.assert_close(action[0, :7], torch.full((7,), 12.0))
+    torch.testing.assert_close(action[1, :7], torch.full((7,), 0.2))
+
+
+def test_relative_video_paths_require_train_path():
+    with pytest.raises(ValueError, match="data.train_path"):
+        conv_preprocess("cosmos3_droid", _payload(), {})
+
+
+def test_windows_cover_every_start_and_policy_skips_failure():
+    rows = [_payload(frames=40), _payload(frames=20), _payload(frames=40, split="failure")]
+
+    class _Rows:
+        def __len__(self) -> int:
+            return len(rows)
+
+        def __getitem__(self, index: int) -> dict:
+            return {"conversations": rows[index]}
+
+    policy = index_droid_windows(_Rows(), "wam")
+    assert len(policy) == 40 - _POLICY_CHUNK
+    assert policy[3]["window_start"] == 3
+    dynamics = index_droid_windows(_Rows(), "forward_dynamics")
+    assert len(dynamics) == (40 - _DYNAMICS_CHUNK) + (20 - _DYNAMICS_CHUNK) + (40 - _DYNAMICS_CHUNK)
+
+
+def test_concat_puts_the_wrist_above_the_exterior_row():
+    constructed, _ = conv_preprocess("cosmos3_droid", _payload(), {}, train_path="/data/DROID_mini/seedomni")
+    decoded = {
+        "video": [
+            (_frames(1, COSMOS3_DROID_POLICY_VIDEO_FRAMES), {}),
+            (_frames(2, COSMOS3_DROID_POLICY_VIDEO_FRAMES), {}),
+            (_frames(3, COSMOS3_DROID_POLICY_VIDEO_FRAMES), {}),
+        ]
+    }
+    items = compose_lerobot_views(_build_conversation_list(constructed, decoded))
+    assert [item.type for item in items] == ["text", "video", "action"]
+    frames = items[1].value.video
+    assert frames.shape == (COSMOS3_DROID_POLICY_VIDEO_FRAMES, 3, 6, 4)
+    assert torch.all(frames[:, :, :4] == 1)
+    assert torch.all(frames[:, :, 4:, :2] == 2)
+    assert torch.all(frames[:, :, 4:, 2:] == 3)
+    assert CAMERA_KEY not in items[1].meta
+    assert items[2].meta[DOMAIN_ID_KEY] == 8

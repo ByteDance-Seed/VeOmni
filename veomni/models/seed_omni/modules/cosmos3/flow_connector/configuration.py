@@ -30,6 +30,9 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         latent_patch_size: int = 2,
         timestep_scale: float = 0.001,
         loss_scale: float = 10.0,
+        action_dim: int = 64,
+        num_embodiment_domains: int = 32,
+        freeze_action: bool = True,
         num_train_timesteps: int = 1000,
         train_time_video_distribution: str = "waver",
         shift: Optional[dict] = None,
@@ -45,6 +48,18 @@ class Cosmos3FlowConnectorConfig(OmniModuleConfig):
         self.latent_patch_size = latent_patch_size
         self.timestep_scale = timestep_scale
         self.loss_scale = loss_scale
+        if action_dim < 1 or num_embodiment_domains < 1:
+            raise ValueError(
+                f"action_dim and num_embodiment_domains must be positive, got {action_dim} and {num_embodiment_domains}."
+            )
+        # The release action projection is one linear per embodiment, width ``action_dim``.
+        self.action_dim = action_dim
+        self.num_embodiment_domains = num_embodiment_domains
+        # T2V never reads the action projection, so those parameters stay frozen.
+        # The action recipe sets this false and trains them.
+        if not isinstance(freeze_action, bool):
+            raise TypeError(f"freeze_action must be a bool, got {freeze_action!r}.")
+        self.freeze_action = freeze_action
         # The backbone sees ``sigma * num_train_timesteps``.
         self.num_train_timesteps = num_train_timesteps
         self.train_time_video_distribution = train_time_video_distribution

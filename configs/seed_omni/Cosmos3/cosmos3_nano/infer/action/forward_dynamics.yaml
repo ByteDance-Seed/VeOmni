@@ -1,0 +1,66 @@
+# Cosmos3-Nano forward dynamics. The clip's first frame is the observation.
+# generation_kwargs.action_path is a JSON list of action rows; every row stays
+# clean while the later video frames are denoised.
+#
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/forward_dynamics.yaml \
+#     --model.model_path /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano \
+#     --infer.prompt '<prompt>' \
+#     --infer.videos /path/to/clip.mp4 \
+#     --infer.generation_kwargs.action_path /path/to/action.json
+
+model:
+  model_path: /mnt/hdfs/veomni/models/Nvidia/Cosmos3-Nano
+  model_config:
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/modules_forward_dynamics.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
+    infer_graph:
+      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_forward_dynamics.yaml
+    infer_type: forward_dynamics
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+      mixed_precision:
+        enable: false
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+
+data:
+  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
+  datasets_type: mapping
+  data_type: seedomni_lerobot
+  source_name: cosmos3_libero_lerobot_v3
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  max_steps: 1
+  seed: 0
+
+infer:
+  output_dir: outputs/cosmos3_nano_forward_dynamics_infer
+  videos: []
+  prompt: ""
+  mm_configs:
+    fps: null
+  generation_kwargs:
+    num_inference_steps: 30
+    guidance_scale: 1.0
+    fps: 30
+    seed: 0
+    negative_prompt: ""
+    domain_id: 2
+    raw_action_dim: 9
+    action_fps: 30
+    action_path: ""

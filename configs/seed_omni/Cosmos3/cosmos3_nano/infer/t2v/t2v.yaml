@@ -1,6 +1,6 @@
 # Cosmos3-Nano text-to-video inference.
 #
-#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/t2v.yaml \
 #     --infer.prompt '<json caption, the same string training reads as caption_json>'
 #
 # The default clip is 17 frames at 256x448 (both multiples of 32, and 17 is 4k+1).
@@ -20,10 +20,10 @@
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/modules_t2v.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/graph_online_t2v.yaml
     infer_graph:
-      t2v: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml
+      t2v: configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/graph_t2v.yaml
     infer_type: t2v
   ops_implementation:
     attn_implementation: flash_attention_2
@@ -48,7 +48,7 @@ data:
   train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
   datasets_type: mapping
   data_type: seedomni
-  source_name: cosmos3_sft_jsonl
+  source_name: cosmos3_t2v
 
 train:
   training_task: online_training

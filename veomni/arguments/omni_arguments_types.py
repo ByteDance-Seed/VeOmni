@@ -569,9 +569,14 @@ class OmniDataArguments:
             "help": "Number of samples for training to compute training steps for non-dynamic batch dataloader."
         },
     )
-    data_type: Literal["seedomni", "seedomni_cached"] = field(
+    data_type: Literal["seedomni", "seedomni_lerobot", "seedomni_cached"] = field(
         default="seedomni",
-        metadata={"help": "Type of the training data; `seedomni_cached` reads an offline-cache dataset."},
+        metadata={
+            "help": (
+                "Type of the training data. `seedomni_lerobot` reads a LeRobot shard and stitches "
+                "the camera grid its preprocessor declared. `seedomni_cached` reads an offline-cache dataset."
+            )
+        },
     )
     datasets_type: str = field(
         default="mapping",
@@ -613,7 +618,7 @@ class OmniDataArguments:
     )
 
     def __post_init__(self):
-        if self.data_type not in {"seedomni", "seedomni_cached"}:
+        if self.data_type not in {"seedomni", "seedomni_lerobot", "seedomni_cached"}:
             raise ValueError(
                 f"OmniTrainer only builds the seedomni transforms; got data.data_type={self.data_type!r}."
             )
@@ -893,12 +898,22 @@ def _validate_omni_accelerator(accelerator: AcceleratorConfig) -> None:
         )
 
 
+_RAW_DATA_TYPES = {"seedomni", "seedomni_lerobot"}
+
+
 def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArguments) -> None:
-    """Only ``offline_training`` reads an offline cache; the other tasks read raw ``seedomni`` data."""
-    if (train.training_task == "offline_training") != (data.data_type == "seedomni_cached"):
-        expected = "seedomni_cached" if train.training_task == "offline_training" else "seedomni"
+    """Only ``offline_training`` reads an offline cache. Other tasks read raw data."""
+    offline = train.training_task == "offline_training"
+    cached = data.data_type == "seedomni_cached"
+    if offline and not cached:
         raise ValueError(
-            f"`train.training_task={train.training_task!r}` needs `data.data_type={expected!r}`; "
+            f"`train.training_task={train.training_task!r}` needs `data.data_type='seedomni_cached'`; "
+            f"got {data.data_type!r}."
+        )
+    if not offline and data.data_type not in _RAW_DATA_TYPES:
+        allowed = ", ".join(sorted(_RAW_DATA_TYPES))
+        raise ValueError(
+            f"`train.training_task={train.training_task!r}` needs `data.data_type` to be one of {allowed}; "
             f"got {data.data_type!r}."
         )
 

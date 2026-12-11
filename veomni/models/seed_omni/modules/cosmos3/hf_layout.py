@@ -49,9 +49,7 @@ _UNUSED = (
     "audio_proj_in.",
     "audio_proj_out.",
     "audio_modality_embed",
-    "action_proj_in.",
-    "action_proj_out.",
-    "action_modality_embed",
+    "action_pos_embed",
 )
 
 
@@ -156,7 +154,14 @@ def _mot_config(c):
 
 
 def _flow_config(c):
-    keys = ("hidden_size", "patch_latent_dim", "latent_patch_size", "timestep_scale")
+    keys = (
+        "hidden_size",
+        "patch_latent_dim",
+        "latent_patch_size",
+        "timestep_scale",
+        "action_dim",
+        "num_embodiment_domains",
+    )
     return Cosmos3FlowConnectorConfig(
         **{k: c.transformer[k] for k in keys if k in c.transformer},
         scheduler_config=c.scheduler,
@@ -302,15 +307,26 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
             _prefixes("encoder", "decoder", "quant_conv", "post_quant_conv", target="vae."), _vae_config
         ),
         MOT: OmniHFModuleLayout(_prefixes("layers", "norm", "norm_moe_gen"), _mot_config),
-        FLOW: OmniHFModuleLayout(_prefixes("proj_in", "proj_out", "time_embedder"), _flow_config),
+        FLOW: OmniHFModuleLayout(
+            (
+                *_prefixes("proj_in", "proj_out", "time_embedder", "action_proj_in", "action_proj_out"),
+                ("action_modality_embed", "action_modality_embed"),
+            ),
+            _flow_config,
+        ),
     },
     graph_dir="configs/seed_omni/Cosmos3/cosmos3_nano",
     training_graphs={
-        "online_training": "train/graph_online.yaml",
-        "offline_embedding": "train/graph_offline_embedding.yaml",
-        "offline_training": "train/graph_offline_training.yaml",
+        "online_training": "train/t2v/graph_online_t2v.yaml",
+        "offline_embedding": "train/t2v/graph_offline_embedding_t2v.yaml",
+        "offline_training": "train/t2v/graph_offline_training_t2v.yaml",
     },
-    generation_graphs={"t2v": "infer/graph_t2v.yaml"},
+    generation_graphs={
+        "t2v": "infer/t2v/graph_t2v.yaml",
+        "wam": "infer/action/graph_wam.yaml",
+        "forward_dynamics": "infer/action/graph_forward_dynamics.yaml",
+        "inverse_dynamics": "infer/action/graph_inverse_dynamics.yaml",
+    },
     infer_type="t2v",
     generation_kwargs=dict(T2V_GENERATION_DEFAULTS),
     load_hf_config=_config,

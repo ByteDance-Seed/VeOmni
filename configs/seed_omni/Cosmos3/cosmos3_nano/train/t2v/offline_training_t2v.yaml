@@ -1,14 +1,13 @@
-# Cosmos3-Nano stage 1 of 2: encode every clip once into the latent cache that
-# offline_training.yaml reads. Trains nothing; the step count comes from the data.
+# Cosmos3-Nano stage 2 of 2: train on the latent cache written by
+# offline_embedding_t2v.yaml. The VAE stays on meta; prompts and latents come from the cache.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_embedding.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_training_t2v.yaml
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    # Only the VAE: the prompts are cached as text and tokenized by the training run.
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/modules_offline_embedding.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_offline_embedding.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/modules_t2v.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/graph_offline_training_t2v.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
@@ -25,6 +24,8 @@ model:
     lr_decay_ratio: 1.0
     weight_decay: 0.0
     max_grad_norm: 0.1
+    # One norm over every trainable module, like the single-model trainer and the reference.
+    grad_clip_scope: global
     betas: [0.9, 0.95]
 
   accelerator:
@@ -47,11 +48,10 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
+  train_path: outputs/cosmos3_nano_latent_cache
   train_size: 1000000000000
   datasets_type: mapping
-  data_type: seedomni
-  source_name: cosmos3_sft_jsonl
+  data_type: seedomni_cached
   # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
   # which the accelerator block turns on.
   max_seq_len: 45056
@@ -59,34 +59,23 @@ data:
   dataloader:
     type: native
     num_workers: 1
-    # Keep the last, shorter batch: every clip goes into the cache.
-    drop_last: false
-  mm_configs:
-    data_dir: dataset/cosmos3-demo
-    # Hand every source frame to the VAE module, which picks them on the source
-    # timeline (sample_fps / max_frames in the modules file). No max_frames here: the
-    # loader would thin the clip by linspace. A worker holds one whole decoded clip.
-    fps: null
-    # One prompt in ten is blanked; which ones depends only on the seed and the row,
-    # so a resume or the two-stage recipe drops the same prompts.
-    cfg_dropout_rate: 0.1
-    cfg_dropout_seed: 42
+    drop_last: true
 
 train:
-  training_task: offline_embedding
-  offline_cache_dir: outputs/cosmos3_nano_latent_cache
-  # Unset: one clip per rank per step, so no step is ever partly empty.
+  training_task: offline_training
+  global_batch_size: 16
   micro_batch_size: 1
-  dyn_bsz: false
+  dyn_bsz: true
   bsz_warmup_ratio: 0.0
+  max_steps: 500
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_embedding
-    save_steps: 999999
+    output_dir: outputs/cosmos3_nano_sft_offline
+    save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_embedding
+    name: cosmos3_nano_sft_offline

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 import torch.nn as nn
 
+from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.utils import logging
 
@@ -27,16 +28,31 @@ from ..core import (
     MoTDecoderLayer,
     MotRMSNorm,
     MotRope,
+    build_action_position_ids,
     build_latent_grid,
     build_packed_layout,
     build_segmented_latent_position_ids,
     build_segmented_text_position_ids,
+    policy_action_alignment,
 )
-from ..item_meta import FPS_KEY, LATENT_SHAPE_KEY
+from ..item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_SHAPE_KEY
 from .configuration import Cosmos3MotConfig
 
 
 logger = logging.get_logger(__name__)
+
+# Policy with no action history and no initial state: action 0 lines up with source frame 1.
+POLICY_ACTION_START_FRAME_OFFSET = 1
+
+
+def _action_start_offsets(offset: int | Sequence[int], count: int) -> list[int]:
+    """One frame offset per packed sample. A single int applies to every sample."""
+    if isinstance(offset, int):
+        return [offset] * count
+    values = [int(item) for item in offset]
+    if len(values) != count:
+        raise ValueError(f"action_start_frame_offset has {len(values)} samples, the video pack has {count}.")
+    return values
 
 
 # Substring whitelist of the parameters trained when the reasoner tower is frozen:
@@ -81,13 +97,17 @@ class TrainingMixin(TrainingModuleMixin):
             )
         patch = (1, self.config.latent_patch_size, self.config.latent_patch_size)
         hidden_und, hidden_gen, und_lengths, latent_grids, fps = [], [], [], [], []
-        self._clip_items = []
+        action_lengths, action_fps, action_offsets = [], [], []
+        self._gen_items = []
+        saw_action = False
         for index, sample in enumerate(conversation_list or []):
             prompts = [item for item in sample if item.type == "text" and not item.is_dummy]
             clips = [item for item in sample if item.type == "video" and not item.is_dummy]
-            if len(prompts) != 1 or len(clips) != 1:
+            actions = [item for item in sample if item.type == "action" and not item.is_dummy]
+            if len(prompts) != 1 or len(clips) != 1 or len(actions) > 1:
                 raise ValueError(
-                    f"Cosmos3 sample {index} has {len(prompts)} prompt(s) and {len(clips)} clip(s); expected one of each."
+                    f"Cosmos3 sample {index} has {len(prompts)} prompt(s), {len(clips)} clip(s) and "
+                    f"{len(actions)} action(s); expected one prompt, one clip and at most one action."
                 )
             prompt, clip = prompts[0], clips[0]
             hidden_und.append(prompt.value)
@@ -95,29 +115,58 @@ class TrainingMixin(TrainingModuleMixin):
             und_lengths.append(int(prompt.value.shape[0]))
             latent_grids.append(build_latent_grid(clip.meta[LATENT_SHAPE_KEY], patch))
             fps.append(clip.meta.get(FPS_KEY))
-            self._clip_items.append(clip)
+            clip.meta[GEN_LENGTH_KEY] = int(clip.value.shape[0])
+            self._gen_items.append(clip)
+            if actions:
+                action = actions[0]
+                if ACTION_FPS_KEY not in action.meta:
+                    raise ValueError(f"Cosmos3 sample {index} action is missing {ACTION_FPS_KEY}.")
+                hidden_gen.append(action.value)
+                action.meta[GEN_LENGTH_KEY] = int(action.value.shape[0])
+                self._gen_items.append(action)
+                action_length = int(action.value.shape[0])
+                action_lengths.append(action_length)
+                action_fps.append(float(action.meta[ACTION_FPS_KEY]))
+                _, offset = policy_action_alignment(
+                    latent_grids[-1][0],
+                    action_length,
+                    temporal_compression_factor=self.config.temporal_compression_factor,
+                )
+                action_offsets.append(offset)
+                saw_action = True
+            else:
+                action_lengths.append(0)
+                action_fps.append(None)
+                action_offsets.append(POLICY_ACTION_START_FRAME_OFFSET)
         self._conversation_carrier = conversation_list
-        return {
+        packed = {
             "hidden_und": torch.cat(hidden_und, dim=0),
             "hidden_gen": torch.cat(hidden_gen, dim=0),
             "und_lengths": und_lengths,
             "latent_grids": latent_grids,
             "fps": fps,
         }
+        # Omit the action arguments when the batch has none, so the backbone takes
+        # the video path it had before action rows existed.
+        if saw_action:
+            packed["action_lengths"] = action_lengths
+            packed["action_fps"] = action_fps
+            packed["action_start_frame_offset"] = action_offsets
+        return packed
 
     @post_forward("forward")
     def forward_post(self, hidden_gen: torch.Tensor) -> Dict[str, Any]:
-        lengths = [int(item.value.shape[0]) for item in self._clip_items]
-        for item, rows in zip(self._clip_items, hidden_gen.split(lengths)):
+        lengths = [int(item.meta[GEN_LENGTH_KEY]) for item in self._gen_items]
+        for item, rows in zip(self._gen_items, hidden_gen.split(lengths)):
             item.value = rows
         conversation = self._conversation_carrier
-        self._conversation_carrier, self._clip_items = None, []
+        self._conversation_carrier, self._gen_items = None, []
         return {"conversation_list": conversation}
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._conversation_carrier: Any = None
-        self._clip_items: list[ConversationItem] = []
+        self._gen_items: list[ConversationItem] = []
 
 
 class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
@@ -176,14 +225,19 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         und_lengths: Sequence[int],
         latent_grids: Sequence[tuple[int, int, int]],
         fps: Optional[Sequence[Optional[float]]] = None,
+        action_lengths: Optional[Sequence[int]] = None,
+        action_fps: Optional[Sequence[Optional[float]]] = None,
+        action_start_frame_offset: int | Sequence[int] = POLICY_ACTION_START_FRAME_OFFSET,
         **kwargs: Any,
     ) -> Dict[str, torch.Tensor]:
         """Packed ``(sum L_und, H)`` prompt embeddings + ``(sum L_gen, H)`` latent rows in.
 
         ``und_lengths`` / ``latent_grids`` / ``fps`` describe each sample in pack
         order; ``fps`` is the rate of the frames each latent was encoded from
-        (``None`` falls back to ``base_fps``). Returns the generation tower's
-        normalized output; the reasoner's is never decoded.
+        (``None`` falls back to ``base_fps``). ``action_lengths`` appends that
+        many action tokens after each sample's video rows. Without them the
+        positions and the pack are the video forward. Returns the generation
+        tower's normalized output; the reasoner's is never decoded.
         """
         del kwargs
         if is_parallel_state_initialized() and get_parallel_state().sp_size > 1:
@@ -198,21 +252,37 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
             hidden_gen = hidden_gen.to(device=device, dtype=dtype)
         device = hidden_gen.device
         fps = list(fps) if fps is not None else [None] * len(und_lengths)
+        temporal_offsets = [self._gen_temporal_offset(length) for length in und_lengths]
+        sample_fps = [self._sample_fps(value) for value in fps]
         und_rope = self.rotary_emb(build_segmented_text_position_ids(und_lengths, device=device))
-        gen_rope = self.rotary_emb(
-            build_segmented_latent_position_ids(
-                latent_grids,
-                fps=[self._sample_fps(value) for value in fps],
-                base_fps=self.config.base_fps,
-                temporal_compression_factor=self.config.temporal_compression_factor,
-                enable_fps_modulation=self.config.enable_fps_modulation,
-                temporal_offsets=[self._gen_temporal_offset(length) for length in und_lengths],
-                device=device,
-            )
+        video_ids = build_segmented_latent_position_ids(
+            latent_grids,
+            fps=sample_fps,
+            base_fps=self.config.base_fps,
+            temporal_compression_factor=self.config.temporal_compression_factor,
+            enable_fps_modulation=self.config.enable_fps_modulation,
+            temporal_offsets=temporal_offsets,
+            device=device,
         )
+        gen_lengths = [t * h * w for t, h, w in latent_grids]
+        if action_lengths is not None:
+            video_ids, gen_lengths = self._append_action_positions(
+                video_ids,
+                gen_lengths,
+                action_lengths,
+                action_fps,
+                temporal_offsets,
+                action_start_frame_offset,
+                device,
+            )
+        if int(hidden_gen.shape[0]) != sum(gen_lengths):
+            raise ValueError(
+                f"generation rows are {int(hidden_gen.shape[0])}, the video and action grids cover {sum(gen_lengths)}."
+            )
+        gen_rope = self.rotary_emb(video_ids)
         layout = None
         if len(und_lengths) > 1:
-            layout = build_packed_layout(und_lengths, [t * h * w for t, h, w in latent_grids], device=device)
+            layout = build_packed_layout(und_lengths, gen_lengths, device=device)
         for layer in self.layers:
             if self.gradient_checkpointing and self.training:
                 hidden_und, hidden_gen = self._gradient_checkpointing_func(
@@ -223,6 +293,55 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
                     hidden_und, hidden_gen, und_rope=und_rope, gen_rope=gen_rope, layout=layout
                 )
         return {"hidden_gen": self.norm_moe_gen(hidden_gen)}
+
+    def _append_action_positions(
+        self,
+        video_ids: torch.Tensor,
+        video_lengths: list[int],
+        action_lengths: Sequence[int],
+        action_fps: Optional[Sequence[Optional[float]]],
+        temporal_offsets: Sequence[float],
+        start_frame_offset: int | Sequence[int],
+        device,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Append action ids after each sample's video ids. A 0 length leaves that sample unchanged."""
+        lengths = [int(length) for length in action_lengths]
+        if len(lengths) != len(video_lengths):
+            raise ValueError(f"action_lengths has {len(lengths)} samples, the video pack has {len(video_lengths)}.")
+        rates: Sequence[Optional[float]] = list(action_fps) if action_fps is not None else [None] * len(lengths)
+        if len(rates) != len(lengths):
+            raise ValueError(f"action_fps has {len(rates)} samples, action_lengths has {len(lengths)}.")
+        offsets = _action_start_offsets(start_frame_offset, len(lengths))
+        parts = []
+        cursor = 0
+        gen_lengths = []
+        for video_length, action_length, offset, rate, frame_offset in zip(
+            video_lengths, lengths, temporal_offsets, rates, offsets
+        ):
+            if action_length < 0:
+                raise ValueError(f"action length must be >= 0, got {action_length}.")
+            video_part = video_ids[:, cursor : cursor + video_length]
+            cursor += video_length
+            if action_length:
+                if self.config.enable_fps_modulation and rate is None:
+                    raise ValueError(f"an action row needs {ACTION_FPS_KEY} when fps modulation is on.")
+                action_rate = float(rate) if self.config.enable_fps_modulation else None
+                action_part = build_action_position_ids(
+                    action_length,
+                    fps=action_rate,
+                    base_fps=self.config.base_fps,
+                    base_temporal_compression_factor=self.config.temporal_compression_factor,
+                    start_frame_offset=frame_offset,
+                    temporal_offset=offset,
+                    device=device,
+                )
+                parts.append(torch.cat([video_part, action_part], dim=1))
+            else:
+                parts.append(video_part)
+            gen_lengths.append(video_length + action_length)
+        if cursor != int(video_ids.shape[1]):
+            raise ValueError(f"video position ids cover {int(video_ids.shape[1])} rows, the grids cover {cursor}.")
+        return torch.cat(parts, dim=1), gen_lengths
 
     def _gen_temporal_offset(self, und_len: int) -> float:
         """The generation span starts after the prompt plus the modality margin."""
@@ -243,4 +362,9 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         return fps
 
 
-__all__ = ["LAST_LAYER_REASONER_ONLY_KEYS", "TRAINABLE_NAME_KEYS", "Cosmos3Mot"]
+__all__ = [
+    "LAST_LAYER_REASONER_ONLY_KEYS",
+    "POLICY_ACTION_START_FRAME_OFFSET",
+    "TRAINABLE_NAME_KEYS",
+    "Cosmos3Mot",
+]

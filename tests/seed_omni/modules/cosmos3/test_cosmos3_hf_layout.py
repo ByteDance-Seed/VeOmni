@@ -91,7 +91,7 @@ def _assert_weights(model, expected):
     assert text._tokenizer.convert_tokens_to_ids("<|vision_start|>") == 2
     assert model.config.train_type == "online_training"
     assert model.config.infer_type == "t2v"
-    assert set(model.config.generation_graphs) == {"t2v"}
+    assert set(model.config.generation_graphs) == {"t2v", "wam", "forward_dynamics", "inverse_dynamics"}
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -213,13 +213,19 @@ def test_recipe_resolves_direct_checkpoint(task, tmp_path):
     _release(root)
     recipe_dir = Path(__file__).resolve().parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
     vae_only = task == "offline_embedding"
-    graph = "online" if task == "online_training" else task
+    if vae_only:
+        modules = recipe_dir / "t2v/modules_offline_embedding_t2v.yaml"
+        graph = recipe_dir / "t2v/graph_offline_embedding_t2v.yaml"
+    else:
+        modules = recipe_dir / "t2v/modules_t2v.yaml"
+        graph_name = "graph_online_t2v.yaml" if task == "online_training" else "graph_offline_training_t2v.yaml"
+        graph = recipe_dir / "t2v" / graph_name
     args = OmniArguments(
         model=OmniModelRuntimeArguments(
             model_path=str(root),
             model_config={
-                "modules": str(recipe_dir / ("modules_offline_embedding.yaml" if vae_only else "modules_train.yaml")),
-                "train_graph": str(recipe_dir / f"graph_{graph}.yaml"),
+                "modules": str(modules),
+                "train_graph": str(graph),
             },
         ),
         data=OmniDataArguments(train_path=""),

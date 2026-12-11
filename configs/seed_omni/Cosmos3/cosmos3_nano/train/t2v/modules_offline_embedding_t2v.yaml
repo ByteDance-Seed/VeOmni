@@ -1,6 +1,6 @@
 # Cosmos3-Nano stage 1 of 2 builds the VAE only. Recompute is off: it has no decoder blocks.
 # Its frame settings must match
-# modules_train.yaml: they decide which frames are in the cached latents.
+# modules_t2v.yaml: they decide which frames are in the cached latents.
 cosmos3_vae:
   model_path: cosmos3_vae
   accelerator:

@@ -1,4 +1,5 @@
-# Cosmos3-Nano modules, shared by the two training recipes.
+# Cosmos3-Nano LIBERO action modules. The action projection trains; t2v freezes it.
+# DROID SFT uses modules_droid.yaml (15 fps, resolution 480).
 #
 # Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
 # module with decoder blocks; the others have nothing to recompute and do not support it.
@@ -20,9 +21,9 @@ cosmos3_vae:
     gradient_checkpointing:
       enable: false
   model_config:
-    # sample_fps frames per second of clip, aligned to 4k+1 (k+1 latent frames) within
-    # [min_frames, max_frames], read as a fixed-stride prefix of the source clip.
-    sample_fps: 5
+    # The preprocessor already cut a 17-frame, 20 fps window. Sampling at that
+    # rate keeps every frame (17 = 4k+1), so the 16 action steps stay aligned.
+    sample_fps: 20
     min_frames: 5
     max_frames: 117
     frame_factor: 4
@@ -37,7 +38,10 @@ cosmos3_flow_connector:
     gradient_checkpointing:
       enable: false
   model_config:
-    loss_scale: 1.0
+    freeze_action: false
+    # Drops the wam and inverse-dynamics video terms. A forward_dynamics sample
+    # with this 0 still counts its later video frames at the connector default, 10.
+    loss_scale: 0
     num_train_timesteps: 1000
     train_time_video_distribution: waver
     resolution: "256"

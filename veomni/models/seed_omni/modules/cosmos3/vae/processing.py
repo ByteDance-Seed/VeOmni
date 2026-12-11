@@ -16,7 +16,7 @@ pixels and price the DiT port computed:
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -53,8 +53,16 @@ def prefix_frame_indices(
     frame 0, like cosmos-framework's SFT reader (``frame_selection_mode="first"``).
     A stride that runs off a short clip leaves fewer frames than counted, and the
     shortfall is padded rather than filled with duplicate indices.
+
+    A window already at ``fps`` keeps its decoded length before the ``4k+1``
+    floor. Action training asks for that many timestamps and encodes them as
+    they are. ``total / video_fps * fps`` for a container rate one ulp above
+    ``fps`` falls just short of ``total``, and the floor then drops four frames.
     """
-    count = max(total_frames / video_fps * fps, math.ceil((min_frames - remainder) / factor) * factor + remainder)
+    raw_count = total_frames / video_fps * fps
+    if round(raw_count) == total_frames:
+        raw_count = float(total_frames)
+    count = max(raw_count, math.ceil((min_frames - remainder) / factor) * factor + remainder)
     count = min(count, int((max_frames - remainder) // factor) * factor + remainder)
     count = int((count - remainder) // factor) * factor + remainder
     count = int(max(1, count, remainder if remainder > 0 else factor))
@@ -103,7 +111,7 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             item.meta[FPS_KEY] = fps
             item.meta[_OMNI_TOKEN_LEN] = self.token_count(tuple(frames.shape))
 
-    def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, Optional[float]]:
+    def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, float | None]:
         """The kept ``(T, C, H, W)`` frames and their rate (source fps / stride), which the mRoPE spaces them by.
 
         As cosmos-framework's SFT reader: ``fps = original_fps / temporal_interval``.

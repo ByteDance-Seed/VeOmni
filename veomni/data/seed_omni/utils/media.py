@@ -63,6 +63,12 @@ else:
         )
 
 
+def save_action(path: str, value: Any, meta: Mapping[str, Any] | None = None) -> None:
+    """Write one generated action tensor. ``meta`` rides along so the width and domain stay with it."""
+    tensor = value.detach().cpu() if torch.is_tensor(value) else torch.as_tensor(value)
+    torch.save({"value": tensor, "meta": dict(meta or {})}, path)
+
+
 def _fetch_image_items(refs: list, **kwargs) -> list[tuple[torch.Tensor, dict[str, Any]]]:
     """``fetch_images`` in the ``(payload, meta)`` shape the other fetchers use.
 
@@ -126,8 +132,10 @@ class MediaSaver(NamedTuple):
     save: Callable[[str, Any, Mapping[str, Any] | None], None]
 
 
-# The write side of :data:`MEDIA_FETCHERS`, keyed the same way. Every saver is
-# ``save(path, value, meta)`` with ``meta`` the item's whole
+# The write side of :data:`MEDIA_FETCHERS`. Every readable modality has a saver.
+# ``action`` is output-only: training places the tensor on the sample, and
+# inference writes the generated tensor, so there is no action fetcher.
+# Every saver is ``save(path, value, meta)`` with ``meta`` the item's whole
 # ``ConversationItem.meta``: the caller does not pick fields out of it, each
 # saver reads what its modality needs. So a modality that gains a fact on meta
 # (a colour space, a channel layout) is written correctly without the caller
@@ -140,6 +148,7 @@ MEDIA_SAVERS = {
     "image": MediaSaver(".png", save_image),
     "audio": MediaSaver(".wav", save_audio),
     "video": MediaSaver(".mp4", save_video),
+    "action": MediaSaver(".pt", save_action),
 }
 
 

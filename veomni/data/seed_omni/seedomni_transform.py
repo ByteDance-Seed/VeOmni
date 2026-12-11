@@ -66,8 +66,10 @@ item while the backbone reads the timeline after that. It also means a rate
 reads the same whether the sound came in as its own item or inside a clip: both
 spell it ``meta["audio_metadata"].sampling_rate``.
 
-Registered as ``data_type: seedomni`` in
-``veomni/data/data_transform.py``::
+Registered as ``data_type: seedomni`` and ``data_type: seedomni_lerobot`` in
+``veomni/data/data_transform.py``. ``seedomni_lerobot`` also stitches the camera
+grid a LeRobot preprocessor declared. ``seedomni_cached`` reads a conversation
+that was already materialized::
 
     args:
       data:
@@ -83,6 +85,8 @@ from typing import Any, List
 from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
+from .preprocess.cosmos3_libero_lerobot_v3 import configured_action_mode
+from .utils.lerobot_compose import compose_lerobot_views
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 
@@ -164,8 +168,10 @@ def _build_conversation_list(
                     )
                 meta.update(media_meta)
                 consumed[type_] += 1
-            elif type_ == "text":
-                assert value is not None, "text value must not be None"
+            elif type_ in ("text", "action"):
+                # Action is computed by the preprocessor. It is not a file the
+                # fetchers decode.
+                assert value is not None, f"{type_} value must not be None"
             else:
                 raise ValueError(f"modality type {type_!r} is not yet handled")
             out.append(ConversationItem(type=type_, value=value, role=role, meta=meta))
@@ -177,6 +183,29 @@ def _build_conversation_list(
                 f"paired by position with the {type_} turns, so an unequal count would misattach them."
             )
     return out
+
+
+def _load_seedomni_conversation(example: dict[str, Any], **kwargs) -> list[ConversationItem]:
+    """Run the source preprocessor and pair its turns with decoded media."""
+    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
+    if source is None:
+        raise KeyError(
+            "seedomni transform: sample is missing 'source_name' (and no fallback "
+            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
+            "the right dataset preprocessor."
+        )
+
+    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
+    if isinstance(conversations, (bytes, bytearray)):
+        conversations = json.loads(conversations.decode("utf-8"))
+
+    call_kwargs = dict(kwargs)
+    mode = configured_action_mode(source, call_kwargs.get("mode"), call_kwargs.get("modes"))
+    if mode is not None:
+        call_kwargs["mode"] = mode
+    constructed, media_refs = conv_preprocess(source, conversations, example, **call_kwargs)
+    media = fetch_media(media_refs, f"seedomni transform: preprocessor for source {source!r}", kwargs)
+    return _build_conversation_list(constructed, media)
 
 
 @DATA_TRANSFORM_REGISTRY.register("seedomni")
@@ -228,23 +257,25 @@ def process_seedomni_example(
     """
     # Non-destructive read — datasets often share dict references and a
     # subsequent ``__getitem__`` would otherwise see the key gone.
-    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
-    if source is None:
-        raise KeyError(
-            "process_seedomni_example: sample is missing 'source_name' (and no fallback "
-            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
-            "the right dataset preprocessor."
-        )
+    conversation_list = _load_seedomni_conversation(example, **kwargs)
+    if processor is not None:
+        return [processor.preprocess(conversation_list)]
+    return [{"conversation_list": conversation_list}]
 
-    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
-    if isinstance(conversations, (bytes, bytearray)):
-        conversations = json.loads(conversations.decode("utf-8"))
 
-    constructed, media_refs = conv_preprocess(source, conversations, example, **kwargs)
+@DATA_TRANSFORM_REGISTRY.register("seedomni_lerobot")
+def process_seedomni_lerobot_example(
+    example: dict[str, Any],
+    processor: Any = None,
+    **kwargs,
+) -> list[dict[str, Any]]:
+    """SeedOmni LeRobot transform. Same as ``seedomni``, then one camera grid.
 
-    media = fetch_media(media_refs, f"process_seedomni_example: preprocessor for source {source!r}", kwargs)
-
-    conversation_list = _build_conversation_list(constructed, media)
+    The grid is ``lerobot_compose`` on the text item. Which cameras, and whether
+    a cell is an absolute size or a scale of the first cell, is the preprocessor's
+    decision.
+    """
+    conversation_list = compose_lerobot_views(_load_seedomni_conversation(example, **kwargs))
     if processor is not None:
         return [processor.preprocess(conversation_list)]
     return [{"conversation_list": conversation_list}]

@@ -7,6 +7,7 @@ import torch
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
 
 from ....mixins.base_mixin import BaseMixin
+from ....mixins.inference_module_mixin import InferenceModuleMixin, post_generate, pre_generate
 from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
@@ -21,11 +22,15 @@ class TrainingMixin(TrainingModuleMixin):
     device: torch.device
     dtype: torch.dtype
 
+    @pre_generate("encode")
     @pre_forward("encode", "offline_encode")
     def encode_pre(
         self, conversation_list: Optional[list[list[ConversationItem]]] = None, **kwargs: Any
     ) -> Dict[str, Any]:
         del kwargs
+        # Inference hands one flat conversation. Training hands a batch of them.
+        if conversation_list and isinstance(conversation_list[0], ConversationItem):
+            conversation_list = [list(conversation_list)]
         self._conversation_carrier = conversation_list
         self._clip_items = [
             item
@@ -36,6 +41,7 @@ class TrainingMixin(TrainingModuleMixin):
             "videos": [item.value.to(self.device, dtype=self.dtype, non_blocking=True) for item in self._clip_items]
         }
 
+    @post_generate("encode")
     @post_forward("encode", "offline_encode")
     def encode_post(self, latents: list[torch.Tensor]) -> Dict[str, Any]:
         # Written here, on the batch's own items: the endpoint body sees FSDP's input copies.
@@ -68,7 +74,7 @@ class TrainingMixin(TrainingModuleMixin):
         self._clip_items: list[ConversationItem] = []
 
 
-class Cosmos3Vae(TrainingMixin, BaseMixin, OfflineEncodingMixin, PretrainedOmniModule):
+class Cosmos3Vae(TrainingMixin, InferenceModuleMixin, BaseMixin, OfflineEncodingMixin, PretrainedOmniModule):
     """``encode`` (online) == ``online_process(offline_encode(...))``.
 
     The reference trains against the posterior *mode*, not a sample, so the whole
