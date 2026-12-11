@@ -10,9 +10,9 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | RMSNorm | `rms_norm_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU) |
 | RoPE | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU) |
 | Vision RoPE | `rotary_pos_emb_vision_implementation` | `eager`, `liger_kernel`, `torch_npu` | `liger_kernel` (GPU/MLU), `torch_npu` (NPU), `eager` (fallback) |
-| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm` | `liger_kernel` (GPU/MLU), `eager` (NPU) |
-| Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm` | `eager` |
-| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
+| Gated MLP | `gated_mlp_implementation` | `eager`, `liger_kernel`, `qat`, `torchao`, `deepgemm`, `torchao_ascend` | `liger_kernel` (GPU/MLU), `eager` (NPU) |
+| Dense projection | `linear_implementation` | `eager`, `qat`, `torchao`, `deepgemm`, `torchao_ascend` | `eager` |
+| MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack`, `qat`, `deepgemm`, `fused_npu`, `fused_mlu`, `torchao_ascend` | `fused_triton` (GPU), `fused_npu` (NPU), `fused_mlu` (MLU) |
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
@@ -53,6 +53,49 @@ This setting is independent of the DSA indexer and attention implementations.
   ```
 - **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.expert_weight_fp8_all_gather: true` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 - **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
+
+### Ascend 950 TorchAO (`torchao_ascend`)
+
+The `torchao_ascend` op selections require `torchao` and `torchao-ascend` (no external FSDP adapter package is needed). VeOmni resolves the operand formats and imports `torchao_ascend` before loading the patched `torchao` MX kernels.
+
+Each family takes its own operand formats and supports per-site `overrides` on models that bind `VeomniOp(..., site=...)` (such as Qwen3, Llama, and DeepSeek-V4).
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation:
+      name: torchao_ascend
+      kwargs: {weight_dtype: mxfp8, act_dtype: mxfp8}
+      overrides:
+        - site: 'layers\.0\..*'
+          name: eager
+        - site: 'layers\.\d+\.o_a_proj'  # DeepSeek-V4 grouped linear site
+          name: eager
+    gated_mlp_implementation:
+      name: torchao_ascend
+      kwargs: {weight_dtype: mxfp8, act_dtype: mxfp8}
+      overrides:
+        - site: 'layers\.0\.mlp'
+          name: eager
+    moe_implementation:
+      name: torchao_ascend
+      kwargs: {weight_dtype: mxfp8, act_dtype: mxfp8}
+      overrides:
+        - site: 'layers\.0\.experts'
+          name: fused_npu
+```
+
+| Weight | Activation | Computation |
+|---|---|---|
+| `mxfp8` | `mxfp8` | MXFP8 matrix multiplication |
+| `hifp8` | `hifp8` | HiFloat8 matrix multiplication (per-tensor scaling) |
+| `mxfp4` | `mxfp8` | MXFP4 weights converted to MXFP8 for matrix multiplication |
+| `mxfp4` | `bf16` | Weight-only MXFP4 QAT, with gradients enabled |
+| `mxfp8` | `bf16` | Weight-only MXFP8 QAT |
+
+Both operand formats are required. With MXFP8 or HiFloat8 activations, gradients default to the activation format. MXFP8 weights and activations also accept `grad_dtype: mxfp8_e5m2`. For BF16 activations, omit `grad_dtype`. The block size is 32 for MX and weight-only QAT formats; HiFloat8 uses per-tensor scaling via `torchao_ascend.hifloat8`. Use BF16 parameters and activations or BF16 NPU autocast with FP32 operands. `torchao_ascend` requires local weights after block-level FSDP unsharding.
+
+Dense attention projections use `linear_implementation`, fused SwiGLU MLPs use `gated_mlp_implementation` (with activation and clamping in BF16), and routed SwiGLU experts use `moe_implementation` (two grouped projections with split or merged gate/up weights, VeOmni's all-to-all EP dispatch/combine, and router scores applied to BF16 expert outputs).
 
 ## Attention Adapter Contract
 

@@ -1474,22 +1474,24 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "gated_mlp_implementation": frozenset(),
-    "linear_implementation": frozenset(),
+    "gated_mlp_implementation": frozenset({"torchao_ascend"}),
+    "linear_implementation": frozenset({"torchao_ascend"}),
     "kv_round_implementation": frozenset({"none"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "torchao_ascend"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
 }
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
+    "gated_mlp_implementation": frozenset({"torchao_ascend"}),
+    "linear_implementation": frozenset({"torchao_ascend"}),
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "torchao_ascend"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
 }
 
@@ -1620,6 +1622,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm' (SM90/SM100, dtype='fp8') | 'fused_npu' (NPU) | "
+            "'torchao_ascend' (Ascend 950 routed SwiGLU, requires weight_dtype and act_dtype) | "
             "'fused_mlu' (MLU Apex grouped-GEMM) | 'qat' (dtype='fp8' or 'fp4') | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
             "and 'fused_triton' otherwise."
@@ -1651,8 +1654,8 @@ class OpsImplementationConfig:
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
-            "SiLU only, SM90/SM100) | 'eager'. "
-            "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
+            "SiLU only, SM90/SM100) | 'torchao_ascend' (Ascend 950, requires weight_dtype and act_dtype) | 'eager'. "
+            "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
     linear_implementation: Optional[str] | OpsSelection = field(
@@ -1662,7 +1665,8 @@ class OpsImplementationConfig:
             "SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (FP8 or MXFP8 GEMMs, or FP4 fake quantization, 'standard' variant only, needs the "
             "'torchao' package, dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4') | 'deepgemm' (native FP8 GEMM "
-            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'eager' (calls the projection module). "
+            "forward/dgrad/wgrad, dtype='fp8', SM90/SM100) | 'torchao_ascend' (Ascend 950 standard projections, "
+            "requires weight_dtype and act_dtype) | 'eager' (calls the projection module). "
             "Unset: 'eager'. Selected independently of gated_mlp_implementation: a model that owns its "
             "own projections reads this field, a model that runs the fused gated-MLP row reads that one."
         },
