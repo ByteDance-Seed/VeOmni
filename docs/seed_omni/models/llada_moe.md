@@ -88,10 +88,10 @@ Key knobs (override on the CLI):
 - `llada_moe_llm` computes the router load-balancing `aux_loss` (when
   `output_router_logits: true`) and forwards it alongside `hidden_states` to
   `llada_text_encoder.decode`.
-- `llada_text_encoder.decode_post` divides the masked-diffusion CE sum by the
-  global sample count **first**, and adds
-  `router_aux_loss_coef * aux_loss / num_micro_batches` **afterward** so the
-  per-token auxiliary term is never rescaled by the batch's sample count.
+- `llada_text_encoder.decode_post` averages the masked-diffusion CE sum by the
+  global supervised sample count (`_loss_tokens`) first, then adds
+  `router_aux_loss_coef * aux_loss` before returning `_loss` and `_loss_tokens`
+  to the trainer's `token_mean` loss reduction.
 - Under `ep_size > 1`, `LladaMoeLlm.get_parallel_plan()` shards
   `language_model.layers.*.mlp.experts.{gate_up_proj,down_proj}` on `Shard(0)`.
 

@@ -130,6 +130,16 @@ def patchify_llada2_uni_images(
 class LladaUniImageProcessor(GlmImageImageProcessor):
     """GlmImage dynamic-resolution image processor (encode side)."""
 
+    temporal_patch_size = 1
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        if int(self.temporal_patch_size) != 1:
+            raise ValueError(
+                "LladaUniImageProcessor only supports spatial-only temporal_patch_size=1, "
+                f"got {self.temporal_patch_size!r}."
+            )
+
 
 class LladaUniImageTokenizerPreprocessor(ModulePreprocessorBase):
     """Worker-side GlmImage normalize + patchify for the LLaDA2.0-Uni VQ tokenizer."""

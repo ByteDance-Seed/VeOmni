@@ -190,3 +190,16 @@ def test_chunk_loss_compatible_with_saved_tensors_hooks():
         loss = _WEIGHTED_CHUNK(h, labels, w, lw, ignore_index=IGNORE, softcapping=30.0, chunk_size=3)
         loss.backward()
     assert h.grad is not None and w.grad is not None and len(packed_shapes) > 0
+
+
+def test_chunk_loss_accumulates_bf16_weight_grad_in_fp32():
+    """Accumulating many BF16 chunks must not saturate at BF16 ULP=1 rounding boundaries."""
+    hidden = torch.ones(1024, 1, dtype=torch.bfloat16)
+    weight = torch.zeros(2, 1, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.zeros(1024, dtype=torch.long)
+    lw = torch.ones(1024, dtype=torch.float32)
+
+    loss = _WEIGHTED_CHUNK(hidden, labels, weight, lw, ignore_index=IGNORE, chunk_size=1)
+    loss.backward()
+    assert weight.grad is not None and weight.grad.dtype == torch.bfloat16
+    torch.testing.assert_close(weight.grad.float(), torch.tensor([[-512.0], [512.0]]), atol=1e-2, rtol=1e-2)

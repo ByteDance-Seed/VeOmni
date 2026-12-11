@@ -107,7 +107,10 @@ def forward(
 
     argnums = tuple(idx for idx, flag in ((0, hidden_needs_grad), (1, weight_needs_grad)) if flag)
     grad_hidden_flat = torch.empty_like(hidden_flat) if hidden_needs_grad else None
-    grad_weight = torch.zeros_like(weight) if weight_needs_grad else None
+    grad_weight_dtype = torch.float32 if weight.dtype in (torch.float16, torch.bfloat16) else weight.dtype
+    grad_weight = (
+        torch.zeros(weight.shape, dtype=grad_weight_dtype, device=weight.device) if weight_needs_grad else None
+    )
     grad_hidden_chunks = (
         grad_hidden_flat.split(chunk_size, dim=0) if grad_hidden_flat is not None else (None,) * len(hidden_chunks)
     )
@@ -137,7 +140,7 @@ def forward(
     return accumulated_loss, SavedState(
         (
             grad_hidden,
-            grad_weight if grad_weight is not None else weight.new_empty(0),
+            grad_weight.to(weight.dtype) if grad_weight is not None else weight.new_empty(0),
         ),
         _Meta(True, hidden_needs_grad, weight_needs_grad),
     )

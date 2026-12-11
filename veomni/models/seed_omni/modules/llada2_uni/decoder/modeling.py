@@ -902,8 +902,6 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
             image = self._custom_decode_fn(codes, int(h), int(w))
             return {"image": image}
 
-        asset_dir = self._resolve_asset_dir()
-
         import torch.distributed as dist
         from PIL import Image
 
@@ -912,6 +910,7 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
             image = None
             if dist.get_rank() == 0:
                 try:
+                    asset_dir = self._resolve_asset_dir()
                     image = decode_vq_tokens(
                         codes,
                         int(h),
@@ -931,6 +930,7 @@ class LladaUniDecoder(TrainingModuleMixin, BaseMixin, MeterMixin, InferenceMixin
                 image = Image.new("RGB", (int(w) * 16, int(h) * 16))
             return {"image": image}
 
+        asset_dir = self._resolve_asset_dir()
         image = decode_vq_tokens(
             codes,
             int(h),

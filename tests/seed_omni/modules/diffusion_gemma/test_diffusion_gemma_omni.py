@@ -677,3 +677,79 @@ def test_diffusion_gemma_custom_attention_op_selection():
         triton_attn = DiffusionGemmaSharedTextAttention(triton_llm_cfg.backbone_config.text_config, layer_idx=0)
         assert triton_attn.veomni_hole_attn.impl == "triton"
         assert triton_attn.veomni_wide_varlen_attn.impl == "triton"
+
+
+def test_diffusion_gemma_sliding_window_roundtrip_and_eval_flat_seq_pack(tmp_path):
+    """Bidirectional sliding_window does not re-halve on roundtrip, and eval() keeps full history for flat_seq_pack."""
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration import (
+        DiffusionGemmaConfig,
+        DiffusionGemmaLlmConfig,
+    )
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.modeling import DiffusionGemmaLlm
+
+    raw_cfg = DiffusionGemmaConfig(
+        text_config={
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_global_key_value_heads": 2,
+            "head_dim": 8,
+            "global_head_dim": 8,
+            "max_position_embeddings": 64,
+            "sliding_window": 16,
+            "use_bidirectional_attention": "all",
+            "layer_types": ["sliding_attention", "full_attention"],
+        }
+    )
+    assert raw_cfg.text_config.sliding_window == 9
+    llm_cfg = DiffusionGemmaLlmConfig(backbone_config=raw_cfg)
+    assert llm_cfg.backbone_config.text_config.sliding_window == 9
+    llm_cfg.save_pretrained(tmp_path)
+    reloaded = DiffusionGemmaLlmConfig.from_pretrained(tmp_path)
+    assert reloaded.backbone_config.text_config.sliding_window == 9
+
+    eval_cfg = DiffusionGemmaLlmConfig(
+        backbone_config={
+            "canvas_length": 4,
+            "canvas_batching": "flat_seq_pack",
+            "text_config": {
+                "vocab_size": 64,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_global_key_value_heads": 2,
+                "head_dim": 8,
+                "global_head_dim": 8,
+                "max_position_embeddings": 64,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "num_experts": 4,
+                "top_k_experts": 2,
+                "moe_intermediate_size": 32,
+            },
+        },
+        ops_implementation={"attn_implementation": "eager"},
+    )
+    model = DiffusionGemmaLlm(eval_cfg).eval()
+    enc = torch.randn(1, 8, 32)
+    pos = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]], dtype=torch.long)
+    dec = torch.randn(1, 2, 4, 32)
+    dec_mask = torch.zeros(1, 2, 12, dtype=torch.bool)
+    dec_mask[0, 0, :4] = True
+    dec_mask[0, 0, 8:] = True
+    dec_mask[0, 1, 4:8] = True
+    dec_mask[0, 1, 8:] = True
+    with torch.no_grad():
+        out = model(
+            encoder_inputs_embeds=enc,
+            decoder_inputs_embeds=dec,
+            position_ids=pos,
+            decoder_attention_mask=dec_mask,
+            pack_samples=True,
+        )
+    assert out["hidden_states"].shape == (1, 2, 4, 32)

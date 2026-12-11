@@ -54,8 +54,10 @@ python scripts/seed_omni/convert_model.py \
   --output_dir /abs/path/to/LLaDA2.0-Uni-omni
 ```
 
-For T2I / editing inference, also set `llada2_uni_decoder.model_path` in the
-inference module YAML to the companion decoder checkpoint directory.
+For T2I / editing inference with a converted checkpoint, keep
+`llada2_uni_decoder.model_path: llada2_uni_decoder` in the inference module
+YAML and set `llada2_uni_decoder.model_config.asset_dir` to the companion
+decoder asset directory.
 
 ---
 

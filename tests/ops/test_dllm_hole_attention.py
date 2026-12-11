@@ -29,7 +29,10 @@ precision the arithmetic never had.
 import pytest
 import torch
 
-from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention, hole_attention_reference
+
+pytest.importorskip("triton")
+
+from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention, hole_attention_reference  # noqa: E402
 
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the hole kernel is Triton/CUDA only")

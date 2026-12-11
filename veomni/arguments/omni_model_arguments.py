@@ -35,7 +35,9 @@ from typing import Any, Optional
 from .arguments_types import ModelArguments
 
 
-LAUNCHER_CONFIG_KEYS = frozenset({"modules", "train_graph", "train_type", "infer_graph", "infer_type"})
+LAUNCHER_CONFIG_KEYS = frozenset(
+    {"modules", "train_graph", "train_type", "infer_graph", "infer_type", "device_map", "torch_dtype"}
+)
 
 
 def hf_module_model_config(model_config: Optional[dict]) -> dict:

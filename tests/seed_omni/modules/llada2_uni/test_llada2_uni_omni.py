@@ -136,6 +136,9 @@ def test_llada2_uni_registry_hf_layout_and_image_preprocessor():
     proc = LladaUniImageProcessor(
         size={"shortest_edge": 32 * 32, "longest_edge": 64 * 64}, patch_size=16, merge_size=1
     )
+    assert proc.temporal_patch_size == 1
+    with pytest.raises(ValueError, match="temporal_patch_size=1"):
+        LladaUniImageProcessor(temporal_patch_size=2)
     preprocessor = LladaUniImageTokenizerPreprocessor(proc, dtype=torch.float32)
     img = Image.new("RGB", (48, 48), color=(128, 64, 32))
     item = ConversationItem(type="image", value=img, role="user")
@@ -146,6 +149,11 @@ def test_llada2_uni_registry_hf_layout_and_image_preprocessor():
     grid = item.meta["_omni_grid"]
     assert grid[0] == 1 and grid[1] % 2 == 0 and grid[2] % 2 == 0
     assert item.value.shape[0] == grid[0] * grid[1] * grid[2]
+    it_cfg = LLADA2_UNI_HF_LAYOUT.modules["llada2_uni_image_tokenizer"].build_config(hf_cfg)
+    it_cfg._set_ops_implementation(make_eager_ops_config())
+    it_mod = OMNI_MODEL_REGISTRY["llada2_uni_image_tokenizer"]()(it_cfg)
+    enc_out = it_mod.encode(pixel_values=item.value, image_grid_thw=torch.tensor([grid], dtype=torch.long))
+    assert len(enc_out["vq_token_ids"]) == 1 and enc_out["vq_token_ids"][0].numel() == grid[1] * grid[2]
 
 
 def test_llada2_uni_training_dag_and_generation_fsm():
@@ -346,6 +354,14 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
         (export_dir / f"model-{shard_idx:05d}-of-00002.safetensors").write_bytes(b"stub")
     LLADA2_UNI_HF_LAYOUT.finalize_exported_shards(str(raw_src), str(export_dir), wmap)
     assert (export_dir / "image_tokenizer" / "sigvq_embedding.pt").read_bytes() == b"sigvq-stub"
+    # Unified-checkpoint export branch also preserves image_tokenizer/sigvq_embedding.pt
+    unified_export_dir = tmp_path / "exported_llada2_uni_unified"
+    unified_export_dir.mkdir()
+    (unified_export_dir / "model-00001-of-00001.safetensors").write_bytes(b"stub")
+    LLADA2_UNI_HF_LAYOUT.finalize_exported_shards(
+        str(raw_src), str(unified_export_dir), {"lm_head.weight": "model-00001-of-00001.safetensors"}
+    )
+    assert (unified_export_dir / "image_tokenizer" / "sigvq_embedding.pt").read_bytes() == b"sigvq-stub"
     loaded_proc = _load_image_processor(str(raw_src))["image_processor"]
     assert isinstance(loaded_proc, LladaUniImageProcessor) and loaded_proc.patch_size == 16
 

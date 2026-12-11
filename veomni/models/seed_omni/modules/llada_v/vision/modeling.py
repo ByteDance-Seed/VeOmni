@@ -182,6 +182,32 @@ class LladaVVision(TrainingMixin, BaseMixin, InferenceModuleMixin, PretrainedOmn
         )
         self.image_newline = nn.Parameter(torch.zeros(hidden))
         self.post_init()
+        self._freeze_unused_tower_modules()
+
+    def _freeze_unused_tower_modules(self) -> None:
+        """Freeze SigLIP submodules that never contribute to ``encode()`` outputs.
+
+        ``encode()`` reads ``outputs.hidden_states[mm_vision_select_layer]``, which
+        is captured before ``post_layernorm`` (and before any trailing encoder layers
+        when ``mm_vision_select_layer`` selects an earlier layer). Freezing those
+        disconnected modules preserves their checkpoint keys while preventing DDP
+        unused-parameter errors when the vision module is unfrozen.
+        """
+        post_ln = getattr(self.vision_model, "post_layernorm", None)
+        if post_ln is not None:
+            post_ln.requires_grad_(False)
+        head = getattr(self.vision_model, "head", None)
+        if head is not None:
+            head.requires_grad_(False)
+        encoder = getattr(self.vision_model, "encoder", None)
+        layers = getattr(encoder, "layers", None) if encoder is not None else None
+        if layers is not None:
+            num_layers = len(layers)
+            select_layer = int(self.config.mm_vision_select_layer)
+            used_layers = select_layer if select_layer >= 0 else (num_layers + 1 + select_layer)
+            if 0 <= used_layers < num_layers:
+                for layer in layers[used_layers:]:
+                    layer.requires_grad_(False)
 
     @property
     def image_seq_len(self) -> int:

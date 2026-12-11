@@ -38,7 +38,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from veomni.ops.kernels.wide_varlen_attention import wide_varlen_attention, wide_varlen_attention_reference
+
+pytest.importorskip("triton")
+
+from veomni.ops.kernels.wide_varlen_attention import (  # noqa: E402
+    wide_varlen_attention,
+    wide_varlen_attention_reference,
+)
 
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the varlen kernel is Triton/CUDA only")

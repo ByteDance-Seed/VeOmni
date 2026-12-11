@@ -246,6 +246,7 @@ class _Llada2UniOmniHFLayout(OmniHFLayout):
     ) -> None:
         if _IMAGE_TOKENIZER_REL_WEIGHTS not in weight_files.values():
             super().finalize_exported_shards(source_path, save_path, weight_files)
+            self._copy_image_tokenizer_assets(source_path, save_path)
             self._copy_decoder_assets(source_path, save_path)
             return
         files = sorted(f for f in set(weight_files.values()) if f != _IMAGE_TOKENIZER_REL_WEIGHTS)
@@ -264,6 +265,11 @@ class _Llada2UniOmniHFLayout(OmniHFLayout):
         if os.path.isfile(src_index):
             shutil.copyfile(src_index, save_index)
         copy_source_non_weight_files(source_path, save_path)
+        self._copy_image_tokenizer_assets(source_path, save_path)
+        self._copy_decoder_assets(source_path, save_path)
+
+    @staticmethod
+    def _copy_image_tokenizer_assets(source_path: str, save_path: str) -> None:
         src_img_tok = os.path.join(source_path, "image_tokenizer")
         if os.path.isdir(src_img_tok):
             dst_img_tok = os.path.join(save_path, "image_tokenizer")
@@ -272,7 +278,6 @@ class _Llada2UniOmniHFLayout(OmniHFLayout):
             src_sigvq = os.path.join(src_img_tok, "sigvq_embedding.pt")
             if os.path.isfile(src_sigvq):
                 shutil.copyfile(src_sigvq, os.path.join(dst_img_tok, "sigvq_embedding.pt"))
-        self._copy_decoder_assets(source_path, save_path)
 
     @staticmethod
     def _copy_decoder_assets(source_path: str, save_path: str) -> None:

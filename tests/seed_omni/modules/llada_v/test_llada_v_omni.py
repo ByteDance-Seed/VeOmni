@@ -353,6 +353,8 @@ def test_llada_v_preprocessors_meta_init_and_three_module_train_backward(with_im
     loss.backward()
     assert text_enc.embed_tokens.weight.grad is not None and text_enc.lm_head.weight.grad is not None
     assert vision.mm_projector[0].weight.grad is not None
+    unused_trainable = [n for n, p in vision.named_parameters() if p.requires_grad and p.grad is None]
+    assert unused_trainable == [], f"unfrozen vision has unused trainable params under DDP: {unused_trainable}"
     if with_image:
         assert float(vision.mm_projector[0].weight.grad.abs().max()) > 0.0
     else:

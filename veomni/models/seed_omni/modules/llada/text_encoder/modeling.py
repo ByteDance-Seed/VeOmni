@@ -377,7 +377,13 @@ class LladaTextEncoder(TrainingMixin, TextEncoder):
                 )
             selected = labels != IGNORE_INDEX
             if bool(selected.any()):
-                if type(self.lm_head) is nn.Linear and self.lm_head.bias is None:
+                from torch.distributed.tensor import DTensor
+
+                if (
+                    type(self.lm_head) is nn.Linear
+                    and self.lm_head.bias is None
+                    and not isinstance(self.lm_head.weight, DTensor)
+                ):
                     loss = self._weighted_ce_chunk(
                         hidden_states[selected],
                         labels[selected],

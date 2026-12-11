@@ -1613,6 +1613,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         pack_samples: bool = False,
         encoder_cu_seqlens: torch.Tensor | None = None,
         encoder_max_seqlen: int | None = None,
+        truncate_sliding: bool | None = None,
         **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         text_cfg = self._inner_config.text_config
@@ -1640,7 +1641,9 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 raise ValueError("a packed encoder row cannot carry images (`mm_token_type_ids`).")
 
         if past_key_values is None:
-            past_key_values = SealableCache(config=text_cfg, truncate_sliding=not self.training)
+            if truncate_sliding is None:
+                truncate_sliding = not (self.training or pack_samples)
+            past_key_values = SealableCache(config=text_cfg, truncate_sliding=truncate_sliding)
 
         if self.training and any(layer.gradient_checkpointing for layer in self.decoder.layers):
             if not isinstance(past_key_values, SealableCache):
@@ -2041,6 +2044,9 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
 
         encoder_last_hidden_state = None
         if encoder_inputs_embeds is not None:
+            needs_full_history = (
+                self.training or use_pack or (decoder_inputs_embeds is not None and decoder_inputs_embeds.ndim == 4)
+            )
             encoder_outputs = self._run_encoder(
                 encoder_inputs_embeds,
                 attention_mask=attention_mask,
@@ -2050,6 +2056,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 pack_samples=use_pack,
                 encoder_cu_seqlens=encoder_cu_seqlens if use_pack else None,
                 encoder_max_seqlen=encoder_max_seqlen if use_pack else None,
+                truncate_sliding=not needs_full_history,
             )
             past_key_values = encoder_outputs.past_key_values
             encoder_last_hidden_state = encoder_outputs.last_hidden_state

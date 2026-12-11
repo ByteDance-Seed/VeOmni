@@ -72,7 +72,7 @@ data:
 train:
   seed: 42
   num_train_epochs: 1
-  global_batch_size: 2
+  global_batch_size: 8
   micro_batch_size: 1
   dyn_bsz: false
   loss_reduction: token_mean

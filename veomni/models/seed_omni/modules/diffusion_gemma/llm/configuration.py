@@ -95,6 +95,7 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     moe_intermediate_size: int | None = None
 
     def __post_init__(self, **kwargs):
+        self._raw_sliding_window = self.sliding_window
         if self.use_bidirectional_attention == "all":
             self.is_causal = False
             self.sliding_window = (self.sliding_window // 2) + 1
@@ -123,6 +124,13 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
 
     def convert_rope_params_to_dict(self, **kwargs):
         return kwargs
+
+    def to_dict(self) -> dict[str, Any]:
+        output = super().to_dict()
+        raw = output.pop("_raw_sliding_window", None)
+        if self.use_bidirectional_attention == "all" and raw is not None and self.sliding_window == (raw // 2) + 1:
+            output["sliding_window"] = raw
+        return output
 
     @property
     def _attn_implementation(self) -> str | None:
