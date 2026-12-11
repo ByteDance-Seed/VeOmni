@@ -6,7 +6,7 @@ Hard invariants for `OP_REGISTRY`, `OpEntry`, `VeomniOp`, quantization-aware tra
 
 - Every row is uniquely keyed by `(op, variant, implementation, device)`. A **variant** changes the tensor contract or model geometry (`standard`, `offset`, `deepseek_v4`); an **implementation** keeps the contract and changes execution (`eager`, `liger_kernel`, `triton`, `torch_npu`, `qat`, `deepgemm`). Never make `eager` a variant.
 - Each row provides **either** a raw `(forward, backward)` pair (`forward` returns `(output, SavedState)`; positional tensor inputs + keyword non-tensor attributes) **or** an opaque `wrapper` — never both. Compound raw kernels call nested raw `forward`/`backward` via `veomni/ops/compound.py`, not the autograd wrapper.
-- `OpEntry` carries hardware `requirement`, `requires`, `default`, and `description` metadata populated via `register_op`.
+- `OpEntry` carries hardware `requirement`, `requires`, `default`, `description`, and optional `all_gather` (returning an `AllGatherSpec` or `None` based on the handle's resolved `dtype`/kwargs) metadata populated via `register_op`.
 - Import every new family under `veomni/ops/kernels/__init__.py` so registration occurs on `import veomni.ops`.
 
 ## Hardware Guards & Availability

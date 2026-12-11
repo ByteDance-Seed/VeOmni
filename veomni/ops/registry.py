@@ -25,6 +25,7 @@ Hardware ``requirement`` and software ``requires`` decide availability.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from inspect import Parameter, signature
 from typing import Any, Callable
@@ -142,6 +143,23 @@ def _make_autograd_fn(raw_forward: Callable, raw_backward: Callable) -> Callable
     return wrapper
 
 
+@dataclass(frozen=True)
+class AllGatherSpec:
+    """FSDP2 low-precision parameter all-gather capability declared by an ``OpEntry``.
+
+    An op row's ``all_gather(owner, path, attr, op)`` provider returns an
+    ``AllGatherSpec`` when the handle's resolved ``dtype`` supports quantized
+    FSDP2 parameter all-gather, or ``None`` to keep ordinary mixed-precision
+    all-gather.
+    """
+
+    dtype: str
+    collect_targets: Callable[[], Sequence[tuple[str, Any]]]
+    build_hook: Callable[[Any, str], Any]
+    key: Any = None
+    reject_unselected_aliases: bool = True
+
+
 @dataclass
 class OpEntry:
     """One registered row.
@@ -151,7 +169,9 @@ class OpEntry:
     semantics for discovery. Hardware ``requirement`` and software
     ``requires`` are optional and independently participate in resolution.
     ``default`` marks device-specific rows that act as the host default for
-    ``(op, variant)`` in registration order.
+    ``(op, variant)`` in registration order. Optional ``all_gather`` declares
+    how FSDP2 can gather this op's parameters directly in low precision based
+    on the handle's resolved ``dtype`` and kwargs.
     """
 
     op: str
@@ -164,6 +184,7 @@ class OpEntry:
     requirement: KernelRequirement | None = None
     requires: tuple[str, ...] = ()
     default: bool = False
+    all_gather: Callable[[Any, str, str, VeomniOp], AllGatherSpec | None] | None = None
 
     def __post_init__(self) -> None:
         """Validate the raw/wrapper pairing and generate the wrapper if needed."""
@@ -177,6 +198,8 @@ class OpEntry:
             raise ValueError("requires must not contain duplicate package names")
         if not isinstance(self.default, bool):
             raise TypeError("default must be a bool")
+        if self.all_gather is not None and not callable(self.all_gather):
+            raise TypeError("all_gather must be callable or None")
         if self.default and self.requirement is None:
             raise ValueError(
                 "default=True requires a device-specific requirement; eager is already the fallback default"
@@ -364,6 +387,7 @@ def register_op(
     requirement: KernelRequirement | None = None,
     requires: tuple[str, ...] = (),
     default: bool = False,
+    all_gather: Callable[[Any, str, str, VeomniOp], AllGatherSpec | None] | None = None,
 ) -> None:
     """Register one row on ``OP_REGISTRY``.
 
@@ -374,7 +398,8 @@ def register_op(
     ``requires`` lists import package names checked without importing them.
     ``default=True`` marks a device-specific row as a host default candidate
     in registration order. ``resolve_op`` resolves ``impl=None`` through
-    ``default_impl(op, variant)``.
+    ``default_impl(op, variant)``. ``all_gather`` optionally declares an
+    FSDP2 low-precision parameter all-gather provider for this row.
     """
     OP_REGISTRY.register(
         OpEntry(
@@ -388,6 +413,7 @@ def register_op(
             requirement=requirement,
             requires=requires,
             default=default,
+            all_gather=all_gather,
         )
     )
 
