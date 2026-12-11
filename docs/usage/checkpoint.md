@@ -33,6 +33,20 @@ checkpoints/global_step_{N}/
 
 Only the split layout above is supported for training resume; pre-split checkpoints from VeOmni 0.1.x / 0.2.x can still be converted offline to HuggingFace format with `scripts/merge_dcp_to_hf.py`.
 
+### Optional source cache advice during DCP load
+
+For memory-constrained hosts, `train.checkpoint.dcp_evict_source_cache=true`
+asks the OS to discard the checkpoint byte ranges this rank has finished
+reading. It is disabled by default and requires POSIX `posix_fadvise` support.
+Advice is per host and does not guarantee eviction; shared shards may be read
+by other ranks at the same time, causing additional I/O or longer loading.
+Symbolic-link shards remain readable, but their cache advice is skipped with
+a warning. Advice follows each completed DCP read plan rather than each tensor;
+partial pages may remain cached and the read's peak usage may not decrease.
+For Python calls, pass `evict_source_cache=True` to `DistributedCheckpointer.load`.
+Benchmark the actual filesystem and topology before enabling this option.
+This flag does not change checkpoint contents or optimizer precision.
+
 ## Converting DCP to HuggingFace Format
 
 Use `scripts/merge_dcp_to_hf.py` to convert a `global_step_{N}` (or direct DCP) directory shard-by-shard to HuggingFace safetensors (floating tensors cast to `save_dtype`; integer/boolean buffers preserve their native dtype):
