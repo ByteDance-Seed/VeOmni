@@ -66,28 +66,19 @@ chat templates, raw data transforms, or request preprocessing.
      sums `(labels != IGNORE_INDEX).sum()` for text, `_OMNI_TOKEN_LEN` for
      `role == "assistant"` media, and `0` for `role == "user"` media.
 
-## Item Routing, Carrier vs `batch`/`ctx`, & Zero-Sync Metadata
+## Item Routing, Handoff, & Zero-Sync Metadata
 
-- **Carrier vs `batch` / `ctx` ownership**:
-  - Keep **per-item modality payloads and immutable CPU item metadata** on
-    `ConversationItem` (`value`, `_OMNI_TOKEN_LEN`, `labels`, per-item CPU
-    geometry/raw IDs).
-  - Pass **cross-module auxiliary activations and handoff state** via explicit
-    `batch` keys returned from `post_forward` and consumed as explicit kwargs in
-    `pre_forward`, assigning a distinct key per consumer on fan-out edges so
-    each consumer safely clears its own key to `None` in `post_forward`. Pass
-    **FSM step state** via explicit `ctx` keys returned from and accepted by
-    `generate*` endpoints. Do **not** create a `carrier.py` side-channel or
-    stash batch/step-level state onto `conversation_list[0][0].meta`.
-- **Zero-sync host metadata**:
-  - Retain Python shape/length lists alongside device tensors whenever metadata,
-    packing, or padding calculations need them — never bounce device tensors
-    back to Python via `.tolist()` or `.item()`.
-  - Keep per-item geometric metadata on CPU so downstream position-encoding
-    builders read host values without D2H syncs.
-  - Compute sequence lengths and supervised target counts on CPU **before**
-    `.to(device, non_blocking=True)` and pass host counts into loss helpers so
-    branch selection never synchronizes the accelerator.
+- **Carrier vs `batch` / `ctx` ownership**: keep per-item modality payloads and
+  immutable CPU item metadata on `ConversationItem`; pass cross-module auxiliary
+  activations via explicit `batch` keys (using distinct keys per consumer on
+  fan-out so each consumer can clear its own key to `None`) and FSM step state
+  via `ctx` keys — never a `carrier.py` side-channel or
+  `conversation_list[0][0].meta`.
+- **Zero-sync host metadata**: compute sequence lengths, per-item geometric
+  metadata, and supervised target counts on CPU **before**
+  `.to(device, non_blocking=True)`, and keep host copies alongside device
+  tensors so packing, RoPE, and loss branching never read device tensors back
+  via `.tolist()` or `.item()`.
 - Filter by `iter_desired_items(..., types=, roles=, meta=)` using the same
   filter in CPU preprocessors and GPU hooks (`meta[_IMG_TAG_KEY]` = `"und"` /
   `"gen"` / `"edit"`). Use family-specific `meta` keys when splitting an item

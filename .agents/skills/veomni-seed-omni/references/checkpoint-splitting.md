@@ -142,53 +142,29 @@ Validate layouts with a round trip: load the upstream root, export via
 
 5. **Dimension-padded sharded weights.**
    - When a module zero-pads a weight dimension at load time for parallel
-     divisibility across ranks:
-     - Implement the converter's padding and row-crop hooks
-       (`is_dim0_zero_pad()`, `checkpoint_row_counts()`,
-       `crop_hf_export_tensor()`) so streaming load and DCP training checkpoints
-       (`veomni/checkpoint/row_crop.py` `RowCropSavePlanner`) stay consistent.
-       Note that during direct-HF loading, `HFSourceKeyConverter` currently
-       wraps the module's inner converter without forwarding
-       `checkpoint_row_counts()`, so verify DCP row-cropping on the actual
-       loading path (forwarding `checkpoint_row_counts()` if direct-HF DCP
-       row-cropped saves are needed).
-     - For source-layout HF export (`save_hf_source_checkpoint`), note that the
-       exporter calls `dcp.save` with the default planner, which derives chunk
-       offsets and sizes from each `DTensor`'s global shape and placements
-       rather than from locally narrowed shard tensors. Do **not** locally
-       narrow a padded `Shard(0)` `DTensor` in `export_state` — its shard sizes
-       will disagree with the planner's offsets when `logical_rows` is not
-       evenly divisible across ranks. Either emit tensors whose global
-       shape/placements match the logical layout `dcp.save` derives, or raise
-       in `export_state` when a **trained** table cannot be exported safely.
-       When **every** tensor of the module remains unmodified relative to the
-       source checkpoint (frozen throughout training from source), omit that
-       module from the `modules` mapping passed to `save_hf_source_checkpoint`
-       so the exporter carries its source tensors verbatim instead of invoking
-       `export_state`; if a mixed module also holds trained weights, keep the
-       module in `modules` and omit the frozen padded table from the dict
-       `export_state` returns on every rank **only** when that table still
-       matches the source checkpoint (otherwise export it safely or refuse
-       export so prior training updates are not overwritten by source weights).
-     - In `validate_module_state`, check logical-vs-padded dim bounds plus
-       trailing shape equality.
-     - In round-trip tests, choose uneven logical dimensions where
-       `padded_rows > logical_rows` so padding and cropping actually execute
-       (via `save_hf_source_checkpoint` where source-layout export is
-       supported, or via the supported DCP/row-crop save path where trained
-       source-layout export is intentionally refused), construct unpadded source
-       fixtures **independently** of the export helper under test (never
-       tautologically), and verify the saved row values and order (not just
-       tensor shape).
+     divisibility, check both checkpoint paths before writing hooks:
+     - **DCP training checkpoints** use `veomni/checkpoint/row_crop.py`
+       (`checkpoint_row_counts()` / `RowCropSavePlanner`); verify that any
+       direct-HF wrapper (`HFSourceKeyConverter` in `utils/hf_layout.py`)
+       surfaces row counts if that path is used.
+     - **Source-layout HF export** (`save_hf_source_checkpoint` in
+       `utils/hf_layout.py`) uses `dcp.save`'s default planner (offsets derived
+       from global `DTensor` shape/placements), so do **not** locally narrow a
+       padded `Shard(0)` `DTensor` in `export_state`. Emit a layout matching
+       logical global shapes, refuse unsafe export of trained padded weights,
+       and only omit tensors (or fully frozen modules) that remain unmodified
+       relative to the source checkpoint.
+     - Validate logical-vs-padded bounds in `validate_module_state`, and test
+       with independent fixtures where `padded_rows > logical_rows` (checking
+       saved values and row order).
 
 6. **Safetensors vs `.bin` & upstream config aliases.**
    - `safe_open` cannot read PyTorch pickle `.bin` files. Either load `.bin`
      through `torch.load` or detect it up front with an actionable error naming
      conversion or `safe_serialization=True`. Note in docs that
      `save_hf_weights` export requires safetensors source weights.
-   - If upstream checkpoints ship alias `model_type` names or custom
-     remote-code tokenizer/processor schemas, normalize config fields in
-     `hf_layout.py` and register all supported `model_type` keys cleanly.
+   - Normalize upstream alias `model_type` names or custom remote-code
+     tokenizer/processor schemas in `hf_layout.py`.
 
 ## Validation
 

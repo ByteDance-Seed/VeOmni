@@ -39,15 +39,9 @@ Check:
 - `modeling.py` holds one class: weights, `forward` / `generate`, and the
   training hooks (a local `TrainingMixin` listed as a base).
 - `InferenceMixin` and the hook mixins precede `PretrainedOmniModule` in bases.
-- Do **not** create a family-level `carrier.py` or stash batch/step-level state
-  onto `conversation_list[0][0].meta`: pass cross-module auxiliary activations
-  via explicit `batch` keys (`post_forward` → `pre_forward`, using distinct keys
-  per consumer on fan-out so each consumer clears its own key to `None`) and
-  FSM step state via explicit `ctx` kwargs/return dicts.
-- Every compute module's `generate()` (and custom FSM endpoints) delegates
-  through `self.forward(...)` (or `self.encode()`/`self.decode()` on
-  `TextEncoder`) — never bypasses `self.forward(...)` to call inner submodules
-  directly.
+- Follow the two-channel handoff and single-compute-path rules in
+  `module-contract.md` (explicit `batch` / `ctx` keys instead of `carrier.py`;
+  compute-performing inference endpoints delegate through `self.forward(...)`).
 - Declare attention capability flags (`_supports_sdpa`, `_supports_flash_attn`)
   on attention-owning wrappers so unset `attn_implementation` does not silently
   degrade to `eager` and explicit `"sdpa"` does not raise.
@@ -145,26 +139,12 @@ Run a short training + DCP resume smoke test, then verify:
 Bring up one scenario end to end before adding others.
 
 Check:
-- Every compute module's implemented **compute-performing** generation/FSM
-  endpoints delegate through `self.forward(...)` (or `self.encode()`/`self.decode()`
-  on `TextEncoder`), verified with a spy test on each compute-performing
-  endpoint plus wrapped dispatch via `call_graph_endpoint` / `wrapped.__call__`
-  (state-only FSM endpoints that do not run model compute still verify wrapped
-  dispatch); cross-module floating-point activations move to
-  `(self.device, self.dtype)`, while integer and boolean tensors move to
-  `self.device` only.
+- Follow `module-contract.md` for inference endpoint delegation, wrapped
+  dispatch, dtype-safe device transfers, and text/FSM `max_new_tokens` budgets.
 - Generation prompts align token-for-token with training prefixes (including any
   forced modality-start tokens).
-- Every **text-emitting** endpoint honors `generation_kwargs["max_new_tokens"]`
-  and checks stop tokens and remaining budget per emitted token. The FSM also
-  counts every graph pass across all states against `max_new_tokens`
-  (`modeling_omni.py`), except that a silent pass 1 (emitting no artifact, e.g.
-  prompt prefill) increases the pass limit by 1; states running after text
-  completes consume the same budget, and a non-text decoder's modality-specific
-  budget does not exempt it from that pass cap.
-- Signal-only wait states may omit `default`; whenever an FSM state declares a
-  `default` transition, it must be last (`generation_graph.py`). Test real
-  `GenerationGraph` execution directly against the shipped `infer/graph_infer*.yaml` files.
+- Test real `GenerationGraph` execution directly against the shipped
+  `infer/graph_infer*.yaml` files (`graph-runtime.md`).
 - Generation paths that do not shard prompts refuse `sp_size > 1` explicitly.
 - Codecs whose decode bypasses FSDP2 unshard hooks (e.g. direct codebook lookup)
   either register unsharding or explicitly reject FSDP2 inference.

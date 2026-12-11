@@ -111,29 +111,19 @@ backbone:
   - Gate whether output must be a local window on
     `ps.sp_size > 1 and ps.skip_sp_gather_between_modules`, not on whether
     inputs arrived sliced.
-  - When a module hands off auxiliary activations to a downstream module under
-    SP, pass the padded SP window alongside host-side sequence lengths without
-    reading device metadata back to host; if the downstream consumer needs
-    neighboring positions across rank boundaries (e.g. shifted states), perform
-    a halo exchange, gather, or shift before sharding (or explicitly refuse SP)
-    rather than relying on local padding alone.
-- **Keep every collective owner participating on empty shards**: any module
-  running distributed collectives over sharded weights must execute them
-  symmetrically on every rank even when a rank's local token slice is empty.
-- **Mixed-precision `model.float()` vs frozen storage dtypes**:
-  `OmniModuleRuntime` invokes `freeze_model()` before
-  `_build_parallelized_model()`, where `mixed_precision.enable=True` casts the
-  module via `model.float()`. Under per-module wrapping (`fsdp_scope='module'`),
-  modules supporting a custom frozen parameter storage dtype can enforce it via
-  `build_parallelize_model(weights_path=..., args=...)` and
-  `torch.utils.swap_tensors` for `DTensor` shards (never `param.data = ...`).
-  Note that during training, `fsdp_mode='fsdp2'` still calls `fully_shard` on
-  frozen online modules (frozen modules stay unwrapped only on the DDP path,
-  via custom parallelization, or in inference `eager` mode). Under composed
-  wrapping (`fsdp_scope='model'`), `OmniModuleRuntime` skips the child module's
-  `build_parallelize_model`, wraps all online children (including frozen ones),
-  and rejects eager children — so restore the frozen dtype post-wrap or use
-  per-module wrapping (`fsdp_scope='module'`).
+  - When passing auxiliary activations across modules under SP, keep host-side
+    sequence lengths alongside the SP window; if the consumer needs neighboring
+    positions across rank boundaries, exchange halos, gather, or shift before
+    sharding (or refuse SP) rather than relying on local padding alone.
+- **Collective symmetry on empty shards**: any module running distributed
+  collectives over sharded weights must participate symmetrically on every rank
+  even when a local slice is empty.
+- **Frozen storage dtypes & `fsdp_scope`**: `OmniModuleRuntime` runs
+  `freeze_model()` before parallelization (`mixed_precision` calls
+  `model.float()`), and `fsdp_scope='model'` skips child
+  `build_parallelize_model` (`omni_module_runtime.py`, `omni_model_runtime.py`,
+  `torch_parallelize.py`). Verify wrap/dtype behavior on the target `fsdp_scope`
+  and `fsdp_mode`, using `torch.utils.swap_tensors` on `DTensor` shards.
 - **Batch-wide auxiliary losses under SP**: non-linear batch-level terms (e.g.
   products of batch means) do not average across ranks — gather logits across
   `sp_group`, strip padding, then compute the loss.

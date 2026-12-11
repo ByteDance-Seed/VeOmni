@@ -40,27 +40,24 @@ Flat edge list at the top level:
 - Endpoints are `module[.method]` strings (bare module names use the default method).
 - Active nodes are derived from edge endpoints; every sink needs `to: end`.
 - Topological sort determines execution order; `conversation_list` carries
-  per-item payloads while auxiliary inter-module tensors flow as explicit
-  `batch` dict keys (`post_forward` → `batch.update(outputs)` → `pre_forward`),
-  cleared to `None` once consumed.
+  per-item payloads while auxiliary cross-module state flows via explicit
+  `batch` dict keys (`post_forward` → `pre_forward`, cleared to `None` after
+  consumption; use distinct keys per consumer on fan-out).
 
 ## Generation Graph
 
 FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- Transitions match `module_signal` strings emitted by modules. Signal-only
-  wait states may omit a `default` transition; whenever a state includes a
-  `{ condition: { type: default }, next_state: ... }` transition, it **must be
-  last** in `transitions` (`generation_graph.py`).
+- Transitions match `module_signal` strings (`generation_graph.py`): `default`
+  is optional for signal-only wait states, and must be last when present.
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same
-  endpoint as a separate state (or use distinct endpoint methods on the module).
+  endpoint as a separate state (or distinct endpoint method).
 - **Body order is execution order**: list producer/prep nodes before the
-  backbone or consumer that reads their outputs. Assert state node order in
-  tests over `iter_nodes`, and pass FSM step state through explicit `ctx` keys
-  returned by and accepted as kwargs on each endpoint (`ctx.update(out)`).
+  consumer that reads their outputs; pass FSM step state through explicit `ctx`
+  kwargs/return keys (`ctx.update(out)`), and assert node order in tests.
 - Do not ship FSM scenarios that no available checkpoint or workflow can execute.
 
 One file declares one scenario; `model.model_config.infer_graph` maps scenario
