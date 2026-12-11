@@ -38,11 +38,19 @@ def checkpoint_scheduler_binding(optimizer):
     return None if reference is None else reference()
 
 
+def _is_json_recipe_value(value):
+    if type(value) is dict:
+        return all(type(key) is str and _is_json_recipe_value(item) for key, item in value.items())
+    if type(value) is list:
+        return all(_is_json_recipe_value(item) for item in value)
+    return value is None or type(value) in (bool, int, float, str)
+
+
 def register_checkpoint_scheduler(scheduler, *, name: str, version: int, parameters: dict):
     """Bind a trusted, reproducible LambdaLR recipe to its optimizer.
 
     The caller must keep the recipe consistent with the scheduler callable.
-    Parameters must be JSON-serializable and describe every value affecting the
+    Parameters must contain only JSON-native values and describe every value affecting the
     schedule; registration does not inspect or sandbox trusted Python code.
     """
     if (
@@ -57,8 +65,10 @@ def register_checkpoint_scheduler(scheduler, *, name: str, version: int, paramet
         raise TypeError("Scheduler recipe parameters must be a dictionary")
     recipe = {"name": name, "version": version, "parameters": parameters}
     try:
+        if not _is_json_recipe_value(parameters):
+            raise TypeError("Scheduler recipe is not JSON-native")
         encoded = json.dumps(recipe, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError("Scheduler recipe must contain finite JSON values") from exc
     _CHECKPOINT_SCHEDULER_RECIPES[scheduler] = encoded
     _CHECKPOINT_SCHEDULER_BINDINGS[scheduler.optimizer] = weakref.ref(scheduler)
