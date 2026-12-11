@@ -36,6 +36,11 @@ def _sp_bf16_padding_worker(rank, endpoint):
 
     import torch.distributed as dist
 
+    from veomni.utils import dist_utils
+
+    # These workers intentionally use Gloo even when an Ascend backend is installed.
+    dist_utils.get_device_type = lambda: "cpu"
+
     dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=30))
     original = loss_utils.get_parallel_state
     try:
@@ -75,6 +80,11 @@ def _asymmetric_distributed_padding_worker(rank, endpoint):
     from datetime import timedelta
 
     import torch.distributed as dist
+
+    from veomni.utils import dist_utils
+
+    # These workers intentionally use Gloo even when an Ascend backend is installed.
+    dist_utils.get_device_type = lambda: "cpu"
 
     dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
@@ -139,9 +149,11 @@ def _asymmetric_distributed_padding_worker(rank, endpoint):
         batch = {"labels": torch.tensor([1])}
         if rank == 0:
             batch["image_labels"] = torch.tensor([1, 2])
-        assert loss_utils.reject_distributed_padding([batch])
-        counts = loss_utils.synchronize_auxiliary_loss_tokens(loss_utils.count_loss_token([batch]))
-        totals = loss_utils.reduce_global_loss_token(counts)
+        trainer.model = SimpleNamespace()
+        trainer._reset_async_activation_offload_if_enabled = lambda _model: None
+        batches, has_auxiliary_targets = trainer._fetch_sft_micro_batches(iter([[batch]]))
+        assert trainer._sft_step_preflight(batches, trainer, has_auxiliary_targets=has_auxiliary_targets) == 1
+        totals = trainer.global_micro_batches_token_len
         assert totals["foundation_tokens"] == 2 and totals["image_tokens"] == 2
     finally:
         dist.destroy_process_group()
@@ -768,6 +780,16 @@ def _dpo_weight_guard_worker(rank, endpoint):
                 trainer.train_step(iter([[batch]]))
             assert trainer.state.global_step == 3
             assert not callback_calls
+
+        def fail_callback(**_kwargs):
+            if rank == 1:
+                raise ValueError("rank-local callback failure")
+
+        trainer.base.on_step_begin = fail_callback
+        with pytest.raises(RuntimeError, match="DPO preforward validation failed"):
+            trainer.train_step(iter([[{"labels": torch.tensor([1, 2])}]]))
+        assert trainer.state.global_step == 3
+
         with pytest.raises(RuntimeError, match="end of data at different times"):
             loss_utils.fetch_training_micro_batches(iter([] if rank == 0 else [[{"labels": torch.tensor([1])}]]))
         with pytest.raises(StopIteration):
