@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated, torch_chunk_gated_delta_rule
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNormGated
 
 from tests.ops.tol import (
@@ -46,6 +46,7 @@ from tests.ops.tol import (
     GDN_NPU_RTOL,
 )
 from tests.ops.utils import is_nvidia_cuda_available, make_grad_leaves
+from tests.tools.gdn_reference import torch_gdn_reference
 from veomni.ops import resolve_op
 from veomni.ops.registry import OpEntry
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
@@ -424,6 +425,17 @@ def test_causal_conv1d_npu_short_segment_packed_matches_unpacked():
 
 
 def test_chunk_gated_delta_rule_eager_matches_hf():
+    """VeOmni's eager kernel against HF's *pure-torch* reference.
+
+    The decorated `torch_chunk_gated_delta_rule` is whatever the environment
+    resolved: with `fla` installed, transformers 5.22+ binds FLA's Triton kernel
+    there, and FLA's own rounding (~1e-3 at float32) is two to three orders of
+    magnitude above `EAGER_ATOL`. Compare against the `__wrapped__` pure-torch
+    implementation instead, which is the math VeOmni reimplements and runs on
+    CPU without Triton.
+    """
+    reference = torch_gdn_reference()
+
     torch.manual_seed(2)
     batch, seq, heads, dim = 1, 32, 2, 16
     q = torch.randn(batch, seq, heads, dim, dtype=torch.float32)
@@ -433,7 +445,7 @@ def test_chunk_gated_delta_rule_eager_matches_hf():
     beta = torch.rand(batch, seq, heads, dtype=torch.float32)
 
     q_h, k_h, v_h, g_h, b_h = make_grad_leaves(q, k, v, g, beta)
-    out_h, _ = torch_chunk_gated_delta_rule(
+    out_h, _ = reference(
         q_h,
         k_h,
         v_h,
@@ -564,6 +576,8 @@ def test_chunk_gated_delta_rule_npu_l2norm_preserves_grad_chain(
     torch.manual_seed(6)
     shape = (1, 4, 2, 8)
     query = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        query[0, 0, 0] = query.new_tensor([1, 1, 1, 1, 0, 0, 0, 0])
     key = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
     value = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
     g = torch.randn(shape[:3], dtype=torch.float32, requires_grad=True)
@@ -586,13 +600,21 @@ def test_chunk_gated_delta_rule_npu_l2norm_preserves_grad_chain(
         scale=explicit_scale,
     )
     grad_output = torch.randn_like(output)
+    # Near cancellation in the backward projection exposes BF16 rounding.
+    grad_output[0, 0, 0] = grad_output.new_tensor([1, 1, 1, 1 + 2**-7, 0, 0, 0, 0])
     output.backward(grad_output)
+
+    def reference_norm(tensor):
+        tensor_fp32 = tensor.float()
+        inv_norm = torch.rsqrt(tensor_fp32.square().sum(dim=-1, keepdim=True) + 1e-6)
+        return (tensor_fp32 * inv_norm).to(tensor.dtype)
 
     query_ref = query.detach().requires_grad_(True)
     key_ref = key.detach().requires_grad_(True)
-    query_norm = query_ref * torch.rsqrt((query_ref * query_ref).sum(dim=-1, keepdim=True) + 1e-6)
-    key_norm = key_ref * torch.rsqrt((key_ref * key_ref).sum(dim=-1, keepdim=True) + 1e-6)
-    (query_norm + 2 * key_norm).backward(grad_output)
+    output_ref = reference_norm(query_ref) + 2 * reference_norm(key_ref)
+    torch.testing.assert_close(output, output_ref, atol=0, rtol=0)
+    output_ref.backward(grad_output)
+    torch.testing.assert_close(query.grad[0, 0, 0], query_ref.grad[0, 0, 0], atol=0, rtol=0)
 
     assert torch.allclose(query.grad, query_ref.grad, atol=2e-2, rtol=2e-2)
     assert torch.allclose(key.grad, key_ref.grad, atol=2e-2, rtol=2e-2)
@@ -948,12 +970,13 @@ def _require_fla_npu() -> None:
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize(("key_heads", "value_heads"), [(2, 4), (2, 6)])
+@pytest.mark.parametrize(("key_heads", "value_heads"), [(2, 4), (2, 6), (2, 10)])
 def test_fla_npu_grouped_value_heads_match_expanded_reference(packed: bool, key_heads: int, value_heads: int) -> None:
     """Grouped q/k heads must match the explicit-expansion reference kernel.
 
     ``(2, 4)`` is the ratio-2 layout Qwen3.5 and Qwen4-Exp use by default;
     ``(2, 6)`` keeps a non-power-of-two ratio inside the documented domain.
+    ``(2, 10)`` verifies the explicitly expanded fallback above that domain.
     """
     _require_fla_npu()
     grouped_op = resolve_op("chunk_gated_delta_rule", "standard", "fla_npu").wrapper
@@ -983,9 +1006,11 @@ def test_fla_npu_grouped_value_heads_match_expanded_reference(packed: bool, key_
     query_g, key_g, value_g, g_g, beta_g = make_grad_leaves(*base)
     query_r, key_r, value_r, g_r, beta_r = make_grad_leaves(*base)
 
+    actual_query = query_g.repeat_interleave(ratio, dim=2) if ratio > 4 else query_g
+    actual_key = key_g.repeat_interleave(ratio, dim=2) if ratio > 4 else key_g
     grouped_out, _ = grouped_op(
-        query_g,
-        key_g,
+        actual_query,
+        actual_key,
         value_g,
         g_g,
         beta_g,

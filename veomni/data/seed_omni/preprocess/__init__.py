@@ -8,6 +8,7 @@ every in-tree source.
 from __future__ import annotations
 
 from . import (  # noqa: F401
+    audio_choice,
     cosmos3_droid,
     cosmos3_libero_lerobot_v3,
     imagenet1k,
@@ -16,6 +17,12 @@ from . import (  # noqa: F401
     sharegpt4v,
     tulu_3_sft_mixture,
     voice_assistant,
+)
+from .audio_choice import (
+    cota_choice_chat_preprocess,
+    cota_choice_preprocess,
+    esc50_choice_chat_preprocess,
+    esc50_choice_preprocess,
 )
 from .cosmos3_droid import cosmos3_droid_preprocess
 from .cosmos3_libero_lerobot_v3 import cosmos3_libero_lerobot_v3_preprocess
@@ -39,6 +46,10 @@ __all__ = [
     "cosmos3_droid_preprocess",
     "cosmos3_libero_lerobot_v3_preprocess",
     "cosmos3_t2v_preprocess",
+    "cota_choice_chat_preprocess",
+    "cota_choice_preprocess",
+    "esc50_choice_chat_preprocess",
+    "esc50_choice_preprocess",
     "imagenet1k_preprocess",
     "llava_video_preprocess",
     "seed_edit_p23_multi_turn_preprocess",

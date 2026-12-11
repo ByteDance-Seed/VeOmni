@@ -41,6 +41,7 @@ from ....torchao import (
     MXFP8_BLOCK_SIZE,
     _mxfp8_model_projection,
     default_emulated,
+    torchao_all_gather_spec,
     torchao_fake_quant,
     torchao_fp8_linear,
     validate_float8_recipe,
@@ -139,7 +140,17 @@ def wrapper(
     return F.linear(hidden_q, quantize(down_w, block_size), _eager.optional_bias(down_b))
 
 
+def _gated_mlp_child_names(_path: str, _attr: str) -> tuple[str, ...]:
+    return ("gate_proj", "up_proj", "down_proj")
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 low-precision parameter all-gather for ``gated_mlp/standard/torchao``."""
+    return torchao_all_gather_spec(owner, path, attr, op, get_child_names=_gated_mlp_child_names)
+
+
 __all__ = [
     "SUPPORTED_DTYPES",
+    "all_gather_spec",
     "wrapper",
 ]

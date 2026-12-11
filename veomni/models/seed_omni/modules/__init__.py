@@ -22,7 +22,7 @@ graph hooks (:class:`BaseMixin`, :class:`TrainingModuleMixin`,
 :class:`InferenceModuleMixin`) a training graph dispatches to.
 :func:`veomni.models.loader.get_model_class` builds that class, so the same
 object serves bare ``OmniModel.from_pretrained`` and the
-:class:`ModuleRuntime` graph path.
+:class:`OmniModuleRuntime` graph path.
 
 Factory functions registered on ``OMNI_*_REGISTRY`` lazy-import the
 concrete config / model / processor classes on first call — importing this

@@ -537,7 +537,13 @@ class async_save_on_cpu(saved_tensors_hooks):
         custom_check_fn=None,
         prefetch=True,
     ) -> None:
+        from ..ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
+        from .fsdp2.low_precision_weight import MXFP8GatheredWeight
+
         def _pack_to_cpu(tensor):
+            # FSDP owns the gathered payload buffers across reshard and unshard.
+            if isinstance(tensor, (FP8ExpertWeight, MXFP8GatheredWeight)):
+                return tensor
             matched_hidden = (
                 custom_check_fn is not None and isinstance(tensor, torch.Tensor) and custom_check_fn(tensor)
             )
@@ -663,6 +669,15 @@ def async_offload_modules(modules, *, host_buffer_pool: PinnedBufferPool, prefet
     ``async_save_on_cpu.pack``, allowing hidden_states to be offloaded to CPU.
     Intermediate activations are then handled by ``_checkpoint_hook`` (GC
     recomputation), requiring zero persistent GPU memory.
+
+    Note that transformers 5.23.0 moved ``GradientCheckpointingLayer``'s
+    checkpoint from ``__call__`` into an ``__init_subclass__`` wrapper around
+    ``forward``. Patching ``__call__`` still lands outside that boundary, so the
+    ordering above still holds and hidden_states still travel through
+    ``async_save_on_cpu.pack``. The observable difference is that hooks
+    registered on the checkpointed module itself no longer fire on the backward
+    replay (hooks now sit outside the checkpoint by design); hooks on modules
+    *inside* it still see every recomputation.
 
     **Key uniqueness across multiple forward passes**: VLM models may invoke
     the same visual-block sequence twice per training step (image forward +

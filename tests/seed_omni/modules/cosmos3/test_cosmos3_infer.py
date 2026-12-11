@@ -22,7 +22,6 @@ from veomni.data.seed_omni.utils.action_meta import (
 )
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
-from veomni.models.seed_omni.accelerated.utils.executor import execute_generation_node
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.graphs.base import NodeDef
 from veomni.models.seed_omni.modeling_omni import OmniModel
@@ -41,6 +40,7 @@ from veomni.models.seed_omni.modules.cosmos3.text_encoder.modeling import Cosmos
 from veomni.models.seed_omni.modules.cosmos3.vae.configuration import Cosmos3VaeConfig
 from veomni.models.seed_omni.modules.cosmos3.vae.modeling import Cosmos3Vae
 from veomni.models.seed_omni.utils.conversation import ConversationItem
+from veomni.models.seed_omni.utils.executor import execute_generation_node
 
 from .test_cosmos3 import _accelerator_device, _modules
 

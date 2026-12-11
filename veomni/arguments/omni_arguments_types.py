@@ -19,9 +19,9 @@ A single ``base.yaml`` drives both
 :class:`~veomni.trainer.omni.omni_inferencer.OmniInferencer`.
 
 The model blocks extend :mod:`veomni.arguments.arguments_types`. Both
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_config.OmniModuleRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModuleRuntimeArguments`
 and
-:class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_config.OmniModelRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModelRuntimeArguments`
 subclass ``ModelArguments``. The model fields, the ``accelerator`` /
 ``optimizer`` pair, HDFS localization and the cached ``fqn_to_index_mapping``
 are declared once and shared with ``ModelArguments``. Only ``data`` /
@@ -38,11 +38,11 @@ Omni-specific layout:
   :class:`OmniModuleRuntimeArguments`: same flat fields).
 * ``data`` / ``train`` / ``infer`` remain launcher-wide.
 
-The runtime *classes* live next to :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-/ :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`.
-Resolution helpers (``build_omni_model_runtime_args``, ``build_omni_module_runtime_args``, …)
-stay in this module so :class:`OmniArguments` can call them without an
-arguments ↔ accelerated import cycle.
+The runtime argument dataclasses live in :mod:`veomni.arguments.omni_model_arguments`
+alongside :mod:`veomni.arguments.arguments_types`, while the runtime handles
+(:class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime` and
+:class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime`) live
+in :mod:`veomni.models.seed_omni`, mirroring :mod:`veomni.models.model_runtime`.
 """
 
 import math
@@ -55,11 +55,6 @@ from typing import Any, Literal, Optional, Union, get_args
 
 import yaml
 
-from ..models.seed_omni.accelerated.omni_model.omni_model_config import OmniModelRuntimeArguments
-from ..models.seed_omni.accelerated.omni_module.omni_module_config import (
-    OmniModuleRuntimeArguments,
-    hf_module_model_config,
-)
 from ..utils import logging
 from ..utils.fs import is_non_local
 from .arguments_types import (
@@ -70,6 +65,11 @@ from .arguments_types import (
     ModelArguments,
     ProfileConfig,
     WandbConfig,
+)
+from .omni_model_arguments import (
+    OmniModelRuntimeArguments,
+    OmniModuleRuntimeArguments,
+    hf_module_model_config,
 )
 from .parser import _deep_update, _instantiate_recursive
 
@@ -921,12 +921,9 @@ def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArg
 def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, OmniModuleRuntimeArguments]) -> None:
     """Reject settings that a top-level ``fsdp_scope='model'`` wrap cannot honour.
 
-    Three of them: ``torch_compile`` (a module cannot wrap itself inside the
-    parent that owns the wrap, and the parent cannot compile blocks that are its
-    children), an ``eager`` module (nothing would build it sharded), and
-    ``extra_parallel_only`` (it removes the wrap the composed parent owns, so the
-    per-module plan would be left applying to a parent that is also sharded for
-    storage).
+    The parent owns compilation, FSDP wrapping and low-precision AllGather transport.
+    Children cannot compile inside that wrap, bypass it with eager or ExtraParallel-only
+    execution, or override its low-precision AllGather transport policy.
     """
     fsdp_config = accelerator.fsdp_config
     if fsdp_config.fsdp_scope != "model":
@@ -945,6 +942,16 @@ def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, O
         )
     if fsdp_config.fsdp_mode == "eager":
         return
+    conflicting = [
+        name
+        for name, module in modules.items()
+        if module.accelerator.fsdp_config.low_precision_all_gather != fsdp_config.low_precision_all_gather
+    ]
+    if conflicting:
+        raise ValueError(
+            f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
+            f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
+        )
     if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so top-level "
