@@ -20,12 +20,11 @@ model:
   model_path: LLaDA2.0-Uni
   model_config:
     modules: configs/seed_omni/Llada2_uni/llada2_uni_16b/train/modules_train.yaml
-    train_graph: configs/seed_omni/Llada2_uni/llada2_uni_16b/train/graph_train.yaml
-    infer_graph:
-      infer_und: configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/graph_infer_und.yaml
-      infer_t2i: configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/graph_infer_t2i.yaml
-      infer_t2i_thinking: configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/graph_infer_t2i_thinking.yaml
-      infer_edit: configs/seed_omni/Llada2_uni/llada2_uni_16b/infer/graph_infer_edit.yaml
+    # Training DAGs (`default`, `offline_cache`, `with_cache`) and generation FSMs
+    # (`infer_und`, `infer_t2i`, `infer_t2i_thinking`, `infer_edit`) are loaded from
+    # `llada2_uni_16b/graph_train.yaml` and `llada2_uni_16b/graph_infer.yaml` via the
+    # checkpoint / `LLADA2_UNI_HF_LAYOUT`; switch scenarios with `train_type` / `infer_type`.
+    train_type: default
     infer_type: infer_und
   ops_implementation:
     attn_implementation: flash_attention_2

@@ -32,14 +32,9 @@ Config dir: `configs/seed_omni/Llada2_uni/`
 | `data.yaml` | Weighted multisource understanding + generation data mix. |
 | `llada2_uni_16b/train/base.yaml` | Training + inference launcher (`model`, `data`, `train`, `infer`). |
 | `llada2_uni_16b/train/modules_train.yaml` | Per-module training overrides (`image_tokenizer` frozen, `text_encoder`, `llm`). |
-| `llada2_uni_16b/train/graph_train.yaml` | Training DAG (`image_tokenizer → text_encoder.encode → llm → text_encoder.decode → end`). |
-| `llada2_uni_16b/infer/graph_infer_und.yaml` | Image-understanding (I2T) generation FSM (`infer_type: infer_und`). |
-| `llada2_uni_16b/infer/graph_infer_t2i.yaml` | Text-to-image (T2I) generation FSM (`infer_type: infer_t2i`). |
-| `llada2_uni_16b/infer/graph_infer_t2i_thinking.yaml` | Reasoning + text-to-image generation FSM (`infer_type: infer_t2i_thinking`). |
-| `llada2_uni_16b/infer/graph_infer_edit.yaml` | Image-editing generation FSM (`infer_type: infer_edit`). |
+| `llada2_uni_16b/graph_train.yaml` | Training DAGs keyed by `train_type`: `default`, `offline_cache`, `with_cache`. |
+| `llada2_uni_16b/graph_infer.yaml` | Generation FSMs keyed by `infer_type`: `infer_und`, `infer_t2i`, `infer_t2i_thinking`, `infer_edit`. |
 | `llada2_uni_16b/infer/modules_infer_{eager,fsdp}.yaml` | Single-process eager or distributed FSDP2 inference module overrides. |
-| `llada2_uni_16b/offline_cache/graph_train.yaml` | Offline image-token caching graph (precomputes VQ tokens once). |
-| `llada2_uni_16b/with_cache/graph_train.yaml` | Training DAG consuming precomputed VQ token cache. |
 
 ---
 
@@ -98,8 +93,10 @@ Key knobs (override on the CLI):
 ### Offline image-token caching (optional)
 
 Because `llada2_uni_image_tokenizer` is frozen during SFT, you can precompute
-discrete VQ image tokens once using `offline_cache/graph_train.yaml` and train
-directly from the cached tokens with `with_cache/graph_train.yaml` (see
+discrete VQ image tokens once with `--model.model_config.train_type offline_cache`
+and train directly from the cached tokens with
+`--model.model_config.train_type with_cache` (both defined in
+`llada2_uni_16b/graph_train.yaml`; see
 [Offline Encoding](../mixins/offline_encoding.md)).
 
 ---
@@ -117,14 +114,14 @@ bash train.sh tasks/omni/train_omni.py \
 
 ## 5. Inference
 
-LLaDA2.0-Uni ships four generation FSMs selectable via `--model.model_config.infer_type`:
+LLaDA2.0-Uni ships four generation FSMs in `llada2_uni_16b/graph_infer.yaml`, selectable via `--model.model_config.infer_type`:
 
-| `infer_type` | Task | Graph |
-|---|---|---|
-| `infer_und` | Image understanding (I2T) | `infer/graph_infer_und.yaml` |
-| `infer_t2i` | Text-to-image generation | `infer/graph_infer_t2i.yaml` |
-| `infer_t2i_thinking` | Chain-of-thought reasoning + T2I | `infer/graph_infer_t2i_thinking.yaml` |
-| `infer_edit` | Instruction-guided image editing | `infer/graph_infer_edit.yaml` |
+| `infer_type` | Task |
+|---|---|
+| `infer_und` | Image understanding (I2T) |
+| `infer_t2i` | Text-to-image generation |
+| `infer_t2i_thinking` | Chain-of-thought reasoning + T2I |
+| `infer_edit` | Instruction-guided image editing |
 
 ### Image understanding (I2T)
 

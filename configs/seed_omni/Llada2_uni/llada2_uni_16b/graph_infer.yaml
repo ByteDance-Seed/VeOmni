@@ -1,4 +1,4 @@
-# Convert-time generation FSMs for LLaDA2.0-Uni, keyed by infer_type.
+# Generation FSMs for LLaDA2.0-Uni, keyed by infer_type.
 infer_und:
   initial: prompt_encode
   states:
@@ -15,3 +15,70 @@ infer_und:
       transitions:
         - { condition: { type: module_signal, key: text_done }, next_state: done }
         - { condition: { type: default }, next_state: diffuse }
+
+infer_t2i:
+  initial: vq_diffuse
+  states:
+    vq_diffuse:
+      body:
+        - { from: llada2_uni_text_encoder, to: llada2_uni_llm }
+        - { from: llada2_uni_llm,          to: llada2_uni_text_encoder }
+        - { from: llada2_uni_text_encoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: vq_done }, next_state: decode }
+        - { condition: { type: default }, next_state: vq_diffuse }
+    decode:
+      body:
+        - { from: llada2_uni_decoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: image_complete }, next_state: done }
+        - { condition: { type: default }, next_state: done }
+
+infer_t2i_thinking:
+  initial: think
+  states:
+    think:
+      body:
+        - { from: llada2_uni_text_encoder, to: llada2_uni_llm }
+        - { from: llada2_uni_llm,          to: llada2_uni_text_encoder }
+        - { from: llada2_uni_text_encoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: think_done }, next_state: vq_diffuse }
+        - { condition: { type: default }, next_state: think }
+    vq_diffuse:
+      body:
+        - { from: llada2_uni_text_encoder, to: llada2_uni_llm }
+        - { from: llada2_uni_llm,          to: llada2_uni_text_encoder }
+        - { from: llada2_uni_text_encoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: vq_done }, next_state: decode }
+        - { condition: { type: default }, next_state: vq_diffuse }
+    decode:
+      body:
+        - { from: llada2_uni_decoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: image_complete }, next_state: done }
+        - { condition: { type: default }, next_state: done }
+
+infer_edit:
+  initial: edit_encode
+  states:
+    edit_encode:
+      body:
+        - { from: llada2_uni_image_tokenizer, to: end }
+      transitions:
+        - { condition: { type: default }, next_state: edit_diffuse }
+    edit_diffuse:
+      body:
+        - { from: llada2_uni_text_encoder, to: llada2_uni_llm }
+        - { from: llada2_uni_llm,          to: llada2_uni_text_encoder }
+        - { from: llada2_uni_text_encoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: vq_done }, next_state: decode }
+        - { condition: { type: default }, next_state: edit_diffuse }
+    decode:
+      body:
+        - { from: llada2_uni_decoder, to: end }
+      transitions:
+        - { condition: { type: module_signal, key: image_complete }, next_state: done }
+        - { condition: { type: default }, next_state: done }
