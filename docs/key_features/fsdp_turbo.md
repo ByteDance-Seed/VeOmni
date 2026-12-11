@@ -56,6 +56,34 @@ model:
 
 Normal trainer teardown drains pending DCP saves and removes the FSDPTurbo patch.
 
+## Train dense layers and MoE experts with MXFP8
+
+This example selects decoder layers under `model.language_model.layers` and uses four-way expert parallelism. Adjust the module patterns to match your model.
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation: eager
+    gated_mlp_implementation: eager
+    moe_implementation: fused_npu
+  accelerator:
+    init_device: meta
+    ep_size: 4
+    fsdp_config:
+      fsdp_mode: turbo_fsdp2
+      fsdp_turbo:
+        fsdp_implementation: native
+        quantization_plan:
+          quant_recipe: mxfp8
+          quant_format: E4M3
+          block_size: 32
+          converters: [quantize.linear.mx, quantize.moe.mx]
+          quant_apply_modules: ["model.language_model.layers.{*}.*"]
+          quant_ignored_modules: ["*lm_head*", "*visual*", "*.mlp.gate", "*.mlp.shared_expert_gate"]
+```
+
+For dense layers only, select `quantize.linear.mx`; expert parallelism is optional. For experts only, select `quantize.moe.mx`. The expert converter expects merged `gate_up_proj` and `down_proj` weights. Omit `enable_fsdp_low_precision_all_gather` from the plan because the adapter disables it internally.
+
 ## Adapter patch targets
 
 `fsdp_turbo.integration.veomni` rebinds the parallelization entry point in `native` mode and also the sharding function in `custom` mode:
