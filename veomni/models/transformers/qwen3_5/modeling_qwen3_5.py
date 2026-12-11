@@ -2334,12 +2334,67 @@ class Qwen3_5Model(Qwen3_5PreTrainedModel):
                 mm_token_type_ids=mm_token_type_ids,
             )
         else:
-            # --- Patch.3: Transpose pre-computed position_ids if they follow VeOmni collation format ---
-            # When position_ids are pre-computed during data preprocessing (for varlen/packed data),
-            # they are typically collated into (batch_size, 3, seq_len) shape. We transpose them
-            # to (3, batch_size, seq_len) to match the internal requirements of the language model.
-            if position_ids.dim() == 3 and position_ids.shape[1] == 3:
-                position_ids = position_ids.transpose(0, 1).contiguous()
+            # --- Patch.3: Transpose pre-computed position_ids if they follow VeOmni or veRL collation format ---
+            if position_ids.dim() == 3:
+                _b, _s = inputs_embeds.shape[0], inputs_embeds.shape[1]
+                _p0, _p1, _p2 = position_ids.shape
+                if _p0 in (3, 4) and _p1 == _b and _p2 == _s:
+                    pass
+                elif _p0 == _b and _p1 in (3, 4) and _p2 == _s:
+                    position_ids = position_ids.transpose(0, 1).contiguous()
+                elif _p0 == _b and _p1 == _s and _p2 in (3, 4):
+                    position_ids = position_ids.permute(2, 0, 1).contiguous()
+                elif _p0 == _s and _p1 == _b and _p2 in (3, 4):
+                    position_ids = position_ids.permute(2, 1, 0).contiguous()
+                elif _p0 in (3, 4) and _p1 == _s and _p2 == _b:
+                    position_ids = position_ids.transpose(1, 2).contiguous()
+                elif _p0 == _s and _p1 in (3, 4) and _p2 == _b:
+                    position_ids = position_ids.permute(1, 2, 0).contiguous()
+                elif _p1 in (3, 4) and _p0 not in (3, 4):
+                    position_ids = position_ids.transpose(0, 1).contiguous()
+                elif _p2 in (3, 4) and _p0 not in (3, 4):
+                    position_ids = (
+                        position_ids.permute(2, 0, 1).contiguous()
+                        if _p0 == _b
+                        else position_ids.permute(2, 1, 0).contiguous()
+                    )
+            elif position_ids.dim() == 2:
+                _b, _s = inputs_embeds.shape[0], inputs_embeds.shape[1]
+                if (
+                    _b == 1
+                    and position_ids.shape[0] == _s
+                    and position_ids.shape[1] in (3, 4)
+                    and _s != position_ids.shape[1]
+                ):
+                    position_ids = position_ids.transpose(0, 1).unsqueeze(1).contiguous()
+                elif _b == 1 and position_ids.shape[0] in (3, 4) and position_ids.shape[1] == _s:
+                    position_ids = position_ids.unsqueeze(1).contiguous()
+                elif position_ids.shape == (_s, _b) and _s != _b:
+                    position_ids = position_ids.transpose(0, 1).contiguous()
+            # Guard against PyTorch NJT ragged_idx truncation on equal-length 3D text batches
+            # from veRL (e.g. position_ids collapsed to len 4 while inputs_embeds has len S).
+            _b, _s = inputs_embeds.shape[0], inputs_embeds.shape[1]
+            if position_ids.shape[-1] != _s and image_grid_thw is None and video_grid_thw is None:
+                _cu = flash_attn_kwargs.get("cu_seq_lens_q", None)
+                if _cu is not None and int(_cu[-1].item()) == _s and _b == 1:
+                    _lens = _cu[1:] - _cu[:-1]
+                    _pos = torch.cat(
+                        [torch.arange(int(l.item()), device=inputs_embeds.device, dtype=torch.long) for l in _lens]
+                    )
+                    position_ids = _pos.view(1, 1, _s).expand(4, 1, _s).contiguous()
+                else:
+                    position_ids = (
+                        torch.arange(_s, device=inputs_embeds.device, dtype=torch.long)
+                        .view(1, 1, _s)
+                        .expand(4, _b, _s)
+                        .contiguous()
+                    )
+                    if _cu is not None and int(_cu[-1].item()) != _s:
+                        _fixed_cu = torch.tensor([0, _s], dtype=torch.int32, device=inputs_embeds.device)
+                        flash_attn_kwargs["cu_seq_lens_q"] = _fixed_cu
+                        flash_attn_kwargs["cu_seq_lens_k"] = _fixed_cu
+                        flash_attn_kwargs["max_length_q"] = _s
+                        flash_attn_kwargs["max_length_k"] = _s
             # --- Patch.3 ---
 
         # --- Patch.4: Restore pre-computed Flash Attention kwargs for language model ---

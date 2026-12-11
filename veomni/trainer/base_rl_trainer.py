@@ -34,6 +34,10 @@ from ..data.data_collator import PostCollator as Postforward
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..distributed.sequence_parallel import gather_outputs
 from .base import BaseTrainer, VeOmniArguments, build_dataloader
+from .rl_trainer import VeOmniRLTrainer
+
+
+__all__ = ["BaseRLTrainer", "VeOmniRLTrainer"]
 
 
 class BaseRLTrainer(BaseTrainer):

@@ -126,12 +126,18 @@ def _reset_training_state(model: "torch.nn.Module") -> None:
             continue
 
 
+def _is_fsdp_cpu_offload_enabled(model: "torch.nn.Module") -> bool:
+    return bool(getattr(model, "_fsdp_cpu_offload_enabled", False))
+
+
 @torch.no_grad()
 def offload_model_to_cpu(model: "torch.nn.Module", empty_device_cache: bool = True) -> None:
     """Move a model wrapped by FSDP2 ``fully_shard`` to CPU.
 
-    Resets any stranded FSDP2 training state, calls ``reshard()`` to drop
-    unsharded parameter all-gathers, and moves remaining parameters to CPU.
+    No-op for manual parameter moves when FSDP2 ``CPUOffloadPolicy`` is enabled
+    on ``model`` (``_fsdp_cpu_offload_enabled=True``), since PyTorch owns
+    CPU<->accelerator placement and calling ``model.cpu()`` breaks DTensor
+    storage assumptions.
 
     Args:
         model: Root module returned by :func:`parallelize_model_fsdp2`.
@@ -144,7 +150,8 @@ def offload_model_to_cpu(model: "torch.nn.Module", empty_device_cache: bool = Tr
     reshard = getattr(model, "reshard", None)
     if callable(reshard):
         reshard()
-    model.cpu()
+    if not _is_fsdp_cpu_offload_enabled(model):
+        model.cpu()
     if empty_device_cache and get_device_type() != "cpu":
         empty_cache()
 
@@ -153,20 +160,54 @@ def offload_model_to_cpu(model: "torch.nn.Module", empty_device_cache: bool = Tr
 def load_model_to_gpu(model: "torch.nn.Module", device: Optional[Union[str, "torch.device", int]] = None) -> None:
     """Move a model wrapped by FSDP2 ``fully_shard`` back to a device.
 
+    No-op when FSDP2 ``CPUOffloadPolicy`` owns parameter placement.
+
     Args:
         model: Root module returned by :func:`parallelize_model_fsdp2`.
         device: Target device. Defaults to the current CUDA device.
     """
+    if _is_fsdp_cpu_offload_enabled(model):
+        return
     if device is None:
         device = get_device_id() if get_device_type() != "cpu" else "cpu"
     model.to(device)
+
+
+@torch.no_grad()
+def offload_gradients(model: "torch.nn.Module") -> None:
+    """Move materialized parameter gradients to CPU (no-op under CPUOffloadPolicy)."""
+    if _is_fsdp_cpu_offload_enabled(model):
+        return
+    for param in model.parameters():
+        if param.grad is not None and param.grad.device.type != "cpu":
+            param.grad = param.grad.to("cpu", non_blocking=True)
+
+
+@torch.no_grad()
+def load_gradients(model: "torch.nn.Module", device: Optional[Union[str, "torch.device", int]] = None) -> None:
+    """Move parameter gradients back to ``device`` (no-op under CPUOffloadPolicy)."""
+    if _is_fsdp_cpu_offload_enabled(model):
+        return
+    if device is None:
+        device = get_device_id() if get_device_type() != "cpu" else "cpu"
+    for param in model.parameters():
+        if param.grad is not None and param.grad.device != torch.device(device):
+            param.grad = param.grad.to(device, non_blocking=True)
 
 
 def _iter_inner_optimizers(optimizer: "torch.optim.Optimizer") -> "Iterable[torch.optim.Optimizer]":
     if optimizer is None:
         return ()
     if getattr(optimizer, "_is_multi_optimizer", False):
-        return optimizer.optimizers_dict.values()
+        inner = []
+        for sub in optimizer.optimizers_dict.values():
+            inner.extend(_iter_inner_optimizers(sub))
+        return inner
+    if hasattr(optimizer, "optimizers") and isinstance(optimizer.optimizers, (list, tuple)):
+        inner = []
+        for sub in optimizer.optimizers:
+            inner.extend(_iter_inner_optimizers(sub))
+        return inner
     return (optimizer,)
 
 

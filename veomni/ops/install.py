@@ -21,22 +21,26 @@ from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any
 
-from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+try:
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    from .kernels.attention.mask.eager import eager_attention_mask_builder
+    from .kernels.attention.mask.flash import flash_attention_mask_builder
+    from .kernels.attention.mask.flex import flex_attention_mask_builder
+    from .kernels.attention.mask.magi import magi_attention_mask_builder
+    from .kernels.attention.mask.sdpa import sdpa_attention_mask_builder
+    from .kernels.attention.standard.eager import eager_attention_forward
+    from .kernels.attention.standard.flash import bind_flash_attention_forward
+    from .kernels.attention.standard.flex import flex_attention_forward
+    from .kernels.attention.standard.magi import magi_attention_forward
+    from .kernels.attention.standard.sage import sage_attention_forward
+    from .kernels.attention.standard.sdpa import sdpa_attention_forward
+except ImportError:
+    ALL_MASK_ATTENTION_FUNCTIONS = None
+    ALL_ATTENTION_FUNCTIONS = None
 
 from ..utils import logging
 from ..utils.env import get_env
-from .kernels.attention.mask.eager import eager_attention_mask_builder
-from .kernels.attention.mask.flash import flash_attention_mask_builder
-from .kernels.attention.mask.flex import flex_attention_mask_builder
-from .kernels.attention.mask.magi import magi_attention_mask_builder
-from .kernels.attention.mask.sdpa import sdpa_attention_mask_builder
-from .kernels.attention.standard.eager import eager_attention_forward
-from .kernels.attention.standard.flash import bind_flash_attention_forward
-from .kernels.attention.standard.flex import flex_attention_forward
-from .kernels.attention.standard.magi import magi_attention_forward
-from .kernels.attention.standard.sage import sage_attention_forward
-from .kernels.attention.standard.sdpa import sdpa_attention_forward
 
 
 logger = logging.get_logger(__name__)
@@ -44,41 +48,45 @@ logger = logging.get_logger(__name__)
 # Every ``veomni_*`` attention name has a matching mask builder. Flash and
 # Sage preserve 2D padding metadata, while causal stays in ``is_causal``.
 _VEOMNI_HF_PATCHES: tuple[tuple[str, Callable[..., Any], Callable[..., Any]], ...] = (
-    ("veomni_eager", eager_attention_forward, eager_attention_mask_builder),
     (
-        "veomni_flash_attention_2",
-        bind_flash_attention_forward("veomni_flash_attention_2"),
-        flash_attention_mask_builder,
-    ),
-    (
-        "veomni_flash_attention_2_hub",
-        bind_flash_attention_forward("veomni_flash_attention_2_hub"),
-        flash_attention_mask_builder,
-    ),
-    (
-        "veomni_flash_attention_3",
-        bind_flash_attention_forward("veomni_flash_attention_3"),
-        flash_attention_mask_builder,
-    ),
-    (
-        "veomni_flash_attention_3_hub",
-        bind_flash_attention_forward("veomni_flash_attention_3_hub"),
-        flash_attention_mask_builder,
-    ),
-    (
-        "veomni_flash_attention_4",
-        bind_flash_attention_forward("veomni_flash_attention_4"),
-        flash_attention_mask_builder,
-    ),
-    (
-        "veomni_flash_attention_aiter",
-        bind_flash_attention_forward("veomni_flash_attention_aiter"),
-        flash_attention_mask_builder,
-    ),
-    ("veomni_flex_attention", flex_attention_forward, flex_attention_mask_builder),
-    ("veomni_magi_attention", magi_attention_forward, magi_attention_mask_builder),
-    ("veomni_sage_attention", sage_attention_forward, flash_attention_mask_builder),
-    ("veomni_sdpa", sdpa_attention_forward, sdpa_attention_mask_builder),
+        ("veomni_eager", eager_attention_forward, eager_attention_mask_builder),
+        (
+            "veomni_flash_attention_2",
+            bind_flash_attention_forward("veomni_flash_attention_2"),
+            flash_attention_mask_builder,
+        ),
+        (
+            "veomni_flash_attention_2_hub",
+            bind_flash_attention_forward("veomni_flash_attention_2_hub"),
+            flash_attention_mask_builder,
+        ),
+        (
+            "veomni_flash_attention_3",
+            bind_flash_attention_forward("veomni_flash_attention_3"),
+            flash_attention_mask_builder,
+        ),
+        (
+            "veomni_flash_attention_3_hub",
+            bind_flash_attention_forward("veomni_flash_attention_3_hub"),
+            flash_attention_mask_builder,
+        ),
+        (
+            "veomni_flash_attention_4",
+            bind_flash_attention_forward("veomni_flash_attention_4"),
+            flash_attention_mask_builder,
+        ),
+        (
+            "veomni_flash_attention_aiter",
+            bind_flash_attention_forward("veomni_flash_attention_aiter"),
+            flash_attention_mask_builder,
+        ),
+        ("veomni_flex_attention", flex_attention_forward, flex_attention_mask_builder),
+        ("veomni_magi_attention", magi_attention_forward, magi_attention_mask_builder),
+        ("veomni_sage_attention", sage_attention_forward, flash_attention_mask_builder),
+        ("veomni_sdpa", sdpa_attention_forward, sdpa_attention_mask_builder),
+    )
+    if ALL_MASK_ATTENTION_FUNCTIONS is not None and ALL_ATTENTION_FUNCTIONS is not None
+    else ()
 )
 
 VEOMNI_FLASH_ATTN_IMPL_MAPPING = {
@@ -205,6 +213,10 @@ def apply_veomni_attention_patch() -> None:
 
     Safe to call more than once. Overwrites the same names.
     """
+    if ALL_MASK_ATTENTION_FUNCTIONS is None or ALL_ATTENTION_FUNCTIONS is None:
+        logger.warning_rank0("Transformers attention registries unavailable; skipping VeOmni attention patch.")
+        return
+
     patch_transformers_hub_kernel_loader_for_veomni()
     for name, _, mask_builder in _VEOMNI_HF_PATCHES:
         ALL_MASK_ATTENTION_FUNCTIONS.register(name, mask_builder)
