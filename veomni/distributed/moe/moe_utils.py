@@ -109,6 +109,89 @@ class _PermuteTokens(torch.autograd.Function):
         return grad_tokens, None, None
 
 
+def compact_permute(tokens: torch.Tensor, selected_experts: torch.Tensor):
+    """Stable expert-major dispatch without a dense expert/token mask.
+
+    Native top-k and its replica aliases have unique physical IDs per token.
+    Keep the flattened occurrence index so combine can recover its exact weight.
+    """
+    topk = selected_experts.shape[-1]
+    if topk == 0:
+        raise ValueError("Compact EP dispatch requires at least one selected expert.")
+    order = torch.argsort(selected_experts.reshape(-1), stable=True)
+    token_indices = torch.div(order, topk, rounding_mode="floor")
+    return _PermuteTokens.apply(tokens, token_indices, topk), order
+
+
+def _combine_routed_rows(tokens, weights, token_indices, num_tokens):
+    from ...ops import VeomniOp
+
+    # Both implementations use deterministic FP32 accumulation. CUDA can
+    # fuse weighting and accumulation without an FP32 copy of the routed rows.
+    supported_weights = weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    impl = "triton" if supported_weights and _use_triton_gather_sum(tokens, token_indices) else "eager"
+    return VeomniOp("moe_unpermute", "standard", impl)(tokens, weights, token_indices, num_tokens=num_tokens)
+
+
+def compact_unpermute(tokens, routing_weights, hidden_states_shape, occurrence_order):
+    """Combine expert-major rows with the shared deterministic FP32 reduction."""
+    weights = routing_weights.reshape(-1).index_select(0, occurrence_order)
+    token_indices = torch.div(occurrence_order, routing_weights.shape[-1], rounding_mode="floor")
+    return _combine_routed_rows(tokens, weights, token_indices, hidden_states_shape[0])
+
+
+class _OrderedAliasGather(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, tokens, logical_indices, physical_indices, logical_to_physical):
+        ctx.num_tokens = tokens.shape[0]
+        ctx.save_for_backward(logical_indices, logical_to_physical)
+        return tokens.index_select(0, physical_indices)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, gradient):
+        logical_indices, logical_to_physical = ctx.saved_tensors
+        logical_gradient = gradient.index_select(0, logical_to_physical)
+        token_gradient = sum_entries_per_token(logical_gradient, logical_indices, ctx.num_tokens)
+        return token_gradient, None, None, None
+
+
+def alias_permute(tokens: torch.Tensor, physical_experts: torch.Tensor, logical_experts: torch.Tensor):
+    """Dispatch physical rows while accumulating input gradients in logical order.
+
+    The second gather is a one-to-one occurrence permutation, so its backward
+    cannot add or round contributions. The first gather retains the unbalanced
+    dispatch's logical expert-major accumulation order, independent of aliases.
+    """
+    if physical_experts.shape != logical_experts.shape:
+        raise ValueError("Physical aliases must preserve the logical routing shape.")
+    topk = physical_experts.shape[-1]
+    if topk == 0:
+        raise ValueError("Alias EP dispatch requires at least one selected expert.")
+    logical_order = torch.argsort(logical_experts.reshape(-1), stable=True)
+    physical_order = torch.argsort(physical_experts.reshape(-1), stable=True)
+    inverse_logical = torch.empty_like(logical_order)
+    positions = torch.arange(logical_order.numel(), device=logical_order.device)
+    inverse_logical.scatter_(0, logical_order, positions)
+    physical_to_logical = inverse_logical.index_select(0, physical_order)
+    logical_to_physical = torch.empty_like(physical_to_logical)
+    logical_to_physical.scatter_(0, physical_to_logical, positions)
+    logical_token_indices = torch.div(logical_order, topk, rounding_mode="floor")
+    if logical_order.device != tokens.device:
+        physical_token_indices = torch.div(physical_order, topk, rounding_mode="floor")
+        indices = torch.stack((logical_order, logical_token_indices, physical_token_indices, logical_to_physical))
+        logical_order, logical_token_indices, physical_token_indices, logical_to_physical = (
+            indices.pin_memory().to(tokens.device, non_blocking=True).unbind()
+        )
+        # Gather physical rows directly; accumulate duplicate input gradients in logical order.
+        physical_tokens = _OrderedAliasGather.apply(
+            tokens, logical_token_indices, physical_token_indices, logical_to_physical
+        )
+        return physical_tokens, (logical_order, logical_to_physical)
+    logical_tokens = _PermuteTokens.apply(tokens, logical_token_indices, topk)
+    return logical_tokens.index_select(0, physical_to_logical), (logical_order, logical_to_physical)
+
+
 def permute(tokens: torch.Tensor, routing_map: torch.Tensor, top_k: int | None = None):
     """
     Permutes the tokens according to the routing map.
@@ -169,20 +252,7 @@ def unpermute(
 
     tokens_weight = routing_weights.T.contiguous().masked_select(routing_map.bool())
 
-    from ...ops import VeomniOp
-    from ...utils.device import IS_CUDA_AVAILABLE, get_device_type
-
-    # Both `triton` and `eager` accumulate deterministically in FP32 without atomics,
-    # so NVIDIA CUDA uses the fused Triton kernel even when deterministic algorithms
-    # are enabled.
-    impl = (
-        "triton"
-        if IS_CUDA_AVAILABLE and torch.version.hip is None and tokens.device.type == get_device_type()
-        else "eager"
-    )
-    return VeomniOp("moe_unpermute", "standard", impl)(
-        tokens, tokens_weight, permutation_mapping, num_tokens=hidden_states_shape[0]
-    ).to(out_dtype)
+    return _combine_routed_rows(tokens, tokens_weight, permutation_mapping, hidden_states_shape[0]).to(out_dtype)
 
 
 def generate_weights_idx(routing_weights: torch.Tensor, selected_experts: torch.Tensor, num_experts) -> torch.Tensor:

@@ -8,7 +8,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.utils.device import get_device_type, is_nvidia_cuda_device
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type, is_nvidia_cuda_device
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -85,7 +85,7 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     """Both ``triton`` and ``eager`` are atomic-free and deterministic, so NVIDIA CUDA uses ``triton`` in both modes."""
     import veomni.ops as ops
     import veomni.utils.device as device
-    from veomni.distributed.moe.moe_utils import unpermute
+    from veomni.distributed.moe.moe_utils import compact_unpermute, unpermute
 
     selected = []
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", True)
@@ -98,11 +98,49 @@ def test_ep_unpermute_keeps_deterministic_dispatch(monkeypatch):
     for deterministic in (False, True):
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda enabled=deterministic: enabled)
         unpermute(x, weights, x.shape, mapping, mask)
-        assert selected[-1] == "triton"
+        compact_unpermute(x, weights, x.shape, mapping)
+        assert selected[-2:] == ["triton", "triton"]
 
     monkeypatch.setattr(device, "IS_CUDA_AVAILABLE", False)
     unpermute(x, weights, x.shape, mapping, mask)
-    assert selected[-1] == "eager"
+    compact_unpermute(x, weights, x.shape, mapping)
+    assert selected[-2:] == ["eager", "eager"]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not is_nvidia_cuda_device(get_device_type()), reason="Requires NVIDIA CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cuda_compact_unpermute_matches_standard_without_replicas(dtype):
+    from veomni.distributed.moe.moe_utils import compact_unpermute, generate_weights_idx, unpermute
+
+    torch.manual_seed(112)
+    device = get_device_type()
+    tokens, topk, experts, hidden = 257, 8, 16, 128
+    selected = (torch.arange(tokens, device=device)[:, None] + torch.arange(topk, device=device)) % experts
+    order = torch.argsort(selected.flatten(), stable=True)
+    routing_map = torch.nn.functional.one_hot(selected, experts).sum(1).T
+    rows = torch.randn(tokens * topk, hidden, device=device, dtype=dtype).requires_grad_()
+    weights = torch.rand(tokens, topk, device=device, dtype=dtype).requires_grad_()
+    gradient = torch.randn(tokens, hidden, device=device, dtype=dtype)
+    reference_rows, reference_weights = (
+        rows.detach().clone().requires_grad_(),
+        weights.detach().clone().requires_grad_(),
+    )
+    expected = unpermute(
+        reference_rows,
+        generate_weights_idx(reference_weights, selected, experts),
+        gradient.shape,
+        order // topk,
+        routing_map,
+    )
+    actual = compact_unpermute(rows, weights, gradient.shape, order)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for left, right in zip(
+        torch.autograd.grad(actual, (rows, weights), gradient),
+        torch.autograd.grad(expected, (reference_rows, reference_weights), gradient),
+        strict=True,
+    ):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -131,3 +169,46 @@ def test_ep_unpermute_preserves_token_dtype_with_fp32_routing_weights():
         (weights.grad, reference_weights.grad),
     ):
         torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend native reduction")
+@pytest.mark.parametrize("topk,tokens,hidden", [(2, 2048, 256), (8, 256, 2048)])
+def test_npu_eager_unpermute_repeated_destinations(topk, tokens, hidden):
+    generator = torch.Generator().manual_seed(43)
+    rows = torch.randint(-8, 9, (topk * tokens, hidden), generator=generator).to(torch.bfloat16)
+    weights = torch.randint(-4, 5, (topk * tokens,), generator=generator).to(torch.bfloat16) / 8
+    indices = torch.arange(tokens, dtype=torch.int64).repeat(topk)
+    expected = (rows * weights[:, None]).float().reshape(topk, tokens, hidden).sum(0).to(torch.bfloat16)
+    values = rows.to("npu").requires_grad_()
+    routing_weights = weights.to("npu").requires_grad_()
+    destinations = indices.to("npu")
+    combine = VeomniOp("moe_unpermute", "standard", "eager")
+    for _ in range(4):
+        actual = combine(values, routing_weights, destinations, num_tokens=tokens)
+        torch.testing.assert_close(actual.detach().cpu(), expected, rtol=0, atol=0)
+    actual.sum().backward()
+    torch.testing.assert_close(values.grad.cpu(), weights[:, None].expand_as(rows), rtol=0, atol=0)
+    torch.testing.assert_close(routing_weights.grad.cpu(), rows.float().sum(1).to(torch.bfloat16), rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend native reduction")
+@pytest.mark.parametrize("deterministic_mode", ["default", "error"])
+def test_npu_eager_unpermute_repeats_with_cancellation(deterministic_mode):
+    tokens, hidden = 256, 2048
+    # In FP32 the small term is lost between the two large terms, but
+    # survives when those terms cancel first.
+    terms = torch.tensor([2.0**15, 2.0**-12, -(2.0**15), 0, 0, 0, 0, 0], dtype=torch.bfloat16)
+    rows = terms.repeat_interleave(tokens)[:, None].expand(-1, hidden).contiguous().to("npu")
+    weights = torch.ones(rows.shape[0], dtype=rows.dtype, device=rows.device)
+    indices = torch.arange(tokens, device=rows.device).repeat(terms.numel())
+    combine = VeomniOp("moe_unpermute", "standard", "eager")
+    previous_mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.set_deterministic_debug_mode(deterministic_mode)
+        reference = combine(rows, weights, indices, num_tokens=tokens)
+        for _ in range(7):
+            torch.testing.assert_close(combine(rows, weights, indices, num_tokens=tokens), reference, rtol=0, atol=0)
+    finally:
+        torch.set_deterministic_debug_mode(previous_mode)

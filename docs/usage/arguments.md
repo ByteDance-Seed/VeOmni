@@ -58,6 +58,16 @@ train:
 - **`data` (`DataArguments`, plus subclasses `VLMMDataArguments` in `veomni/trainer/vlm_trainer.py` and `DiTDataArguments` in `veomni/trainer/dit_trainer.py`)**: `train_path`, `eval_path`, `data_type`, `source_name`, `max_seq_len`, `dyn_bsz_buffer_size`, `dataloader` (`num_workers`, `prefetch_factor`), and dataset transforms; `VLMMDataArguments` and `DiTDataArguments` additionally define `mm_configs` (rejected on base text `DataArguments`). SeedOmni jobs use standalone `OmniDataArguments` (`veomni/arguments/omni_arguments_types.py`: `train_path`, `data_type: seedomni | seedomni_cached`, `source_name`, `max_seq_len`, `dataloader`, `mm_configs`; no `eval_path`).
 - **`train` (`TrainingArguments`)**: `global_batch_size`, `micro_batch_size`, `num_train_epochs`, `max_steps`, `dyn_bsz`, `dyn_bsz_count_mode`, `enable_full_determinism`, `seed`, `checkpoint` (`CheckpointConfig`), `profile` (`ProfileConfig`), `wandb` (`WandbConfig`), and `eval` settings.
 
+### MoEEPBalanceConfig
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| enabled | `bool` | `False` | Enable temporary replicas for supported Qwen3.5-MoE expert-parallel training. |
+| max_replicas_per_rank | `int` | `1` | Bound the number of temporary expert replicas per EP rank. |
+| optimize_memory | `bool` | `False` | Use separate local and replica weights and a layer-local buffer pool. Requires `enabled=true`. |
+
+Set these fields under `train.moe_ep_load_balance`. See the [supported training scope](../design/qwen3_5_moe_ep_load_balance.md#usage-and-scope).
+
 ### Reproducibility
 
 `train.enable_full_determinism: true` seeds Python, NumPy, PyTorch, and the accelerator, disables cuDNN autotuning, and sets `FLASH_ATTENTION_DETERMINISTIC=1` so `veomni/ops/kernels/attention/standard/flash.py` forwards `deterministic=True` to FlashAttention.

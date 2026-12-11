@@ -64,6 +64,7 @@ import torch.nn as nn
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
+from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 from veomni.utils.moe_router_replay import set_active_replay
 
 
@@ -511,6 +512,37 @@ def test_qwen3_5_moe_replay_native_matches_vanilla_hf_at_expert_input():
     idx_alt, _ = _capture_block_experts_inputs(patched, h)
     set_active_replay(None)
     assert torch.equal(idx_alt, alt)
+
+
+@pytest.mark.parametrize("path", ["veomni", "replay", "hf"])
+def test_qwen3_5_monitor_counts_the_experts_used_by_dispatch(path):
+    config = _make_qwen3_5_moe_config()
+    h = _make_hidden_states(config)
+    patched = _build_patched_qwen3_5_moe_block(config)
+    block = _build_vanilla_qwen3_5_moe_block(config) if path == "hf" else patched
+    monitor = MoERouterMonitor(num_experts=config.num_experts)
+    assert attach_moe_router_monitor(block, monitor) == 1
+    if path == "replay":
+        controller = _IndexController()
+        controller.replay_target = torch.tensor([0, 1]).repeat(h.shape[0] * h.shape[1], 1)
+        set_active_replay(controller)
+    set_active_monitor(monitor)
+    try:
+        if path == "veomni":
+            # DPO forwards an unmonitored reference before the policy.
+            reference = _build_patched_qwen3_5_moe_block(config)
+            with torch.no_grad():
+                reference(h)
+        selected, _ = _capture_block_experts_inputs(block, h)
+        expected = torch.bincount(selected.flatten(), minlength=config.num_experts)
+        if path == "replay":
+            assert torch.equal(selected, controller.replay_target)
+            assert not torch.equal(
+                expected, torch.bincount(controller.recorded.flatten(), minlength=config.num_experts)
+            )
+        torch.testing.assert_close(monitor._stack_and_reduce(), expected.unsqueeze(0))
+    finally:
+        set_active_monitor(None)
 
 
 @pytest.mark.parametrize("norm_topk_prob", [False, True])

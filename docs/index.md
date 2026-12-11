@@ -83,6 +83,7 @@ key_features/lora.md
 key_features/activation_offload.md
 key_features/torch_compile.md
 key_features/moe_router_monitor.md
+design/qwen3_5_moe_ep_load_balance.md
 key_features/channel_loss.md
 key_features/dcp_async_save.md
 key_features/mtp.md

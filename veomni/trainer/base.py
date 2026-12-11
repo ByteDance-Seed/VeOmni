@@ -535,15 +535,14 @@ class BaseTrainer(Stateful, ABC):
         # (EnvironMeter, DCP checkpointer) are handed the state directly, so
         # no ambient ``use_parallel_state`` scope is needed around hook dispatch.
         #
-        # ``channel_loss_callback`` is ordered after the meter (which resets
-        # ``step_*_metrics`` in ``on_step_end``) and before ``wandb`` (which
-        # logs them), so its per-source metrics survive into the logged payload.
+        # Compute channel-loss and MoE metrics after the meter resets the step
+        # metrics and before Wandb reads them.
         self._callbacks = [
             self.environ_meter_callback,
             self.tqdm_callback,
             self.channel_loss_callback,
-            self.wandb_callback,
             self.profile_callback,
+            # Save before rank-local MoE image generation and logging.
             # Weights first, then the cursor: at resume the DCP load frees its
             # materialization buffers before the dataloader prefetches, and at
             # save a crash between the two leaves weights whose trainer state is
@@ -551,8 +550,9 @@ class BaseTrainer(Stateful, ABC):
             # share CheckpointCallback so the sidecar export runs before load.
             self.checkpoint_callback,
             self.global_state_callback,
-            self.evaluate_callback,
             self.moe_monitor_callback,
+            self.wandb_callback,
+            self.evaluate_callback,
         ]
         self.state = TrainerState()
 
