@@ -342,6 +342,76 @@ def test_low_precision_all_gather_op_entry_supports_multi_dtype_and_multi_op_sam
     # Explicit fp8 selects only the fp8 handles across both backend_a and backend_b.
     assert resolve_low_precision_all_gather(model, ["fp8"], mp) == ("fp8",)
 
+    # build_parallelize_model must preserve ("auto",) across the inner FSDP2
+    # boundary so custom provider dtypes (like fp4) are not rejected on
+    # re-normalization, while unsharded meshes still degrade to ().
+    from types import SimpleNamespace
+
+    from veomni.distributed import torch_parallelize
+
+    class _StubMesh:
+        def __init__(self, shape):
+            self.shape = shape
+            self.ndim = len(shape)
+
+        def size(self, dim: int) -> int:
+            return self.shape[dim]
+
+    calls = []
+    monkeypatch.setattr(torch_parallelize, "parallelize_model_fsdp2", lambda **kw: calls.append(kw) or kw["model"])
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(
+            fsdp_enabled=True,
+            tp_enabled=False,
+            dp_mode="fsdp2",
+            dp_replicate_enabled=False,
+            dp_shard_enabled=True,
+            device_mesh=object(),
+            fsdp_mesh=_StubMesh((2,)),
+        ),
+    )
+    assert (
+        torch_parallelize.build_parallelize_model(
+            model,
+            low_precision_all_gather=["auto"],
+            mixed_precision=mp,
+            init_device="meta",
+            enable_gradient_checkpointing=False,
+        )
+        is model
+    )
+    forwarded = calls[-1]["low_precision_all_gather"]
+    assert forwarded == ("auto",)
+    assert resolve_low_precision_all_gather(model, forwarded, mp) == ("fp4", "fp8")
+
+    # Replica-only HSDP still forwards () to skip low-precision all-gather.
+    monkeypatch.setattr(
+        torch_parallelize,
+        "get_parallel_state",
+        lambda: SimpleNamespace(
+            fsdp_enabled=True,
+            tp_enabled=False,
+            dp_mode="fsdp2",
+            dp_replicate_enabled=True,
+            dp_shard_enabled=True,
+            device_mesh=object(),
+            fsdp_mesh=_StubMesh((2, 1)),
+        ),
+    )
+    assert (
+        torch_parallelize.build_parallelize_model(
+            model,
+            low_precision_all_gather=["auto"],
+            mixed_precision=mp,
+            init_device="meta",
+            enable_gradient_checkpointing=False,
+        )
+        is model
+    )
+    assert calls[-1]["low_precision_all_gather"] == ()
+
     # Sharing one weight across two ops with incompatible all-gather keys is rejected.
     model.c.weight = model.a.weight
     with pytest.raises(ValueError, match="conflicting all-gather configs"):

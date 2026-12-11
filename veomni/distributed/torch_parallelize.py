@@ -1363,13 +1363,14 @@ def build_parallelize_model(
     parallel_state = get_parallel_state()
     reject_qat_without_native_bf16(model)
     compile_config = compile_config or CompileConfig()
-    active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
-    if active_low_precision_all_gather:
+    requested_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
+    active_low_precision_all_gather = requested_low_precision_all_gather
+    if requested_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import resolve_low_precision_all_gather
 
         active_low_precision_all_gather = resolve_low_precision_all_gather(
             model,
-            active_low_precision_all_gather,
+            requested_low_precision_all_gather,
             mixed_precision,
             fsdp_mode=parallel_state.dp_mode,
             offload=bool(kwargs.get("enable_fsdp_offload", False)),
@@ -1474,7 +1475,9 @@ def build_parallelize_model(
                 muon_expert_zero_comm=muon_expert_zero_comm,
                 low_precision_reduce_scatter_comm=low_precision_reduce_scatter_comm,
                 low_precision_reduce_scatter_min_bytes=low_precision_reduce_scatter_min_bytes,
-                low_precision_all_gather=active_low_precision_all_gather,
+                low_precision_all_gather=(
+                    requested_low_precision_all_gather if active_low_precision_all_gather else ()
+                ),
                 expert_fsdp_shard_dim=expert_fsdp_shard_dim,
                 compile_config=compile_config,
                 should_skip_hf_weight_load=should_skip_hf_weight_load,
