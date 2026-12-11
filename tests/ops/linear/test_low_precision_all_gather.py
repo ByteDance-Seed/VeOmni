@@ -166,7 +166,7 @@ def test_shared_weight_consumers(mesh, shared):
     if shared == "same_row":
         assert register_mxfp8_all_gather(model) == 1
     else:
-        with pytest.raises(ValueError, match="conflicting emulated modes|also used by"):
+        with pytest.raises(ValueError, match="conflicting all-gather configs|also used by"):
             register_mxfp8_all_gather(model)
         assert not hasattr(model[0].q_b_proj.weight._local_tensor, "fsdp_pre_all_gather")
 

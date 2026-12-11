@@ -464,3 +464,48 @@ def torchao_fake_quant(dtype: str):
 def nvfp4_fake_quant(x: Tensor, block_size: int = NVFP4_BLOCK_SIZE) -> Tensor:
     """Fake-quantize ``x`` in NVFP4, differentiably into ``x`` via straight-through estimation."""
     return torchao_fake_quant("nvfp4")(x, block_size)
+
+
+def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *, get_child_names):
+    """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
+
+    Inspects the handle's resolved ``dtype`` so one torchao op row can serve
+    multiple low-precision formats independently. Currently MXFP8 provides a
+    gathered weight transport; other torchao dtypes (``fp8``, ``nvfp4``,
+    ``mxfp4``) return ``None`` and keep ordinary mixed-precision all-gather.
+    """
+    dtype = op.kwargs.get("dtype", "nvfp4")
+    if dtype != "mxfp8":
+        return None
+
+    from functools import partial
+
+    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook
+    from .registry import AllGatherSpec
+
+    emulated = op.kwargs.get("emulated")
+    if emulated is None:
+        emulated = False
+    elif type(emulated) is not bool:
+        raise ValueError(f"MXFP8 emulated must be a bool or None: {path}.")
+
+    def collect_targets():
+        targets = []
+        for name in get_child_names(path, attr):
+            child_path = f"{path}.{name}" if path else name
+            fqn = f"{child_path}.weight"
+            layer = getattr(owner, name, None)
+            if layer is None:
+                raise ValueError(f"MXFP8 all-gather could not find child projection module at '{child_path}'.")
+            if type(layer) is not torch.nn.Linear:
+                raise ValueError(f"MXFP8 all-gather requires a plain nn.Linear at {fqn}, got {type(layer).__name__}.")
+            targets.append((fqn, layer.weight))
+        return tuple(targets)
+
+    return AllGatherSpec(
+        dtype="mxfp8",
+        collect_targets=collect_targets,
+        build_hook=partial(build_mxfp8_dense_hook, emulated=emulated),
+        key=("torchao_mxfp8", emulated),
+        reject_unselected_aliases=True,
+    )

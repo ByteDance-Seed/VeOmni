@@ -643,7 +643,7 @@ def parallelize_model_fsdp2(
     """
     compile_config = compile_config or CompileConfig()
     active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
-    low_precision_all_gather_state: dict[str, Any] = {}
+    low_precision_all_gather_aliases: dict[str, str] = {}
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import (
             prepare_low_precision_all_gather,
@@ -659,7 +659,7 @@ def parallelize_model_fsdp2(
             compile_enabled=compile_config.enable,
         )
         if active_low_precision_all_gather:
-            low_precision_all_gather_state = prepare_low_precision_all_gather(model, active_low_precision_all_gather)
+            low_precision_all_gather_aliases = prepare_low_precision_all_gather(model, active_low_precision_all_gather)
 
     parallel_state = get_parallel_state()
     if extra_parallel_only and mixed_precision.enable:
@@ -1098,9 +1098,7 @@ def parallelize_model_fsdp2(
     if active_low_precision_all_gather:
         from .fsdp2.low_precision_all_gather import validate_low_precision_all_gather_after_shard
 
-        validate_low_precision_all_gather_after_shard(
-            model, active_low_precision_all_gather, low_precision_all_gather_state
-        )
+        validate_low_precision_all_gather_after_shard(model, low_precision_all_gather_aliases)
     # Persistent ExtraParallel parameters are ignored by every FSDP group and
     # retain their original 2D DTensor identity. Record them after wrapping so
     # gradient clipping can reduce their unique local shards once over the
