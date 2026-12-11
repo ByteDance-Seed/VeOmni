@@ -86,7 +86,6 @@ register_op(
     wrapper=wide_varlen_attention_triton,
     requirement=GpuKernelRequirement(),
     requires=("triton",),
-    default=True,
 )
 
 

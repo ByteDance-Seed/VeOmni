@@ -1148,9 +1148,15 @@ class DiffusionGemmaSharedTextAttention(nn.Module):
         )
 
         rope_impl = getattr(getattr(config, "ops_config", None), "rotary_pos_emb_implementation", None) or "eager"
+        hole_attn_impl = (
+            getattr(getattr(config, "ops_config", None), "dllm_hole_attention_implementation", None) or "eager"
+        )
+        wide_varlen_attn_impl = (
+            getattr(getattr(config, "ops_config", None), "wide_varlen_attention_implementation", None) or "eager"
+        )
         self.veomni_rope = VeomniOp("rope", "full", rope_impl)
-        self.veomni_hole_attn = VeomniOp("dllm_hole_attention", "standard")
-        self.veomni_wide_varlen_attn = VeomniOp("wide_varlen_attention", "standard")
+        self.veomni_hole_attn = VeomniOp("dllm_hole_attention", "standard", hole_attn_impl)
+        self.veomni_wide_varlen_attn = VeomniOp("wide_varlen_attention", "standard", wide_varlen_attn_impl)
         self.veomni_sdpa_attn = VeomniOp("attention", "standard", "veomni_sdpa")
         try:
             self.veomni_flash_varlen_attn: VeomniOp | None = VeomniOp(

@@ -356,8 +356,6 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("kv_round", "standard", "triton", "cuda"),
     ("kv_round", "deepseek_v4", "triton", "cuda"),
     ("kv_round", "fp4", "triton", "cuda"),
-    ("dllm_hole_attention", "standard", "triton", "cuda"),
-    ("wide_varlen_attention", "standard", "triton", "cuda"),
 }
 
 

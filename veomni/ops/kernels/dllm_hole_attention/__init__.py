@@ -102,7 +102,6 @@ register_op(
     wrapper=dllm_hole_attention_triton,
     requirement=GpuKernelRequirement(),
     requires=("triton",),
-    default=True,
 )
 
 

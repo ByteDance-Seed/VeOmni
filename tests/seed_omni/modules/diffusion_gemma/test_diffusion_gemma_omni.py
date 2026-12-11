@@ -631,3 +631,49 @@ def test_diffusion_gemma_config_update_freeze_router_sp_pad_ar_mask_vision_dummy
     te_dg_resumed.load_rng_state_dict(rng_snap)
     out_b_resumed = te_dg_resumed.encode_pre(conversation_list=_make_dg_conv())
     assert torch.equal(out_b["decoder_input_ids"], out_b_resumed["decoder_input_ids"])
+
+
+def test_diffusion_gemma_custom_attention_op_selection():
+    """Custom dLLM attention ops default to eager and honor explicit ops_implementation overrides."""
+    from veomni.arguments import OpsImplementationConfig
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration import (
+        DiffusionGemmaLlmConfig,
+        DiffusionGemmaTextConfig,
+    )
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.modeling import DiffusionGemmaSharedTextAttention
+    from veomni.ops import OP_REGISTRY
+
+    defaults = OpsImplementationConfig()
+    assert defaults.dllm_hole_attention_implementation == "eager"
+    assert defaults.wide_varlen_attention_implementation == "eager"
+
+    text_kwargs = {
+        "vocab_size": 64,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_global_key_value_heads": 2,
+        "head_dim": 8,
+        "global_head_dim": 8,
+        "max_position_embeddings": 64,
+        "sliding_window": 16,
+        "layer_types": ["sliding_attention", "full_attention"],
+    }
+    default_llm_cfg = DiffusionGemmaLlmConfig(backbone_config={"text_config": DiffusionGemmaTextConfig(**text_kwargs)})
+    default_attn = DiffusionGemmaSharedTextAttention(default_llm_cfg.backbone_config.text_config, layer_idx=0)
+    assert default_attn.veomni_hole_attn.impl == "eager"
+    assert default_attn.veomni_wide_varlen_attn.impl == "eager"
+
+    if "triton" in OP_REGISTRY.list_available("dllm_hole_attention", "standard"):
+        triton_llm_cfg = DiffusionGemmaLlmConfig(
+            backbone_config={"text_config": DiffusionGemmaTextConfig(**text_kwargs)},
+            ops_implementation={
+                "dllm_hole_attention_implementation": "triton",
+                "wide_varlen_attention_implementation": "triton",
+            },
+        )
+        triton_attn = DiffusionGemmaSharedTextAttention(triton_llm_cfg.backbone_config.text_config, layer_idx=0)
+        assert triton_attn.veomni_hole_attn.impl == "triton"
+        assert triton_attn.veomni_wide_varlen_attn.impl == "triton"

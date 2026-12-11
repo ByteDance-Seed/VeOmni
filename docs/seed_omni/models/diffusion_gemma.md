@@ -124,7 +124,10 @@ Key knobs (in `train/base.yaml` or per-module `train/modules_train.yaml`):
   `model_config.backbone_config.text_config.attn_dg_prefix: true` under
   `diffusion_gemma_llm` to dispatch the registered
   `VeomniOp("dllm_hole_attention", "standard")` kernel for `flat_seq` and
-  `flat_seq_pack` — `flat_batch` always uses the regular attention path).
+  `flat_seq_pack` — `flat_batch` always uses the regular attention path). Both
+  `dllm_hole_attention_implementation` and `wide_varlen_attention_implementation`
+  default to `eager` (PyTorch SDPA); set them to `triton` under
+  `model.ops_implementation` on CUDA GPUs to opt into the fused Triton kernels.
 - **Ulysses SP**: Only supported under `canvas_batching: flat_seq_pack` with
   `model_config.backbone_config.text_config.attn_dg_prefix: true`.
 
