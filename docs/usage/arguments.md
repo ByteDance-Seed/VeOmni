@@ -74,3 +74,7 @@ Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `d
 `TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig` in `veomni/trainer/text_dpo_trainer.py`: `beta`, `loss_type`, `label_smoothing`, etc.), cloning a frozen reference runtime from `model`.
 
 For complete general field lists and defaults, inspect `veomni/arguments/arguments_types.py` (and `veomni/trainer/text_dpo_trainer.py` for `DPOConfig`).
+
+## Additional configuration
+
+- `data.dyn_bsz_buffer_policy` defaults to `fixed`. `context_aware` uses a per-DP-rank minimum of 24 candidates for 512K or 1M text contexts with main-process total-token dynamic batching and micro-batch size one. It requires `train.dyn_bsz: true`.
