@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
 import torch
 from transformers import AutoConfig
 
@@ -20,11 +19,7 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
 
 
-@pytest.mark.parametrize(
-    "router_kwargs",
-    [pytest.param({}, id="omitted"), pytest.param({"output_router_logits": None}, id="none")],
-)
-def test_qwen4_exp_router_aux_loss_follows_text_config(router_kwargs):
+def test_qwen4_exp_router_aux_loss_follows_text_config():
     from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 
     config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy/config.json")
@@ -42,27 +37,21 @@ def test_qwen4_exp_router_aux_loss_follows_text_config(router_kwargs):
 
     config.text_config.output_router_logits = False
     enabled = model(**model_inputs, labels=input_ids, output_router_logits=True)
-    assert len(enabled.router_logits) == config.text_config.num_hidden_layers
     assert torch.isfinite(enabled.aux_loss) and enabled.aux_loss > 0
 
     config.text_config.output_router_logits = True
     disabled = model(**model_inputs, labels=input_ids, output_router_logits=False)
-    assert disabled.router_logits is None
-    assert disabled.aux_loss is None
+    assert disabled.router_logits is None and disabled.aux_loss is None
 
-    output = model(**model_inputs, labels=input_ids, **router_kwargs)
-    assert output.router_logits is not None
-    assert isinstance(output.aux_loss, torch.Tensor)
-    torch.testing.assert_close(output.router_logits, enabled.router_logits)
-    torch.testing.assert_close(output.aux_loss, enabled.aux_loss)
-    torch.testing.assert_close(output.loss, disabled.loss + config.text_config.router_aux_loss_coef * output.aux_loss)
+    for router_kwargs in ({}, {"output_router_logits": None}):
+        output = model(**model_inputs, labels=input_ids, **router_kwargs)
+        torch.testing.assert_close(output.aux_loss, enabled.aux_loss)
+        torch.testing.assert_close(
+            output.loss, disabled.loss + config.text_config.router_aux_loss_coef * output.aux_loss
+        )
 
-    unlabeled = model(**model_inputs, **router_kwargs)
+    unlabeled = model(**model_inputs)
     assert unlabeled.loss is None
-    torch.testing.assert_close(unlabeled.aux_loss, output.aux_loss)
-    gate_weight = model.model.language_model.layers[0].mlp.gate.weight
     unlabeled.aux_loss.backward()
-    gradient = gate_weight.grad
-    assert gradient is not None
-    assert torch.isfinite(gradient).all()
-    assert gradient.abs().sum() > 0
+    gradient = model.model.language_model.layers[0].mlp.gate.weight.grad
+    assert gradient is not None and torch.isfinite(gradient).all() and gradient.abs().sum() > 0

@@ -2769,17 +2769,17 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             router_attention_mask = (
                 attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
             )
-            local_seq_len = outputs.last_hidden_state.shape[1]
-            if router_attention_mask is not None and router_attention_mask.shape[-1] != local_seq_len:
-                if get_parallel_state().sp_enabled:
-                    router_attention_mask = slice_input_tensor(
-                        router_attention_mask,
-                        dim=-1,
-                        padding=False,
-                        group=get_parallel_state().sp_group,
-                    )
-                elif local_seq_len > 0 and router_attention_mask.shape[-1] > local_seq_len:
-                    router_attention_mask = router_attention_mask[:, -local_seq_len:]
+            if (
+                get_parallel_state().sp_enabled
+                and router_attention_mask is not None
+                and router_attention_mask.shape[-1] != outputs.last_hidden_state.shape[1]
+            ):
+                router_attention_mask = slice_input_tensor(
+                    router_attention_mask,
+                    dim=-1,
+                    padding=False,
+                    group=get_parallel_state().sp_group,
+                )
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.num_experts,

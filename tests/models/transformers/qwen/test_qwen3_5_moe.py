@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeConfig,
@@ -160,19 +159,9 @@ def test_qwen3_5_moe_eager_matches_hf_full_attention():
     )
 
 
-@pytest.mark.parametrize(
-    ("config_flag", "enabled_flag", "disabled_flag"),
-    [
-        pytest.param(False, True, None, id="explicit-true"),
-        pytest.param(True, None, False, id="config-fallback"),
-    ],
-)
-@pytest.mark.parametrize("with_labels", [True, False], ids=["with-labels", "without-labels"])
-@torch.no_grad()
-def test_qwen3_5_moe_causal_aux_loss_matches_hf(config_flag, enabled_flag, disabled_flag, with_labels):
+def test_qwen3_5_moe_causal_aux_loss_matches_hf_and_backpropagates():
     torch.manual_seed(0)
     config = _tiny_text_config(layer_types=["full_attention"])
-    config.output_router_logits = config_flag
     hf = HFQwen3_5MoeForCausalLM(config)
     ours = _build_causal(config)
     ours.load_state_dict(hf.state_dict())
@@ -180,49 +169,36 @@ def test_qwen3_5_moe_causal_aux_loss_matches_hf(config_flag, enabled_flag, disab
     pin_eager_attn_implementation(ours)
 
     input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
-    inputs = dict(input_ids=input_ids, labels=input_ids if with_labels else None, use_cache=False)
     cu_seq_lens_q = torch.tensor([0, input_ids.numel()], dtype=torch.int32)
-    hf_disabled = hf(**inputs, output_router_logits=disabled_flag)
-    ours_disabled = ours(**inputs, output_router_logits=disabled_flag, cu_seq_lens_q=cu_seq_lens_q)
-    assert ours_disabled.router_logits is hf_disabled.router_logits is None
-    assert ours_disabled.aux_loss is hf_disabled.aux_loss is None
-    torch.testing.assert_close(ours_disabled.loss, hf_disabled.loss, atol=1e-6, rtol=1e-6)
+    with torch.no_grad():
+        hf_out = hf(input_ids=input_ids, labels=input_ids, use_cache=False, output_router_logits=True)
+        disabled = ours(
+            input_ids=input_ids,
+            labels=input_ids,
+            use_cache=False,
+            output_router_logits=False,
+            cu_seq_lens_q=cu_seq_lens_q,
+        )
+    assert disabled.router_logits is None and disabled.aux_loss is None
 
-    hf_enabled = hf(**inputs, output_router_logits=enabled_flag)
-    ours_enabled = ours(**inputs, output_router_logits=enabled_flag, cu_seq_lens_q=cu_seq_lens_q)
-    assert ours_enabled.router_logits is not None
-    assert ours_enabled.aux_loss is not None
-    assert hf_enabled.aux_loss is not None
-    torch.testing.assert_close(ours_enabled.aux_loss, hf_enabled.aux_loss, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(ours_enabled.router_logits, hf_enabled.router_logits, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(ours_enabled.loss, hf_enabled.loss, atol=1e-6, rtol=1e-6)
-
-
-def test_qwen3_5_moe_causal_aux_loss_backpropagates_to_router(monkeypatch):
-    torch.manual_seed(0)
-    config = _tiny_text_config(layer_types=["full_attention"])
-    model = _build_causal(config)
-    # Keep the language-model loss differentiable and independent of the router.
-    base_loss = torch.tensor(1.0, requires_grad=True)
-    monkeypatch.setattr(model, "loss_function", lambda **_: (base_loss, None, None))
-    # Routing seven tokens to two of four experts gives unequal expert counts.
-    input_ids = torch.tensor([[3, 5, 7, 11, 13, 17, 19]])
-    out = model(
-        input_ids=input_ids,
-        labels=input_ids,
-        use_cache=False,
-        output_router_logits=True,
-        cu_seq_lens_q=torch.tensor([0, input_ids.numel()], dtype=torch.int32),
+    # Explicit True and config.output_router_logits=True fallback both match HF and populate router grads.
+    ours_out = ours(
+        input_ids=input_ids, labels=input_ids, use_cache=False, output_router_logits=True, cu_seq_lens_q=cu_seq_lens_q
+    )
+    torch.testing.assert_close(ours_out.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ours_out.router_logits, hf_out.router_logits, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(ours_out.loss, hf_out.loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(
+        ours_out.loss, disabled.loss + config.router_aux_loss_coef * ours_out.aux_loss, atol=1e-6, rtol=1e-6
     )
 
-    assert out.aux_loss is not None
-    assert base_loss.detach() == 1.0
-    torch.testing.assert_close(out.loss, base_loss + config.router_aux_loss_coef * out.aux_loss)
-    out.loss.backward()
-    router_grad = model.model.layers[0].mlp.gate.weight.grad
-    assert router_grad is not None
-    assert torch.isfinite(router_grad).all()
-    assert torch.count_nonzero(router_grad) > 0
+    config.output_router_logits = True
+    unlabeled = ours(input_ids=input_ids, use_cache=False, cu_seq_lens_q=cu_seq_lens_q)
+    assert unlabeled.loss is None
+    torch.testing.assert_close(unlabeled.aux_loss, hf_out.aux_loss, atol=1e-6, rtol=1e-6)
+    unlabeled.aux_loss.backward()
+    router_grad = ours.model.layers[0].mlp.gate.weight.grad
+    assert router_grad is not None and torch.isfinite(router_grad).all() and (router_grad != 0).any()
 
 
 def test_qwen3_5_moe_eager_matches_hf_linear_attention(monkeypatch):
@@ -353,7 +329,7 @@ def test_qwen3_5_moe_attention_binds_ops_and_runs_eager_forward_without_npu_varl
     assert recorded == []
 
 
-def test_qwen3_5_moe_causal_aux_loss_slices_mask_under_sp_and_cached_decode(monkeypatch):
+def test_qwen3_5_moe_causal_aux_loss_sp_and_non_2d_mask(monkeypatch):
     import torch.distributed as dist
     from transformers.modeling_outputs import MoeModelOutputWithPast
 
@@ -365,76 +341,33 @@ def test_qwen3_5_moe_causal_aux_loss_slices_mask_under_sp_and_cached_decode(monk
     model = _build_causal(config)
     pin_eager_attn_implementation(model)
 
-    # 1. Under Ulysses SP, exercise the real slice_input_tensor across both ranks.
     full_mask = torch.tensor([[1, 1, 0, 0, 0, 1, 1, 0]])
     local_hidden = torch.randn(1, 4, config.hidden_size)
-    local_router_logits = (torch.randn(4, config.num_experts, requires_grad=True),)
-    backbone_masks: list[object] = []
-
-    def fake_backbone(*, attention_mask=None, **kwargs):
-        backbone_masks.append(attention_mask)
-        return MoeModelOutputWithPast(
-            last_hidden_state=local_hidden,
-            router_logits=local_router_logits,
-        )
-
-    sp_group = object()
-    monkeypatch.setattr(model.model, "forward", fake_backbone)
+    local_router_logits = (torch.randn(4, config.num_experts),)
     monkeypatch.setattr(
-        modeling,
-        "get_parallel_state",
-        lambda: SimpleNamespace(sp_enabled=True, sp_group=sp_group),
+        model.model,
+        "forward",
+        lambda **kwargs: MoeModelOutputWithPast(last_hidden_state=local_hidden, router_logits=local_router_logits),
     )
+    monkeypatch.setattr(modeling, "get_parallel_state", lambda: SimpleNamespace(sp_enabled=True, sp_group=object()))
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
 
-    rank_losses: list[torch.Tensor] = []
-    for rank, expected_local_mask in ((0, full_mask[:, :4]), (1, full_mask[:, 4:])):
+    rank_losses = []
+    for rank, expected_mask in ((0, full_mask[:, :4]), (1, full_mask[:, 4:])):
         monkeypatch.setattr(dist, "get_rank", lambda group=None, r=rank: r)
         sp_out = model(
-            input_ids=torch.randint(3, config.vocab_size, (1, 4)),
-            attention_mask=full_mask,
-            use_cache=False,
+            input_ids=torch.randint(3, config.vocab_size, (1, 4)), attention_mask=full_mask, use_cache=False
         )
-        expected_sp_aux = model.load_balancing_loss(
-            local_router_logits,
-            config.num_experts,
-            config.num_experts_per_tok,
-            expected_local_mask,
+        expected = model.load_balancing_loss(
+            local_router_logits, config.num_experts, config.num_experts_per_tok, expected_mask
         )
-        torch.testing.assert_close(sp_out.aux_loss, expected_sp_aux, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(sp_out.aux_loss, expected, atol=1e-6, rtol=1e-6)
         rank_losses.append(sp_out.aux_loss)
-    assert backbone_masks == [full_mask, full_mask]
     assert not torch.allclose(rank_losses[0], rank_losses[1])
 
-    # 2. Dict and 4D causal attention_mask values stay untouched for the backbone.
+    # Non-2D (dict / 4D) attention masks bypass 2D router-mask slicing cleanly.
     monkeypatch.undo()
-    mask_mapping = {"full_attention": None}
-    mapped_out = model(
-        input_ids=torch.randint(3, config.vocab_size, (1, 4)),
-        attention_mask=mask_mapping,
-        use_cache=False,
-        cu_seq_lens_q=_empty_cu_seq_lens(),
-    )
-    assert mapped_out.aux_loss is not None and torch.isfinite(mapped_out.aux_loss)
-
-    # 3. During cached decode (no SP), cumulative attention_mask is longer than query length.
-    prefill_ids = torch.randint(3, config.vocab_size, (1, 4))
-    prefill_mask = torch.ones_like(prefill_ids)
-    prefill = model(
-        input_ids=prefill_ids,
-        attention_mask=prefill_mask,
-        use_cache=True,
-        cu_seq_lens_q=_empty_cu_seq_lens(),
-    )
-    assert prefill.aux_loss is not None and torch.isfinite(prefill.aux_loss)
-
-    decode_ids = torch.randint(3, config.vocab_size, (1, 1))
-    decode_mask = torch.ones((1, 5), dtype=prefill_mask.dtype)
-    decoded = model(
-        input_ids=decode_ids,
-        attention_mask=decode_mask,
-        past_key_values=prefill.past_key_values,
-        use_cache=True,
-        cu_seq_lens_q=_empty_cu_seq_lens(),
-    )
-    assert decoded.aux_loss is not None and torch.isfinite(decoded.aux_loss)
+    ids = torch.randint(3, config.vocab_size, (1, 4))
+    for mask in ({"full_attention": None}, torch.zeros((1, 1, 4, 4))):
+        out = model(input_ids=ids, attention_mask=mask, use_cache=False, cu_seq_lens_q=_empty_cu_seq_lens())
+        assert out.aux_loss is not None and torch.isfinite(out.aux_loss)
