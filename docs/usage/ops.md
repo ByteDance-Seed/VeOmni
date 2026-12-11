@@ -64,3 +64,43 @@ FlashAttention (`flash_attention_2`/`3`/`4`), `flex_attention`, and `magi_attent
 - **FlexAttention (`attn_implementation: flex_attention`)**: models construct a native `BlockMask` (head-broadcast `BlockMask.shape[1] == 1` required under Ulysses SP); the adapter slices 1D `s_aux` tensors to rank-local query heads and restores LSE layout.
 - **Ulysses SP transport**: exchanges local-sequence/global-head Q/K/V to full-sequence/local-head tensors before kernel execution and reverses the layout afterward; pass `skip_ulysses=True` for submodules that execute independently of the active Ulysses group.
 - **Qwen-Image masked joint attention**: on FlashAttention rows (`flash_attention_2`/`3`/`4`, `veomni_flash_attention_*`), masked joint attention packs kept tokens into one varlen call without attending to padding and requires an exact 2-D `(batch_size, joint_len)` boolean or binary-integer keep-mask; select `sdpa` / `veomni_sdpa` for 4-D query-specific masks.
+
+## FP32 expert weight gradients on NPU
+
+Qwen4-Exp SFT can opt into FP32 expert weight gradients with:
+
+```yaml
+model:
+  accelerator:
+    fsdp_config:
+      low_precision_reduce_scatter_comm: false
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        npu_expert_fp32_wgrad: true
+```
+
+The default is `false`. With the option enabled, expert master weights and their
+FSDP unsharded representation stay FP32; the fused NPU MoE casts weights to
+BF16 inside the custom autograd function for the forward and input gradient,
+while its grouped weight-gradient GEMM and gradient reduction use FP32. This
+avoids rounding each local expert gradient to BF16 before reduction; it does
+not make the rest of the model's BF16 computation equivalent to FP32.
+
+The current integration requires Qwen4-Exp SiLU `fused_npu`, FSDP2, TP=PP=1,
+FP32 reduction, native communication, and `torch.compile` disabled. Each rank
+validates its local precision settings and constructed expert modules before
+FSDP wrapping. As with the rest of the trainer configuration, all ranks must
+use the same settings. SeedOmni `ModuleRuntime` rejects the opt-in when enabled
+in its resolved per-module accelerator configuration, regardless of `fsdp_scope`.
+Composed Omni wraps and custom model parallelization also reject the opt-in. MoE
+LoRA expert wrappers reject the opt-in because
+their separate kernel is not covered. DPO keeps the option on the policy and
+disables this weight-gradient-only option on its frozen reference model. Resume
+configuration checks are not wired by this option yet. Keep the setting fixed
+across checkpoint save and resume when comparing training trajectories.
+
+FP32 expert all-gathers and temporary FP32 GEMM operands can increase memory,
+communication and compute time. Measure them on the target model and topology
+before adopting this experimental option in a production configuration.
