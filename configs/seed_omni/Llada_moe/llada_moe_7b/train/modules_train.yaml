@@ -1,0 +1,16 @@
+# Per-module training overrides for LLaDA-MoE (SeedOmni).
+#
+# Reuses `llada_text_encoder` for embed_tokens / lm_head / tokenizer and pairs
+# it with the sparse `llada_moe_llm` backbone.
+llada_text_encoder:
+  model_path: llada_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+llada_moe_llm:
+  model_path: llada_moe_llm
+  accelerator:
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false

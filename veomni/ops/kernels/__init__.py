@@ -20,6 +20,7 @@ Callers resolve rows through ``veomni.ops``, not this package.
 
 from . import async_ulysses as _async_ulysses  # noqa: F401
 from . import attention as _attention  # noqa: F401
+from . import dllm_hole_attention as _dllm_hole_attention  # noqa: F401
 from . import dsa as _dsa  # noqa: F401
 from . import gated_delta_rule as _gated_delta_rule  # noqa: F401
 from . import gated_mlp as _gated_mlp  # noqa: F401
@@ -37,3 +38,4 @@ from . import qsa_indexer as _qsa_indexer  # noqa: F401
 from . import rms_norm as _rms_norm  # noqa: F401
 from . import rope as _rope  # noqa: F401
 from . import situ_and_mul as _situ_and_mul  # noqa: F401
+from . import wide_varlen_attention as _wide_varlen_attention  # noqa: F401
