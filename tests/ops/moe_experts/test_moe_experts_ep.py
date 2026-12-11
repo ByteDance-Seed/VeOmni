@@ -39,7 +39,14 @@ from tests.ops.tol import (
 from tests.ops.utils import assert_close_with_error, assert_reference_signal
 from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.distributed.moe import EPGroupGemm, EPMergedFc1GroupGemm
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device, is_sm90_or_above
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_XPU_AVAILABLE,
+    get_device_type,
+    get_dist_comm_backend,
+    get_torch_device,
+    is_sm90_or_above,
+)
 from veomni.utils.import_utils import is_fused_moe_available, is_quack_gemm_available
 
 
@@ -47,8 +54,8 @@ _EP_DISPATCH_PLAN = LaunchSpec(nproc=2, device="accelerator")
 
 
 def _skip_if_unsupported():
-    if not IS_CUDA_AVAILABLE:
-        pytest.skip("CUDA is required for fused MoE EP tests.")
+    if not (IS_CUDA_AVAILABLE or IS_XPU_AVAILABLE):
+        pytest.skip("CUDA or Intel XPU is required for fused MoE EP tests.")
     if not is_fused_moe_available():
         pytest.skip("Triton fused MoE is not available in this environment.")
 
@@ -633,7 +640,7 @@ def _distributed_standard_ep_worker(rank, merged, activation, impl, endpoint):
 
     world = _EP_DISPATCH_PLAN.nproc
     get_torch_device().set_device(rank)
-    dist.init_process_group("nccl", store=endpoint.connect(), rank=rank, world_size=world)
+    dist.init_process_group(get_dist_comm_backend(), store=endpoint.connect(), rank=rank, world_size=world)
     try:
         device = torch.device(get_device_type(), rank)
         generator = torch.Generator().manual_seed(20261105)

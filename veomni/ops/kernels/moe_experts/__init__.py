@@ -27,6 +27,7 @@ from ...platform import (
     MluKernelRequirement,
     NpuKernelRequirement,
     NvidiaGpuPlatform,
+    XpuKernelRequirement,
 )
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
@@ -121,6 +122,17 @@ register_op(
     description="Triton grouped-GEMM routed SwiGLU MoE experts",
     wrapper=standard_triton.wrapper,
     requirement=MluKernelRequirement(),
+    requires=("triton",),
+    default=True,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "fused_triton",
+    description="Triton grouped-GEMM routed SwiGLU MoE experts",
+    wrapper=standard_triton.wrapper,
+    requirement=XpuKernelRequirement(),
     requires=("triton",),
     default=True,
 )

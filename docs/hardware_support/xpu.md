@@ -19,7 +19,7 @@ Container images that already ship the XPU PyTorch stack, such as `vllm/vllm-ope
 
 ## Configuration
 
-Intel GPU runs every op on its `eager` backend: the per-op fields (`rms_norm_implementation`, `moe_implementation`, and so on) resolve to `eager` when left unset. Set the attention backend explicitly, since the default `flash_attention_2` is not registered for Intel GPU in VeOmni yet:
+Intel GPU runs most ops on their `eager` backend: per-op fields such as `rms_norm_implementation` resolve to `eager` when left unset. `moe_implementation` resolves to `fused_triton`, the same Triton grouped-GEMM kernel as on GPU. Set the attention backend explicitly, since the default `flash_attention_2` is not registered for Intel GPU in VeOmni yet:
 
 ```bash
 --model.ops_implementation.attn_implementation sdpa
@@ -41,8 +41,8 @@ bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
 
 ## Known Limitations
 
-- **No fused kernels yet.** Liger, fused MoE and the other CUDA kernels are not available, and the FlashAttention backends are not registered for Intel GPU yet; ops run on `eager` and attention on `sdpa`.
+- **Kernel rows are not registered for Intel GPU yet.** VeOmni registers its Liger and most Triton rows for CUDA, MLU or NPU only, so on Intel GPU an unset op resolves to `eager` and an explicit `liger_kernel` is rejected as not registered for `xpu`. The kernels themselves are mostly Triton, but they have not been validated on Intel GPU in VeOmni. Rows registered for any device, such as `sdpa` and the `chunk_loss` cross-entropy, can be selected. The exception is the `fused_triton` MoE experts row, which is registered for Intel GPU; its LoRA and `swiglu_oai` variants are not. The FlashAttention backends are not registered for Intel GPU yet; use `sdpa` for attention.
 - **No linear-attention models yet.** Models with gated delta net layers, such as Qwen3.5, need the `fla` kernels for packed sequences, and those are not registered for Intel GPU.
-- **No expert parallelism.** Set `model.accelerator.ep_size=1` until an XPU-compatible implementation is available.
+- **Expert parallelism: set `CCL_BUFFER_CACHE=0`.** `ep_size > 1` runs with the `eager` and `fused_triton` MoE rows. With oneCCL's default environment, training runs with expert parallelism on Intel Arc Pro B60 failed in their first collectives with `OUT_OF_RESOURCES`; setting `CCL_BUFFER_CACHE=0` in the launch environment avoided it in runs on 2 and 4 cards.
 - **Low-precision ReduceScatter transport is CUDA-only.**
 - **No `torch.compile` or async activation offload.** `model.accelerator.torch_compile.enable` is CUDA-only and raises on Intel GPU; async activation offload runs only on CUDA and NPU and leaves activations on the Intel GPU.

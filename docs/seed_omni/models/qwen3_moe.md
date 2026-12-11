@@ -235,7 +235,7 @@ own, inference loads every module eager):
 `from_pretrained(device_map='auto')`, so FSDP2/EP are off and every expert's
 weights sit on one device. The experts kernel is unchanged by this file
 (`moe_implementation` is unset in `base.yaml`, so each host takes its own
-default: `fused_triton` on CUDA/MLU, `fused_npu` on Ascend); pass
+default: `fused_triton` on CUDA/MLU/Intel XPU, `fused_npu` on Ascend); pass
 `--model.ops_implementation.moe_implementation eager` to run the plain PyTorch
 loop instead. `infer/modules_infer_eager.yaml` only switches the *wrap* mode, not
 the experts kernel. No torchrun / EP.

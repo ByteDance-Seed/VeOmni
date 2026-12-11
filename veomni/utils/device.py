@@ -39,7 +39,7 @@ IS_XPU_AVAILABLE = hasattr(torch, "xpu") and torch.xpu.is_available()
 if IS_NPU_AVAILABLE:
     torch.npu.config.allow_internal_format = False
 
-MOE_TRITON_DEVICE_TYPES = ("cuda", "mlu")
+MOE_TRITON_DEVICE_TYPES = ("cuda", "mlu", "xpu")
 # Backends whose torch build registers a ``torch._fused_adamw_`` kernel.
 FUSED_ADAMW_DEVICE_TYPES = ("cuda", "npu")
 # Backends the swap optimizer's async copy streams are validated on; other
@@ -123,7 +123,7 @@ def normalize_cuda_device(device: torch.types.Device | int | None = None) -> tor
 
 
 def is_moe_kernel_supported(device: torch.device | str) -> bool:
-    """Return True if ``device`` is one of the supported accelerator types (CUDA/MLU)."""
+    """Return True if ``device`` is one of the supported accelerator types (CUDA/MLU/XPU)."""
     device_type = getattr(device, "type", device)
     return str(device_type) in MOE_TRITON_DEVICE_TYPES
 

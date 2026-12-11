@@ -539,6 +539,161 @@ def group_gemm_same_mn_kernel(
     store_block_with_pred_2d(c_block_ptr, out.to(c_block_ptr.dtype.element_ty), M_ALIGNED, N_ALIGNED)
 
 
+@triton.heuristics(
+    values={
+        "M_ALIGNED": lambda args: args["M"] % args["BLOCK_M"] == 0,
+        "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
+    }
+)
+@triton.jit
+def group_gemm_same_mn_ptr_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    cumsum_K,
+    total_K,  # Used for generating algo. key only.
+    G: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TRANSPOSE_A: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+    ACCUMULATE_TO_C: tl.constexpr,
+    GROUP: tl.constexpr,
+    M_ALIGNED: tl.constexpr,
+    N_ALIGNED: tl.constexpr,
+):
+    """Same math as ``group_gemm_same_mn_kernel`` with plain pointer arithmetic.
+
+    For Triton builds without ``tl.make_block_ptr`` (Intel ``triton-xpu`` 3.9). Offsets are recomputed every
+    iteration and there is no early return: carrying pointer tensors through the loop, or returning early,
+    made the Intel backend fail with ``PassManager::run failed``. ``k == 0`` needs no special case, the loop
+    runs zero times and the output is zeroed (or left as is when accumulating).
+    """
+    m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
+    gid = tl.program_id(1).to(tl.int64)
+    gtid_start = tl.load(cumsum_K + gid - 1, mask=gid > 0, other=0).to(tl.int64)
+    gtid_end = tl.load(cumsum_K + gid).to(tl.int64)
+    k = gtid_end - gtid_start
+
+    a_base = a_ptr + gtid_start * M
+    b_base = b_ptr + gtid_start * N
+    offs_m = (m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    offs_n = (n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+    m_mask = offs_m < M
+    n_mask = offs_n < N
+    c_ptrs = c_ptr + gid * M * N + offs_m[:, None] * N + offs_n[None, :]
+    c_mask = m_mask[:, None] & n_mask[None, :]
+
+    if ACCUMULATE_TO_C:
+        out = tl.load(c_ptrs, mask=c_mask, other=0.0).to(tl.float32)
+    else:
+        out = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, k, BLOCK_K):
+        kk = k0 + offs_k
+        k_mask = kk < k
+        if TRANSPOSE_A:
+            a_ptrs = a_base + offs_m[:, None] + kk[None, :] * M
+        else:
+            a_ptrs = a_base + offs_m[:, None] * k + kk[None, :]
+        if TRANSPOSE_B:
+            b_ptrs = b_base + kk[:, None] + offs_n[None, :] * k
+        else:
+            b_ptrs = b_base + kk[:, None] * N + offs_n[None, :]
+        a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+        out += tl.dot(a, b)
+
+    tl.store(c_ptrs, out.to(c_ptr.dtype.element_ty), mask=c_mask)
+
+
+@triton.jit
+def group_gemm_same_mn_td_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    cumsum_K,
+    G: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    """``group_gemm_same_mn_kernel`` for ``TRANSPOSE_A=True, TRANSPOSE_B=False`` (the only layout the MoE callers use)
+    written with tensor descriptors, the successor of the block pointers newer Triton removed.
+
+    Per expert ``out[g] = A_g^T @ B_g`` with ``A_g`` of shape ``(k, M)`` and ``B_g`` of shape ``(k, N)``. Descriptors
+    zero-fill out-of-bounds tiles, so ragged ``k`` and empty experts (``k == 0``, output zeroed) need no masks.
+    Device-side descriptors need a Triton allocator, see ``_ensure_triton_allocator``.
+    """
+    m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
+    gid = tl.program_id(1).to(tl.int64)
+    start = tl.load(cumsum_K + gid - 1, mask=gid > 0, other=0).to(tl.int64)
+    end = tl.load(cumsum_K + gid).to(tl.int64)
+    k = (end - start).to(tl.int32)
+    a_desc = tl.make_tensor_descriptor(a_ptr + start * M, shape=[k, M], strides=[M, 1], block_shape=[BLOCK_K, BLOCK_M])
+    b_desc = tl.make_tensor_descriptor(b_ptr + start * N, shape=[k, N], strides=[N, 1], block_shape=[BLOCK_K, BLOCK_N])
+    c_desc = tl.make_tensor_descriptor(
+        c_ptr + gid * M * N, shape=[M, N], strides=[N, 1], block_shape=[BLOCK_M, BLOCK_N]
+    )
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, k, BLOCK_K):
+        a = a_desc.load([k0, m * BLOCK_M])
+        b = b_desc.load([k0, n * BLOCK_N])
+        acc += tl.dot(tl.trans(a), b)
+    c_desc.store([m * BLOCK_M, n * BLOCK_N], acc.to(c_desc.dtype))
+
+
+#: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
+#: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
+#: it compiles and, the first time compilation reports that, switches for good to the first fallback that compiles.
+#: The order is per device type because the best fallback differs (TFLOPS, bf16, 32 experts, 32k tokens):
+#:   Intel B60:  tensor-descriptor 65-87 vs pointer-arithmetic 22-26
+#:   NVIDIA A100: pointer-arithmetic 195 vs tensor-descriptor 145-160 (block-pointer original: 189)
+#: Unlisted devices take the pointer-arithmetic kernel: it compiles everywhere and matched block pointers on A100.
+_SAME_MN_KERNEL = group_gemm_same_mn_kernel
+_FALLBACK_NAMES = {
+    group_gemm_same_mn_td_kernel: "tensor-descriptor",
+    group_gemm_same_mn_ptr_kernel: "pointer-arithmetic",
+}
+_FALLBACK_ORDER = {"xpu": (group_gemm_same_mn_td_kernel, group_gemm_same_mn_ptr_kernel)}
+_DEFAULT_FALLBACK_ORDER = (group_gemm_same_mn_ptr_kernel, group_gemm_same_mn_td_kernel)
+_TD_WARPS = {"xpu": 8}  # 128x128x32 tiles: 8 warps is best on Intel B60, 4 (Triton default here) on A100
+
+
+def _fallback_kernels(device_type: str) -> list:
+    order = _FALLBACK_ORDER.get(device_type, _DEFAULT_FALLBACK_ORDER)
+    has_td = hasattr(tl, "make_tensor_descriptor")
+    return [k for k in order if k is not group_gemm_same_mn_td_kernel or has_td]
+
+
+def _block_ptr_removed(exc: Exception) -> bool:
+    return "Block pointers have been removed" in str(exc)
+
+
+def _ensure_triton_allocator() -> None:
+    """Device-side tensor descriptors need scratch memory from a Triton allocator.
+
+    The allocator is process-global, so only install ours when nobody has installed one.
+    """
+    try:
+        from triton.runtime import _allocation
+
+        if not isinstance(_allocation._allocator.get(), _allocation.NullAllocator):
+            return
+    except (ImportError, AttributeError):
+        pass
+    triton.set_allocator(
+        lambda size, alignment, stream: torch.empty(size, dtype=torch.int8, device=get_torch_device().current_device())
+    )
+
+
 def group_gemm_same_mn(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -549,6 +704,7 @@ def group_gemm_same_mn(
     transpose_b: bool = False,
 ):
     """Python launch for ``group_gemm_same_mn_kernel``."""
+    global _SAME_MN_KERNEL
     G, M, N = c.shape
 
     assert a.dtype in [torch.bfloat16, torch.float16], a.dtype
@@ -562,13 +718,19 @@ def group_gemm_same_mn(
     assert len(cumsum_K) == c.shape[0], f"{len(cumsum_K), c.shape}"
     assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous(), "Not implemented: Noncontiguous input."
 
-    with get_torch_device().device(a.device):
-        group_gemm_same_mn_kernel[
-            lambda x: (
-                triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]),
-                x["G"],
+    def _launch(kernel):
+        if kernel is group_gemm_same_mn_td_kernel and not (transpose_a and not transpose_b):
+            kernel = (
+                group_gemm_same_mn_ptr_kernel  # the descriptor kernel only implements the layout every caller uses
             )
-        ](
+        grid = lambda x: (triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]), x["G"])  # noqa: E731
+        if kernel is group_gemm_same_mn_td_kernel:
+            _ensure_triton_allocator()
+            kernel[grid](
+                a, b, c, cumsum_K, G=G, M=M, N=N, num_warps=_TD_WARPS.get(a.device.type, 4), **_GROUP_GEMM_BLOCK
+            )
+            return
+        kernel[grid](
             a_ptr=a,
             b_ptr=b,
             c_ptr=c,
@@ -582,3 +744,26 @@ def group_gemm_same_mn(
             ACCUMULATE_TO_C=False,
             **_GROUP_GEMM_BLOCK,
         )
+
+    with get_torch_device().device(a.device):
+        try:
+            _launch(_SAME_MN_KERNEL)
+        except Exception as exc:
+            # Only the one-time block-pointer removal switches kernels; any other error, including one
+            # from a fallback already in use, propagates.
+            if _SAME_MN_KERNEL is not group_gemm_same_mn_kernel or not _block_ptr_removed(exc):
+                raise
+            candidates = _fallback_kernels(a.device.type)
+            for kernel in candidates:
+                try:
+                    _launch(kernel)
+                except Exception:
+                    if kernel is candidates[-1]:
+                        raise
+                    continue
+                logger.warning_rank0(
+                    "MoE wgrad grouped GEMM: this Triton build has no block pointers, "
+                    f"using the {_FALLBACK_NAMES[kernel]} kernel."
+                )
+                _SAME_MN_KERNEL = kernel
+                break
