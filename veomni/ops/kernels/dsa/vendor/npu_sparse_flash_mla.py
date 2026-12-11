@@ -1,5 +1,6 @@
 from functools import lru_cache
-from typing import Optional
+from itertools import accumulate
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -127,6 +128,90 @@ def get_sparse_flash_mla_grad_metadata(
     return grad_metadata
 
 
+class _TndPlan(NamedTuple):
+    """The boundaries and mask metadata of one packed TND geometry.
+
+    A packed call states its geometry as Python lengths, so everything here is
+    built from the host: no boundary is read back off the device, and the
+    metadata op runs once per geometry instead of once per layer.
+    """
+
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_ori_kv: torch.Tensor
+    cu_seqlens_cmp_kv: torch.Tensor
+    cmp_residual_kv: Optional[torch.Tensor]
+    metadata: object
+    max_seqlen_q: int
+    max_seqlen_ori_kv: int
+    max_seqlen_cmp_kv: int
+
+
+@lru_cache(maxsize=8)
+def get_sparse_flash_mla_tnd_plan(
+    q_lengths: tuple[int, ...],
+    kv_lengths: tuple[int, ...],
+    cmp_ratio: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    head_dim: int,
+    cmp_topk: int,
+    has_cmp: bool,
+    ori_mask_mode: int,
+    cmp_mask_mode: int,
+    ori_win_left: int,
+    ori_win_right: int,
+    device: torch.device,
+) -> _TndPlan:
+    """The TND boundaries, mask metadata and maxima one set of segments implies.
+
+    ``kv_lengths`` are pre-compression, so a segment may be longer than its query
+    segment: that prefix is what a context-parallel shard still attends to.
+    """
+    cu_seqlens_q = torch.tensor([0, *accumulate(q_lengths)], dtype=torch.int32, device=device)
+    cu_seqlens_ori_kv = torch.tensor([0, *accumulate(kv_lengths)], dtype=torch.int32, device=device)
+    cu_seqlens_cmp_kv, max_seqlen_cmp_kv = get_cmp_cu_seqlens(cu_seqlens_ori_kv, cmp_ratio)
+    cmp_residual_kv = (
+        torch.tensor([length % cmp_ratio for length in kv_lengths], dtype=torch.int32, device=device)
+        if has_cmp
+        else None
+    )
+    metadata = _custom_ops().sparse_flash_mla_metadata(
+        num_heads_q=num_heads_q,
+        num_heads_kv=num_heads_kv,
+        head_dim=head_dim,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+        cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
+        cmp_residual_kv=cmp_residual_kv,
+        ori_topk_length=None,
+        cmp_topk_length=None,
+        batch_size=len(q_lengths),
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_ori_kv=max(kv_lengths),
+        max_seqlen_cmp_kv=max_seqlen_cmp_kv,
+        cmp_topk=cmp_topk,
+        cmp_ratio=cmp_ratio,
+        ori_mask_mode=ori_mask_mode,
+        cmp_mask_mode=cmp_mask_mode,
+        ori_win_left=ori_win_left,
+        ori_win_right=ori_win_right,
+        layout_q="TND",
+        layout_kv="TND",
+        has_ori_kv=True,
+        has_cmp_kv=has_cmp,
+    )
+    return _TndPlan(
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+        cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
+        cmp_residual_kv=cmp_residual_kv,
+        metadata=metadata,
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_ori_kv=max(kv_lengths),
+        max_seqlen_cmp_kv=max_seqlen_cmp_kv,
+    )
+
+
 class SparseFlashMlaFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -137,10 +222,8 @@ class SparseFlashMlaFunction(torch.autograd.Function):
         cmp_sparse_indices: torch.Tensor,
         ori_block_table: torch.Tensor,
         cmp_block_table: torch.Tensor,
-        cmp_residual_kv: torch.Tensor,
-        cu_seqlens_q: torch.Tensor,
-        cu_seqlens_ori_kv: torch.Tensor,
-        cu_seqlens_cmp_kv: torch.Tensor,
+        cmp_residual_kv: Optional[torch.Tensor],
+        plan: Optional[_TndPlan],
         sinks: torch.Tensor,
         softmax_scale: float,
         cmp_ratio: int,
@@ -155,6 +238,7 @@ class SparseFlashMlaFunction(torch.autograd.Function):
         has_cmp = cmp_kv is not None
 
         if layout_q == "BSND":
+            cu_seqlens_q = cu_seqlens_ori_kv = cu_seqlens_cmp_kv = None
             B, S1, N1, D = q.shape
             S2 = ori_kv.shape[1]
             N2 = ori_kv.shape[2]
@@ -180,39 +264,17 @@ class SparseFlashMlaFunction(torch.autograd.Function):
                 layout_kv,
             )
         else:
+            cu_seqlens_q = plan.cu_seqlens_q
+            cu_seqlens_ori_kv = plan.cu_seqlens_ori_kv
+            cu_seqlens_cmp_kv = plan.cu_seqlens_cmp_kv
+            cmp_residual_kv = plan.cmp_residual_kv
             S1, N1, D = q.shape
             S2, N2, _ = ori_kv.shape
             B = len(cu_seqlens_q) - 1
-            seqlens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-            max_seqlen_q = seqlens_q.max().item()
-            seqlens_kv = cu_seqlens_ori_kv[1:] - cu_seqlens_ori_kv[:-1]
-            max_seqlen_kv = seqlens_kv.max().item()
-            max_seqlen_cmp_kv = (seqlens_kv // cmp_ratio).max().item()
-            metadata = _custom_ops().sparse_flash_mla_metadata(
-                num_heads_q=N1,
-                num_heads_kv=N2,
-                head_dim=D,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-                cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
-                cmp_residual_kv=cmp_residual_kv,
-                ori_topk_length=None,
-                cmp_topk_length=None,
-                batch_size=B,
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_ori_kv=max_seqlen_kv,
-                max_seqlen_cmp_kv=max_seqlen_cmp_kv,
-                cmp_topk=K,
-                cmp_ratio=cmp_ratio,
-                ori_mask_mode=ori_mask_mode,
-                cmp_mask_mode=cmp_mask_mode,
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
-                layout_q=layout_q,
-                layout_kv=layout_kv,
-                has_ori_kv=True,
-                has_cmp_kv=has_cmp,
-            )
+            max_seqlen_q = plan.max_seqlen_q
+            max_seqlen_kv = plan.max_seqlen_ori_kv
+            max_seqlen_cmp_kv = plan.max_seqlen_cmp_kv
+            metadata = plan.metadata
 
         result, softmax_lse = _custom_ops().sparse_flash_mla(
             q,
@@ -381,9 +443,7 @@ class SparseFlashMlaFunction(torch.autograd.Function):
             None,  # ori_block_table
             None,  # cmp_block_table
             None,  # cmp_residual_kv
-            None,  # cu_seqlens_q
-            None,  # cu_seqlens_ori_kv
-            None,  # cu_seqlens_cmp_kv
+            None,  # plan
             dsinks,  # sinks
             None,  # softmax_scale
             None,  # cmp_ratio
@@ -411,8 +471,26 @@ def npu_sparse_flash_mla(
     sinks: Optional[torch.Tensor] = None,
     cmp_residual_kv: Optional[torch.Tensor] = None,
     packed_sequence_slices=None,
+    packed_kv_lengths: Optional[tuple[int, ...]] = None,
 ) -> torch.Tensor:
-    """Sparse shared-KV attention with BSND and packed TND dispatch."""
+    """Sparse shared-KV attention with BSND and packed TND dispatch.
+
+    ``packed_kv_lengths`` optionally states each packed segment's KV extent as the
+    Python lengths the adapter already knows. Left out, a packed call keeps the
+    original contract where every segment's KV is exactly its query segment.
+    Given, TND serves a query segment that is a suffix of a longer KV segment,
+    which is the prefix a context-parallel shard still attends to. Because the
+    extents stay on the host, the boundaries, the mask metadata and the
+    per-segment pre-compression remainders are built once per geometry by
+    ``get_sparse_flash_mla_tnd_plan`` instead of once per layer. On the TND
+    layout that remainder is derived per segment from those lengths, so
+    ``cmp_residual_kv`` applies to the BSND layout only.
+
+    Only a packed call (more than one segment) can carry per-segment KV extents.
+    A single-segment call runs the BSND layout, which expresses the same prefix by
+    passing the longer KV buffer, so handing it ``packed_kv_lengths`` is refused
+    instead of silently ignored.
+    """
     if cmp_ratio == 0:
         cmp_ratio = 1
     batch, seq_len, _, head_dim = q.shape
@@ -434,31 +512,66 @@ def npu_sparse_flash_mla(
             )
     else:
         indices = None
+    use_tnd = packed_sequence_slices is not None and len(packed_sequence_slices) > 1
+    if packed_kv_lengths is not None and not use_tnd:
+        segments = 0 if packed_sequence_slices is None else len(packed_sequence_slices)
+        raise ValueError(
+            "packed_kv_lengths describes per-segment KV extents, so it needs a packed TND call with "
+            f"more than one segment; got {segments} segment(s). A single segment runs the BSND layout, "
+            "which states its prefix by passing the longer KV buffer."
+        )
     if _custom_ops() is None:
         raise ImportError("cann_ops_transformer is required for NPU sparse FlashMLA.")
 
-    use_tnd = packed_sequence_slices is not None and len(packed_sequence_slices) > 1
     if use_tnd:
         if batch != 1:
             raise ValueError(f"Packed TND sparse FlashMLA expects batch size 1, got {batch}")
-        lengths = torch.tensor(
-            [end - start for start, end in packed_sequence_slices], dtype=torch.int32, device=q.device
-        )
-        cu_seqlens_q = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
-        if int(cu_seqlens_q[-1].item()) != seq_len:
+        # These checks are host arithmetic over the Python lengths, so they stay per
+        # call and cost no device read; only the tensors and the metadata they derive
+        # are cached, per geometry.
+        q_lengths = tuple(end - start for start, end in packed_sequence_slices)
+        if sum(q_lengths) != seq_len:
             raise ValueError("Packed sequence slices must span the complete attention sequence")
-        cu_seqlens_ori_kv = cu_seqlens_q
-        cu_seqlens_cmp_kv, _ = get_cmp_cu_seqlens(cu_seqlens_ori_kv, cmp_ratio)
-        if has_cmp and int(cu_seqlens_cmp_kv[-1].item()) != cmp_kv.shape[1]:
+        if packed_kv_lengths is None:
+            kv_lengths = q_lengths
+        else:
+            kv_lengths = tuple(packed_kv_lengths)
+            if len(kv_lengths) != len(q_lengths):
+                raise ValueError(
+                    "packed_kv_lengths must hold one extent per packed sequence slice; "
+                    f"got {len(kv_lengths)} over {len(q_lengths)} slices"
+                )
+            if sum(kv_lengths) != ori_kv.shape[1]:
+                raise ValueError(
+                    "packed_kv_lengths must span the complete KV buffer; "
+                    f"got {sum(kv_lengths)} rows over {ori_kv.shape[1]}"
+                )
+            if any(kv < q_length for kv, q_length in zip(kv_lengths, q_lengths)):
+                raise ValueError("Each packed KV segment must cover its query segment")
+        if has_cmp and sum(length // cmp_ratio for length in kv_lengths) != cmp_kv.shape[1]:
             raise ValueError("Packed compressed boundaries do not match compressed KV length")
-        cmp_residual_kv = lengths % cmp_ratio if has_cmp else None
+        plan = get_sparse_flash_mla_tnd_plan(
+            q_lengths,
+            kv_lengths,
+            cmp_ratio,
+            q.shape[2],
+            ori_kv.shape[2],
+            head_dim,
+            0 if indices is None else indices.shape[-1],
+            has_cmp,
+            ori_mask_mode,
+            cmp_mask_mode,
+            ori_win_left,
+            ori_win_right,
+            q.device,
+        )
         q_in = q[0].contiguous()
         ori_kv_in = ori_kv[0].contiguous()
         cmp_kv_in = cmp_kv[0].contiguous() if has_cmp else None
         indices_in = indices[0].unsqueeze(1).contiguous() if indices is not None else None
         layout = "TND"
     else:
-        cu_seqlens_q = cu_seqlens_ori_kv = cu_seqlens_cmp_kv = None
+        plan = None
         if cmp_residual_kv is None and has_cmp:
             cmp_residual_kv = torch.full((batch,), seq_len % cmp_ratio, dtype=torch.int32, device=q.device)
         q_in = q
@@ -475,9 +588,7 @@ def npu_sparse_flash_mla(
         None,
         None,
         cmp_residual_kv,
-        cu_seqlens_q,
-        cu_seqlens_ori_kv,
-        cu_seqlens_cmp_kv,
+        plan,
         sinks,
         softmax_scale,
         cmp_ratio,

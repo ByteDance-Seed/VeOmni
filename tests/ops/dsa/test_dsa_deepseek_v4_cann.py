@@ -80,10 +80,14 @@ def fake_ops(monkeypatch: pytest.MonkeyPatch) -> _FakeOps:
     monkeypatch.setattr(cann_indexer, "_ops", lambda: ops)
     cann_indexer._causal_plan.cache_clear()
     cann_indexer._packed_plan.cache_clear()
+    cann_indexer._tnd_plan.cache_clear()
+    cann_indexer._packed_ranges.cache_clear()
     cann_indexer._context_parallel_range_ends.cache_clear()
     yield ops
     cann_indexer._causal_plan.cache_clear()
     cann_indexer._packed_plan.cache_clear()
+    cann_indexer._tnd_plan.cache_clear()
+    cann_indexer._packed_ranges.cache_clear()
     cann_indexer._context_parallel_range_ends.cache_clear()
 
 
@@ -379,34 +383,32 @@ def test_ulysses_explicit_ranges_stay_unsupported(fake_ops: _FakeOps, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("cp_rank", "avail", "residual", "compressed_start", "top_k", "rebased"),
+    ("cp_rank", "first_compressed", "avail", "top_k", "cu_seqlens_k", "residual", "rebased"),
     [
-        # Rank 0 runs the whole first sample (2 compressed rows, remainder 1);
-        # its 3-row head of the middle sample owns no complete window yet.
-        (0, 2, 1, 0, 2, [0, -1, -1, -1]),
-        # Rank 1's first 9 rows are the truncated tail of the middle sample: all
-        # 3 of its compressed rows with no remainder number the shard's first
-        # query at its global row 12 within the sample, and the indices rebase
-        # by the sample's compressed start (packed table row 2).
-        (1, 3, 0, 2, 3, [2, 3, -1, -1]),
+        # Rank 0 owns the whole first sample and the 3-row head of the middle one.
+        # The head has no complete window of its own, so it contributes an empty KV
+        # segment rather than a separate narrowed call.
+        (0, 0, 2, 2, [0, 2, 2], [1, 3], [0, 2]),
+        # Rank 1 starts inside the middle sample, whose KV segment keeps the prefix
+        # rows its queries still attend to, and ends inside the last sample.
+        (1, 2, 3, 3, [0, 3, 3], [0, 3], [2, 5]),
     ],
     ids=["first_rank", "last_rank"],
 )
-def test_packed_context_parallel_calls_each_intersected_sample(
+def test_packed_context_parallel_serves_the_shard_with_one_tnd_call(
     fake_ops: _FakeOps,
     monkeypatch: pytest.MonkeyPatch,
     cp_rank: int,
+    first_compressed: int,
     avail: int,
-    residual: int,
-    compressed_start: int,
     top_k: int,
+    cu_seqlens_k: list[int],
+    residual: list[int],
     rebased: list[int],
 ):
-    # A global packed sequence of 24 rows over cp_size=2. The middle sample
-    # spans the shard boundary and the 3-row third sample (21, 24) has no
-    # compressed row of its own, so each rank runs one narrowed BSND call for
-    # the intersecting sample that owns compressed rows and leaves the sample
-    # without one -1 / -inf, exactly as the eager row would.
+    # A global packed sequence of 24 rows over cp_size=2. Every rank intersects two
+    # samples, and the TND layout carries the prefix rows as longer per-segment KV
+    # lengths, so the whole shard is one call over the narrowed packed table.
     _install_context_parallel(monkeypatch, cp_rank, cp_size=2)
     slices = ((0, 9), (9, 21), (21, 24))
     position_ids = torch.cat([torch.arange(9), torch.arange(12), torch.arange(3)]).unsqueeze(0)
@@ -426,22 +428,27 @@ def test_packed_context_parallel_calls_each_intersected_sample(
 
     assert len(fake_ops.indexer_calls) == 1
     (cann_q, cann_k, cann_weights), kwargs = fake_ops.indexer_calls[0]
-    assert cann_q.shape == (1, 9, _HEADS, _DIM)
-    assert cann_weights.shape == (1, 9, _HEADS)
-    # The sample's compressed buffer starts at the sample's first compressed row
-    # and is narrowed to the prefix the shard's last query in it can see, with
-    # the remainder of that prefix keeping the kernel's column alignment.
-    assert cann_k.shape == (1, avail, 1, _DIM)
-    torch.testing.assert_close(cann_k[0, :, 0], k[0, compressed_start : compressed_start + avail])
-    assert kwargs["cmp_residual_k"].tolist() == [residual]
-    assert (kwargs["layout_q"], kwargs["layout_k"], kwargs["top_k"]) == ("BSND", "BSND", top_k)
-    assert kwargs["mask_mode"] == cann_indexer._SEGMENT_CAUSAL_MASK_MODE
-    # The first 9 rows select the sample's compressed rows rebased into the
-    # packed table; the remaining 3 rows own no complete window and stay -1.
+    assert cann_q.shape == (12, _HEADS, _DIM)
+    assert cann_weights.shape == (12, _HEADS)
+    # The table is narrowed to the run of compressed rows the shard's samples own,
+    # starting at the first boundary sample's first compressed row.
+    assert cann_k.shape == (avail, 1, _DIM)
+    torch.testing.assert_close(cann_k[:, 0], k[0, first_compressed : first_compressed + avail])
+    assert (kwargs["layout_q"], kwargs["layout_k"]) == ("TND", "TND")
+    assert kwargs["top_k"] == top_k
+    assert kwargs["cu_seqlens_q"].tolist() == [0, 9, 12]
+    assert kwargs["cu_seqlens_k"].tolist() == cu_seqlens_k
+    # Empty KV segments keep the sample's pre-compression remainder so the kernel
+    # still numbers their first query at its row inside the sample.
+    assert kwargs["cmp_residual_k"].tolist() == residual
+    (metadata,) = fake_ops.metadata_calls
+    assert (metadata["batch_size"], metadata["max_seqlen_q"], metadata["max_seqlen_k"]) == (2, 9, top_k)
+    # TND selects within each segment; the contract addresses the packed table.
     assert indices.shape == scores.shape == (1, 12, 4)
-    assert indices[0, :9].equal(torch.tensor([rebased] * 9, dtype=torch.int32))
-    assert indices[0, 9:].equal(torch.full((3, 4), -1, dtype=torch.int32))
-    assert torch.isinf(scores[0, 9:]).all()
+    assert indices[0, :9, 0].tolist() == [rebased[0]] * 9
+    assert indices[0, 9:, 0].tolist() == [rebased[1]] * 3
+    assert (indices[..., top_k:] == -1).all()
+    assert torch.isneginf(scores[..., top_k:]).all()
 
 
 def test_packed_context_parallel_rejects_ranges_from_another_shard(
@@ -464,6 +471,56 @@ def test_packed_context_parallel_rejects_ranges_from_another_shard(
             4,
             cu_seqlen_ks=range_starts[:12],
             cu_seqlen_ke=range_ends[:12],
+            packed_sequence_slices=slices,
+        )
+    assert fake_ops.indexer_calls == []
+
+
+def test_packed_context_parallel_returns_an_empty_selection_when_the_shard_owns_no_compressed_row(
+    fake_ops: _FakeOps, monkeypatch: pytest.MonkeyPatch
+):
+    # Every sample this shard intersects is narrower than the rate, so no compressed
+    # row is causally visible in it even though the gathered table is not empty. The
+    # kernel has no shape for that call, and the selection is empty by construction.
+    _install_context_parallel(monkeypatch, cp_rank=0, cp_size=4)
+    slices = ((0, 2), (2, 4), (4, 16))
+    position_ids = torch.cat([torch.arange(2), torch.arange(2), torch.arange(12)]).unsqueeze(0)
+    range_starts, range_ends = _packed_ranges(slices, position_ids)
+    q, k, weights = _bshd_inputs(batch=1, seq_len=4, compressed_len=3)
+
+    scores, indices = cann_indexer.wrapper(
+        q.transpose(0, 1),
+        k.transpose(0, 1),
+        weights.transpose(0, 1),
+        _RATE,
+        4,
+        cu_seqlen_ks=range_starts[:4],
+        cu_seqlen_ke=range_ends[:4],
+        packed_sequence_slices=slices,
+    )
+
+    assert fake_ops.indexer_calls == [] and fake_ops.metadata_calls == []
+    assert indices.shape == scores.shape == (1, 4, 3)
+    assert (indices == -1).all()
+    assert torch.isneginf(scores).all()
+
+
+def test_packed_context_parallel_rejects_a_batch_it_cannot_serve(fake_ops: _FakeOps, monkeypatch: pytest.MonkeyPatch):
+    # The TND call takes one batch, so a wider batch would silently repeat batch 0.
+    _install_context_parallel(monkeypatch, cp_rank=0, cp_size=4)
+    slices = ((0, 2), (2, 4), (4, 16))
+    q, k, weights = _bshd_inputs(batch=2, seq_len=4, compressed_len=3)
+    ranges = torch.zeros(4, dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="batch size 1"):
+        cann_indexer.wrapper(
+            q.transpose(0, 1),
+            k.transpose(0, 1),
+            weights.transpose(0, 1),
+            _RATE,
+            4,
+            cu_seqlen_ks=ranges,
+            cu_seqlen_ke=ranges,
             packed_sequence_slices=slices,
         )
     assert fake_ops.indexer_calls == []
@@ -879,7 +936,9 @@ def test_attention_context_parallel_narrows_to_the_query_tail(
     assert kwargs["cmp_residual_kv"].tolist() == [residual]
 
 
-def test_attention_packed_context_parallel_calls_each_intersected_sample(flash_mla: _FlashMlaRecorder, cp_shard: None):
+def test_attention_packed_context_parallel_serves_the_shard_with_one_tnd_call(
+    flash_mla: _FlashMlaRecorder, cp_shard: None
+):
     # Global packed sequence of 24 rows over cp_size=2, so this rank owns rows [0, 12).
     # The second sample starts inside the shard, and every local query still needs the
     # rows its own sample contributes before it.
@@ -894,7 +953,7 @@ def test_attention_packed_context_parallel_calls_each_intersected_sample(flash_m
     topk[0, :6, 0] = 0  # first sample owns compressed row 0
     topk[0, 6:, 0] = 1  # second sample owns rows [1, 4)
 
-    cann_attention.wrapper(
+    out = cann_attention.wrapper(
         q,
         ori_kv,
         cmp_kv,
@@ -907,24 +966,24 @@ def test_attention_packed_context_parallel_calls_each_intersected_sample(flash_m
         query_offset=0,
     )
 
-    assert len(flash_mla.calls) == 2
-    ((first_q, first_ori, first_cmp, first_idx), first_kwargs) = flash_mla.calls[0]
-    assert first_q.shape[1] == 6 and torch.equal(first_q, q[:, :6])
-    assert first_ori.shape == (1, 6, 1, _ATTN_DIM) and first_cmp.shape == (1, 1, 1, _ATTN_DIM)
-    assert first_idx[0, :, 0].tolist() == [0] * 6
-    # Columns past this sample's own table are dropped before the kernel call.
-    assert first_idx.shape[-1] == 1
-    # Each sample is its own single-segment call, so no TND slices reach the kernel.
-    assert "packed_sequence_slices" not in first_kwargs
-
-    # The second sample's buffer starts at global row 6, not at the shard start.
-    ((second_q, second_ori, second_cmp, second_idx), _) = flash_mla.calls[1]
-    assert second_q.shape[1] == 6 and torch.equal(second_q, q[:, 6:])
-    assert second_ori.shape == (1, 6, 1, _ATTN_DIM)
-    assert second_cmp.shape == (1, 1, 1, _ATTN_DIM)
-    # Its rows start at compressed row 1, so the selection is rebased by that start.
-    assert second_idx[0, :, 0].tolist() == [0] * 6
-    assert second_idx.shape[-1] == 1
+    # Both samples carry a compressed row, so the shard is one TND call.
+    assert out.shape == q.shape
+    assert len(flash_mla.calls) == 1
+    ((cann_q, cann_ori, cann_cmp, cann_idx), kwargs) = flash_mla.calls[0]
+    assert cann_q.shape[1] == 12
+    assert cann_ori.shape == (1, 12, 1, _ATTN_DIM)
+    # Each sample contributes one compressed row, so the narrowed table holds two.
+    assert cann_cmp.shape == (1, 2, 1, _ATTN_DIM)
+    assert torch.equal(cann_cmp.squeeze(2), cmp_kv[:, :2])
+    # The second sample's rows start at compressed row 1, so the selection is rebased
+    # by that start and both segments keep their own table address.
+    assert cann_idx[0, :, 0].tolist() == [0] * 12
+    assert cann_idx.shape[-1] == 1
+    assert kwargs["packed_sequence_slices"] == ((0, 6), (6, 12))
+    # Each segment's KV extent is the Python length the adapter already knows, so the
+    # vendor derives the boundaries, the remainder and the metadata on the host.
+    assert kwargs["packed_kv_lengths"] == (6, 6)
+    assert kwargs["cmp_residual_kv"] is None
 
 
 def test_attention_packed_context_parallel_leaves_short_samples_to_eager(flash_mla: _FlashMlaRecorder, cp_shard: None):
@@ -1026,6 +1085,35 @@ def test_attention_packed_context_parallel_keeps_the_gather_in_the_backward_grap
 
     assert cmp_kv.grad is not None
     assert torch.count_nonzero(cmp_kv.grad) == 0
+
+
+def test_attention_packed_context_parallel_runs_eager_when_the_shard_has_no_compressed_rows(
+    flash_mla: _FlashMlaRecorder,
+    cp_shard: None,
+):
+    # No mask mode serves an empty compressed table, so a shard made only of
+    # padding-sized samples has nothing the kernel could run and every sample takes
+    # the eager row instead.
+    slices = ((0, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 11), (11, 12))
+    q = torch.randn(1, 6, _ATTN_HEADS, _ATTN_DIM)
+    ori_kv = torch.randn(1, 12, _ATTN_DIM)
+    cmp_kv = torch.randn(1, 1, _ATTN_DIM)
+    sink = torch.randn(_ATTN_HEADS)
+
+    out = cann_attention.wrapper(
+        q,
+        ori_kv,
+        cmp_kv,
+        sink,
+        torch.arange(6, 12).unsqueeze(0),
+        sliding_window=_WINDOW,
+        compress_ratio=_RATE,
+        packed_sequence_slices=slices,
+        query_offset=6,
+    )
+
+    assert out.shape == q.shape
+    assert flash_mla.calls == []
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
@@ -1144,6 +1232,58 @@ def test_sparse_flash_mla_rejects_selections_the_operator_cannot_take(index_topk
 
     with pytest.raises(ValueError, match=match):
         vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, cmp_kv, indices, cmp_ratio=cmp_ratio)
+
+
+def test_sparse_flash_mla_rejects_kv_extents_without_packed_segments():
+    # A single segment runs the BSND layout, which states the prefix by passing the
+    # longer KV buffer; a per-segment extent list would be silently dropped there.
+    q = ori_kv = cmp_kv = torch.zeros(1, 1, 1, 8, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="needs a packed TND call"):
+        vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, cmp_kv, None, packed_kv_lengths=(1,))
+    with pytest.raises(ValueError, match="needs a packed TND call"):
+        vendor_flash_mla.npu_sparse_flash_mla(
+            q,
+            ori_kv,
+            cmp_kv,
+            None,
+            packed_sequence_slices=((0, 1),),
+            packed_kv_lengths=(1,),
+        )
+
+
+def test_sparse_flash_mla_builds_the_tnd_plan_once_per_geometry(monkeypatch: pytest.MonkeyPatch):
+    class _VendorOps:
+        def __init__(self) -> None:
+            self.metadata_calls: list[dict[str, Any]] = []
+
+        def sparse_flash_mla_metadata(self, **kwargs: Any) -> Tensor:
+            self.metadata_calls.append(kwargs)
+            return torch.empty(1, dtype=torch.int32)
+
+    ops = _VendorOps()
+    monkeypatch.setattr(vendor_flash_mla, "_custom_ops", lambda: ops)
+    try:
+        plan = vendor_flash_mla.get_sparse_flash_mla_tnd_plan(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+
+        # The extents stay on the host, so boundaries, remainder and maxima all come
+        # out of the Python lengths: two segments, the first longer than its queries.
+        assert plan.cu_seqlens_q.tolist() == [0, 6, 12]
+        assert plan.cu_seqlens_ori_kv.tolist() == [0, 9, 15]
+        assert plan.cu_seqlens_cmp_kv.tolist() == [0, 2, 3]
+        assert plan.cmp_residual_kv.tolist() == [9 % _RATE, 6 % _RATE]
+        assert (plan.max_seqlen_q, plan.max_seqlen_ori_kv, plan.max_seqlen_cmp_kv) == (6, 9, 2)
+        assert len(ops.metadata_calls) == 1
+        # The same geometry reuses the plan, so per-layer steady state runs no metadata
+        # op and reads no device value.
+        vendor_flash_mla.get_sparse_flash_mla_tnd_plan(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+        assert len(ops.metadata_calls) == 1
+    finally:
+        vendor_flash_mla.get_sparse_flash_mla_tnd_plan.cache_clear()
 
 
 def test_indexer_canonical_position_ids_uses_causal_plan(fake_ops: _FakeOps):

@@ -32,8 +32,10 @@ local query shard starts. Because the kernel has no offset input and counts
 causality from the KV end, this adapter narrows the buffer to the prefix
 ``[0, query_offset + q_len)`` before calling it, so the local queries end at the
 last row on every rank. That is the same layout MindSpeed-LLM calls prefix KV.
-Packed slices stay global, so every sample that intersects the shard becomes its
-own single-segment call starting at that sample's first row.
+Packed slices stay global, and the samples that intersect the shard own one
+contiguous KV range and one contiguous compressed range of the gathered buffers,
+so they are served by one TND call whose KV segments carry the prefix rows their
+queries still attend to.
 """
 
 from __future__ import annotations
@@ -175,19 +177,26 @@ def _packed_context_parallel_call(
     compress_ratio: int,
     sm_scale: float | None,
 ) -> Tensor:
-    """Run one single-segment call per packed sample that intersects this shard.
+    """Serve the packed samples that intersect this shard, one TND call per run.
 
     A caller-supplied ``attention_mask`` never reaches here: the wrapper runs the
     eager row for any call that carries one, because the kernel encodes
     visibility as mask modes rather than a per-key mask.
 
-    The packed TND path segments queries and KV alike, so it cannot express the
-    prefix rows a local query still needs. Each sample instead becomes its own
-    call whose buffer starts at that sample's first row, which is the origin the
-    kernel's mask modes count from, so causality and the sliding window stay
-    unchanged. Slices are global and this shard covers ``[query_offset, +q_len)``,
-    so a sample boundary may fall inside it; the boundary sample is truncated at
-    the shard, exactly as the prefix narrowing does for an unpacked sequence.
+    Slices are global and this shard covers ``[query_offset, +q_len)``, so a sample
+    boundary may fall inside it. The gathered KV is in global row order, hence the
+    samples that intersect the shard cover a contiguous KV range: the KV range is
+    handed over as packed segments that are longer than their query segments by the
+    prefix rows each query still attends to (``packed_kv_lengths``), which is the
+    shape MindSpeed-LLM calls prefix KV. Queries and mask modes keep counting from
+    each sample's first row, so causality and the sliding window are unchanged.
+
+    A sample narrower than the rate contributes no compressed row, and the wrapper
+    already routes an empty compressed table to the eager row because no mask mode
+    serves it. The same holds per segment, so a shard is split into maximal runs:
+    a run of segments with compressed rows is one TND call, while a zero-row sample
+    goes to the eager row. Only sample boundaries can start such a run, so the
+    launch count is bounded by the short samples of the packing, not by the shard.
     """
     compressed_starts: list[int] = []
     compressed_rows = 0
@@ -195,64 +204,108 @@ def _packed_context_parallel_call(
         compressed_starts.append(compressed_rows)
         compressed_rows += (end - start) // compress_ratio
 
-    outputs = []
-    for (start, end), compressed_start in zip(slices, compressed_starts):
-        first = max(start, query_offset)
-        last = min(end, query_offset + q.shape[1])
-        if first >= last:
-            continue
-        rows = slice(first - query_offset, last - query_offset)
-        available = (last - start) // compress_ratio
-        segment_topk = None if topk_indices is None else topk_indices[:, rows]
-        if segment_topk is not None:
-            segment_topk = torch.where(segment_topk >= 0, segment_topk - compressed_start, -1)
-        if available == 0:
-            # No compressed row is causally visible in this sample (a padding tail,
-            # or a sample narrower than the rate): the sliding window is the whole
-            # result, which the eager row already implements. The offset rebases the
-            # local queries onto the sample-local buffer -- ``position_ids`` only
-            # masks visibility, it does not address KV rows. ``cmp_kv`` is passed as
-            # a zero-row slice rather than ``None`` because its all-gather is a
-            # collective: dropping it here would skip this rank's backward.
-            positions = torch.arange(first - start, last - start, device=q.device)
-            outputs.append(
-                eager.wrapper(
-                    q[:, rows],
-                    ori_kv[:, start:last],
-                    cmp_kv[:, compressed_start:compressed_start],
-                    attn_sink,
-                    positions.unsqueeze(0).expand(q.shape[0], -1),
-                    sliding_window=sliding_window,
-                    compress_ratio=compress_ratio,
-                    query_offset=first - start,
-                    sm_scale=sm_scale,
+    q_length_total = q.shape[1]
+    intersecting = [
+        (start, max(start, query_offset), min(end, query_offset + q_length_total), compressed_start)
+        for (start, end), compressed_start in zip(slices, compressed_starts)
+        if max(start, query_offset) < min(end, query_offset + q_length_total)
+    ]
+    if not intersecting:
+        raise ValueError(
+            "A packed context-parallel shard must own at least one query row, got "
+            f"query rows [{query_offset}, {query_offset + q_length_total})"
+        )
+
+    runs: list[tuple[bool, list[tuple[int, int, int, int]]]] = []
+    for sample in intersecting:
+        has_table = (sample[2] - sample[0]) // compress_ratio > 0
+        if runs and runs[-1][0] == has_table:
+            runs[-1][1].append(sample)
+        else:
+            runs.append((has_table, [sample]))
+
+    outputs: list[Tensor] = []
+    for has_table, samples in runs:
+        if not has_table:
+            for start, first, last, compressed_start in samples:
+                # The sliding window is the whole result here, which the eager row
+                # already implements. ``cmp_kv`` is passed as a zero-row slice rather
+                # than ``None`` because its all-gather is a collective: dropping it
+                # would skip this rank's backward.
+                positions = torch.arange(first - start, last - start, device=q.device)
+                outputs.append(
+                    eager.wrapper(
+                        q[:, first - query_offset : last - query_offset],
+                        ori_kv[:, start:last],
+                        cmp_kv[:, compressed_start:compressed_start],
+                        attn_sink,
+                        positions.unsqueeze(0).expand(q.shape[0], -1),
+                        sliding_window=sliding_window,
+                        compress_ratio=compress_ratio,
+                        query_offset=first - start,
+                        sm_scale=sm_scale,
+                    )
                 )
-            )
             continue
+
+        q_start = samples[0][1] - query_offset
+        q_lengths = [last - first for _, first, last, _ in samples]
+        kv_lengths = [last - start for start, _, last, _ in samples]
+        cmp_len = sum(length // compress_ratio for length in kv_lengths)
+        q_slices = []
+        q_cursor = 0
+        for q_length in q_lengths:
+            q_slices.append((q_cursor, q_cursor + q_length))
+            q_cursor += q_length
+        q_stop = q_start + q_cursor
+        segment_topk = topk_indices
         if segment_topk is not None:
-            segment_topk = _selection_for_local_table(segment_topk, available)
-        seg_q = _standard_layout(q[:, rows])
-        seg_kv = _standard_layout(ori_kv[:, start:last].unsqueeze(2))
-        seg_cmp = _standard_layout(cmp_kv[:, compressed_start : compressed_start + available].unsqueeze(2))
+            # A TND call indexes each segment's own table, so a row is rebased by the
+            # narrowed buffer's origin plus its segment's start inside that buffer. The
+            # buffer origin is dropped here, the interior samples would keep an offset.
+            segment_starts = torch.repeat_interleave(
+                torch.tensor(
+                    [0, *accumulate(length // compress_ratio for length in kv_lengths)][:-1], dtype=torch.int32
+                ),
+                torch.tensor(q_lengths, dtype=torch.long),
+                output_size=q_cursor,
+            ).to(q.device)
+            segment_topk = torch.where(
+                segment_topk[:, q_start:q_stop] >= 0,
+                segment_topk[:, q_start:q_stop] - samples[0][3] - segment_starts.view(1, -1, 1),
+                -1,
+            )
+            segment_topk = _selection_for_local_table(
+                segment_topk, max(length // compress_ratio for length in kv_lengths)
+            )
         outputs.append(
             npu_sparse_flash_mla(
-                seg_q,
-                seg_kv,
-                seg_cmp,
+                _standard_layout(q[:, q_start:q_stop]),
+                _standard_layout(ori_kv[:, samples[0][0] : samples[-1][2]].unsqueeze(2)),
+                _standard_layout(cmp_kv[:, samples[0][3] : samples[0][3] + cmp_len].unsqueeze(2)),
                 segment_topk,
                 softmax_scale=sm_scale,
                 cmp_ratio=compress_ratio,
-                cmp_residual_kv=torch.full(
-                    (q.shape[0],), (last - start) % compress_ratio, dtype=torch.int32, device=q.device
+                # Only the single-segment BSND row reads this: the compressed table is
+                # aligned to the KV prefix there, and a run with more than one segment
+                # states the same extents through ``packed_kv_lengths``.
+                cmp_residual_kv=(
+                    torch.tensor([kv_lengths[0] % compress_ratio], dtype=torch.int32, device=q.device)
+                    if len(q_slices) == 1
+                    else None
                 ),
                 ori_mask_mode=_ORI_SLIDING_CAUSAL_MASK_MODE,
                 cmp_mask_mode=_CMP_SEGMENT_CAUSAL_MASK_MODE,
                 ori_win_left=sliding_window - 1,
                 ori_win_right=0,
                 sinks=attn_sink.to(dtype=torch.float32),
+                packed_sequence_slices=tuple(q_slices),
+                # A single segment cannot express a prefix through lengths: the vendor's
+                # BSND row takes the longer KV buffer as the prefix instead.
+                packed_kv_lengths=tuple(kv_lengths) if len(q_slices) > 1 else None,
             )
         )
-    return torch.cat(outputs, dim=1)
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
 def wrapper(
@@ -281,12 +334,13 @@ def wrapper(
     visibility as mask modes, not as a per-key mask, so a caller-supplied mask
     cannot be expressed, packed context-parallel shards included. The kernel needs
     the query rows to end at the last KV row: a non-zero ``query_offset`` on a
-    context-parallel shard is served by narrowing ``ori_kv`` to that prefix, and
-    packed slices then need one call per sample because the TND path segments
-    queries and KV alike. A prefix that ends inside the first compression window
-    holds no compressed row at all; those queries run the eager row, since the
-    kernel has no mask mode for an empty compressed table. A shorter query block
-    that also ends at the last KV row is a decode layout, which the kernel does
+    context-parallel shard is served by narrowing ``ori_kv`` to that prefix, and a
+    packed shard hands the kernel separate query and KV segment boundaries so the
+    prefix rows survive its TND segmentation. A prefix that ends inside the first
+    compression window holds no compressed row at all; those queries run the eager
+    row, since the kernel has no mask mode for an empty compressed table. A shorter
+    query block that also ends at the last KV row is a decode layout, which the
+    kernel does
     not implement and outside context parallelism the adapter refuses. It validates
     its own dtype, window, ratio and head-size limits, and this adapter trims the
     padding a context-parallel call inherits from the producer's global selection
