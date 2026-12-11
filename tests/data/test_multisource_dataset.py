@@ -126,6 +126,8 @@ class TrainerTest(BaseTrainer):
         # The HF streaming shuffle buffer is not checkpointed, so a resumed run
         # would see different samples from the original one.
         self.args.data.dataloader.shuffle = False
+        self.args.data.resume_input_contract = "sha256:" + "a" * 64
+        self.args.data.resume_input_deterministic = True
         return device
 
     def _build_model_runtime(self):
@@ -140,7 +142,7 @@ class TrainerTest(BaseTrainer):
         dist.barrier()
 
         state = cast(WeightedMultiSourceDataset, self.train_dataset).state_dict()
-        assert state["version"] == 0
+        assert state["version"] == 1
         assert state["topology"]["stopping_strategy"] == "all_exhausted"
         assert state["topology"]["level"] == "token"
         assert state["topology"]["source_names"] == self.multisource_names
@@ -225,6 +227,9 @@ class TrainerTest(BaseTrainer):
 
     def on_step_end(self, loss: float, loss_dict: Dict[str, float], grad_norm: float, **kwargs) -> None:
         self.environ_meter_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
+        if not self.is_resume_train and self.state.epoch == self.save_epoch and self.state.curr_step == self.save_step:
+            self.save_dcp(self.state)
+            self.wait_for_pending_save()
         self.global_state_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.check_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
 
@@ -237,6 +242,9 @@ class TrainerTest(BaseTrainer):
 
     def resume_train(self):
         self.is_resume_train = True
+        self._build_dataset()
+        self._build_dataloader()
+        self.load()
         super().train()
 
     def destroy_distributed(self):
@@ -415,7 +423,7 @@ def test_state_dict_structure():
         source_ids=["id_a", "id_b"],
     )
     state = dataset.state_dict()
-    assert state["version"] == 0
+    assert state["version"] == 1
     assert state["topology"]["source_ids"] == ["id_a", "id_b"]
     assert sorted(state["runtime"]["avg_len_sum"].keys()) == ["id_a", "id_b"]
     assert sorted(state["runtime"]["avg_len_count"].keys()) == ["id_a", "id_b"]
@@ -448,7 +456,9 @@ def test_exhausted_state_save_restore_and_elastic():
         stopping_strategy="all_exhausted",
         source_ids=["id_a", "id_b"],
     )
-    dataset_new.load_state_dict(state)
+    # The mock does not attest source identity; this tests explicit non-exact
+    # migration rather than the strict continuation contract.
+    dataset_new.load_state_dict(state, reconcile_policy="allow_add_remove")
     assert dataset_new._exhausted == [True, False]
 
     # Scenario 2: Add a new source - new source should default to False
@@ -499,7 +509,8 @@ def test_exhausted_state_backward_compatible():
         },
     }
 
-    dataset.load_state_dict(old_state)
+    # A caller may explicitly migrate old metadata without claiming exact order.
+    dataset.load_state_dict(old_state, reconcile_policy="allow_add_remove")
     assert dataset._exhausted == [False, False]
 
 
@@ -647,6 +658,7 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
     assert ds1.epochs == [5, 6, 7]
 
     # Save/restore preserves reset_counts and reconciles added/removed sources.
+    dataset._sampling_initialized = True
     state = dataset.state_dict()
     assert state["runtime"]["reset_counts"] == {"id_a": 2, "id_b": 0}
 
@@ -660,7 +672,7 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
     )
     # StatefulDataLoader resume order: set_epoch(epoch) runs before deferred load_state_dict() -> iter().
     restored.set_epoch(5)
-    restored.load_state_dict(state)
+    restored.load_state_dict(state, reconcile_policy="warn_only")
     assert restored._reset_counts == [2, 0]
     next(iter(restored))
     assert restored_ds1.epochs[-1] == 7
@@ -675,7 +687,7 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
         source_ids=["id_a", "id_b"],
         stopping_strategy="never_exhausted",
     )
-    restored_b.load_state_dict(state)
+    restored_b.load_state_dict(state, reconcile_policy="warn_only")
     restored_b.set_epoch(5)
     next(iter(restored_b))
     assert restored_ds1_b.epochs[-1] == 7
@@ -706,7 +718,7 @@ def test_reset_advances_subdataset_epoch_and_checkpoints_reset_counts():
     # Backward compatibility when an older checkpoint omits reset_counts.
     legacy_state = copy.deepcopy(state)
     legacy_state["runtime"].pop("reset_counts")
-    restored.load_state_dict(legacy_state)
+    restored.load_state_dict(legacy_state, reconcile_policy="warn_only")
     assert restored._reset_counts == [0, 0]
 
     # Fresh iteration resets _reset_counts and sub-dataset epochs so re-iterating stays deterministic.
@@ -849,23 +861,49 @@ def test_build_weighted_multisource_dataset_preserves_cursor_on_resume(tmp_path)
         transform=_transform,
         shuffle=False,
         dataset_repeat=True,
+        resume_input_contract="sha256:" + "a" * 64,
+        resume_input_deterministic=True,
     )
     it = iter(ds)
     assert next(it)["input_ids"] == [0]
     assert next(it)["input_ids"] == [1]
+    assert next(it)["input_ids"] == [2]
+    assert next(it)["input_ids"] == [3]
+    assert next(it)["input_ids"] == [0]
+    assert ds._reset_counts == [1]
     saved = ds.state_dict()
+    expected = [next(it)["input_ids"] for _ in range(5)]
 
     ds_resumed = dataset_mod.build_weighted_multisource_dataset(
         train_path=str(config_path),
         transform=_transform,
         shuffle=False,
         dataset_repeat=True,
+        resume_input_contract="sha256:" + "a" * 64,
+        resume_input_deterministic=True,
     )
     ds_resumed.load_state_dict(saved)
+    ds_resumed.set_epoch(0)
     it_resumed = iter(ds_resumed)
-    assert next(it_resumed)["input_ids"] == [2]
-    assert next(it_resumed)["input_ids"] == [3]
-    assert next(it_resumed)["input_ids"] == [0]
+    assert [next(it_resumed)["input_ids"] for _ in range(5)] == expected
+
+    # Matching attestations and bytes do not make a different file manifest
+    # the same stream. Its cursor must be rejected before replay.
+    other_file = tmp_path / "replacement.jsonl"
+    other_file.write_bytes(data_file.read_bytes())
+    manifest = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    manifest["sources"] = [str(other_file)]
+    config_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    other = dataset_mod.build_weighted_multisource_dataset(
+        train_path=str(config_path),
+        transform=_transform,
+        shuffle=False,
+        dataset_repeat=True,
+        resume_input_contract="sha256:" + "a" * 64,
+        resume_input_deterministic=True,
+    )
+    with pytest.raises(ValueError, match="identity|fingerprint"):
+        other.load_state_dict(saved)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1122,7 +1160,7 @@ class TestLoadStateDictBoundary:
         assert dataset_new._random_state.randint(0, 2**31 - 1) == rng.randint(0, 2**31 - 1)
 
 
-def build_command():
+def build_command(output_dir):
     command = [
         "torchrun",
         "--nnodes=1",
@@ -1138,7 +1176,7 @@ def build_command():
         "--train.micro_batch_size=2",
         "--model.accelerator.fsdp_config.fsdp_mode=ddp",
         "--train.checkpoint.manager=dcp",
-        "--train.checkpoint.output_dir=.tests/cache",
+        f"--train.checkpoint.output_dir={output_dir}",
         "--train.dyn_bsz=true",
         "--train.dyn_bsz_runtime=worker",
         "--train.bsz_warmup_ratio=0",
@@ -1150,11 +1188,11 @@ def build_command():
 
 
 @pytest.mark.launch_plan(provider=_CI_LAUNCH)
-def test_multisource_dataset_chain():
+def test_multisource_dataset_chain(tmp_path):
     if sys.platform == "darwin":
         pytest.skip(f"torch_shm_manager not supported on macOS: executable={_torch_shm_manager_executable()}")
-    command = build_command()
-    result = subprocess.run(command, check=True, env=os.environ.copy())
+    command = build_command(tmp_path / "checkpoint")
+    result = subprocess.run(command, check=True, env=dict(os.environ, CACHE_DIR=str(tmp_path / "data")))
     assert result.returncode == 0
 
 
