@@ -84,6 +84,8 @@ model:
 
 For dense layers only, select `quantize.linear.mx`; expert parallelism is optional. For experts only, select `quantize.moe.mx`. The expert converter expects merged `gate_up_proj` and `down_proj` weights. Omit `enable_fsdp_low_precision_all_gather` from the plan because the adapter disables it internally.
 
+For W8A16 QAT, `quantize.moe.w8a16` selects expert containers with fused 3-D weights. On DeepSeek-V4 it converts `mlp.experts` and skips the ordinary `mlp.shared_experts` MLP, even with an empty `quant_ignored_modules` list.
+
 ## Adapter patch targets
 
 `fsdp_turbo.integration.veomni` rebinds the parallelization entry point in `native` mode and also the sharding function in `custom` mode:
