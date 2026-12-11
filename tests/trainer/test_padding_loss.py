@@ -461,15 +461,17 @@ def test_environment_meter_counts_only_real_samples():
     assert recorded == [real]
 
 
-def test_environment_meter_accepts_unpacked_rl_batches():
+def test_environment_meter_accepts_unpacked_rl_batches(monkeypatch):
     from veomni.trainer.callbacks.trace_callback import EnvironMeterCallback
+    from veomni.utils import helper
 
-    recorded = []
+    monkeypatch.setattr(helper.dist, "get_world_size", lambda: 1)
+    meter = helper.EnvironMeter(SimpleNamespace(model_type="llama"), 2, parallel_state=SimpleNamespace())
     callback = object.__new__(EnvironMeterCallback)
-    callback.trainer = SimpleNamespace(environ_meter=SimpleNamespace(add=recorded.append))
-    rl_batch = [{"labels": torch.tensor([1, 2])}]
+    callback.trainer = SimpleNamespace(environ_meter=meter)
+    rl_batch = [{"attention_mask": torch.tensor([[1, 0, 0]])}, {"attention_mask": torch.tensor([[1, 1, 0]])}]
     callback.on_step_begin(SimpleNamespace(global_step=1), micro_batches=[rl_batch])
-    assert recorded == [rl_batch]
+    assert meter.batch_seqlens == [1, 2]
 
 
 def test_base_rl_forward_still_accepts_list_microbatch(monkeypatch):

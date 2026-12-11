@@ -166,6 +166,7 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         # policy (any low-precision op rows configured there also apply to the
         # reference model unless changed explicitly in the caller's config).
         args.accelerator.fsdp_config.mixed_precision.enable = False
+        args.accelerator.fsdp_config.low_precision_all_gather = []
         args.accelerator.gradient_checkpointing.enable = False
         args.accelerator.torch_compile.enable = False
         # A second PinnedBufferPool on the frozen copy is wasted host RAM.
@@ -486,6 +487,8 @@ class TextDPOTrainer:
             synchronize_training_error(error, "DPO", microbatch_count=len(micro_batches))
         except BaseException:
             self.state.global_step = previous_step
+            if isinstance(meter := getattr(self, "environ_meter", None), helper.EnvironMeter):
+                meter.discard_pending_step()
             raise
 
         self.base.sync_before_train_step()

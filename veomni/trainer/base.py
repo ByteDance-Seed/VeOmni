@@ -816,6 +816,8 @@ class BaseTrainer(Stateful, ABC):
             ) = prepare_loss_token_counts(micro_batches, self.model, error=error, sync_auxiliary=has_auxiliary_targets)
         except BaseException:
             self.state.global_step = previous_step
+            if isinstance(meter := getattr(callback_owner, "environ_meter", None), helper.EnvironMeter):
+                meter.discard_pending_step()
             raise
 
         return real_micro_steps

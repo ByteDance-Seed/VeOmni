@@ -25,7 +25,10 @@ from .env import get_env
 
 
 def is_padding_microbatch(batch) -> bool:
-    return isinstance(batch, dict) and bool(batch.get("padding_flag", False))
+    flag = batch.get("padding_flag", False) if isinstance(batch, dict) else False
+    if type(flag) is not bool:
+        raise TypeError("padding_flag must be a boolean")
+    return flag
 
 
 def contains_padding(batch) -> bool:
@@ -170,24 +173,30 @@ def _has_auxiliary_labels(batch) -> bool:
 def reject_distributed_padding(batch, *, check_fetch=False, fetch_error=None) -> bool:
     """Reject unequal/padded steps and return whether any rank has auxiliary labels."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        invalid = (
-            contains_padding(batch)
-            or (isinstance(batch, (list, tuple)) and not batch)
-            or (check_fetch and fetch_error is None and not isinstance(batch, (list, tuple)))
-        )
-        has_auxiliary_targets = _has_auxiliary_labels(batch)
+        error = fetch_error
+        invalid, has_auxiliary_targets = False, False
+        if error is None:
+            try:
+                invalid = (
+                    contains_padding(batch)
+                    or (isinstance(batch, (list, tuple)) and not batch)
+                    or (check_fetch and not isinstance(batch, (list, tuple)))
+                )
+                has_auxiliary_targets = _has_auxiliary_labels(batch)
+            except Exception as exc:  # noqa: BLE001 - the peer must enter the same agreement
+                error, invalid = exc, True
         found, has_auxiliary_targets = _distributed_batch_status(
             batch,
             invalid,
             has_auxiliary_targets=has_auxiliary_targets,
             check_fetch=check_fetch,
-            fetch_error=fetch_error,
+            fetch_error=error,
         )
         if found:
             raise RuntimeError(
-                "Distributed training does not support padded micro-batches, an empty step, "
+                "Distributed training does not support padded or malformed micro-batches, an empty step, "
                 "or unequal microbatch counts across ranks"
-            )
+            ) from error
         return has_auxiliary_targets
     if check_fetch and fetch_error is not None:
         raise fetch_error
@@ -392,7 +401,13 @@ def prepare_loss_token_counts(
             local_uncollated = isinstance(batches, (list, tuple)) and any(
                 isinstance(batch, (list, tuple)) for batch in batches
             )
-            router_flags = [batch.get("output_router_logits", False) for batch in features]
+            default_router = False
+            if model_runtime is not None:
+                config = getattr(model_runtime, "model_config", None)
+                text_config = getattr(config, "text_config", config)
+                default_router = getattr(text_config, "output_router_logits", False)
+            router_flags = [batch.get("output_router_logits") for batch in features]
+            router_flags = [default_router if flag is None else flag for flag in router_flags]
             local_router = any(value is True for value in router_flags)
             invalid_router = any(type(value) is not bool for value in router_flags)
             legacy = count_loss_token(batches)
@@ -462,7 +477,7 @@ def prepare_loss_token_counts(
             if key != "foundation_tokens"
         }
     )
-    if not any(value > 0 for value in global_counts.values()):
+    if weighted and global_counts["foundation_tokens"] <= 0:
         raise ValueError("Training step has no supervised target mass")
     return weighted, counts, global_counts
 

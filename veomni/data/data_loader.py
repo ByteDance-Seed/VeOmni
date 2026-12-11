@@ -153,6 +153,7 @@ def build_native_dataloader(
         dyn_bsz
         and dyn_bsz_runtime == "main"
         and not drop_last
+        and (parallel_state.dp_size > 1 or dataloader_batch_size != 1 or isinstance(dataset, IterableDataset))
         and torch.distributed.is_initialized()
         and torch.distributed.get_world_size() > 1
     ):

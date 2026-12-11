@@ -41,7 +41,7 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
-from ..utils.loss_utils import contains_padding, reject_objective_padding, synchronize_step_begin_error
+from ..utils.loss_utils import contains_padding, fetch_training_micro_batches, synchronize_step_begin_error
 from .base import BaseTrainer, VeOmniIter
 
 
@@ -551,26 +551,36 @@ class DiTTrainer:
         return loss, loss_dict
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
-        # SP broadcast of micro_batches
         with use_parallel_state(self.base.model.parallel_state):
-            if get_parallel_state().sp_enabled:
-                if get_parallel_state().sp_rank == 0:
-                    micro_batches = next(data_iterator)
-                else:
-                    micro_batches = None
-
-                obj_list = [micro_batches]
+            parallel_state = get_parallel_state()
+            if parallel_state.sp_enabled:
+                message, local_error = None, None
+                if parallel_state.sp_rank == 0:
+                    try:
+                        message = ("batch", next(data_iterator))
+                    except StopIteration:
+                        message = ("eof", None)
+                    except Exception as exc:  # noqa: BLE001 - share reader outcome before world preflight
+                        local_error = exc
+                        message = ("error", f"{type(exc).__name__}: {exc}")
+                obj_list = [message]
                 dist.broadcast_object_list(
                     obj_list,
-                    src=dist.get_global_rank(get_parallel_state().sp_group, 0),
-                    group=get_parallel_state().sp_group,
+                    src=dist.get_global_rank(parallel_state.sp_group, 0),
+                    group=parallel_state.sp_group,
                 )
-                micro_batches = obj_list[0]
-            else:
-                micro_batches = next(data_iterator)
+                kind, payload = obj_list[0]
+
+                def sp_batch():
+                    if kind == "error":
+                        raise RuntimeError(f"DiT SP reader failed: {payload}") from local_error
+                    if kind == "batch":
+                        yield payload
+
+                data_iterator = sp_batch()
+            micro_batches = fetch_training_micro_batches(data_iterator, objective="DiT")
 
         self.base._step_preflight_start_time = time.time()
-        reject_objective_padding(micro_batches, "DiT")
         previous_step = self.base.state.global_step
         self.base.state.global_step += 1
         try:

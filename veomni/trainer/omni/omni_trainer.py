@@ -87,7 +87,7 @@ from ...utils.device import (
 from ...utils.loss_utils import (
     OmniLossAccumulator,
     contains_padding,
-    reject_objective_padding,
+    fetch_training_micro_batches,
     scale_omni_micro_batch_loss,
     synchronize_step_begin_error,
 )
@@ -580,9 +580,8 @@ class OmniTrainer:
     def train_step(self, data_iterator: Any) -> None:
         # Fetch first: an iterator that runs dry before ``train_steps`` raises
         # here, and must not leave a step counted that never ran.
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        micro_batches: List[Dict[str, Any]] = fetch_training_micro_batches(data_iterator, objective="Omni training")
         self._step_preflight_start_time = time.time()
-        reject_objective_padding(micro_batches, "Omni training")
         previous_step = self.state.global_step
         self.state.global_step += 1
         try:
@@ -638,9 +637,8 @@ class OmniTrainer:
         if self.offline_cache_writer is None:
             raise RuntimeError("offline_cache_step requires an initialized SeedOmniOfflineCacheWriter.")
 
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        micro_batches: List[Dict[str, Any]] = fetch_training_micro_batches(data_iterator, objective="Omni training")
         self._step_preflight_start_time = time.time()
-        reject_objective_padding(micro_batches, "Omni training")
         previous_step = self.state.global_step
         self.state.global_step += 1
         try:

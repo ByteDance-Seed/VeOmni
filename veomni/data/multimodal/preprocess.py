@@ -38,14 +38,18 @@ def conv_preprocess(source: str, conversations, **kwargs):
     # These preprocessors construct new modality records and do not preserve
     # per-message supervision metadata. Fail explicitly rather than silently
     # training with unit weights when a dataset supplies loss_weight.
-    def has_weight(record):
-        """Find explicit weights in nested conversation records."""
+    def has_weight(record, *, known_turn=True):
+        """Find explicit weights in raw messages, including custom containers."""
         if isinstance(record, dict):
-            if record.get("loss_weight") is not None:
+            if (known_turn or "role" in record or "from" in record) and record.get("loss_weight") is not None:
                 return True
-            return any(has_weight(record[k]) for k in ("messages", "conversations") if k in record)
-        if isinstance(record, (list, tuple, np.ndarray)):
-            return any(has_weight(item) for item in record)
+            return any(
+                has_weight(value, known_turn=key in {"messages", "conversations"}) for key, value in record.items()
+            )
+        if isinstance(record, np.ndarray):
+            return record.dtype.hasobject and any(has_weight(item, known_turn=known_turn) for item in record.flat)
+        if isinstance(record, (list, tuple)):
+            return any(has_weight(item, known_turn=known_turn) for item in record)
         return False
 
     preserve_supervision = kwargs.get("preserve_loss_supervision", False)

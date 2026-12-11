@@ -2166,8 +2166,12 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
         video_grid_thw: torch.LongTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3VLMoeCausalLMOutputWithLogProbs:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -2179,6 +2183,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             cache_position=cache_position,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -2205,12 +2210,26 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
 
         # --- Patch.2 ---
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
+            if (
+                get_parallel_state().sp_enabled
+                and router_attention_mask is not None
+                and router_attention_mask.shape[-1] != outputs[0].shape[1]
+            ):
+                router_attention_mask = slice_input_tensor(
+                    router_attention_mask,
+                    dim=-1,
+                    padding=False,
+                    group=get_parallel_state().sp_group,
+                )
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.text_config.num_experts,
                 self.config.text_config.num_experts_per_tok,
-                attention_mask,
+                router_attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
                 loss = loss + self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)

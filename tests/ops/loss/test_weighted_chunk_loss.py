@@ -123,6 +123,9 @@ def test_chatml_nullable_mask_matches_role_defaults():
     default = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "loss_weight": 0.25}]
     nullable = [{**message, "loss_mask": None} for message in default]
     assert template.encode_messages(nullable) == template.encode_messages(default)
+    plain = {"role": "assistant", "content": "a"}
+    assert all(label != -100 for label in template.encode_messages([plain])["labels"])
+    assert all(label == -100 for label in template.encode_messages([{**plain, "loss_mask": None}])["labels"])
 
 
 def test_truncated_fractional_turn_does_not_change_unweighted_normalization(monkeypatch):
@@ -161,8 +164,8 @@ def test_all_zero_weighted_step_is_rejected_before_optimizer(monkeypatch):
     batch = {"labels": torch.tensor([-100, -100]), "loss_weights": torch.tensor([0.0, 0.0])}
     with pytest.raises(ValueError, match="no supervised target mass"):
         loss_utils.prepare_loss_token_counts([batch])
-    with pytest.raises(ValueError, match="no supervised target mass"):
-        loss_utils.prepare_loss_token_counts([{"labels": torch.tensor([-100, -100])}])
+    weighted, _, totals = loss_utils.prepare_loss_token_counts([{"labels": torch.tensor([-100, -100])}])
+    assert not weighted and totals["foundation_tokens"] == 0
     _, _, totals = loss_utils.prepare_loss_token_counts(
         [{"labels": torch.tensor([-100, -100]), "image_labels": torch.tensor([1, -100])}]
     )
@@ -648,7 +651,7 @@ def test_multimodal_preprocess_nested_numpy_and_nullable_weights():
 
     records = np.array([{"from": "gpt", "value": "x", "loss_weight": 0.25}], dtype=object)
     with pytest.raises(ValueError, match="not supported"):
-        conv_preprocess("doom", {"messages": None, "conversations": records})
+        conv_preprocess("doom", {"messages": None, "turns": records})
     plain = [{"from": "human", "value": "q", "loss_weight": None}, {"from": "gpt", "value": "a"}]
     assert conv_preprocess("sharegpt4v_sft", plain) == [["user", ("text", "q")], ["assistant", ("text", "a")]]
 
@@ -835,6 +838,7 @@ def test_multimodal_supervision_is_scoped_to_opted_in_consumer():
 def test_weighted_loss_rejects_unsupported_models(monkeypatch):
     from veomni.utils.loss_utils import validate_weighted_loss_model
 
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     validate_weighted_loss_model(True, "qwen4_exp")
     validate_weighted_loss_model(False, "qwen3_vl")
     with pytest.raises(ValueError, match="VeOmni qwen4_exp"):
@@ -967,7 +971,8 @@ def _check_weighted_router_agreement(rank, path):
 
 
 @_TWO_CPU
-def test_weighted_router_aux_error_is_agreed_across_ranks(tmp_path):
+def test_weighted_router_aux_error_is_agreed_across_ranks(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     import torch.multiprocessing as mp
 
     mp.start_processes(

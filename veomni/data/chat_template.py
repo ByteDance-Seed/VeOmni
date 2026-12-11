@@ -294,8 +294,11 @@ class ChatmlTemplate(ChatTemplate):
         input_ids, attention_mask, labels = [], [], []
 
         def message_mask(message):
-            mask = message.get("loss_mask")
-            return int(message["role"] == "assistant") if mask is None else mask
+            default = int(message["role"] == "assistant")
+            mask = message.get("loss_mask", default)
+            if mask is None:
+                return default if message.get("loss_weight") is not None else 0
+            return mask
 
         has_weights = any(
             message_mask(message) == 1 and message.get("loss_weight") not in (None, 0, 1) for message in messages
@@ -478,7 +481,9 @@ class Qwen2VLTemplate(MultimodalChatTemplate):
 
         tokenized_example = {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
         tokenized_example = {k: torch.tensor(v) for k, v in tokenized_example.items()}
-        if has_weights:
+        if has_weights and any(
+            label != IGNORE_INDEX and 0 < weight < 1 for label, weight in zip(labels[1:], loss_weights[1:])
+        ):
             tokenized_example["loss_weights"] = torch.tensor(loss_weights, dtype=torch.float32)
 
         # Replace the Qwen image/video pad ids with VeOmni's modality sentinels,
