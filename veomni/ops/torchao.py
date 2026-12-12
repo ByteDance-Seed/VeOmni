@@ -132,8 +132,7 @@ def _float8_linear_configs(recipe: str, emulated: bool):
         pad_inner_dim=True,
         emulate=emulated,
     )
-    # Keep FSDP parameter AllGather and master parameters in their existing
-    # dtypes; the op row changes only the Linear forward/backward GEMMs.
+    # VeOmni owns the FSDP transport independently of torchao's module conversion.
     assert not config.enable_fsdp_float8_all_gather and config.emulate is emulated
     linear_mm_config = LinearMMConfig(
         # output
@@ -164,6 +163,18 @@ def _float8_linear_configs(recipe: str, emulated: bool):
 
 
 _float8_linear_configs.cache_clear = _FLOAT8_CONFIG_CACHE.clear
+
+
+def _require_fp8_device(target):
+    if (
+        target.type != device.get_device_type()
+        or not device.IS_CUDA_AVAILABLE
+        or torch.version.hip
+        or device.get_gpu_compute_capability(target) < 89
+    ):
+        raise RuntimeError(
+            "Native float8 linear (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer device."
+        )
 
 
 def torchao_fp8_linear(
@@ -202,15 +213,15 @@ def torchao_fp8_linear(
             f"torchao float8 linear requires in_features ({weight.shape[1]}) and "
             f"out_features ({weight.shape[0]}) divisible by 16."
         )
-    if not emulated and (
-        not device.IS_CUDA_AVAILABLE or torch.version.hip or device.get_gpu_compute_capability() < 89
-    ):
-        raise RuntimeError(
-            "Native float8 linear (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer device."
-        )
+    if not emulated:
+        _require_fp8_device(weight.device)
 
     config, linear_mm_config = _float8_linear_configs(recipe, emulated)
     if x.numel() == 0:
+        from torchao.float8.float8_training_tensor import Float8TrainingTensor
+
+        if isinstance(weight, Float8TrainingTensor):
+            weight = weight.to_original_precision()
         return F.linear(x, weight, bias)
 
     from torchao.float8.float8_linear import matmul_with_hp_or_float8_args
@@ -469,25 +480,26 @@ def nvfp4_fake_quant(x: Tensor, block_size: int = NVFP4_BLOCK_SIZE) -> Tensor:
 def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *, get_child_names):
     """Declare FSDP2 low-precision parameter all-gather for a bound torchao op handle.
 
-    Inspects the handle's resolved ``dtype`` so one torchao op row can serve
-    multiple low-precision formats independently. Currently MXFP8 provides a
-    gathered weight transport; other torchao dtypes (``fp8``, ``nvfp4``,
-    ``mxfp4``) return ``None`` and keep ordinary mixed-precision all-gather.
+    Only MXFP8 and the standard tensorwise FP8 recipe have gathered weight layouts.
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
-    if dtype != "mxfp8":
+    recipe = op.kwargs.get("recipe")
+    tensorwise = dtype == "fp8" and (DEFAULT_FLOAT8_RECIPE if recipe is None else recipe) == "tensorwise"
+    if dtype != "mxfp8" and not tensorwise:
         return None
 
     from functools import partial
 
-    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook
+    from ..distributed.fsdp2.low_precision_all_gather import build_mxfp8_dense_hook, build_tensorwise_fp8_dense_hook
     from .registry import AllGatherSpec
 
+    label = "Tensorwise FP8" if tensorwise else "MXFP8"
+    builder = build_tensorwise_fp8_dense_hook if tensorwise else build_mxfp8_dense_hook
     emulated = op.kwargs.get("emulated")
     if emulated is None:
         emulated = False
     elif type(emulated) is not bool:
-        raise ValueError(f"MXFP8 emulated must be a bool or None: {path}.")
+        raise ValueError(f"{label} emulated must be a bool or None: {path}.")
 
     def collect_targets():
         targets = []
@@ -496,16 +508,18 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
             fqn = f"{child_path}.weight"
             layer = getattr(owner, name, None)
             if layer is None:
-                raise ValueError(f"MXFP8 all-gather could not find child projection module at '{child_path}'.")
+                raise ValueError(f"{label} all-gather could not find child projection module at '{child_path}'.")
             if type(layer) is not torch.nn.Linear:
-                raise ValueError(f"MXFP8 all-gather requires a plain nn.Linear at {fqn}, got {type(layer).__name__}.")
+                raise ValueError(
+                    f"{label} all-gather requires a plain nn.Linear at {fqn}, got {type(layer).__name__}."
+                )
             targets.append((fqn, layer.weight))
         return tuple(targets)
 
     return AllGatherSpec(
-        dtype="mxfp8",
+        dtype=dtype,
         collect_targets=collect_targets,
-        build_hook=partial(build_mxfp8_dense_hook, emulated=emulated),
-        key=("torchao_mxfp8", emulated),
+        build_hook=partial(builder, emulated=emulated),
+        key=(builder, emulated),
         reject_unselected_aliases=True,
     )

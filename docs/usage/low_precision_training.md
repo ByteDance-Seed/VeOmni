@@ -92,6 +92,26 @@ model:
 - **Shapes**: Plain `nn.Linear` projections with `in_features` and `out_features` divisible by 16.
 - **Implementation**: [`veomni/ops/torchao.py`](../../veomni/ops/torchao.py), invoked by [`veomni/ops/kernels/linear/standard/torchao.py`](../../veomni/ops/kernels/linear/standard/torchao.py) and [`veomni/ops/kernels/gated_mlp/standard/torchao.py`](../../veomni/ops/kernels/gated_mlp/standard/torchao.py).
 
+### Tensorwise FP8 parameter AllGather
+
+Set `recipe: tensorwise` (the default for `dtype: fp8`) on the torchao
+projections above and add `low_precision_all_gather: [fp8]` under
+`model.accelerator.fsdp_config`. The `auto` mode also selects these weights.
+With an empty list, FSDP2 keeps ordinary mixed-precision AllGather.
+The rowwise recipes keep ordinary AllGather.
+
+For each unshard, each rank casts its local master weight to BF16. A
+scalar MAX AllReduce on the shard mesh gives all ranks the same absolute
+maximum for that projection. Each rank quantizes with the common scale
+and gathers one E4M3 byte per element. Forward and input gradients share
+the same weights and scalar scale. This halves the weight payload relative
+to BF16 before padding, at the cost of an extra reduction per projection.
+
+Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
+no tensor parallelism, no partial resharding and no parameter offload.
+Shared consumers must use the same recipe and emulation mode in the same
+FSDP unit. Optimizers and checkpoints still use the original master shards.
+
 ### Rollout parity of float8 checkpoints
 
 A float8 checkpoint holds plain floating-point weights, so a rollout backend that serves it in FP8
@@ -385,7 +405,7 @@ and the complete example in
   `torchao` or `qat` (`FSDPLinear` subclasses cannot have their weights read
   directly); use `eager` (or per-site `overrides`) for those layers.
 - **Sequence / context parallel & CPU offload**: Supported (see the `nvfp4`
-  rank-local `amax` note above). Optional MXFP8 AllGather requires master
+  rank-local `amax` note above). Optional tensorwise FP8 and MXFP8 AllGather require master
   shards on the accelerator.
 - **LoRA**: Quantizing rows (`torchao`, `qat`, `deepgemm`) read base weights
   directly and refuse LoRA-wrapped projections (`LoraLinear` / MoE-LoRA) rather
