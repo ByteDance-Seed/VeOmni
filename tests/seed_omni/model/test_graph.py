@@ -216,6 +216,10 @@ class _StubConfig(OmniModuleConfig):
 
     model_type = "stub_omni_module"
 
+    def __init__(self, **kwargs):
+        kwargs.setdefault("ops_implementation", {"attn_implementation": "eager"})
+        super().__init__(**kwargs)
+
 
 class _FakeOmniModule(PretrainedOmniModule, TrainingModuleMixin, BaseMixin, InferenceModuleMixin):
     """Minimal stand-in for an OmniModule: callable (→ forward) + pre/post hooks.
@@ -319,7 +323,11 @@ def test_omni_model_forward_runs_fake_module_chain():
 
     # Each Linear is ones-initialized, so a row of ones becomes 8, then 64.
     assert torch.allclose(batch["hidden"], torch.full((2, hidden_size), 64.0))
-    assert out == {"loss": None, "losses": {}, "conversation_list": None}
+    # The chain's last module reports its loss: a module now carries its own
+    # hooks, so the eager walk runs them exactly like the VeOmni runtime does.
+    assert set(out["losses"]) == {"fake_module_b.forward"}
+    assert torch.allclose(out["loss"], torch.full((), 64.0**2))
+    assert out["conversation_list"] is None
 
 
 class _ItemEncodingModule(PretrainedOmniModule):
@@ -462,6 +470,65 @@ def test_generate_keeps_every_artefact_a_body_pass_emits():
     assert [item["value"] for item in generated] == ["module_A", "module_B"]
 
 
+def _nonterminating_generation_graphs() -> dict:
+    """One state that never transitions, so the driver runs to the token cap."""
+    return {
+        "infer_gen": {
+            "initial": "run",
+            "states": {
+                "run": {
+                    "body": [{"from": "module_A", "to": "end"}],
+                    "transitions": [{"condition": {"type": "module_signal", "key": "unused"}, "next_state": "done"}],
+                }
+            },
+        }
+    }
+
+
+def test_max_new_tokens_does_not_count_the_prefill_pass():
+    """Pass 1 only prefills the prompt; the budget is measured in emitted tokens.
+
+    The graph never signals ``done``, so it runs to the cap: exactly
+    ``max_new_tokens`` artefacts, not ``max_new_tokens - 1``.
+    """
+
+    class _PrefillThenToken(_ArtefactModule):
+        def __init__(self):
+            super().__init__("token")
+            self.calls = 0
+
+        def generate(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return {}
+            return {"generated": {"type": "text", "value": str(self.calls)}}
+
+    config = OmniConfig(
+        _module_entries={"module_A": {"model_path": "module_A"}},
+        training_graphs={},
+        generation_graphs=_nonterminating_generation_graphs(),
+    )
+    model = OmniModel(config, {"module_A": _PrefillThenToken()})
+
+    model.reset()
+    generated = model.generate({}, generation_kwargs={"max_new_tokens": 2})
+    assert [item["value"] for item in generated] == ["2", "3"]
+
+
+def test_max_new_tokens_counts_an_immediately_generating_graph():
+    """A first pass that already emits is generation, not prefill: no free extra pass."""
+    config = OmniConfig(
+        _module_entries={"module_A": {"model_path": "module_A"}},
+        training_graphs={},
+        generation_graphs=_nonterminating_generation_graphs(),
+    )
+    model = OmniModel(config, {"module_A": _ArtefactModule("module_A")})
+
+    model.reset()
+    generated = model.generate({}, generation_kwargs={"max_new_tokens": 2})
+    assert len(generated) == 2
+
+
 def test_omni_model_without_a_training_graph_generates_but_refuses_to_train():
     """An inference-only checkpoint (``training_graph: []``) must still load."""
     config = OmniConfig(
@@ -493,6 +560,44 @@ def test_omni_model_without_a_generation_graph_refuses_to_generate():
         model.generate({})
 
 
+def test_omni_model_forward_names_each_loss_by_node_and_key():
+    """A ``_loss`` dict logs as ``{node}.{key}``; a bare scalar stays ``{node}``; the total sums all."""
+
+    class _LossModule(_FakeOmniModule):
+        def __init__(self, name: str, loss) -> None:
+            super().__init__(name)
+            self._loss = loss
+
+        def forward(self, **kwargs):
+            out = super().forward(**kwargs)
+            if self._loss is not None:
+                out["_loss"] = self._loss
+            return out
+
+    edges = _fan_in_edges()
+    g = TrainingGraph(edges)
+    first, second, *_ = g.execution_order
+    emitted = {
+        g.module_of(first): {"ce_loss": torch.tensor(1.0), "mtp_loss": torch.tensor(2.0), "off_loss": None},
+        g.module_of(second): torch.tensor(4.0),
+    }
+    modules = {name: _LossModule(name, emitted.get(name)) for name in {g.module_of(n) for n in g.execution_order}}
+    config = OmniConfig(
+        _module_entries={name: {"model_path": name} for name in modules},
+        training_graphs={"default": edges},
+        generation_graphs={},
+    )
+
+    out = OmniModel(config, modules)({"conversation_list": []})
+
+    assert out["losses"] == {
+        f"{first}.ce_loss": torch.tensor(1.0),
+        f"{first}.mtp_loss": torch.tensor(2.0),
+        second: torch.tensor(4.0),
+    }
+    assert out["loss"] == torch.tensor(7.0)
+
+
 def test_modeling_omni_imports_no_veomni_runtime_package():
     """``modeling_omni`` must stay liftable into another framework.
 
@@ -505,7 +610,7 @@ def test_modeling_omni_imports_no_veomni_runtime_package():
 
     from veomni.models.seed_omni import modeling_omni
 
-    forbidden = {"accelerator", "distributed", "trainer"}
+    forbidden = {"accelerator", "distributed", "omni_model_runtime", "omni_module_runtime", "trainer"}
 
     def _veomni_paths(stmt: ast.stmt) -> list[list[str]]:
         """Segments of each imported first-party path, ``veomni.`` prefix stripped."""

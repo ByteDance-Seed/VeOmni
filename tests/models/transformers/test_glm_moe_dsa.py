@@ -29,25 +29,30 @@ from tests.models.compare import (
     assert_eager_matches_hf,
     assert_outputs_and_grads_match,
     eager_ops_config,
-    ops_config_scope,
+    pin_eager_attn_implementation,
 )
 from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.auto import build_foundation_model
-from veomni.ops.config import get_ops_config, set_ops_config
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 
 
 def _glm_cls(architecture: str):
-    from veomni.utils.device import IS_NPU_AVAILABLE
+    from veomni.models.transformers.glm_moe_dsa import modeling_glm_moe_dsa as gen
 
-    if IS_NPU_AVAILABLE:
-        from veomni.models.transformers.glm_moe_dsa.generated import patched_modeling_glm_moe_dsa_npu as gen
-    else:
-        from veomni.models.transformers.glm_moe_dsa.generated import patched_modeling_glm_moe_dsa_gpu as gen
     return getattr(gen, architecture)
+
+
+def _build_hf(config: GlmMoeDsaConfig, architecture: str = "GlmMoeDsaForCausalLM"):
+    """Construct an isolated upstream HF reference model pinned to ``eager``."""
+    import copy
+
+    hf_cls = HFGlmMoeDsaForCausalLM if architecture == "GlmMoeDsaForCausalLM" else HFGlmMoeDsaModel
+    model = hf_cls(copy.deepcopy(config))
+    pin_eager_attn_implementation(model)
+    return model
 
 
 def _build_ours(
@@ -55,21 +60,37 @@ def _build_ours(
     ops: SimpleNamespace | None = None,
     architecture: str = "GlmMoeDsaForCausalLM",
 ):
-    with ops_config_scope(ops if ops is not None else eager_ops_config()):
-        return _glm_cls(architecture)(config)
+    config._set_ops_implementation(ops if ops is not None else eager_ops_config())
+    return _glm_cls(architecture)(config)
 
 
 def _assert_dsa_wiring(attn) -> None:
-    """GPU binds DSA attention and indexer; NPU indexer keeps HF scoring."""
+    """DSA attention and the GLM indexer both go through VeomniOp.
+
+    NPU has no cuDNN GLM indexer, so this eager config resolves to the
+    ``eager`` row. That row is the Hugging Face ReLU scoring path.
+    """
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     assert attn.veomni_dsa_attention.variant == "glm"
     assert attn.indexer is not None
     assert attn.indexer.veomni_rope.variant == "interleave"
-    if IS_NPU_AVAILABLE:
-        assert not hasattr(attn.indexer, "veomni_dsa_indexer")
-        return
     assert attn.indexer.veomni_dsa_indexer.variant == "glm"
+    if IS_NPU_AVAILABLE:
+        assert attn.indexer.veomni_dsa_indexer.impl == "eager"
+
+
+def test_glm_moe_dsa_eager_topk_rejects_ulysses(monkeypatch):
+    """Local top-k masks cannot be applied after Ulysses gathers Q/K/V."""
+    from veomni.models.transformers.glm_moe_dsa import modeling_glm_moe_dsa as gen
+
+    monkeypatch.setattr(gen, "should_apply_ulysses", lambda *, skip_ulysses=False: True)
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+    input_ids = torch.randint(3, config.vocab_size, (1, 4))
+    with pytest.raises(ValueError, match="does not support Ulysses"):
+        model(input_ids=input_ids, use_cache=False)
 
 
 def test_glm_moe_dsa_eager_matches_hf():
@@ -87,7 +108,7 @@ def test_glm_moe_dsa_eager_matches_hf():
 def test_glm_moe_dsa_base_model_eager_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config("GlmMoeDsaModel")
-    hf = HFGlmMoeDsaModel(config)
+    hf = _build_hf(config, architecture="GlmMoeDsaModel")
     ours = _build_ours(config, architecture="GlmMoeDsaModel")
     _assert_dsa_wiring(ours.layers[0].self_attn)
     ours.load_state_dict(hf.state_dict())
@@ -110,7 +131,7 @@ def test_glm_moe_dsa_chunked_prefill_and_independent_decode_matches_hf():
     """Compressed DSA KV lives on past_key_values, not module buffers."""
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config).eval()
+    hf = _build_hf(config).eval()
     ours = _build_ours(config).eval()
     _assert_dsa_wiring(ours.model.layers[0].self_attn)
     ours.load_state_dict(hf.state_dict())
@@ -141,7 +162,7 @@ def test_glm_moe_dsa_chunked_prefill_and_independent_decode_matches_hf():
 def test_glm_moe_dsa_cache_reorder_matches_hf():
     torch.manual_seed(1)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config).eval()
+    hf = _build_hf(config).eval()
     ours = _build_ours(config).eval()
     ours.load_state_dict(hf.state_dict())
 
@@ -204,7 +225,7 @@ def test_glm_moe_dsa_fused_drops_standard_causal_mask_and_rejects_padding():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config)
     model.eval()
@@ -229,7 +250,7 @@ def test_glm_moe_dsa_fused_forward_uses_marked_causal_mask(monkeypatch):
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
 
     def unexpected_scan(*args, **kwargs):
         pytest.fail("GLM fused forward must drop a marked standard causal mask without scanning")
@@ -259,7 +280,7 @@ def test_glm_moe_dsa_fused_cuda_forward_does_not_scan_standard_causal(monkeypatc
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
 
     def unexpected_scan(*args, **kwargs):
         pytest.fail("GLM fused CUDA forward must drop a marked standard causal mask without scanning")
@@ -311,7 +332,7 @@ def test_glm_moe_dsa_eager_dropout_train_eval_seed_and_grads():
 def test_glm_moe_dsa_eager_output_attentions_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = HFGlmMoeDsaForCausalLM(config)
+    hf = _build_hf(config)
     ours = _build_ours(config)
     ours.load_state_dict(hf.state_dict())
     input_ids = torch.randint(3, config.vocab_size, (2, 8))
@@ -329,7 +350,7 @@ def test_glm_moe_dsa_fused_rejects_output_attentions():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config)
     model.model.layers[0].self_attn.veomni_dsa_attention = _FusedAttentionSpy()
@@ -341,7 +362,7 @@ def test_glm_moe_dsa_fused_rejects_packed_position_ids():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config).eval()
     attn_spy = _FusedAttentionSpy()
@@ -360,7 +381,7 @@ def test_glm_moe_dsa_fused_rejects_gapped_position_ids():
     from veomni.utils.device import IS_NPU_AVAILABLE
 
     if IS_NPU_AVAILABLE:
-        pytest.skip("NPU GLM indexer stays on the Hugging Face path")
+        pytest.skip("NPU GLM indexer runs the eager row")
     config = _tiny_config()
     model = _build_ours(config).eval()
     attn_spy = _FusedAttentionSpy()
@@ -380,9 +401,6 @@ _TOY_CONFIG = Path(__file__).resolve().parents[2] / "toy_config" / "glm_moe_dsa_
 
 @pytest.fixture
 def build_toy():
-    """``build_foundation_model`` installs the ops config process-wide; restore it afterwards."""
-    previous = get_ops_config()
-
     def build(init_device):
         return build_foundation_model(
             config_path=str(_TOY_CONFIG),
@@ -392,10 +410,7 @@ def build_toy():
             ops_implementation=make_eager_ops_config(),
         )
 
-    try:
-        yield build
-    finally:
-        set_ops_config(previous)
+    yield build
 
 
 def _sparse_layers(config):

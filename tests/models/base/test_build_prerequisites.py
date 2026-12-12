@@ -22,13 +22,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import PretrainedConfig
 
 import veomni.models.auto as auto
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from tests.models.compare import eager_ops_config, ops_config_scope
+from tests.models.compare import eager_ops_config
 from veomni.arguments.arguments_types import OpsImplementationConfig
-from veomni.ops.config import get_ops_config
+from veomni.models.configuration_base import VeOmniPretrainedConfig as PretrainedConfig
+from veomni.models.configuration_base import as_veomni_config
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -68,13 +68,12 @@ def _host(monkeypatch: pytest.MonkeyPatch, *, on_npu: bool, modeling_backend: st
     monkeypatch.setenv("MODELING_BACKEND", modeling_backend)
     monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", on_npu)
     monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
-    monkeypatch.setattr(auto, "IS_NPU_AVAILABLE", on_npu)
 
 
 # --- MagiAttention context parallelism ---------------------------------------------
 
 
-@pytest.mark.parametrize("entry", ("ops", "installed", "override"))
+@pytest.mark.parametrize("entry", ("ops", "config_ops", "override"))
 @pytest.mark.parametrize("attn_implementation", ("magi_attention", "veomni_magi_attention"))
 def test_magi_context_parallelism_is_refused_before_config_load(
     monkeypatch: pytest.MonkeyPatch, entry: str, attn_implementation: str
@@ -82,21 +81,24 @@ def test_magi_context_parallelism_is_refused_before_config_load(
     monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_size=2))
     build_config = _forbid_config_load(monkeypatch)
     installed = eager_ops_config()
-    if entry == "installed":
+    if entry == "config_ops":
         installed.attn_implementation = attn_implementation
 
-    with ops_config_scope(installed):
-        with pytest.raises(ValueError, match=r"MagiAttention.*cp_size == 1.*cp_size=2"):
-            if entry == "ops":
-                auto.build_foundation_model(
-                    config_path="unused",
-                    ops_implementation=SimpleNamespace(attn_implementation=attn_implementation),
-                )
-            elif entry == "override":
-                auto.build_foundation_model(config_path="unused", attn_implementation=attn_implementation)
-            else:
-                auto.build_foundation_model(config_path="unused")
-        assert get_ops_config() is installed, "a refused build must not install its ops config"
+    with pytest.raises(ValueError, match=r"MagiAttention.*cp_size == 1.*cp_size=2"):
+        if entry == "ops":
+            auto.build_foundation_model(
+                config_path="unused",
+                ops_implementation=SimpleNamespace(attn_implementation=attn_implementation),
+            )
+        elif entry == "override":
+            auto.build_foundation_model(
+                config_path="unused",
+                ops_implementation=installed,
+                attn_implementation=attn_implementation,
+            )
+        else:
+            cfg = PretrainedConfig(ops_implementation=installed)
+            auto.build_foundation_model(config_path=cfg)
 
     build_config.assert_not_called()
 
@@ -155,10 +157,8 @@ def test_hub_flash_override_is_refused_before_config_load(
     monkeypatch.setattr("transformers.integrations.hub_kernels.load_and_register_attn_kernel", hub_load)
     installed = eager_ops_config()
 
-    with ops_config_scope(installed):
-        with pytest.raises(ValueError, match=error):
-            auto.build_foundation_model("unused", attn_implementation=implementation)
-        assert get_ops_config() is installed
+    with pytest.raises(ValueError, match=error):
+        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
 
     build_config.assert_not_called()
     preload.assert_not_called()
@@ -166,26 +166,34 @@ def test_hub_flash_override_is_refused_before_config_load(
 
 
 @pytest.mark.parametrize("implementation", _HUB_FLASH_IMPLEMENTATIONS)
-@pytest.mark.parametrize("entry", ("ops", "override", "installed"))
+@pytest.mark.parametrize("entry", ("ops", "override", "config_ops"))
 def test_hub_flash_build_passes_normalized_name_to_loader(
     monkeypatch: pytest.MonkeyPatch, implementation: str, entry: str
 ):
     _host(monkeypatch, on_npu=False, modeling_backend="veomni")
     monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=False, global_rank=0))
     load_model = _stub_loader(monkeypatch)
-    installed = eager_ops_config()
+    config = PretrainedConfig()
     kwargs = {}
     if entry == "ops":
         kwargs["ops_implementation"] = OpsImplementationConfig(attn_implementation=implementation)
     elif entry == "override":
+        kwargs["ops_implementation"] = eager_ops_config()
         kwargs["attn_implementation"] = implementation
     else:
-        installed = OpsImplementationConfig(attn_implementation=implementation)
+        as_veomni_config(config, validate=False)._set_ops_implementation(
+            OpsImplementationConfig(attn_implementation=implementation)
+        )
 
-    with ops_config_scope(installed):
-        auto.build_foundation_model(PretrainedConfig(), init_device="cpu", **kwargs)
+    auto.build_foundation_model(config, init_device="cpu", **kwargs)
 
-    assert load_model.call_args.kwargs["init_kwargs"]["attn_implementation"] == _normalized_hub_name(implementation)
+    init_kwargs = load_model.call_args.kwargs["init_kwargs"]
+    assert init_kwargs["config"]._attn_implementation == _normalized_hub_name(implementation)
+    assert init_kwargs["config"].ops_config.attn_implementation == _normalized_hub_name(implementation)
+    if entry == "override":
+        assert init_kwargs["attn_implementation"] == _normalized_hub_name(implementation)
+    else:
+        assert "attn_implementation" not in init_kwargs
 
 
 def test_aiter_config_maps_to_veomni_backend(monkeypatch: pytest.MonkeyPatch):
@@ -204,26 +212,34 @@ def test_aiter_legacy_with_sp_name_is_rejected_on_gpu(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("implementation", ("aiter", "veomni_flash_attention_aiter"))
-@pytest.mark.parametrize("entry", ("ops", "override", "installed"))
+@pytest.mark.parametrize("entry", ("ops", "override", "config_ops"))
 def test_aiter_build_passes_normalized_name_to_loader(
     monkeypatch: pytest.MonkeyPatch, implementation: str, entry: str
 ):
     _host(monkeypatch, on_npu=False, modeling_backend="veomni")
     monkeypatch.setattr(auto, "get_parallel_state", lambda: SimpleNamespace(cp_enabled=False, global_rank=0))
     load_model = _stub_loader(monkeypatch)
-    installed = eager_ops_config()
+    config = PretrainedConfig()
     kwargs = {}
     if entry == "ops":
         kwargs["ops_implementation"] = OpsImplementationConfig(attn_implementation=implementation)
     elif entry == "override":
+        kwargs["ops_implementation"] = eager_ops_config()
         kwargs["attn_implementation"] = implementation
     else:
-        installed = OpsImplementationConfig(attn_implementation=implementation)
+        as_veomni_config(config, validate=False)._set_ops_implementation(
+            OpsImplementationConfig(attn_implementation=implementation)
+        )
 
-    with ops_config_scope(installed):
-        auto.build_foundation_model(PretrainedConfig(), init_device="cpu", **kwargs)
+    auto.build_foundation_model(config, init_device="cpu", **kwargs)
 
-    assert load_model.call_args.kwargs["init_kwargs"]["attn_implementation"] == "veomni_flash_attention_aiter"
+    init_kwargs = load_model.call_args.kwargs["init_kwargs"]
+    assert init_kwargs["config"]._attn_implementation == "veomni_flash_attention_aiter"
+    assert init_kwargs["config"].ops_config.attn_implementation == "veomni_flash_attention_aiter"
+    if entry == "override":
+        assert init_kwargs["attn_implementation"] == "veomni_flash_attention_aiter"
+    else:
+        assert "attn_implementation" not in init_kwargs
 
 
 @pytest.mark.parametrize("implementation", _AITER_IMPLEMENTATIONS)
@@ -258,10 +274,8 @@ def test_aiter_override_is_refused_before_config_load(
     build_config = _forbid_config_load(monkeypatch)
     installed = eager_ops_config()
 
-    with ops_config_scope(installed):
-        with pytest.raises(ValueError, match=error):
-            auto.build_foundation_model("unused", attn_implementation=implementation)
-        assert get_ops_config() is installed
+    with pytest.raises(ValueError, match=error):
+        auto.build_foundation_model("unused", ops_implementation=installed, attn_implementation=implementation)
 
     build_config.assert_not_called()
 
@@ -288,6 +302,7 @@ def _build_with_indexer_objective(
     indexer_loss: bool = True,
     coef: float = 1.0,
     implementation: str = "tilelang",
+    attention_implementation: str | None = None,
 ) -> int:
     """Run ``build_foundation_model`` with the KL objective on the config and its kernels on the ops config."""
     monkeypatch.setattr(
@@ -296,11 +311,10 @@ def _build_with_indexer_objective(
     monkeypatch.setattr(auto, "get_loader", lambda config: loader)
     ops = eager_ops_config()
     ops.dsa_indexer_implementation = implementation
-    ops.dsa_attention_implementation = implementation
+    ops.dsa_attention_implementation = implementation if attention_implementation is None else attention_implementation
     config = auto.build_config(str(_TOY_CONFIG_DIR / toy), dsa_indexer_loss=indexer_loss, dsa_indexer_loss_coef=coef)
 
-    with ops_config_scope(ops):
-        auto.build_foundation_model(config_path=config, init_device="meta")
+    auto.build_foundation_model(config_path=config, init_device="meta", ops_implementation=ops)
     return loader.calls
 
 
@@ -311,8 +325,28 @@ def test_unsupported_indexer_objective_is_refused_before_the_model_is_built(monk
     assert loader.calls == 0, "the refusal must come before the model is constructed"
 
 
-def test_supported_indexer_objective_builds(monkeypatch: pytest.MonkeyPatch):
-    assert _build_with_indexer_objective(monkeypatch, "deepseek_v4_toy", _StubLoader()) == 1
+@pytest.mark.parametrize("implementation", ("tilelang", "triton"))
+def test_supported_indexer_objective_builds(monkeypatch: pytest.MonkeyPatch, implementation: str):
+    assert (
+        _build_with_indexer_objective(monkeypatch, "deepseek_v4_toy", _StubLoader(), implementation=implementation)
+        == 1
+    )
+
+
+@pytest.mark.parametrize(("indexer", "attention"), (("tilelang", "triton"), ("triton", "tilelang")))
+def test_mixed_indexer_objective_backends_are_refused_before_model_build(
+    monkeypatch: pytest.MonkeyPatch, indexer: str, attention: str
+):
+    loader = _StubLoader()
+    with pytest.raises(ValueError, match="matched DSA backend pair"):
+        _build_with_indexer_objective(
+            monkeypatch,
+            "deepseek_v4_toy",
+            loader,
+            implementation=indexer,
+            attention_implementation=attention,
+        )
+    assert loader.calls == 0
 
 
 def test_disabled_indexer_objective_admits_eager_kernels(monkeypatch: pytest.MonkeyPatch):

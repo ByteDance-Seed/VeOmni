@@ -19,9 +19,9 @@ A single ``base.yaml`` drives both
 :class:`~veomni.trainer.omni.omni_inferencer.OmniInferencer`.
 
 The model blocks extend :mod:`veomni.arguments.arguments_types`. Both
-:class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_config.OmniModuleRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModuleRuntimeArguments`
 and
-:class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_config.OmniModelRuntimeArguments`
+:class:`~veomni.arguments.omni_model_arguments.OmniModelRuntimeArguments`
 subclass ``ModelArguments``. The model fields, the ``accelerator`` /
 ``optimizer`` pair, HDFS localization and the cached ``fqn_to_index_mapping``
 are declared once and shared with ``ModelArguments``. Only ``data`` /
@@ -38,11 +38,11 @@ Omni-specific layout:
   :class:`OmniModuleRuntimeArguments`: same flat fields).
 * ``data`` / ``train`` / ``infer`` remain launcher-wide.
 
-The runtime *classes* live next to :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-/ :class:`~veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.ModuleRuntime`.
-Resolution helpers (``build_omni_model_runtime_args``, ``build_omni_module_runtime_args``, …)
-stay in this module so :class:`OmniArguments` can call them without an
-arguments ↔ accelerated import cycle.
+The runtime argument dataclasses live in :mod:`veomni.arguments.omni_model_arguments`
+alongside :mod:`veomni.arguments.arguments_types`, while the runtime handles
+(:class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime` and
+:class:`~veomni.models.seed_omni.omni_module_runtime.OmniModuleRuntime`) live
+in :mod:`veomni.models.seed_omni`, mirroring :mod:`veomni.models.model_runtime`.
 """
 
 import math
@@ -55,11 +55,6 @@ from typing import Any, Literal, Optional, Union, get_args
 
 import yaml
 
-from ..models.seed_omni.accelerated.omni_model.omni_model_config import OmniModelRuntimeArguments
-from ..models.seed_omni.accelerated.omni_module.omni_module_config import (
-    OmniModuleRuntimeArguments,
-    hf_module_model_config,
-)
 from ..utils import logging
 from ..utils.fs import is_non_local
 from .arguments_types import (
@@ -70,6 +65,11 @@ from .arguments_types import (
     ModelArguments,
     ProfileConfig,
     WandbConfig,
+)
+from .omni_model_arguments import (
+    OmniModelRuntimeArguments,
+    OmniModuleRuntimeArguments,
+    hf_module_model_config,
 )
 from .parser import _deep_update, _instantiate_recursive
 
@@ -120,35 +120,36 @@ def _resolve_hf_checkpoint_view(model_runtime: OmniModelRuntimeArguments) -> str
 
 def _check_hf_source_exportable(model_path: str) -> None:
     """Fail at startup, not at the first HF save, when the source cannot be written back."""
-    from ..models.seed_omni.utils.hf_layout import read_hf_source, source_tensor_specs, source_weight_files
+    from ..models.seed_omni.utils.hf_layout import read_hf_source, source_tensor_specs
 
     source = read_hf_source(model_path)
     if source is None:
         return
     try:
-        weight_files = source_weight_files(source.path)
+        weight_files = source.layout.source_weight_files(source.path)
     except FileNotFoundError as e:
         raise ValueError(
-            f"`train.checkpoint.save_hf_weights` exports in the source layout, which needs safetensors weights: {e} "
+            f"`train.checkpoint.save_hf_weights` exports in the source layout, which needs recognised weights: {e} "
             "Convert the checkpoint to safetensors, or disable save_hf_weights."
         ) from e
+    # Reading the source for *loading* accepts either serialization, but writing
+    # it back keys the output on safetensors headers (`source_tensor_specs`), so
+    # a pickle root has to be refused here rather than deep inside the writer.
+    non_safetensors = sorted({name for name in weight_files.values() if not name.endswith(".safetensors")})
+    if non_safetensors:
+        raise ValueError(
+            "`train.checkpoint.save_hf_weights` exports in the source layout, which needs safetensors weights; "
+            f"this checkpoint stores {non_safetensors}. Convert the checkpoint to safetensors "
+            "(e.g. `model.save_pretrained(out, safe_serialization=True)`), or disable save_hf_weights."
+        )
     try:
         source_tensor_specs(source.path, weight_files)
     except ValueError as e:
         raise ValueError(f"`train.checkpoint.save_hf_weights` cannot write this source back: {e}") from e
 
 
-def _validate_hf_view_modules(
-    model_path: str,
-    modules: dict[str, OmniModuleRuntimeArguments],
-    *,
-    ep_sharded_stream_load: bool = False,
-) -> None:
-    """Under an HF ``model_path`` every module is one the family layout cuts from that checkpoint.
-
-    ``ep_sharded_stream_load`` is the top-level flag, which the composed wrap
-    (``fsdp_scope: model``) reads instead of the per-module ones.
-    """
+def _validate_hf_view_modules(model_path: str, modules: dict[str, OmniModuleRuntimeArguments]) -> None:
+    """Under an HF ``model_path`` every module is one the family layout cuts from that checkpoint."""
     from ..models.seed_omni.utils.hf_layout import read_hf_source
 
     source = read_hf_source(model_path)
@@ -168,12 +169,6 @@ def _validate_hf_view_modules(
                 f"HuggingFace `{source.model_type}` checkpoint every module loads from. Drop the per-module "
                 "model_path, or convert the checkpoint to compose modules from several sources."
             )
-    streaming = sorted(name for name, args in modules.items() if args.ep_sharded_stream_load)
-    if ep_sharded_stream_load or streaming:
-        raise ValueError(
-            f"ep_sharded_stream_load (model: {ep_sharded_stream_load}, modules: {streaming}) does not apply the "
-            f"`{source.model_type}` HF layout's key renames. Disable it, or convert the checkpoint to a split one."
-        )
     overrides = {
         name: sorted(keys) for name, args in modules.items() if (keys := hf_module_model_config(args.model_config))
     }
@@ -238,9 +233,11 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
     infer_graph_from_ckpt = not infer_graph and omni_cfg is not None
     if infer_graph_from_ckpt:
         infer_graph = omni_cfg.generation_graphs
-    if not infer_graph:
+    # A training-only model (no sampler yet) declares no generation graph; only
+    # inference needs one, and ``OmniModel.generate`` names what is missing.
+    if not infer_graph and for_inference:
         raise ValueError(
-            "`model.model_config.infer_graph` is required when `model_path` has no omni "
+            "`model.model_config.infer_graph` is required for inference when `model_path` has no omni "
             "`config.json` generation graphs."
         )
 
@@ -255,7 +252,15 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
         infer_type = omni_cfg.infer_type
 
     train_type = _resolve_graph_type(args, model_runtime, train_graph, "train_type", train_type)
-    infer_type = _resolve_graph_type(args, model_runtime, infer_graph, "infer_type", infer_type)
+    if infer_graph:
+        infer_type = _resolve_graph_type(args, model_runtime, infer_graph, "infer_type", infer_type)
+    elif model_runtime.launcher_config("infer_type") is not None:
+        raise ValueError(
+            f"`model.model_config.infer_type` is {model_runtime.launcher_config('infer_type')!r}, "
+            "but no `infer_graph` is declared."
+        )
+    else:
+        infer_type = None
 
     modules = build_omni_module_runtime_args(
         _to_module_global_args(model_runtime),
@@ -264,15 +269,13 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
         for_inference=for_inference,
         checkpoint_modules=ckpt_modules,
     )
-    _validate_hf_view_modules(
-        seed_omni_model_path, modules, ep_sharded_stream_load=model_runtime.ep_sharded_stream_load
-    )
+    _validate_hf_view_modules(seed_omni_model_path, modules)
     for module_args in modules.values():
         _validate_omni_accelerator(module_args.accelerator)
     _validate_composed_wrap(model_runtime.accelerator, modules)
     _validate_omni_dp_size(model_runtime.accelerator, modules)
     training_graphs = _load_graph_map(train_graph)
-    generation_graphs = _load_graph_map(infer_graph)
+    generation_graphs = _load_graph_map(infer_graph) if infer_graph else {}
     if train_type is not None and train_type not in training_graphs:
         known = ", ".join(training_graphs)
         raise KeyError(f"Unknown train_type {train_type!r}; expected one of: {known}.")
@@ -290,7 +293,10 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
         generation_graphs=generation_graphs,
         train_type=train_type,
         infer_type=infer_type,
-        generation_kwargs=dict(args.infer.generation_kwargs),
+        generation_kwargs={
+            **(omni_cfg.generation_kwargs or {} if omni_cfg is not None else {}),
+            **args.infer.generation_kwargs,
+        },
     )
 
 
@@ -329,21 +335,31 @@ def build_omni_module_runtime_args(
     # it off alongside `fsdp_mode: eager` keeps the single-process eager-inference
     # default from inheriting a rank0-broadcast load policy that cannot run
     # without a wrap.
+    # Inference defaults to eager with mixed precision off (no fp32 master weights
+    # are needed, and `model.float()` would upcast quantized fp8 weights/scales).
     inference_default = (
         {
             "broadcast_model_weights_from_rank0": False,
-            "accelerator": {"fsdp_config": {"fsdp_mode": "eager"}},
+            "accelerator": {"fsdp_config": {"fsdp_mode": "eager", "mixed_precision": {"enable": False}}},
         }
         if for_inference
         else {}
     )
 
     base_dict = _module_base(asdict(global_args))
+    # ``skip_sp_gather_between_modules`` is a property of the whole graph, not of
+    # one module: it says every module's ``post_forward`` hands its SP shard on
+    # instead of all-gathering. Enforcing the top-level value here means a
+    # per-module YAML entry cannot desynchronise the two sides of a handoff.
+    global_skip_sp_gather = bool(base_dict.get("accelerator", {}).get("skip_sp_gather_between_modules", False))
     runtime_modules: dict[str, OmniModuleRuntimeArguments] = {}
     for name, override in modules_overrides.items():
         merged = deepcopy(base_dict)
         for layer in (checkpoint_defaults.get(name, {}), inference_default, override or {}):
             _deep_update(merged, layer)
+        merged_acc = merged.setdefault("accelerator", {})
+        if isinstance(merged_acc, dict):
+            merged_acc["skip_sp_gather_between_modules"] = global_skip_sp_gather
         runtime_modules[name] = _instantiate_recursive(OmniModuleRuntimeArguments, merged)
     return runtime_modules
 
@@ -521,6 +537,19 @@ class OmniInferArguments:
     )
     output_dir: str = field(default="output", metadata={"help": "Root output directory."})
     seed: int = field(default=42, metadata={"help": "Random seed."})
+    enable_full_determinism: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Opt into bitwise-reproducible generation (NCCL_DETERMINISTIC, "
+                "torch.use_deterministic_algorithms, cuDNN off). Off by default, "
+                "same as training and as vLLM serving: the rank-0 token broadcast "
+                "already keeps a multi-rank FSM from deadlocking on a last-bit "
+                "MoE scatter_add race. Turn this on only when a seeded prompt "
+                "must give the same answer twice; it is a large latency tax."
+            )
+        },
+    )
 
 
 @dataclass
@@ -614,6 +643,21 @@ class OmniTrainingArguments:
     global_batch_size: Optional[int] = field(
         default=None,
         metadata={"help": "Global batch size. If None, use `micro_batch_size` * `data_parallel_size`."},
+    )
+    loss_reduction: Literal["sample_mean", "token_mean"] = field(
+        default="sample_mean",
+        metadata={
+            "help": (
+                "How a gradient-accumulation window is averaged. 'sample_mean' divides each "
+                "micro-batch by its own supervised-token count and then weights every micro-batch "
+                "equally, so a short sample and a long one contribute the same gradient; "
+                "'token_mean' divides once by the window's total supervised tokens, so every "
+                "token contributes equally and a sample's weight follows its length. Use "
+                "'token_mean' when sources differ wildly in length (a 86k-token trace next to a "
+                "9k-token answer): under 'sample_mean' the short source gets "
+                "len(long)/len(short) times the per-token gradient."
+            )
+        },
     )
     num_train_epochs: int = field(
         default=1,
@@ -735,6 +779,10 @@ class OmniTrainingArguments:
             raise ValueError(
                 f"dyn_bsz_physical_overflow_ratio must be >= 1.0, got {self.dyn_bsz_physical_overflow_ratio}."
             )
+        if self.loss_reduction not in ("sample_mean", "token_mean"):
+            raise ValueError(
+                f"Unknown train.loss_reduction {self.loss_reduction!r}; expected 'sample_mean' or 'token_mean'."
+            )
 
         self._train_steps = -1
         self.local_rank = int(os.getenv("LOCAL_RANK", 0))
@@ -805,19 +853,44 @@ def _validate_omni_accelerator(accelerator: AcceleratorConfig) -> None:
     """Checks an ``AcceleratorConfig`` cannot make for itself, for the Omni launcher.
 
     Mesh self-checks (``init_device`` vs ``fsdp_mode`` / ``ep_size``) run in
-    ``AcceleratorConfig.__post_init__``; the ``ep_sharded_stream_load`` /
+    ``AcceleratorConfig.__post_init__``; the ``extra_parallel_stream_load`` /
     ``broadcast_model_weights_from_rank0`` exclusion runs in
-    ``ModelArguments.__post_init__``. Neither is repeated here. What is left is the
-    SeedOmni-only ``torch_compile`` ban (single-model trainers support it, with
-    their own validation in ``VeOmniArguments``).
+    ``ModelArguments.__post_init__``. Neither is repeated here.
 
     Called once for the top-level default (``model.accelerator``, at ``OmniArguments.__post_init__``
     time, before modules are resolved) and once per module (in :func:`build_omni_model_runtime_args`, after
     ``modules`` merges each module's own ``accelerator:`` YAML override) so a per-module override is
     validated too, not just the global default.
+
+    ``torch_compile`` is no longer refused outright. ``accelerator.torch_compile.enable``
+    is the switch, resolved per module so a per-module ``accelerator:`` overlay can
+    turn it on or off for one module.
+
+    What is still refused here is the combination the composed path cannot run:
+    CUDA Graph replay needs one mark per micro-batch across the whole graph, and
+    Ulysses slices activations the graph edges reorder.
     """
-    if accelerator.torch_compile.enable:
-        raise ValueError("accelerator.torch_compile.enable is not supported by SeedOmni yet.")
+    if not accelerator.torch_compile.enable:
+        return
+    # Reuse the runtime predicate rather than restating the spellings: a second
+    # copy is how ``max-autotune`` came to be missing from one of the two guards.
+    from ..distributed.torch_compile import CompileConfig as _RuntimeCompileConfig
+
+    as_compile_config = _RuntimeCompileConfig(
+        enable=True,
+        backend=accelerator.torch_compile.backend,
+        mode=accelerator.torch_compile.mode,
+    )
+    if as_compile_config.uses_cuda_graphs():
+        raise ValueError(
+            "accelerator.torch_compile does not support CUDA Graph replay under SeedOmni; "
+            "use backend='inductor' and mode=None."
+        )
+    if accelerator.ulysses_size > 1 or accelerator.cp_size > 1 or accelerator.enable_async:
+        raise ValueError(
+            "accelerator.torch_compile does not support sequence parallelism under SeedOmni; "
+            "set accelerator.ulysses_size=1, accelerator.cp_size=1, and accelerator.enable_async=False."
+        )
 
 
 def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArguments) -> None:
@@ -831,18 +904,63 @@ def _validate_training_task_data(train: OmniTrainingArguments, data: OmniDataArg
 
 
 def _validate_composed_wrap(accelerator: AcceleratorConfig, modules: dict[str, OmniModuleRuntimeArguments]) -> None:
-    """Reject an eager module under a top-level ``fsdp_scope='model'`` before any weights load."""
+    """Reject settings that a top-level ``fsdp_scope='model'`` wrap cannot honour.
+
+    The parent owns compilation, FSDP wrapping and low-precision AllGather transport.
+    Children cannot compile inside that wrap, bypass it with eager or ExtraParallel-only
+    execution, or override its low-precision AllGather transport policy.
+    """
     fsdp_config = accelerator.fsdp_config
-    if fsdp_config.fsdp_scope != "model" or fsdp_config.fsdp_mode == "eager":
+    if fsdp_config.fsdp_scope != "model":
         return
-    eager = sorted(
+    compiled = sorted(name for name, module_args in modules.items() if module_args.accelerator.torch_compile.enable)
+    if accelerator.torch_compile.enable or compiled:
+        # Only name the switches that are actually on: listing ``model.accelerator``
+        # when it is off reads as if the launcher enabled it.
+        enabled = (["model.accelerator"] if accelerator.torch_compile.enable else []) + compiled
+        raise ValueError(
+            "accelerator.torch_compile.enable is not supported with fsdp_scope='model'. "
+            f"It is enabled for: {', '.join(enabled)}. That scope wraps the composed OmniModel once, "
+            "so every module shares one wrap: a module cannot compile inside a parent that decides its "
+            "own wrap, and the parent cannot compile blocks that are the children. Run with "
+            "fsdp_scope='module', or disable torch_compile for these modules."
+        )
+    if fsdp_config.fsdp_mode == "eager":
+        return
+    conflicting = [
+        name
+        for name, module in modules.items()
+        if module.accelerator.fsdp_config.low_precision_all_gather != fsdp_config.low_precision_all_gather
+    ]
+    if conflicting:
+        raise ValueError(
+            f"fsdp_scope='model' uses one low_precision_all_gather setting. Set it on the top-level accelerator "
+            f"or use fsdp_scope='module' for overrides on {sorted(conflicting)}."
+        )
+    if fsdp_config.fsdp_mode == "fsdp2" and fsdp_config.extra_parallel_only:
+        raise ValueError(
+            "fsdp_scope='model' wraps the composed OmniModel once, so top-level "
+            "fsdp_config.extra_parallel_only cannot be enabled. Run with fsdp_scope='module'."
+        )
+    unwrapped = sorted(
         name for name, module_args in modules.items() if module_args.accelerator.fsdp_config.fsdp_mode == "eager"
     )
-    if eager:
+    if unwrapped:
         raise ValueError(
             "fsdp_scope='model' wraps the composed OmniModel once, so no module can be loaded "
-            f"unwrapped; these use fsdp_mode='eager': {eager}. Run with fsdp_scope='module', or "
+            f"unwrapped; these use fsdp_mode='eager': {unwrapped}. Run with fsdp_scope='module', or "
             "give them fsdp2 / ddp."
+        )
+    no_wrap = sorted(
+        name
+        for name, module_args in modules.items()
+        if module_args.accelerator.fsdp_config.fsdp_mode == "fsdp2"
+        and module_args.accelerator.fsdp_config.extra_parallel_only
+    )
+    if no_wrap:
+        raise ValueError(
+            "fsdp_scope='model' wraps the composed OmniModel once, so no module can skip that wrap; "
+            f"these set fsdp_config.extra_parallel_only: {no_wrap}. Run with fsdp_scope='module'."
         )
 
 
@@ -938,19 +1056,44 @@ class OmniArguments:
             train_size = int(self.data.train_size * (1 + self.train.bsz_warmup_ratio / 2))
             self._train_steps = math.ceil(train_size / (self.train.global_batch_size * self.data.max_seq_len))
         else:
-            if dataset_length is not None:
+            if (
+                dataset_length is not None
+                and self.train.training_task == "offline_embedding"
+                and self.data.datasets_type == "mapping"
+            ):
+                # Encode-only: every row must reach the cache. The sampler pads each dp rank to
+                # ceil(len / dp_size) rows, so round up and keep the last, shorter batch.
+                if self.train.gradient_accumulation_steps != 1 or self.data.dataloader.drop_last:
+                    raise ValueError(
+                        "train.training_task='offline_embedding' on a mapping dataset encodes every row, so it "
+                        "needs data.dataloader.drop_last=false and no gradient accumulation (leave "
+                        "train.global_batch_size unset or equal to micro_batch_size * dp_size)."
+                    )
+                self._train_steps = math.ceil(dataset_length / self.train.dataloader_batch_size)
+            elif dataset_length is not None:
                 self._train_steps = math.floor(dataset_length / self.train.dataloader_batch_size)
             else:
                 self._train_steps = math.ceil(self.data.train_sample / self.train.dataloader_batch_size)
 
     @property
     def train_steps(self) -> int:
+        if self._train_steps == -1:
+            raise ValueError("Please run `compute_train_steps` first!")
+
+        if (
+            self.train.training_task == "offline_embedding"
+            and self.train.max_steps is not None
+            and self._train_steps > self.train.max_steps
+        ):
+            raise ValueError(
+                "`train.max_steps` would truncate the offline_embedding dataset: "
+                f"the full run requires {self._train_steps} steps, but max_steps={self.train.max_steps}. "
+                "Remove `train.max_steps` or set it to at least the full step count."
+            )
+
         if self.train.max_steps is not None and self._train_steps >= self.train.max_steps:
             logger.warning_once(f"Set train_steps to {self.train.max_steps}. It should be for debug purpose only.")
             return self.train.max_steps
-
-        if self._train_steps == -1:
-            raise ValueError("Please run `compute_train_steps` first!")
 
         return self._train_steps
 

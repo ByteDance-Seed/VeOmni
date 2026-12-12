@@ -16,11 +16,6 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime import (
-    MultiLRScheduler,
-    OmniModelRuntime,
-)
-from veomni.models.seed_omni.accelerated.utils import executor
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.mixins.base_mixin import BaseMixin
 from veomni.models.seed_omni.mixins.inference_module_mixin import InferenceModuleMixin, post_generate, pre_generate
@@ -29,6 +24,11 @@ from veomni.models.seed_omni.mixins.training_module_mixin import TrainingModuleM
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.module_configuration_base import OmniModuleConfig
 from veomni.models.seed_omni.modules.module_modeling_base import PretrainedOmniModule
+from veomni.models.seed_omni.omni_model_runtime import (
+    MultiLRScheduler,
+    OmniModelRuntime,
+)
+from veomni.models.seed_omni.utils import executor
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -36,6 +36,10 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 class _StubConfig(OmniModuleConfig):
     model_type = "stub_omni_runtime_module"
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("ops_implementation", {"attn_implementation": "eager"})
+        super().__init__(**kwargs)
 
 
 class _Module(PretrainedOmniModule, TrainingModuleMixin, InferenceModuleMixin, BaseMixin):
@@ -197,7 +201,7 @@ def test_weight_export_reaches_a_ddp_wrapped_module(tmp_path):
     import torch.distributed as dist
     from torch.nn.parallel import DistributedDataParallel
 
-    from veomni.models.seed_omni.accelerated.utils.modules import save_module_subdirectory
+    from veomni.models.seed_omni.utils.modules import save_module_subdirectory
 
     dist.init_process_group(backend="gloo", init_method=f"file://{tmp_path / 'rendezvous'}", world_size=1, rank=0)
     try:
@@ -420,14 +424,19 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     vae = MagicMock()
     vae.reads_offline_cache = True
     vae.model = meta_module
-    vae.args = SimpleNamespace(model_path="vae", lora_config=None)
+    # `module_compile_config` reads each module's own resolved accelerator.
+    module_accelerator = SimpleNamespace(
+        torch_compile=SimpleNamespace(enable=False),
+        fsdp_config=SimpleNamespace(fsdp_mode="fsdp2"),
+    )
+    vae.args = SimpleNamespace(model_path="vae", lora_config=None, accelerator=module_accelerator)
     vae.weights_path = "vae"
     vae.build_after_omni_model_wrap = MagicMock()
 
     llm = MagicMock()
     llm.reads_offline_cache = False
     llm.model = model.module_b
-    llm.args = SimpleNamespace(model_path="llm", lora_config=None)
+    llm.args = SimpleNamespace(model_path="llm", lora_config=None, accelerator=module_accelerator)
     llm.weights_path = "llm"
     llm.skip_hf_weight_load = False
     llm.build_after_omni_model_wrap = MagicMock()
@@ -437,12 +446,17 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
         accelerator=SimpleNamespace(
             fsdp_config=SimpleNamespace(
                 fsdp_scope="model",
+                # The composed wrap follows the top-level fsdp_mode; `fsdp2` keeps
+                # the compile path reachable (a `ddp` wrap would select no child).
+                fsdp_mode="fsdp2",
                 reshard_after_forward=True,
                 mixed_precision=SimpleNamespace(enable=False),
                 forward_prefetch=False,
                 offload=False,
                 offload_pin_memory=False,
                 max_load_broadcast_size=20.0,
+                low_precision_all_gather=["fp8", "mxfp8"],
+                expert_fsdp_shard_dim=0,
             ),
             torch_compile=SimpleNamespace(
                 enable=False,
@@ -457,14 +471,17 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
         ),
         optimizer=None,
         broadcast_model_weights_from_rank0=False,
-        ep_sharded_stream_load=False,
+        extra_parallel_stream_load=False,
     )
 
     captured = {}
 
     def fake_parallelize(model, **kwargs):
+        captured["low_precision_all_gather"] = kwargs["low_precision_all_gather"]
+        captured["expert_fsdp_shard_dim"] = kwargs["expert_fsdp_shard_dim"]
         captured["weights_path"] = kwargs["weights_path"]
         captured["children"] = list(dict(model.named_children()))
+        captured["compile_config"] = kwargs.get("compile_config")
         return model
 
     monkeypatch.setattr(
@@ -472,20 +489,22 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
         fake_parallelize,
     )
     monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.use_parallel_state",
+        "veomni.models.seed_omni.omni_model_runtime.use_parallel_state",
         lambda name: nullcontext(),
     )
     monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime.composed_model_owns_wrap",
+        "veomni.models.seed_omni.omni_module_runtime.composed_model_owns_wrap",
         lambda acc: True,
     )
     monkeypatch.setattr(
-        "veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime._scoped_no_split_modules",
+        "veomni.models.seed_omni.omni_model_runtime._scoped_no_split_modules",
         lambda modules: [],
     )
 
     runtime._parallelize_composed_model()
 
+    assert captured["low_precision_all_gather"] == ["fp8", "mxfp8"]
+    assert captured["expert_fsdp_shard_dim"] == 0
     assert list(captured["weights_path"]) == ["module_b"]
     assert "module_a" not in captured["children"]
     assert runtime.model.get_module("module_a") is meta_module
@@ -494,13 +513,28 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     llm.build_after_omni_model_wrap.assert_called_once()
     vae.build_after_omni_model_wrap.assert_not_called()
 
+    # The composed wrap must not compile: every module compiled itself before
+    # handing the wrap over (see `OmniModuleRuntime._build_parallelized_model`).
+    # Asserting the forwarded config here is what catches a launcher-level enable
+    # being reintroduced in this caller — the per-module helper test cannot.
+    assert captured["compile_config"] is not None
+    assert captured["compile_config"].enable is False
+
+    # Composed inference must disable low_precision_all_gather without mutating the config.
+    captured.clear()
+    llm.build_after_omni_model_wrap.reset_mock()
+    runtime._parallelize_composed_model(for_inference=True)
+    assert captured["low_precision_all_gather"] == []
+    assert runtime.omni_model_runtime_args.accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
+    llm.build_after_omni_model_wrap.assert_not_called()
+
 
 def _exporting_runtime(checkpoint):
     return SimpleNamespace(model=MagicMock(name="model"), checkpoint=checkpoint, save_hf_or_lora=MagicMock())
 
 
 def test_an_hf_source_run_exports_trained_modules_as_one_source_layout_checkpoint(monkeypatch):
-    from veomni.models.seed_omni.accelerated.omni_model import omni_model_runtime
+    from veomni.models.seed_omni import omni_model_runtime
     from veomni.models.seed_omni.utils.hf_layout import HFSource
 
     full = _exporting_runtime(MagicMock(trainable_only=False))
@@ -536,3 +570,61 @@ def test_a_split_run_exports_every_module_on_its_own():
 
     for module in modules.values():
         module.save_hf_or_lora.assert_called_once_with(state, stage="step_end")
+
+
+def test_composed_wrap_for_inference_disables_mixed_precision(monkeypatch):
+    """``_parallelize_composed_model(for_inference=True)`` disables mixed precision before wrapping."""
+    from veomni.models.seed_omni import omni_model_runtime
+
+    mod = _NativeModule()
+    cfg = OmniConfig(_module_entries={"llm": {"model_path": "llm"}}, training_graphs={}, generation_graphs={})
+    omni_model = OmniModel(cfg, {"llm": mod})
+    llm_rt = SimpleNamespace(
+        model=mod,
+        omni_module=mod,
+        weights_path="llm",
+        reads_offline_cache=False,
+        skip_hf_weight_load=False,
+        build_after_omni_model_wrap=MagicMock(),
+        args=SimpleNamespace(lora_config=None, basic_modules=[]),
+    )
+    runtime = OmniModelRuntime(
+        omni_model,
+        module_runtimes={"llm": llm_rt},
+        omni_model_runtime_args=SimpleNamespace(
+            accelerator=SimpleNamespace(
+                init_device="meta",
+                fsdp_config=SimpleNamespace(
+                    fsdp_scope="model",
+                    fsdp_mode="fsdp2",
+                    reshard_after_forward=True,
+                    mixed_precision=SimpleNamespace(enable=True),
+                    forward_prefetch=False,
+                    offload=False,
+                    offload_pin_memory=False,
+                    max_load_broadcast_size=20.0,
+                    low_precision_all_gather=["mxfp8"],
+                    expert_fsdp_shard_dim=None,
+                ),
+                gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),
+                torch_compile=SimpleNamespace(enable=False),
+            ),
+            optimizer=SimpleNamespace(type="adamw", muon_expert_zero_comm=False),
+            broadcast_model_weights_from_rank0=True,
+            extra_parallel_stream_load=False,
+        ),
+    )
+
+    observed: dict = {}
+
+    def fake_build_parallelize(m, **kw):
+        observed["mixed_precision_enable"] = kw["mixed_precision"].enable
+        return m
+
+    monkeypatch.setattr(omni_model_runtime, "use_parallel_state", lambda name: nullcontext())
+    monkeypatch.setattr("veomni.distributed.torch_parallelize.build_parallelize_model", fake_build_parallelize)
+
+    runtime._parallelize_composed_model(for_inference=True)
+
+    assert observed["mixed_precision_enable"] is False
+    assert runtime.omni_model_runtime_args.accelerator.fsdp_config.mixed_precision.enable is False

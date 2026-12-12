@@ -15,11 +15,11 @@ from diffusers.models.transformers.transformer_wan import (
     _get_added_kv_projections,
     _get_qkv_projections,
 )
-from transformers import PreTrainedModel
 from transformers.modeling_outputs import ModelOutput
 
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
-from veomni.ops.config import resolve_op_impl
+from veomni.ops.layout.confusion_transpose import confusion_transpose
 
 from .....distributed.parallel_state import get_parallel_state
 from .....distributed.sequence_parallel import (
@@ -29,14 +29,7 @@ from .....distributed.sequence_parallel import (
     slice_input_tensor,
 )
 from .....utils import logging
-from .....utils.device import IS_NPU_AVAILABLE, get_device_type
 from .configuration_wan_transformer import WanTransformer3DModelConfig
-
-
-try:
-    import torch_npu
-except ImportError:
-    torch_npu = None
 
 
 logger = logging.get_logger(__name__)
@@ -77,20 +70,18 @@ def _get_wan_full_sequence_varlen_kwargs(
     batch_size = query.shape[0]
     query_length = query.shape[1] if query_length is None else query_length
     key_length = key.shape[1] if key_length is None else key_length
-    _q_device = "cpu" if get_device_type() == "npu" else query.device
-    _k_device = "cpu" if get_device_type() == "npu" else key.device
     cu_seq_lens_q = torch.arange(
         0,
         (batch_size + 1) * query_length,
         query_length,
-        device=_q_device,
+        device=query.device,
         dtype=torch.int32,
     )
     cu_seq_lens_k = torch.arange(
         0,
         (batch_size + 1) * key_length,
         key_length,
-        device=_k_device,
+        device=key.device,
         dtype=torch.int32,
     )
     return {
@@ -139,9 +130,13 @@ def _assert_wan_flash_attention_bf16(
 class WanSPAttnProcessor(WanAttnProcessor):
     """Video self-attn / text cross-attn through the interned ``attention`` kernel."""
 
-    def __init__(self):
-        impl = resolve_op_impl("attn_implementation", eager_as="veomni_sdpa")
+    def __init__(self, config=None):
+        impl = config.ops_config.attn_implementation if config is not None else "veomni_sdpa"
+        rms_impl = config.ops_config.rms_norm_implementation if config is not None else "eager"
+        rope_impl = config.ops_config.rotary_pos_emb_implementation if config is not None else "eager"
         self.veomni_attn = VeomniOp("attention", "standard", impl)
+        self.veomni_rms_norm = VeomniOp("rms_norm", "standard", rms_impl)
+        self.veomni_rope = VeomniOp("rope", "wan", rope_impl)
         self._use_flash = impl in _WAN_FLASH_IMPLS
         self.config = SimpleNamespace(_attn_implementation=impl)
         super().__init__()
@@ -195,12 +190,11 @@ class WanSPAttnProcessor(WanAttnProcessor):
             encoder_hidden_states = encoder_hidden_states[:, image_context_length:]
         query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
 
-        if IS_NPU_AVAILABLE and torch_npu is not None and query.device.type == "npu":
-            query = torch_npu.npu_rms_norm(query, attn.norm_q.weight, epsilon=attn.norm_q.eps)[0]
-            key = torch_npu.npu_rms_norm(key, attn.norm_k.weight, epsilon=attn.norm_k.eps)[0]
-        else:
-            query = attn.norm_q(query)
-            key = attn.norm_k(key)
+        # ``nn.RMSNorm`` returns the activation dtype. Eager RMSNorm follows the
+        # Qwen formula ``weight * normalized``, which promotes when the norm
+        # weight is FP32 and the projection is BF16.
+        query = self.veomni_rms_norm(query, attn.norm_q.weight, eps=attn.norm_q.eps).to(dtype=query.dtype)
+        key = self.veomni_rms_norm(key, attn.norm_k.weight, eps=attn.norm_k.eps).to(dtype=key.dtype)
 
         query = query.unflatten(2, (attn.heads, -1))
         key = key.unflatten(2, (attn.heads, -1))
@@ -210,11 +204,8 @@ class WanSPAttnProcessor(WanAttnProcessor):
         padded_seq_len = None
         if use_sp:
             group = get_parallel_state().ulysses_group
-            # Put sequence/heads first to use the existing all_to_all_single
-            # path, which also works on Gloo builds without list all-to-all.
             query, key, value = (
-                gather_seq_scatter_heads(tensor.movedim(0, 2), seq_dim=0, head_dim=1, group=group).movedim(2, 0)
-                for tensor in (query, key, value)
+                gather_seq_scatter_heads(tensor, seq_dim=1, head_dim=2, group=group) for tensor in (query, key, value)
             )
             if rotary_emb is None:
                 raise ValueError("Wan sequence parallel self-attention requires full rotary position tables.")
@@ -224,38 +215,9 @@ class WanSPAttnProcessor(WanAttnProcessor):
             query, key, value = (tensor[:, :sequence_length] for tensor in (query, key, value))
 
         if rotary_emb is not None:
-
-            def apply_rotary_emb(
-                hidden_states: torch.Tensor,
-                freqs_cos: torch.Tensor,
-                freqs_sin: torch.Tensor,
-            ):
-                x1, x2 = hidden_states.unflatten(-1, (-1, 2)).unbind(-1)
-                cos = freqs_cos[..., 0::2]
-                sin = freqs_sin[..., 1::2]
-                out = torch.empty_like(hidden_states)
-                out[..., 0::2] = x1 * cos - x2 * sin
-                out[..., 1::2] = x1 * sin + x2 * cos
-                return out.type_as(hidden_states)
-
-            def apply_rotary_emb_npu(
-                hidden_states: torch.Tensor,
-                freqs_cos: torch.Tensor,
-                freqs_sin: torch.Tensor,
-            ):
-                cos = freqs_cos[..., 0::2].to(torch.float32).repeat_interleave(2, dim=-1).contiguous()
-                sin = freqs_sin[..., 1::2].to(torch.float32).repeat_interleave(2, dim=-1).contiguous()
-                x_float = hidden_states.to(torch.float32)
-                x_out = torch_npu.npu_rotary_mul(x_float, cos, sin, rotary_mode="interleave")
-                return x_out.to(hidden_states.dtype)
-
-            _apply_rope = (
-                apply_rotary_emb_npu
-                if IS_NPU_AVAILABLE and torch_npu is not None and query.device.type == "npu"
-                else apply_rotary_emb
-            )
-            query = _apply_rope(query, *rotary_emb)
-            key = _apply_rope(key, *rotary_emb)
+            head_dim = query.shape[-1]
+            query = self.veomni_rope(query, rotary_emb, head_dim=head_dim).reshape(query.shape)
+            key = self.veomni_rope(key, rotary_emb, head_dim=head_dim).reshape(key.shape)
 
         if self._use_flash:
             _assert_wan_flash_attention_bf16(query, key, value, attn)
@@ -296,8 +258,8 @@ class WanSPAttnProcessor(WanAttnProcessor):
         if use_sp:
             hidden_states_out = F.pad(hidden_states_out, (0, 0, 0, 0, 0, padded_seq_len - hidden_states_out.shape[1]))
             hidden_states_out = gather_heads_scatter_seq(
-                hidden_states_out.movedim(0, 2), head_dim=1, seq_dim=0, group=get_parallel_state().ulysses_group
-            ).movedim(2, 0)
+                hidden_states_out, head_dim=2, seq_dim=1, group=get_parallel_state().ulysses_group
+            )
         hidden_states_out = hidden_states_out.flatten(2, 3)
         hidden_states_out = hidden_states_out.type_as(query)
 
@@ -374,12 +336,7 @@ def WanTransformer3DModel_forward(
     rotary_emb = self.rope(hidden_states)
     # 2. Patch embedding: (B, C, F, H, W) → (B, seq, inner_dim)
     hidden_states = self.patch_embedding(hidden_states)
-    if IS_NPU_AVAILABLE and torch_npu is not None and hidden_states.device.type == "npu":
-        B, C = hidden_states.shape[:2]
-        S = hidden_states.shape[2:].numel()
-        hidden_states = torch_npu.npu_confusion_transpose(hidden_states, [0, 2, 1], [B, C, S], transpose_first=False)
-    else:
-        hidden_states = hidden_states.flatten(2).transpose(1, 2)
+    hidden_states = confusion_transpose(hidden_states, flatten_dim=2, transpose_dims=(1, 2))
 
     # 3. Condition embedding
     if timestep.ndim == 2:
@@ -489,20 +446,23 @@ class _WanTransformerInitShim(_WanTransformer3DModel):
 class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
     config_class = WanTransformer3DModelConfig
     supports_gradient_checkpointing = True
+    _supports_sdpa = True
     _supports_flash_attn = True
     _no_split_modules = ["WanTransformerBlock"]
 
     def __init__(self, config: WanTransformer3DModelConfig, **kwargs):
+        attn_implementation = kwargs.pop("attn_implementation", None)
+        if attn_implementation is not None:
+            config._attn_implementation = attn_implementation
         PreTrainedModel.__init__(self, config, **kwargs)
         del self._internal_dict
         # Remove VeOmni-specific kwargs before passing to the diffusers init.
-        kwargs.pop("attn_implementation", None)
         kwargs.pop("torch_dtype", None)
         _WanTransformer3DModel.__init__(self, **config.to_diffuser_dict())
         self.config: WanTransformer3DModelConfig = config
         self.config.tie_word_embeddings = False
 
-        sp_processor = WanSPAttnProcessor()
+        sp_processor = WanSPAttnProcessor(config)
         for block in self.blocks:
             block.attn1.set_processor(sp_processor)
             block.attn2.set_processor(sp_processor)
@@ -583,9 +543,11 @@ class WanTransformer3DModel(PreTrainedModel, _WanTransformerInitShim):
 
     def save_pretrained(self, path, **kwargs):
         hf_config = copy.deepcopy(self.config)
-        self.config = self.config.to_diffuser_dict()
-        _WanTransformer3DModel.save_pretrained(self, path, **kwargs)
-        self.config = hf_config
+        self.config = {**self.config.to_diffuser_dict(), "ops_implementation": dict(self.config.ops_implementation)}
+        try:
+            _WanTransformer3DModel.save_pretrained(self, path, **kwargs)
+        finally:
+            self.config = hf_config
 
     @classmethod
     def from_pretrained(cls, path, **kwargs):

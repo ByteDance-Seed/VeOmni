@@ -10,7 +10,13 @@ uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --i
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
+uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --collect-only
 ```
+
+`--backend xpu` schedules workers on Intel GPU, with each worker's lease passed
+through `ZE_AFFINITY_MASK`. It reads `suites/xpu.json`, which lists the unit
+selections that do not need kernels missing on Intel GPU; it has no e2e
+selections yet.
 
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
@@ -28,9 +34,9 @@ directories, need no extra entry. Account for any node-ID or pytest filters.
 
 Keep machine/dependency setup and triggers in workflow YAML. Selection-specific
 environment settings use the manifest's `env` field; card requirements come
-from the test's launch plan. See
-[Registering Tests in CI](../../../docs/testing.md#registering-tests-in-ci) for
-the manifest example, registration rules and collection check command.
+from the test's launch plan. See [suite manifests](suites/) for the manifest
+example. To check collection of a new selection without running it, add
+`--collect-only` to a command above.
 
 The `qwen38-channel_loss_callback-unit` selection is present in both
 `suites/gpu.json` and `suites/npu.json`. It collects
@@ -59,8 +65,8 @@ Use the same configuration to launch workers. Missing or undersized plans fail
 before a distributed launch. `skipif` describes eligibility and does not declare
 a device count. Use `runner_device_count()` for hardware-dependent launch
 configuration and eligibility, and the runtime's visible count for indexing
-actual devices. See the [test API and examples](../../../docs/design/ci_case_scheduling.md#test-api)
-and [test author guide](../../../docs/testing.md#launch-plans-for-new-tests).
+actual devices. See the [launch plan API](launch_plan.py)
+and [scheduler tests](../../../tests/ci/test_accelerator.py).
 
 ## Execution and isolation
 
@@ -100,9 +106,6 @@ cooperating callers in one run, including default worker environments and
 remaining in-process env:// fixtures. It does not reserve an OS socket or
 coordinate other runs. New distributed launchers must use a live Store or
 standalone agent instead of probing and closing a socket before startup.
-Spawn endpoint ready/closed events include case ID, launch ID, owner PID and
-port in each batch's `.rendezvous.jsonl` artifact. This fixes rendezvous
-allocation races; Gloo/NCCL/HCCL transport sockets have their own lifecycles.
 Visibility is set before importing torch,
 and launch validation checks nproc and child device assignments against the
 case plan and lease. Every distributed launch starts fresh workers.
@@ -117,8 +120,8 @@ other running batches in this suite/job. The runner waits for bounded process
 cleanup before exiting with failure. It does not wait for those tests to finish.
 `--keep-going` records failures and attempts all cases/batches without cancelling
 peers. Failure to drain owned processes always stops admission and cancels
-running peers, even with `--keep-going`, because the affected device lease
-cannot be safely reused. `--serial` uses the same failure policy with one batch at a time.
+running peers, even with `--keep-going`, because the affected worker process
+scope cannot be safely reused. `--serial` uses the same failure policy with one batch at a time.
 CPU BLAS and compiler threads are bounded.
 Explicit CPU cases also scope checkpoint's fallback device to CPU through
 fixture setup, execution and teardown, restoring the previous value afterward.
@@ -137,9 +140,7 @@ Inductor registry, restoring its previous policy afterward. CPU graphs still
 compile with Inductor; accelerator cases keep normal NPU registration.
 CPU cases initialize a missing built-in CPU device-op override as well. This
 handles Torch 2.10's partially populated registry after importing torch_npu,
-while preserving existing CPU and vendor overrides. Setup is also covered by
-the restoration scope: partial setup failures restore every state already
-changed. Missing vendor isolation interfaces fail explicitly before test execution.
+while preserving existing CPU and vendor overrides.
 
 ## Results and local commands
 
@@ -149,8 +150,8 @@ console log; they do not upload the output directory as a GitHub artifact.
 Full result files are available in the job workspace while it exists.
 Use a fresh `--output-dir` for each local measurement.
 Result files include full case inventory, resolved plans, batches, device
-assignments, per-case timings/outcomes, logs, JUnit XML, observed distributed
-launches, source fingerprints and the suite's elapsed wall time. Sum of batch
+assignments, per-case timings/outcomes, logs, JUnit XML, and the suite's
+elapsed wall time. Sum of batch
 or case durations is not elapsed wall time when work overlaps. Measured timings,
 including `durations.json`, are reporting artifacts and are not scheduling inputs.
 
@@ -190,9 +191,9 @@ Failures print the node ID and pytest traceback summary (up to 200 lines),
 followed by the complete failed worker's combined stdout/stderr. GitHub Actions
 places this output in a collapsible group labelled with the manifest entry ID;
 local runs print it inline. This preserves training-rank tracebacks and torchrun
-errors that precede pytest's outer `CalledProcessError`. Logs are streamed in
-bounded chunks after worker cleanup; successful batches keep compact progress
-output. GitHub Actions also receives an error annotation. Cancelled
+errors that precede pytest's outer `CalledProcessError`. The full worker log is
+read and written in one call after worker cleanup; successful batches keep
+compact progress output. GitHub Actions also receives an error annotation. Cancelled
 batches are labelled separately from failed tests. The final summary reports
 outcomes, failed/cancelled batches, batches never started and the first failure.
 
@@ -245,7 +246,7 @@ projection deliberately raises instead of guessing whether to transpose it.
 | `runtime/devices.py` | GPU/NPU probing and child visibility |
 | `runtime/workers.py` | Workspaces, interruptible thread pools, subprocess timeouts and scoped cleanup |
 | `runtime/ports.py` | Live spawn rendezvous servers and legacy cooperative port allocation |
-| `suites/gpu.json`, `suites/npu.json` | Unit/e2e selections and environment settings |
+| `suites/gpu.json`, `suites/npu.json`, `suites/xpu.json` | Unit/e2e selections and environment settings |
 
-CPU scheduler tests live in `tests/ci/` and are selected by both manifests.
+CPU scheduler tests live in `tests/ci/` and are selected by every manifest.
 Documentation checks are separate; see the [CI tool index](../README.md).

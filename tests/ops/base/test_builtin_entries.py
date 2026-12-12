@@ -26,6 +26,7 @@ from veomni.ops.platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
     RocmGpuPlatform,
+    XpuKernelRequirement,
 )
 
 
@@ -37,27 +38,40 @@ _GPU = ("gpu", (("nvidia", None, None), ("rocm", None, None)))
 _GPU_SM70 = ("gpu", (("nvidia", 70, None), ("rocm", None, None)))
 _GPU_SM80 = ("gpu", (("nvidia", 80, None), ("rocm", None, None)))
 _GPU_NVIDIA = ("gpu", (("nvidia", None, None),))
+_GPU_NVIDIA_SM70 = ("gpu", (("nvidia", 70, None),))
 _GPU_NVIDIA_SM80 = ("gpu", (("nvidia", 80, None),))
+_GPU_NVIDIA_SM89 = ("gpu", (("nvidia", 89, None),))
+_GPU_NVIDIA_SM89_ROCM = ("gpu", (("nvidia", 89, None), ("rocm", None, None)))
 _GPU_NVIDIA_SM90 = ("gpu", (("nvidia", 90, None),))
+_GPU_NVIDIA_SM90_ROCM_GFX942_GFX950 = (
+    "gpu",
+    (("nvidia", 90, None), ("rocm", ("gfx942", "gfx950"), None)),
+)
 _GPU_NVIDIA_SM90_OR_SM100 = ("gpu", (("nvidia", 90, 90), ("nvidia", 100, 100)))
 _GPU_NVIDIA_SM100 = ("gpu", (("nvidia", 100, None),))
 _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
 _MLU = ("mlu", ())
+_XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
+    ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
+    ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
     ("async_ulysses_qkv", "standard", "eager", "any", _ANY, ()),
     ("async_ulysses_qkv", "dit", "eager", "any", _ANY, ()),
+    ("async_ulysses_qkv", "bagel", "eager", "any", _ANY, ()),
     ("async_ulysses_o", "standard", "eager", "any", _ANY, ()),
     ("async_ulysses_o", "dit", "eager", "any", _ANY, ()),
+    ("async_ulysses_o", "bagel", "eager", "any", _ANY, ()),
     ("attention", "standard", "eager", "any", _ANY, ()),
     ("attention", "standard", "sdpa", "any", _ANY, ()),
     ("attention", "standard", "flash_attention_2", "cuda", _GPU_SM80, ("flash_attn",)),
     ("attention", "standard", "flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     ("attention", "standard", "flash_attention_3", "cuda", _GPU_NVIDIA_SM90, ("flash_attn_interface",)),
     ("attention", "standard", "flash_attention_3_hub", "cuda", _GPU_NVIDIA_SM90, ("kernels",)),
     ("attention", "standard", "flash_attention_4", "cuda", _GPU_NVIDIA_SM90, ("flash_attn.cute",)),
@@ -70,10 +84,12 @@ _BUILTIN_ENTRIES = (
         _GPU_NVIDIA_SM100,
         ("magi_attention", "flash_attn_cute", "debugpy"),
     ),
+    ("attention", "standard", "veomni_eager", "any", _ANY, ()),
     ("attention", "standard", "veomni_flash_attention_2", "cuda", _GPU_SM80, ("flash_attn",)),
     ("attention", "standard", "veomni_flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "veomni_flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "veomni_flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "veomni_flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     (
         "attention",
         "standard",
@@ -104,7 +120,11 @@ _BUILTIN_ENTRIES = (
     ("dsa_attention", "glm", "flashmla_cudnn", "cuda", _GPU_NVIDIA_SM90, ("cudnn", "flash_mla")),
     ("dsa_indexer", "deepseek_v4", "eager", "any", _ANY, ()),
     ("dsa_indexer", "deepseek_v4", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tilelang",)),
+    ("dsa_indexer", "deepseek_v4", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("dsa_indexer", "deepseek_v4", "cann", "npu", _NPU, ("cann_ops_transformer",)),
+    ("dsa_indexer", "deepseek_v41", "eager", "any", _ANY, ()),
+    ("dsa_indexer", "deepseek_v41", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tilelang",)),
+    ("dsa_indexer", "deepseek_v41", "cann", "npu", _NPU, ()),
     ("dsa_indexer", "glm", "eager", "any", _ANY, ()),
     ("dsa_indexer", "glm", "cudnn", "cuda", _GPU_NVIDIA_SM90, ("cudnn", "flash_mla")),
     ("rms_norm_gated", "standard", "eager", "any", _ANY, ()),
@@ -133,40 +153,80 @@ _BUILTIN_ENTRIES = (
     ("chunk_gated_delta_rule", "standard", "fla_npu", "npu", _NPU, ("fla_npu", "triton")),
     ("load_balancing_loss", "standard", "eager", "any", _ANY, ()),
     ("load_balancing_loss", "standard", "triton", "cuda", _GPU, ("triton",)),
+    ("chunk_kda", "kimi_k3", "eager", "any", _ANY, ()),
+    ("chunk_kda", "kimi_k3", "fla", "cuda", _GPU, ("fla",)),
+    ("chunk_kda", "kimi_k3", "ascendc", "npu", _NPU, ("fla_npu", "triton_ascend_kernels")),
     ("cross_entropy_loss", "standard", "eager", "any", _ANY, ()),
     ("cross_entropy_loss", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("cross_entropy_loss", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("cross_entropy_loss", "standard", "chunk_loss", "any", _ANY, ()),
     ("cross_entropy_loss", "standard", "chunk_loss", "npu", _NPU, ()),
+    ("token_logprobs", "standard", "eager", "any", _ANY, ()),
+    ("token_logprobs", "standard", "flash_attn", "cuda", _GPU, ("flash_attn.ops.triton.cross_entropy",)),
+    ("token_logprobs", "standard", "torch_npu", "npu", _NPU, ()),
     ("mhc", "pre", "eager", "any", _ANY, ()),
     ("mhc", "pre", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "pre", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "pre", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("mhc", "post", "eager", "any", _ANY, ()),
     ("mhc", "post", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "post", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "post", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("mhc", "head", "eager", "any", _ANY, ()),
     ("mhc", "head", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "head", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "head", "cann", "npu", _NPU, ()),
+    ("mhc", "collapse", "eager", "any", _ANY, ()),
+    ("mhc", "collapse", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "collapse", "cann", "npu", _NPU, ()),
     ("qsa_attention", "standard", "eager", "any", _ANY, ()),
     ("qsa_attention", "standard", "tilelang", "cuda", _GPU_NVIDIA, ("tilelang",)),
     ("qsa_attention", "standard", "torch_npu", "npu", _NPU, ()),
+    ("qsa_indexer", "standard", "eager", "any", _ANY, ()),
+    ("minimax_sparse_indexer", "standard", "eager", "any", _ANY, ()),
+    ("minimax_sparse_attention", "standard", "eager", "any", _ANY, ()),
+    ("minimax_sparse_attention", "standard", "torch_npu", "npu", _NPU, ()),
     ("moe_experts", "standard", "eager", "any", _ANY, ()),
     ("moe_experts", "standard", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
     ("moe_experts", "standard", "fused_triton", "mlu", _MLU, ("triton",)),
     ("moe_experts", "standard", "fused_quack", "cuda", _GPU_NVIDIA_SM90, ("quack",)),
-    ("moe_experts", "standard", "deepgemm_fp8", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
+    ("moe_experts", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ("triton",)),
+    ("moe_experts", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
     ("moe_experts", "standard", "fused_npu", "npu", _NPU, ()),
     ("moe_experts", "standard", "fused_mlu", "mlu", _MLU, ("apex",)),
     ("moe_experts", "gpt_oss", "eager", "any", _ANY, ()),
     ("moe_experts", "gpt_oss", "fused_quack", "cuda", _GPU_NVIDIA_SM90, ("quack",)),
+    ("moe_experts", "swiglu_oai", "eager", "any", _ANY, ()),
+    ("moe_experts", "swiglu_oai", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
+    ("moe_experts", "swiglu_oai", "fused_npu", "npu", _NPU, ()),
+    ("moe_experts", "kimi_k3", "eager", "any", _ANY, ()),
+    ("moe_experts", "kimi_k3", "fused_npu", "npu", _NPU, ("triton",)),
     ("moe_experts_lora", "shared", "eager", "any", _ANY, ()),
     ("moe_experts_lora", "shared", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
     ("moe_experts_lora", "shared", "fused_npu", "npu", _NPU, ()),
     ("moe_experts_lora", "independent", "eager", "any", _ANY, ()),
     ("moe_experts_lora", "independent", "fused_triton", "cuda", _GPU_SM70, ("triton",)),
     ("moe_experts_lora", "independent", "fused_npu", "npu", _NPU, ()),
+    ("kv_round", "standard", "none", "any", _ANY, ()),
+    ("kv_round", "standard", "eager", "any", _ANY, ()),
+    ("kv_round", "standard", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ("triton",)),
+    ("kv_round", "deepseek_v4", "none", "any", _ANY, ()),
+    ("kv_round", "deepseek_v4", "eager", "any", _ANY, ()),
+    ("kv_round", "deepseek_v4", "triton", "cuda", _GPU_NVIDIA_SM89_ROCM, ("triton",)),
+    ("kv_round", "fp4", "none", "any", _ANY, ()),
+    ("kv_round", "fp4", "eager", "any", _ANY, ()),
+    # NVIDIA-only: ``triton_fp4_roundtrip`` hands every ROCm input to the eager row,
+    # so advertising ROCm would select a backend that never runs.
+    ("kv_round", "fp4", "triton", "cuda", _GPU_NVIDIA_SM89, ("triton",)),
     ("layer_norm", "standard", "eager", "any", _ANY, ()),
     ("layer_norm", "standard", "apex", "cuda", _GPU, ("fused_layer_norm_cuda",)),
+    ("linear", "standard", "eager", "any", _ANY, ()),
+    ("linear", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("linear", "standard", "torchao", "any", _ANY, ("torchao",)),
+    ("linear", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
+    ("linear", "grouped", "eager", "any", _ANY, ()),
+    ("linear", "grouped", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("linear", "grouped", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
     ("rms_norm", "standard", "eager", "any", _ANY, ()),
     ("rms_norm", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
     ("rms_norm", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
@@ -193,17 +253,22 @@ _BUILTIN_ENTRIES = (
     ("rope", "partial", "torch_npu", "npu", _NPU, ()),
     ("rope", "interleave", "eager", "any", _ANY, ()),
     ("rope", "mrope", "eager", "any", _ANY, ()),
+    ("situ_and_mul", "kimi_k3", "eager", "any", _ANY, ()),
+    ("situ_and_mul", "kimi_k3", "triton", "npu", _NPU, ("triton",)),
     ("rope", "deepseek_v4", "eager", "any", _ANY, ()),
     ("rope", "deepseek_v4", "triton", "cuda", _GPU, ("triton",)),
     ("rope", "wan", "eager", "any", _ANY, ()),
     ("rope", "wan", "triton", "cuda", _GPU, ("triton",)),
     ("rope", "wan", "torch_npu", "npu", _NPU, ()),
-    ("swiglu_mlp", "standard", "eager", "any", _ANY, ()),
-    ("swiglu_mlp", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
-    ("swiglu_mlp", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
-    ("swiglu_mlp", "geglu", "eager", "any", _ANY, ()),
-    ("swiglu_mlp", "geglu", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
-    ("swiglu_mlp", "geglu", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
+    ("gated_mlp", "standard", "eager", "any", _ANY, ()),
+    ("gated_mlp", "standard", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
+    ("gated_mlp", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
+    ("gated_mlp", "standard", "qat", "cuda", _GPU_NVIDIA_SM90_ROCM_GFX942_GFX950, ()),
+    ("gated_mlp", "standard", "torchao", "any", _ANY, ("torchao",)),
+    ("gated_mlp", "standard", "deepgemm", "cuda", _GPU_NVIDIA_SM90_OR_SM100, ("deep_gemm", "triton")),
+    ("gated_mlp", "geglu", "eager", "any", _ANY, ()),
+    ("gated_mlp", "geglu", "liger_kernel", "cuda", _GPU, ("liger_kernel",)),
+    ("gated_mlp", "geglu", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
 )
 
 
@@ -217,7 +282,7 @@ def _requirement_metadata(requirement):
             if isinstance(platform, NvidiaGpuPlatform):
                 platforms.append(("nvidia", platform.min_cc, platform.max_cc))
             elif isinstance(platform, RocmGpuPlatform):
-                platforms.append(("rocm", None, None))
+                platforms.append(("rocm", platform.architectures, None))
             else:
                 raise AssertionError(f"unexpected GPU platform type: {type(platform).__name__}")
         return "gpu", tuple(platforms)
@@ -225,6 +290,8 @@ def _requirement_metadata(requirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):
         return "mlu", ()
+    if isinstance(requirement, XpuKernelRequirement):
+        return "xpu", ()
     raise AssertionError(f"unexpected requirement type: {type(requirement).__name__}")
 
 
@@ -249,14 +316,21 @@ def test_builtin_entry_catalog_is_exact():
 
 
 _BUILTIN_DEFAULT_ENTRIES = {
+    ("minimax_sparse_attention", "standard", "torch_npu", "npu"),
+    ("chunk_kda", "kimi_k3", "ascendc", "npu"),
     ("cross_entropy_loss", "standard", "liger_kernel", "cuda"),
     ("cross_entropy_loss", "standard", "liger_kernel", "mlu"),
     ("cross_entropy_loss", "standard", "chunk_loss", "npu"),
+    ("token_logprobs", "standard", "flash_attn", "cuda"),
+    ("token_logprobs", "standard", "torch_npu", "npu"),
     ("load_balancing_loss", "standard", "triton", "cuda"),
+    ("moe_experts", "kimi_k3", "fused_npu", "npu"),
     ("moe_experts", "standard", "fused_triton", "cuda"),
     ("moe_experts", "standard", "fused_mlu", "mlu"),
     ("moe_experts", "standard", "fused_triton", "mlu"),
     ("moe_experts", "standard", "fused_npu", "npu"),
+    ("moe_experts", "swiglu_oai", "fused_triton", "cuda"),
+    ("moe_experts", "swiglu_oai", "fused_npu", "npu"),
     ("rms_norm", "standard", "liger_kernel", "cuda"),
     ("rms_norm", "standard", "liger_kernel", "mlu"),
     ("rms_norm", "standard", "torch_npu", "npu"),
@@ -274,10 +348,14 @@ _BUILTIN_DEFAULT_ENTRIES = {
     ("rope", "partial", "liger_kernel", "cuda"),
     ("rope", "partial", "liger_kernel", "mlu"),
     ("rope", "partial", "torch_npu", "npu"),
-    ("swiglu_mlp", "standard", "liger_kernel", "cuda"),
-    ("swiglu_mlp", "standard", "liger_kernel", "mlu"),
-    ("swiglu_mlp", "geglu", "liger_kernel", "cuda"),
-    ("swiglu_mlp", "geglu", "liger_kernel", "mlu"),
+    ("situ_and_mul", "kimi_k3", "triton", "npu"),
+    ("gated_mlp", "standard", "liger_kernel", "cuda"),
+    ("gated_mlp", "standard", "liger_kernel", "mlu"),
+    ("gated_mlp", "geglu", "liger_kernel", "cuda"),
+    ("gated_mlp", "geglu", "liger_kernel", "mlu"),
+    ("kv_round", "standard", "triton", "cuda"),
+    ("kv_round", "deepseek_v4", "triton", "cuda"),
+    ("kv_round", "fp4", "triton", "cuda"),
 }
 
 
