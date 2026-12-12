@@ -14,8 +14,10 @@ from transformers import Qwen4ExpConfig
 
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
+from veomni.ops import OP_REGISTRY
 from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
 from veomni.ops.kernels.kv_round.plain_e4m3.eager import e4m3_roundtrip
+from veomni.utils.device import get_device_type
 
 
 _FP4_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -71,13 +73,33 @@ def test_fp4_row_matches_vllm_at_rounding_midpoints():
     assert torch.equal(fp4_roundtrip(blocks, 16, "e4m3")[:, 1, :7], ties_to_even)
 
 
-def _text_model(kv_round_implementation):
+# ``eager`` on CPU is the reference. ``triton`` is the row an accelerator host resolves; it runs on
+# device tensors in BF16, the operand dtype of training, and is skipped where the registry has no
+# such row (no CUDA, or NVIDIA below SM89).
+_ROUNDING_ROWS = [
+    pytest.param("eager", "cpu", torch.float32, id="eager"),
+    pytest.param("triton", get_device_type(), torch.bfloat16, id="triton-bf16"),
+]
+
+
+def _require_rows(impl: str, device: str) -> None:
+    """Skip unless this host can run ``impl`` for both rounding variants the model uses."""
+    if impl == "eager":
+        return
+    if device == "cpu":
+        pytest.skip(f"the {impl} rounding rows need an accelerator")
+    for variant in ("fp4", "plain_e4m3"):
+        if impl not in OP_REGISTRY.list_available("kv_round", variant):
+            pytest.skip(f"the registry reports no usable kv_round {variant} {impl} row on this device")
+
+
+def _text_model(kv_round_implementation, *, device="cpu", dtype=torch.float32):
     module = importlib.import_module("veomni.models.transformers.qwen4_exp.modeling_qwen4_exp")
     config = Qwen4ExpConfig.from_pretrained("tests/toy_config/qwen4_exp_toy/config.json").text_config
     ops = make_eager_ops_config(kv_round_implementation=kv_round_implementation)
     as_veomni_config(config, validate=False)._set_ops_implementation(ops)
     config.use_cache = False
-    return module.Qwen4ExpTextModel(config).float()
+    return module.Qwen4ExpTextModel(config).to(device=device, dtype=dtype)
 
 
 def _record_qsa_inputs(model):
@@ -119,9 +141,10 @@ def _indexer_scores(q, pooled_keys):
 
 
 def _forward(model, input_ids):
+    device = input_ids.device
     seq_len = input_ids.shape[1]
-    position_ids = torch.arange(seq_len).view(1, 1, -1).expand(4, 1, -1)
-    cu_seq_lens_q = torch.tensor([0, seq_len], dtype=torch.int32)
+    position_ids = torch.arange(seq_len, device=device).view(1, 1, -1).expand(4, 1, -1)
+    cu_seq_lens_q = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
     return model(
         input_ids=input_ids,
         position_ids=position_ids,
@@ -131,13 +154,22 @@ def _forward(model, input_ids):
     ).last_hidden_state
 
 
-@pytest.mark.parametrize("impl", ["eager"])
-def test_qsa_kv_and_indexer_operands_are_rounded(impl):
+@pytest.mark.parametrize("impl,device,dtype", _ROUNDING_ROWS)
+def test_qsa_kv_and_indexer_operands_are_rounded(impl, device, dtype):
+    _require_rows(impl, device)
     torch.manual_seed(0)
-    reference = _text_model("none").eval()
-    rounded = _text_model(impl).eval()
+    reference = _text_model("none", device=device, dtype=dtype).eval()
+    rounded = _text_model(impl, device=device, dtype=dtype).eval()
     rounded.load_state_dict(reference.state_dict())
-    input_ids = torch.randint(0, reference.config.vocab_size, (1, 12))
+    input_ids = torch.randint(0, reference.config.vocab_size, (1, 12), device=device)
+
+    # The model's handles dispatch to the requested rows rather than to another implementation.
+    rows = {
+        (layer.self_attn.veomni_kv_round_fp4.impl, layer.self_attn.indexer.veomni_kv_round_index.impl)
+        for layer in rounded.layers
+        if getattr(layer, "self_attn", None) is not None
+    }
+    assert rows == {(impl, impl)}
 
     ref_records = _record_qsa_inputs(reference)
     new_records = _record_qsa_inputs(rounded)
@@ -179,10 +211,12 @@ def test_indexer_rounding_can_be_turned_off_by_site():
     assert rows == {("eager", "none")}
 
 
-def test_rounding_is_straight_through_in_backward():
+@pytest.mark.parametrize("impl,device,dtype", _ROUNDING_ROWS)
+def test_rounding_is_straight_through_in_backward(impl, device, dtype):
+    _require_rows(impl, device)
     torch.manual_seed(0)
-    model = _text_model("eager").train()
-    input_ids = torch.randint(0, model.config.vocab_size, (1, 12))
+    model = _text_model(impl, device=device, dtype=dtype).train()
+    input_ids = torch.randint(0, model.config.vocab_size, (1, 12), device=device)
     _forward(model, input_ids).float().pow(2).mean().backward()
     for layer in model.layers:
         attn = getattr(layer, "self_attn", None)

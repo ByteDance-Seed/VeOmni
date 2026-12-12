@@ -233,7 +233,7 @@ _TRITON_DEVICE = pytest.mark.parametrize(
 )
 
 
-def _triton_op(variant: str, device: str):
+def _triton_op(variant: str, device: str, *, needs_triton: bool = True):
     """Return the Triton row, skipping when the registry says it cannot run here.
 
     The availability check goes through the registry rather than reading a compute
@@ -243,7 +243,8 @@ def _triton_op(variant: str, device: str):
     """
     if device == "cpu":
         pytest.skip("the kv_round Triton row is CUDA-only")
-    pytest.importorskip("triton")
+    if needs_triton:
+        pytest.importorskip("triton")
     if "triton" not in OP_REGISTRY.list_available("kv_round", variant):
         pytest.skip("the registry reports no usable kv_round Triton row on this device")
     return VeomniOp("kv_round", variant, "triton")
@@ -675,18 +676,18 @@ def test_plain_e4m3_registry_entries():
     assert OP_REGISTRY.default_impl("kv_round", "plain_e4m3", device="cpu") == "eager"
 
 
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (1.0625, 1.0),  # tie between 1.0 and 1.125
-        (1.1875, 1.25),  # tie between 1.125 and 1.25
-        (-1.0625, -1.0),
-        (2.0**-10, 0.0),  # tie below the smallest subnormal
-        (3 * 2.0**-10, 2.0**-8),
-        (448.0, 448.0),  # largest finite E4M3 value
-        (-448.0, -448.0),
-    ],
-)
+_PLAIN_E4M3_ROUNDING = [
+    (1.0625, 1.0),  # tie between 1.0 and 1.125
+    (1.1875, 1.25),  # tie between 1.125 and 1.25
+    (-1.0625, -1.0),
+    (2.0**-10, 0.0),  # tie below the smallest subnormal
+    (3 * 2.0**-10, 2.0**-8),
+    (448.0, 448.0),  # largest finite E4M3 value
+    (-448.0, -448.0),
+]
+
+
+@pytest.mark.parametrize("value,expected", _PLAIN_E4M3_ROUNDING)
 def test_plain_e4m3_rounds_to_nearest_even_without_a_scale(value: float, expected: float):
     op = VeomniOp("kv_round", "plain_e4m3", "eager")
     assert op(torch.tensor([value])).item() == expected
@@ -695,6 +696,45 @@ def test_plain_e4m3_rounds_to_nearest_even_without_a_scale(value: float, expecte
 def test_plain_e4m3_backward_is_straight_through():
     op = VeomniOp("kv_round", "plain_e4m3", "eager")
     x = torch.randn(2, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+    y = op(x)
+
+    assert y.dtype == x.dtype
+    assert not torch.equal(y, x)
+
+    grad_out = torch.randn_like(y)
+    (grad_x,) = torch.autograd.grad(y, x, grad_out)
+    torch.testing.assert_close(grad_x, grad_out)
+
+
+# The registered ``triton`` row of ``plain_e4m3`` is the row a CUDA or ROCm host resolves by default and
+# the one the Qwen4-Exp indexer reaches there. It reuses the eager forward and backward, so agreeing with
+# ``eager`` only shows that the conversion on the device matches the CPU one; it does not check a separate
+# kernel against ``eager``. The tests above run ``eager`` on CPU tensors; these run the registered row on
+# device tensors, and skip where the registry has no such row (CPU, and NVIDIA below SM89).
+@_TRITON_DEVICE
+def test_plain_e4m3_device_row_matches_the_eager_cast(device: str):
+    op = _triton_op("plain_e4m3", device, needs_triton=False)
+    assert OP_REGISTRY.default_impl("kv_round", "plain_e4m3") == "triton"
+
+    values = torch.tensor([value for value, _ in _PLAIN_E4M3_ROUNDING])
+    expected = torch.tensor([expected for _, expected in _PLAIN_E4M3_ROUNDING])
+    rounded = op(values.to(device))
+    assert rounded.device.type == torch.device(device).type
+    torch.testing.assert_close(rounded.cpu(), expected, rtol=0, atol=0)
+
+    x = torch.randn(2, 4, 128, dtype=torch.bfloat16)
+    eager = VeomniOp("kv_round", "plain_e4m3", "eager")
+    got = op(x.to(device))
+    assert got.dtype == x.dtype
+    torch.testing.assert_close(got.cpu(), eager(x), rtol=0, atol=0)
+
+
+# The row's backward is the eager straight-through one, so this checks that the gradient reaches the
+# device input unchanged, not a separate kernel's backward.
+@_TRITON_DEVICE
+def test_plain_e4m3_device_row_backward_is_straight_through(device: str):
+    op = _triton_op("plain_e4m3", device, needs_triton=False)
+    x = torch.randn(2, 4, 128, dtype=torch.bfloat16, device=device, requires_grad=True)
     y = op(x)
 
     assert y.dtype == x.dtype
