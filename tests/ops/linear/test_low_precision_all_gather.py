@@ -1,7 +1,7 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Low-precision FSDP2 all-gather transport, selection, and lifecycle tests on CPU."""
+"""Low-precision FSDP2 all-gather transport, selection, and lifecycle tests."""
 
 from unittest.mock import Mock
 
@@ -20,6 +20,7 @@ from veomni.distributed.fsdp2.low_precision_all_gather import (
 from veomni.distributed.fsdp2.low_precision_weight import MXFP8AllGather, MXFP8GatheredWeight
 from veomni.ops import OpsSelection, VeomniOp
 from veomni.ops.torchao import torchao_mxfp8_linear
+from veomni.utils import device
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -305,3 +306,23 @@ def test_gathered_weight_repr_and_unsupported_op_messages():
 
     with pytest.raises(NotImplementedError, match="read the FP32 master parameter"):
         weight.clone()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_native_mxfp8_pack_matches_torchao(dtype):
+    if not device.IS_CUDA_AVAILABLE or torch.version.hip is not None or device.get_gpu_compute_capability() < 100:
+        pytest.skip("Requires native MXFP8 on NVIDIA SM100+.")
+    pytest.importorskip("torchao")
+    target = device.get_device_type()
+    # Exercise every BF16 bit pattern as a block maximum, including exact
+    # power-of-two scale boundaries, signed zeros, subnormals, Inf and NaN.
+    values = torch.arange(65536, device=target).short().view(torch.bfloat16)
+    blocks = values[:, None].expand(-1, 32).contiguous()
+    shard = torch.randn(96, 160, device=target, dtype=dtype)
+    for local in (shard, blocks.to(dtype), blocks.t().contiguous().to(dtype)):
+        expected = MXFP8AllGather(emulated=True)._payload(local)
+        actual = MXFP8AllGather(emulated=False)._payload(local)
+        for result, reference in zip(actual, expected, strict=True):
+            assert result.is_contiguous()
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
