@@ -15,11 +15,12 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.linear.test_linear import _mxfp8_reference, _mxfp8_roundtrip
 from veomni.distributed.fsdp2.low_precision_all_gather import (
+    register_low_precision_all_gather,
     register_mxfp8_all_gather,
 )
 from veomni.distributed.fsdp2.low_precision_weight import MXFP8AllGather, MXFP8GatheredWeight
 from veomni.ops import OpsSelection, VeomniOp
-from veomni.ops.torchao import torchao_mxfp8_linear
+from veomni.ops.torchao import torchao_fp8_linear, torchao_mxfp8_linear
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -116,9 +117,34 @@ def test_gathered_mxfp8_forward_and_gradients(tokens):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tokens", [0, 17])
+def test_tensorwise_payload_and_gradients(mesh, tokens):
+    pytest.importorskip("torchao")
+    from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
+    from veomni.ops.torchao import _float8_linear_configs
+
+    gen = torch.Generator().manual_seed(138)
+    master = torch.randn(48, 96, generator=gen)
+    _, mm_config = _float8_linear_configs("tensorwise", True)
+    hook = TensorwiseFP8AllGather(mm_config)
+    outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
+    assert len(outputs) == 1 and outputs[0].dtype == torch.uint8 and outputs[0].nbytes == master.numel()
+    assert scale.numel() == 1 and scale.dtype == torch.float32
+    weight, _ = hook.post(master, outputs, scale, torch.bfloat16)
+    _check_activation_offload(weight.t())
+    x = torch.randn(2, tokens, 96, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(48, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(2, tokens, 48, generator=gen, dtype=torch.bfloat16)
+
+    def run(w):
+        w = nn.Parameter(w)
+        y = torchao_fp8_linear(x, w, bias, recipe="tensorwise", emulated=True)
+        return y, *torch.autograd.grad(y, (x, w, bias), dy)
+
+    torch.testing.assert_close(run(weight), run(master.bfloat16()), rtol=0, atol=0)
+
+
 def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
-    from veomni.distributed.async_offload import async_save_on_cpu
-    from veomni.distributed.offloading import OffloadPolicy, custom_save_on_cpu
     from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 
     def payload(rows, cols):
@@ -129,6 +155,13 @@ def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
         torch.empty((2, 128, 128), device="meta", dtype=torch.float8_e4m3fn),
         torch.empty((2, 1, 1), device="meta", dtype=torch.float32),
     )
+    _check_activation_offload(mxfp8_weight, fp8_weight)
+
+
+def _check_activation_offload(*weights):
+    from veomni.distributed.async_offload import async_save_on_cpu
+    from veomni.distributed.offloading import OffloadPolicy, custom_save_on_cpu
+
     seen = []
 
     def record_check(tensor):
@@ -137,7 +170,7 @@ def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
 
     sync = custom_save_on_cpu(pin_memory=True)
     offload = async_save_on_cpu(0, 2, manager=None, custom_check_fn=record_check)
-    for weight in (mxfp8_weight, fp8_weight):
+    for weight in weights:
         packed = sync.pack_hook(weight)
         assert packed[0] is OffloadPolicy.IGNORE
         assert sync.unpack_hook(packed) is weight
@@ -204,14 +237,40 @@ def test_misnamed_or_missing_projection_raises_clear_error():
 
 
 def test_non_checkpointing_fsdp2_reshard_and_unshard_lifecycle(mesh):
-    """Saved MXFP8GatheredWeight survives post-forward reshard and in-place re-unshard before backward."""
+    """Saved weights survive post-forward reshard and in-place re-unshard before backward."""
     pytest.importorskip("torchao")
+    _check_lifecycle(mesh, "mxfp8")
+    _check_lifecycle(mesh, "fp8")
+
+
+def test_tensorwise_fp8_two_rank_fsdp(tmp_path):
+    pytest.importorskip("torchao")
+    if not dist.is_gloo_available():
+        pytest.skip("CPU FSDP test requires Gloo.")
+    torch.multiprocessing.spawn(_tensorwise_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)
+
+
+def _tensorwise_worker(rank, url):
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2)
+    try:
+        _check_lifecycle(init_device_mesh("cpu", (2,)), "fp8")
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_lifecycle(mesh, dtype):
+    from torchao.float8.float8_training_tensor import Float8TrainingTensor
+
+    # Tensorwise GEMMs require aligned full weights, but each of two shards may have 24 rows.
+    width = 48 if dtype == "fp8" else 64
+    kwargs = {"dtype": dtype, "emulated": True}
+    weight_type = Float8TrainingTensor if dtype == "fp8" else MXFP8GatheredWeight
 
     class _Block(nn.Module):
         def __init__(self):
             super().__init__()
-            self.proj = nn.Linear(64, 64, bias=False)
-            row = OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": True})
+            self.proj = nn.Linear(width, width, bias=False)
+            row = OpsSelection(name="torchao", kwargs=kwargs)
             self.veomni_proj = VeomniOp("linear", "standard", row)
 
         def forward(self, x):
@@ -225,25 +284,32 @@ def test_non_checkpointing_fsdp2_reshard_and_unshard_lifecycle(mesh):
             fully_shard(block, mesh=mesh, reshard_after_forward=True, mp_policy=mp_policy)
         fully_shard(model, mesh=mesh, reshard_after_forward=True, mp_policy=mp_policy)
         if gather:
-            assert register_mxfp8_all_gather(model) == 2
+            assert register_low_precision_all_gather(model, [dtype]) == {dtype: 2}
         return model, torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=False)
 
     torch.manual_seed(7)
     base = nn.Sequential(_Block(), _Block())
+    if dtype == "fp8":
+        # Force the two shards to disagree on the tensor scales.
+        for block in base:
+            with torch.no_grad():
+                block.proj.weight[width // 2 :].mul_(8)
     state_dict = {k: v.detach().clone() for k, v in base.state_dict().items()}
     gathered, opt_gathered = build_model(state_dict, gather=True)
     ordinary, opt_ordinary = build_model(state_dict, gather=False)
 
     for step in range(2):
         gen = torch.Generator().manual_seed(900 + step)
-        x = torch.randn(2, 32, 64, generator=gen, dtype=torch.bfloat16)
+        x = torch.randn(2, 32, width, generator=gen, dtype=torch.bfloat16)
         loss_g = gathered(x).float().square().mean()
         # Reshard after forward must have freed every gathered payload buffer before backward.
         for block in gathered:
             assert isinstance(block, FSDPModule)
             for fsdp_param in block._get_fsdp_state()._fsdp_param_group.fsdp_params:
-                assert isinstance(fsdp_param._unsharded_param, MXFP8GatheredWeight)
-                assert all(t.untyped_storage().nbytes() == 0 for t in fsdp_param._unsharded_param.payload)
+                assert isinstance(fsdp_param._unsharded_param, weight_type)
+                weight = fsdp_param._unsharded_param
+                payload = (weight._data, weight._scale) if dtype == "fp8" else weight.payload
+                assert all(t.untyped_storage().nbytes() == 0 for t in payload)
         loss_g.backward()
 
         loss_o = ordinary(x).float().square().mean()
@@ -283,14 +349,14 @@ def test_tensor_parallel_shards_get_their_own_rejection_message():
     into the shard-shape checks used to send readers looking at divisibility.
     """
     pytest.importorskip("torchao")
-    from veomni.distributed.fsdp2.low_precision_all_gather import _validate_mxfp8_param
+    from veomni.distributed.fsdp2.low_precision_all_gather import _validate_dense_param
 
     with pytest.raises(ValueError, match=r"does not support tensor parallel; .*q_proj\.weight"):
-        _validate_mxfp8_param(_fake_fsdp_param(dtensor=True), "q_proj.weight")
+        _validate_dense_param(_fake_fsdp_param(dtensor=True), "q_proj.weight", tensorwise=False)
 
     # The shard-shape rejection still applies when TP is not involved.
     with pytest.raises(ValueError, match="32-element blocks"):
-        _validate_mxfp8_param(_fake_fsdp_param(local_shape=(64, 48)), "q_proj.weight")
+        _validate_dense_param(_fake_fsdp_param(local_shape=(64, 48)), "q_proj.weight", tensorwise=False)
 
 
 def test_gathered_weight_repr_and_unsupported_op_messages():

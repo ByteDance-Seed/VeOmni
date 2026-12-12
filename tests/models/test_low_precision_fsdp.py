@@ -4,7 +4,7 @@
 """Exercise low-precision FSDP2 AllGather transport.
 
 Two layers live here: the model-facing wiring (which projections a resolved
-``torchao``/``mxfp8`` row selects, and how shared weights are rejected) and the
+``torchao`` row selects, and how shared weights are rejected) and the
 two-GPU Qwen3 training/checkpoint round trip. The raw transport contract itself
 belongs to ``tests/ops/linear/test_low_precision_all_gather.py``.
 """
@@ -54,7 +54,7 @@ def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
         enable_reentrant=False,
         broadcast_model_weights_from_rank0=True,
         should_skip_hf_weight_load=resume,
-        low_precision_all_gather=["mxfp8"] if gather else [],
+        low_precision_all_gather=[rows["gated_mlp_implementation"]["kwargs"]["dtype"]] if gather else [],
     ).train()
     names = {id(param): name for name, param in model.named_parameters()}
     hooked = set()
@@ -73,6 +73,7 @@ def _build(path, rows, *, gather, enable_gradient_checkpointing, resume=False):
 
 def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, verify_reshard=False):
     from torch.distributed.fsdp import FSDPModule
+    from torchao.float8.float8_training_tensor import Float8TrainingTensor
 
     from veomni.distributed.fsdp2.low_precision_weight import MXFP8GatheredWeight
     from veomni.ops.torchao import _quantize_mxfp8
@@ -81,7 +82,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
     hooks = []
     if inspect_payload:
         # The ordinary FSDP mixed-precision path casts each FP32 master to BF16 before quantization.
-        # Quantize the full matrix in each direction independently, including blocks from both ranks.
+        # Compare with quantization of the full matrix, including rows from both ranks.
         expected = {
             name: param.full_tensor().detach().bfloat16()
             for name, param in model.named_parameters()
@@ -91,6 +92,18 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
         def check_payload(_module, _args):
             for name in expected.keys() - seen:
                 weight = model.get_parameter(name)
+                if isinstance(weight, Float8TrainingTensor):
+                    from torchao.float8.float8_utils import tensor_to_scale, to_fp8_saturated
+
+                    master = expected[name]
+                    ref = tensor_to_scale(master, torch.float8_e4m3fn)
+                    assert torch.equal(weight._scale, ref)
+                    assert torch.equal(
+                        weight._data.view(torch.uint8),
+                        to_fp8_saturated(master.float() * ref, torch.float8_e4m3fn).view(torch.uint8),
+                    )
+                    seen.add(name)
+                    continue
                 if not isinstance(weight, MXFP8GatheredWeight):
                     continue
                 for transposed in (False, True):
@@ -120,7 +133,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
         ).loss
         assert torch.isfinite(loss)
         if verify_reshard:
-            # Without gradient checkpointing, forward saved MXFP8GatheredWeight
+            # Without gradient checkpointing, forward saved the gathered weight
             # for backward and reshard_after_forward must free its buffers before
             # backward re-unshards them in place.
             layer = model.model.layers[0]
@@ -128,7 +141,11 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
             resharded = 0
             for fsdp_param in layer._get_fsdp_state()._fsdp_param_group.fsdp_params:
                 unsharded = getattr(fsdp_param, "_unsharded_param", None)
-                if isinstance(unsharded, MXFP8GatheredWeight):
+                if isinstance(unsharded, Float8TrainingTensor):
+                    assert unsharded._data.untyped_storage().nbytes() == 0
+                    assert unsharded._scale.untyped_storage().nbytes() == 0
+                    resharded += 1
+                elif isinstance(unsharded, MXFP8GatheredWeight):
                     assert all(t.untyped_storage().nbytes() == 0 for t in unsharded.payload)
                     resharded += 1
             assert resharded == len(_SELECTED)
@@ -146,7 +163,7 @@ def _step(model, optimizer, step, *, inspect_payload=False, emulated=False, veri
     return loss.detach().cpu(), grads
 
 
-def _worker(root, emulated):
+def _worker(root, emulated, dtype):
     from transformers import Qwen3Config
 
     from veomni.arguments import AcceleratorConfig, FSDPConfig
@@ -155,7 +172,9 @@ def _worker(root, emulated):
     from veomni.models import build_foundation_model
     from veomni.utils.save_safetensor_utils import save_hf_safetensor
 
-    selection = {"name": "torchao", "kwargs": {"dtype": "mxfp8", "emulated": emulated}}
+    selection = {"name": "torchao", "kwargs": {"dtype": dtype, "emulated": emulated}}
+    if dtype == "fp8":
+        selection["kwargs"]["recipe"] = "tensorwise"
     rows = {
         "linear_implementation": {"name": "eager", "overrides": [{"site": r"layers\.0\.v_proj", **selection}]},
         "gated_mlp_implementation": selection,
@@ -188,7 +207,7 @@ def _worker(root, emulated):
             source.save_pretrained(base)
         dist.barrier()
 
-        # Non-checkpointing lifecycle: forward saves MXFP8GatheredWeight, post-forward
+        # Non-checkpointing lifecycle: forward saves the gathered weight, post-forward
         # reshard frees its storage, and backward re-unshards it in place.
         model, optimizer = _build(base, rows, gather=True, enable_gradient_checkpointing=False)
         ordinary, ordinary_optimizer = _build(base, rows, gather=False, enable_gradient_checkpointing=False)
@@ -236,16 +255,18 @@ def _worker(root, emulated):
 
 @pytest.mark.launch_plan(provider=_LAUNCH)
 @pytest.mark.parametrize("emulated", [True, False], ids=["emulated", "native"])
-def test_mxfp8_all_gather_two_gpu_checkpoint_resume(tmp_path, monkeypatch, emulated):
+@pytest.mark.parametrize("dtype", ["mxfp8", "fp8"])
+def test_low_precision_all_gather_two_gpu_checkpoint_resume(tmp_path, monkeypatch, emulated, dtype):
     if torch.version.hip is not None or not IS_CUDA_AVAILABLE or runner_device_count() < _LAUNCH.nproc:
         pytest.skip("Requires two NVIDIA GPUs.")
     if any(get_gpu_compute_capability(rank) < 80 for rank in range(_LAUNCH.nproc)):
         pytest.skip("Requires CUDA GPUs with native BF16 support.")
-    if not emulated and any(get_gpu_compute_capability(rank) < 100 for rank in range(_LAUNCH.nproc)):
-        pytest.skip("Requires native MXFP8 on SM100+.")
+    minimum = 100 if dtype == "mxfp8" else 89
+    if not emulated and any(get_gpu_compute_capability(rank) < minimum for rank in range(_LAUNCH.nproc)):
+        pytest.skip(f"Requires native {dtype} on SM{minimum}+.")
     pytest.importorskip("torchao")
     monkeypatch.setenv("MODELING_BACKEND", "veomni")
-    torchrun(_worker, _LAUNCH.nproc, str(tmp_path), emulated)
+    torchrun(_worker, _LAUNCH.nproc, str(tmp_path), emulated, dtype)
 
 
 _cpu_mesh = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

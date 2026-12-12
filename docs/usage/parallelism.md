@@ -20,6 +20,7 @@ Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequ
 
 By default (`fsdp_config.low_precision_all_gather: []`), FSDP2 gathers parameters in `mixed_precision.param_dtype` (for example BF16). Opt in to quantized all-gather transports with `fsdp_config.low_precision_all_gather`, which accepts one or more of `fp8`, `mxfp8`, `auto` (enable every supported transport whose ops are bound on the model), or `none`/empty to disable:
 
+- **`fp8` (dense torchao projections)**: enables [tensorwise FP8](low_precision_training.md#tensorwise-fp8-parameter-allgather) on `linear` and `gated_mlp`. A scalar MAX reduction across shards lets forward and input gradients share a single E4M3 layout.
 - **`fp8` (DeepGEMM routed experts)**: transports DeepGEMM 3D expert weights (`moe_implementation: deepgemm`) across FSDP2 all-gathers as FP8 `uint8` views with separate block scales. Requires `fsdp_mode: fsdp2`, BF16 mixed precision, and no CPU offload, and is incompatible with `torch.compile` (modules without DeepGEMM experts skip registration).
 - **`mxfp8` (dense torchao projections)**: quantizes each rank's local master shard before the collective, so the same weights used by a `torchao` row with `dtype: mxfp8` arrive already in their E4M3/E8M0 block form instead of BF16. Forward and the input-gradient GEMM consume their own layout (rowwise and transposed, 2.0625 bytes per element before collective padding, against 2 for BF16), and the optimizer, DCP checkpoints and HF export keep operating on the ordinary master shards.
 

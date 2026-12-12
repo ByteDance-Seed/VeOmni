@@ -249,7 +249,7 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     hybrid.q_proj = nn.Linear(64, 64)
     hybrid.veomni_q_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"}))
     hybrid.k_proj = nn.Linear(64, 64)
-    # torchao with nvfp4/fp8 declares no all-gather transport today and stays on ordinary BF16 all-gather.
+    # torchao with nvfp4 declares no all-gather transport today and stays on ordinary BF16 all-gather.
     hybrid.veomni_k_proj = VeomniOp("linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "nvfp4"}))
     hybrid.experts = nn.Module()
     hybrid.experts.veomni_moe = VeomniOp("moe_experts", "standard", OpsSelection(name="deepgemm"))
@@ -260,6 +260,17 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8"], mp) == ("mxfp8",)
     assert resolve_low_precision_all_gather(hybrid, ["mxfp8", "fp8"], mp) == ("fp8", "mxfp8")
     assert resolve_low_precision_all_gather(hybrid, ["auto"], mp) == ("fp8", "mxfp8")
+
+    dense = nn.Module()
+    dense.q_proj = nn.Linear(64, 64)
+    for recipe in (None, "tensorwise", "rowwise_with_gw_hp", "rowwise"):
+        dense.veomni_q_proj = VeomniOp(
+            "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": recipe})
+        )
+        active = ("fp8",) if recipe in (None, "tensorwise") else ()
+        assert resolve_low_precision_all_gather(dense, ["auto"], mp) == active
+        assert resolve_low_precision_all_gather(dense, ["fp8"], mp) == active
+        assert resolve_low_precision_all_gather(dense, ["mxfp8"], mp) == ()
 
     # DeepGEMM moe_experts respects its handle's dtype instead of assuming every handle is fp8.
     non_fp8_moe = nn.Module()

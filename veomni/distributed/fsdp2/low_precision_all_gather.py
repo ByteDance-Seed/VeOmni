@@ -81,20 +81,15 @@ def build_deepgemm_fp8_expert_hook(param, fqn: str) -> _ExpertAllGather:
     return _ExpertAllGather(shape, dim)
 
 
-def _validate_mxfp8_param(param, fqn: str) -> None:
-    """Reject an FSDP parameter whose layout the MXFP8 transport cannot serve.
-
-    Split out from :func:`build_mxfp8_dense_hook` so each rejection is
-    reachable in a unit test; a tensor-parallel wrap in particular cannot be
-    built on a CPU-only Gloo mesh.
-    """
+def _validate_dense_param(param, fqn: str, *, tensorwise: bool) -> None:
+    label = "Tensorwise FP8" if tensorwise else "MXFP8"
     if param.is_dtensor:
         # A DTensor parameter means the wrap also carries a TP spec; FSDP would
         # re-wrap the gathered payload with that spec, which the compute-only
-        # MXFP8 view cannot express. Say so rather than letting it fall through
+        # dense view cannot express. Say so rather than letting it fall through
         # to the shard-shape message below.
         raise ValueError(
-            f"MXFP8 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+            f"{label} all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
         )
     shape = param._orig_size
     local = param._sharded_local_tensor
@@ -104,20 +99,71 @@ def _validate_mxfp8_param(param, fqn: str) -> None:
         or len(shape) != 2
         or shape[0] % world
         or tuple(local.shape) != (shape[0] // world, shape[1])
-        or any(n == 0 or n % MXFP8_BLOCK_SIZE for n in local.shape)
+        or min(local.shape) == 0
+        or (any(n % 16 for n in shape) if tensorwise else any(n % MXFP8_BLOCK_SIZE for n in local.shape))
         or not local.is_contiguous()
         or local.is_meta
         or local.dtype not in (torch.float32, torch.bfloat16)
     ):
+        if tensorwise:
+            raise ValueError(
+                f"Tensorwise FP8 all-gather needs even dim-0 shards and global dimensions divisible by 16: {fqn}."
+            )
         raise ValueError(f"MXFP8 all-gather needs an even dim-0 shard of complete 32-element blocks: {fqn}.")
 
 
 def build_mxfp8_dense_hook(param, fqn: str, *, emulated: bool) -> MXFP8AllGather:
     """Validate one FSDP2-managed dense projection weight and build its MXFP8 hook."""
-    _validate_mxfp8_param(param, fqn)
+    _validate_dense_param(param, fqn, tensorwise=False)
     local = param._sharded_local_tensor
     _require_mxfp8_runtime(None if emulated else local.device)
     return MXFP8AllGather(emulated)
+
+
+class TensorwiseFP8AllGather:
+    """Gather one E4M3 byte per weight and retain the shard group's common scale."""
+
+    def __init__(self, mm_config):
+        self.mm_config = mm_config
+
+    def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
+        from torchao.float8.float8_scaling_utils import hp_tensor_to_float8_dynamic
+        from torchao.float8.float8_training_tensor import GemmInputRole
+
+        # Match the BF16 cast made by ordinary FSDP before torchao sees the weight.
+        weight = hp_tensor_to_float8_dynamic(
+            local.bfloat16(),
+            torch.float8_e4m3fn,
+            self.mm_config,
+            reduce_amax=mesh.size() > 1,
+            device_mesh=mesh,
+            gemm_input_role=GemmInputRole.WEIGHT,
+        )
+        return (weight._data.view(torch.uint8),), weight._scale
+
+    def post(self, local, outputs, metadata, param_dtype, *, out=None):
+        from torchao.float8.float8_training_tensor import Float8TrainingTensor, GemmInputRole
+
+        data = outputs[0].view(torch.float8_e4m3fn)
+        if metadata.device.type != "cpu":
+            metadata.record_stream(get_torch_device().current_stream(metadata.device))
+        if out is not None:
+            # The data aliases FSDP's gather buffer. Refresh the existing scalar so
+            # saved transposed views also see it after reshard and re-unshard.
+            out._scale.copy_(metadata)
+            return None
+        return Float8TrainingTensor(data, metadata, param_dtype, self.mm_config, GemmInputRole.WEIGHT), (metadata,)
+
+
+def build_tensorwise_fp8_dense_hook(param, fqn: str, *, emulated: bool) -> TensorwiseFP8AllGather:
+    """Validate a dense tensorwise FP8 projection before entering collectives."""
+    from ...ops.torchao import _float8_linear_configs, _require_fp8_device
+
+    _validate_dense_param(param, fqn, tensorwise=True)
+    if not emulated:
+        _require_fp8_device(param._sharded_local_tensor.device)
+    _, mm_config = _float8_linear_configs("tensorwise", emulated)
+    return TensorwiseFP8AllGather(mm_config)
 
 
 def _iter_model_all_gather_specs(
