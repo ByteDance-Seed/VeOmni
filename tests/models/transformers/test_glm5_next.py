@@ -82,8 +82,9 @@ def test_glm5_next_text_mlp_bf16_matches_hf():
             assert torch.equal(hf_param.grad, our_param.grad)
 
 
-def test_glm5_next_keeps_hf_fp32_modules_under_bf16():
+def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     """BF16 init must retain HF's FP32-strict modules (conv1d, router, mHC, forget-gate)."""
+    monkeypatch.setenv("MODELING_BACKEND", "veomni")
     model = build_foundation_model(
         config_path=_tiny_mm_config(),
         weights_path=None,
