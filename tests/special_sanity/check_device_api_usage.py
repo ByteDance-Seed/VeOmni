@@ -79,6 +79,9 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "tests/models/test_low_precision_training.py",
     "tests/models/test_qwen_image_precision.py",
     "tests/precision/qwen_image.py",
+    # Qwen-Image-2.1 checks the shipped GPU-only config's literal init_device;
+    # runtime availability and device selection use veomni.utils.device helpers.
+    "tests/models/diffusers/test_qwen_image21.py",
     # Compute-unit lookup is asserted per backend by name (cuda / npu / xpu /
     # mlu), with each namespace stubbed; the literals are fixtures, not device
     # management.
