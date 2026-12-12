@@ -85,6 +85,11 @@ class MXFP8AllGather:
         self.emulated = emulated
 
     def _payload(self, local):
+        if not self.emulated:
+            from ...ops.kernels.linear.standard.mxfp8_all_gather import pack_mxfp8
+
+            return pack_mxfp8(local)
+
         from ...ops.torchao import _quantize_mxfp8
 
         master = local.to(torch.bfloat16)
