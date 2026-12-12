@@ -20,6 +20,7 @@ import torch
 from torch import Tensor, nn
 
 from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
+from . import eager as _eager
 
 
 #: Formats this row can compute. DeepGEMM's blockwise recipe is FP8 with 128-wide
@@ -40,6 +41,7 @@ def wrapper(
     dtype: str = "fp8",
     block_size: int | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "input",
 ) -> Tensor:
     """Run gated-MLP GEMMs on the FP8 tensor cores: forward, dgrad and wgrad.
 
@@ -61,9 +63,14 @@ def wrapper(
     two formats depending on which row the config selected. ``block_size=None``
     means "the row's own recipe" and is the default, matching the ``linear`` rows
     and ``torchao``; the ``qat`` row defaults it to 128 and honors the value.
+
+    ``clamp_dtype`` is accepted for API parity with eager; ``RecomputedSwiGLU``
+    always clamps in the model dtype (preserving existing DeepSeek-V4 callers).
     """
     from .._module import render
 
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(
             f"gated_mlp/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "

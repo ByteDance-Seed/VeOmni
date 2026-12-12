@@ -324,6 +324,19 @@ _ALLOWED_SYNCS: dict[str, dict[tuple[str, str], str]] = {
     # MiniMax's collator hook supplies image/video grid lists, so the patched
     # 3D RoPE path does not call ``grid_thw.tolist()`` on the accelerator.
     "minimax_m3_vl-fa2-fused": {},
+    # glm5_next-eager: multimodal metadata is wired (vision cu_seqlens fast
+    # path). Residual sync is the shared eager MoE expert loop forced by this
+    # case's ops config; production fused MoE bypasses it (same as DSV4 packed).
+    "glm5_next-eager": {
+        (
+            "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
+            "merged_experts_act_fn_forward",
+        ): (
+            "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate "
+            "hit experts. This case forces eager MoE; production fused MoE bypasses "
+            "the loop."
+        ),
+    },
 }
 
 # Cases that are *declared* in CASES but skipped at runtime because they
@@ -350,6 +363,7 @@ _MM_METADATA_WIRED_CASES: set[str] = {
     "qwen2_5_vl-fa2",
     "qwen2_5_omni-fa2",
     "minimax_m3_vl-fa2-fused",
+    "glm5_next-eager",
 }
 
 

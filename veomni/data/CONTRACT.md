@@ -34,6 +34,7 @@ Reordering stages 3–5 corrupts `cu_seq_lens`, misaligns positions/labels, or h
   - `Model.forward` pops `multimodal_metadata` and passes per-modality `vit_metadata` to `get_image_features` / `get_video_features`; `dummy_forward` builds `vit_metadata` host-side.
   - Every consumer **must** retain a runtime fallback when `multimodal_metadata` or `vit_metadata` is absent (for third-party collators and inference scripts).
   - Regression gates: `tests/data/test_mm_metadata.py` and `tests/models/transformers/test_model_forward_no_implicit_sync.py`.
+  - Wired consumers include qwen2/2.5/3 VL(+MoE), qwen2.5/3 omni, minimax_m3_vl, and `glm5_next` (same temporal-unroll cu_seqlens formula as qwen3_vl; no M-RoPE — `get_position_id_func` returns 1D arange).
 
 ## DiT Fixed Microbatches & Resume Cursors
 
