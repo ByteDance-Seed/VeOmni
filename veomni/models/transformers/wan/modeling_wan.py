@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 """Adapted from https://github.com/Wan-Video/Wan2.1/blob/main/wan/modules/model.py"""
 
 import math
@@ -22,7 +23,6 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 from einops import rearrange
-from transformers.modeling_utils import PreTrainedModel
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import (
@@ -33,8 +33,8 @@ from veomni.distributed.sequence_parallel import (
     slice_input_tensor_scale_grad,
 )
 from veomni.distributed.sequence_parallel.utils import padding_tensor_for_seqeunce_parallel
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
-from veomni.ops.config import resolve_op_impl
 
 from ....utils import logging
 from .config_wan import WanConfig
@@ -46,30 +46,6 @@ logger = logging.get_logger(__name__)
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
     return x * (1 + scale) + shift
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: Optional[torch.Tensor],
-    dropout: float = 0.0,
-    **kwargs,
-):
-    head_dim = query.shape[-1]
-    scaling = 1.0 / math.sqrt(head_dim)
-    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        causal_mask = attention_mask[:, :, :, : key.shape[-2]]
-        attn_weights = attn_weights + causal_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.bfloat16).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
 
 
 def _trim_kv_tail_padding(
@@ -135,11 +111,12 @@ def pad_freqs(original_tensor, target_len):
 class RMSNorm(nn.Module):
     """``rms_norm`` / ``standard``. Impl from ``rms_norm_implementation``, else eager."""
 
-    def __init__(self, dim, eps=1e-5):
+    def __init__(self, dim, eps=1e-5, config=None):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
-        self.veomni_rms_norm = VeomniOp("rms_norm", "standard", resolve_op_impl("rms_norm_implementation"))
+        rms_norm_impl = config.ops_config.rms_norm_implementation if config is not None else "eager"
+        self.veomni_rms_norm = VeomniOp("rms_norm", "standard", rms_norm_impl)
 
     def forward(self, x):
         """Apply the interned ``rms_norm`` handle."""
@@ -147,19 +124,19 @@ class RMSNorm(nn.Module):
 
 
 class AttentionModule(nn.Module):
-    """``attention`` / ``standard``. Impl from the installed ops config.
+    """``attention`` / ``standard``. Impl from ``config.ops_config``.
 
-    ``WanModel`` is not on the HuggingFace attention-interface path, so
-    ``config._attn_implementation`` must stay ``eager``. ``sageattention``
-    maps to ``veomni_sage_attention``. FA3 self-attn with a finite
-    ``last_loss`` uses the local fp8 helper.
+    ``WanModel`` binds ``VeomniOp("attention", "standard", impl)`` directly from
+    ``config.ops_config.attn_implementation``. ``sageattention`` maps to
+    ``veomni_sage_attention``. FA3 self-attn with a finite ``last_loss`` uses
+    the local fp8 helper.
     """
 
     def __init__(self, config, num_heads, head_dim):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
-        impl = resolve_op_impl("attn_implementation")
+        impl = config.ops_config.attn_implementation if config is not None else "eager"
         if impl in {"sageattention", "veomni_sage_attention"}:
             impl = "veomni_sage_attention"
         self.veomni_attn = VeomniOp("attention", "standard", impl)
@@ -231,11 +208,12 @@ class SelfAttention(nn.Module):
         self.k = nn.Linear(dim, dim)
         self.v = nn.Linear(dim, dim)
         self.o = nn.Linear(dim, dim)
-        self.norm_q = RMSNorm(dim, eps=eps)
-        self.norm_k = RMSNorm(dim, eps=eps)
+        self.norm_q = RMSNorm(dim, eps=eps, config=config)
+        self.norm_k = RMSNorm(dim, eps=eps, config=config)
 
         self.attn = AttentionModule(config, self.num_heads, self.head_dim)
-        self.veomni_rope = VeomniOp("rope", "wan", resolve_op_impl("rotary_pos_emb_implementation"))
+        rope_impl = config.ops_config.rotary_pos_emb_implementation if config is not None else "eager"
+        self.veomni_rope = VeomniOp("rope", "wan", rope_impl)
         self.sp_async = False
 
     def forward(self, x, freqs, cos, sin, last_loss, self_attn_mask=None):
@@ -329,13 +307,13 @@ class CrossAttention(nn.Module):
         self.k = nn.Linear(dim, dim)
         self.v = nn.Linear(dim, dim)
         self.o = nn.Linear(dim, dim)
-        self.norm_q = RMSNorm(dim, eps=eps)
-        self.norm_k = RMSNorm(dim, eps=eps)
+        self.norm_q = RMSNorm(dim, eps=eps, config=config)
+        self.norm_k = RMSNorm(dim, eps=eps, config=config)
         self.has_image_input = has_image_input
         if has_image_input:
             self.k_img = nn.Linear(dim, dim)
             self.v_img = nn.Linear(dim, dim)
-            self.norm_k_img = RMSNorm(dim, eps=eps)
+            self.norm_k_img = RMSNorm(dim, eps=eps, config=config)
 
         self.attn = AttentionModule(config, self.num_heads, self.head_dim)
 
@@ -451,8 +429,13 @@ def _rope_freqs_for_block(freqs_full: torch.Tensor, freqs_local: torch.Tensor, s
 class WanModel(PreTrainedModel):
     config_class = WanConfig
     _supports_flash_attn_2 = True
+    _supports_sdpa = True
     supports_gradient_checkpointing = True
     _no_split_modules = ["DiTBlock"]
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # Wan dispatches attention exclusively through its local VeomniOp.
+        return attn_implementation
 
     def __init__(self, config: WanConfig, **kwargs):
         super().__init__(config, **kwargs)
@@ -597,11 +580,12 @@ class WanModel(PreTrainedModel):
             # the backend call: the sync path all-to-alls Q/K/V in
             # `SelfAttention.forward`, and the async DiT QKV op does its own
             # internal all-to-all. Every rank therefore uses this mask as-is.
-            # Only `eager_attention_forward` reads it today. Official sageattn
-            # has no dense mask, so `veomni_sage_attention` raises if one is
-            # passed. Sage is inference-only; training should use FlashAttention.
-            # FA3/sage trim the K/V tail this mask marks. SP+sage still cannot
-            # honor an additional padding mask beyond that trim.
+            # Dense backends (`eager`/`veomni_eager`/`sdpa`/`veomni_sdpa`) read
+            # this additive mask directly. Official sageattn has no dense mask,
+            # so `veomni_sage_attention` raises if one is passed. Sage is
+            # inference-only; training should use FlashAttention. FA3/sage trim
+            # the K/V tail this mask marks. SP+sage still cannot honor an
+            # additional padding mask beyond that trim.
             if pad_size > 0:
                 self_attn_mask = torch.zeros(1, 1, 1, padded_seq_len, dtype=x.dtype, device=x.device)
                 self_attn_mask[..., padded_seq_len - pad_size :] = torch.finfo(x.dtype).min

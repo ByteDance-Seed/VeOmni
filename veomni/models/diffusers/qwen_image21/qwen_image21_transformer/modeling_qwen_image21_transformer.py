@@ -5,8 +5,9 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from diffusers import QwenImage21Transformer2DModel as _QwenImage21Transformer2DModel
-from transformers import PreTrainedModel
 from transformers.modeling_outputs import ModelOutput
+
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 from .configuration_qwen_image21_transformer import (
     QWEN_IMAGE21_INIT_SIGNATURE,
@@ -29,6 +30,10 @@ class QwenImage21Transformer2DModel(PreTrainedModel, _QwenImage21TransformerInit
     config_class = QwenImage21Transformer2DModelConfig
     supports_gradient_checkpointing = True
     _no_split_modules = ["QwenImage21TransformerBlock"]
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # Attention belongs to the Diffusers components, not the HF wrapper.
+        return attn_implementation
 
     def __init__(self, config: QwenImage21Transformer2DModelConfig, **kwargs):
         PreTrainedModel.__init__(self, config, **kwargs)

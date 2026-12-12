@@ -1,7 +1,8 @@
 import os
 
-from transformers import PretrainedConfig
 from transformers.utils import CONFIG_NAME, cached_file
+
+from veomni.models.configuration_base import VeOmniPretrainedConfig
 
 
 _CONFIG_LOADER_KWARGS = {
@@ -20,7 +21,7 @@ _CONFIG_LOADER_KWARGS = {
 }
 
 
-class QwenImage21ConditionModelConfig(PretrainedConfig):
+class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
     model_type = "QwenImage21ConditionModel"
 
     def __init__(

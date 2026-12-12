@@ -3,14 +3,15 @@ from typing import Optional, Tuple
 
 import diffusers
 from diffusers import QwenImage21Transformer2DModel
-from transformers import PretrainedConfig
+
+from veomni.models.configuration_base import VeOmniPretrainedConfig
 
 
 QWEN_IMAGE21_INIT_SIGNATURE = inspect.signature(QwenImage21Transformer2DModel.__init__)
 diffusers_version = diffusers.__version__
 
 
-class QwenImage21Transformer2DModelConfig(PretrainedConfig):
+class QwenImage21Transformer2DModelConfig(VeOmniPretrainedConfig):
     model_type = "QwenImage21Transformer2DModel"
     condition_model_type = "QwenImage21ConditionModel"
 

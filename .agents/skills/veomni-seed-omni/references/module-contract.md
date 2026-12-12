@@ -8,56 +8,82 @@ also `docs/seed_omni/usage/adding_a_model.md` and
 
 ```text
 modules/<family>/<submodule>/
-├── configuration.py     # PretrainedConfig with unique model_type
-├── modeling.py          # pure HF-native class + optional in-file InferenceMixin
-├── accelerated/
-│   ├── __init__.py      # re-exports the accelerated class for the registry
-│   ├── accelerated.py   # TrainingMixin / MeterMixin / VeOmniMixin + XxxAccelerated
-│   └── packed.py        # optional packed-graph hooks
+├── configuration.py     # OmniModuleConfig with unique model_type
+├── modeling.py          # the module class: weights, forward, generate, training hooks
+├── packed.py            # optional packed-graph hooks (a mixin the class inherits)
 └── processing.py        # optional ModulePreprocessorBase / processor wrapper
 ```
 
-- **`modeling.py`**: pure HuggingFace-native, loadable with `from_pretrained` /
-  `AutoModel`. If inference-capable, list `InferenceMixin` **before**
-  `PretrainedOmniModule`: `class Xxx(InferenceMixin, PretrainedOmniModule)` so
-  its `generate()` / `reset_*` / `finalize` methods take precedence over
-  `PretrainedOmniModule`'s no-op defaults.
-- **`accelerated/accelerated.py`**: defines `TrainingMixin(TrainingModuleMixin)`,
-  optional `MeterMixin(MetricMeterMixin)`, `VeOmniMixin(BaseMixin,
-  TrainingMixin, MeterMixin)`, and `class XxxAccelerated(VeOmniMixin, Xxx)`.
-- **Registration** (`veomni/models/seed_omni/modules/__init__.py` at import
-  time, keyed by `config.model_type`): `OMNI_CONFIG_REGISTRY`,
-  `OMNI_MODEL_REGISTRY`, `OMNI_ACCELERATED_MODEL_REGISTRY`, and optional
-  `OMNI_PROCESSOR_REGISTRY`.
+- **`modeling.py`**: one class holding everything. Bases, in order:
+  `class Xxx(TrainingMixin, BaseMixin, MetricMeterMixin, InferenceMixin,
+  PretrainedOmniModule)`.
+  - `InferenceMixin` (in-file) comes **before** `PretrainedOmniModule` so its
+    `generate()` / `reset_*` / `finalize` override the no-op defaults.
+  - The training mixins come **before** `PretrainedOmniModule` too, so their
+    `pre_forward` / `post_forward` / `estimate_flops` win over `nn.Module`
+    defaults. A local `TrainingMixin(TrainingModuleMixin)` defined in the same
+    file and listed as a base is the convention; its position in `modeling.py`
+    does not matter for dispatch (only the base list does), but define it above
+    the class for readability.
+  - Do **not** create an `accelerated/` directory or an `XxxAccelerated` class.
+    There is one class per module.
+- **Registration** (the module's own `__init__.py`, keyed by
+  `config.model_type`): `OMNI_CONFIG_REGISTRY`, `OMNI_MODEL_REGISTRY`, and
+  optional `OMNI_PROCESSOR_REGISTRY`. There is no accelerated registry.
 
-## 2. Runtime Rules
+## 2. Runtime & Hook Rules
 
 - Graph endpoints and hooks return `dict[str, Any]`.
+- **Accept `**kwargs` in pre-hooks**: `WeightedMultiSourceDataset` appends extra
+  batch keys (`ds_idx`, `source_name`) and `SeedOmniCollator` forwards the full
+  batch to every node. `forward_pre` / `encode_pre` / `decode_pre` must accept
+  `**kwargs` (test with a collated multisource batch).
 - Use `@pre_forward("<method>")` and `@post_forward("<method>")` when a module
   has multiple graph call-sites.
-- Return loss under the exact key `"_loss"` (`OmniModel.forward()` pops
-  `LOSS_KEY = "_loss"`), reduced to a scalar tensor over the module's
-  micro-batch (decode losses reduce over `ps.fsdp_group`; see constraint 2 in
-  `.agents/knowledge/veomni-seed-omni.md`).
-- Mutate `ConversationItem` fields in place and return
-  `{"conversation_list": conversation}`.
-- Keep tokenizers and processors inside the owning module's subfolder via
-  `get_assets()` / `attach_module_assets`.
-- In training, every active node runs on every micro-batch: use per-sample
-  CPU-preprocessor dummies (with `_OMNI_TOKEN_LEN` set in `item.meta` so
-  `dyn_bsz` counts physical and effective tokens accurately) or `dummy_inputs()`
-  + a `0.0` anchor when a modality is absent.
-- For shared stateless carrier helpers called by both `modeling.py` and
-  `accelerated/accelerated.py`, define plain module-level functions in
-  `modeling.py`.
+- Return loss under `"_loss"` (`LOSS_KEY = "_loss"`), reduced to a scalar over
+  the module's micro-batch (decode losses reduce over `ps.fsdp_group`; see
+  `.agents/knowledge/veomni-seed-omni.md` constraint 2).
+- Mutate `ConversationItem` fields in place and return `{"conversation_list": conversation}`.
+- Store tokenizers/processors in the owning module subfolder via `get_assets()` /
+  `attach_module_assets`. Bind extractors under `_processor` as well as
+  `_feature_extractor` so the asset binder and HF exporter persist them.
+- In training, every active node executes on every micro-batch: use per-sample
+  CPU-preprocessor dummies (with `_OMNI_TOKEN_LEN` set) or `dummy_inputs()` + a
+  zero-gradient anchor. Always form zero-row anchors with **`sum() * 0`**, never
+  `mean()` (`torch.zeros(0, h).mean()` is `NaN` and `NaN * 0` is `NaN`).
+- Keep shared stateless carrier helpers as module-level functions in `modeling.py`.
+- Verify every auxiliary loss (router load-balancing, VQ loss, etc.) is wired
+  into `"_loss"` rather than computed and discarded.
+- For fused CE / LM head decode paths: pass head `bias` if the head has one,
+  support 3D `[1, T, H]` training shapes (not just 2D `[N, H]`), and handle
+  `liger_kernel` / `chunk_loss` / `eager` cleanly.
+- Attention-owning wrappers should declare `_supports_sdpa` / `_supports_flash_attn`
+  truthfully so default attention selection does not silently fall back to
+  `eager`. Only attention-free modules (e.g. `TextEncoder`) may override
+  `_check_and_adjust_attn_implementation` to accept the canonical selection.
 
-## 3. IDE Type Stubs on `TrainingMixin`
+## 3. Precision & LoRA Rules
 
-Because `VeOmniMixin` precedes `Xxx` in `XxxAccelerated(VeOmniMixin, Xxx)`'s
-MRO, an unguarded `def foo(...): ...` on `TrainingMixin` shadows `Xxx.foo` at
-runtime. Declare class-level attribute annotations (`config`, `device`, `dtype`,
-modeling attributes) directly on `TrainingMixin`, and guard any typing-only
-method or property stubs with `if TYPE_CHECKING:`:
+- **Flow-matching / diffusion precision**: keep noise sampling, timestep/sigma
+  schedules, and latent interpolation in FP32 to prevent BF16 discretization
+  drift.
+- **FP32 coordinate inputs**: modules receiving float position coordinates
+  (e.g. TMRoPE/M-RoPE coordinates) under mixed precision must set
+  `cast_forward_inputs: false` in their FSDP2 mixed-precision config so
+  coordinates are not cast to BF16 before RoPE.
+- **LoRA-wrapped embeddings/heads**: use `getattr(module, "base_layer", module).weight`
+  only for metadata inspection (`.device`, `.dtype`, `.shape`). For forward
+  computation (custom lookups, projections, tied-head decode), call the wrapped
+  module or an adapter-aware equivalent rather than reading `base_layer.weight`
+  directly, which would drop the unmerged LoRA contribution and its gradient.
+
+## 4. IDE Type Stubs on `TrainingMixin`
+
+A module-local `TrainingMixin` is a real base of the module class, listed before
+`PretrainedOmniModule`. An unguarded `def foo(...): ...` there still shadows the
+module's own `foo` at runtime, so put attribute annotations directly on
+`TrainingMixin` and guard typing-only method/property stubs under
+`if TYPE_CHECKING:`:
 
 ```python
 from typing import TYPE_CHECKING
@@ -71,33 +97,38 @@ class TrainingMixin(TrainingModuleMixin):
     if TYPE_CHECKING:
 
         def encode_helper(self, x: torch.Tensor) -> torch.Tensor:
-            """IDE stub — implemented on :class:`Xxx` in ``modeling.py``."""
+            """IDE stub — implemented on :class:`Xxx` in the same ``modeling.py``."""
             ...
 ```
 
-## 4. Optional Per-Module Metric Meter
+## 5. Per-Module Metric Meter
 
-Mix in `MetricMeterMixin` on `VeOmniMixin` (or `MeterMixin`):
+Mix `MetricMeterMixin` into the module class (or into a `MeterMixin` it
+inherits):
 
-- Call `self.metric_meter_set_seqlens("<method>", seqlens)` inside `pre_forward`
-  **before** the `if sp_size > 1:` slice, passing the full pre-slice per-sample
-  lengths (`OmniEnvironMeter` sums over `dp_group`, excluding SP; see constraint
-  3 in `.agents/knowledge/veomni-seed-omni.md`).
+- Call `self.metric_meter_set_seqlens("<method>", seqlens)` in `pre_forward`
+  **before** the `if sp_size > 1:` slice, using full pre-slice per-sample
+  lengths (`OmniEnvironMeter` sums over `dp_group`, excluding SP).
 - Implement `estimate_flops(seqlens)` counting only this module's compute.
 
-## 5. Live Reference Map and Workflow
+## 6. Ops Configuration Base
+
+`OmniConfig` and `OmniModuleConfig` inherit `VeOmniPretrainedConfig`
+(`docs/design/module_config.md`):
+
+- Forward `ops_implementation` to `super().__init__` in custom constructors.
+- Declare `sub_configs = {"<name>": <Cfg>}` on top-level configs wrapping nested
+  HF configs so `attn_implementation` and VeOmni config adaptation propagate
+  recursively.
+- Use `get_veomni_config_class` when constructing an adapted native schema
+  directly.
+- `OmniModel` treats root ops as inheritance defaults and validates effective
+  selections on each independently built module.
+
+## 7. Live References
 
 | Need | Path |
 |---|---|
-| In-tree minimal module A/B (native + accelerated) | `veomni/models/seed_omni/modules/fake_model/fake_module_a/`, `veomni/models/seed_omni/modules/fake_model/fake_module_b/` |
-| In-tree minimal configs (train / eager & FSDP infer / graphs) | `configs/seed_omni/fake_model/train/`, `configs/seed_omni/fake_model/infer/` |
-| Family modules (vision, text_encoder, AR backbone, VQ/VAE) | `veomni/models/seed_omni/modules/<family>/<submodule>/` |
-| Family configs (train, packed, infer) | `configs/seed_omni/<Family>/<variant>/` |
-
-Workflow:
-1. Pick the closest live module and decide asset ownership, item tags (`type` /
-   `role` / `meta`), dummy injection, and graph endpoints.
-2. Implement `configuration.py`, `modeling.py`, `accelerated/accelerated.py`,
-   and optional `processing.py`, then register in `modules/__init__.py`.
-3. Wire `modules_train.yaml`, `graph_train.yaml`, and `infer/` YAML configs.
-4. Validate with `pytest tests/seed_omni/ -q` and `make quality`.
+| Minimal module A/B | `veomni/models/seed_omni/modules/fake_model/fake_module_a/`, `veomni/models/seed_omni/modules/fake_model/fake_module_b/` |
+| Minimal configs (train / eager & FSDP infer / graphs) | `configs/seed_omni/fake_model/train/`, `configs/seed_omni/fake_model/infer/` |
+| Full multi-module families | `veomni/models/seed_omni/modules/<family>/`, `configs/seed_omni/<Family>/<variant>/` |

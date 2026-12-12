@@ -69,6 +69,17 @@ def _toy_model(in_channels=4):
     return QwenImage21Transformer2DModel(config).eval()
 
 
+def test_qwen_image21_transformer_does_not_preload_hf_attention(monkeypatch):
+    def forbid_loading(*args, **kwargs):
+        raise AssertionError("Diffusers attention must not be preloaded by the Transformers wrapper")
+
+    monkeypatch.setattr("transformers.modeling_utils.lazy_import_flash_attention", forbid_loading)
+    config = QwenImage21Transformer2DModelConfig.from_pretrained("tests/toy_config/qwen_image21_toy")
+    config._attn_implementation = "veomni_flash_attention_2"
+    model = QwenImage21Transformer2DModel(config)
+    assert model.config._attn_implementation == "veomni_flash_attention_2"
+
+
 def test_qwen_image21_supervised_forward_matches_diffusers_tail():
     torch.manual_seed(7)
     model = _toy_model()

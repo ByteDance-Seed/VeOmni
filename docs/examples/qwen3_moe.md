@@ -14,9 +14,9 @@ VeOmni's runtime `CheckpointTensorConverter` folds the per-expert HF
 safetensor keys (`experts.{j}.gate_proj.weight`, …) into VeOmni's fused
 `gate_up_proj` / `down_proj` layout at load time. The stock HF checkpoint
 can be passed straight to training — no offline merge step is required.
-See `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the
-full format matrix and how to convert a VeOmni-format training checkpoint
-back to per-expert HF keys for inference engines.
+See [Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to
+convert a VeOmni-format training checkpoint back to per-expert HF keys for
+inference engines.
 
 `scripts/moe_ckpt_merge/moe_merge.py` is deprecated. It still works and
 may be useful as a one-time optimization for very large checkpoints
@@ -75,7 +75,6 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 - Combine the per-expert MLPs into stacked `Qwen3MoeExperts` weights and always call a local `moe_experts` `VeomniOp`. `eager` is a registered row, not a separate `ModuleList` path.
 
 ```python
-from veomni.ops.config import resolve_op_impl
 from veomni.ops import VeomniOp
 
 
@@ -91,7 +90,7 @@ class Qwen3MoeExperts(nn.Module):
         self.down_proj = torch.nn.Parameter(
             torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim)
         )
-        self.veomni_moe = VeomniOp("moe_experts", "standard", resolve_op_impl("moe_implementation"))
+        self.veomni_moe = VeomniOp("moe_experts", "standard", config.ops_config.moe_implementation)
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         unused = self.gate_up_proj.new_empty(0)
@@ -107,7 +106,7 @@ class Qwen3MoeExperts(nn.Module):
         )
 ```
 
-See `veomni/models/transformers/qwen3_moe/qwen3_moe_gpu_patch_gen_config.py` for the live patch. Selection comes from `model.ops_implementation.moe_implementation`.
+See `veomni/models/transformers/qwen3_moe/modeling_qwen3_moe.py` for the live implementation. Selection comes from `model.ops_implementation.moe_implementation`.
 
 3. Train qwen3 moe model
 ```

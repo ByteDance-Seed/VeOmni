@@ -7,7 +7,9 @@ from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler,
 from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from PIL import Image
 from torchvision.transforms import InterpolationMode, functional
-from transformers import PreTrainedModel, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 
 from .....distributed.parallel_state import get_parallel_state
 from .....utils import logging
@@ -21,6 +23,10 @@ logger = logging.get_logger(__name__)
 class QwenImage21ConditionModel(PreTrainedModel):
     config_class = QwenImage21ConditionModelConfig
     supports_gradient_checkpointing = False
+
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # Attention belongs to the Diffusers components, not the HF wrapper.
+        return attn_implementation
 
     def __init__(self, config: QwenImage21ConditionModelConfig, meta_init: bool = False, **kwargs):
         super().__init__(config, **kwargs)

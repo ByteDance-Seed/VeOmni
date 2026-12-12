@@ -77,6 +77,21 @@ def _link_sources_to_github(app, docname, source):
     def rewrite(match):
         path, fragment = match.group(1), match.group(2) or ""
         target = os.path.normpath(os.path.join(doc_dir, path))
+        # These links occur in the frozen SeedOmni manual.
+        rel_doc = os.path.relpath(target, docs_root).replace(os.sep, "/")
+        moved = {
+            "design/deepgemm_moe.md": (
+                "usage/parallelism.md",
+                "#deepgemm-fp8-parameter-all-gather" if fragment == "#optional-fp8-parameter-all-gather" else fragment,
+            ),
+            "transformers_v5/veomni_attention_interface.md": (
+                "usage/ops.md",
+                fragment or "#attention-adapter-contract",
+            ),
+        }.get(rel_doc)
+        if moved:
+            moved_path, moved_frag = moved
+            return f"]({os.path.relpath(os.path.join(docs_root, moved_path), doc_dir)}{moved_frag})"
         inside_repo = target.startswith(repo_root + os.sep)
         if not inside_repo or target.startswith(docs_root + os.sep) or not os.path.exists(target):
             return match.group(0)

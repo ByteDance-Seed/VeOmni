@@ -7,9 +7,9 @@ Qwen-Image-2.1 VAE stay frozen; the shipped config trains `to_q`, `to_k`,
 
 ## Install the model dependencies
 
-Qwen-Image-2.1 support is newer than VeOmni's stable Diffusers pin. The setup
-validated below keeps VeOmni's Transformers 5.16.1 pin and installs Diffusers
-commit `bdc2bea37a36038c44452811610489ea30ede229` (`0.41.0.dev0`) with its
+Qwen-Image-2.1 support is newer than VeOmni's stable Diffusers pin. After
+creating the standard VeOmni GPU environment, keep its Transformers pin and
+install Diffusers commit `bdc2bea37a36038c44452811610489ea30ede229` (`0.41.0.dev0`) with its
 required Hugging Face Hub version:
 
 ```shell
