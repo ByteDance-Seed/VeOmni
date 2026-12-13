@@ -211,16 +211,18 @@ def process_dpo_example(
         rejected_ids = tokenizer.encode(rejected_text, add_special_tokens=True)[:max_seq_len]
         prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
         prompt_len = len(prompt_ids)
+        chosen_prompt_len = min(prompt_len, len(chosen_ids))
+        rejected_prompt_len = min(prompt_len, len(rejected_ids))
 
         chosen_tok = {
             "input_ids": chosen_ids,
             "attention_mask": [1] * len(chosen_ids),
-            "labels": [IGNORE_INDEX] * prompt_len + chosen_ids[prompt_len:],
+            "labels": [IGNORE_INDEX] * chosen_prompt_len + chosen_ids[chosen_prompt_len:],
         }
         rejected_tok = {
             "input_ids": rejected_ids,
             "attention_mask": [1] * len(rejected_ids),
-            "labels": [IGNORE_INDEX] * prompt_len + rejected_ids[prompt_len:],
+            "labels": [IGNORE_INDEX] * rejected_prompt_len + rejected_ids[rejected_prompt_len:],
         }
 
     def _to_tensor(v):

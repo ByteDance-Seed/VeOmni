@@ -63,6 +63,17 @@ def test_dpo_plaintext_truncation():
     assert sample["position_ids"].tolist() == [0, 1, 2, 3, 0, 1, 2]
 
 
+def test_dpo_plaintext_prompt_longer_than_truncation():
+    """A prompt longer than max_seq_len must keep labels aligned with input_ids."""
+    sample = process_dpo_example(
+        {"prompt": "abcdef", "chosen": "gh", "rejected": "ij"}, tokenizer=_FakeTokenizer(), max_seq_len=4
+    )[0]
+
+    assert sample["input_ids"].shape == (8,)
+    assert sample["labels"].shape == sample["input_ids"].shape
+    assert sample["labels"].tolist() == [IGNORE_INDEX] * 8
+
+
 # ---- MainCollator integration tests ----
 
 
