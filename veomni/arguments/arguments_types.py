@@ -865,9 +865,10 @@ class FSDPConfig:
                 "Use mixed_precision.param_dtype for node-local FSDP2 ReduceScatter communication, while "
                 "keeping FP32 reduction buffers and accumulation. Disabled by default. Equal parameter and "
                 "reduction dtypes retain native communication. The custom path requires enabled mixed precision "
-                "and float32 reduction. CUDA/NCCL supports bfloat16 or float16 parameters and HSDP "
-                "replica-linked groups. Ascend/HCCL supports bfloat16 parameters with no HSDP replicas. "
-                "Cross-node or unknown-placement shard groups fall back to native communication. "
+                "and float32 reduction. CUDA/NCCL supports bfloat16 or float16 parameters. Ascend/HCCL "
+                "requires bfloat16 and supports HSDP without ExtraParallel. "
+                "HSDP replica groups retain native FP32 AllReduce. "
+                "Single-rank, cross-node or unknown-placement shard groups use native communication. "
                 "FP32 modules excluded from mixed precision keep native communication."
             )
         },

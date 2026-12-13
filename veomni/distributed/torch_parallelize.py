@@ -686,8 +686,11 @@ def parallelize_model_fsdp2(
         device_type = get_device_type()
         if device_type not in ("cuda", "npu"):
             raise RuntimeError("Low-precision ReduceScatter transport requires CUDA/NCCL or Ascend/HCCL.")
-        if device_type == "npu" and (mixed_precision.param_dtype != "bfloat16" or parallel_state.dp_replicate_enabled):
-            raise ValueError("Ascend/HCCL low-precision ReduceScatter requires BF16 transport without HSDP replicas.")
+        if device_type == "npu":
+            if mixed_precision.param_dtype != "bfloat16":
+                raise ValueError("Ascend/HCCL low-precision ReduceScatter requires BF16 transport.")
+            if parallel_state.dp_replicate_enabled and parallel_state.any_extra_parallel_enabled:
+                raise ValueError("Ascend/HCCL low-precision HSDP does not support ExtraParallel.")
     elif low_precision_reduce_scatter_comm:
         logger.info_rank0("Parameter dtype matches reduce dtype; using the native PyTorch collective.")
 
