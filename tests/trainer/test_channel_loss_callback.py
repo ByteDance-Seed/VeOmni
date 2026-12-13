@@ -741,9 +741,10 @@ def test_dpo_forward_backward_scopes_channel_loss_to_policy_model(monkeypatch):
         return torch.tensor([0.3], requires_grad=True), torch.tensor([0.1], requires_grad=True)
 
     trainer.concatenated_forward = concatenated_forward
+    trainer.post_forward = SimpleNamespace(compute_seqlens_func=lambda micro_batch: [2, 2])
     micro_batch = {
-        "labels": torch.tensor([[1, 2, 3]]),
-        "position_ids": torch.tensor([[0, 1, 2]]),
+        "labels": torch.tensor([[1, 2, 3, 4]]),
+        "position_ids": torch.tensor([[0, 1, 0, 1]]),
         "ds_idx": torch.tensor([3]),
         "source_name": ["train/a"],
     }

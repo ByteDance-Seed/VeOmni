@@ -322,6 +322,31 @@ class TextDPOTrainer:
 
         return losses, chosen_rewards, rejected_rewards
 
+    def _dpo_labels_list(self, micro_batch: Dict[str, Any]) -> List[torch.Tensor]:
+        """Per-segment label targets aligned to the model's per-token log-probs.
+
+        ``_build_dpo_labels_list`` handles both SP-on (segment boundary masking
+        against the global shift) and SP-off (per-segment causal shift with
+        IGNORE_INDEX trailing pad) — see helper docstring.
+        """
+        seq_lens = self.post_forward.compute_seqlens_func(micro_batch)
+        sp_enabled = get_parallel_state().sp_enabled
+        if sp_enabled:
+            all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=get_parallel_state().sp_group)
+            all_labels = all_labels.view(-1)[: sum(seq_lens)]
+        else:
+            all_labels = micro_batch["labels"].view(-1)
+        return _build_dpo_labels_list(all_labels, seq_lens, sp_enabled)
+
+    def supervised_pair_mask(self, micro_batch: Dict[str, Any]) -> torch.Tensor:
+        """Whether each packed pair keeps at least one supervised token on both sides.
+
+        Truncation can leave a pair with prompt tokens only, which gives identical
+        zero log-probs on both sides and therefore a constant loss.
+        """
+        has_tokens = torch.stack([(labels != IGNORE_INDEX).any() for labels in self._dpo_labels_list(micro_batch)])
+        return has_tokens[0::2] & has_tokens[1::2]
+
     def concatenated_forward(self, model: nn.Module, micro_batch: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run a single forward pass on the packed batch containing chosen+rejected pairs.
 
@@ -364,15 +389,8 @@ class TextDPOTrainer:
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
 
         # Build per-segment label targets aligned to the kernel's per-token
-        # log-probs. ``_build_dpo_labels_list`` handles both SP-on (segment
-        # boundary masking against the global shift) and SP-off (per-segment
-        # causal shift with IGNORE_INDEX trailing pad) — see helper docstring.
-        if sp_enabled:
-            all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=sp_group)
-            all_labels = all_labels.view(-1)[: sum(seq_lens)]
-        else:
-            all_labels = micro_batch["labels"].view(-1)
-        labels_list = _build_dpo_labels_list(all_labels, seq_lens, sp_enabled)
+        # log-probs.
+        labels_list = self._dpo_labels_list(micro_batch)
 
         average_log_prob = getattr(self.base.args, "dpo_config", None) and self.base.args.dpo_config.average_log_prob
         all_logps: List[torch.Tensor] = []
@@ -408,6 +426,9 @@ class TextDPOTrainer:
             with torch.no_grad(), use_parallel_state(self.reference_model.parallel_state):
                 ref_chosen_logps, ref_rejected_logps = self.concatenated_forward(self.reference_model, micro_batch)
 
+            with use_parallel_state(self.policy_model.parallel_state):
+                supervised_pairs = self.supervised_pair_mask(micro_batch)
+
             channel_forward_context = (
                 channel_loss_callback.model_forward_context() if channel_loss_callback is not None else nullcontext()
             )
@@ -430,15 +451,22 @@ class TextDPOTrainer:
                 reference_free=dpo_config.reference_free,
             )
 
-            loss = losses.mean()
+            # A pair whose chosen or rejected side lost every supervised token to
+            # truncation gives identical zero log-probs: a constant loss that still
+            # dilutes the mean, and a wrong reward_accuracy entry. Keep such pairs
+            # out of every mean instead of dropping rows from the batch.
+            pair_weight = supervised_pairs.to(losses.dtype)
+            pair_denom = pair_weight.sum().clamp(min=1)
 
-            reward_accuracies = (chosen_rewards > rejected_rewards).float().mean()
+            loss = (losses * pair_weight).sum() / pair_denom
+
+            reward_accuracies = ((chosen_rewards > rejected_rewards).float() * pair_weight).sum() / pair_denom
             loss_dict: Dict[str, torch.Tensor] = {
                 "dpo_loss": loss.detach(),
-                "chosen_rewards": chosen_rewards.mean().detach(),
-                "rejected_rewards": rejected_rewards.mean().detach(),
+                "chosen_rewards": ((chosen_rewards * pair_weight).sum() / pair_denom).detach(),
+                "rejected_rewards": ((rejected_rewards * pair_weight).sum() / pair_denom).detach(),
                 "reward_accuracy": reward_accuracies.detach(),
-                "reward_margin": (chosen_rewards - rejected_rewards).mean().detach(),
+                "reward_margin": (((chosen_rewards - rejected_rewards) * pair_weight).sum() / pair_denom).detach(),
             }
 
             with (
