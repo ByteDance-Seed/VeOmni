@@ -236,6 +236,69 @@ def test_sdpa_splits_unmasked_packed_cu_seqlens(entrypoint, is_causal, metadata_
         torch.testing.assert_close(actual_grad, expected_grad, rtol=EAGER_GRAD_RTOL, atol=EAGER_GRAD_ATOL)
 
 
+@pytest.mark.parametrize("entrypoint", ("sdpa", "veomni_sdpa", "adapter"))
+@pytest.mark.parametrize("shared_key", (True, False))
+def test_sdpa_splits_packed_from_host_slices_without_copy_back(monkeypatch, entrypoint, shared_key):
+    """Collator host slices drive the split without reading GPU cu_seqlens back to the host."""
+    lengths = [3, 2, 4]
+    slices = ((0, 3), (3, 5), (5, 9))
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32)
+    generator = torch.Generator().manual_seed(29)
+    query = torch.randn(1, 4, 9, 8, generator=generator)
+    key = torch.randn(1, 2, 9, 8, generator=generator)
+    value = torch.randn(1, 2, 9, 8, generator=generator)
+    module = _FakeAttentionModule()
+    module.num_key_value_groups = 2
+    scaling = 8**-0.5
+
+    ref_q, ref_k, ref_v = clone_qkv(query, key, value)
+    expected = torch.cat(
+        [
+            sdpa_backend.hf_sdpa_attention_forward(
+                module,
+                q_chunk,
+                k_chunk,
+                v_chunk,
+                None,
+                dropout=0.0,
+                scaling=scaling,
+                is_causal=True,
+            )[0]
+            for q_chunk, k_chunk, v_chunk in zip(
+                torch.split(ref_q, lengths, dim=2),
+                torch.split(ref_k, lengths, dim=2),
+                torch.split(ref_v, lengths, dim=2),
+                strict=True,
+            )
+        ],
+        dim=1,
+    )
+
+    def unexpected_tolist(self, *args, **kwargs):
+        raise AssertionError("host slices must not be replaced by a cu_seqlens copy-back")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", unexpected_tolist)
+    metadata = {"packed_sequence_slices": slices, "cu_seq_lens_q": cu_seqlens}
+    if shared_key:
+        metadata["cu_seq_lens_k"] = cu_seqlens
+    else:
+        metadata["cu_seq_lens_k"] = cu_seqlens.clone()
+        metadata["packed_sequence_slices_k"] = slices
+    output, lse = _sdpa_forward(entrypoint)(
+        module,
+        query,
+        key,
+        value,
+        None,
+        dropout=0.0,
+        scaling=scaling,
+        **metadata,
+    )
+
+    assert lse is None
+    torch.testing.assert_close(output, expected, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+
 def test_sdpa_splits_unmasked_packed_cu_seqlens_after_ulysses_prepare(monkeypatch):
     """Ulysses gathers local sequence shards to global length before splitting by cu_seqlens."""
     group = object()

@@ -197,7 +197,13 @@ def packed_split_attention_forward(
     scaling: float | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Split packed ``[1, H, S, D]`` Q/K/V by ``cu_seqlens`` and run ``forward_fn`` per segment."""
+    """Split packed ``[1, H, S, D]`` Q/K/V by ``cu_seqlens`` and run ``forward_fn`` per segment.
+
+    The collator also passes host ``packed_sequence_slices`` /
+    ``packed_sequence_slices_k`` metadata; when present it drives the split so
+    no GPU ``cu_seqlens`` tensor is copied back to the host per layer. The
+    ``.tolist()`` fallback only runs for callers without that metadata.
+    """
     if kwargs.get("position_bias") is not None:
         raise ValueError("Packed varlen attention splitting does not support position_bias.")
     if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
@@ -221,8 +227,18 @@ def packed_split_attention_forward(
         cu_seqlens_q = shared
         cu_seqlens_k = shared
 
-    lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
-    lengths_k = lengths_q if cu_seqlens_k is cu_seqlens_q else (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+    slices_q = kwargs.pop("packed_sequence_slices", None)
+    slices_k = kwargs.pop("packed_sequence_slices_k", None)
+    if slices_q is not None:
+        lengths_q = [end - start for start, end in slices_q]
+    else:
+        lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
+    if slices_k is not None:
+        lengths_k = [end - start for start, end in slices_k]
+    elif cu_seqlens_k is cu_seqlens_q:
+        lengths_k = lengths_q
+    else:
+        lengths_k = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
     if any(length <= 0 for length in lengths_q) or any(length <= 0 for length in lengths_k):
         raise ValueError("Packed varlen cu_seqlens segment lengths must be positive.")
     if sum(lengths_q) != query.shape[2]:
@@ -250,7 +266,7 @@ def packed_split_attention_forward(
             scaling=scaling,
             **kwargs,
         )[0]
-        for q_chunk, k_chunk, v_chunk in zip(q_splits, k_splits, v_splits)
+        for q_chunk, k_chunk, v_chunk in zip(q_splits, k_splits, v_splits, strict=True)
     ]
     return torch.cat(attn_outputs, dim=1), None
 

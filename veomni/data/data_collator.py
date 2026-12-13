@@ -64,7 +64,7 @@ def add_flash_attention_kwargs_from_position_ids(
     Args:
         batch: The batch dictionary containing position_ids. Will be modified in-place to add
                cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k,
-               linear_attn_cu_seq_lens_q, packed_sequence_slices, and
+               linear_attn_cu_seq_lens_q, packed_sequence_slices, packed_sequence_slices_k, and
                attention_mask_is_all_ones. When ``linear_attn_tail_padding_length > 0``,
                also stores ``tail_padding_length`` (0-d ``torch.int32`` tensor) so
                downstream valid-seqlens helpers can strip the coalesced pad segment and
@@ -105,6 +105,9 @@ def add_flash_attention_kwargs_from_position_ids(
     # ``cu_seq_lens_q``; copy rather than reject, matching DSV4's fallback.
     host_cu = cu_seq_lens_q if cu_seq_lens_q.device.type == "cpu" else cu_seq_lens_q.detach().cpu()
     batch["packed_sequence_slices"] = packed_sequence_slices_from_cu_seqlens(host_cu)
+    # ``prepare_fa_kwargs_from_position_ids`` always returns the same tensor for
+    # query and key, so both adapters can use the same host slices.
+    batch["packed_sequence_slices_k"] = batch["packed_sequence_slices"]
     attention_mask = batch.get("attention_mask")
     if not isinstance(attention_mask, torch.Tensor):
         batch["attention_mask_is_all_ones"] = True
