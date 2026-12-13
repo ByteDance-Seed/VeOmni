@@ -31,7 +31,11 @@ def count_loss_token(batches: Union[list[dict[str, torch.Tensor]], dict[str, tor
     }
 
     def _count(obj):
-        if isinstance(obj, dict) and not obj.get("padding_flag", False):
+        if isinstance(obj, dict):
+            if obj.get("padding_flag", False):
+                # Padded micro batches repeat another micro batch only to keep
+                # gradient-accumulation steps aligned across ranks.
+                return
             token_len["foundation_tokens"] += torch.sum(obj["labels"] != IGNORE_INDEX)  # text tokens
 
             for key in obj.keys():

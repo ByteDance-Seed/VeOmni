@@ -99,6 +99,16 @@ def test_count_loss_token_handles_several_extra_label_keys():
     assert token_len["image_tokens"].item() == 2
 
 
+def test_count_loss_token_skips_padding_micro_batches():
+    micro_batch = {"labels": torch.tensor([[1, 2, IGNORE_INDEX]])}
+    padding_micro_batch = {**micro_batch, "padding_flag": True}
+
+    assert loss_utils.count_loss_token(padding_micro_batch)["foundation_tokens"].item() == 0
+
+    token_len = loss_utils.count_loss_token([micro_batch, padding_micro_batch, padding_micro_batch])
+    assert token_len["foundation_tokens"].item() == 2
+
+
 def test_mean_global_loss_uses_independent_denominators_for_unequal_micro_batches(monkeypatch):
     monkeypatch.setattr(
         loss_utils,
