@@ -243,6 +243,7 @@ def test_non_checkpointing_fsdp2_reshard_and_unshard_lifecycle(mesh):
     _check_lifecycle(mesh, "fp8")
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
 def test_tensorwise_fp8_two_rank_fsdp(tmp_path):
     pytest.importorskip("torchao")
     if not dist.is_gloo_available():
