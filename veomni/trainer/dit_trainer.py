@@ -303,6 +303,10 @@ class DiTTrainer:
     training_task: Literal["offline_training", "online_training", "offline_embedding"]
     offline_embedding_save_dir: str = None
     offline_embedding_saver: OfflineEmbeddingSaver = None
+    # Share of the step's loss carried by the micro batch currently in flight.
+    # ``train_step`` sets it per micro batch; the default keeps a direct
+    # ``forward_backward_step`` call (one micro batch) unweighted.
+    micro_batch_loss_weight: float = 1.0
 
     def __init__(self, args: VeOmniDiTArguments):
         if args.train.channel_loss.enable:
@@ -499,12 +503,17 @@ class DiTTrainer:
             self.base.LOG_SAMPLE = False
         return micro_batch
 
+    @staticmethod
+    def _num_samples(micro_batch: Dict[str, Any]) -> int:
+        """Number of samples in a collated DiT micro batch (one list entry per sample)."""
+        return len(next(iter(micro_batch.values())))
+
     def postforward(
         self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Postprocess model outputs after forward pass."""
         loss_dict: Dict[str, torch.Tensor] = outputs.loss
-        loss_dict = {k: v / self.base.num_micro_batches for k, v in loss_dict.items()}
+        loss_dict = {k: v * self.micro_batch_loss_weight for k, v in loss_dict.items()}
         loss = torch.stack(list(loss_dict.values())).sum()
         return loss, loss_dict
 
@@ -577,8 +586,13 @@ class DiTTrainer:
         grad_norm = 0.0
         num_micro_batches = len(micro_batches)
         self.base.num_micro_batches = num_micro_batches
+        # A partial final batch splits into uneven micro batches, so weight each one
+        # by its share of the step's samples instead of 1 / num_micro_batches.
+        micro_batch_num_samples = [self._num_samples(micro_batch) for micro_batch in micro_batches]
+        total_num_samples = sum(micro_batch_num_samples)
 
         for micro_step, micro_batch in enumerate(micro_batches):
+            self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
             if self.training_task != "offline_embedding":
                 self.base.model_reshard(micro_step, num_micro_batches)
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
