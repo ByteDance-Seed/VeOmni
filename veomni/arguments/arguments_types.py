@@ -2340,6 +2340,8 @@ class PrefixTreeConfig:
     )
 
     def __post_init__(self):
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"data.prefix_tree.enabled must be a boolean, got {self.enabled!r}.")
         if self.min_saved_tokens < 1:
             raise ValueError(f"data.prefix_tree.min_saved_tokens must be >= 1, got {self.min_saved_tokens}.")
         if self.max_nodes < 1:

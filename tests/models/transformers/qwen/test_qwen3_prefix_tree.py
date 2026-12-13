@@ -181,6 +181,35 @@ def test_prefix_tree_padded_log_probs_keep_valid_loss_indexing():
     output.loss.backward()
 
 
+def test_prefix_tree_log_prob_loss_uses_caller_denominator():
+    model = _build_model()
+    input_ids, cu, position_ids = _packed_batch()
+    labels = _packed_labels(input_ids, cu)
+    plan = build_prefix_tree_plan(input_ids, cu, position_ids=position_ids)
+    output = model(
+        input_ids=input_ids,
+        labels=labels,
+        prefix_tree=plan,
+        return_log_probs=True,
+        num_items_in_batch=12,
+        use_cache=False,
+    )
+    shift_labels = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:]
+    valid = shift_labels.reshape(-1) != -100
+    flat_log_probs = output.fused_linear_aux.log_probs.reshape(-1)[: valid.numel()]
+    expected = -(flat_log_probs * valid.to(flat_log_probs.dtype)).sum() / 12
+    torch.testing.assert_close(output.loss, expected)
+
+
+def test_prefix_tree_rejects_resolved_use_cache():
+    model = _build_model()
+    input_ids, cu, position_ids = _packed_batch()
+    plan = build_prefix_tree_plan(input_ids, cu, position_ids=position_ids)
+    model.config.use_cache = True
+    with pytest.raises(ValueError, match="KV cache"):
+        model(input_ids=input_ids, prefix_tree=plan)
+
+
 def test_prefix_tree_rejects_in_sequence_attention_mask():
     model = _build_model()
     input_ids, cu, position_ids = _packed_batch()

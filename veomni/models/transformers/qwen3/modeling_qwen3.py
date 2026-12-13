@@ -457,15 +457,25 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         prefix_shift_labels = None
         original_length = None
         if plan is not None:
-            if past_key_values is not None or use_cache:
+            resolved_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
+            if past_key_values is not None or resolved_use_cache:
                 raise ValueError("Prefix-tree training does not support KV cache / past_key_values.")
+            use_cache = False
             if attention_mask is not None:
                 if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
                     raise ValueError(
                         "Prefix-tree training accepts only an all-ones 2D padding mask; "
                         f"got {type(attention_mask).__name__}."
                     )
-                if not bool(attention_mask[..., : plan.total_length].all()):
+                mask_all_ones = kwargs.get("attention_mask_is_all_ones")
+                if mask_all_ones is None:
+                    if attention_mask.device.type != "cpu":
+                        raise ValueError(
+                            "Prefix-tree training requires attention_mask_is_all_ones metadata for "
+                            "device-resident masks; build the batch through the collator."
+                        )
+                    mask_all_ones = bool(attention_mask[..., : plan.total_length].all())
+                if not mask_all_ones:
                     raise ValueError(
                         "Prefix-tree training cannot merge tokens hidden by an in-sequence attention mask."
                     )
@@ -579,10 +589,10 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
                     if loss is None and log_probs is not None:
                         valid = shift_labels.reshape(-1) != IGNORE_INDEX
                         flat_log_probs = fused_linear_aux.log_probs.reshape(-1)[: valid.numel()]
-                        if valid.any():
-                            loss = -flat_log_probs[valid].sum() / valid.sum().clamp_min(1)
-                        else:
-                            loss = flat_log_probs.sum() * 0.0
+                        denominator = torch.as_tensor(
+                            num_items_in_batch, device=flat_log_probs.device, dtype=flat_log_probs.dtype
+                        ).clamp_min(1)
+                        loss = -(flat_log_probs * valid.to(flat_log_probs.dtype)).sum() / denominator
             else:
                 # Duplicate (node, label) rows must count once per original
                 # position. Expand for the ordinary CE path; the log-prob path
