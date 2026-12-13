@@ -108,8 +108,9 @@ still correct but saves less.
 
 Current limits:
 
-- Qwen3 dense full-attention models only; hybrid linear-attention / GDN models
-  keep their existing two-level shared-prefix fast path.
+- Qwen3 dense and Llama full-attention models share the same
+  `StandardDecoderPrefixTreeAdapter`; hybrid linear-attention / GDN models keep
+  their existing two-level shared-prefix fast path.
 - FlexAttention is the production backend. Eager/SDPA accept a dense ancestor
   mask for small tests only.
 - Ulysses / sequence parallelism, sliding-window layers, KV cache, generation,

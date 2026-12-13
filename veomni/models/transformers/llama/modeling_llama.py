@@ -43,11 +43,13 @@ from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
+from veomni.data.prefix_tree import PrefixTreePlan
 from veomni.models.loss_utils import ForCausalLMLoss, ForSequenceClassificationLoss
 
 # Additional imports for patches
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask
+from veomni.models.utils.prefix_tree import run_standard_prefix_tree_forward
 from veomni.ops import VeomniOp
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs
 
@@ -401,6 +403,7 @@ class LlamaModel(LlamaPreTrainedModel):
 
 @auto_docstring
 class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
+    supports_prefix_tree = True
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -429,13 +432,41 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        prefix_tree: PrefixTreePlan | dict | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
         r"""
         cache_position (`torch.LongTensor` of shape `(sequence_length)`, *optional*):
             Indices depicting the position of input tokens in the sequence. This is
             retained explicitly for callers that pass it positionally.
+        prefix_tree (`PrefixTreePlan | dict | None`, *optional*):
+            Optional generic token-prefix tree plan. When set, inputs are compacted to
+            unique tree nodes and the attention mask is derived from tree ancestry.
         """
+        prefix_result = run_standard_prefix_tree_forward(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            logits_to_keep=logits_to_keep,
+            prefix_tree=prefix_tree,
+            kwargs=kwargs,
+        )
+        if prefix_result is not None:
+            return CausalLMOutputWithLogProbs(
+                loss=prefix_result.loss,
+                logits=prefix_result.logits,
+                fused_linear_aux=prefix_result.fused_linear_aux,
+                past_key_values=prefix_result.outputs.past_key_values,
+                hidden_states=prefix_result.outputs.hidden_states,
+                attentions=prefix_result.outputs.attentions,
+            )
+
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,

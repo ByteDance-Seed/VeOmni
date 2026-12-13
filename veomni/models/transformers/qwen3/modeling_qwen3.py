@@ -44,12 +44,13 @@ from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from veomni.data.prefix_tree import IGNORE_INDEX, PrefixTreePlan, resolve_prefix_tree_plan
+from veomni.data.prefix_tree import PrefixTreePlan
 from veomni.models.loss_utils import ForCausalLMLoss, ForSequenceClassificationLoss
 
 # Additional imports for patches
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask, create_sliding_window_causal_mask
+from veomni.models.utils.prefix_tree import run_standard_prefix_tree_forward
 from veomni.ops import VeomniOp
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs
 
@@ -453,80 +454,29 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
             Optional generic token-prefix tree plan. When set, inputs are compacted to
             unique tree nodes and the attention mask is derived from tree ancestry.
         """
-        plan = resolve_prefix_tree_plan(prefix_tree)
-        prefix_shift_labels = None
-        original_length = None
-        if plan is not None:
-            resolved_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
-            if past_key_values is not None or resolved_use_cache:
-                raise ValueError("Prefix-tree training does not support KV cache / past_key_values.")
-            use_cache = False
-            if attention_mask is not None:
-                if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
-                    raise ValueError(
-                        "Prefix-tree training accepts only an all-ones 2D padding mask; "
-                        f"got {type(attention_mask).__name__}."
-                    )
-                mask_all_ones = kwargs.get("attention_mask_is_all_ones")
-                if mask_all_ones is None:
-                    if attention_mask.device.type != "cpu":
-                        raise ValueError(
-                            "Prefix-tree training requires attention_mask_is_all_ones metadata for "
-                            "device-resident masks; build the batch through the collator."
-                        )
-                    mask_all_ones = bool(attention_mask[..., : plan.total_length].all())
-                if not mask_all_ones:
-                    raise ValueError(
-                        "Prefix-tree training cannot merge tokens hidden by an in-sequence attention mask."
-                    )
-            # The plan excludes padding and supplies the tree mask.
-            attention_mask = None
-            if kwargs.get("teacher_topk_ids") is not None:
-                raise NotImplementedError("Prefix-tree training does not support top-k distillation yet.")
-            if kwargs.get("logits_bias") is not None:
-                raise NotImplementedError("Prefix-tree training does not support logits_bias yet.")
-            if self.model.has_sliding_layers:
-                raise NotImplementedError("Prefix-tree training does not support sliding-attention layers yet.")
-            if isinstance(logits_to_keep, int):
-                if logits_to_keep > 0:
-                    raise ValueError("Prefix-tree training does not support logits_to_keep.")
-            elif logits_to_keep is not None:
-                raise ValueError("Prefix-tree training does not support logits_to_keep.")
-
-            if inputs_embeds is not None:
-                raise NotImplementedError(
-                    "Prefix-tree training does not support caller-supplied inputs_embeds; pass input_ids instead."
-                )
-            if input_ids is None:
-                raise ValueError("Prefix-tree training requires input_ids.")
-            original_length = input_ids.shape[-1]
-            if input_ids.shape[-1] != plan.total_length:
-                input_ids = input_ids[..., : plan.total_length]
-            inputs_embeds = self.model.embed_tokens(input_ids)
-            plan = plan.to(inputs_embeds.device)
-            inputs_embeds = plan.compact(inputs_embeds, dim=1)
-            if position_ids is None:
-                if plan.position_ids.shape[0] != 1:
-                    raise ValueError(
-                        "Qwen3 prefix-tree training needs explicit position_ids when the plan carries "
-                        f"{plan.position_ids.shape[0]} position axes."
-                    )
-                position_ids = plan.position_ids
-            else:
-                position_ids = plan.compact(position_ids, dim=-1)
-            attention_mask = plan.attention_mask(
-                device=inputs_embeds.device,
-                backend=self.config.ops_config.attn_implementation,
+        prefix_result = run_standard_prefix_tree_forward(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            labels=labels,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            logits_to_keep=logits_to_keep,
+            prefix_tree=prefix_tree,
+            kwargs=kwargs,
+        )
+        if prefix_result is not None:
+            return CausalLMOutputWithLogProbs(
+                loss=prefix_result.loss,
+                logits=prefix_result.logits,
+                fused_linear_aux=prefix_result.fused_linear_aux,
+                past_key_values=prefix_result.outputs.past_key_values,
+                hidden_states=prefix_result.outputs.hidden_states,
+                attentions=prefix_result.outputs.attentions,
             )
-            for packed_key in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"):
-                kwargs.pop(packed_key, None)
-            if labels is not None:
-                prefix_shift_labels = kwargs.pop("shift_labels", None)
-                if labels.shape[-1] != plan.total_length:
-                    labels = labels[..., : plan.total_length]
-                    if prefix_shift_labels is not None:
-                        prefix_shift_labels = prefix_shift_labels[..., : plan.total_length]
-            input_ids = None
 
         outputs = self.model(
             input_ids=input_ids,
@@ -546,72 +496,15 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
         logits = None
         fused_linear_aux = None
         if labels is not None:
-            if plan is None:
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=logits,
-                    labels=labels,
-                    vocab_size=self.config.vocab_size,
-                    hidden_states=hidden_states,
-                    weights=self.lm_head.weight,
-                    **kwargs,
-                )
-            elif kwargs.get("return_log_probs", False):
-                shift_labels = prefix_shift_labels
-                if shift_labels is None:
-                    shift_labels = torch.nn.functional.pad(labels, (0, 1), value=IGNORE_INDEX)[..., 1:].contiguous()
-                lm_rows, lm_labels, lm_inverse = plan.lm_rows(shift_labels)
-                num_items_in_batch = kwargs.pop("num_items_in_batch", None)
-                if num_items_in_batch is None:
-                    num_items_in_batch = (shift_labels != IGNORE_INDEX).sum()
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=None,
-                    vocab_size=self.config.vocab_size,
-                    hidden_states=hidden_states.index_select(1, lm_rows),
-                    weights=self.lm_head.weight,
-                    shift_labels=lm_labels[None],
-                    num_items_in_batch=num_items_in_batch,
-                    **kwargs,
-                )
-                if fused_linear_aux is not None:
-                    log_probs = getattr(fused_linear_aux, "log_probs", None)
-                    if log_probs is not None:
-                        fused_linear_aux.log_probs = log_probs.reshape(-1).index_select(0, lm_inverse)[None]
-                        pad = original_length - fused_linear_aux.log_probs.shape[-1]
-                        if pad > 0:
-                            fused_linear_aux.log_probs = torch.nn.functional.pad(fused_linear_aux.log_probs, (0, pad))
-                    entropy = getattr(fused_linear_aux, "entropy", None)
-                    if entropy is not None:
-                        fused_linear_aux.entropy = entropy.reshape(-1).index_select(0, lm_inverse)[None]
-                        pad = original_length - fused_linear_aux.entropy.shape[-1]
-                        if pad > 0:
-                            fused_linear_aux.entropy = torch.nn.functional.pad(fused_linear_aux.entropy, (0, pad))
-                    if loss is None and log_probs is not None:
-                        valid = shift_labels.reshape(-1) != IGNORE_INDEX
-                        flat_log_probs = fused_linear_aux.log_probs.reshape(-1)[: valid.numel()]
-                        denominator = torch.as_tensor(
-                            num_items_in_batch, device=flat_log_probs.device, dtype=flat_log_probs.dtype
-                        ).clamp_min(1)
-                        loss = -(flat_log_probs * valid.to(flat_log_probs.dtype)).sum() / denominator
-            else:
-                # Duplicate (node, label) rows must count once per original
-                # position. Expand for the ordinary CE path; the log-prob path
-                # above deduplicates and scatters back explicitly.
-                loss, logits, fused_linear_aux = self.loss_function(
-                    logits=None,
-                    labels=labels,
-                    vocab_size=self.config.vocab_size,
-                    hidden_states=plan.expand(hidden_states),
-                    weights=self.lm_head.weight,
-                    shift_labels=prefix_shift_labels,
-                    **kwargs,
-                )
+            loss, logits, fused_linear_aux = self.loss_function(
+                logits=logits,
+                labels=labels,
+                vocab_size=self.config.vocab_size,
+                hidden_states=hidden_states,
+                weights=self.lm_head.weight,
+                **kwargs,
+            )
         else:
-            if plan is not None:
-                hidden_states = plan.expand(hidden_states)
-                pad = original_length - hidden_states.shape[1]
-                if pad > 0:
-                    hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad))
             logits = self.lm_head(hidden_states[:, slice_indices, :])
 
         return CausalLMOutputWithLogProbs(
