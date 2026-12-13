@@ -56,6 +56,7 @@ def _validate_ep_balance_dispatch(
 ) -> EPBalancePlan:
     """Validate shared balanced-EP metadata before any replica transfer."""
     runtime_balancer = isinstance(load_balancer, _Qwen3_5MoEEPLoadBalancer)
+    planner_owned_routes = type(load_balancer) is _Qwen3_5MoEEPLoadBalancer
     input_error = None
     try:
         _validate_merged_expert_weights(gate_up_proj, down_proj)
@@ -98,7 +99,7 @@ def _validate_ep_balance_dispatch(
     physical_num_experts = plan.ep_size * physical_slots_per_rank if plan.replicas else num_experts
     physical_ids = plan.selected_physical_experts.reshape(-1)
     npu_memory = physical_ids.device.type == "npu" and getattr(load_balancer, "optimize_memory", False)
-    if plan._host_routing is not None:
+    if planner_owned_routes and plan._host_routing is not None:
         physical_ids = plan._host_routing[0].reshape(-1)
     elif physical_ids.is_cuda or npu_memory:
         # Validate the same routing metadata on the host after a single transfer.
@@ -153,9 +154,15 @@ def _validate_ep_balance_dispatch(
     # gate/up send has already been issued.
     _validate_executor_plan(gate_up_proj, plan, ep_group)
     _validate_executor_plan(down_proj, plan, ep_group)
-    if plan.selected_physical_experts.is_cuda and plan._host_routing is not None:
-        # The CUDA executor needs only device routing after validation.
-        return replace(plan, _host_routing=None)
+    if plan._host_routing is not None:
+        if not planner_owned_routes and plan.selected_physical_experts.device.type == "npu":
+            # Refresh custom metadata from actual routes while preserving NPU alias batching.
+            return replace(
+                plan,
+                _host_routing=(physical_ids.reshape_as(selected_experts).cpu(), selected_experts.cpu()),
+            )
+        if plan.selected_physical_experts.is_cuda or not planner_owned_routes:
+            return replace(plan, _host_routing=None)
     return plan
 
 

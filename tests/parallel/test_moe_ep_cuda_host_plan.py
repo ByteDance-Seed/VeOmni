@@ -1,5 +1,9 @@
 """The CUDA planner must match the count-driven CPU reference exactly."""
 
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -13,7 +17,7 @@ _ACCELERATOR_2_RANKS = LaunchSpec(nproc=2, device="accelerator")
 
 
 def _worker(rank, rendezvous):
-    from veomni.distributed.moe.ep_load_balance import build_ep_balance_plan
+    from veomni.distributed.moe.ep_load_balance import build_ep_balance_plan, dispatch
     from veomni.distributed.moe.ep_load_balance.replicas import _build_ep_balance_plan_from_counts
     from veomni.ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
 
@@ -45,6 +49,23 @@ def _worker(rank, rendezvous):
             )
             for field in ("replicas", "input_splits", "output_splits", "rank_loads_before", "rank_loads_after"):
                 assert getattr(actual, field) == getattr(expected, field), field
+        gate = torch.empty(8, 8, 3, device=device)
+        down = torch.empty(8, 3, 4, device=device)
+        custom = replace(
+            actual, _host_routing=(torch.full_like(expected.selected_physical_experts, 99), selected.cpu())
+        )
+        balancer = SimpleNamespace(ep_group=dist.group.WORLD, build_plan=lambda ids: custom)
+        with patch.object(dispatch, "get_parallel_state", return_value=SimpleNamespace(ep_group=dist.group.WORLD)):
+            validated = dispatch._validate_ep_balance_dispatch(16, selected, gate, down, balancer)
+            assert validated._host_routing is None
+            torch.testing.assert_close(validated.selected_physical_experts, actual.selected_physical_experts)
+            custom = replace(
+                actual,
+                selected_physical_experts=torch.full_like(selected, 99),
+                _host_routing=(expected.selected_physical_experts, selected.cpu()),
+            )
+            with pytest.raises(ValueError, match="physical expert IDs"):
+                dispatch._validate_ep_balance_dispatch(16, selected, gate, down, balancer)
     finally:
         dist.destroy_process_group()
 

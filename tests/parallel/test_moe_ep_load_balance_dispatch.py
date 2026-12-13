@@ -1,6 +1,8 @@
 """Real Gloo dispatch, replica exchange and validation behind both fused rows."""
 
+from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -12,7 +14,11 @@ from torch.nn import functional as F
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe.ep_load_balance import cat_local_and_replica_weights
 from veomni.distributed.moe.ep_load_balance.buffer import ReplicaBufferPool
-from veomni.distributed.moe.ep_load_balance.replicas import _Qwen3_5MoEEPLoadBalancer
+from veomni.distributed.moe.ep_load_balance.dispatch import _validate_ep_balance_dispatch
+from veomni.distributed.moe.ep_load_balance.replicas import (
+    _build_ep_balance_plan_from_counts,
+    _Qwen3_5MoEEPLoadBalancer,
+)
 from veomni.distributed.moe.moe_utils import _OrderedAliasGather, alias_permute, compact_permute, permute
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.ops.kernels.moe_experts.standard import npu, triton
@@ -20,6 +26,45 @@ from veomni.ops.kernels.moe_experts.standard import npu, triton
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
+
+
+@pytest.mark.parametrize("subclassed", [False, True])
+def test_custom_balancer_validates_actual_routes_and_discards_host_copy(monkeypatch, subclassed):
+    from veomni.distributed.moe.ep_load_balance import dispatch
+
+    group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(dispatch, "get_parallel_state", lambda: SimpleNamespace(ep_group=group))
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    selected = torch.tensor([[0, 1], [0, 2]])
+    counts = torch.bincount(selected.flatten(), minlength=4).repeat(2, 1)
+    original = _build_ep_balance_plan_from_counts(selected, counts, 4, 0, 1)
+    gate, down = torch.empty(2, 4, 3), torch.empty(2, 3, 2)
+    assert original.replicas
+
+    class CustomBalancer(_Qwen3_5MoEEPLoadBalancer):
+        def build_plan(self, selected_experts, *, _input_error=None):
+            return plan
+
+    balancer = (
+        CustomBalancer(group, 4, 1, 0)
+        if subclassed
+        else SimpleNamespace(ep_group=group, build_plan=lambda selected_experts: plan)
+    )
+    plan = replace(original, _host_routing=(torch.full_like(selected, 99), selected))
+    validated = _validate_ep_balance_dispatch(4, selected, gate, down, balancer)
+    assert validated.selected_physical_experts is original.selected_physical_experts
+    assert validated._host_routing is None
+    assert plan._host_routing is not None
+
+    for wrong_ids in (torch.full_like(selected, 99), torch.zeros_like(selected)):
+        plan = replace(
+            original,
+            selected_physical_experts=wrong_ids,
+            _host_routing=(original.selected_physical_experts, selected),
+        )
+        with pytest.raises(ValueError, match="physical expert IDs|splits"):
+            _validate_ep_balance_dispatch(4, selected, gate, down, balancer)
 
 
 @pytest.mark.parametrize("layout", ["compact", "alias", "host_alias"])
@@ -73,13 +118,18 @@ def _cpu_experts(tokens, gate, down, plan, group, gate_transfer, down_transfer, 
     return result
 
 
-def _worker(rank, rendezvous, backend_name, memory):
+def _worker(rank, rendezvous, backend_name, memory, subclassed):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         state = _init_parallel_state(dp_size=2, dp_shard_size=2, device_type="cpu", extra_parallel_sizes=(2,))
         backend = {"npu": npu, "triton": triton}[backend_name]
+
+        class InheritedBalancer(_Qwen3_5MoEEPLoadBalancer):
+            pass
+
+        controller_type = InheritedBalancer if subclassed else _Qwen3_5MoEEPLoadBalancer
         with use_parallel_state(state), patch.object(backend, "_balanced_experts", _cpu_experts):
-            controller = _Qwen3_5MoEEPLoadBalancer(
+            controller = controller_type(
                 ep_group=state.ep_group,
                 num_experts=4,
                 max_replicas_per_rank=1,
@@ -148,11 +198,12 @@ def _worker(rank, rendezvous, backend_name, memory):
 
 @pytest.mark.parametrize("backend", ["npu", "triton"])
 @pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("subclassed", [False, True])
 @pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_fused_row_dispatches_replicas_and_recovers_from_rank_local_validation(tmp_path, backend, memory):
+def test_fused_row_dispatches_replicas_and_recovers_from_rank_local_validation(tmp_path, backend, memory, subclassed):
     mp.spawn(
         _worker,
-        args=((tmp_path / "balanced-dispatch").as_uri(), backend, memory),
+        args=((tmp_path / "balanced-dispatch").as_uri(), backend, memory, subclassed),
         nprocs=_CPU_2_RANKS.nproc,
         join=True,
     )
