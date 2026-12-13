@@ -5,9 +5,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe.ep_load_balance.replicas import _build_ep_balance_plan_from_counts
 from veomni.distributed.moe.ep_load_balance.weighted_combine import _WeightedCombine, weighted_combine
-from veomni.distributed.moe.moe_utils import alias_permute
+from veomni.distributed.moe.moe_utils import alias_permute, compact_unpermute
 from veomni.ops.kernels.moe_experts.shared.unpermute import eager
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
@@ -40,7 +41,7 @@ from veomni.utils.device import (
         ),
     ],
 )
-def test_native_weighted_combine_matches_eager(tokens, hidden, topk):
+def test_native_weighted_combine_matches_standard(tokens, hidden, topk):
     device = get_device_type()
     if device == "npu":
         from veomni.ops.kernels.moe_experts.standard.npu import _is_triton_ascend_available
@@ -60,13 +61,20 @@ def test_native_weighted_combine_matches_eager(tokens, hidden, topk):
     values = torch.randn(tokens * topk, hidden, dtype=torch.bfloat16, device=device).requires_grad_()
     weights = torch.rand(tokens, topk, dtype=torch.bfloat16, device=device).requires_grad_()
     gradient = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
+    # Cancellation distinguishes the backend's hidden-reduction tree from a
+    # differently grouped, though deterministic, sum of the same BF16 products.
+    with torch.no_grad():
+        values[0].zero_()
+        values[0, :3] = torch.tensor([2.0**15, 2.0**-12, -(2.0**15)], device=device)
+        token = logical_order[logical_to_physical.argmin()] // topk
+        gradient[token] = 1
     reference_values = values.detach().clone().requires_grad_()
     reference_weights = weights.detach().clone().requires_grad_()
-    expected = eager(
+    expected = compact_unpermute(
         reference_values.index_select(0, logical_to_physical),
-        reference_weights.flatten().index_select(0, logical_order),
-        logical_order // topk,
-        num_tokens=tokens,
+        reference_weights,
+        (tokens, hidden),
+        logical_order,
     )
     expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
     with patch.object(_WeightedCombine, "apply", wraps=_WeightedCombine.apply) as fused:
@@ -76,3 +84,70 @@ def test_native_weighted_combine_matches_eager(tokens, hidden, topk):
     get_torch_device().synchronize()
     for result, reference in zip((actual, *actual_gradients), (expected, *expected_gradients), strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1))
+@pytest.mark.skipif(not is_nvidia_cuda_device(get_device_type()), reason="Requires NVIDIA CUDA")
+@pytest.mark.parametrize(
+    "dtype,hidden,strided",
+    [
+        pytest.param(torch.float16, 128, False, id="fp16"),
+        pytest.param(torch.bfloat16, 33, False, id="bf16-unaligned"),
+        pytest.param(torch.bfloat16, 64, True, id="bf16-strided"),
+        pytest.param(torch.float16, 2048, False, id="fp16-full-width"),
+        pytest.param(torch.bfloat16, 2048, True, id="bf16-strided-full-width"),
+    ],
+)
+def test_cuda_alias_fallback_matches_standard_output_and_gradients(dtype, hidden, strided):
+    from veomni.ops.kernels.moe_experts.shared.unpermute_triton import WeightedUnpermute
+
+    torch.manual_seed(851)
+    tokens, topk, experts = 257, 8, 16
+    selections = []
+    for _ in range(2):
+        scores = torch.rand(tokens, experts)
+        scores[:, 0] = 2
+        selections.append(scores.topk(topk, dim=1).indices)
+    counts = torch.stack([torch.bincount(ids.flatten(), minlength=experts) for ids in selections])
+    plan = _build_ep_balance_plan_from_counts(selections[0], counts, experts, 0, 1)
+    assert plan.replicas
+    _, maps = alias_permute(torch.zeros(tokens, 1), plan.selected_physical_experts, selections[0])
+    assert not torch.equal(maps[1], torch.arange(tokens * topk))
+    device = get_device_type()
+    logical_order, logical_to_physical = (mapping.to(device) for mapping in maps)
+    values = torch.randn(tokens * topk, hidden * (2 if strided else 1), dtype=dtype, device=device)
+    values = (values[:, ::2] if strided else values).detach().requires_grad_()
+    weights = torch.rand(tokens, topk, dtype=dtype, device=device).requires_grad_()
+    reference_values = values.detach().clone().requires_grad_()
+    reference_weights = weights.detach().clone().requires_grad_()
+    gradient = torch.randn(tokens, hidden, dtype=dtype, device=device)
+    expected = compact_unpermute(
+        reference_values.index_select(0, logical_to_physical),
+        reference_weights,
+        (tokens, hidden),
+        logical_order,
+    )
+    expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
+    with (
+        patch.object(_WeightedCombine, "apply", side_effect=AssertionError("Expected the alias fallback")),
+        patch.object(WeightedUnpermute, "apply", wraps=WeightedUnpermute.apply) as fused_fallback,
+    ):
+        actual = weighted_combine(values, weights, (tokens, hidden), logical_order, logical_to_physical)
+        fused_fallback.assert_called_once()
+        actual_gradients = torch.autograd.grad(actual, (values, weights), gradient)
+    get_torch_device().synchronize()
+    for result, reference in zip((actual, *actual_gradients), (expected, *expected_gradients), strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    # Retain an independent autograd oracle for the fallback edge layouts.
+    # Standard CUDA EP owns the reduction tree for the full-width comparison.
+    if hidden < 2048:
+        expected = eager(
+            reference_values.index_select(0, logical_to_physical),
+            reference_weights.flatten().index_select(0, logical_order),
+            logical_order // topk,
+            num_tokens=tokens,
+        )
+        expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
+        for result, reference in zip((actual, *actual_gradients), (expected, *expected_gradients), strict=True):
+            torch.testing.assert_close(result, reference, rtol=1e-3, atol=1e-4)

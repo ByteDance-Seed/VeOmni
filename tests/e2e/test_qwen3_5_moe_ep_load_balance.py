@@ -45,6 +45,10 @@ import os
 import sys
 from collections import defaultdict
 
+cache_root = os.environ.get("VEOMNI_EP_BALANCE_TRITON_CACHE")
+if cache_root is not None:
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_root, os.environ["LOCAL_RANK"])
+
 import torch
 
 sys.path.insert(0, os.environ["VEOMNI_REPO_ROOT"])
@@ -426,6 +430,9 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
     base_env = os.environ.copy()
     base_env["CUDA_LAUNCH_BLOCKING"] = "1"
     base_env["VEOMNI_REPO_ROOT"] = str(Path.cwd())
+    if IS_CUDA_AVAILABLE:
+        # Keep each rank's paired kernel choices stable across OFF and ON.
+        base_env["VEOMNI_EP_BALANCE_TRITON_CACHE"] = str(tmp_path / "triton")
     try:
         for run_label, command in (("baseline", baseline_command), ("candidate", candidate_command)):
             run_env = dict(base_env)

@@ -30,6 +30,13 @@ class _WeightedCombine(torch.autograd.Function):
         from ....ops.kernels.moe_experts.shared.ep_combine import weighted_combine_backward
 
         value, weights, inverse = ctx.saved_tensors
+        if is_nvidia_cuda_device(value.device):
+            from ....ops.kernels.moe_experts.shared.unpermute_triton import combine_backward
+
+            dx, dw = combine_backward(
+                value, weights, inverse, gradient, *ctx.needs_input_grad[:2], alias_topk=weights.shape[1]
+            )
+            return dx, dw, None, None
         dx = torch.empty_like(value) if ctx.needs_input_grad[0] else None
         product = torch.empty_like(value) if ctx.needs_input_grad[1] else None
         with get_torch_device().device(value.device):
