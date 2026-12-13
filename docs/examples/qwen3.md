@@ -80,3 +80,7 @@ bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
     --model.accelerator.init_device meta \
     --train.global_batch_size 16
 ```
+
+> **Note.** Both commands set `fsdp_mode: fsdp2` with `init_device: meta`, which need more than
+> one rank. A single-process run (`NPROC_PER_NODE=1`) uses the settings in
+> [Single-rank runs](../usage/arguments.md#single-rank-runs).

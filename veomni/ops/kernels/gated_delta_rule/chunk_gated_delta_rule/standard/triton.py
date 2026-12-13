@@ -39,15 +39,16 @@ class _Meta:
 
 def _l2norm_fwd(x: Tensor, dim: int = -1, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
     """Return the FLA-style L2-normalized tensor and reciprocal norm."""
-    original_dtype = x.dtype
-    inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
-    return (x * inv_norm).to(original_dtype), inv_norm
+    x_fp32 = x.float()
+    inv_norm = torch.rsqrt(x_fp32.square().sum(dim=dim, keepdim=True) + eps)
+    return (x_fp32 * inv_norm).to(x.dtype), inv_norm
 
 
 def _l2norm_bwd(y: Tensor, inv_norm: Tensor, grad_y: Tensor, dim: int = -1) -> Tensor:
     """Apply the L2-normalization Jacobian to ``grad_y``."""
-    projection = (grad_y * y).sum(dim=dim, keepdim=True)
-    return ((grad_y - y * projection) * inv_norm).to(y)
+    y_fp32, grad_fp32 = y.float(), grad_y.float()
+    projection = (grad_fp32 * y_fp32).sum(dim=dim, keepdim=True)
+    return ((grad_fp32 - y_fp32 * projection) * inv_norm).to(y.dtype)
 
 
 def _chunk_fwd(

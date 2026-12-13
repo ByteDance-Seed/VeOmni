@@ -25,6 +25,7 @@ from veomni.ops.platform import (
     GpuKernelRequirement,
     NvidiaGpuPlatform,
     RocmGpuPlatform,
+    XpuKernelRequirement,
 )
 
 
@@ -147,3 +148,19 @@ def test_gpu_requirement_requires_platforms():
     """An empty GPU requirement cannot match any platform and is rejected."""
     with pytest.raises(ValueError, match="at least one platform"):
         GpuKernelRequirement(platforms=())
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_xpu_requirement_follows_xpu_availability(monkeypatch, available):
+    """XpuKernelRequirement targets ``xpu``; ``matches()`` mirrors ``IS_XPU_AVAILABLE`` and ``check()`` raises without it."""
+    monkeypatch.setattr("veomni.ops.platform.requirement.IS_XPU_AVAILABLE", available)
+
+    requirement = XpuKernelRequirement()
+
+    assert requirement.device == "xpu"
+    assert requirement.matches() is available
+    if available:
+        requirement.check()
+    else:
+        with pytest.raises(RuntimeError, match="torch.xpu device is unavailable"):
+            requirement.check()

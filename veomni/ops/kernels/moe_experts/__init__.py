@@ -155,6 +155,7 @@ register_op(
         platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=90), NvidiaGpuPlatform(min_cc=100, max_cc=100)),
     ),
     requires=("deep_gemm", "triton"),
+    all_gather=standard_deepgemm.all_gather_spec,
 )
 
 register_op(
