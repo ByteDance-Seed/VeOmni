@@ -18,7 +18,7 @@
 norm -- normalizes in fp32 and casts the product once. The shared ``unweighted``
 row instead rounds ``rstd`` to the activation dtype before multiplying, which is
 the DeepSeek-V4 contract and costs about one bf16 ulp per element, so the two
-orderings cannot live in one row. See ISSUE-037.
+orderings cannot live in one row, so this variant exists separately.
 """
 
 from __future__ import annotations
