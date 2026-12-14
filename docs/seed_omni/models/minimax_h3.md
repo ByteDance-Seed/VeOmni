@@ -15,69 +15,92 @@ encoders/decoders:
 | `minimax_h3_image_vae` | `MiniMaxH3ImageVAE` (Flux2-compatible Image variant) | Encodes target and reference images and decodes generated image latents. Frozen, cacheable |
 | `minimax_h3_dit` | Unified `MiniMaxH3DiT` (`audio_enabled=True` for AV, `False` + `num_pdd_heads=6` for Image) | Computes Flow Matching / CFG-calibrated training losses (`mse_video`, `mse_audio`, or `mse_image`) and runs the denoising FSM (`denoise_step`) |
 
-Config dir: `configs/seed_omni/MiniMaxH3/` (`fl2va/` for AV and `image/` for Image).
+## Recipe Directory Layout
 
-| File | Role |
-|------|------|
-| `fl2va/train/online.yaml` | FL2VA online SFT (encoders + DiT in one step) |
-| `fl2va/train/offline_embedding.yaml` | FL2VA Stage 1: pre-encode text + video/keyframe/audio latents |
-| `fl2va/train/offline_training.yaml` | FL2VA Stage 2: train `minimax_h3_dit` from cached latents |
-| `fl2va/train/ref2va_offline_embedding.yaml` | Ref2VA Stage 1: pre-encode text + paired unconditional prompt embeddings + ref/target latents |
-| `fl2va/train/ref2va_cfg_offline.yaml` | Ref2VA Stage 2: CFG-calibrated Flow Matching + LoRA training on cached latents |
-| `image/train/online.yaml` | Image T2I online SFT |
-| `image/train/offline_embedding.yaml` | Image T2I Stage 1: pre-encode text + image latents |
-| `image/train/offline_training.yaml` | Image T2I Stage 2: train `minimax_h3_dit` from cached latents |
-| `image/train/i2i_online.yaml` | Image I2I online SFT (with reference image conditioning) |
-| `image/train/i2i_offline_embedding.yaml` | Image I2I Stage 1: pre-encode text + target/reference image latents |
-| `image/train/i2i_offline_training.yaml` | Image I2I Stage 2: packed multi-sample training on cached latents |
-| `{fl2va,image}/train/modules_*.yaml` | Per-module training settings (task mode, freeze flags, CFG schedule, DiT config) |
-| `{fl2va,image}/train/graph_*.yaml` | Training DAGs for online, offline embedding, and offline training |
-| `fl2va/infer/{t2va,fl2va,ref2va}.yaml` | Single-process inference launchers for T2VA, FL2VA, and Ref2VA |
-| `image/infer/{t2i,i2i}.yaml` | Single-process inference launchers for T2I and I2I (6-step PDD) |
+Configs under `configs/seed_omni/MiniMaxH3/` are organized by modality (`av/`,
+`image/`), task (`fl2va/`, `ref2va/`, `t2va/`, `t2i/`, `i2i/`), and recipe
+subfolder (each containing `base.yaml` and `modules.yaml`, sharing DAGs in
+`graphs/`):
 
-## Task Parity with `train_omni.py` / `infer_omni.py`
+```text
+configs/seed_omni/MiniMaxH3/
+├── av/
+│   ├── graphs/                          # Shared AV training & inference DAGs
+│   ├── fl2va/
+│   │   ├── offline_embedding/           # Stage 1 latent/embedding cache
+│   │   ├── offline_training/            # Stage 2 cached DiT SFT
+│   │   ├── online/                      # Single-stage online SFT
+│   │   └── infer/                       # FL2VA inference
+│   ├── ref2va/
+│   │   ├── offline_embedding/           # Stage 1 cache (+ paired unconditional embeddings)
+│   │   ├── cfg_lora_offline/            # Stage 2 CFG-calibrated FM + LoRA SFT
+│   │   └── infer/                       # Ref2VA inference
+│   └── t2va/
+│       └── infer/                       # T2VA inference
+└── image/
+    ├── graphs/                          # Shared Image training & inference DAGs
+    ├── t2i/
+    │   ├── offline_embedding/
+    │   ├── offline_training/
+    │   ├── online/
+    │   └── infer/
+    └── i2i/
+        ├── offline_embedding/
+        ├── offline_training/
+        ├── online/
+        └── infer/
+```
 
 All MiniMax-H3 training and inference workflows run through `tasks/omni/train_omni.py`
-and `tasks/omni/infer_omni.py` by choosing the corresponding YAML:
+and `tasks/omni/infer_omni.py` by choosing the corresponding recipe YAML:
 
-| Task | Entrypoint | YAML |
-|------|------------|------|
-| FL2VA Stage 1 (cache) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/train/offline_embedding.yaml` |
-| FL2VA Stage 2 (offline SFT) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/train/offline_training.yaml` |
-| FL2VA Online SFT | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/train/online.yaml` |
-| Ref2VA Stage 1 (cache + uncond) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/train/ref2va_offline_embedding.yaml` |
-| Ref2VA CFG-FM + LoRA SFT | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/train/ref2va_cfg_offline.yaml` |
-| Image T2I Stage 1 / Stage 2 / Online | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/image/train/{offline_embedding,offline_training,online}.yaml` |
-| Image I2I Stage 1 / Stage 2 / Online | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/image/train/{i2i_offline_embedding,i2i_offline_training,i2i_online}.yaml` |
-| AV Inference (T2VA / FL2VA / Ref2VA) | `tasks/omni/infer_omni.py` | `configs/seed_omni/MiniMaxH3/fl2va/infer/{t2va,fl2va,ref2va}.yaml` |
-| Image Inference (T2I / I2I) | `tasks/omni/infer_omni.py` | `configs/seed_omni/MiniMaxH3/image/infer/{t2i,i2i}.yaml` |
+| Task | Entrypoint | Recipe YAML |
+|------|------------|-------------|
+| FL2VA Stage 1 (cache) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/av/fl2va/offline_embedding/base.yaml` |
+| FL2VA Stage 2 (offline SFT) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/av/fl2va/offline_training/base.yaml` |
+| FL2VA Online SFT | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/av/fl2va/online/base.yaml` |
+| Ref2VA Stage 1 (cache + uncond) | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/av/ref2va/offline_embedding/base.yaml` |
+| Ref2VA CFG-FM + LoRA SFT | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/av/ref2va/cfg_lora_offline/base.yaml` |
+| Image T2I Stage 1 / Stage 2 / Online | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/image/t2i/{offline_embedding,offline_training,online}/base.yaml` |
+| Image I2I Stage 1 / Stage 2 / Online | `tasks/omni/train_omni.py` | `configs/seed_omni/MiniMaxH3/image/i2i/{offline_embedding,offline_training,online}/base.yaml` |
+| AV Inference (T2VA / FL2VA / Ref2VA) | `tasks/omni/infer_omni.py` | `configs/seed_omni/MiniMaxH3/av/{t2va,fl2va,ref2va}/infer/base.yaml` |
+| Image Inference (T2I / I2I) | `tasks/omni/infer_omni.py` | `configs/seed_omni/MiniMaxH3/image/{t2i,i2i}/infer/base.yaml` |
 
 ---
 
 ## 1. Checkpoint & HF Layout
 
 Point `model.model_path` directly at a Hugging Face release directory
-(`MiniMax-H3-FL2VA`, `MiniMax-H3-T2VA`, `MiniMax-H3-Ref2VA`, or
-`MiniMax-H3-Image`) — no offline conversion copy is required. The registered
-layouts (`minimax_h3` and `minimax_h3_image`) auto-detect AV vs Image releases,
-route `text_encoder/`, `vae/`, `audio_vae/`, and `transformer/` weights into the
-corresponding OmniModules, verify parameter names and shapes, and export
-standard HF shards back out with full PDD head / tensor-map fidelity.
+(`pretrained_models/MiniMax-H3-FL2VA`, `pretrained_models/MiniMax-H3-T2VA`,
+`pretrained_models/MiniMax-H3-Ref2VA`, or `pretrained_models/MiniMax-H3-Image`)
+— no offline conversion copy is required. The registered layouts (`minimax_h3`
+and `minimax_h3_image`) auto-detect AV vs Image releases, route `text_encoder/`,
+`vae/`, `audio_vae/`, and `transformer/` weights into the corresponding
+OmniModules, verify parameter names and shapes, and export standard HF shards
+back out with full PDD head (`pdd_fused_heads.safetensors`) fidelity.
 
 ```bash
 # Optional: materialize a standalone SeedOmni split checkpoint
 python scripts/seed_omni/convert_model.py \
-  --model_path /path/to/MiniMax-H3-FL2VA \
-  --output_dir /path/to/MiniMax-H3-FL2VA-omni
+  --model_path pretrained_models/MiniMax-H3-FL2VA \
+  --output_dir pretrained_models/MiniMax-H3-FL2VA-omni
 ```
 
 ---
 
 ## 2. Data Preparation & Format
 
-Use `scripts/seed_omni/prepare_minimax_h3_data.py` to convert WebDataset `.tar`
-shards (such as `ngqtrung/full-modality-video-caption`) into a standardized
-directory containing `videos/`, `metadata.jsonl`, and `metadata.csv`.
+For a public audio-video SFT / demo dataset, use
+`scripts/multimodal/convert_data/full_modality_video_caption.py` to download
+and extract WebDataset `.tar` shards from
+`ngqtrung/full-modality-video-caption` into `dataset/full_modality_video_caption/`
+(producing `videos/`, `metadata.jsonl`, and `metadata.csv`):
+
+```bash
+python3 scripts/multimodal/convert_data/full_modality_video_caption.py \
+  --output-dir dataset/full_modality_video_caption \
+  --shards train-0000.tar train-0001.tar
+```
 
 - **AV preprocessor (`data.source_name: minimax_h3_av`)**: reads JSONL/CSV rows
   with `prompt` (or `text`), `video`, optional `input_audio` (can point to the
@@ -98,29 +121,29 @@ keeps only the trainable `minimax_h3_dit` in GPU memory:
 ```bash
 # Stage 1: pre-encode latents and prompt embeddings
 torchrun --nproc_per_node=8 tasks/omni/train_omni.py \
-  configs/seed_omni/MiniMaxH3/fl2va/train/offline_embedding.yaml \
-  --model.model_path /path/to/MiniMax-H3-FL2VA \
-  --data.train_path /path/to/dataset/metadata.jsonl \
-  --data.mm_configs.data_dir /path/to/dataset \
-  --train.offline_cache_dir ./outputs/minimax_h3_cache
+  configs/seed_omni/MiniMaxH3/av/fl2va/offline_embedding/base.yaml \
+  --model.model_path pretrained_models/MiniMax-H3-FL2VA \
+  --data.train_path dataset/full_modality_video_caption/metadata.jsonl \
+  --data.mm_configs.data_dir dataset/full_modality_video_caption \
+  --train.offline_cache_dir outputs/minimax_h3_fl2va_cache
 
 # Stage 2: FSDP2 + BF16 + non-reentrant GC training on the cache
 torchrun --nproc_per_node=8 tasks/omni/train_omni.py \
-  configs/seed_omni/MiniMaxH3/fl2va/train/offline_training.yaml \
-  --model.model_path /path/to/MiniMax-H3-FL2VA \
-  --data.train_path ./outputs/minimax_h3_cache \
-  --train.checkpoint.output_dir ./outputs/minimax_h3_fl2va_sft
+  configs/seed_omni/MiniMaxH3/av/fl2va/offline_training/base.yaml \
+  --model.model_path pretrained_models/MiniMax-H3-FL2VA \
+  --data.train_path outputs/minimax_h3_fl2va_cache \
+  --train.checkpoint.output_dir outputs/minimax_h3_fl2va_sft_offline
 ```
 
 ### Online training
 
 ```bash
 torchrun --nproc_per_node=8 tasks/omni/train_omni.py \
-  configs/seed_omni/MiniMaxH3/fl2va/train/online.yaml \
-  --model.model_path /path/to/MiniMax-H3-FL2VA \
-  --data.train_path /path/to/dataset/metadata.jsonl \
-  --data.mm_configs.data_dir /path/to/dataset \
-  --train.checkpoint.output_dir ./outputs/minimax_h3_fl2va_online
+  configs/seed_omni/MiniMaxH3/av/fl2va/online/base.yaml \
+  --model.model_path pretrained_models/MiniMax-H3-FL2VA \
+  --data.train_path dataset/full_modality_video_caption/metadata.jsonl \
+  --data.mm_configs.data_dir dataset/full_modality_video_caption \
+  --train.checkpoint.output_dir outputs/minimax_h3_fl2va_sft_online
 ```
 
 ### Per-rank RNG state & bit-for-bit DCP resume
@@ -140,13 +163,13 @@ resume. See [Module Extra State](../mixins/module_rng_state.md).
 ```bash
 # FL2VA (audio-video generation with keyframes)
 python tasks/omni/infer_omni.py \
-  configs/seed_omni/MiniMaxH3/fl2va/infer/fl2va.yaml \
-  --model.model_path /path/to/MiniMax-H3-FL2VA \
-  --infer.output_dir ./outputs/infer_fl2va
+  configs/seed_omni/MiniMaxH3/av/fl2va/infer/base.yaml \
+  --model.model_path pretrained_models/MiniMax-H3-FL2VA \
+  --infer.output_dir outputs/minimax_h3_fl2va_infer
 
 # T2I / I2I (6-step PDD)
 python tasks/omni/infer_omni.py \
-  configs/seed_omni/MiniMaxH3/image/infer/t2i.yaml \
-  --model.model_path /path/to/MiniMax-H3-Image \
-  --infer.output_dir ./outputs/infer_t2i
+  configs/seed_omni/MiniMaxH3/image/t2i/infer/base.yaml \
+  --model.model_path pretrained_models/MiniMax-H3-Image \
+  --infer.output_dir outputs/minimax_h3_image_t2i_infer
 ```
