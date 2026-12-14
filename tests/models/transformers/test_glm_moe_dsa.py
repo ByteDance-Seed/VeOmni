@@ -230,8 +230,13 @@ def test_glm_moe_dsa_sdpa_static_cache_prefill_and_decode(sdpa_mask_models, inde
 
     chunk_ids = torch.tensor([[7, 8]])
     eager_chunk = eager(input_ids=chunk_ids, past_key_values=eager_cache, use_cache=True).logits
+    # Pass a pre-built None mask mapping (as generate() can) to exercise the non-empty StaticCache fallback.
     sdpa_chunk, chunk_indices = _logits_and_first_layer_topk(
-        sdpa, chunk_ids, past_key_values=sdpa_cache, use_cache=True
+        sdpa,
+        chunk_ids,
+        attention_mask={"indexed_attention": None},
+        past_key_values=sdpa_cache,
+        use_cache=True,
     )
     torch.testing.assert_close(sdpa_chunk, eager_chunk, rtol=EAGER_RTOL, atol=EAGER_ATOL)
     expected_chunk_counts = torch.tensor([[3, 4]]).clamp(max=index_topk)

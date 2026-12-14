@@ -386,6 +386,9 @@ class GlmMoeDsaAttention(nn.Module):
         q_pe, k_pe = self.veomni_rope(q_pe, k_pe, cos, sin)
 
         past_seen_tokens = past_key_values.get_seq_length(self.layer_idx) if past_key_values is not None else 0
+        if isinstance(past_seen_tokens, torch.Tensor):
+            # StaticCache returns its live cumulative_length counter, which update() mutates in place.
+            past_seen_tokens = past_seen_tokens.to(device=hidden_states.device, copy=True)
         eager_attention = self.veomni_dsa_attention.impl == "eager"
         if eager_attention:
             if should_apply_ulysses(skip_ulysses=False):
@@ -413,15 +416,15 @@ class GlmMoeDsaAttention(nn.Module):
             if past_key_values is not None:
                 k_pe_states, kv_states = past_key_values.update(k_pe_states, kv_states, self.layer_idx)
 
-        if attention_mask is None and (eager_attention or past_key_values is not None):
+        if attention_mask is None:
             kv_length = key_states.shape[2] if eager_attention else k_pe_states.shape[2]
-            if isinstance(past_seen_tokens, torch.Tensor):
-                past_seen_tokens = past_seen_tokens.to(hidden_states.device)
-            q_positions = torch.arange(seq_length, device=hidden_states.device)[:, None] + past_seen_tokens
-            key_positions = torch.arange(kv_length, device=hidden_states.device)[None, :]
-            attention_mask = (key_positions <= q_positions)[None, None, :, :]
-            if past_key_values is None:
-                attention_mask = mark_standard_causal_mask(attention_mask)
+            is_standard_cache_shape = isinstance(past_seen_tokens, int) and kv_length == past_seen_tokens + seq_length
+            if eager_attention or not is_standard_cache_shape:
+                q_positions = torch.arange(seq_length, device=hidden_states.device)[:, None] + past_seen_tokens
+                key_positions = torch.arange(kv_length, device=hidden_states.device)[None, :]
+                attention_mask = (key_positions <= q_positions)[None, None, :, :]
+                if is_standard_cache_shape:
+                    attention_mask = mark_standard_causal_mask(attention_mask)
 
         if self.indexer is not None:
             indexer_mask = (
