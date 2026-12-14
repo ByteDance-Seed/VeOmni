@@ -463,7 +463,7 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
     built_cfg = _normalize_llada2_uni_config(src_backbone, raw_img_tok_cfg, mask_token_id=63)
     assert built_cfg["rope_parameters"]["partial_rotary_factor"] == pytest.approx(0.25)
 
-    # 8. TextEncoderPreprocessor preserves assistant token count for effective batching
+    # 8. TextEncoderPreprocessor counts only supervised (loss_mask!=0) tokens on assistant items
     tconv_roles = [
         [
             ConversationItem(type="text", value="question", role="user", meta={}),
@@ -473,6 +473,22 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
     te_preproc.preprocess_conversations(tconv_roles)
     assert tconv_roles[0][0].meta["_omni_token_len"] > 0
     assert tconv_roles[0][1].meta["_omni_token_len"] > 0
+
+    tconv_masked = [
+        [
+            ConversationItem(type="text", value="question", role="user", meta={}),
+            ConversationItem(
+                type="text",
+                value="long masked assistant turn with many tokens",
+                role="assistant",
+                meta={"loss_mask": 0},
+            ),
+        ]
+    ]
+    te_preproc.preprocess_conversations(tconv_masked)
+    # Only the separate EOS token has loss_mask=1; the masked body stays in physical-length accounting
+    assert tconv_masked[0][1].meta["_omni_token_len"] == 1
+    assert tconv_masked[0][0].meta["_omni_token_len"] > tconv_roles[0][0].meta["_omni_token_len"]
 
     # 9. Mixed raw + pre-patchified image items preserve order without double-patchifying
     from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.modeling import extract_image_tokenizer_inputs

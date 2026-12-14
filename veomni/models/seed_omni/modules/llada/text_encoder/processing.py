@@ -413,7 +413,12 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
         opener_ids = tokenizer.encode(opener_text, add_special_tokens=False) if opener_text else []
 
         if self._max_seq_len and self._max_seq_len > 0:
-            budget = max(int(self._max_seq_len) - len(opener_ids), 0)
+            if int(self._max_seq_len) < len(opener_ids):
+                raise ValueError(
+                    f"max_seq_len ({self._max_seq_len}) is smaller than the assistant opener length "
+                    f"({len(opener_ids)})."
+                )
+            budget = int(self._max_seq_len) - len(opener_ids)
             trimmed_rev: list[tuple[str, Any]] = []
             for entry in reversed(entries):
                 if budget <= 0:

@@ -374,6 +374,23 @@ def test_llada_preprocessor_moe_header_interleaved_max_seq_len_and_shared_epoch(
     # img2 (len 10) did not fit in remaining budget and was dropped whole rather than split.
     assert img2 not in interleaved[0]
 
+    # Multimodal inference rejects a max_seq_len smaller than the assistant opener.
+    class _MultiTok(_WordTok):
+        def _ids(self, text: str) -> list[int]:
+            return [ord(ch) for ch in text]
+
+    tiny_preproc = LladaTextEncoderPreprocessor(LladaTemplate(_MultiTok()), mask_token_id=999, max_seq_len=3)
+    with pytest.raises(ValueError, match="smaller than the assistant opener length"):
+        tiny_preproc.preprocess_conversations(
+            [
+                [
+                    ConversationItem(type="image", value="img", role="user", meta={"_omni_token_len": 4}),
+                    ConversationItem(type="text", value="describe", role="user", meta={}),
+                ]
+            ],
+            inference=True,
+        )
+
     # The trainable LLM owns the stochastic masking RNG (checkpointed via rng_state_dict / load_rng_state_dict)
     # while LladaTextEncoder only embeds clean tokens + mask_embed, so frozen text encoders (e.g. LoRA) keep
     # their corruption RNG stream across DCP resume.

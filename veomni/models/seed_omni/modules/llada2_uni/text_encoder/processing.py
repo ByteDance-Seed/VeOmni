@@ -69,31 +69,31 @@ class LladaUniTextEncoderPreprocessor(ModulePreprocessorBase):
                 for it in text_items:
                     it.meta.setdefault(_OMNI_TOKEN_LEN, 0 if getattr(it, "is_dummy", False) else int(it.value.numel()))
                 continue
-            # Estimate templated text tokens per role without mutating raw text values
+            # Estimate templated text tokens per supervision status without mutating raw text values
             # (GPU encode_pre splices VQ ids and applies the template + dLLM masking).
             templated = apply_lladauni_chat_template(sample, self._markers)
-            assistant_text_tokens = 0
-            other_text_tokens = 0
+            supervised_text_tokens = 0
+            nonsupervised_text_tokens = 0
             for part in templated:
                 if part.is_dummy or part.type != "text":
                     continue
                 n_toks = len(self._tokenizer(str(part.value), add_special_tokens=False)["input_ids"])
-                if part.meta.get("loss_mask") or part.role == "assistant":
-                    assistant_text_tokens += n_toks
+                if part.meta.get("loss_mask"):
+                    supervised_text_tokens += n_toks
                 else:
-                    other_text_tokens += n_toks
+                    nonsupervised_text_tokens += n_toks
 
             real_assistant = [it for it in text_items if not getattr(it, "is_dummy", False) and it.role == "assistant"]
             real_other = [it for it in text_items if not getattr(it, "is_dummy", False) and it.role != "assistant"]
             for it in text_items:
                 it.meta[_OMNI_TOKEN_LEN] = 0
             if real_assistant and real_other:
-                real_other[0].meta[_OMNI_TOKEN_LEN] = int(other_text_tokens)
-                real_assistant[0].meta[_OMNI_TOKEN_LEN] = int(assistant_text_tokens)
+                real_other[0].meta[_OMNI_TOKEN_LEN] = int(nonsupervised_text_tokens)
+                real_assistant[0].meta[_OMNI_TOKEN_LEN] = int(supervised_text_tokens)
             elif real_assistant:
-                real_assistant[0].meta[_OMNI_TOKEN_LEN] = int(other_text_tokens + assistant_text_tokens)
+                real_assistant[0].meta[_OMNI_TOKEN_LEN] = int(nonsupervised_text_tokens + supervised_text_tokens)
             elif real_other:
-                real_other[0].meta[_OMNI_TOKEN_LEN] = int(other_text_tokens + assistant_text_tokens)
+                real_other[0].meta[_OMNI_TOKEN_LEN] = int(nonsupervised_text_tokens + supervised_text_tokens)
 
     def __call__(self, batch: dict[str, Any], inference: bool = False, **kwargs: Any) -> None:
         self.preprocess_conversations(batch["conversation_list"], inference=inference, **kwargs)

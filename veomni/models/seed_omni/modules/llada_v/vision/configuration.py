@@ -50,5 +50,17 @@ class LladaVVisionConfig(OmniModuleConfig):
         self.hidden_size = hidden_size
         self.mm_vision_select_layer = mm_vision_select_layer
 
+    def update(self, config_dict: dict[str, Any]) -> None:
+        incoming = dict(config_dict)
+        vision_override = incoming.get("vision_config")
+        if isinstance(vision_override, dict):
+            current = self.vision_config
+            if isinstance(current, dict):
+                incoming["vision_config"] = {**current, **vision_override}
+            elif current is not None and hasattr(current, "update"):
+                current.update(vision_override)
+                incoming.pop("vision_config")
+        super().update(incoming)
+
 
 __all__ = ["LladaVVisionConfig"]

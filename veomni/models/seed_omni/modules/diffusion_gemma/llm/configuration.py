@@ -96,6 +96,7 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         self._raw_sliding_window = self.sliding_window
+        self._base_is_causal = getattr(self, "is_causal", True)
         if self.use_bidirectional_attention == "all":
             self.is_causal = False
             self.sliding_window = (self.sliding_window // 2) + 1
@@ -128,12 +129,15 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     def to_dict(self) -> dict[str, Any]:
         output = super().to_dict()
         raw = output.pop("_raw_sliding_window", None)
+        output.pop("_base_is_causal", None)
         if self.use_bidirectional_attention == "all" and raw is not None and self.sliding_window == (raw // 2) + 1:
             output["sliding_window"] = raw
         return output
 
     def update(self, config_dict: dict[str, Any]) -> None:
         incoming = dict(config_dict)
+        if "is_causal" in incoming:
+            self._base_is_causal = incoming["is_causal"]
         if "sliding_window" in incoming or "use_bidirectional_attention" in incoming:
             raw = incoming.get("sliding_window", getattr(self, "_raw_sliding_window", self.sliding_window))
             super().update(incoming)
@@ -142,6 +146,7 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
                 self.is_causal = False
                 self.sliding_window = (raw // 2) + 1
             else:
+                self.is_causal = getattr(self, "_base_is_causal", True)
                 self.sliding_window = raw
         else:
             super().update(incoming)

@@ -403,9 +403,19 @@ def test_llada_v_vision_preprocessor_4d_dummy_and_config_overrides(tmp_path):
     )
 
     preproc = LladaVVisionPreprocessor.from_pretrained(
-        str(tmp_path), config_overrides={"vision_config": {"image_size": 56, "patch_size": 14}}
+        str(tmp_path), config_overrides={"vision_config": {"image_size": 56}}
     )
-    assert preproc._image_seq_len == 20  # 4 * (4 + 1) with per-row newline
+    assert preproc._image_seq_len == 20  # 4 * (4 + 1) with per-row newline, keeping patch_size=14
+
+    from veomni.models.seed_omni.modules.llada_v.vision.configuration import LladaVVisionConfig
+    from veomni.models.seed_omni.modules.llada_v.vision.modeling import _siglip_config
+
+    live_cfg = LladaVVisionConfig.from_pretrained(str(tmp_path))
+    live_cfg.update({"vision_config": {"image_size": 56}})
+    live_siglip = _siglip_config(live_cfg)
+    assert live_siglip.image_size == 56 and live_siglip.patch_size == 14
+    live_side = live_siglip.image_size // live_siglip.patch_size
+    assert live_side * (live_side + 1) == preproc._image_seq_len
 
     batch_4d = torch.randn(3, 3, 56, 56, dtype=torch.float32)
     dummy_existing = ConversationItem(type="image", value=torch.zeros(3, 56, 56), role="user", is_dummy=True, meta={})

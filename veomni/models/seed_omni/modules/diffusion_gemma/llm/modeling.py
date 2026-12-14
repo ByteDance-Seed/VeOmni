@@ -902,6 +902,8 @@ def _create_diffusion_decoder_attention_mask(
     inputs_embeds: torch.Tensor,
     past_key_values: Cache,
     decoder_attention_mask: torch.Tensor | dict | None = None,
+    *,
+    decoder_mask_all_valid: bool = False,
 ) -> dict[str, torch.Tensor | None]:
     batch_size, canvas_length, _ = inputs_embeds.shape
     if past_key_values is None:
@@ -909,6 +911,7 @@ def _create_diffusion_decoder_attention_mask(
     if past_key_values.is_compileable and decoder_attention_mask is None:
         raise ValueError("static-shaped cache requires `decoder_attention_mask`.")
 
+    mask_all_valid = decoder_attention_mask is None or bool(decoder_mask_all_valid)
     backend_applies_sliding_window = config._attn_implementation not in (
         *_SDPA_ATTENTION_IMPLS,
         "eager",
@@ -917,7 +920,9 @@ def _create_diffusion_decoder_attention_mask(
     )
     has_sliding_layers = "sliding_attention" in (getattr(config, "layer_types", None) or ())
     if backend_applies_sliding_window or not has_sliding_layers:
-        if decoder_attention_mask is None or (not past_key_values.is_compileable and decoder_attention_mask.all()):
+        if decoder_attention_mask is None or (
+            not past_key_values.is_compileable and (mask_all_valid or decoder_attention_mask.all())
+        ):
             return {"full_attention": None, "sliding_attention": None}
     elif decoder_attention_mask is None:
         decoder_attention_mask = torch.ones(
@@ -934,13 +939,13 @@ def _create_diffusion_decoder_attention_mask(
             f"Expected `decoder_attention_mask` shape {(batch_size, full_kv_length)}, "
             f"got {tuple(decoder_attention_mask.shape)}."
         )
-    if (decoder_attention_mask.sum(dim=-1) > valid_cache_tokens + canvas_length).any():
+    if not mask_all_valid and (decoder_attention_mask.sum(dim=-1) > valid_cache_tokens + canvas_length).any():
         raise ValueError("`decoder_attention_mask` has more 1s than cached + canvas tokens.")
 
     full_valid_keys = decoder_attention_mask.bool()
     encoder_visible = full_valid_keys[:, :full_cache_kv_length]
     if _cache_truncates_sliding(past_key_values):
-        if _encoder_hides_a_suffix(encoder_visible):
+        if not mask_all_valid and _encoder_hides_a_suffix(encoder_visible):
             raise ValueError("decoder mask hides a suffix on a truncated sliding cache.")
         if valid_cache_tokens >= config.sliding_window:
             sliding_start_idx = (
@@ -1796,7 +1801,10 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 inputs_embeds=inputs_embeds,
                 past_key_values=past_key_values,
                 decoder_attention_mask=decoder_attention_mask,
+                decoder_mask_all_valid=bool(kwargs.pop("decoder_mask_all_valid", False)),
             )
+        else:
+            kwargs.pop("decoder_mask_all_valid", None)
 
         hidden_states = inputs_embeds
         position_embeddings = {
@@ -2034,6 +2042,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         encoder_cu_seqlens: torch.Tensor | None = None,
         encoder_max_seqlen: int | None = None,
         past_key_values: Cache | None = None,
+        decoder_mask_all_valid: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, Cache | None]:
         use_pack = False if pack_samples is False else _packs_samples(self._inner_config, bool(pack_samples))
         if use_pack and _canvas_mode(self._inner_config) != "flat_seq":
@@ -2073,6 +2082,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 decoder_position_ids=decoder_position_ids,
                 packed_position_ids=position_ids if use_pack else None,
                 encoder_cu_seqlens=encoder_cu_seqlens if use_pack else None,
+                decoder_mask_all_valid=decoder_mask_all_valid,
             )
             decoder_last_hidden_state = decoder_outputs.last_hidden_state
         return decoder_last_hidden_state, encoder_last_hidden_state, past_key_values
@@ -2133,6 +2143,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
         pack_samples: bool | None = None,
         past_key_values: Cache | None = None,
         return_cache: bool = False,
+        decoder_mask_all_valid: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -2155,6 +2166,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             self_conditioning_mask=self_conditioning_mask,
             pack_samples=pack_samples,
             past_key_values=past_key_values,
+            decoder_mask_all_valid=decoder_mask_all_valid,
         )
         result: dict[str, Any] = {"hidden_states": hidden_states, "encoder_hidden_states": encoder_hidden_states}
         if return_cache:
@@ -2180,11 +2192,14 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             if encoder_inputs_embeds is None:
                 raise RuntimeError("DiffusionGemmaLlm.generate: `prompt_encode` requires `encoder_inputs_embeds`.")
             embeds = encoder_inputs_embeds.to(self.device)
-            context_mask = (
-                torch.ones(embeds.shape[:2], dtype=torch.bool, device=embeds.device)
-                if attention_mask is None
-                else attention_mask.to(device=embeds.device, dtype=torch.bool)
-            )
+            if attention_mask is None:
+                context_mask = torch.ones(embeds.shape[:2], dtype=torch.bool, device=embeds.device)
+                self._infer_mask_all_valid = True
+            else:
+                self._infer_mask_all_valid = attention_mask.device.type == "cpu" and bool(
+                    attention_mask.bool().all().item()
+                )
+                context_mask = attention_mask.to(device=embeds.device, dtype=torch.bool)
             out = self.forward(
                 encoder_inputs_embeds=embeds,
                 image_embeds=image_embeds,
@@ -2227,6 +2242,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             pack_samples=False,
             past_key_values=self._infer_kv_cache,
             return_cache=True,
+            decoder_mask_all_valid=getattr(self, "_infer_mask_all_valid", False),
         )
         self._infer_kv_cache = out["past_key_values"]
         return {"dg_hidden_states": out["hidden_states"]}

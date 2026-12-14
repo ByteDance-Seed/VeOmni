@@ -711,6 +711,14 @@ def test_diffusion_gemma_sliding_window_roundtrip_and_eval_flat_seq_pack(tmp_pat
     reloaded = DiffusionGemmaLlmConfig.from_pretrained(tmp_path)
     assert reloaded.backbone_config.text_config.sliding_window == 9
 
+    # Nested sliding_window override via update() must match before and after save/reload
+    llm_cfg.backbone_config.text_config.update({"sliding_window": 32})
+    assert llm_cfg.backbone_config.text_config.sliding_window == 17
+    nested_dir = tmp_path / "nested_override"
+    llm_cfg.save_pretrained(nested_dir)
+    reloaded_nested = DiffusionGemmaLlmConfig.from_pretrained(nested_dir)
+    assert reloaded_nested.backbone_config.text_config.sliding_window == 17
+
     eval_cfg = DiffusionGemmaLlmConfig(
         backbone_config={
             "canvas_length": 4,
@@ -782,11 +790,20 @@ def test_diffusion_gemma_review_regressions():
         layer_types=["sliding_attention", "full_attention"],
     )
     assert txt_cfg.sliding_window == 9
+    assert txt_cfg.is_causal is False
     txt_cfg.update({"sliding_window": 32})
     assert txt_cfg._raw_sliding_window == 32
     assert txt_cfg.sliding_window == 17
+    assert txt_cfg.is_causal is False
     txt_cfg.update({"use_bidirectional_attention": "vision"})
     assert txt_cfg.sliding_window == 32
+    assert txt_cfg.is_causal is True
+    txt_cfg.update({"use_bidirectional_attention": "all"})
+    assert txt_cfg.sliding_window == 17
+    assert txt_cfg.is_causal is False
+    txt_cfg.update({"use_bidirectional_attention": "vision"})
+    assert txt_cfg.sliding_window == 32
+    assert txt_cfg.is_causal is True
 
     # 2. veomni_eager receives the explicit 4D sliding-window decoder attention mask
     from transformers.cache_utils import DynamicCache

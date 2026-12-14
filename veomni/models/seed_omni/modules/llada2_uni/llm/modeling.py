@@ -463,6 +463,13 @@ class TrainingMixin(TrainingModuleMixin):
         self.metric_meter_set_seqlens("forward", list(sample_seqlens))
 
         if get_parallel_state().sp_size > 1:
+            attn_impl = self.config._attn_implementation
+            if not isinstance(attn_impl, str) or not attn_impl.startswith("veomni_"):
+                raise ValueError(
+                    f"LladaUniLlm with sequence parallelism (`sp_size > 1`) requires a Ulysses-aware `veomni_*` "
+                    f"attention backend (such as `veomni_eager`, `veomni_sdpa`, or `veomni_flash_attention_2`), "
+                    f"got `{attn_impl}`."
+                )
             group = get_parallel_state().sp_group
             own_len = inputs_embeds.size(1)
             self._sp_own_len = own_len
