@@ -60,7 +60,7 @@ from ......models.transformers.deepseek_v4.dspark import (
     main_window_indices,
 )
 from ......ops import OpsSelection, VeomniOp
-from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn
+from ......ops.kernels.dsa.attention.deepseek_v4.eager import SPARSE_QUERY_CHUNK, dense_sparse_attn
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids, valid_seqlens_from_cu_seqlens
 from ......utils.tensor_utils import unflatten
@@ -994,9 +994,6 @@ def _resolve_kv_round_impl(config: DeepseekV41LlmConfig):
     return "none" if impl is None else impl
 
 
-_SPARSE_TARGET_QUERY_CHUNK = 128
-
-
 @torch.no_grad()
 def dense_sparse_mqa_target(
     q: torch.Tensor,
@@ -1015,8 +1012,8 @@ def dense_sparse_mqa_target(
     batch_offsets = torch.arange(batch, device=kv.device).view(-1, 1, 1) * kv_len
     flat_kv = kv.reshape(batch * kv_len, dim)
     chunks: list[torch.Tensor] = []
-    for begin in range(0, seq_len, _SPARSE_TARGET_QUERY_CHUNK):
-        rows = slice(begin, min(begin + _SPARSE_TARGET_QUERY_CHUNK, seq_len))
+    for begin in range(0, seq_len, SPARSE_QUERY_CHUNK):
+        rows = slice(begin, min(begin + SPARSE_QUERY_CHUNK, seq_len))
         idx = topk_idxs[:, rows]
         valid = (idx >= 0) & (idx < kv_len)
         safe = idx.clamp(0, max(kv_len - 1, 0)).long()

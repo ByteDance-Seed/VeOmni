@@ -21,6 +21,10 @@ import torch.nn.functional as F
 from torch import Tensor
 
 
+def _use_npu_topk_workaround(scores: Tensor) -> bool:
+    return scores.device.type == "npu"
+
+
 def topk_mask_value(scores: Tensor) -> float:
     """Sentinel value used to mask unreachable scores before ``topk``.
 
@@ -28,7 +32,7 @@ def topk_mask_value(scores: Tensor) -> float:
     ``-inf``; using ``finfo.min`` keeps the ranking finite on NPU while
     preserving ``-inf`` on other backends.
     """
-    return float(torch.finfo(scores.dtype).min) if scores.device.type == "npu" else -torch.inf
+    return float(torch.finfo(scores.dtype).min) if _use_npu_topk_workaround(scores) else -torch.inf
 
 
 def select_candidate_blocks(
@@ -40,7 +44,7 @@ def select_candidate_blocks(
     return_block_mask: bool = False,
 ) -> Tensor:
     """Select the top ``topk_blocks`` candidate blocks per query (always keeping the latest block)."""
-    on_npu = scores.device.type == "npu"
+    on_npu = _use_npu_topk_workaround(scores)
     mask_value = topk_mask_value(scores)
     width = scores.shape[-1]
     pad_w = -width % block_size

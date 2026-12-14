@@ -1477,3 +1477,30 @@ def test_chunked_dense_sparse_attn_matches_dense_sparse_attn_forward_and_backwar
     for g_chk, g_ref in zip((q_chk.grad, kv_chk.grad, sink_chk.grad), (q_ref.grad, kv_ref.grad, sink_ref.grad)):
         assert g_chk is not None and g_ref is not None
         assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("return_block_mask", [False, True])
+def test_select_candidate_blocks_npu_finite_sentinel_and_tail_pad_match_reference(monkeypatch, return_block_mask):
+    """NPU finite-sentinel clamping and 2-block tail padding preserve exact candidate masks."""
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import helper as v41_helper
+
+    width, block_size, topk_blocks = 70, 8, 4  # unaligned width (9 blocks)
+    ids = torch.arange(width)
+    # Cover empty row (end=0), sparse tail row, packed boundary row, and full row.
+    starts = torch.tensor([0, 0, width - 5, 16, 0])
+    ends = torch.tensor([0, 3, width, width - 3, width])
+    base = torch.randperm(width, generator=torch.Generator().manual_seed(29)).float() - 10.0
+    scores = base.expand(1, starts.numel(), -1).clone()
+    scores = scores.masked_fill((ids < starts[:, None]) | (ids >= ends[:, None]), -torch.inf)
+
+    expected = v41_helper.select_candidate_blocks(
+        scores, ends, topk_blocks, block_size, return_block_mask=return_block_mask
+    )
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
+    actual = v41_helper.select_candidate_blocks(
+        scores, ends, topk_blocks, block_size, return_block_mask=return_block_mask
+    )
+
+    assert torch.equal(actual, expected)
+    assert not actual[0, 0].any()

@@ -187,7 +187,13 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   shipped yet.
 - **Ascend NPU support**: Context parallelism is enabled for the DeepSeek-V4.1
   SeedOmni modules (`deepseek_v41_llm`, `deepseek_v41_mtp`, `deepseek_v41_ngram`,
-  `deepseek_v41_text_encoder`). On Ascend NPU, set `dsa_indexer_implementation: eager`,
+  `deepseek_v41_text_encoder`). Under `cp_size > 1`, all four modules avoid
+  full-sequence activation replication: `deepseek_v41_llm` and `deepseek_v41_mtp`
+  shard sequences via `SequenceShard` (gathering KV only inside attention),
+  `deepseek_v41_ngram` slices `hash_ids` to its local `1 / cp_size` window
+  before sharded table lookup and dequantization, and `deepseek_v41_text_encoder`
+  operates on `sp_group == cp_group` local slices (`skip_sp_gather_between_modules: true`).
+  On Ascend NPU, set `dsa_indexer_implementation: eager`,
   `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
   `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
   GPU-only op selections in the shipped recipes (`mhc_implementation`,

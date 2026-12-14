@@ -1358,20 +1358,36 @@ class TestDeepseekV4ConverterConvert:
             _get_fp4_e2m1_table.cache_clear()
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-    @pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e8m0fnu])
+    @pytest.mark.parametrize(
+        "fp8_dtype",
+        [
+            dtype
+            for dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e8m0fnu", None))
+            if dtype is not None
+        ],
+    )
     def test_fp8_lookup_table_matches_native_cast_and_reuses_cache(self, fp8_dtype):
         _get_fp8_decode_table.cache_clear()
         try:
             raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(fp8_dtype)
+            # Populate the cache inside inference_mode first to verify the cached
+            # table is never tagged as an inference tensor in later training steps.
+            with torch.inference_mode():
+                first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert not first.is_inference()
             # Exercise both contiguous inputs and strided non-contiguous slices.
             for sample in (raw, raw[:, ::2]):
                 decoded = _decode_fp8_tensor(sample)
                 expected = sample.float()
+                assert not decoded.is_inference()
                 assert decoded.shape == expected.shape
                 assert torch.equal(decoded.view(torch.int32), expected.view(torch.int32))
-            first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
             second = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
             assert first is second
+            # Downstream training autograd can save the decoded tensor for backward.
+            scale = torch.ones((16, 16), requires_grad=True)
+            (_decode_fp8_tensor(raw).nan_to_num(0.0) * scale).sum().backward()
+            assert scale.grad is not None
         finally:
             _get_fp8_decode_table.cache_clear()
 

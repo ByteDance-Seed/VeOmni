@@ -34,7 +34,7 @@ from torch.utils.checkpoint import checkpoint
 from ...sparse_indices import CompressedCandidates, build_sparse_attention_indices
 
 
-_NPU_SPARSE_QUERY_CHUNK = 128
+SPARSE_QUERY_CHUNK = 128
 
 
 def _topk_to_additive_mask(topk_idxs: Tensor, kv_len: int, dtype: torch.dtype) -> Tensor:
@@ -104,7 +104,7 @@ def _chunked_dense_sparse_attn(
     sm_scale: float | None = None,
     return_lse: bool = False,
     *,
-    query_chunk_size: int = _NPU_SPARSE_QUERY_CHUNK,
+    query_chunk_size: int = SPARSE_QUERY_CHUNK,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Run ``dense_sparse_attn`` in query chunks, checkpointing each chunk when grads are enabled."""
     outputs: list[Tensor] = []
@@ -157,7 +157,7 @@ def wrapper(
     del compress_ratio, packed_sequence_slices
     kv = ori_kv if cmp_kv is None else torch.cat((ori_kv, cmp_kv), dim=1)
     if topk_idxs is not None and dropout == 0.0 and not return_attn_weights:
-        if q.device.type == "npu" and q.shape[1] > _NPU_SPARSE_QUERY_CHUNK:
+        if q.device.type == "npu" and q.shape[1] > SPARSE_QUERY_CHUNK:
             return _chunked_dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale, return_lse=return_lse)
         return dense_sparse_attn(q, kv, attn_sink, topk_idxs, sm_scale=sm_scale, return_lse=return_lse)
     if topk_idxs is None:

@@ -414,7 +414,10 @@ def _get_fp4_e2m1_table(device: torch.device) -> torch.Tensor:
 @lru_cache(maxsize=16)
 def _get_fp8_decode_table(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """Cached 256-entry FP8-to-FP32 lookup table on ``device`` for Ascend NPU."""
-    return torch.arange(256, dtype=torch.uint8, device="cpu").view(dtype).float().to(device)
+    # Build outside inference_mode so a table first cached during eval/export
+    # stays usable inside subsequent training autograd graphs.
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.arange(256, dtype=torch.uint8, device="cpu").view(dtype).float().to(device)
 
 
 def _decode_fp8_tensor(tensor: torch.Tensor) -> torch.Tensor:
