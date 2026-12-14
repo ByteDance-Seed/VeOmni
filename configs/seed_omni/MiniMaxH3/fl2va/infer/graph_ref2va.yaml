@@ -1,0 +1,25 @@
+# MiniMax-H3 Ref2VA generation FSM (prompt + ref images/videos/audios -> denoise -> video + audio decode).
+initial: prompt_encode
+
+states:
+  prompt_encode:
+    body:
+      - { from: minimax_h3_text_encoder.encode_prompt, to: minimax_h3_video_vae.encode_cond }
+      - { from: minimax_h3_video_vae.encode_cond, to: minimax_h3_audio_vae.encode_cond }
+      - { from: minimax_h3_audio_vae.encode_cond, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: denoise_step }
+
+  denoise_step:
+    body:
+      - { from: minimax_h3_dit.denoise_step, to: end }
+    transitions:
+      - { condition: { type: module_signal, key: denoise_complete }, next_state: media_decode }
+      - { condition: { type: default }, next_state: denoise_step }
+
+  media_decode:
+    body:
+      - { from: minimax_h3_video_vae.decode_generated, to: minimax_h3_audio_vae.decode_generated }
+      - { from: minimax_h3_audio_vae.decode_generated, to: end }
+    transitions:
+      - { condition: { type: default }, next_state: done }

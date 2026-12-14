@@ -1,0 +1,4 @@
+# MiniMax-H3-Image online training graph (50-layer Qwen3-VL + Image VAE + shared DiT with 6 PDD heads).
+- { from: minimax_h3_text_encoder.encode, to: minimax_h3_dit }
+- { from: minimax_h3_image_vae.encode,    to: minimax_h3_dit }
+- { from: minimax_h3_dit,        to: end }

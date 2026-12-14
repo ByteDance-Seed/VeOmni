@@ -1,0 +1,43 @@
+# MiniMax-H3 Ref2VA stage 1 modules (frozen encoders only; emits paired unconditional_prompt_embeds for CFG-FM).
+minimax_h3_text_encoder:
+  model_path: minimax_h3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    num_retained_layers: 64
+    task_mode: ref2va
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    height: 192
+    width: 320
+    use_keyframe_condition: false
+    enable_unconditional: true
+    freeze: true
+
+minimax_h3_video_vae:
+  model_path: minimax_h3_video_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    height: 192
+    width: 320
+    use_keyframe_condition: false
+    freeze: true
+
+minimax_h3_audio_vae:
+  model_path: minimax_h3_audio_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    sample_rate: 32000
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    freeze: true

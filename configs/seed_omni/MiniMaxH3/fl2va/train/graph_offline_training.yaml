@@ -1,0 +1,5 @@
+# MiniMax-H3 FL2VA stage 2 (offline_training): frozen encoders stay on meta; DiT trains on cached latents.
+- { from: minimax_h3_text_encoder.online_process, to: minimax_h3_dit }
+- { from: minimax_h3_video_vae.online_process,    to: minimax_h3_dit }
+- { from: minimax_h3_audio_vae.online_process,    to: minimax_h3_dit }
+- { from: minimax_h3_dit,                to: end }

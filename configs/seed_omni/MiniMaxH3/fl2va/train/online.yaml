@@ -1,0 +1,84 @@
+# MiniMax-H3 FL2VA online SFT (single-stage, 8x H20).
+#
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/MiniMaxH3/fl2va/train/online.yaml
+
+model:
+  model_path: /mnt/hdfs/veomni/models/Minimax/MiniMax-H3/FL2VA
+  model_config:
+    modules: configs/seed_omni/MiniMaxH3/fl2va/train/modules_train.yaml
+    train_graph: configs/seed_omni/MiniMaxH3/fl2va/train/graph_online.yaml
+  ops_implementation:
+    attn_implementation: veomni_flash_attention_2
+    rms_norm_implementation: eager
+    rotary_pos_emb_implementation: eager
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  optimizer:
+    type: adamw
+    lr: 1.0e-5
+    lr_min: 1.0e-5
+    lr_warmup_ratio: 0.0
+    lr_decay_style: constant
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    grad_clip_scope: global
+    betas: [0.9, 0.999]
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+        cast_forward_inputs: false
+    offload_config:
+      enable_activation: false
+      enable_async_activation: false
+
+data:
+  train_path: /mnt/hdfs/veomni/datasets/full_modality_video_caption/metadata.jsonl
+  train_size: 1000000000000
+  datasets_type: mapping
+  data_type: seedomni
+  source_name: minimax_h3_av
+  max_seq_len: 32768
+  dyn_bsz_buffer_size: 1
+  dataloader:
+    type: native
+    num_workers: 2
+    drop_last: true
+  mm_configs:
+    data_dir: /mnt/hdfs/veomni/datasets/full_modality_video_caption
+    fps: null
+    max_duration_seconds: 1.5
+    use_audio_in_video: false
+    audio_mono: false
+
+train:
+  training_task: online_training
+  global_batch_size: 16
+  micro_batch_size: 1
+  dyn_bsz: false
+  bsz_warmup_ratio: 0.0
+  max_steps: 8800
+  num_train_epochs: 1
+  seed: 42
+  checkpoint:
+    output_dir: outputs/minimax_h3_fl2va_sft_online
+    save_steps: 500
+    save_epochs: 0
+    save_hf_weights: false
+  wandb:
+    enable: false
+    project: VeOmni_omni
+    name: minimax_h3_fl2va_sft_online
