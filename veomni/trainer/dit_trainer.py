@@ -15,6 +15,7 @@
 import math
 import os
 import pickle as pk
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, Sequence
@@ -40,7 +41,14 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
-from .base import BaseTrainer, VeOmniIter
+from .base import (
+    BaseTrainer,
+    VeOmniIter,
+    _accumulate_step_scalar,
+    _materialize_step_dict,
+    _materialize_step_scalar,
+)
+from .callbacks import TrainerState, write_crash_snapshot
 
 
 logger = helper.create_logger(__name__)
@@ -339,6 +347,7 @@ class DiTTrainer:
             self.base._build_lr_scheduler()
             self.base._build_training_context(self.base.model)
 
+        self.base._owner_trainer_class = type(self).__name__
         self.base._init_callbacks()
 
     @property
@@ -498,6 +507,8 @@ class DiTTrainer:
             return v
 
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}
+        self._active_micro_batch = micro_batch
+        self.base._active_micro_batch = micro_batch
         if getattr(self.base, "LOG_SAMPLE", True):
             helper.print_example(example=micro_batch, rank=self.base.args.train.local_rank)
             self.base.LOG_SAMPLE = False
@@ -557,6 +568,8 @@ class DiTTrainer:
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
         self.base.state.global_step += 1
+        self.base.state.phase = "dataloader"
+        data_start = time.perf_counter()
 
         # SP broadcast of micro_batches
         with use_parallel_state(self.base.model.parallel_state):
@@ -576,13 +589,19 @@ class DiTTrainer:
             else:
                 micro_batches = next(data_iterator)
 
+        data_wait_s = time.perf_counter() - data_start
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.base.state.step_timing = step_timing
+
         self.base._reset_async_activation_offload_if_enabled(self.base.model)
         self.on_step_begin(micro_batches=micro_batches)
 
+        self.base.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.base.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict = defaultdict(float)
+        total_loss_acc: Any = None
+        total_loss_dict_acc: Dict[str, Any] = {}
         grad_norm = 0.0
         num_micro_batches = len(micro_batches)
         self.base.num_micro_batches = num_micro_batches
@@ -593,6 +612,8 @@ class DiTTrainer:
 
         for micro_step, micro_batch in enumerate(micro_batches):
             self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
+            self._active_micro_batch = micro_batch
+            self.base._active_micro_batch = micro_batch
             if self.training_task != "offline_embedding":
                 self.base.model_reshard(micro_step, num_micro_batches)
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
@@ -603,60 +624,86 @@ class DiTTrainer:
             loss, loss_dict = self.forward_backward_step(micro_batch)
 
             if self.training_task != "offline_embedding":
-                total_loss += loss.item()
+                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
                 for k, v in loss_dict.items():
-                    total_loss_dict[k] += v.item()
+                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
+        self._active_micro_batch = None
+        self.base._active_micro_batch = None
+        total_loss = _materialize_step_scalar(total_loss_acc)
+        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+
+        self.base.state.phase = "optimizer"
+        optim_start = time.perf_counter()
         if self.training_task != "offline_embedding":
             grad_norm = self.base.model.clip_grad_norm()
             self.base.model.optimizer.step()
             self.base.model.lr_scheduler.step()
             self.base.model.optimizer.zero_grad()
+        optim_s = time.perf_counter() - optim_start
 
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
+
+        self.base.state.phase = "step_end"
         self.on_step_end(loss=total_loss, loss_dict=dict(total_loss_dict), grad_norm=grad_norm)
 
     def train(self):
         args = self.base.args
-        self.on_train_begin()
-        if self.training_task == "offline_embedding":
-            args.train.num_train_epochs = 1
+        if getattr(self.base, "state", None) is None:
+            self.base.state = TrainerState()
+        try:
+            self.base.state.phase = "train_begin"
+            self.on_train_begin()
+            if self.training_task == "offline_embedding":
+                args.train.num_train_epochs = 1
 
-        logger.info(
-            f"Rank{args.train.local_rank} Start training. "
-            f"Start step: {self.base.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.base.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
+            logger.info(
+                f"Rank{args.train.local_rank} Start training. "
+                f"Start step: {self.base.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.base.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
+            )
 
-        for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
-            if self.base.train_dataloader is not None and hasattr(self.base.train_dataloader, "set_epoch"):
-                self.base.train_dataloader.set_epoch(epoch)
-            self.base.state.epoch = epoch
-            self.on_epoch_begin()
+            for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
+                if self.base.train_dataloader is not None and hasattr(self.base.train_dataloader, "set_epoch"):
+                    self.base.train_dataloader.set_epoch(epoch)
+                self.base.state.epoch = epoch
+                self.on_epoch_begin()
 
-            if self.base.train_dataloader is not None:
-                self.base.data_iterator = VeOmniIter(
-                    self.base.train_dataloader,
-                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
-                )
-            else:
-                self.base.data_iterator = None
+                if self.base.train_dataloader is not None:
+                    self.base.data_iterator = VeOmniIter(
+                        self.base.train_dataloader,
+                        use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                    )
+                else:
+                    self.base.data_iterator = None
 
-            for _ in range(self.base.start_step, args.train_steps):
-                try:
-                    self.train_step(self.base.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+                for step in range(self.base.start_step, args.train_steps):
+                    self.base.state.curr_step = step
+                    try:
+                        self.train_step(self.base.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            self.on_epoch_end()
-            self.base.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if args.data.dataloader.use_background_prefetcher:
-                self.base.data_iterator.stop()
+                self.base.state.phase = "epoch_end"
+                self.on_epoch_end()
+                self.base.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if args.data.dataloader.use_background_prefetcher:
+                    self.base.data_iterator.stop()
 
-        self.on_train_end()
+            self.base.state.phase = "train_end"
+            self.on_train_end()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()

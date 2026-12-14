@@ -31,8 +31,8 @@ import os
 import queue
 import sys
 import threading
+import time
 from abc import ABC
-from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List
@@ -78,11 +78,13 @@ from .callbacks import (
     EnvironMeterCallback,
     EvaluateCallback,
     GlobalStateCallback,
+    MetricsLogCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
+    write_crash_snapshot,
 )
 
 
@@ -203,6 +205,42 @@ def _resolve_model_offload_config(model) -> OffloadConfig:
     accelerator = model.args.accelerator
     config = getattr(accelerator, "offload_config", None)
     return config if config is not None else OffloadConfig()
+
+
+def _accumulate_step_scalar(acc: Any, value: Any) -> Any:
+    """Accumulate detached scalar tensors on device without per-micro-step host sync."""
+    detached = value.detach().float() if isinstance(value, torch.Tensor) else float(value)
+    return detached if acc is None else acc + detached
+
+
+def _materialize_step_scalar(acc: Any) -> float:
+    """Convert an accumulated scalar tensor (or float) to Python float once after micro-steps."""
+    if acc is None:
+        return 0.0
+    return float(acc.item()) if isinstance(acc, torch.Tensor) else float(acc)
+
+
+def _materialize_step_dict(acc_dict: Dict[str, Any]) -> Dict[str, float]:
+    """Convert accumulated scalar dict values to Python floats in a single transfer after micro-steps."""
+    if not acc_dict:
+        return {}
+    tensor_keys: List[str] = []
+    tensors: List[torch.Tensor] = []
+    out: Dict[str, float] = {}
+    for k, v in acc_dict.items():
+        if isinstance(v, torch.Tensor):
+            tensor_keys.append(k)
+            tensors.append(v.detach().float().reshape(()))
+        else:
+            out[k] = float(v)
+    if tensors:
+        if len(tensors) == 1:
+            out[tensor_keys[0]] = float(tensors[0].item())
+        else:
+            vals = torch.stack(tensors).cpu().tolist()
+            for k, fv in zip(tensor_keys, vals):
+                out[k] = float(fv)
+    return out
 
 
 def mean_aux_metrics(total_aux_metrics: Dict[str, float], num_micro_steps: int) -> Dict[str, float]:
@@ -520,6 +558,7 @@ class BaseTrainer(Stateful, ABC):
     def _init_callbacks(self, trainer=None):
         """Initialize callbacks. ``trainer`` is who they bind to; defaults to ``self``."""
         trainer = self if trainer is None else trainer
+        args = getattr(trainer, "args", None) or getattr(self, "args", None)
         self.environ_meter_callback = EnvironMeterCallback(trainer)
         self.tqdm_callback = TqdmCallback(trainer)
         self.wandb_callback = WandbTraceCallback(trainer)
@@ -535,13 +574,14 @@ class BaseTrainer(Stateful, ABC):
         # (EnvironMeter, DCP checkpointer) are handed the state directly, so
         # no ambient ``use_parallel_state`` scope is needed around hook dispatch.
         #
-        # ``channel_loss_callback`` is ordered after the meter (which resets
-        # ``step_*_metrics`` in ``on_step_end``) and before ``wandb`` (which
-        # logs them), so its per-source metrics survive into the logged payload.
+        # ``channel_loss_callback`` and ``moe_monitor_callback`` are ordered after
+        # the meter (which resets ``step_*_metrics`` in ``on_step_end``) and before
+        # ``wandb`` (which logs them), so their metrics survive into the logged payload.
         self._callbacks = [
             self.environ_meter_callback,
             self.tqdm_callback,
             self.channel_loss_callback,
+            self.moe_monitor_callback,
             self.wandb_callback,
             self.profile_callback,
             # Weights first, then the cursor: at resume the DCP load frees its
@@ -552,8 +592,14 @@ class BaseTrainer(Stateful, ABC):
             self.checkpoint_callback,
             self.global_state_callback,
             self.evaluate_callback,
-            self.moe_monitor_callback,
         ]
+        metrics_cfg = getattr(getattr(args, "train", None), "metrics", None)
+        output_dir = getattr(getattr(getattr(args, "train", None), "checkpoint", None), "output_dir", None)
+        if metrics_cfg is not None and metrics_cfg.enable and output_dir:
+            self.metrics_log_callback = MetricsLogCallback(trainer)
+            self._callbacks.append(self.metrics_log_callback)
+        else:
+            self.metrics_log_callback = None
         self.state = TrainerState()
 
     def load(self) -> None:
@@ -630,6 +676,7 @@ class BaseTrainer(Stateful, ABC):
             return v
 
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}
+        self._active_micro_batch = micro_batch
         if getattr(self, "LOG_SAMPLE", True):
             helper.print_example(example=micro_batch, rank=self.args.train.local_rank)
             self.LOG_SAMPLE = False
@@ -765,18 +812,24 @@ class BaseTrainer(Stateful, ABC):
         data_iterator: Any,
     ) -> Dict[str, float]:
         self.state.global_step += 1
-
+        self.state.phase = "dataloader"
+        data_start = time.perf_counter()
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.state.step_timing = step_timing
 
         self._reset_async_activation_offload_if_enabled(self.model)
         self.on_step_begin(micro_batches=micro_batches)
 
         # Forward and backward for each micro batch
+        self.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict = defaultdict(int)
-        total_aux_metrics = defaultdict(float)
+        total_loss_acc: Any = None
+        total_loss_dict_acc: Dict[str, Any] = {}
+        total_aux_acc: Dict[str, Any] = {}
 
         # token num for fixed_ce_loss in postforward
         self.micro_batches_token_len = count_loss_token(micro_batches)
@@ -784,6 +837,7 @@ class BaseTrainer(Stateful, ABC):
         num_micro_steps = len(micro_batches)
         # forward and backward pass with gradient_accumulationsteps
         for micro_step, micro_batch in enumerate(micro_batches):
+            self._active_micro_batch = micro_batch
             mark_compile_step_begin(getattr(self.model, "_veomni_compile_uses_cuda_graphs", False))
             self.model_reshard(micro_step, num_micro_steps)
             self._configure_hsdp_allreduce(micro_step, num_micro_steps)
@@ -794,20 +848,33 @@ class BaseTrainer(Stateful, ABC):
             self.micro_batch_token_len = count_loss_token(micro_batch)
             loss, loss_dict, aux_metrics = self.forward_backward_step(micro_batch)
 
-            total_loss += loss.item()
+            total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
             for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
+                total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
             for k, v in aux_metrics.items():
-                total_aux_metrics[k] += v.item()
+                total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        # Gradient clipping (reads FSDP/EP groups from this model's ParallelState)
+        self._active_micro_batch = None
+        total_loss = _materialize_step_scalar(total_loss_acc)
+        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
+        total_aux_metrics = _materialize_step_dict(total_aux_acc)
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+
+        # Gradient clipping and optimizer/scheduler step
+        self.state.phase = "optimizer"
+        optim_start = time.perf_counter()
         grad_norm = self.model.clip_grad_norm()
 
-        # Optimizer and scheduler step
         self.model.optimizer.step()
         self.model.lr_scheduler.step()
         self.model.optimizer.zero_grad()
+        optim_s = time.perf_counter() - optim_start
 
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
+
+        self.state.phase = "step_end"
         self.on_step_end(
             loss=total_loss,
             loss_dict=total_loss_dict,
@@ -817,44 +884,56 @@ class BaseTrainer(Stateful, ABC):
 
     def train(self):
         args: VeOmniArguments = self.args
-        self.on_train_begin()
-        logger.info(
-            f"Rank{args.train.local_rank} Start training. "
-            f"Start step: {self.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
-
-        for epoch in range(self.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.train_dataloader, "set_epoch"):
-                self.train_dataloader.set_epoch(epoch)
-            self.state.epoch = epoch
-
-            self.on_epoch_begin()
-
-            # Create a batch generator
-            self.data_iterator = VeOmniIter(
-                self.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
+        if getattr(self, "state", None) is None:
+            self.state = TrainerState()
+        try:
+            self.state.phase = "train_begin"
+            self.on_train_begin()
+            logger.info(
+                f"Rank{args.train.local_rank} Start training. "
+                f"Start step: {self.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
             )
 
-            for _ in range(self.start_step, args.train_steps):
-                try:
-                    self.train_step(self.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+            for epoch in range(self.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.train_dataloader, "set_epoch"):
+                    self.train_dataloader.set_epoch(epoch)
+                self.state.epoch = epoch
 
-            self.on_epoch_end()
+                self.on_epoch_begin()
 
-            self.start_step = 0
+                # Create a batch generator
+                self.data_iterator = VeOmniIter(
+                    self.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
+                )
 
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                for step in range(self.start_step, args.train_steps):
+                    self.state.curr_step = step
+                    try:
+                        self.train_step(self.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            if args.data.dataloader.use_background_prefetcher:
-                self.data_iterator.stop()
+                self.state.phase = "epoch_end"
+                self.on_epoch_end()
 
-        self.on_train_end()
+                self.start_step = 0
+
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+
+                if args.data.dataloader.use_background_prefetcher:
+                    self.data_iterator.stop()
+
+            self.state.phase = "train_end"
+            self.on_train_end()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if "data_iterator" in locals() and args.data.dataloader.use_background_prefetcher:
             self.data_iterator.stop()

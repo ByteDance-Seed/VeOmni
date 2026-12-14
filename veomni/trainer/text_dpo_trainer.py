@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import copy
-from collections import defaultdict
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Tuple
@@ -33,7 +33,14 @@ from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
-from .base import BaseTrainer, VeOmniIter
+from .base import (
+    BaseTrainer,
+    VeOmniIter,
+    _accumulate_step_scalar,
+    _materialize_step_dict,
+    _materialize_step_scalar,
+)
+from .callbacks import TrainerState, write_crash_snapshot
 
 
 logger = logging.get_logger(__name__)
@@ -453,33 +460,54 @@ class TextDPOTrainer:
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
         self.state.global_step += 1
-
+        self.state.phase = "dataloader"
+        data_start = time.perf_counter()
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.state.step_timing = step_timing
 
         self.base._reset_async_activation_offload_if_enabled(self.policy_model)
         self.on_step_begin(micro_batches=micro_batches)
 
+        self.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.base.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict: Dict[str, float] = defaultdict(float)
+        total_loss_acc: Any = None
+        total_loss_dict_acc: Dict[str, Any] = {}
 
         num_micro_steps = len(micro_batches)
         for micro_step, micro_batch in enumerate(micro_batches):
+            self._active_micro_batch = micro_batch
+            self.base._active_micro_batch = micro_batch
             mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
             self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
             self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
             loss, loss_dict = self.forward_backward_step(micro_batch)
 
-            total_loss += loss.item()
+            total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
             for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
+                total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
+        self._active_micro_batch = None
+        self.base._active_micro_batch = None
+        total_loss = _materialize_step_scalar(total_loss_acc)
+        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+
+        self.state.phase = "optimizer"
+        optim_start = time.perf_counter()
         grad_norm = self.policy_model.clip_grad_norm()
 
         self.policy_model.optimizer.step()
         self.policy_model.lr_scheduler.step()
         self.policy_model.optimizer.zero_grad()
+        optim_s = time.perf_counter() - optim_start
+
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
 
         # The other trainers may report the sum of their micro batches' losses
         # because ``mean_global_loss`` has already scaled each one by its share of
@@ -488,49 +516,64 @@ class TextDPOTrainer:
         # per-micro-batch means, so the sums are averaged here instead. Reporting
         # them raw scaled every value by ``gradient_accumulation_steps`` -- most
         # visibly ``reward_accuracy``, a fraction of pairs that read above 1.
-        total_loss /= num_micro_steps
-        total_loss_dict = {key: value / num_micro_steps for key, value in total_loss_dict.items()}
+        if num_micro_steps > 0:
+            total_loss /= num_micro_steps
+            total_loss_dict = {key: value / num_micro_steps for key, value in total_loss_dict.items()}
 
+        self.state.phase = "step_end"
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
     def train(self):
         args: VeOmniDPOArguments = self.base.args
-        self.on_train_begin()
-        logger.info(
-            f"Rank{args.train.local_rank} Start DPO training. "
-            f"Start step: {self.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
-
-        for epoch in range(self.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.base.train_dataloader, "set_epoch"):
-                self.base.train_dataloader.set_epoch(epoch)
-            self.state.epoch = epoch
-
-            self.on_epoch_begin()
-
-            # Create a batch generator
-            self.base.data_iterator = VeOmniIter(
-                self.base.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
+        if getattr(self.base, "state", None) is None:
+            self.base.state = TrainerState()
+        try:
+            self.state.phase = "train_begin"
+            self.on_train_begin()
+            logger.info(
+                f"Rank{args.train.local_rank} Start DPO training. "
+                f"Start step: {self.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
             )
 
-            for _ in range(self.start_step, args.train_steps):
-                try:
-                    self.train_step(self.base.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+            for epoch in range(self.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.base.train_dataloader, "set_epoch"):
+                    self.base.train_dataloader.set_epoch(epoch)
+                self.state.epoch = epoch
 
-            self.on_epoch_end()
+                self.on_epoch_begin()
 
-            self.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if args.data.dataloader.use_background_prefetcher:
-                self.base.data_iterator.stop()
+                # Create a batch generator
+                self.base.data_iterator = VeOmniIter(
+                    self.base.train_dataloader,
+                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                )
 
-        self.on_train_end()
+                for step in range(self.start_step, args.train_steps):
+                    self.state.curr_step = step
+                    try:
+                        self.train_step(self.base.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
+
+                self.state.phase = "epoch_end"
+                self.on_epoch_end()
+
+                self.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if args.data.dataloader.use_background_prefetcher:
+                    self.base.data_iterator.stop()
+
+            self.state.phase = "train_end"
+            self.on_train_end()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()

@@ -23,6 +23,7 @@ from .channel_loss_callback import ChannelLossCallback, ChannelLossComputer
 from .checkpoint_callback import CheckpointCallback
 from .evaluate_callback import EvaluateCallback
 from .global_state_callback import GlobalStateCallback
+from .metrics_callback import MetricsLogCallback, summarize_micro_batch_metadata, write_crash_snapshot
 from .trace_callback import (
     RESERVED_TRAINING_METRIC_NAMES,
     EnvironMeterCallback,
@@ -41,6 +42,9 @@ __all__ = [
     "CheckpointCallback",
     "GlobalStateCallback",
     "EvaluateCallback",
+    "MetricsLogCallback",
+    "summarize_micro_batch_metadata",
+    "write_crash_snapshot",
     "WandbTraceCallback",
     "ProfileTraceCallback",
     "EnvironMeterCallback",

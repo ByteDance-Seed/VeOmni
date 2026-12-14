@@ -62,6 +62,7 @@ from .arguments_types import (
     ChannelLossConfig,
     CheckpointConfig,
     DataloaderConfig,
+    MetricsConfig,
     ModelArguments,
     ProfileConfig,
     WandbConfig,
@@ -757,6 +758,7 @@ class OmniTrainingArguments:
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    metrics: MetricsConfig = field(default_factory=MetricsConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
