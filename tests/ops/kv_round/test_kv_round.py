@@ -668,3 +668,29 @@ def test_fp4_triton_rounds_midpoints_to_the_even_code(device: str, scale_fmt: st
     for row, (m, even) in enumerate(midpoints.items()):
         stored = got[row, 1].to(torch.float32).item()
         assert stored == even * scale_power, f"midpoint {m} stored as {stored}, expected {even * scale_power}"
+
+
+def test_round_e4m3_bits_matches_pytorch_float8_e4m3fn_bitwise():
+    """The NPU bitwise E4M3FN helper must match PyTorch's narrowing cast bitwise."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    # Cover all 65,536 bfloat16 bit patterns plus dense ULP sweeps around every
+    # subnormal, normal, tie-to-even (464.0), and overflow (> 464.0) boundary.
+    bf16_vals = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16).float()
+    edge_bits = []
+    for center in (0.0, 2**-10, 2**-9, 2**-8, 2**-7, 2**-6, 1.0, 448.0, 464.0, 480.0):
+        base = torch.tensor([center], dtype=torch.float32).view(torch.int32).item()
+        for delta in range(-32, 33):
+            if base + delta >= 0:
+                edge_bits.append(base + delta)
+                edge_bits.append((base + delta) | -2147483648)
+    edge_bits.extend([0x7F800000, -2147483648 | 0x7F800000, 0x7FC00000, 0x7F800001, 0x7FFFFFFF])
+    x = torch.cat([bf16_vals, torch.tensor(edge_bits, dtype=torch.int32).view(torch.float32)])
+
+    ref = x.to(torch.float8_e4m3fn).float()
+    got = _round_e4m3_bits(x)
+
+    ref_nan = torch.isnan(ref)
+    assert torch.equal(torch.isnan(got), ref_nan)
+    finite = ~ref_nan
+    assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
