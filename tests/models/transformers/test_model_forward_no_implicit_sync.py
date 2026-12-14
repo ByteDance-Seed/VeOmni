@@ -812,6 +812,21 @@ _ALLOWED_SYNCS[_PACKED_DSV4_FAST_PATH_ID] = {
         "bypasses the loop."
     ),
 }
+
+# Gemma 4 has no fused GELU expert row, so its `moe_implementation` resolves to a
+# row that delegates to the same reference expert loop. The sync site is that
+# loop, keyed exactly like the DeepSeek-V4 packed entry above.
+_ALLOWED_SYNCS["gemma4-text-eager"] = {
+    (
+        "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
+        "merged_experts_act_fn_forward",
+    ): (
+        "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate hit "
+        "experts. Gemma 4's gelu_pytorch_tanh experts have no fused row yet, so the eager "
+        "loop is the only path; production fused MoE bypasses it."
+    ),
+}
+
 _PACKED_DSV4_FORBIDDEN_QUALS = {
     "DeepseekV4Model.forward",
     "resolve_packed_sequence_slices",

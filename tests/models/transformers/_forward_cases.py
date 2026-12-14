@@ -118,6 +118,11 @@ SYNC_FORWARD_CASES = (
         attn_implementation="flash_attention_2",
         dtype="bfloat16",
     ),
+    # Gemma 4 is text-only and per-layer heterogeneous (sliding head_dim 16 vs
+    # full 32 in this fixture), which is exactly what the toy config encodes.
+    # Eager only: the full layer's head_dim exceeds the FlashAttention-2 CUDA
+    # cap, and a fa2 case would be device-dependent.
+    ForwardCase("gemma4-text-eager", _toy("gemma4_toy"), "Gemma4ForCausalLM", "causal_lm"),
 )
 
 
@@ -186,7 +191,12 @@ def _vision_section(config):
 def make_inputs(case: ForwardCase, config, device: str, dtype: torch.dtype) -> tuple[torch.Tensor, dict]:
     sequence_length = 32
     generator = torch.Generator(device=device).manual_seed(0)
-    input_ids = torch.randint(32000, (1, sequence_length), device=device, dtype=torch.long, generator=generator)
+    # A zero-token id range would raise, and an id past the toy vocab would read
+    # outside the embedding, so clamp the draw to what the config actually has.
+    # Every existing case has vocab_size >= 151936 (or none, which keeps 32000),
+    # so this is a no-op for them.
+    token_range = min(32000, int(getattr(config, "vocab_size", 32000)))
+    input_ids = torch.randint(token_range, (1, sequence_length), device=device, dtype=torch.long, generator=generator)
     forward_kwargs: dict = {}
 
     if case.kind in ("qwen3_5_text", "qwen3_5_vlm_full"):
