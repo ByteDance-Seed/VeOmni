@@ -826,22 +826,26 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                     mask_for_causal = None
                 elif past_key_values is None or past_key_values.get_seq_length() == 0:
                     batch_size, seq_len = inputs_embeds.shape[:2]
+                    kv_len = seq_len
+                    if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
+                        max_cache_len = past_key_values.layers[0].get_max_length()
+                        if max_cache_len is not None and max_cache_len > kv_len:
+                            kv_len = max_cache_len
                     if (
                         batch_size == 1
                         and torch.is_tensor(cu_seq_lens_q)
                         and cu_seq_lens_q.ndim == 1
                         and cu_seq_lens_q.numel() > 2
-                        and int(cu_seq_lens_q[-1]) == seq_len
                     ):
-                        lengths = (cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]).to(
-                            device=inputs_embeds.device, dtype=torch.long
-                        )
-                        doc_ids = torch.repeat_interleave(
-                            torch.arange(lengths.numel(), device=inputs_embeds.device), lengths
-                        ).unsqueeze(0)
+                        cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
+                        positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
+                        doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
                     else:
                         doc_ids = find_packed_sequence_indices(position_ids)
-                    and_mask_function = packed_sequence_mask_function(doc_ids)
+                        if doc_ids is not None and kv_len > seq_len:
+                            doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
+                    if doc_ids is not None:
+                        and_mask_function = packed_sequence_mask_function(doc_ids)
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
