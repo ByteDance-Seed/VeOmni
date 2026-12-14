@@ -1125,3 +1125,53 @@ def test_deepseek_v4_model_ulysses_sliding_window_mask_does_not_double_scale(mon
     if with_2d_mask:
         expected = expected & full_2d_mask.bool()
     torch.testing.assert_close(mask[0, 0] == 0, expected)
+
+
+def test_deepseek_v4_compression_cache_state_lifecycle():
+    """Attached compression state must stay in sync across cache reorder/select/repeat/reset."""
+    from transformers import DynamicCache
+
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import _get_compression_cache_state
+
+    config = _tiny_config()
+    cache = DynamicCache(config=config)
+    cache.update(torch.randn(2, 2, 6, 8), torch.randn(2, 2, 6, 8), 0)
+    state = _get_compression_cache_state(cache, 0, compress_rate=2, has_overlap=True)
+    assert state is not None
+
+    usable, _, _ = state.store_compression_weights(
+        "compressor",
+        torch.arange(20, dtype=torch.float).view(2, 5, 2),
+        torch.ones(2, 5, 2),
+    )
+    state.update_compressor_states("compressor", usable[:, :2])
+    state.update_overlap_state(
+        "compressor",
+        torch.arange(48, dtype=torch.float).view(2, 3, 2, 4),
+        torch.ones(2, 3, 2, 4),
+        head_dim=4,
+    )
+    orig_buf = state.buffer_kv["compressor"].clone()
+    orig_comp = state.compressed_kv["compressor"].clone()
+    orig_ov = state.overlap_kv["compressor"].clone()
+
+    beam_idx = torch.tensor([1, 0])
+    cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov[beam_idx])
+
+    cache.batch_select_indices(torch.tensor([0]))
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[1:2])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[1:2])
+
+    cache.batch_repeat_interleave(2)
+    assert state.buffer_kv["compressor"].shape[0] == 2
+    torch.testing.assert_close(state.buffer_kv["compressor"][0], orig_buf[1])
+    torch.testing.assert_close(state.buffer_kv["compressor"][1], orig_buf[1])
+
+    cache.reset()
+    assert state.buffer_kv["compressor"] is None
+    assert state.compressed_kv["compressor"] is None
+    assert state.overlap_kv["compressor"] is None
+    assert state.entry_count["compressor"] == 0

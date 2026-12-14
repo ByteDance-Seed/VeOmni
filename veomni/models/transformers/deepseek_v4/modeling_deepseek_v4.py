@@ -221,14 +221,44 @@ class _DeepseekV4CompressionCacheState:
 
     def __init__(self, compress_rate: int, *, has_overlap: bool = False):
         self.compress_rate = compress_rate
-        names = ("compressor", "indexer") if has_overlap else ("compressor",)
-        self.buffer_kv: dict[str, torch.Tensor | None] = dict.fromkeys(names)
-        self.buffer_gate: dict[str, torch.Tensor | None] = dict.fromkeys(names)
-        self.compressed_kv: dict[str, torch.Tensor | None] = dict.fromkeys(names)
-        self.entry_count: dict[str, int] = dict.fromkeys(names, 0)
-        if has_overlap:
-            self.overlap_kv: dict[str, torch.Tensor | None] = dict.fromkeys(names)
-            self.overlap_gate: dict[str, torch.Tensor | None] = dict.fromkeys(names)
+        self.has_overlap = has_overlap
+        self.names = ("compressor", "indexer") if has_overlap else ("compressor",)
+        self.reset()
+
+    def _tensor_stores(self) -> list[dict[str, torch.Tensor | None]]:
+        stores = [self.buffer_kv, self.buffer_gate, self.compressed_kv]
+        if self.has_overlap:
+            stores.extend([self.overlap_kv, self.overlap_gate])
+        return stores
+
+    def reset(self) -> None:
+        self.buffer_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.buffer_gate: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.compressed_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.entry_count: dict[str, int] = dict.fromkeys(self.names, 0)
+        if self.has_overlap:
+            self.overlap_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+            self.overlap_gate: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+
+    def _index_batch(self, indices: torch.Tensor) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.index_select(0, indices.to(tensor.device))
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        self._index_batch(beam_idx)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self._index_batch(indices)
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.repeat_interleave(repeats, dim=0)
 
     def store_compression_weights(
         self, name: str, kv: torch.Tensor, gate: torch.Tensor
@@ -273,6 +303,17 @@ def _get_compression_cache_state(
     if state is None:
         state = _DeepseekV4CompressionCacheState(compress_rate, has_overlap=has_overlap)
         cache_layer._veomni_dsv4_state = state
+        for method_name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave"):
+            orig_method = getattr(cache_layer, method_name, None)
+            if callable(orig_method):
+                state_method = getattr(state, method_name)
+
+                def _wrapped(*args, _orig=orig_method, _state_fn=state_method, **kwargs):
+                    res = _orig(*args, **kwargs)
+                    _state_fn(*args, **kwargs)
+                    return res
+
+                setattr(cache_layer, method_name, _wrapped)
     return state
 
 

@@ -422,41 +422,38 @@ def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf():
 
 
 def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
+    """Two packed samples with leading padding must both mask padding and isolate documents."""
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = _build_hf(config).eval()
     ours = _build_ours(config).eval()
-    ours.load_state_dict(hf.state_dict())
 
-    input_ids = torch.tensor([[5, 6, 7, 8]])
-    attention_mask = torch.tensor([[0, 1, 1, 1]])
-    position_ids = torch.tensor([[0, 1, 2, 3]])
-    cu_seq_lens = torch.tensor([0, 4], dtype=torch.int32)
+    ids_a = torch.tensor([[5, 6, 7]])
+    mask_a = torch.tensor([[0, 1, 1]])
+    pos_a = torch.tensor([[0, 1, 2]])
+    ids_b = torch.tensor([[8, 9, 10]])
+    mask_b = torch.tensor([[0, 1, 1]])
+    pos_b = torch.tensor([[0, 1, 2]])
+
+    packed_ids = torch.cat([ids_a, ids_b], dim=1)
+    packed_mask = torch.cat([mask_a, mask_b], dim=1)
+    packed_pos = torch.cat([pos_a, pos_b], dim=1)
+    cu_seq_lens = torch.tensor([0, 3, 6], dtype=torch.int32)
+
     with torch.no_grad():
-        hf_out = hf(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            use_cache=False,
-        ).logits
-        ours_no_cu = ours(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            use_cache=False,
-        ).logits
-        ours_with_cu = ours(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
+        separate_a = ours(input_ids=ids_a, attention_mask=mask_a, position_ids=pos_a, use_cache=False).logits
+        separate_b = ours(input_ids=ids_b, attention_mask=mask_b, position_ids=pos_b, use_cache=False).logits
+        packed_out = ours(
+            input_ids=packed_ids,
+            attention_mask=packed_mask,
+            position_ids=packed_pos,
             cu_seq_lens_q=cu_seq_lens,
             cu_seq_lens_k=cu_seq_lens,
-            max_length_q=4,
-            max_length_k=4,
+            max_length_q=3,
+            max_length_k=3,
             use_cache=False,
         ).logits
-    torch.testing.assert_close(ours_with_cu, ours_no_cu, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(ours_with_cu[:, 1:], hf_out[:, 1:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(packed_out[:, 1:3], separate_a[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(packed_out[:, 4:6], separate_b[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
 class _FusedAttentionSpy:
