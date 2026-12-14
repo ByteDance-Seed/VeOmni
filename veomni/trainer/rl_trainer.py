@@ -622,7 +622,11 @@ class VeOmniRLTrainer:
         else:
             if model:
                 load_model_to_gpu(self.model, device=target)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not getattr(self.model, "_fsdp_cpu_offload_enabled", False)
+            ):
                 load_optimizer(self.optimizer, device=target)
             if grad:
                 load_gradients(self.model, device=target)

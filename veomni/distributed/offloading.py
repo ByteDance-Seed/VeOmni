@@ -243,7 +243,13 @@ def load_optimizer(
             continue
         for param_group in opt.param_groups:
             for param in param_group["params"]:
+                if param.device.type == "cpu":
+                    # Under FSDP2 CPUOffloadPolicy sharded params and grads stay on CPU;
+                    # moving optimizer states to GPU breaks multi-tensor Adam device checks.
+                    continue
                 state = opt.state[param]
                 for key, value in state.items():
                     if isinstance(value, torch.Tensor):
+                        if key == "step" and value.ndim == 0 and value.device.type == "cpu":
+                            continue
                         state[key] = value.to(device, non_blocking=True)
