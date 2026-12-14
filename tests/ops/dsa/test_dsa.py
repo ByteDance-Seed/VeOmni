@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import eager_attention_forward
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.tol import (
     ATTN_ATOL,
     ATTN_BF16_GRAD_ATOL,
@@ -1343,3 +1344,136 @@ def test_dsa_indexer_deepseek_v41_eager_two_stage_and_gradients():
     clamped_idxs, clamped_scores, _ = op(q, k, w, range_starts, range_ends, comp_len + 10, return_scores=True)
     assert clamped_idxs.shape == (batch, seq_len, comp_len)
     assert clamped_scores is not None and clamped_scores.shape == (batch, seq_len, comp_len)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_dsa_indexer_deepseek_v41_bounded_matches_eager_and_handles_empty_seq(monkeypatch):
+    """Chunked ``_bounded_indexer`` matches unchunked eager across query/key chunks and finite masks."""
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as v41_eager
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import helper as v41_helper
+
+    torch.manual_seed(11)
+    monkeypatch.setattr(v41_eager, "INDEXER_QUERY_CHUNK", 5)
+    monkeypatch.setattr(v41_eager, "INDEXER_KEY_CHUNK", 7)
+
+    batch, seq_len, heads, dim, comp_len, topk = 2, 12, 4, 16, 20, 4
+    q = torch.randn(batch, seq_len, heads, dim)
+    k = torch.randn(batch, comp_len, dim)
+    w = torch.randn(batch, seq_len, heads) * 0.2
+    range_starts = torch.zeros(seq_len, dtype=torch.int32)
+    range_ends = torch.arange(1, seq_len + 1, dtype=torch.int32).clamp_max(comp_len)
+
+    # Candidate-source stage: indices, emitted block mask, student scores, and gradients match eager.
+    q_ref, k_ref, w_ref = make_grad_leaves(q, k, w)
+    idxs_ref, scores_ref, cand_ref = v41_eager.wrapper(
+        q_ref,
+        k_ref,
+        w_ref,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    q_chk, k_chk, w_chk = make_grad_leaves(q, k, w)
+    idxs_chk, scores_chk, cand_chk = v41_eager._bounded_indexer(
+        q_chk,
+        k_chk,
+        w_chk,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert torch.equal(idxs_chk, idxs_ref)
+    assert cand_chk is not None and cand_ref is not None and torch.equal(cand_chk, cand_ref)
+    assert scores_chk is not None and scores_ref is not None
+    valid = idxs_ref >= 0
+    assert torch.allclose(scores_chk[valid], scores_ref[valid], atol=1e-5, rtol=1e-5)
+    assert torch.isneginf(scores_chk[~valid]).all()
+    scores_ref[valid].sum().backward()
+    scores_chk[valid].sum().backward()
+    for g_chk, g_ref in zip((q_chk.grad, k_chk.grad, w_chk.grad), (q_ref.grad, k_ref.grad, w_ref.grad)):
+        assert g_chk is not None and g_ref is not None
+        assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)
+
+    # Consumer stage with finite NPU sentinel mask still marks filtered-out slots as -1.
+    monkeypatch.setattr(v41_helper, "topk_mask_value", lambda t: float(torch.finfo(t.dtype).min))
+    monkeypatch.setattr(v41_eager, "topk_mask_value", lambda t: float(torch.finfo(t.dtype).min))
+    sparse_cand = torch.zeros_like(cand_ref)
+    sparse_cand[..., 0] = True
+    idxs_cons, scores_cons, emitted = v41_eager._bounded_indexer(
+        q,
+        k,
+        w,
+        range_starts,
+        range_ends,
+        topk=6,
+        return_scores=True,
+        candidate_block_size=4,
+        candidates=sparse_cand,
+    )
+    assert emitted is None and scores_cons is not None
+    # Only block 0 (keys 0..3) is unmasked, so at least 2 of the 6 topk slots must be -1.
+    assert (idxs_cons == -1).sum(dim=-1).ge(2).all()
+    assert (idxs_cons[idxs_cons >= 0] < 4).all()
+
+    # Empty query sequence returns cleanly without triggering empty torch.cat.
+    empty_q = torch.empty(batch, 0, heads, dim)
+    empty_w = torch.empty(batch, 0, heads)
+    empty_bounds = torch.empty(0, dtype=torch.int32)
+    e_idxs, e_scores, e_cand = v41_eager.wrapper(
+        empty_q,
+        k,
+        empty_w,
+        empty_bounds,
+        empty_bounds,
+        topk,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert e_idxs.shape == (batch, 0, topk)
+    assert e_scores is not None and e_scores.shape == (batch, 0, topk)
+    assert e_cand is not None and e_cand.shape == (batch, 0, 5)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_chunked_dense_sparse_attn_matches_dense_sparse_attn_forward_and_backward():
+    """Chunked checkpointed ``_chunked_dense_sparse_attn`` matches ``dense_sparse_attn`` fwd/bwd."""
+    from veomni.ops.kernels.dsa.attention.deepseek_v4.eager import (
+        _chunked_dense_sparse_attn,
+        dense_sparse_attn,
+    )
+
+    torch.manual_seed(13)
+    batch, seq_len, heads, dim, kv_len, topk = 2, 15, 4, 16, 20, 6
+    q = torch.randn(batch, seq_len, heads, dim)
+    kv = torch.randn(batch, kv_len, dim)
+    sink = torch.randn(heads) * 0.2
+    topk_idxs = torch.randint(-1, kv_len, (batch, seq_len, topk), dtype=torch.int32)
+
+    q_ref, kv_ref, sink_ref = make_grad_leaves(q, kv, sink)
+    out_ref, lse_ref = dense_sparse_attn(q_ref, kv_ref, sink_ref, topk_idxs, return_lse=True)
+
+    q_chk, kv_chk, sink_chk = make_grad_leaves(q, kv, sink)
+    out_chk, lse_chk = _chunked_dense_sparse_attn(
+        q_chk, kv_chk, sink_chk, topk_idxs, return_lse=True, query_chunk_size=4
+    )
+
+    assert torch.allclose(out_chk, out_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(lse_chk, lse_ref, atol=1e-5, rtol=1e-5)
+    assert not lse_chk.requires_grad
+
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_chk.backward(grad_out)
+    for g_chk, g_ref in zip((q_chk.grad, kv_chk.grad, sink_chk.grad), (q_ref.grad, kv_ref.grad, sink_ref.grad)):
+        assert g_chk is not None and g_ref is not None
+        assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)

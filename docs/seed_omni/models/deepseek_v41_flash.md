@@ -185,3 +185,14 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
 - **Training-only scope**: This SeedOmni integration covers multimodal training
   (image, video, and text SFT) and checkpoint load/export; no generation graph is
   shipped yet.
+- **Ascend NPU support**: Context parallelism is enabled for the DeepSeek-V4.1
+  SeedOmni modules (`deepseek_v41_llm`, `deepseek_v41_mtp`, `deepseek_v41_ngram`,
+  `deepseek_v41_text_encoder`). On Ascend NPU, set `dsa_indexer_implementation: eager`,
+  `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
+  `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
+  GPU-only op selections in the shipped recipes (`mhc_implementation`,
+  `gated_mlp_implementation`, `rotary_pos_emb_implementation`,
+  `rms_norm_implementation`) with NPU-supported values (`eager` / `torch_npu` /
+  `cann`); the eager DSA indexer/attention paths chunk and checkpoint along the
+  query/key axes and the shared block dequantizer decodes FP8/UE8M0 tensors via
+  a cached device LUT.

@@ -1214,3 +1214,33 @@ class TestReviewRegressions:
         if attn.compressor is not None:
             for p in attn.compressor.parameters():
                 assert p.grad is None
+
+    def test_dense_sparse_mqa_target_chunked_matches_reference_and_handles_empty_shapes(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import dense_sparse_mqa_target
+
+        torch.manual_seed(17)
+        batch, seq_len, heads, dim, kv_len, topk = 2, 140, 4, 16, 32, 6
+        q = torch.randn(batch, seq_len, heads, dim)
+        kv = torch.randn(batch, kv_len, dim)
+        topk_idxs = torch.randint(-2, kv_len + 2, (batch, seq_len, topk), dtype=torch.int32)
+        lse = torch.randn(batch, seq_len, heads)
+
+        actual = dense_sparse_mqa_target(q, kv, topk_idxs, lse)
+        expected = eager_sparse_mqa_target_fwd(q, kv, topk_idxs, lse)
+        assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
+
+        # Empty seq_len, kv_len, and topk dimensions all return zero tensors cleanly.
+        empty_seq = dense_sparse_mqa_target(
+            torch.empty(batch, 0, heads, dim),
+            kv,
+            torch.empty(batch, 0, topk, dtype=torch.int32),
+            torch.empty(batch, 0, heads),
+        )
+        assert empty_seq.shape == (batch, 0, topk) and empty_seq.dtype == torch.float32
+
+        empty_kv = dense_sparse_mqa_target(q[:, :4], torch.empty(batch, 0, dim), topk_idxs[:, :4], lse[:, :4])
+        assert empty_kv.shape == (batch, 4, topk) and empty_kv.dtype == torch.float32
+        assert torch.equal(empty_kv, torch.zeros_like(empty_kv))
+
+        empty_topk = dense_sparse_mqa_target(q[:, :4], kv, torch.empty(batch, 4, 0, dtype=torch.int32), lse[:, :4])
+        assert empty_topk.shape == (batch, 4, 0) and empty_topk.dtype == torch.float32

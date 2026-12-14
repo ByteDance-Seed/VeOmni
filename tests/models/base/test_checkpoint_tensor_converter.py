@@ -41,9 +41,11 @@ from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
 )
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
     DeepseekV4CheckpointTensorConverter,
+    _decode_fp8_tensor,
     _dequantize_scaled_weight,
     _extract_quant_config,
     _get_fp4_e2m1_table,
+    _get_fp8_decode_table,
     convert_deepseek_v4_checkpoint_key,
     create_deepseek_v4_checkpoint_tensor_converter,
     validate_deepseek_v4_export_quant_support,
@@ -1354,6 +1356,24 @@ class TestDeepseekV4ConverterConvert:
             assert first is second
         finally:
             _get_fp4_e2m1_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    @pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e8m0fnu])
+    def test_fp8_lookup_table_matches_native_cast_and_reuses_cache(self, fp8_dtype):
+        _get_fp8_decode_table.cache_clear()
+        try:
+            raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(fp8_dtype)
+            # Exercise both contiguous inputs and strided non-contiguous slices.
+            for sample in (raw, raw[:, ::2]):
+                decoded = _decode_fp8_tensor(sample)
+                expected = sample.float()
+                assert decoded.shape == expected.shape
+                assert torch.equal(decoded.view(torch.int32), expected.view(torch.int32))
+            first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            second = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert first is second
+        finally:
+            _get_fp8_decode_table.cache_clear()
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dequantizes_conventional_int8_weight_without_unpacking(self):
