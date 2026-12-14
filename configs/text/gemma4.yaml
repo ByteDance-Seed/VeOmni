@@ -16,20 +16,25 @@ model:
     # weight to bf16, and `aclnnRmsNorm` has no fp32-activation + bf16-gamma
     # overload -- the first layernorm dies with 161002. The eager row keeps both
     # sides in fp32 and is the only row validated on this checkpoint geometry;
-    # pin it until the fused row selects a supported dtype pair (ISSUE-029).
+    # pin it until the fused row selects a supported dtype pair.
     rms_norm_implementation: eager
     # moe_implementation is intentionally unset; it resolves to `fused_npu` on
     # Ascend, but that row delegates the whole non-SiLU path to the eager expert
     # loop (`moe_experts/standard/npu.py`). Gemma 4's `gelu_pytorch_tanh`
     # experts therefore run as the reference eager loop today -- no grouped-GEMM
-    # is exercised. The fused GELU row is the Phase 2 work item
-    # (docs/08_FUSED_OPERATOR_GAP.md A1).
-    # attn_implementation is left at the default `flash_attention_2`, which maps
-    # to the Ascend kernel on NPU; per-layer head_dim 256/512 on the real
-    # checkpoint has not been profiled there yet. It is not numerically
-    # interchangeable with the eager attention used for the HF parity tests:
-    # measured loss/grad_norm drift is 1e-3..2e-2, so the 1e-4/1e-3 acceptance
-    # bounds do not apply across implementations (ISSUE-038).
+    # is exercised. A fused GELU expert row is the follow-up work item.
+    # Attention is pinned to the pure-PyTorch eager row so this config runs
+    # unchanged on CUDA and on Ascend. The released checkpoint carries two
+    # attention geometries: 25 sliding layers with `head_dim` 256, and 5 full
+    # layers with `global_head_dim` 512 and 2 KV heads. FlashAttention-2 CUDA
+    # kernels support head_dim up to 256 for fp16/bf16, so the full layers
+    # cannot use them with a GPU; on Ascend the `veomni_flash_attention_2` row
+    # has no such cap and was the row validated on this geometry, so NPU users
+    # can switch to it explicitly for throughput. Attention implementations are
+    # not numerically interchangeable here: measured loss/grad_norm drift
+    # between eager and flash is 1e-3 .. 2e-2, so parity bounds of 1e-4 / 1e-3
+    # must not be applied across them.
+    attn_implementation: eager
   optimizer:
     type: adamw
     lr: 1.0e-4
@@ -59,7 +64,7 @@ model:
   # None and the repo carries no `chat_template.jinja`), so `tokenizer` mode
   # raises by design. `chatml` is the layout the real-data baseline runs use; it
   # is a runnable stand-in, not Gemma 4's native turn/channel layout
-  # (ISSUE-039). Switch back to `tokenizer` once a native template is supplied.
+  # Switch back to `tokenizer` once a native template is supplied.
   chat_template: chatml
 
 data:
@@ -81,7 +86,10 @@ train:
   checkpoint:
     output_dir: gemma-4-26B-A4B-sft-tulu
     save_steps: 500
-    save_hf_weights: true
+    # Off by default: the HF export writes a second, full copy of the model
+    # (about 52 GB in bf16 for 26B-A4B) on the last step and on every
+    # `hf_save_steps`, on top of the DCP shards. Enable it deliberately.
+    save_hf_weights: false
   wandb:
     project: Gemma4
     name: gemma4_26b_a4b_sft

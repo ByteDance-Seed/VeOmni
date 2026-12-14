@@ -78,6 +78,44 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 - **MoE experts**: `fused_npu`
 - **HyperParallel (optional)**: set `model.accelerator.fsdp_config.fsdp_mode: hyper_fsdp2` and/or `model.optimizer.type: hyper_muon`.
 
+### Gemma 4 (26B-A4B)
+
+Gemma 4 needs three deviations from the defaults above; `configs/text/gemma4.yaml` already sets them.
+
+- **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
+  `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
+  normalizes in fp32 while the mixed-precision policy casts the affine weight to bf16, and
+  `aclnnRmsNorm` has no fp32-activation + bf16-gamma overload, so the first layer norm fails with
+  `161002`. The eager row keeps both sides in fp32.
+- **`cross_entropy_loss_implementation: eager`** — `final_logit_softcapping=30` is nonlinear in
+  the logits, so the loss has to consume materialized logits. `chunk_loss` and `liger_kernel` only
+  accept the fused-linear path (hidden states plus the LM-head weight); the modeling raises at
+  construction when the softcap and such a backend are combined.
+- **`attn_implementation: eager`** — the released checkpoint mixes `head_dim` 256
+  (25 sliding layers) with `global_head_dim` 512 (5 full layers, 2 KV heads). FlashAttention-2
+  CUDA kernels support head_dim up to 256 for fp16/bf16, so this is the only attention row that
+  runs unchanged on both backends. On Ascend `veomni_flash_attention_2` has no such cap and is the
+  faster choice; the two are not numerically interchangeable (measured loss/grad_norm drift
+  1e-3 .. 2e-2), so switch between them only together with a fresh parity baseline.
+
+Parallelism on this checkpoint:
+
+| Feature | Status on Ascend |
+|---|---|
+| FSDP2 | supported |
+| Expert parallel (`ep_size`) | supported — `experts.gate_up_proj` / `down_proj` shard on the expert axis; `ep_size` 2 and 4 verified equivalent on a layer-reduced fixture |
+| Ulysses SP (`ulysses_size`) | **2 at most** — the full-attention layers carry only 2 KV heads, so a larger size would split one KV head across ranks and the generic Ulysses head-divisibility assert rejects it |
+| Context parallel | not supported |
+| Packed sequences | supported when `past_key_values` is not passed; a packed call with a cache raises |
+
+Sequence parallelism is the one row that depends on the attention choice: the `ulysses_size`
+limit below was measured with the FlashAttention row, and combining SP with the default `eager`
+row has not been re-verified, so check it before relying on both at once.
+
+The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
+activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates
+to eager and no grouped GEMM is exercised. A fused GELU expert kernel is a follow-up.
+
 ## Typical Launch & Profiling
 
 Prepare the dataset and model weights following the [Qwen3-VL training guide](../examples/qwen3_vl.md), then pass `--model.model_path` and `--data.train_path`:
