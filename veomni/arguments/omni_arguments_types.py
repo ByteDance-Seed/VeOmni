@@ -382,7 +382,7 @@ def _to_module_global_args(model_runtime: OmniModelRuntimeArguments) -> OmniModu
     """Project omni-model defaults onto :class:`OmniModuleRuntimeArguments` for per-module merging."""
     shared_fields = {f.name for f in fields(ModelArguments)}
     model_kwargs = {name: getattr(model_runtime, name) for name in shared_fields}
-    model_kwargs["model_config"] = hf_module_model_config(model_kwargs.get("model_config"))
+    model_kwargs["model_config"] = hf_module_model_config(model_kwargs.get("model_config"), drop_root_load_keys=True)
     return OmniModuleRuntimeArguments(**model_kwargs)
 
 
