@@ -18,6 +18,7 @@
 import datetime
 import gc
 import logging as builtin_logging
+import math
 import os
 import random
 import subprocess
@@ -45,8 +46,10 @@ from .device import (
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
     IS_XPU_AVAILABLE,
+    get_device_total_memory_bytes,
     get_device_type,
     get_torch_device,
+    reset_peak_memory_stats,
 )
 from .dist_utils import all_reduce
 from .flops_meter import get_flops_metadata_callback
@@ -154,47 +157,150 @@ def _get_multisource_ds_idx(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]
     return _as_index_list(ds_idx)
 
 
-def compute_device_memory_metrics() -> Dict[str, Any]:
-    """Device + host memory metrics, reduced to the worst rank across all ranks.
+_LIFETIME_MAX_ALLOCATED_GB: float = 0.0
+_LIFETIME_MAX_RESERVED_GB: float = 0.0
+_LAST_MAX_ALLOC_RETRIES: int = 0
+
+
+def _reset_memory_meter_state() -> None:
+    """Reset module-level lifetime memory watermarks and retry delta state."""
+    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_MAX_ALLOC_RETRIES
+    _LIFETIME_MAX_ALLOCATED_GB = 0.0
+    _LIFETIME_MAX_RESERVED_GB = 0.0
+    _LAST_MAX_ALLOC_RETRIES = 0
+
+
+def _get_process_rss_gb() -> float:
+    """Return current process resident set size (RSS) in GiB."""
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as f:
+            fields = f.read().split()
+        if len(fields) >= 2:
+            return (int(fields[1]) * os.sysconf("SC_PAGE_SIZE")) / (1024**3)
+    except Exception:
+        pass
+    try:
+        return psutil.Process().memory_info().rss / (1024**3)
+    except Exception:
+        return 0.0
+
+
+def compute_device_memory_metrics(
+    *,
+    reset_step_peak: bool = True,
+    step_compute_s: Optional[float] = None,
+    data_wait_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Device + host memory metrics (and optional step timing), reduced across all ranks.
 
     Shared by :class:`EnvironMeter` (single model) and
     :class:`veomni.utils.omni_helper.OmniEnvironMeter` (OmniModel) — these are
     module-agnostic and depend only on the device, so both meters report them
     identically. Used memory and usage take the max over ranks, available host
-    memory the min, so rank 0's log shows the host closest to running out.
+    memory and minimum rank peak memory use negated max-reduction in the same
+    single collective so zero extra collectives are issued.
     """
-    allocated_memory = get_torch_device().max_memory_allocated()
-    reserved_memory = get_torch_device().max_memory_reserved()
-    # The Intel GPU caching allocator does not count retries.
-    num_alloc_retries = get_torch_device().memory_stats().get("num_alloc_retries", 0)
-    cpu_memory_info = psutil.virtual_memory()
-    # One max-reduce: the min of available memory is the max of its negation.
-    (
-        allocated_memory,
-        reserved_memory,
-        num_alloc_retries,
-        cpu_used_memory,
-        cpu_memory_usage,
-        neg_cpu_available_memory,
-    ) = all_reduce(
-        (
-            allocated_memory,
-            reserved_memory,
-            num_alloc_retries,
-            cpu_memory_info.used,
-            cpu_memory_info.percent,
-            -cpu_memory_info.available,
-        ),
-        op="max",
-    )
-    return {
-        "max_memory_allocated(GB)": allocated_memory / (1024**3),
-        "max_memory_reserved(GB)": reserved_memory / (1024**3),
+    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_MAX_ALLOC_RETRIES
+
+    dev = get_torch_device()
+    max_alloc_fn = getattr(dev, "max_memory_allocated", None)
+    raw_peak_allocated = float(max_alloc_fn()) if callable(max_alloc_fn) else 0.0
+    step_peak_allocated = raw_peak_allocated / (1024**3)
+
+    max_res_fn = getattr(dev, "max_memory_reserved", None)
+    raw_peak_reserved = float(max_res_fn()) if callable(max_res_fn) else 0.0
+
+    active_alloc_fn = getattr(dev, "memory_allocated", None)
+    active_allocated = float(active_alloc_fn()) / (1024**3) if callable(active_alloc_fn) else 0.0
+
+    # The Intel GPU caching allocator does not count retries, and CPU exposes no memory_stats.
+    memory_stats_fn = getattr(dev, "memory_stats", None)
+    memory_stats = memory_stats_fn() if callable(memory_stats_fn) else {}
+    num_alloc_retries = int(memory_stats.get("num_alloc_retries", 0)) if isinstance(memory_stats, dict) else 0
+
+    vram_total_gb = get_device_total_memory_bytes(dev) / (1024**3)
+    proc_rss_gb = _get_process_rss_gb()
+
+    try:
+        cpu_memory_info = psutil.virtual_memory()
+        cpu_used = float(cpu_memory_info.used)
+        cpu_percent = float(cpu_memory_info.percent)
+        cpu_avail = float(cpu_memory_info.available)
+    except Exception:
+        cpu_used = 0.0
+        cpu_percent = 0.0
+        cpu_avail = 0.0
+
+    if reset_step_peak:
+        reset_peak_memory_stats(dev)
+
+    # One max-reduce: the min of a non-negative metric is -max(-x).
+    # Keep the first 6 slots aligned with legacy callers/tests, and append new
+    # per-step memory and optional timing metrics into the same collective.
+    packed: List[float] = [
+        raw_peak_allocated,
+        raw_peak_reserved,
+        float(num_alloc_retries),
+        cpu_used,
+        cpu_percent,
+        -cpu_avail,
+        -step_peak_allocated,
+        active_allocated,
+        proc_rss_gb,
+    ]
+    if step_compute_s is not None:
+        step_s = float(step_compute_s)
+        wait_s = float(data_wait_s or 0.0)
+        packed.extend([step_s, -step_s, wait_s])
+
+    reduced = list(all_reduce(tuple(packed), op="max"))
+    if len(reduced) < len(packed):
+        reduced.extend(packed[len(reduced) :])
+
+    max_step_alloc = float(reduced[0]) / (1024**3)
+    max_step_reserved = float(reduced[1]) / (1024**3)
+    max_retries = int(round(float(reduced[2])))
+    cpu_used_memory = float(reduced[3])
+    cpu_memory_usage = float(reduced[4])
+    neg_cpu_available_memory = float(reduced[5])
+    min_step_alloc = max(0.0, -float(reduced[6]))
+    max_active_alloc = float(reduced[7])
+    max_proc_rss_gb = float(reduced[8])
+
+    _LIFETIME_MAX_ALLOCATED_GB = max(_LIFETIME_MAX_ALLOCATED_GB, max_step_alloc)
+    _LIFETIME_MAX_RESERVED_GB = max(_LIFETIME_MAX_RESERVED_GB, max_step_reserved)
+    step_alloc_retries = max(0, max_retries - _LAST_MAX_ALLOC_RETRIES)
+    _LAST_MAX_ALLOC_RETRIES = max_retries
+
+    metrics: Dict[str, Any] = {
+        "max_memory_allocated(GB)": _LIFETIME_MAX_ALLOCATED_GB,
+        "max_memory_reserved(GB)": _LIFETIME_MAX_RESERVED_GB,
+        "num_alloc_retries": max_retries,
+        "max_num_alloc_retries": max_retries,
         "cpu_used_memory(GB)": cpu_used_memory / (1024**3),
         "cpu_available_memory(GB)": -neg_cpu_available_memory / (1024**3),
         "cpu_memory_usage(%)": cpu_memory_usage,
-        "num_alloc_retries": num_alloc_retries,
+        "memory/step_peak_allocated(GB)": max_step_alloc,
+        "memory/rank_min_peak_allocated(GB)": min_step_alloc,
+        "memory/step_peak_reserved(GB)": max_step_reserved,
+        "memory/active_allocated(GB)": max_active_alloc,
+        "memory/step_alloc_retries": step_alloc_retries,
+        "memory/proc_rss(GB)": max_proc_rss_gb,
     }
+    if vram_total_gb > 0:
+        metrics["memory/vram_total(GB)"] = vram_total_gb
+        metrics["memory/headroom(GB)"] = vram_total_gb - max_step_reserved
+
+    if step_compute_s is not None:
+        max_step_s = float(reduced[9])
+        min_step_s = max(0.0, -float(reduced[10]))
+        max_data_wait_s = float(reduced[11])
+        metrics["timing/max_rank_step_time(s)"] = max_step_s
+        metrics["timing/min_rank_step_time(s)"] = min_step_s
+        metrics["timing/straggler_ratio"] = max_step_s / max(min_step_s, 1e-9) if max_step_s > 0 else 1.0
+        metrics["timing/max_rank_data_wait_time(s)"] = max_data_wait_s
+
+    return metrics
 
 
 class EnvironMeter:
@@ -209,6 +315,8 @@ class EnvironMeter:
         data_path (str, optional): The data path for multi-source dataloader. Defaults to "".
         empty_cache_steps (int, optional): The number of steps to empty the cache. Defaults to 500.
     """
+
+    supports_step_timing: bool = True
 
     def __init__(
         self,
@@ -238,6 +346,7 @@ class EnvironMeter:
         self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True
+        self._padding_micro_batches = 0
 
         if self.enable_multisource:
             if dataloader is None or data_path is None:
@@ -276,9 +385,16 @@ class EnvironMeter:
             self.multisource_tracker.load_state_dict(state_dict["multisource_tracker"])
 
     def add(self, micro_batch: Union[Dict[str, "torch.Tensor"], List[Dict[str, "torch.Tensor"]]]) -> None:
+        if isinstance(micro_batch, dict) and micro_batch.get("padding_flag", False):
+            self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
+            return
+
         if getattr(self.config, "condition_model_type", None) is None:  # hf model
             if isinstance(micro_batch, List):
                 for sample in micro_batch:
+                    if isinstance(sample, dict) and sample.get("padding_flag", False):
+                        self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
+                        continue
                     self.batch_seqlens.extend(_compute_seqlens(sample))
                     self.images_seqlens.extend(_compute_image_seqlens(sample, self.config))
                     self._record_token_stats(sample)
@@ -291,6 +407,16 @@ class EnvironMeter:
                 if self.enable_multisource:
                     self.batch_ds_idx.extend(_get_multisource_ds_idx(micro_batch))
         else:
+            if isinstance(micro_batch, List):
+                filtered = []
+                for sample in micro_batch:
+                    if isinstance(sample, dict) and sample.get("padding_flag", False):
+                        self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
+                    else:
+                        filtered.append(sample)
+                if not filtered:
+                    return
+                micro_batch = filtered
             seq_lens, model_metadata = self._flops_metadata_callback(micro_batch)
             self.batch_seqlens.extend(seq_lens)
             for name, values in model_metadata.items():
@@ -363,6 +489,9 @@ class EnvironMeter:
         global_step: int,
         lora_config: Optional["VeOmniLoraConfig"] = None,
         freeze_vit: Optional[bool] = None,
+        *,
+        step_compute_s: Optional[float] = None,
+        data_wait_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         flops_kwargs = {}
         if self.images_seqlens:
@@ -371,7 +500,7 @@ class EnvironMeter:
         if lora_config is not None:
             if self.supports_lora_flops:
                 flops_kwargs["lora_config"] = lora_config
-            elif not self._warned_unsupported_lora_flops:
+            elif not getattr(self, "_warned_unsupported_lora_flops", False):
                 logger.warning_rank0(
                     "LoRA FLOPs are unavailable because the configured FLOP counter does not accept "
                     "VeOmniLoraConfig. Returning zero FLOPs so training can continue."
@@ -395,6 +524,7 @@ class EnvironMeter:
             op="sum",
             group=self.parallel_state.dp_group,
         )
+        flops_known = float(math.isfinite(flops_promised) and flops_promised > 0)
         flops_promised = flops_promised * self.world_size
         mfu = flops_achieved / flops_promised if flops_promised else 0
 
@@ -409,6 +539,7 @@ class EnvironMeter:
             "flops_achieved(T)": flops_achieved,
             "flops_promised(T)": flops_promised,
             "mfu": mfu,
+            "environ/flops_known": flops_known,
             "training/avg_effective_len": avg_effective_len,
             "training/avg_sample_seq_len": avg_sample_seq_len,
             "tokens_per_second(M)": tokens_per_second / 1e6,
@@ -416,10 +547,22 @@ class EnvironMeter:
             "consume_tokens(B)": self.consume_tokens / 1e9,
             "consumed_chunk_num": self.consume_chunks,
         }
-        metrics.update(compute_device_memory_metrics())
+        if step_compute_s is None and data_wait_s is None:
+            mem_metrics = compute_device_memory_metrics()
+        else:
+            try:
+                mem_metrics = compute_device_memory_metrics(
+                    step_compute_s=step_compute_s,
+                    data_wait_s=data_wait_s,
+                )
+            except TypeError:
+                mem_metrics = compute_device_memory_metrics()
+        metrics.update(mem_metrics)
+
         stats = self._batch_token_stats
         local_loss = sum(item[2] for item in stats)
-        complete = int(bool(stats) and self._batch_token_stats_complete)
+        complete = int(bool(stats) and getattr(self, "_batch_token_stats_complete", True))
+        local_padding_mb = int(getattr(self, "_padding_micro_batches", 0))
         sp_enabled = getattr(self.parallel_state, "sp_enabled", False)
         sp_size = self.parallel_state.sp_size if sp_enabled else 1
         if sp_enabled:
@@ -428,7 +571,7 @@ class EnvironMeter:
                 op="sum",
                 group=self.parallel_state.sp_group,
             )
-        capacity, aligned, loss_tokens, complete_ranks, source_tokens = all_reduce(
+        capacity, aligned, loss_tokens, complete_ranks, source_tokens, padding_micro_batches = all_reduce(
             torch.tensor(
                 [
                     sum(item[0] for item in stats),
@@ -436,6 +579,7 @@ class EnvironMeter:
                     local_loss,
                     complete,
                     sum(item[3] for item in stats),
+                    local_padding_mb,
                 ],
                 dtype=torch.int64,
                 device=get_device_type(),
@@ -443,6 +587,8 @@ class EnvironMeter:
             op="sum",
             group=self.parallel_state.dp_group,
         )
+        if int(padding_micro_batches) > 0:
+            metrics["environ/padding_micro_batches"] = int(padding_micro_batches)
         if complete_ranks and complete_ranks == sp_size * dist.get_world_size(group=self.parallel_state.dp_group):
             metrics.update(
                 {
@@ -476,6 +622,7 @@ class EnvironMeter:
         self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True
+        self._padding_micro_batches = 0
 
         return metrics
 
@@ -720,7 +867,7 @@ def print_device_mem_info(prompt: str = "VRAM usage") -> None:
         print_cpu_memory_info()
     else:
         memory_allocated = get_torch_device().memory_allocated() / (1024**3)
-        max_memory_allocated = get_torch_device().max_memory_allocated() / (1024**3)
+        max_memory_allocated = max(get_torch_device().max_memory_allocated() / (1024**3), _LIFETIME_MAX_ALLOCATED_GB)
         logger.info_rank0(f"{prompt}: cur {memory_allocated:.2f}GB, max {max_memory_allocated:.2f}GB.")
 
 
@@ -966,6 +1113,23 @@ def create_profiler(
         if profile_memory and hasattr(memory, "_dump_snapshot"):
             memory._dump_snapshot(gpu_memory_file)
             logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
+
+        try:
+            from .profile_summary import export_profile_summary
+
+            summary_dir = CACHE_DIR if trace_dir.startswith("hdfs://") else trace_dir
+            summary_file = export_profile_summary(
+                trace_file,
+                output_dir=summary_dir,
+                global_rank=global_rank,
+                gpu_memory_file=gpu_memory_file if profile_memory else None,
+            )
+            if summary_file and trace_dir.startswith("hdfs://"):
+                copy(summary_file, trace_dir)
+        except ImportError:
+            pass
+        except Exception as e:
+            logger.warning(f"Failed to generate profile summary from {trace_file}: {e}")
 
         if trace_dir.startswith("hdfs://"):
             copy(trace_file, trace_dir)

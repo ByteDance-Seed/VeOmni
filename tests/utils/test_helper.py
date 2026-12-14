@@ -16,12 +16,14 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, VeOmniArguments, parse_args
 from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.lora import VeOmniLoraConfig
-from veomni.utils import helper
+from veomni.utils import helper, omni_helper
 from veomni.utils.device import (
     get_device_rng_state,
+    get_device_total_memory_bytes,
     get_device_type,
     get_dist_comm_backend,
     get_torch_device,
+    reset_peak_memory_stats,
     set_device_rng_state,
 )
 
@@ -260,9 +262,13 @@ def save_determinism_state():
 
 @pytest.fixture(autouse=True)
 def _restore_determinism_state():
-    """Apply :func:`save_determinism_state` around every test in this file."""
+    """Apply :func:`save_determinism_state` and reset memory watermarks around every test."""
+    helper._reset_memory_meter_state()
     with save_determinism_state():
-        yield
+        try:
+            yield
+        finally:
+            helper._reset_memory_meter_state()
 
 
 def test_full_determinism_strict_controls_warn_only(monkeypatch):
@@ -418,6 +424,222 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
             assert torch.equal(before[index], after[index]), f"device {index} RNG state was not restored"
     finally:
         device_module.set_device(previous_device)
+
+
+def test_device_memory_helpers_handle_cpu_and_mocks():
+    bare_device = SimpleNamespace()
+    reset_peak_memory_stats(bare_device)
+    assert get_device_total_memory_bytes(bare_device) == 0
+
+    events = []
+    mock_device = SimpleNamespace(
+        current_device=lambda: 2,
+        get_device_properties=lambda idx: SimpleNamespace(total_memory=(80 if idx == 2 else 0) * 1024**3),
+        reset_peak_memory_stats=lambda: events.append("reset"),
+    )
+    assert get_device_total_memory_bytes(mock_device) == 80 * 1024**3
+    reset_peak_memory_stats(mock_device)
+    assert events == ["reset"]
+
+    broken_device = SimpleNamespace(
+        get_device_properties=lambda idx: (_ for _ in ()).throw(RuntimeError("driver unavailable")),
+        reset_peak_memory_stats=lambda: (_ for _ in ()).throw(RuntimeError("not initialized")),
+    )
+    assert get_device_total_memory_bytes(broken_device) == 0
+    reset_peak_memory_stats(broken_device)
+
+
+def test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing(monkeypatch):
+    helper._reset_memory_meter_state()
+    state = {
+        "peak_alloc_gb": 20.0,
+        "peak_res_gb": 24.0,
+        "active_gb": 12.0,
+        "retries": 2,
+        "reset_calls": 0,
+        "peak_read_before_reset": [],
+    }
+
+    def max_alloc():
+        return int(state["peak_alloc_gb"] * 1024**3)
+
+    def max_res():
+        return int(state["peak_res_gb"] * 1024**3)
+
+    def reset_peak():
+        state["peak_read_before_reset"].append((state["peak_alloc_gb"], state["peak_res_gb"]))
+        state["reset_calls"] += 1
+        state["peak_alloc_gb"] = state["active_gb"]
+        state["peak_res_gb"] = state["active_gb"] + 2.0
+
+    fake_device = SimpleNamespace(
+        max_memory_allocated=max_alloc,
+        max_memory_reserved=max_res,
+        memory_allocated=lambda: int(state["active_gb"] * 1024**3),
+        memory_stats=lambda: {"num_alloc_retries": state["retries"]},
+        reset_peak_memory_stats=reset_peak,
+        current_device=lambda: 0,
+        get_device_properties=lambda idx: SimpleNamespace(total_memory=80 * 1024**3),
+    )
+
+    all_reduce_calls = []
+    # Peer rank has lower peak allocated (14 GB), lower step time (1.0 s), and higher data wait (0.4 s).
+    peer_rank = [
+        14 * 1024**3,  # raw_peak_allocated
+        20 * 1024**3,  # raw_peak_reserved
+        1.0,  # retries
+        2 * 1024**3,  # cpu_used
+        25.0,  # cpu_percent
+        -6 * 1024**3,  # -cpu_avail
+        -14.0,  # -step_peak_allocated -> min peak is 14 GB
+        10.0,  # active_allocated
+        1.5,  # proc_rss_gb
+        1.0,  # step_compute_s
+        -1.0,  # -step_compute_s -> min step time is 1.0 s
+        0.4,  # data_wait_s
+    ]
+
+    def fake_all_reduce(values, op="max"):
+        assert op == "max"
+        all_reduce_calls.append(list(values))
+        return [max(a, b) for a, b in zip(values, peer_rank[: len(values)])]
+
+    monkeypatch.setattr(helper, "get_torch_device", lambda: fake_device)
+    monkeypatch.setattr(helper, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(
+        helper.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(used=1 * 1024**3, available=7 * 1024**3, percent=12.5),
+    )
+    monkeypatch.setattr(helper, "_get_process_rss_gb", lambda: 0.75)
+
+    # Step 1: peak 20 GB allocated, 24 GB reserved, 2 retries, 2.5s compute vs 1.0s peer -> 2.5x straggler.
+    m1 = helper.compute_device_memory_metrics(step_compute_s=2.5, data_wait_s=0.1)
+    assert len(all_reduce_calls) == 1, "memory + timing reduction must use a single collective"
+    assert state["reset_calls"] == 1
+    assert state["peak_read_before_reset"] == [(20.0, 24.0)]
+    assert m1["max_memory_allocated(GB)"] == pytest.approx(20.0)
+    assert m1["max_memory_reserved(GB)"] == pytest.approx(24.0)
+    assert m1["memory/step_peak_allocated(GB)"] == pytest.approx(20.0)
+    assert m1["memory/rank_min_peak_allocated(GB)"] == pytest.approx(14.0)
+    assert m1["memory/step_peak_reserved(GB)"] == pytest.approx(24.0)
+    assert m1["memory/active_allocated(GB)"] == pytest.approx(12.0)
+    assert m1["memory/vram_total(GB)"] == pytest.approx(80.0)
+    assert m1["memory/headroom(GB)"] == pytest.approx(56.0)
+    assert m1["memory/step_alloc_retries"] == 2
+    assert m1["max_num_alloc_retries"] == 2
+    assert m1["memory/proc_rss(GB)"] == pytest.approx(1.5)
+    assert m1["timing/max_rank_step_time(s)"] == pytest.approx(2.5)
+    assert m1["timing/min_rank_step_time(s)"] == pytest.approx(1.0)
+    assert m1["timing/straggler_ratio"] == pytest.approx(2.5)
+    assert m1["timing/max_rank_data_wait_time(s)"] == pytest.approx(0.4)
+
+    # Step 2: peak dropped to 15 GB allocated / 18 GB reserved on rank 0 (peer 14 GB / 20 GB),
+    # retries unchanged at 2 -> lifetime watermark stays 20/24 while step peak drops to 15/20!
+    state["peak_alloc_gb"] = 15.0
+    state["peak_res_gb"] = 18.0
+    m2 = helper.compute_device_memory_metrics(reset_step_peak=False)
+    assert len(all_reduce_calls) == 2
+    assert state["reset_calls"] == 1
+    assert m2["max_memory_allocated(GB)"] == pytest.approx(20.0)
+    assert m2["max_memory_reserved(GB)"] == pytest.approx(24.0)
+    assert m2["memory/step_peak_allocated(GB)"] == pytest.approx(15.0)
+    assert m2["memory/rank_min_peak_allocated(GB)"] == pytest.approx(14.0)
+    assert m2["memory/step_peak_reserved(GB)"] == pytest.approx(20.0)
+    assert m2["memory/headroom(GB)"] == pytest.approx(60.0)
+    assert m2["memory/step_alloc_retries"] == 0
+    assert "timing/straggler_ratio" not in m2
+
+    # Step 3: retries jump from 2 to 5 -> step delta is 3.
+    state["retries"] = 5
+    m3 = helper.compute_device_memory_metrics()
+    assert m3["memory/step_alloc_retries"] == 3
+    assert m3["max_num_alloc_retries"] == 5
+
+
+def test_padding_guard_and_step_timing_in_meter(monkeypatch):
+    # Verify padding guard on bare object.__new__(EnvironMeter) without __init__.
+    bare = object.__new__(helper.EnvironMeter)
+    assert bare.supports_step_timing is True
+    bare.add({"padding_flag": True, "attention_mask": torch.ones(1, 16)})
+    assert bare._padding_micro_batches == 1
+
+    monkeypatch.setattr(helper.dist, "get_world_size", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(helper, "all_reduce", lambda values, **kwargs: values)
+    monkeypatch.setattr(helper, "get_device_type", lambda: "cpu")
+
+    seen_timing = []
+
+    def fake_mem_metrics(*, step_compute_s=None, data_wait_s=None, **kwargs):
+        seen_timing.append((step_compute_s, data_wait_s))
+        return {"timing/straggler_ratio": 1.25}
+
+    monkeypatch.setattr(helper, "compute_device_memory_metrics", fake_mem_metrics)
+    meter = helper.EnvironMeter(
+        config=SimpleNamespace(model_type="qwen3"),
+        global_batch_size=2,
+        empty_cache_steps=0,
+        parallel_state=SimpleNamespace(dp_group=None, sp_enabled=False),
+    )
+    meter.estimate_flops = lambda seqlens, dt, **kw: (float(sum(seqlens)), 100.0)
+
+    meter.add({"attention_mask": torch.ones(1, 10, dtype=torch.long)})
+    meter.add({"attention_mask": torch.ones(1, 999, dtype=torch.long), "padding_flag": True})
+    assert meter.batch_seqlens == [10]
+
+    metrics = meter.step(delta_time=1.0, global_step=1, step_compute_s=0.8, data_wait_s=0.05)
+    assert seen_timing == [(0.8, 0.05)]
+    assert metrics["consume_tokens(M)"] == pytest.approx(10 / 1e6)
+    assert metrics["flops_achieved(T)"] == pytest.approx(10.0)
+    assert metrics["environ/padding_micro_batches"] == 1
+    assert metrics["timing/straggler_ratio"] == pytest.approx(1.25)
+    assert not any(
+        k.startswith("training/") and k not in {"training/avg_effective_len", "training/avg_sample_seq_len"}
+        for k in metrics
+    )
+
+    # Zero-arg monkeypatched compute_device_memory_metrics must still work when timing kwargs are passed.
+    monkeypatch.setattr(helper, "compute_device_memory_metrics", lambda: {"stubbed": 1})
+    meter.add({"attention_mask": torch.ones(1, 6, dtype=torch.long)})
+    fallback_metrics = meter.step(delta_time=1.0, global_step=2, step_compute_s=0.5, data_wait_s=0.01)
+    assert fallback_metrics["stubbed"] == 1
+    assert "environ/padding_micro_batches" not in fallback_metrics
+
+
+def test_omni_meter_padding_dummy_items_and_timing_fallback(monkeypatch):
+    monkeypatch.setattr(omni_helper.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(omni_helper, "all_reduce", lambda values, **kwargs: list(values))
+    monkeypatch.setattr(omni_helper, "get_device_flops", lambda: 100.0)
+    monkeypatch.setattr(omni_helper, "get_parallel_state", lambda: SimpleNamespace(dp_group=None))
+
+    # Zero-arg lambda monkeypatch (matching test_step_metrics_callback.py) must survive timing kwargs.
+    monkeypatch.setattr(omni_helper, "compute_device_memory_metrics", lambda: {})
+
+    meter = omni_helper.OmniEnvironMeter(global_batch_size=2, empty_cache_steps=0)
+    assert meter.supports_step_timing is True
+
+    real_item = SimpleNamespace(is_dummy=False)
+    dummy_item = SimpleNamespace(is_dummy=True)
+    meter.add({"conversation_list": [[real_item, dummy_item], [{"is_dummy": True}]]})
+    meter.add({"conversation_list": [[real_item]], "padding_flag": True})
+
+    assert meter.batch_count == 2
+    assert meter._padding_micro_batches == 1
+    assert meter._dummy_items == 2
+
+    metrics = meter.step(
+        delta_time=1.0,
+        global_step=1,
+        module_metrics={"backbone": (20.0, [10, 10])},
+        step_compute_s=0.9,
+        data_wait_s=0.1,
+    )
+    assert metrics["consumed_chunk_num"] == 2
+    assert metrics["environ/padding_micro_batches"] == 1
+    assert metrics["omni/dummy_items"] == 2
+    assert not any(k.startswith("training/") for k in metrics)
+    assert meter._padding_micro_batches == 0
+    assert meter._dummy_items == 0
 
 
 if __name__ == "__main__":

@@ -168,6 +168,33 @@ def empty_cache() -> None:
         device.empty_cache()
 
 
+def reset_peak_memory_stats(device_mod: Any = None) -> None:
+    """Reset peak accelerator memory statistics when supported by the active device."""
+    dev = get_torch_device() if device_mod is None else device_mod
+    reset_fn = getattr(dev, "reset_peak_memory_stats", None)
+    if callable(reset_fn):
+        try:
+            reset_fn()
+        except Exception:
+            pass
+
+
+def get_device_total_memory_bytes(device_mod: Any = None) -> int:
+    """Return total physical memory in bytes for the active accelerator, or 0 if unavailable."""
+    dev = get_torch_device() if device_mod is None else device_mod
+    get_props = getattr(dev, "get_device_properties", None)
+    if not callable(get_props):
+        return 0
+    try:
+        current_dev_fn = getattr(dev, "current_device", None)
+        idx = current_dev_fn() if callable(current_dev_fn) else 0
+        props = get_props(idx)
+        total_memory = getattr(props, "total_memory", 0)
+        return int(total_memory) if total_memory and total_memory > 0 else 0
+    except Exception:
+        return 0
+
+
 def set_device(device: torch.types.Device) -> None:
     """Execute set device operation."""
     get_torch_device().set_device(device)
