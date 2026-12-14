@@ -198,6 +198,11 @@ def _packed_context_parallel_call(
     goes to the eager row. Only sample boundaries can start such a run, so the
     launch count is bounded by the short samples of the packing, not by the shard.
     """
+    if q.shape[0] != 1:
+        # The slices are row ranges of one packed sequence and the shard is a range of
+        # its rows, so a batch axis has no meaning here.
+        raise ValueError(f"A packed context-parallel shard holds one packed sequence, got batch size {q.shape[0]}")
+
     compressed_starts: list[int] = []
     compressed_rows = 0
     for start, end in slices:

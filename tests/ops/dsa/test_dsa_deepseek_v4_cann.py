@@ -545,7 +545,13 @@ def _assert_same_selection(actual: tuple[Tensor, Tensor], expected: tuple[Tensor
     not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
     reason="CANN Lightning Indexer requires Ascend NPU and cann_ops_transformer",
 )
-@pytest.mark.parametrize("segment_lengths", [(64,), (37, 64, 27)], ids=["causal", "packed"])
+@pytest.mark.parametrize(
+    "segment_lengths",
+    [(64,), (37, 64, 27), (37, 3, 64)],
+    # The last case keeps a sample shorter than ``compress_ratio``, so its segment
+    # owns no compressed row at all and the TND call carries an empty KV segment.
+    ids=["causal", "packed", "packed_short_sample"],
+)
 def test_cann_matches_eager(segment_lengths: tuple[int, ...]):
     torch.manual_seed(3)
     device = get_device_type()
@@ -576,8 +582,18 @@ def test_cann_matches_eager(segment_lengths: tuple[int, ...]):
     not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
     reason="CANN Lightning Indexer requires Ascend NPU and cann_ops_transformer",
 )
+@pytest.mark.parametrize(
+    "segment_lengths",
+    [(37, 64, 27), (37, 3, 64, 24)],
+    # The second case puts a sample shorter than ``compress_ratio`` inside the
+    # shard, so one KV segment of the TND call has no compressed rows and only
+    # its neighbours do.
+    ids=["boundary_sample", "short_sample"],
+)
 @pytest.mark.parametrize("cp_rank", [0, 1], ids=["first_rank", "last_rank"])
-def test_cann_matches_eager_packed_context_parallel(cp_rank: int, monkeypatch: pytest.MonkeyPatch):
+def test_cann_matches_eager_packed_context_parallel(
+    segment_lengths: tuple[int, ...], cp_rank: int, monkeypatch: pytest.MonkeyPatch
+):
     # A packed CP shard: one sample spans the shard boundary, so the per-sample
     # calls must reproduce the truncated tail (rank 1) or the truncated head
     # (rank 0) against the same replicated packed table and global ranges eager
@@ -586,7 +602,6 @@ def test_cann_matches_eager_packed_context_parallel(cp_rank: int, monkeypatch: p
     _install_context_parallel(monkeypatch, cp_rank, cp_size=2)
     device = get_device_type()
     heads, dim, topk = 32, 128, 8
-    segment_lengths = (37, 64, 27)
     seq_len = sum(segment_lengths) // 2
     compressed_len = sum(length // _RATE for length in segment_lengths)
     bounds = torch.tensor((0, *segment_lengths)).cumsum(0).tolist()
@@ -1169,6 +1184,61 @@ def test_sparse_flash_mla_matches_eager_on_ascend(seq_len: int):
         torch.testing.assert_close(actual_grad.float(), expected_grad.float(), atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="CANN Sparse FlashMLA requires Ascend NPU and cann_ops_transformer",
+)
+def test_sparse_flash_mla_matches_eager_on_a_packed_context_parallel_shard(cp_shard: None):
+    """Compare the packed TND shard call, forward and every gradient, with eager.
+
+    The packed sequence is 32 rows over ``cp_size=2``, so this rank owns rows
+    ``[16, 32)``: two samples intersect it and both carry compressed rows, which
+    makes the shard a single TND call whose KV segments are longer than its query
+    segments. Those prefixes are what the narrowed buffer and the per-segment
+    remainders describe, so a wrong origin there moves the rows compared here.
+    """
+    torch.manual_seed(5)
+    device = get_device_type()
+    slices = ((0, 9), (9, 19), (19, 32))
+    query_offset = 16
+    q = torch.randn(1, 16, _ATTN_HEADS, _ATTN_DIM, device=device).to(torch.bfloat16).requires_grad_()
+    ori_kv = torch.randn(1, 32, _ATTN_DIM, device=device).to(torch.bfloat16).requires_grad_()
+    cmp_kv = torch.randn(1, 7, _ATTN_DIM, device=device).to(torch.bfloat16).requires_grad_()
+    sink = (torch.randn(_ATTN_HEADS, device=device) * 0.5).requires_grad_()
+    # Positions restart in every sample, so rows 16..18 continue the second sample
+    # at 7..9 while rows 19..31 are the third sample's first 13 rows.
+    position_ids = torch.cat([torch.arange(7, 10), torch.arange(13)]).unsqueeze(0).to(device)
+    # Every row selects the compressed rows its own sample has closed so far, in the
+    # global coordinates the selection contract uses: the second sample owns rows
+    # ``[2, 4)`` and the third ``[4, 7)``.
+    selected = torch.full((1, 16, 5), -1, dtype=torch.int32, device=device)
+    for row in range(16):
+        sample_start, position = (2, 7 + row) if row < 3 else (4, row - 3)
+        visible = (position + 1) // _RATE
+        selected[0, row, :visible] = torch.arange(visible, dtype=torch.int32, device=device) + sample_start
+    operands = (q, ori_kv, cmp_kv, sink, position_ids)
+    kwargs = {
+        "sliding_window": _WINDOW,
+        "compress_ratio": _RATE,
+        "candidates": CompressedCandidates(topk_indices=selected),
+        "packed_sequence_slices": slices,
+        "query_offset": query_offset,
+    }
+
+    expected = resolve_op("dsa_attention", "deepseek_v4", "eager").wrapper(*operands, **kwargs)
+    actual = resolve_op("dsa_attention", "deepseek_v4", "cann").wrapper(*operands, **kwargs)
+    torch.testing.assert_close(actual, expected, atol=5e-2, rtol=5e-2)
+
+    rows = torch.randn_like(expected)
+    inputs = (q, ori_kv, cmp_kv, sink)
+    expected_grads = torch.autograd.grad(expected, inputs, rows, allow_unused=True)
+    actual_grads = torch.autograd.grad(actual, inputs, rows, allow_unused=True)
+    for name, expected_grad, actual_grad in zip(("q", "ori_kv", "cmp_kv", "sink"), expected_grads, actual_grads):
+        assert actual_grad is not None and torch.isfinite(actual_grad).all(), f"{name} gradient is not finite"
+        torch.testing.assert_close(actual_grad.float(), expected_grad.float(), atol=5e-2, rtol=5e-2)
+
+
 def test_attention_rejects_a_selection_narrower_than_the_kernel_serves():
     # The shape the parity case used to run: 16 indices over a 75-row table. On CANN
     # 9.2.1 the kernel keeps the eager direction in the forward (cosine 0.998) but
@@ -1252,6 +1322,42 @@ def test_sparse_flash_mla_rejects_kv_extents_without_packed_segments():
         )
 
 
+def test_sparse_flash_mla_rejects_packed_slices_that_do_not_cover_the_buffers(monkeypatch: pytest.MonkeyPatch):
+    # A TND geometry has to cover the packed query rows with non-empty slices and the
+    # KV buffer exactly, whether the KV extents are stated per segment or implied by
+    # the slices themselves.
+    monkeypatch.setattr(vendor_flash_mla, "_custom_ops", lambda: object())
+    q = torch.zeros(1, 12, 1, 8, dtype=torch.bfloat16)
+    ori_kv = torch.zeros(1, 15, 1, 8, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="at least one query row"):
+        vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, None, None, packed_sequence_slices=((0, 12), (12, 12)))
+    with pytest.raises(ValueError, match="must span the complete KV buffer"):
+        vendor_flash_mla.npu_sparse_flash_mla(q, ori_kv, None, None, packed_sequence_slices=((0, 6), (6, 12)))
+
+
+def test_packed_context_parallel_rejects_a_batch_axis():
+    # The slices are row ranges of one packed sequence, so the shard's single TND call
+    # cannot state a batch axis.
+    q = torch.zeros(2, 6, _ATTN_HEADS, _ATTN_DIM, dtype=torch.bfloat16)
+    ori_kv = torch.zeros(2, 9, 1, _ATTN_DIM, dtype=torch.bfloat16)
+    cmp_kv = torch.zeros(2, 2, 1, _ATTN_DIM, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="holds one packed sequence"):
+        cann_attention._packed_context_parallel_call(
+            q,
+            ori_kv,
+            cmp_kv,
+            torch.zeros(_ATTN_HEADS),
+            None,
+            ((0, 9),),
+            0,
+            sliding_window=_WINDOW,
+            compress_ratio=_RATE,
+            sm_scale=None,
+        )
+
+
 def test_sparse_flash_mla_builds_the_tnd_plan_once_per_geometry(monkeypatch: pytest.MonkeyPatch):
     class _VendorOps:
         def __init__(self) -> None:
@@ -1283,6 +1389,39 @@ def test_sparse_flash_mla_builds_the_tnd_plan_once_per_geometry(monkeypatch: pyt
         )
         assert len(ops.metadata_calls) == 1
     finally:
+        vendor_flash_mla.get_sparse_flash_mla_tnd_plan.cache_clear()
+
+
+def test_sparse_flash_mla_builds_the_tnd_grad_metadata_once_per_geometry(monkeypatch: pytest.MonkeyPatch):
+    class _VendorOps:
+        def __init__(self) -> None:
+            self.grad_calls: list[dict[str, Any]] = []
+
+        def sparse_flash_mla_metadata(self, **kwargs: Any) -> Tensor:
+            return torch.empty(1, dtype=torch.int32)
+
+        def sparse_flash_mla_grad_metadata(self, **kwargs: Any) -> Tensor:
+            self.grad_calls.append(kwargs)
+            return torch.empty(1, dtype=torch.int32)
+
+    ops = _VendorOps()
+    monkeypatch.setattr(vendor_flash_mla, "_custom_ops", lambda: ops)
+    try:
+        first = vendor_flash_mla.get_sparse_flash_mla_tnd_grad_metadata(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+        # The gradient metadata describes the same geometry as the forward plan, so the
+        # same host lengths reuse it instead of rebuilding it on every layer's backward.
+        second = vendor_flash_mla.get_sparse_flash_mla_tnd_grad_metadata(
+            (6, 6), (9, 6), _RATE, 2, 1, 512, 3, True, 4, 3, 127, 0, torch.device("cpu")
+        )
+        assert first is second
+        assert len(ops.grad_calls) == 1
+        assert ops.grad_calls[0]["cu_seqlens_ori_kv"].tolist() == [0, 9, 15]
+        assert (ops.grad_calls[0]["batch_size"], ops.grad_calls[0]["max_seqlen_ori_kv"]) == (2, 9)
+        assert ops.grad_calls[0]["layout_q"] == "TND"
+    finally:
+        vendor_flash_mla.get_sparse_flash_mla_tnd_grad_metadata.cache_clear()
         vendor_flash_mla.get_sparse_flash_mla_tnd_plan.cache_clear()
 
 
