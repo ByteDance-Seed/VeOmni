@@ -694,3 +694,81 @@ def test_round_e4m3_bits_matches_pytorch_float8_e4m3fn_bitwise():
     assert torch.equal(torch.isnan(got), ref_nan)
     finite = ~ref_nan
     assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
+
+    # Non-FP32 inputs are upcast before bit manipulation rather than misread as int32.
+    bf16_raw = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16)
+    got_bf16 = _round_e4m3_bits(bf16_raw)
+    ref_bf16 = bf16_raw.float().to(torch.float8_e4m3fn).float()
+    assert torch.equal(torch.isnan(got_bf16), torch.isnan(ref_bf16))
+    finite_bf16 = ~torch.isnan(ref_bf16)
+    assert torch.equal(got_bf16[finite_bf16].view(torch.int32), ref_bf16[finite_bf16].view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("site", ["window", "compressed", "indexer"])
+def test_kv_round_bits_matches_native_at_model_sites(monkeypatch, site, dtype):
+    """Eager kv_round wiring matches native float8_e4m3fn cast across all three model sites."""
+    import importlib
+
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    gen = torch.Generator().manual_seed(910)
+    values = (
+        torch.randn(257, 256, generator=gen) * torch.exp2(torch.randint(-15, 12, (257, 1), generator=gen).float())
+    ).to(dtype)
+    values[0].zero_()
+    variant = "standard" if site == "window" else "fp4"
+    module = importlib.import_module(f"veomni.ops.kernels.kv_round.{variant}.eager")
+    op = module.fp8_roundtrip if site == "window" else module.fp4_roundtrip
+    kwargs = {"block_size": 32}
+    if site == "compressed":
+        kwargs = {"block_size": 16, "scale_fmt": "e4m3"}
+    elif site == "indexer":
+        kwargs["scale_fmt"] = "ue8m0"
+    expected = op(values, **kwargs)
+    monkeypatch.setattr(module, "round_e4m3", _round_e4m3_bits)
+    actual = op(values, **kwargs)
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(actual.view(bits), expected.view(bits))
+
+
+def test_kv_round_eager_avoids_tensor_left_shift(monkeypatch):
+    """Eager kv_round paths must avoid tensor << so Ascend CANN never falls back to AICPU LeftShift."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+
+    def _forbid_lshift(self, other):
+        raise AssertionError("tensor << is forbidden on kv_round eager path (triggers CANN AICPU LeftShift)")
+
+    monkeypatch.setattr(torch.Tensor, "__lshift__", _forbid_lshift)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    _round_e4m3_bits(x.float().clamp(-448.0, 448.0))
+    fp8_roundtrip(x, block_size=32)
+    fp4_roundtrip(x, block_size=16, scale_fmt="e4m3")
+    fp4_roundtrip(x, block_size=16, scale_fmt="ue8m0")
+
+
+def test_round_e4m3_dispatches_by_device(monkeypatch):
+    """``round_e4m3`` uses native fp8 cast off NPU and routes NPU tensors to ``_round_e4m3_bits``."""
+    from types import SimpleNamespace
+
+    from veomni.ops.kernels.kv_round import e4m3
+
+    called = []
+
+    def _spy(values):
+        called.append(values)
+        return values
+
+    monkeypatch.setattr(e4m3, "_round_e4m3_bits", _spy)
+
+    # Non-NPU tensor takes the native cast path without calling the bitwise fallback.
+    cpu_val = torch.tensor([1.25, -448.0], dtype=torch.float32)
+    assert torch.equal(e4m3.round_e4m3(cpu_val), cpu_val.to(torch.float8_e4m3fn).float())
+    assert not called
+
+    # Simulated NPU tensor routes to the bitwise fallback.
+    fake_npu = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert e4m3.round_e4m3(fake_npu) is fake_npu
+    assert called == [fake_npu]

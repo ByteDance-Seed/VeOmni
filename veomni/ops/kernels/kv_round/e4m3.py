@@ -26,6 +26,10 @@ def round_e4m3(values: Tensor) -> Tensor:
     On Ascend NPU, ``Tensor.to(torch.float8_e4m3fn)`` is unavailable on some
     hardware/CANN stacks, so we run a bitwise-equivalent FP32 implementation
     matching PyTorch's ``Float8_e4m3fn.h`` narrowing cast semantics.
+
+    TODO: Register a fused Ascend Triton / AscendC ``kv_round`` backend reusing
+    this bitwise E4M3 rounding math to eliminate intermediate HBM round-trips,
+    keeping this eager path as the accuracy reference.
     """
     if values.device.type != "npu":
         return values.to(torch.float8_e4m3fn).float()
