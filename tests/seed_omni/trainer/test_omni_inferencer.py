@@ -118,6 +118,7 @@ def test_extract_generated_text_keeps_only_filled_text_items():
     ("model_cfg", "expected_device_map", "expected_dtype"),
     [
         ({}, "auto", "auto"),
+        ({"dtype": "bfloat16"}, "auto", "auto"),
         ({"device_map": "cuda:0", "torch_dtype": "bfloat16"}, "cuda:0", torch.bfloat16),
     ],
 )

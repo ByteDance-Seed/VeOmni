@@ -148,9 +148,9 @@ class OmniInferencer:
         else:
             config = self.omni_model_runtime.to_hf_config()
             config.load_checkpoint_sidecars(self.checkpoint_root)
-            torch_dtype = self.args.model.launcher_config("torch_dtype")
+            torch_dtype = self.args.model.launcher_config("torch_dtype", "auto")
             if torch_dtype is None:
-                torch_dtype = self.args.model.launcher_config("dtype", "auto")
+                torch_dtype = "auto"
             if isinstance(torch_dtype, str) and torch_dtype != "auto":
                 resolved_dtype = getattr(torch, torch_dtype, None)
                 if not isinstance(resolved_dtype, torch.dtype):
