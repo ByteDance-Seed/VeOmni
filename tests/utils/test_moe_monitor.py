@@ -112,9 +112,9 @@ class TwoLayerModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2):
+def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2, *, collect_ep_balance: bool = False):
     """Fresh monitor + model with hooks wired in. Activates the singleton."""
-    monitor = MoERouterMonitor(num_experts=num_experts)
+    monitor = MoERouterMonitor(num_experts=num_experts, collect_ep_balance=collect_ep_balance)
     model = TwoLayerModel(num_experts=num_experts, top_k=top_k)
     attached = attach_moe_router_monitor(model, monitor)
     assert attached == 2, f"expected 2 routers attached, got {attached}"
@@ -188,7 +188,7 @@ def test_pause_resume_gates_accumulation():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_get_load_matrix_resets_counts(monkeypatch):
-    monitor, model = _make_monitor_and_attach()
+    monitor, model = _make_monitor_and_attach(collect_ep_balance=True)
     try:
         model.router0.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
         model.router1.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
@@ -302,7 +302,7 @@ def test_compute_metrics_empty_returns_empty():
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("physical", [False, True])
 def test_scalar_only_metrics_skip_image_builders_and_preserve_interval_state(monkeypatch, physical):
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=physical)
     routers = [nn.Identity(), nn.Identity()]
     for router in routers:
         monitor._register_layer(router)
@@ -355,7 +355,7 @@ def test_physical_plan_totals_include_checkpoint_recomputation(checkpointing):
     from torch.utils.checkpoint import checkpoint
     from transformers.modeling_layers import GradientCheckpointingLayer
 
-    monitor = MoERouterMonitor(num_experts=2)
+    monitor = MoERouterMonitor(num_experts=2, collect_ep_balance=True)
     router = nn.Identity()
     monitor._register_layer(router)
 
@@ -621,7 +621,7 @@ def _register_router_counts(monitor: MoERouterMonitor, num_layers: int = 1, *, d
     ],
 )
 def test_record_ep_balance_validation(args, match):
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     _register_router_counts(monitor)
     with pytest.raises(ValueError, match=match):
         monitor.record_ep_balance(*args)
@@ -629,7 +629,7 @@ def test_record_ep_balance_validation(args, match):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_record_ep_balance_requires_consistent_rank_width_across_layers():
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     _register_router_counts(monitor, num_layers=2)
     monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
     with pytest.raises(ValueError, match="rank.*size"):
@@ -638,7 +638,7 @@ def test_record_ep_balance_requires_consistent_rank_width_across_layers():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_record_ep_balance_respects_pause_and_sticky_disable():
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     _register_router_counts(monitor)
 
     monitor.pause()
@@ -654,7 +654,7 @@ def test_record_ep_balance_respects_pause_and_sticky_disable():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_ep_balance_metrics_accumulate_exact_formulas_keys_and_reset(monkeypatch):
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     _register_router_counts(monitor, num_layers=2)
     monitor.record_ep_balance(0, (8, 0), (4, 4), 1, 4)
     monitor.record_ep_balance(0, (2, 2), (1, 3), 2, 1)
@@ -718,7 +718,7 @@ def test_ep_balance_accumulates_on_host_before_snapshot_transfer(accelerated):
     if accelerated and (device == "cpu" or not get_torch_device().is_available()):
         pytest.skip("Snapshot transfer requires an available accelerator")
 
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     routers = _register_router_counts(monitor, device=device)
     count_device = monitor._counts[id(routers[0])].device
     assert count_device.type == device
@@ -736,7 +736,7 @@ def test_ep_balance_accumulates_on_host_before_snapshot_transfer(accelerated):
 def _two_rank_ep_monitor_worker(rank: int, world_size: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD)
+        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=True)
         _register_router_counts(monitor)
         if rank == 0:
             monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
@@ -771,7 +771,8 @@ def test_ep_balance_real_world2_gloo_dp_reduction_and_reset(tmp_path):
 def _asymmetric_ep_monitor_worker(rank: int, world_size: int, rendezvous: str, collect_ep_balance: bool) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=collect_ep_balance)
+        options = {"collect_ep_balance": True} if collect_ep_balance else {}
+        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, **options)
         _register_router_counts(monitor)
         if rank == 0 and collect_ep_balance:
             monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
@@ -824,7 +825,7 @@ def test_ep_balance_real_world2_asymmetric_record_uses_matching_collectives(tmp_
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_metric_format_failure_preserves_interval_for_exact_retry(monkeypatch):
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     routers = _register_router_counts(monitor)
     monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
     logical_before = monitor._counts[id(routers[0])].clone()
@@ -862,7 +863,7 @@ def _coordinated_host_transfer_failure_worker(rank: int, world_size: int, rendez
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     original_tensor_cpu = torch.Tensor.cpu
     try:
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD)
+        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=True)
         routers = _register_router_counts(monitor)
         if rank == 0:
             monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
@@ -1109,7 +1110,7 @@ def test_module_dunder_safety():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_alternating_hotspots_do_not_cancel_per_plan_imbalance():
-    monitor = MoERouterMonitor(num_experts=4)
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
     _register_router_counts(monitor)
     monitor.record_ep_balance(0, (100, 0), (50, 50), 1, 50)
     monitor.record_ep_balance(0, (0, 100), (50, 50), 1, 50)

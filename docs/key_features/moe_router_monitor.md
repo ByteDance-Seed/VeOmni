@@ -135,6 +135,8 @@ router modules and inspect these W&B keys:
 Only global rank 0 formats and publishes metrics. Every rank reduces its
 logical router counts and participates in the formatter status reduction before
 resetting the interval. The callback enables physical EP discovery and metrics
-only when `train.moe_ep_load_balance.enabled` is set.
+only when `train.moe_ep_load_balance.enabled` is set. Direct users of
+`MoERouterMonitor` must pass `collect_ep_balance=True` on every rank in the
+monitor group to collect physical metrics.
 In particular, `moe/min_vio/max` is the maximum of the per-layer minimum values;
 it is not the most negative deficit across all layers.

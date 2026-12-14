@@ -98,6 +98,7 @@ def test_moe_ep_load_balance_defaults_are_disabled():
         data=DataArguments(train_path="test-data"),
     )
 
+    assert args.train._singleton_grad_scaling_groups == ()
     assert args.train.moe_ep_load_balance == MoEEPBalanceConfig(
         enabled=False, max_replicas_per_rank=1, optimize_memory=False
     )
@@ -109,6 +110,7 @@ def test_memory_optimization_requires_enabled_replica_balancing():
 
 
 def test_memory_optimization_is_opt_in_for_supported_balancing():
+    assert _arguments(enabled=True).train._singleton_grad_scaling_groups == ("ep",)
     assert not _arguments(enabled=True).train.moe_ep_load_balance.optimize_memory
     assert _arguments(enabled=True, optimize_memory=True).train.moe_ep_load_balance.optimize_memory
 

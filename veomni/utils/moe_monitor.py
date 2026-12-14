@@ -224,7 +224,7 @@ class MoERouterMonitor:
         num_experts: int,
         dp_group: Optional["dist.ProcessGroup"] = None,
         *,
-        collect_ep_balance: bool = True,
+        collect_ep_balance: bool = False,
     ):
         """
         Args:
@@ -237,8 +237,8 @@ class MoERouterMonitor:
                 this is ``parallel_state.fsdp_group``. Physical balance plans
                 are already EP-global, so their caller records them on only
                 one EP representative before this group's reduction.
-            collect_ep_balance: Collect physical EP metrics. Use the same
-                setting on every rank in ``dp_group``.
+            collect_ep_balance: Opt in to physical EP metrics and their
+                collectives. Use the same setting on every rank in ``dp_group``.
         """
         self.num_experts = num_experts
         self.dp_group = dp_group

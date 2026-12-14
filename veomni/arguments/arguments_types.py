@@ -1542,6 +1542,11 @@ class TrainingArguments:
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
 
+    @property
+    def _singleton_grad_scaling_groups(self) -> tuple[str, ...]:
+        """Opt in only the balanced expert axis to owned-output gradient scaling."""
+        return ("ep",) if self.moe_ep_load_balance.enabled else ()
+
     def _prepare_model_setup(self, model: "ModelArguments") -> Optional[Callable[["nn.Module"], None]]:
         """Validate optional job settings and prepare setup for the wrapped model."""
         balance = self.moe_ep_load_balance

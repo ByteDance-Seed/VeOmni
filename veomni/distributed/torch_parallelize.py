@@ -617,6 +617,7 @@ def parallelize_model_fsdp2(
     should_skip_hf_weight_load: bool = False,
     *,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+    singleton_grad_scaling_groups: Sequence[str] = (),
     **kwargs,
 ) -> "nn.Module":
     """
@@ -1046,7 +1047,7 @@ def parallelize_model_fsdp2(
                 ):
                     para_kwargs = extra_parallel_fsdp_kwargs[para]
                     para_mp_policy = para_kwargs.get("mp_policy")
-                    if not configure_singleton_gradient_scaling(
+                    if para not in singleton_grad_scaling_groups or not configure_singleton_gradient_scaling(
                         _para_mod,
                         mesh_size=para_kwargs["mesh"].size(),
                         reduce_dtype=para_mp_policy.reduce_dtype if para_mp_policy is not None else None,
