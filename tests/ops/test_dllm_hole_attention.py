@@ -26,16 +26,28 @@ small, and an elementwise `rtol` would demand of the near-zero entries a
 precision the arithmetic never had.
 """
 
+import importlib.util
+
 import pytest
 import torch
 
-
-pytest.importorskip("triton")
-
-from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention, hole_attention_reference  # noqa: E402
+from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention_eager
+from veomni.ops.platform import NVIDIA_GPU
 
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the hole kernel is Triton/CUDA only")
+HAS_TRITON = importlib.util.find_spec("triton") is not None
+if HAS_TRITON:
+    from veomni.ops.kernels.dllm_hole_attention import dllm_hole_attention, hole_attention_reference
+else:
+    dllm_hole_attention = None
+    hole_attention_reference = None
+
+
+requires_triton = pytest.mark.skipif(not HAS_TRITON, reason="requires triton")
+requires_cuda = pytest.mark.skipif(
+    not (NVIDIA_GPU.matches() and HAS_TRITON),
+    reason="the hole kernel requires an NVIDIA CUDA GPU and triton",
+)
 
 
 #: The oracle is plain `torch` matmul, so it computes at whatever fp32 precision
@@ -513,6 +525,7 @@ def test_each_canvas_carries_its_own_interval():
 
 
 class TestTheKernelRefusesWhatItCannotHonour:
+    @requires_triton
     def test_cpu_tensors_are_refused_rather_than_run(self):
         inputs = [t.cpu() if torch.is_tensor(t) else t for t in build_case()] if torch.cuda.is_available() else None
         if inputs is None:
@@ -575,3 +588,70 @@ class TestTheKernelRefusesWhatItCannotHonour:
         inputs = build_case(dtype=torch.float64)
         with pytest.raises(ValueError, match="fp16/bf16/fp32"):
             dllm_hole_attention(*inputs, SCALE)
+
+    @requires_cuda
+    def test_mismatched_interval_device_is_refused(self):
+        query, clean_key, clean_value, noise_key, noise_value, lo, hi = build_case()
+        with pytest.raises(ValueError, match="clean_lo is on"):
+            dllm_hole_attention(query, clean_key, clean_value, noise_key, noise_value, lo.cpu(), hi, SCALE)
+
+
+def test_eager_hole_attention_matches_sliced_oracle_forward_and_backward():
+    """The default portable eager row must match an independent sliced-canvas oracle without Triton."""
+    torch.manual_seed(17)
+    batch, heads_q, heads_kv, clean_len, canvases, canvas_len, head_dim = 2, 4, 2, 13, 2, 5, 12
+    seqlen_q = canvases * canvas_len
+    query = torch.randn(batch, heads_q, seqlen_q, head_dim, requires_grad=True)
+    clean_key = torch.randn(batch, heads_kv, clean_len, head_dim, requires_grad=True)
+    clean_value = torch.randn(batch, heads_kv, clean_len, head_dim, requires_grad=True)
+    noise_key = torch.randn(batch, heads_kv, seqlen_q, head_dim, requires_grad=True)
+    noise_value = torch.randn(batch, heads_kv, seqlen_q, head_dim, requires_grad=True)
+    lo = torch.tensor([[0, 3], [2, 5]], dtype=torch.int32)
+    hi = torch.tensor([[6, 11], [7, 13]], dtype=torch.int32)
+    upstream = torch.randn_like(query)
+
+    got = dllm_hole_attention_eager(query, clean_key, clean_value, noise_key, noise_value, lo, hi, SCALE)
+    got_grads = torch.autograd.grad(got, [query, clean_key, clean_value, noise_key, noise_value], upstream)
+
+    # Independent per-canvas sliced oracle (no boolean mask construction).
+    ref_q = query.detach().clone().requires_grad_(True)
+    ref_ck = clean_key.detach().clone().requires_grad_(True)
+    ref_cv = clean_value.detach().clone().requires_grad_(True)
+    ref_nk = noise_key.detach().clone().requires_grad_(True)
+    ref_nv = noise_value.detach().clone().requires_grad_(True)
+    groups = heads_q // heads_kv
+    out_batches = []
+    for b in range(batch):
+        canvas_outs = []
+        for c in range(canvases):
+            q_c = ref_q[b, :, c * canvas_len : (c + 1) * canvas_len]
+            lo_c, hi_c = int(lo[b, c].item()), int(hi[b, c].item())
+            k_c = torch.cat(
+                [ref_ck[b, :, lo_c:hi_c], ref_nk[b, :, c * canvas_len : (c + 1) * canvas_len]], dim=1
+            ).repeat_interleave(groups, dim=0)
+            v_c = torch.cat(
+                [ref_cv[b, :, lo_c:hi_c], ref_nv[b, :, c * canvas_len : (c + 1) * canvas_len]], dim=1
+            ).repeat_interleave(groups, dim=0)
+            scores = torch.matmul(q_c, k_c.transpose(-1, -2)) * SCALE
+            probs = torch.softmax(scores, dim=-1)
+            canvas_outs.append(torch.matmul(probs, v_c))
+        out_batches.append(torch.cat(canvas_outs, dim=1))
+    want = torch.stack(out_batches, dim=0)
+    want_grads = torch.autograd.grad(want, [ref_q, ref_ck, ref_cv, ref_nk, ref_nv], upstream)
+
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+    for g, w in zip(got_grads, want_grads, strict=True):
+        torch.testing.assert_close(g, w, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match="equal canvases"):
+        bad_lo = torch.zeros(batch, 3, dtype=torch.int32)
+        dllm_hole_attention_eager(
+            query.detach(),
+            clean_key.detach(),
+            clean_value.detach(),
+            noise_key.detach(),
+            noise_value.detach(),
+            bad_lo,
+            bad_lo,
+            SCALE,
+        )

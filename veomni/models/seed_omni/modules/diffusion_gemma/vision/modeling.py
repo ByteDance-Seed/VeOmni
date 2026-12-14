@@ -136,6 +136,10 @@ class DiffusionGemmaVision(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretr
     ) -> dict[str, Any]:
         del kwargs
         if self.vision_tower is None:
+            if pixel_values is not None:
+                raise ValueError(
+                    "DiffusionGemmaVision received `pixel_values`, but this checkpoint has no vision tower."
+                )
             return {}
         if pixel_values is None:
             if not self.training:
@@ -160,8 +164,10 @@ class DiffusionGemmaVision(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretr
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
-        if pixel_values is None or self.vision_tower is None:
+        if pixel_values is None:
             return {}
+        if self.vision_tower is None:
+            raise ValueError("DiffusionGemmaVision received `pixel_values`, but this checkpoint has no vision tower.")
         target_device = self.embed_vision.embedding_projection.weight.device
         return self.forward(
             pixel_values=pixel_values.to(target_device),

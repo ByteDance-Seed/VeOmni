@@ -770,7 +770,7 @@ def decode_vq_tokens(
     ).squeeze(2)
     pbar.close()
 
-    del diff_model, cap_pos, cap_neg, model_fn
+    del wrapped, diff_model, cap_pos, cap_neg, model_fn
     gc.collect()
     empty_cache()
 

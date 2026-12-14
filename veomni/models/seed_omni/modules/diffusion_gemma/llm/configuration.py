@@ -132,6 +132,20 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
             output["sliding_window"] = raw
         return output
 
+    def update(self, config_dict: dict[str, Any]) -> None:
+        incoming = dict(config_dict)
+        if "sliding_window" in incoming or "use_bidirectional_attention" in incoming:
+            raw = incoming.get("sliding_window", getattr(self, "_raw_sliding_window", self.sliding_window))
+            super().update(incoming)
+            self._raw_sliding_window = raw
+            if self.use_bidirectional_attention == "all":
+                self.is_causal = False
+                self.sliding_window = (raw // 2) + 1
+            else:
+                self.sliding_window = raw
+        else:
+            super().update(incoming)
+
     @property
     def _attn_implementation(self) -> str | None:
         selected = self.ops_implementation.get("attn_implementation")

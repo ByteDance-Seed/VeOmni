@@ -388,6 +388,10 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
         def __call__(self, text, add_special_tokens=False):
             return {"input_ids": list(range(len(text.split())))}
 
+        def decode(self, ids, skip_special_tokens=True):
+            del skip_special_tokens
+            return " ".join(str(i) for i in ids)
+
     te_preproc = LladaUniTextEncoderPreprocessor(_Tok())
     tconv = [[ConversationItem(type="text", value="hello world", role="user", meta={})]]
     te_preproc.preprocess_conversations(tconv)
@@ -449,3 +453,105 @@ def test_llada2_uni_decoder_reload_convert_and_processor_fixes(tmp_path):
         num_samples=1,
     )
     assert torch.isfinite(wrapped_res["loss"])
+
+    # 7. hf_layout preserves top-level partial_rotary_factor when rope_parameters omits it
+    src_backbone = {
+        **raw_backbone_cfg,
+        "partial_rotary_factor": 0.25,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+    }
+    built_cfg = _normalize_llada2_uni_config(src_backbone, raw_img_tok_cfg, mask_token_id=63)
+    assert built_cfg["rope_parameters"]["partial_rotary_factor"] == pytest.approx(0.25)
+
+    # 8. TextEncoderPreprocessor preserves assistant token count for effective batching
+    tconv_roles = [
+        [
+            ConversationItem(type="text", value="question", role="user", meta={}),
+            ConversationItem(type="text", value="answer tokens", role="assistant", meta={}),
+        ]
+    ]
+    te_preproc.preprocess_conversations(tconv_roles)
+    assert tconv_roles[0][0].meta["_omni_token_len"] > 0
+    assert tconv_roles[0][1].meta["_omni_token_len"] > 0
+
+    # 9. Mixed raw + pre-patchified image items preserve order without double-patchifying
+    from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.modeling import extract_image_tokenizer_inputs
+    from veomni.models.seed_omni.modules.llada2_uni.image_tokenizer.processing import (
+        _OMNI_GRID,
+        _OMNI_PIXELS,
+        LladaUniImageProcessor,
+    )
+
+    img_proc = LladaUniImageProcessor(patch_size=16, temporal_patch_size=1)
+    pre_item = ConversationItem(
+        type="image",
+        value=torch.zeros(4, 3 * 16 * 16, dtype=torch.float32),
+        role="user",
+        meta={_OMNI_PIXELS: True, _OMNI_GRID: [1, 2, 2]},
+    )
+    raw_item = ConversationItem(type="image", value=Image.new("RGB", (32, 32)), role="user", meta={})
+    pv, grid_thw, items_out, host_grids = extract_image_tokenizer_inputs(
+        [[pre_item, raw_item]], image_processor=img_proc, device=torch.device("cpu"), dtype=torch.float32
+    )
+    assert pv is not None and grid_thw is not None and len(items_out) == 2
+    assert host_grids[0] == [1, 2, 2]
+    assert host_grids[1] == [1, 2, 2]
+
+    # 10. Multi-turn _build_prompt_ids, prompt mask protection, gen_length truncation, T2I grid check, VQ upper bound
+    uni_te_inf = LladaUniTextEncoder(
+        LladaUniTextEncoderConfig(
+            vocab_size=160,
+            hidden_size=16,
+            pad_token_id=0,
+            mask_token_id=63,
+            image_token_offset=100,
+            tie_word_embeddings=False,
+        )
+    )
+    uni_te_inf.config.codebook_size = 32
+    uni_te_inf._tokenizer = _Tok()
+
+    prompt_ids = uni_te_inf._build_prompt_ids(
+        [
+            ConversationItem(type="text", value="Be short.", role="system", meta={}),
+            ConversationItem(type="text", value="Hi", role="user", meta={}),
+            ConversationItem(type="text", value="Hello", role="assistant", meta={}),
+            ConversationItem(type="text", value="Next?", role="user", meta={}),
+        ]
+    )
+    assert prompt_ids.numel() > 0
+
+    with pytest.raises(ValueError, match="divisible by 32"):
+        uni_te_inf._t2i_prompts([], {"image_h": 500, "image_w": 512})
+
+    vq_logits = uni_te_inf._vq_image_logits(torch.zeros(2, 160))
+    assert torch.isneginf(vq_logits[:, :100]).all()
+    assert torch.isfinite(vq_logits[:, 100:132]).all()
+    assert torch.isneginf(vq_logits[:, 132:]).all()
+
+    # Prompt containing mask_token_id must not be overwritten, mask_token_id cannot be predicted, gen_length respected
+    uni_te_inf._diff_x = torch.tensor([63, 5, 63, 63, 63, 63, 63, 63], dtype=torch.long)
+    uni_te_inf._diff_prompt_len = 2
+    uni_te_inf._diff_gen_len = 6
+    uni_te_inf._diff_requested_gen_len = 3
+    uni_te_inf._diff_block_length = 4
+    uni_te_inf._diff_num_blocks = 2
+    uni_te_inf._diff_total_length = 8
+    uni_te_inf._diff_steps_per_block = 1
+    uni_te_inf._diff_block_idx = 0
+    uni_te_inf._diff_step_in_block = 0
+    uni_te_inf._diff_num_transfer = [4]
+    uni_te_inf._diff_attn = uni_te_inf._build_block_causal_mask(8, 4)
+    uni_te_inf._diff_done = False
+    uni_te_inf._think_active = False
+    uni_te_inf._eos_token_id = 0
+    with torch.no_grad():
+        uni_te_inf.lm_head.weight.zero_()
+        uni_te_inf.lm_head.weight[63].fill_(100.0)
+        uni_te_inf.lm_head.weight[7].fill_(10.0)
+    uni_te_inf._diffusion_step(torch.ones(1, 4, 16), {"threshold": 0.0})
+    assert int(uni_te_inf._diff_x[0].item()) == 63  # prompt mask token untouched
+    assert int(uni_te_inf._diff_x[2].item()) == 7  # mask_token_id suppressed, picks 7
+    assert int(uni_te_inf._diff_x[3].item()) == 7
+    fin = uni_te_inf._finish_diffusion()
+    assert len(fin["generated"]["meta"]["token_ids"]) == 3

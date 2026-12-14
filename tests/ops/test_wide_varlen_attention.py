@@ -45,9 +45,27 @@ from veomni.ops.kernels.wide_varlen_attention import (  # noqa: E402
     wide_varlen_attention,
     wide_varlen_attention_reference,
 )
+from veomni.ops.platform import NVIDIA_GPU  # noqa: E402
 
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the varlen kernel is Triton/CUDA only")
+requires_cuda = pytest.mark.skipif(
+    not NVIDIA_GPU.matches(),
+    reason="the varlen kernel requires an NVIDIA CUDA GPU",
+)
+
+
+@pytest.fixture(autouse=True)
+def exact_fp32_matmul():
+    if not NVIDIA_GPU.matches():
+        yield
+        return
+    previous = torch.backends.cuda.matmul.fp32_precision
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.fp32_precision = previous
+
 
 #: fp32 runs `tl.dot` with `input_precision="ieee"`, so the only gap left is the
 #: online softmax's rescaling order. bf16 keeps ~8 mantissa bits.
@@ -280,17 +298,26 @@ def test_float16_stays_finite_through_the_backward():
     cast to the input dtype before it is stored -- so overflow to inf is a real
     failure mode here that bf16 would never show."""
     query, key, value, cu = build_case(dtype=torch.float16, head_dim=128)
+    for t in (query, key, value):
+        t.requires_grad_(True)
+    wide = [t.detach().float().requires_grad_(True) for t in (query, key, value)]
+    upstream = torch.randn_like(query)
+
     output = wide_varlen_attention(query, key, value, cu, sm_scale=SCALE)
-    want = wide_varlen_attention_reference(query.float(), key.float(), value.float(), cu, SCALE)
+    want = wide_varlen_attention_reference(*wide, cu, SCALE)
 
     assert output.dtype == torch.float16
     assert torch.isfinite(output).all()
     assert worst_relative(output.float(), want) < BFLOAT16_TOLERANCE
 
-    gradients = torch.autograd.grad(output.sum(), [query, key, value])
-    for name, gradient in zip(("query", "key", "value"), gradients):
+    gradients = torch.autograd.grad(output, [query, key, value], upstream)
+    want_grads = torch.autograd.grad(want, wide, upstream.float())
+    for name, gradient, target in zip(("query", "key", "value"), gradients, want_grads):
         assert gradient.dtype == torch.float16, f"{name} came back in the wrong dtype"
         assert torch.isfinite(gradient).all(), f"{name} gradient overflowed fp16"
+        assert worst_relative_in_group(gradient.float(), target, want_grads) < BFLOAT16_TOLERANCE, (
+            f"{name} fp16 gradient disagrees with the oracle"
+        )
 
 
 @requires_cuda

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from itertools import accumulate
 from typing import Any
 
 import torch
@@ -37,14 +38,13 @@ from ......distributed.parallel_state import get_parallel_state
 from ......distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad
 from ......ops import VeomniOp
 from ......utils.device import get_torch_device
-from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids, valid_seqlens_from_cu_seqlens
 from ......utils.tensor_utils import unflatten
 from .....modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
-from ...base.llm_packing import pack_llm_conversations_for_forward, scatter_llm_hidden_states
+from ...base.llm_packing import item_token_len, pack_llm_conversations_for_forward, scatter_llm_hidden_states
 from ...base.packing import fold_dummy_anchor
 from ...llada.llm.modeling import bidirectional_attention_mask, eager_attention_forward
 from ...llada_moe.llm.modeling import LLaDAMoECheckpointTensorConverter, convert_llada_moe_fqn_to_index_mapping
@@ -455,40 +455,51 @@ class TrainingMixin(TrainingModuleMixin):
         self._conversation_carrier = conversation_list
         self._pack_inputs_embeds_shape = inputs_embeds_shape
 
-        (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = prepare_fa_kwargs_from_position_ids(
-            position_ids
-        )
-        self.metric_meter_set_seqlens(
-            "forward", [int(s) for s in valid_seqlens_from_cu_seqlens(cu_seq_lens_q).tolist()]
-        )
+        sample_seqlens = [
+            seq_len
+            for sample in (conversation_list or [])
+            if (seq_len := sum(item_token_len(it) for it in sample if not it.is_dummy)) > 0
+        ]
+        self.metric_meter_set_seqlens("forward", list(sample_seqlens))
 
         if get_parallel_state().sp_size > 1:
             group = get_parallel_state().sp_group
-            self._sp_own_len = inputs_embeds.size(1)
+            own_len = inputs_embeds.size(1)
+            self._sp_own_len = own_len
             embeds = sp_pad(inputs_embeds, dim=1, pad_value=0)
             mask = sp_pad(attention_mask, dim=1, pad_value=1)
             pids = sp_pad(position_ids, dim=1, pad_value=0)
-            (cu_q, cu_k), (max_q, max_k) = prepare_fa_kwargs_from_position_ids(pids)
+            pad_len = embeds.size(1) - own_len
+            sp_seqlens = [*sample_seqlens, *([1] * pad_len)] if pad_len > 0 else sample_seqlens
+            cu_q = torch.tensor([0, *accumulate(sp_seqlens)], dtype=torch.int32).to(
+                device=self.device, non_blocking=True
+            )
+            max_q = max(sp_seqlens, default=0)
+            dense_mask = bidirectional_attention_mask(self.config, embeds, mask, pids, has_varlen=True)
             embeds = slice_input_tensor(embeds, dim=1, padding=False, group=group)
             pids = slice_input_tensor(pids, dim=1, padding=False, group=group)
             return dict(
                 inputs_embeds=embeds,
-                attention_mask=mask,
+                attention_mask=dense_mask if dense_mask is not None else mask,
                 position_ids=pids,
                 cu_seq_lens_q=cu_q,
-                cu_seq_lens_k=cu_k,
+                cu_seq_lens_k=cu_q,
                 max_length_q=max_q,
-                max_length_k=max_k,
+                max_length_k=max_q,
             )
 
+        cu_seq_lens_q = torch.tensor([0, *accumulate(sample_seqlens)], dtype=torch.int32).to(
+            device=self.device, non_blocking=True
+        )
+        max_length_q = max(sample_seqlens, default=0)
         return dict(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cu_seq_lens_q=cu_seq_lens_q,
-            cu_seq_lens_k=cu_seq_lens_k,
+            cu_seq_lens_k=cu_seq_lens_q,
             max_length_q=max_length_q,
-            max_length_k=max_length_k,
+            max_length_k=max_length_q,
             **kwargs,
         )
 

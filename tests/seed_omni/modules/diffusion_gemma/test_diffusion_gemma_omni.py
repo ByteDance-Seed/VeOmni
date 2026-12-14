@@ -334,7 +334,7 @@ def test_diffusion_gemma_generation_fsm_ep_plan_and_meta_init():
     cfg = _tiny_dg_config(canvas_batching="flat_seq", canvas_length=4, with_vision=False, attn_implementation="eager")
     omni = _build_omni(cfg, tokenizer=_DummyTokenizer()).eval()
     te = omni.modules_dict["diffusion_gemma_text_encoder"]
-    assert 62 in te._end_of_turn_ids() and 1 not in te._end_of_turn_ids()
+    assert 62 in te._end_of_turn_ids() and 1 in te._end_of_turn_ids()
 
     prompt_ids = torch.tensor([[2, 5, 6, 7]], dtype=torch.long)
     item = ConversationItem(
@@ -753,3 +753,103 @@ def test_diffusion_gemma_sliding_window_roundtrip_and_eval_flat_seq_pack(tmp_pat
             pack_samples=True,
         )
     assert out["hidden_states"].shape == (1, 2, 4, 32)
+
+
+def test_diffusion_gemma_review_regressions():
+    """Cover config.update sliding_window, veomni_eager mask, text-only vision guard, and multi-turn inference."""
+    from veomni.arguments.arguments_types import OpsImplementationConfig
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.configuration import DiffusionGemmaTextConfig
+    from veomni.models.seed_omni.modules.diffusion_gemma.llm.modeling import _create_diffusion_decoder_attention_mask
+    from veomni.models.seed_omni.modules.diffusion_gemma.text_encoder.processing import (
+        DiffusionGemmaTextEncoderPreprocessor,
+    )
+    from veomni.models.seed_omni.modules.diffusion_gemma.vision.configuration import DiffusionGemmaVisionConfig
+    from veomni.models.seed_omni.modules.diffusion_gemma.vision.modeling import DiffusionGemmaVision
+
+    # 1. DiffusionGemmaTextConfig.update re-normalizes sliding_window / use_bidirectional_attention
+    txt_cfg = DiffusionGemmaTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=2,
+        head_dim=8,
+        global_head_dim=8,
+        sliding_window=16,
+        use_bidirectional_attention="all",
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    assert txt_cfg.sliding_window == 9
+    txt_cfg.update({"sliding_window": 32})
+    assert txt_cfg._raw_sliding_window == 32
+    assert txt_cfg.sliding_window == 17
+    txt_cfg.update({"use_bidirectional_attention": "vision"})
+    assert txt_cfg.sliding_window == 32
+
+    # 2. veomni_eager receives the explicit 4D sliding-window decoder attention mask
+    from transformers.cache_utils import DynamicCache
+
+    txt_cfg._attn_implementation = "veomni_eager"
+    cache = DynamicCache()
+    cache.update(torch.zeros(1, 2, 12, 8), torch.zeros(1, 2, 12, 8), layer_idx=0)
+    mask_dict = _create_diffusion_decoder_attention_mask(
+        txt_cfg,
+        torch.zeros(1, 4, 32),
+        past_key_values=cache,
+        decoder_attention_mask=None,
+    )
+    assert mask_dict["sliding_attention"] is not None and mask_dict["sliding_attention"].dim() == 4
+
+    # 3. Text-only vision tower rejects unexpected pixel_values instead of dropping them silently
+    vis_only = DiffusionGemmaVision(
+        DiffusionGemmaVisionConfig(vision_config=None, ops_implementation={"attn_implementation": "eager"})
+    )
+    assert vis_only.forward(pixel_values=None) == {}
+    with pytest.raises(ValueError, match="no vision tower"):
+        vis_only.forward(pixel_values=torch.zeros(1, 3, 8, 8))
+    with pytest.raises(ValueError, match="no vision tower"):
+        vis_only.generate(pixel_values=torch.zeros(1, 3, 8, 8))
+
+    # 4. _encode_for_inference preserves multi-turn roles and image/text order
+    captured: list[object] = []
+
+    class _RecordingProcessor:
+        def apply_chat_template(self, messages, **kwargs):
+            del kwargs
+            captured.append(messages)
+            return {
+                "input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long),
+                "attention_mask": torch.ones(1, 3, dtype=torch.long),
+            }
+
+    pre = DiffusionGemmaTextEncoderPreprocessor(
+        chat_template=None,
+        processor=_RecordingProcessor(),
+        tokenizer=None,
+        canvas_length=4,
+        max_canvases=2,
+        max_seq_len=64,
+    )
+    pre._encode_for_inference(
+        [
+            [
+                ConversationItem(type="text", role="system", value="Be concise.", meta={}),
+                ConversationItem(type="image", role="user", value="IMG_1", meta={}),
+                ConversationItem(type="text", role="user", value="What is this?", meta={}),
+                ConversationItem(type="text", role="assistant", value="A cat.", meta={}),
+                ConversationItem(type="text", role="user", value="And next?", meta={}),
+            ]
+        ]
+    )
+    assert len(captured) == 1
+    msgs = captured[0]
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+    assert msgs[1]["content"] == [{"type": "image", "image": "IMG_1"}, {"type": "text", "text": "What is this?"}]
+
+    # 5. OpsImplementationConfig validates dLLM custom attention backends
+    with pytest.raises(ValueError, match="dllm_hole_attention_implementation"):
+        OpsImplementationConfig(dllm_hole_attention_implementation="invalid_backend")
+    with pytest.raises(ValueError, match="wide_varlen_attention_implementation"):
+        OpsImplementationConfig(wide_varlen_attention_implementation="invalid_backend")

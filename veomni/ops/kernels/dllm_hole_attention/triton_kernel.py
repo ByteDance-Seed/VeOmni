@@ -605,7 +605,7 @@ class _HoleAttention(torch.autograd.Function):
         canvas_length = seqlen_q // clean_lo.shape[1]
 
         block_m, block_n, warps, maxnreg = _fwd_tiles(headdim, canvas_length, query.element_size())
-        block_d = triton.next_power_of_2(headdim)
+        block_d = max(MIN_BLOCK, triton.next_power_of_2(headdim))
         precision = _dot_precision(query.dtype)
         pv_fp32 = _pv_in_fp32()
         # Resident: the query tile. Streamed: this iteration's K and V.
@@ -616,39 +616,42 @@ class _HoleAttention(torch.autograd.Function):
         out = torch.empty_like(query)
         lse = torch.empty((batch * nheads_q, seqlen_q), dtype=torch.float32, device=query.device)
 
-        _hole_fwd_kernel[(triton.cdiv(seqlen_q, block_m), batch * nheads_q)](
-            query,
-            clean_key,
-            clean_value,
-            noise_key,
-            noise_value,
-            clean_lo,
-            clean_hi,
-            out,
-            lse,
-            sm_scale,
-            *query.stride()[:3],
-            *clean_key.stride()[:3],
-            *clean_value.stride()[:3],
-            *noise_key.stride()[:3],
-            *noise_value.stride()[:3],
-            *out.stride()[:3],
-            clean_lo.stride(0),
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            seqlen_q=seqlen_q,
-            clean_length=clean_length,
-            canvas_length=canvas_length,
-            headdim=headdim,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            DOT_PRECISION=precision,
-            PV_FP32=pv_fp32,
-            num_warps=warps,
-            num_stages=stages,
-            maxnreg=maxnreg,
-        )
+        from veomni.utils.device import get_torch_device
+
+        with get_torch_device().device(query.device):
+            _hole_fwd_kernel[(triton.cdiv(seqlen_q, block_m), batch * nheads_q)](
+                query,
+                clean_key,
+                clean_value,
+                noise_key,
+                noise_value,
+                clean_lo,
+                clean_hi,
+                out,
+                lse,
+                sm_scale,
+                *query.stride()[:3],
+                *clean_key.stride()[:3],
+                *clean_value.stride()[:3],
+                *noise_key.stride()[:3],
+                *noise_value.stride()[:3],
+                *out.stride()[:3],
+                clean_lo.stride(0),
+                nheads_q=nheads_q,
+                nheads_kv=nheads_kv,
+                seqlen_q=seqlen_q,
+                clean_length=clean_length,
+                canvas_length=canvas_length,
+                headdim=headdim,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                DOT_PRECISION=precision,
+                PV_FP32=pv_fp32,
+                num_warps=warps,
+                num_stages=stages,
+                maxnreg=maxnreg,
+            )
 
         ctx.save_for_backward(query, clean_key, clean_value, noise_key, noise_value, clean_lo, clean_hi, out, lse)
         ctx.sm_scale = sm_scale
@@ -669,7 +672,7 @@ class _HoleAttention(torch.autograd.Function):
         scale = ctx.sm_scale
         precision = ctx.precision
         pv_fp32 = ctx.pv_fp32
-        block_d = triton.next_power_of_2(headdim)
+        block_d = max(MIN_BLOCK, triton.next_power_of_2(headdim))
 
         grad_output = grad_output.contiguous()
         # Every gradient element is summed in an fp32 register and stored once --
@@ -688,92 +691,95 @@ class _HoleAttention(torch.autograd.Function):
         block_m, block_n, stages = _schedule(
             block_m, block_n, block_d, query.element_size(), query.device, resident=(2, 0), streamed=(0, 2)
         )
-        _hole_bwd_dq_kernel[(triton.cdiv(seqlen_q, block_m), batch * nheads_q)](
-            query,
-            clean_key,
-            clean_value,
-            noise_key,
-            noise_value,
-            out,
-            grad_output,
-            clean_lo,
-            clean_hi,
-            grad_query,
-            lse,
-            delta,
-            scale,
-            *query.stride()[:3],
-            *clean_key.stride()[:3],
-            *clean_value.stride()[:3],
-            *noise_key.stride()[:3],
-            *noise_value.stride()[:3],
-            *out.stride()[:3],
-            *grad_query.stride()[:3],
-            clean_lo.stride(0),
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            seqlen_q=seqlen_q,
-            clean_length=clean_length,
-            canvas_length=canvas_length,
-            headdim=headdim,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            DOT_PRECISION=precision,
-            PV_FP32=pv_fp32,
-            num_warps=warps,
-            num_stages=stages,
-            maxnreg=maxnreg,
-        )
+        from veomni.utils.device import get_torch_device
 
-        block_m, block_n, maxnreg = _dkdv_tiles(headdim, canvas_length, query.element_size())
-        # Resident: the key tile this program owns, and its value.
-        # Streamed: each query tile and its grad.
-        block_m, block_n, stages = _schedule(
-            block_m, block_n, block_d, query.element_size(), query.device, resident=(0, 2), streamed=(2, 0)
-        )
-        group_size = nheads_q // nheads_kv
-        for keys, values, grad_keys, grad_values, length, noise in (
-            (clean_key, clean_value, grad_clean_key, grad_clean_value, clean_length, False),
-            (noise_key, noise_value, grad_noise_key, grad_noise_value, seqlen_q, True),
-        ):
-            _hole_bwd_dkdv_kernel[(triton.cdiv(length, block_n), batch * nheads_kv)](
+        with get_torch_device().device(query.device):
+            _hole_bwd_dq_kernel[(triton.cdiv(seqlen_q, block_m), batch * nheads_q)](
                 query,
-                keys,
-                values,
+                clean_key,
+                clean_value,
+                noise_key,
+                noise_value,
+                out,
                 grad_output,
                 clean_lo,
                 clean_hi,
-                grad_keys,
-                grad_values,
+                grad_query,
                 lse,
                 delta,
                 scale,
                 *query.stride()[:3],
-                *keys.stride()[:3],
-                *values.stride()[:3],
-                *grad_output.stride()[:3],
-                *grad_keys.stride()[:3],
-                *grad_values.stride()[:3],
+                *clean_key.stride()[:3],
+                *clean_value.stride()[:3],
+                *noise_key.stride()[:3],
+                *noise_value.stride()[:3],
+                *out.stride()[:3],
+                *grad_query.stride()[:3],
                 clean_lo.stride(0),
                 nheads_q=nheads_q,
                 nheads_kv=nheads_kv,
                 seqlen_q=seqlen_q,
-                key_length=length,
-                num_canvases=canvases,
+                clean_length=clean_length,
                 canvas_length=canvas_length,
                 headdim=headdim,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 BLOCK_D=block_d,
-                GROUP_SIZE=group_size,
                 DOT_PRECISION=precision,
                 PV_FP32=pv_fp32,
-                NOISE_REGION=noise,
-                num_warps=8,
+                num_warps=warps,
                 num_stages=stages,
                 maxnreg=maxnreg,
             )
+
+            block_m, block_n, maxnreg = _dkdv_tiles(headdim, canvas_length, query.element_size())
+            # Resident: the key tile this program owns, and its value.
+            # Streamed: each query tile and its grad.
+            block_m, block_n, stages = _schedule(
+                block_m, block_n, block_d, query.element_size(), query.device, resident=(0, 2), streamed=(2, 0)
+            )
+            group_size = nheads_q // nheads_kv
+            for keys, values, grad_keys, grad_values, length, noise in (
+                (clean_key, clean_value, grad_clean_key, grad_clean_value, clean_length, False),
+                (noise_key, noise_value, grad_noise_key, grad_noise_value, seqlen_q, True),
+            ):
+                _hole_bwd_dkdv_kernel[(triton.cdiv(length, block_n), batch * nheads_kv)](
+                    query,
+                    keys,
+                    values,
+                    grad_output,
+                    clean_lo,
+                    clean_hi,
+                    grad_keys,
+                    grad_values,
+                    lse,
+                    delta,
+                    scale,
+                    *query.stride()[:3],
+                    *keys.stride()[:3],
+                    *values.stride()[:3],
+                    *grad_output.stride()[:3],
+                    *grad_keys.stride()[:3],
+                    *grad_values.stride()[:3],
+                    clean_lo.stride(0),
+                    nheads_q=nheads_q,
+                    nheads_kv=nheads_kv,
+                    seqlen_q=seqlen_q,
+                    key_length=length,
+                    num_canvases=canvases,
+                    canvas_length=canvas_length,
+                    headdim=headdim,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    BLOCK_D=block_d,
+                    GROUP_SIZE=group_size,
+                    DOT_PRECISION=precision,
+                    PV_FP32=pv_fp32,
+                    NOISE_REGION=noise,
+                    num_warps=8,
+                    num_stages=stages,
+                    maxnreg=maxnreg,
+                )
 
         return grad_query, grad_clean_key, grad_clean_value, grad_noise_key, grad_noise_value, None, None, None
 
@@ -783,6 +789,16 @@ def _validate(query, clean_key, clean_value, noise_key, noise_value, clean_lo, c
         raise ValueError("dllm_hole_attention is a Triton kernel and needs CUDA tensors")
     if query.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"dllm_hole_attention supports fp16/bf16/fp32, got {query.dtype}")
+    for name, tensor in (
+        ("clean_key", clean_key),
+        ("clean_value", clean_value),
+        ("noise_key", noise_key),
+        ("noise_value", noise_value),
+        ("clean_lo", clean_lo),
+        ("clean_hi", clean_hi),
+    ):
+        if tensor.device != query.device:
+            raise ValueError(f"{name} is on {tensor.device}, expected {query.device}")
     for name, tensor in (
         ("clean_key", clean_key),
         ("clean_value", clean_value),

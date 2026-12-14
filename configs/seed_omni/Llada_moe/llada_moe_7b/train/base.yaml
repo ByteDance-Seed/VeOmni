@@ -71,7 +71,6 @@ train:
   micro_batch_size: 1
   dyn_bsz: false
   loss_reduction: token_mean
-  max_steps: 3
 
   checkpoint:
     output_dir: outputs/omni_llada_moe_7b

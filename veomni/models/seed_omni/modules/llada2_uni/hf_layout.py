@@ -120,7 +120,9 @@ def _normalize_llada2_uni_config(
         "rope_parameters": {
             "rope_type": "default",
             "rope_theta": float(rope["rope_theta"]),
-            "partial_rotary_factor": float(rope.get("partial_rotary_factor", 1.0)),
+            "partial_rotary_factor": float(
+                rope.get("partial_rotary_factor", src_cfg.get("partial_rotary_factor", 0.5))
+            ),
         },
         "eos_token_id": merged.get("eos_token_id", merged["pad_token_id"]),
         "mask_token_id": mask_token_id,

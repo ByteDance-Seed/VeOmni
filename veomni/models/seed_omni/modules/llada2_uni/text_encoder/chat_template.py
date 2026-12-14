@@ -24,11 +24,11 @@ import torch
 from veomni.utils.constants import IGNORE_INDEX
 
 from ....utils.conversation import ConversationItem
-from ...llada.text_encoder.processing import apply_dllm_masking
 
 
 _ROLE_MAP = {"system": "SYSTEM", "user": "HUMAN", "assistant": "ASSISTANT", "tool": "OBSERVATION"}
 _OMNI_TOKENIZED = "_omni_tokenized"
+_OMNI_NUM_SUPERVISED = "_omni_num_supervised"
 
 
 @dataclass(frozen=True)
@@ -146,7 +146,7 @@ def prepare_llada2_uni_sample_training(
     """Apply GlmImage chat template, splice VQ image spans, merge into one sequence, and apply dLLM masking."""
     parts = apply_lladauni_chat_template(sample, markers)
     id_chunks: list[torch.Tensor] = []
-    label_chunks: list[torch.Tensor] = []
+    answer_flags: list[bool] = []
     dummy_parts: list[ConversationItem] = []
 
     for part in parts:
@@ -157,49 +157,50 @@ def prepare_llada2_uni_sample_training(
             ids = build_image_segment_ids(part, tokenizer, config, device)
             loss_mask = int(part.meta.pop("loss_mask", 1 if part.role == "assistant" else 0))
             id_chunks.append(ids)
-            labels = (
-                ids.clone()
-                if loss_mask
-                else torch.full((ids.shape[0],), IGNORE_INDEX, dtype=torch.long, device=device)
-            )
-            label_chunks.append(labels)
+            answer_flags.extend([bool(loss_mask)] * int(ids.shape[0]))
         elif part.type == "text":
             text = str(part.value)
             loss_mask = int(part.meta.pop("loss_mask", 0))
             raw_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-            ids = torch.tensor(raw_ids, dtype=torch.long, device=device)
-            labels = (
-                ids.clone()
-                if loss_mask
-                else torch.full((len(raw_ids),), IGNORE_INDEX, dtype=torch.long, device=device)
-            )
+            ids = torch.tensor(raw_ids, dtype=torch.long).to(device=device, non_blocking=True)
             id_chunks.append(ids)
-            label_chunks.append(labels)
+            answer_flags.extend([bool(loss_mask)] * len(raw_ids))
 
     if not id_chunks:
         ids = torch.zeros(1, dtype=torch.long, device=device)
-        labels = torch.full((1,), IGNORE_INDEX, dtype=torch.long, device=device)
+        answer_cpu = torch.zeros(1, dtype=torch.bool)
     else:
         ids = torch.cat(id_chunks, dim=0)
-        labels = torch.cat(label_chunks, dim=0)
+        answer_cpu = torch.tensor(answer_flags, dtype=torch.bool)
 
-    ids_cpu = ids.cpu()
-    corrupted_ids, masked_labels, loss_weight = apply_dllm_masking(
-        ids_cpu,
-        labels.cpu(),
-        mask_token_id=int(config.mask_token_id),
-        mask_eps=float(config.mask_eps),
-        generator=generator,
-    )
+    mask_eps = float(config.mask_eps)
+    num_answer = int(answer_cpu.sum().item())
+    mask_ratio = (1.0 - mask_eps) * float(torch.rand((), generator=generator)) + mask_eps
+    loss_weight_cpu = torch.zeros(answer_cpu.shape, dtype=torch.float32)
+    if num_answer == 0:
+        corrupted_ids = ids
+        masked_labels = torch.full_like(ids, IGNORE_INDEX)
+        loss_weight = loss_weight_cpu.to(device=device, non_blocking=True)
+        num_supervised = 0
+    else:
+        masked_cpu = (torch.rand(answer_cpu.shape, generator=generator) < mask_ratio) & answer_cpu
+        num_supervised = int(masked_cpu.sum().item())
+        loss_weight_cpu = loss_weight_cpu.masked_fill(masked_cpu, 1.0 / (mask_ratio * num_answer))
+        masked_dev = masked_cpu.to(device=device, non_blocking=True)
+        corrupted_ids = ids.masked_fill(masked_dev, int(config.mask_token_id))
+        masked_labels = torch.where(masked_dev, ids, torch.full_like(ids, IGNORE_INDEX))
+        loss_weight = loss_weight_cpu.to(device=device, non_blocking=True)
+
     merged_item = ConversationItem(
         type="text",
-        value=corrupted_ids.to(device=device, dtype=torch.long),
+        value=corrupted_ids,
         role="assistant",
         meta={
-            "labels": masked_labels.to(device=device, dtype=torch.long),
-            "loss_weight": loss_weight.to(device=device, dtype=torch.float32),
+            "labels": masked_labels,
+            "loss_weight": loss_weight,
             "attention_mask": torch.ones(corrupted_ids.shape[0], dtype=torch.long, device=device),
             _OMNI_TOKENIZED: True,
+            _OMNI_NUM_SUPERVISED: num_supervised,
         },
     )
     sample.clear()
@@ -208,6 +209,7 @@ def prepare_llada2_uni_sample_training(
 
 
 __all__ = [
+    "_OMNI_NUM_SUPERVISED",
     "_OMNI_TOKENIZED",
     "LladaUniChatMarkers",
     "apply_lladauni_chat_template",

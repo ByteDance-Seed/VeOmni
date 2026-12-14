@@ -2090,6 +2090,11 @@ class OpsImplementationConfig:
                 return seen
             return [value]
 
+        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+            value = getattr(self, field_name)
+            if value not in ("eager", "triton"):
+                raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
+
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):
                 if value is None or value == "eager":

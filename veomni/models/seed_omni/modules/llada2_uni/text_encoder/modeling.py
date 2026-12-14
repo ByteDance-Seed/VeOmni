@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
@@ -34,6 +35,7 @@ from ....mixins.training_module_mixin import post_forward, pre_forward
 from ....utils.conversation import ConversationItem
 from ...text_encoder.modeling import TextEncoder
 from .chat_template import (
+    _OMNI_NUM_SUPERVISED,
     _OMNI_TOKENIZED,
     LladaUniChatMarkers,
     prepare_llada2_uni_sample_training,
@@ -143,7 +145,7 @@ class LladaUniTextEncoder(TextEncoder):
     ) -> dict[str, Any]:
         del kwargs
         self._conversation_carrier = conversation_list
-        hidden_states, labels, loss_weight = self._prepare_dllm_decode_inputs(conversation_list)
+        hidden_states, labels, loss_weight, has_selected = self._prepare_dllm_decode_inputs(conversation_list)
         num_samples = sum(
             1
             for sample in (conversation_list or [])
@@ -155,6 +157,7 @@ class LladaUniTextEncoder(TextEncoder):
             "labels": labels,
             "loss_weight": loss_weight,
             "num_samples": num_samples,
+            "has_selected": has_selected,
         }
 
     @post_forward("decode")
@@ -184,10 +187,12 @@ class LladaUniTextEncoder(TextEncoder):
     def _prepare_dllm_decode_inputs(
         self,
         conversation_list: list[list[ConversationItem]] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool | None]:
         hidden_chunks: list[torch.Tensor] = []
         label_chunks: list[torch.Tensor] = []
         weight_chunks: list[torch.Tensor] = []
+        all_have_host_count = True
+        total_supervised = 0
 
         for sample in conversation_list or []:
             for part in sample:
@@ -202,11 +207,16 @@ class LladaUniTextEncoder(TextEncoder):
                 hidden_chunks.append(hidden_states)
                 label_chunks.append(labels)
                 weight_chunks.append(loss_weight)
+                if _OMNI_NUM_SUPERVISED in part.meta:
+                    total_supervised += int(part.meta[_OMNI_NUM_SUPERVISED])
+                else:
+                    all_have_host_count = False
 
         hidden_states = torch.cat(hidden_chunks, dim=0)
         labels = torch.cat(label_chunks, dim=0).to(device=hidden_states.device, non_blocking=True)
         loss_weight = torch.cat(weight_chunks, dim=0).to(device=hidden_states.device, non_blocking=True)
-        return hidden_states, labels, loss_weight
+        has_selected = (total_supervised > 0) if (all_have_host_count and hidden_chunks) else None
+        return hidden_states, labels, loss_weight, has_selected
 
     def decode(
         self,
@@ -214,6 +224,7 @@ class LladaUniTextEncoder(TextEncoder):
         labels: torch.LongTensor | None = None,
         loss_weight: torch.Tensor | None = None,
         num_samples: int = 1,
+        has_selected: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
@@ -221,8 +232,13 @@ class LladaUniTextEncoder(TextEncoder):
         logits: torch.Tensor | None = None
         if labels is not None and loss_weight is not None:
             selected = labels != IGNORE_INDEX
-            if bool(selected.any()):
-                if type(self.lm_head) is nn.Linear and self.lm_head.bias is None:
+            has_targets = bool(selected.any()) if has_selected is None else bool(has_selected)
+            if has_targets:
+                if (
+                    type(self.lm_head) is nn.Linear
+                    and self.lm_head.bias is None
+                    and not isinstance(self.lm_head.weight, DTensor)
+                ):
                     weighted_sum = self._weighted_ce_chunk(
                         hidden_states[selected],
                         labels[selected],
@@ -256,6 +272,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_x: torch.Tensor | None = None
         self._diff_prompt_len: int = 0
         self._diff_gen_len: int = 0
+        self._diff_requested_gen_len: int = 0
         self._diff_block_length: int = 0
         self._diff_num_blocks: int = 0
         self._diff_steps_per_block: int = 0
@@ -310,30 +327,65 @@ class LladaUniTextEncoder(TextEncoder):
     def _build_prompt_ids(self, conversation_list: list[ConversationItem] | None) -> torch.Tensor:
         tok = self._tokenizer
         device = self.device
-        conv = conversation_list or []
-        image_item = next((it for it in conv if it.type == "image" and not it.is_dummy), None)
-        question = " ".join(
-            str(it.value) for it in conv if it.type == "text" and it.role in ("user", "human", None)
-        ).strip()
+        conv = [it for it in (conversation_list or []) if not it.is_dummy]
 
         def t(s: str) -> list[int]:
             return tok(s, add_special_tokens=False)["input_ids"]
 
-        ids: list[int] = t(f"<role>SYSTEM</role> {self.UNDERSTAND_SYSTEM} <role>HUMAN</role>")
-        if image_item is not None:
-            vq = image_item.meta.get("llada2_uni_vq_ids")
-            grid = image_item.meta.get("llada2_uni_grid")
-            if vq is None or grid is None:
-                raise RuntimeError(
-                    "LladaUniTextEncoder: image item missing VQ ids — the image_tokenizer must run first."
-                )
-            h, w = int(grid[0]), int(grid[1])
-            ids += t("<|image|>") + t(f"<|reserved_token_{h}|>") + t(f"<|reserved_token_{w}|>") + t("<boi>")
-            ids += vq.to(torch.long).reshape(-1).tolist()
-            ids += t("<|/image|>")
-        ids += t("\n")
-        if question:
-            ids += t(question)
+        role_map = {
+            "system": "SYSTEM",
+            "user": "HUMAN",
+            "human": "HUMAN",
+            None: "HUMAN",
+            "assistant": "ASSISTANT",
+            "tool": "OBSERVATION",
+        }
+
+        has_system = any((it.role or "").lower() == "system" for it in conv)
+        ids: list[int] = []
+        if not has_system:
+            ids += t(f"<role>SYSTEM</role> {self.UNDERSTAND_SYSTEM} ")
+
+        current_role: str | None = None
+        prev_was_image = False
+        has_user_turn = False
+        for it in conv:
+            raw_role = it.role.lower() if isinstance(it.role, str) else it.role
+            mapped_role = role_map.get(raw_role, "HUMAN")
+            if mapped_role != current_role:
+                if current_role == "HUMAN" and prev_was_image:
+                    ids += t("\n")
+                prefix = f"<role>{mapped_role}</role> " if mapped_role == "SYSTEM" else f"<role>{mapped_role}</role>"
+                ids += t(prefix)
+                current_role = mapped_role
+                prev_was_image = False
+                if mapped_role == "HUMAN":
+                    has_user_turn = True
+
+            if it.type == "image":
+                vq = it.meta.get("llada2_uni_vq_ids")
+                grid = it.meta.get("llada2_uni_grid")
+                if vq is None or grid is None:
+                    raise RuntimeError(
+                        "LladaUniTextEncoder: image item missing VQ ids — the image_tokenizer must run first."
+                    )
+                h, w = int(grid[0]), int(grid[1])
+                ids += t("<|image|>") + t(f"<|reserved_token_{h}|>") + t(f"<|reserved_token_{w}|>") + t("<boi>")
+                ids += vq.to(torch.long).reshape(-1).tolist()
+                ids += t("<|/image|>")
+                prev_was_image = True
+            elif it.type == "text":
+                text = str(it.value)
+                if prev_was_image and not text.startswith("\n"):
+                    ids += t("\n")
+                if text:
+                    ids += t(text)
+                prev_was_image = False
+
+        if not has_user_turn and current_role is None:
+            ids += t("<role>HUMAN</role>\n")
+        elif current_role == "HUMAN" and prev_was_image:
+            ids += t("\n")
         ids += t("<role>ASSISTANT</role>")
         return torch.tensor(ids, dtype=torch.long, device=device)
 
@@ -358,6 +410,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_x = x
         self._diff_prompt_len = prompt_len
         self._diff_gen_len = total_length - prompt_len
+        self._diff_requested_gen_len = gen_length
         self._diff_block_length = block_length
         self._diff_num_blocks = num_blocks
         self._diff_total_length = total_length
@@ -385,8 +438,10 @@ class LladaUniTextEncoder(TextEncoder):
         logits = self.decode(hidden_states=hidden[-bl:])["logits"].float()
         dev = logits.device
         mask_id = int(self.config.mask_token_id)
+        logits[:, mask_id] = float("-inf")
         xb = self._diff_x[start:end].to(dev)
-        active = xb == mask_id
+        generated = torch.arange(start, end, device=dev) >= self._diff_prompt_len
+        active = (xb == mask_id) & generated
 
         x0 = logits.argmax(dim=-1)
         probs = torch.softmax(logits, dim=-1)
@@ -411,16 +466,17 @@ class LladaUniTextEncoder(TextEncoder):
             self._diff_x[start:end] = xb.to(self._diff_x.device)
 
         self._diff_step_in_block += 1
+        remaining_generated = (self._diff_x[start:end] == mask_id) & generated.to(self._diff_x.device)
         block_done = (
-            self._diff_step_in_block >= self._diff_steps_per_block
-            or int((self._diff_x[start:end] == mask_id).sum().item()) == 0
+            self._diff_step_in_block >= self._diff_steps_per_block or int(remaining_generated.sum().item()) == 0
         )
         if block_done:
             self._diff_block_idx += 1
             self._diff_step_in_block = 0
 
         eos_id = self._eos_token_id if self._eos_token_id is not None else 156892
-        gen = self._diff_x[self._diff_prompt_len :]
+        gen_end = self._diff_prompt_len + (self._diff_requested_gen_len or self._diff_gen_len)
+        gen = self._diff_x[self._diff_prompt_len : gen_end]
         eos_pos = (gen == eos_id).nonzero(as_tuple=True)[0]
         finished = self._diff_block_idx >= self._diff_num_blocks
         if len(eos_pos) > 0 and bool((gen[: eos_pos[0]] != mask_id).all()):
@@ -438,7 +494,8 @@ class LladaUniTextEncoder(TextEncoder):
 
     def _finish_diffusion(self) -> dict[str, Any]:
         eos_id = self._eos_token_id if self._eos_token_id is not None else 156892
-        gen_ids = self._diff_x[self._diff_prompt_len :].tolist()
+        gen_end = self._diff_prompt_len + (self._diff_requested_gen_len or self._diff_gen_len)
+        gen_ids = self._diff_x[self._diff_prompt_len : gen_end].tolist()
         if eos_id in gen_ids:
             gen_ids = gen_ids[: gen_ids.index(eos_id)]
         text = self._tokenizer.decode(gen_ids, skip_special_tokens=True)
@@ -494,6 +551,7 @@ class LladaUniTextEncoder(TextEncoder):
         self._diff_x = x
         self._diff_prompt_len = prompt_len
         self._diff_gen_len = total_length - prompt_len
+        self._diff_requested_gen_len = gen_length
         self._diff_block_length = block_length
         self._diff_num_blocks = num_blocks
         self._diff_total_length = total_length
@@ -599,8 +657,14 @@ class LladaUniTextEncoder(TextEncoder):
                 for it in (conversation_list or [])
                 if it.type == "text" and it.role in ("user", "human", None)
             ).strip()
-        gh = (int(gk.get("image_h", 1024)) // 2) // 16
-        gw = (int(gk.get("image_w", 1024)) // 2) // 16
+        image_h = int(gk.get("image_h", 1024))
+        image_w = int(gk.get("image_w", 1024))
+        if image_h <= 0 or image_w <= 0 or image_h % 32 != 0 or image_w % 32 != 0:
+            raise ValueError(
+                f"llada2_uni T2I requires positive image_h and image_w divisible by 32, got ({image_h}, {image_w})."
+            )
+        gh = (image_h // 2) // 16
+        gw = (image_w // 2) // 16
         n = gh * gw
 
         def t(s: str) -> list[int]:
@@ -704,7 +768,12 @@ class LladaUniTextEncoder(TextEncoder):
         }
 
     def _vq_image_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        logits[:, : int(self.config.image_token_offset)] = float("-inf")
+        offset = int(self.config.image_token_offset)
+        codebook_size = int(getattr(self.config, "vq_codebook_size", getattr(self.config, "codebook_size", 16384)))
+        logits[:, :offset] = float("-inf")
+        upper = offset + codebook_size
+        if upper < logits.shape[-1]:
+            logits[:, upper:] = float("-inf")
         return logits
 
     def _vq_unmask(self, active: torch.Tensor, generation_kwargs) -> bool:

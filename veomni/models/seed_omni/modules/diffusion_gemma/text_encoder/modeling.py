@@ -734,17 +734,28 @@ class DiffusionGemmaTextEncoder(TrainingMixin, BaseMixin, InferenceModuleMixin, 
         }
 
     def _end_of_turn_ids(self) -> list[int]:
-        tokenizer = self.tokenizer
-        if tokenizer is None:
-            return []
         candidates: set[int] = set()
-        eot = getattr(tokenizer, "eot_token_id", None)
-        if eot is not None:
-            candidates.add(int(eot))
-        for token in _END_OF_TURN_TOKENS:
-            token_id = tokenizer.convert_tokens_to_ids(token)
-            if token_id is not None and token_id != tokenizer.unk_token_id:
-                candidates.add(int(token_id))
+
+        def _add_ids(value: Any) -> None:
+            if value is None:
+                return
+            if isinstance(value, (list, tuple, set)):
+                for item in value:
+                    if item is not None:
+                        candidates.add(int(item))
+            else:
+                candidates.add(int(value))
+
+        _add_ids(getattr(self.config, "eos_token_id", None))
+        _add_ids(getattr(getattr(self, "generation_config", None), "eos_token_id", None))
+        tokenizer = self.tokenizer
+        if tokenizer is not None:
+            _add_ids(getattr(tokenizer, "eos_token_id", None))
+            _add_ids(getattr(tokenizer, "eot_token_id", None))
+            for token in _END_OF_TURN_TOKENS:
+                token_id = tokenizer.convert_tokens_to_ids(token)
+                if token_id is not None and token_id != tokenizer.unk_token_id:
+                    candidates.add(int(token_id))
         return sorted(candidates)
 
     def _extract_prompt_inputs(self, conversation_list: Any) -> dict[str, torch.Tensor]:

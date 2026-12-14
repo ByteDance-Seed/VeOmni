@@ -554,35 +554,38 @@ class _WideVarlenAttention(torch.autograd.Function):
 
         fwd_grid = (triton.cdiv(max_seqlen, block_m), segments, nheads_q)
         _check_grid_bounds(fwd_grid)
-        _varlen_fwd_kernel[fwd_grid](
-            query,
-            key,
-            value,
-            cu_seqlens,
-            out,
-            lse,
-            sm_scale,
-            query.stride(1),
-            query.stride(2),
-            key.stride(1),
-            key.stride(2),
-            value.stride(1),
-            value.stride(2),
-            out.stride(1),
-            out.stride(2),
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            total_tokens=total_tokens,
-            max_seqlen=max_seqlen,
-            headdim=headdim,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            DOT_PRECISION=precision,
-            num_warps=warps,
-            num_stages=stages,
-            maxnreg=maxnreg,
-        )
+        from veomni.utils.device import get_torch_device
+
+        with get_torch_device().device(query.device):
+            _varlen_fwd_kernel[fwd_grid](
+                query,
+                key,
+                value,
+                cu_seqlens,
+                out,
+                lse,
+                sm_scale,
+                query.stride(1),
+                query.stride(2),
+                key.stride(1),
+                key.stride(2),
+                value.stride(1),
+                value.stride(2),
+                out.stride(1),
+                out.stride(2),
+                nheads_q=nheads_q,
+                nheads_kv=nheads_kv,
+                total_tokens=total_tokens,
+                max_seqlen=max_seqlen,
+                headdim=headdim,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                DOT_PRECISION=precision,
+                num_warps=warps,
+                num_stages=stages,
+                maxnreg=maxnreg,
+            )
 
         ctx.save_for_backward(query, key, value, cu_seqlens, out, lse)
         ctx.sm_scale = sm_scale
@@ -619,86 +622,89 @@ class _WideVarlenAttention(torch.autograd.Function):
         )
         dq_grid = (triton.cdiv(max_seqlen, block_m), segments, nheads_q)
         _check_grid_bounds(dq_grid)
-        _varlen_bwd_dq_kernel[dq_grid](
-            query,
-            key,
-            value,
-            out,
-            grad_output,
-            cu_seqlens,
-            grad_query,
-            lse,
-            delta,
-            scale,
-            query.stride(1),
-            query.stride(2),
-            key.stride(1),
-            key.stride(2),
-            value.stride(1),
-            value.stride(2),
-            out.stride(1),
-            out.stride(2),
-            grad_query.stride(1),
-            grad_query.stride(2),
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            total_tokens=total_tokens,
-            max_seqlen=max_seqlen,
-            headdim=headdim,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            DOT_PRECISION=precision,
-            num_warps=warps,
-            num_stages=stages,
-            maxnreg=maxnreg,
-        )
+        from veomni.utils.device import get_torch_device
 
-        block_m, block_n, maxnreg = _dkdv_tiles(headdim, query.element_size())
-        # Resident: the key tile this program owns, and its value.
-        # Streamed: each query tile and its grad.
-        block_m, block_n, stages = _schedule(
-            block_m, block_n, block_d, query.element_size(), query.device, resident=(0, 2), streamed=(2, 0)
-        )
-        dkdv_grid = (triton.cdiv(max_seqlen, block_n), segments, nheads_kv)
-        _check_grid_bounds(dkdv_grid)
-        _varlen_bwd_dkdv_kernel[dkdv_grid](
-            query,
-            key,
-            value,
-            grad_output,
-            cu_seqlens,
-            grad_key,
-            grad_value,
-            lse,
-            delta,
-            scale,
-            query.stride(1),
-            query.stride(2),
-            key.stride(1),
-            key.stride(2),
-            value.stride(1),
-            value.stride(2),
-            grad_output.stride(1),
-            grad_output.stride(2),
-            grad_key.stride(1),
-            grad_key.stride(2),
-            grad_value.stride(1),
-            grad_value.stride(2),
-            nheads_q=nheads_q,
-            nheads_kv=nheads_kv,
-            total_tokens=total_tokens,
-            max_seqlen=max_seqlen,
-            headdim=headdim,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
-            GROUP_SIZE=nheads_q // nheads_kv,
-            DOT_PRECISION=precision,
-            num_warps=8,
-            num_stages=stages,
-            maxnreg=maxnreg,
-        )
+        with get_torch_device().device(query.device):
+            _varlen_bwd_dq_kernel[dq_grid](
+                query,
+                key,
+                value,
+                out,
+                grad_output,
+                cu_seqlens,
+                grad_query,
+                lse,
+                delta,
+                scale,
+                query.stride(1),
+                query.stride(2),
+                key.stride(1),
+                key.stride(2),
+                value.stride(1),
+                value.stride(2),
+                out.stride(1),
+                out.stride(2),
+                grad_query.stride(1),
+                grad_query.stride(2),
+                nheads_q=nheads_q,
+                nheads_kv=nheads_kv,
+                total_tokens=total_tokens,
+                max_seqlen=max_seqlen,
+                headdim=headdim,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                DOT_PRECISION=precision,
+                num_warps=warps,
+                num_stages=stages,
+                maxnreg=maxnreg,
+            )
+
+            block_m, block_n, maxnreg = _dkdv_tiles(headdim, query.element_size())
+            # Resident: the key tile this program owns, and its value.
+            # Streamed: each query tile and its grad.
+            block_m, block_n, stages = _schedule(
+                block_m, block_n, block_d, query.element_size(), query.device, resident=(0, 2), streamed=(2, 0)
+            )
+            dkdv_grid = (triton.cdiv(max_seqlen, block_n), segments, nheads_kv)
+            _check_grid_bounds(dkdv_grid)
+            _varlen_bwd_dkdv_kernel[dkdv_grid](
+                query,
+                key,
+                value,
+                grad_output,
+                cu_seqlens,
+                grad_key,
+                grad_value,
+                lse,
+                delta,
+                scale,
+                query.stride(1),
+                query.stride(2),
+                key.stride(1),
+                key.stride(2),
+                value.stride(1),
+                value.stride(2),
+                grad_output.stride(1),
+                grad_output.stride(2),
+                grad_key.stride(1),
+                grad_key.stride(2),
+                grad_value.stride(1),
+                grad_value.stride(2),
+                nheads_q=nheads_q,
+                nheads_kv=nheads_kv,
+                total_tokens=total_tokens,
+                max_seqlen=max_seqlen,
+                headdim=headdim,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                GROUP_SIZE=nheads_q // nheads_kv,
+                DOT_PRECISION=precision,
+                num_warps=8,
+                num_stages=stages,
+                maxnreg=maxnreg,
+            )
 
         return grad_query, grad_key, grad_value, None, None, None
 

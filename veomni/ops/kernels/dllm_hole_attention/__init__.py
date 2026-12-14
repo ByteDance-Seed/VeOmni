@@ -48,6 +48,8 @@ def dllm_hole_attention_eager(
     batch, heads_q, seqlen_q, _ = query.shape
     cache_length = clean_key.shape[2]
     canvases = clean_lo.shape[1]
+    if canvases == 0 or seqlen_q == 0 or seqlen_q % canvases != 0:
+        raise ValueError(f"query length {seqlen_q} does not split into {canvases} non-empty equal canvases")
     canvas_length = seqlen_q // canvases
     device = query.device
 

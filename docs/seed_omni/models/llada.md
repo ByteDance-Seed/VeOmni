@@ -139,7 +139,7 @@ python tasks/omni/infer_omni.py \
 ```bash
 python tasks/omni/infer_omni_native.py \
   --model_path /abs/path/to/LLaDA-8B-Instruct-veomni \
-  --infer_type infer_gen \
+  --infer_type default \
   --prompt "Explain masked diffusion language models in one paragraph." \
-  --max_new_tokens 256
+  --max_new_tokens 257
 ```

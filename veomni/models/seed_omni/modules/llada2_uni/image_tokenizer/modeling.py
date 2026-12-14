@@ -53,44 +53,57 @@ def extract_image_tokenizer_inputs(
     image_processor: LladaUniImageProcessor | None,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[torch.Tensor | None, torch.Tensor | None, list[ConversationItem]]:
-    """Collect patchified pixels and ``image_grid_thw`` from conversation image items."""
+) -> tuple[torch.Tensor | None, torch.Tensor | None, list[ConversationItem], list[list[int]]]:
+    """Collect patchified pixels, ``image_grid_thw``, items, and host-side grid tuples."""
     items = [
         it
         for it in iter_desired_items(conversation_list, types=["image"])
         if not it.is_dummy and it.value is not None and it.meta.get(_OMNI_VQ_IDS) is None
     ]
     if not items:
-        return None, None, []
+        return None, None, [], []
 
-    if all(it.meta.get(_OMNI_PIXELS) for it in items):
-        pixel_values = torch.cat([it.value for it in items], dim=0).to(device=device, dtype=dtype, non_blocking=True)
-        image_grid_thw = torch.tensor([it.meta[_OMNI_GRID] for it in items], dtype=torch.long, device=device)
-        return pixel_values, image_grid_thw, items
-
-    if image_processor is None:
-        raise RuntimeError(
-            "LladaUniImageTokenizer: samples carry raw images but no image processor is loaded. "
-            "Bind `module._image_processor` before forward/generate."
+    raw_indices = [idx for idx, it in enumerate(items) if not it.meta.get(_OMNI_PIXELS)]
+    raw_patches: list[torch.Tensor] = []
+    raw_grids: list[list[int]] = []
+    if raw_indices:
+        if image_processor is None:
+            raise RuntimeError(
+                "LladaUniImageTokenizer: samples carry raw images but no image processor is loaded. "
+                "Bind `module._image_processor` before forward/generate."
+            )
+        raw_patches, raw_grids = patchify_llada2_uni_images(
+            [items[idx].value for idx in raw_indices],
+            image_processor,
+            dtype=dtype,
         )
-    patches_list, grids_list = patchify_llada2_uni_images(
-        [it.value for it in items],
-        image_processor,
-        dtype=dtype,
-    )
+
+    patches_list: list[torch.Tensor] = []
+    grids_list: list[list[int]] = []
+    raw_pos = 0
+    for it in items:
+        if it.meta.get(_OMNI_PIXELS):
+            patches_list.append(it.value)
+            grids_list.append([int(v) for v in it.meta[_OMNI_GRID]])
+        else:
+            patches_list.append(raw_patches[raw_pos])
+            grids_list.append([int(v) for v in raw_grids[raw_pos]])
+            raw_pos += 1
+
     pixel_values = torch.cat(patches_list, dim=0).to(device=device, dtype=dtype, non_blocking=True)
-    image_grid_thw = torch.tensor(grids_list, dtype=torch.long, device=device)
-    return pixel_values, image_grid_thw, items
+    image_grid_thw = torch.tensor(grids_list, dtype=torch.long).to(device=device, non_blocking=True)
+    return pixel_values, image_grid_thw, items, grids_list
 
 
 def scatter_image_tokenizer_vq_ids(
     items: list[ConversationItem],
     vq_token_ids: list[torch.Tensor],
-    image_grid_thw: torch.Tensor,
+    image_grid_thw: torch.Tensor | list[list[int]],
 ) -> None:
     """Attach encoded VQ token ids and ``(h, w)`` grids onto image items' ``meta``."""
+    host_grids = image_grid_thw.tolist() if isinstance(image_grid_thw, torch.Tensor) else image_grid_thw
     for idx, (item, ids) in enumerate(zip(items, vq_token_ids, strict=True)):
-        _, h, w = (int(v) for v in image_grid_thw[idx].tolist())
+        _, h, w = (int(v) for v in host_grids[idx])
         item.meta[_OMNI_VQ_IDS] = ids.to(dtype=torch.long)
         item.meta[_OMNI_VQ_GRID] = (h, w)
 
@@ -106,7 +119,7 @@ class InferenceMixin:
         del kwargs
         if conversation_list is None:
             return {"conversation_list": conversation_list}
-        pixel_values, image_grid_thw, items = extract_image_tokenizer_inputs(
+        pixel_values, image_grid_thw, items, host_grids = extract_image_tokenizer_inputs(
             [conversation_list],
             image_processor=self._image_processor,
             device=self.device,
@@ -114,8 +127,12 @@ class InferenceMixin:
         )
         if pixel_values is None:
             return {"conversation_list": conversation_list}
-        outputs = self.encode(pixel_values=pixel_values, image_grid_thw=image_grid_thw)
-        scatter_image_tokenizer_vq_ids(items, outputs["vq_token_ids"], outputs["image_grid_thw"])
+        outputs = self.encode(
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            image_grid_thw_list=host_grids,
+        )
+        scatter_image_tokenizer_vq_ids(items, outputs["vq_token_ids"], host_grids)
         return {"conversation_list": conversation_list}
 
 
@@ -164,6 +181,7 @@ class TrainingMixin(TrainingModuleMixin):
         super().__init__(*args, **kwargs)
         self._conversation_carrier: Any = None
         self._encode_items: list[ConversationItem] = []
+        self._encode_host_grids: list[list[int]] = []
 
     @pre_forward("encode", "offline_encode")
     def encode_pre(
@@ -173,28 +191,35 @@ class TrainingMixin(TrainingModuleMixin):
     ) -> dict[str, Any]:
         del kwargs
         self._conversation_carrier = conversation_list
-        pixel_values, image_grid_thw, items = extract_image_tokenizer_inputs(
+        pixel_values, image_grid_thw, items, host_grids = extract_image_tokenizer_inputs(
             conversation_list,
             image_processor=self._image_processor,
             device=self.device,
             dtype=self.dtype,
         )
         self._encode_items = items
-        seqlens = [int(g.prod().item()) for g in image_grid_thw] if image_grid_thw is not None else []
+        self._encode_host_grids = host_grids
+        seqlens = [int(t) * int(h) * int(w) for t, h, w in host_grids]
         self.metric_meter_set_seqlens("encode", seqlens)
         self.metric_meter_set_seqlens("offline_encode", seqlens)
-        return {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw}
+        return {
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+            "image_grid_thw_list": host_grids,
+        }
 
     @post_forward("encode")
     def encode_post(self, **outputs: Any) -> dict[str, Any]:
         conversation = self._conversation_carrier
         items = self._encode_items
+        host_grids = self._encode_host_grids
         self._conversation_carrier = None
         self._encode_items = []
+        self._encode_host_grids = []
         if outputs.get("is_dummy", False):
             return {"conversation_list": conversation}
         vq_token_ids: list[torch.Tensor] = outputs.get("vq_token_ids") or []
-        grid_thw = outputs.get("image_grid_thw")
+        grid_thw = host_grids if host_grids else outputs.get("image_grid_thw")
         scatter_image_tokenizer_vq_ids(items, vq_token_ids, grid_thw)
         return {"conversation_list": conversation}
 
@@ -279,21 +304,27 @@ class LladaUniImageTokenizer(
         """Minimal 2x2-patch dummy image so an image-less rank still runs the vision tower under FSDP2."""
         vc = self.config.vision_config
         patch_dim = vc.in_channels * (vc.patch_size**2)
-        grid = torch.tensor([[1, 2, 2]], dtype=torch.long, device=self.device)
-        pixel_values = torch.zeros(int(grid.prod().item()), patch_dim, device=self.device, dtype=self.dtype)
-        return {"pixel_values": pixel_values, "image_grid_thw": grid}
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long).to(device=self.device, non_blocking=True)
+        pixel_values = torch.zeros(4, patch_dim, device=self.device, dtype=self.dtype)
+        return {"pixel_values": pixel_values, "image_grid_thw": grid, "image_grid_thw_list": [[1, 2, 2]]}
 
     def encode(
         self,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
+        image_grid_thw_list: list[list[int]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
         is_dummy = pixel_values is None
         if is_dummy:
             dummy = self.dummy_inputs()
-            pixel_values, image_grid_thw = dummy["pixel_values"], dummy["image_grid_thw"]
+            pixel_values = dummy["pixel_values"]
+            image_grid_thw = dummy["image_grid_thw"]
+            image_grid_thw_list = dummy["image_grid_thw_list"]
+
+        host_grids = image_grid_thw_list if image_grid_thw_list is not None else image_grid_thw.tolist()
+        split_sizes = [int(t) * int(h) * int(w) for t, h, w in host_grids]
 
         ctx = torch.no_grad() if self.freeze else nullcontext()
         with ctx:
@@ -303,12 +334,11 @@ class LladaUniImageTokenizer(
             hidden = vision_out.last_hidden_state
             hidden_size = hidden.shape[-1]
 
-            split_sizes = image_grid_thw.prod(dim=-1).tolist()
             hidden_chunks = torch.split(hidden, split_sizes, dim=0)
 
             vq_token_ids: list[torch.Tensor] = []
             for i, hs in enumerate(hidden_chunks):
-                grid_t, grid_h, grid_w = image_grid_thw[i].tolist()
+                grid_t, grid_h, grid_w = (int(v) for v in host_grids[i])
                 hs = hs.view(grid_t, grid_h, grid_w, hidden_size).permute(0, 3, 1, 2).contiguous()
                 indices = self.vqmodel.encode(hs).image_tokens.reshape(-1)
                 vq_token_ids.append(indices.to(torch.long) + self.image_token_offset)

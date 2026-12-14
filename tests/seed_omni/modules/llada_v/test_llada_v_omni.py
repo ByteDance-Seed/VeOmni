@@ -385,3 +385,35 @@ def test_llada_v_vision_preprocessor_normalizes_uint8_tensor():
     assert processed_raw.meta[_OMNI_TOKEN_LEN] == 6
     assert torch.equal(processed_float.value, already_float)
     assert processed_float.meta[_OMNI_TOKEN_LEN] == 6
+
+
+def test_llada_v_vision_preprocessor_4d_dummy_and_config_overrides(tmp_path):
+    """Verify partial vision_config + config_overrides, 4D batch length, and training dummy injection."""
+    import json
+
+    from transformers import SiglipImageProcessor
+
+    from veomni.models.seed_omni.modules.llada_v.vision.processing import LladaVVisionPreprocessor
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"vision_config": {"image_size": 28, "patch_size": 14}}), encoding="utf-8"
+    )
+    SiglipImageProcessor(size={"height": 28, "width": 28}, image_mean=[0.5] * 3, image_std=[0.5] * 3).save_pretrained(
+        tmp_path
+    )
+
+    preproc = LladaVVisionPreprocessor.from_pretrained(
+        str(tmp_path), config_overrides={"vision_config": {"image_size": 56, "patch_size": 14}}
+    )
+    assert preproc._image_seq_len == 20  # 4 * (4 + 1) with per-row newline
+
+    batch_4d = torch.randn(3, 3, 56, 56, dtype=torch.float32)
+    dummy_existing = ConversationItem(type="image", value=torch.zeros(3, 56, 56), role="user", is_dummy=True, meta={})
+    conv = [
+        [ConversationItem(type="image", value=batch_4d, role="user", meta={}), dummy_existing],
+        [ConversationItem(type="text", value="text only", role="user", meta={})],
+    ]
+    preproc.preprocess_conversations(conv, inference=False)
+    assert conv[0][0].meta[_OMNI_TOKEN_LEN] == 60
+    assert conv[0][1].meta[_OMNI_TOKEN_LEN] == 0
+    assert any(it.type == "image" and it.is_dummy and it.meta[_OMNI_TOKEN_LEN] == 0 for it in conv[1])

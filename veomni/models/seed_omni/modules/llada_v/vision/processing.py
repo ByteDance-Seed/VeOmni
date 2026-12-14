@@ -27,7 +27,7 @@ import os
 from typing import Any
 
 import torch
-from transformers import AutoImageProcessor, SiglipImageProcessor
+from transformers import AutoImageProcessor, SiglipImageProcessor, SiglipVisionConfig
 
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from ...module_processing_base import ModulePreprocessorBase
@@ -38,12 +38,22 @@ _DEFAULT_IMAGE_SIZE = 384
 _DEFAULT_PATCH_SIZE = 14
 
 
-def _image_seq_len_from_config(config: Any) -> int:
+def _resolve_siglip_vision_config(config: Any) -> SiglipVisionConfig | None:
     vision_cfg = getattr(config, "vision_config", None)
+    if isinstance(vision_cfg, SiglipVisionConfig):
+        return vision_cfg
     if isinstance(vision_cfg, dict):
-        image_size = int(vision_cfg.get("image_size", _DEFAULT_IMAGE_SIZE))
-        patch_size = int(vision_cfg.get("patch_size", _DEFAULT_PATCH_SIZE))
+        return SiglipVisionConfig(**vision_cfg)
+    return None
+
+
+def _image_seq_len_from_config(config: Any) -> int:
+    resolved = _resolve_siglip_vision_config(config)
+    if resolved is not None:
+        image_size = int(resolved.image_size)
+        patch_size = int(resolved.patch_size)
     else:
+        vision_cfg = getattr(config, "vision_config", None)
         image_size = int(getattr(vision_cfg, "image_size", _DEFAULT_IMAGE_SIZE))
         patch_size = int(getattr(vision_cfg, "patch_size", _DEFAULT_PATCH_SIZE))
     side = image_size // patch_size
@@ -51,10 +61,29 @@ def _image_seq_len_from_config(config: Any) -> int:
 
 
 def _image_size_from_config(config: Any) -> int:
+    resolved = _resolve_siglip_vision_config(config)
+    if resolved is not None:
+        return int(resolved.image_size)
     vision_cfg = getattr(config, "vision_config", None)
-    if isinstance(vision_cfg, dict):
-        return int(vision_cfg.get("image_size", _DEFAULT_IMAGE_SIZE))
     return int(getattr(vision_cfg, "image_size", _DEFAULT_IMAGE_SIZE))
+
+
+def _apply_config_overrides(config: Any, overrides: dict[str, Any] | None) -> None:
+    if not overrides:
+        return
+    for key, value in overrides.items():
+        if key == "vision_config" and isinstance(value, dict):
+            current = getattr(config, "vision_config", None)
+            if isinstance(current, dict):
+                merged = dict(current)
+                merged.update(value)
+                config.vision_config = merged
+            elif current is not None and hasattr(current, "update"):
+                current.update(value)
+            else:
+                config.vision_config = dict(value)
+        else:
+            setattr(config, key, value)
 
 
 def _to_pil(value: Any) -> Any:
@@ -74,9 +103,19 @@ class LladaVVisionPreprocessor(ModulePreprocessorBase):
         image_processor: Any,
         *,
         image_seq_len: int,
+        image_size: int | None = None,
     ) -> None:
         self._image_processor = image_processor
         self._image_seq_len = int(image_seq_len)
+        if image_size is None:
+            proc_size = getattr(image_processor, "size", None)
+            if isinstance(proc_size, dict):
+                image_size = int(proc_size.get("height", proc_size.get("shortest_edge", _DEFAULT_IMAGE_SIZE)))
+            elif isinstance(proc_size, int):
+                image_size = proc_size
+            else:
+                image_size = _DEFAULT_IMAGE_SIZE
+        self._image_size = int(image_size)
 
     @classmethod
     def from_pretrained(
@@ -87,42 +126,60 @@ class LladaVVisionPreprocessor(ModulePreprocessorBase):
         **kwargs: Any,
     ) -> LladaVVisionPreprocessor:
         """Build from the ``llada_v_vision`` subfolder alone — no model instance needed."""
-        del config_overrides, kwargs
+        del kwargs
         config = LladaVVisionConfig.from_pretrained(module_path)
+        _apply_config_overrides(config, config_overrides)
+        size = _image_size_from_config(config)
         if os.path.exists(os.path.join(module_path, "preprocessor_config.json")):
             image_processor = AutoImageProcessor.from_pretrained(module_path)
+            if config_overrides and "vision_config" in config_overrides:
+                image_processor.size = {"height": size, "width": size}
         else:
-            size = _image_size_from_config(config)
             image_processor = SiglipImageProcessor(
                 size={"height": size, "width": size},
                 image_mean=[0.5] * 3,
                 image_std=[0.5] * 3,
             )
-        return cls(image_processor, image_seq_len=_image_seq_len_from_config(config))
+        return cls(image_processor, image_seq_len=_image_seq_len_from_config(config), image_size=size)
 
     def preprocess_conversations(
         self, conversation_list: list[list[ConversationItem]], inference: bool = False, **kwargs: Any
     ) -> None:
         """Normalize ``type == "image"`` items into ``[3, H, W]`` pixel tensors."""
-        del inference, kwargs
+        del kwargs
         for sample in conversation_list or []:
             raw_items: list[ConversationItem] = []
+            has_any_image = False
             for item in sample:
-                if getattr(item, "type", None) != "image" or getattr(item, "is_dummy", False):
+                if getattr(item, "type", None) != "image":
+                    continue
+                has_any_image = True
+                if getattr(item, "is_dummy", False):
+                    item.meta[_OMNI_TOKEN_LEN] = 0
                     continue
                 val = getattr(item, "value", None)
                 if isinstance(val, torch.Tensor) and val.is_floating_point():
-                    # Already normalized float pixel tensor; just ensure token span metadata is present.
-                    item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
+                    # Already normalized float pixel tensor; account for batched [N, 3, H, W] inputs.
+                    count = int(val.shape[0]) if val.dim() == 4 else 1
+                    item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len * count
                 else:
                     raw_items.append(item)
-            if not raw_items:
-                continue
-            images = [_to_pil(it.value) for it in raw_items]
-            pixels = self._image_processor(images=images, return_tensors="pt")["pixel_values"]
-            for item, px in zip(raw_items, pixels, strict=True):
-                item.value = px
-                item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
+            if raw_items:
+                images = [_to_pil(it.value) for it in raw_items]
+                pixels = self._image_processor(images=images, return_tensors="pt")["pixel_values"]
+                for item, px in zip(raw_items, pixels, strict=True):
+                    item.value = px
+                    item.meta[_OMNI_TOKEN_LEN] = self._image_seq_len
+            if not inference and not has_any_image:
+                sample.append(
+                    ConversationItem(
+                        type="image",
+                        value=torch.zeros(3, self._image_size, self._image_size),
+                        role="user",
+                        is_dummy=True,
+                        meta={_OMNI_TOKEN_LEN: 0},
+                    )
+                )
 
 
 __all__ = ["LladaVVisionPreprocessor"]

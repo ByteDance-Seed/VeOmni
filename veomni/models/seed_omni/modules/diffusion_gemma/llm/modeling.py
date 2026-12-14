@@ -912,6 +912,7 @@ def _create_diffusion_decoder_attention_mask(
     backend_applies_sliding_window = config._attn_implementation not in (
         *_SDPA_ATTENTION_IMPLS,
         "eager",
+        "veomni_eager",
         *_FLEX_ATTENTION_IMPLS,
     )
     has_sliding_layers = "sliding_attention" in (getattr(config, "layer_types", None) or ())

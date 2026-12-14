@@ -27,12 +27,16 @@ import torch
 import torch.nn.functional as F
 
 from veomni.ops import VeomniOp
+from veomni.utils.device import get_device_type
 
 
 IGNORE = -100
 
 _WEIGHTED_EAGER = VeomniOp("cross_entropy_loss", "weighted", "eager")
 _WEIGHTED_CHUNK = VeomniOp("cross_entropy_loss", "weighted", "chunk_loss")
+
+_ACTIVE_DEVICE = get_device_type()
+_TEST_DEVICES = ["cpu"] if _ACTIVE_DEVICE == "cpu" else ["cpu", _ACTIVE_DEVICE]
 
 
 def _dllm_recipe_loss(logits, input_ids, masked, p_mask, answer_lengths, batch_size, softcapping=None):
@@ -49,27 +53,27 @@ def _dllm_recipe_loss(logits, input_ids, masked, p_mask, answer_lengths, batch_s
     return (token_loss / alf[m]).sum() / batch_size
 
 
-def _build_batch(seed=0):
+def _build_batch(seed=0, device="cpu"):
     torch.manual_seed(seed)
     b, length, hidden_dim, vocab = 2, 6, 8, 16
-    hidden = torch.randn(b, length, hidden_dim, dtype=torch.float32)
-    weight = torch.randn(vocab, hidden_dim, dtype=torch.float32)
+    hidden = torch.randn(b, length, hidden_dim, dtype=torch.float32, device=device)
+    weight = torch.randn(vocab, hidden_dim, dtype=torch.float32, device=device)
     logits = F.linear(hidden, weight)
-    input_ids = torch.randint(0, vocab, (b, length))
+    input_ids = torch.randint(0, vocab, (b, length), device=device)
 
     # Per-sample mask ratio and answer length (the prompt is positions [0:prompt_len)).
-    p_mask = torch.tensor([0.4, 0.7])  # t_s per sample
-    prompt_lens = torch.tensor([2, 3])
+    p_mask = torch.tensor([0.4, 0.7], device=device)  # t_s per sample
+    prompt_lens = torch.tensor([2, 3], device=device)
     answer_lengths = (length - prompt_lens).float()  # N_s
 
     # Mask a subset of the answer region per sample.
-    masked = torch.zeros(b, length, dtype=torch.bool)
+    masked = torch.zeros(b, length, dtype=torch.bool, device=device)
     masked[0, 3] = True
     masked[0, 5] = True
     masked[1, 4] = True
 
     # labels: original id at masked positions, IGNORE elsewhere.
-    labels = torch.full((b, length), IGNORE, dtype=torch.long)
+    labels = torch.full((b, length), IGNORE, dtype=torch.long, device=device)
     labels[masked] = input_ids[masked]
 
     # loss_weight_i = 1 / (t_s * N_s), broadcast per sample.
@@ -79,9 +83,10 @@ def _build_batch(seed=0):
     return hidden, weight, logits, input_ids, labels, masked, p_mask_full, answer_len_full, b
 
 
+@pytest.mark.parametrize("device", _TEST_DEVICES)
 @pytest.mark.parametrize("softcapping", [None, 30.0])
-def test_matches_dllm_masked_ce_recipe(softcapping):
-    hidden, weight, logits, input_ids, labels, masked, p_mask_full, answer_len_full, b = _build_batch()
+def test_matches_dllm_masked_ce_recipe(device, softcapping):
+    hidden, weight, logits, input_ids, labels, masked, p_mask_full, answer_len_full, b = _build_batch(device=device)
     lw = 1.0 / (p_mask_full * answer_len_full)
 
     ref = _dllm_recipe_loss(logits, input_ids, masked, p_mask_full, answer_len_full, b, softcapping=softcapping)
@@ -136,9 +141,10 @@ def test_weighting_scales_contribution():
     torch.testing.assert_close(s2, 2.0 * s1)
 
 
+@pytest.mark.parametrize("device", _TEST_DEVICES)
 @pytest.mark.parametrize("softcapping", [None, 30.0])
-def test_eager_and_chunk_loss_gradients_match(softcapping):
-    hidden, weight, _, _, labels, _, p_mask_full, answer_len_full, b = _build_batch(seed=7)
+def test_eager_and_chunk_loss_gradients_match(device, softcapping):
+    hidden, weight, _, _, labels, _, p_mask_full, answer_len_full, b = _build_batch(seed=7, device=device)
     lw = 1.0 / (p_mask_full * answer_len_full)
 
     h_e = hidden.clone().requires_grad_(True)
@@ -179,9 +185,10 @@ def test_no_masked_token_returns_zero_with_grad():
     assert weight.grad is not None and torch.count_nonzero(weight.grad) == 0
 
 
-def test_chunk_loss_compatible_with_saved_tensors_hooks():
+@pytest.mark.parametrize("device", _TEST_DEVICES)
+def test_chunk_loss_compatible_with_saved_tensors_hooks(device):
     """Chunked weighted CE suspends outer saved-tensor hooks around torch.func."""
-    hidden, weight, _, _, labels, _, p_mask_full, answer_len_full, _ = _build_batch(seed=11)
+    hidden, weight, _, _, labels, _, p_mask_full, answer_len_full, _ = _build_batch(seed=11, device=device)
     lw = 1.0 / (p_mask_full * answer_len_full)
     h = hidden.clone().requires_grad_(True)
     w = weight.clone().requires_grad_(True)
@@ -192,14 +199,17 @@ def test_chunk_loss_compatible_with_saved_tensors_hooks():
     assert h.grad is not None and w.grad is not None and len(packed_shapes) > 0
 
 
-def test_chunk_loss_accumulates_bf16_weight_grad_in_fp32():
+@pytest.mark.parametrize("device", _TEST_DEVICES)
+def test_chunk_loss_accumulates_bf16_weight_grad_in_fp32(device):
     """Accumulating many BF16 chunks must not saturate at BF16 ULP=1 rounding boundaries."""
-    hidden = torch.ones(1024, 1, dtype=torch.bfloat16)
-    weight = torch.zeros(2, 1, dtype=torch.bfloat16, requires_grad=True)
-    labels = torch.zeros(1024, dtype=torch.long)
-    lw = torch.ones(1024, dtype=torch.float32)
+    hidden = torch.ones(1024, 1, dtype=torch.bfloat16, device=device)
+    weight = torch.zeros(2, 1, dtype=torch.bfloat16, device=device, requires_grad=True)
+    labels = torch.zeros(1024, dtype=torch.long, device=device)
+    lw = torch.ones(1024, dtype=torch.float32, device=device)
 
     loss = _WEIGHTED_CHUNK(hidden, labels, weight, lw, ignore_index=IGNORE, chunk_size=1)
     loss.backward()
     assert weight.grad is not None and weight.grad.dtype == torch.bfloat16
-    torch.testing.assert_close(weight.grad.float(), torch.tensor([[-512.0], [512.0]]), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        weight.grad.float(), torch.tensor([[-512.0], [512.0]], device=device), atol=1e-2, rtol=1e-2
+    )

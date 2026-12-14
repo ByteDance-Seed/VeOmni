@@ -301,7 +301,9 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             ):
                 continue
 
-            has_non_text = any(getattr(item, "type", None) != "text" for item in sample)
+            has_non_text = any(
+                getattr(item, "type", None) != "text" and not getattr(item, "is_dummy", False) for item in sample
+            )
             if not has_non_text:
                 conversation_list[index] = self._preprocess_text_only(sample, inference=inference)
             else:
@@ -309,7 +311,11 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
 
     def _preprocess_text_only(self, sample: list[Any], *, inference: bool) -> list[ConversationItem]:
         messages: list[dict[str, Any]] = []
+        dummy_items: list[Any] = []
         for item in sample:
+            if getattr(item, "is_dummy", False):
+                dummy_items.append(item)
+                continue
             if getattr(item, "type", None) != "text":
                 continue
             msg: dict[str, Any] = {"role": getattr(item, "role", "user"), "content": getattr(item, "value", "")}
@@ -333,7 +339,7 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             )
         item = ConversationItem(type="text", value=processed, role="assistant")
         item.meta[_OMNI_TOKEN_LEN] = int(processed_len(processed))
-        return [item]
+        return [item, *dummy_items]
 
     def _preprocess_interleaved(self, sample: list[Any], *, inference: bool) -> list[Any]:
         """Format and tokenize ``type == "text"`` runs around untouched non-text items.
@@ -368,7 +374,9 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             else:
                 entries.append(("text", role, ids, lbls))
 
-        turns = _group_turns(sample)
+        dummy_items = [item for item in sample if getattr(item, "is_dummy", False)]
+        real_sample = [item for item in sample if not getattr(item, "is_dummy", False)]
+        turns = _group_turns(real_sample)
         for turn_idx, (role, items) in enumerate(turns):
             header = f"{start_header}{role}{end_header}\n\n"
             if turn_idx == 0 and bos_token:
@@ -401,22 +409,22 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
                 after_non_text = False
             append_text(role, eot, last_text_target)
 
-        if inference:
-            append_text("assistant", _generation_prompt_header(self._chat_template), False)
+        opener_text = _generation_prompt_header(self._chat_template) if inference else ""
+        opener_ids = tokenizer.encode(opener_text, add_special_tokens=False) if opener_text else []
 
         if self._max_seq_len and self._max_seq_len > 0:
-            budget = int(self._max_seq_len)
-            trimmed: list[tuple[str, Any]] = []
-            for entry in entries:
+            budget = max(int(self._max_seq_len) - len(opener_ids), 0)
+            trimmed_rev: list[tuple[str, Any]] = []
+            for entry in reversed(entries):
                 if budget <= 0:
                     break
                 if entry[0] == "text":
                     _, role, ids, lbls = entry
                     if len(ids) <= budget:
-                        trimmed.append(entry)
+                        trimmed_rev.append(entry)
                         budget -= len(ids)
                     else:
-                        trimmed.append(("text", role, ids[:budget], lbls[:budget]))
+                        trimmed_rev.append(("text", role, ids[-budget:], lbls[-budget:]))
                         budget = 0
                         break
                 else:
@@ -424,9 +432,18 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
                     other_len = int(getattr(other_item, "meta", {}).get(_OMNI_TOKEN_LEN, 0))
                     if other_len > budget:
                         break
-                    trimmed.append(entry)
+                    trimmed_rev.append(entry)
                     budget -= other_len
-            entries = trimmed
+            entries = list(reversed(trimmed_rev))
+
+        if opener_ids:
+            if entries and entries[-1][0] == "text":
+                _, prev_role, prev_ids, prev_lbls = entries[-1]
+                prev_ids.extend(opener_ids)
+                prev_lbls.extend([IGNORE_INDEX] * len(opener_ids))
+                entries[-1] = ("text", prev_role, prev_ids, prev_lbls)
+            else:
+                entries.append(("text", "assistant", list(opener_ids), [IGNORE_INDEX] * len(opener_ids)))
 
         # Emit tokenized text spans; training masking runs inside LladaTextEncoder.
         out: list[Any] = []
@@ -454,6 +471,7 @@ class LladaTextEncoderPreprocessor(ModulePreprocessorBase):
             item = ConversationItem(type="text", value=processed, role=role)
             item.meta[_OMNI_TOKEN_LEN] = int(n)
             out.append(item)
+        out.extend(dummy_items)
         return out
 
     def _encode_for_inference(

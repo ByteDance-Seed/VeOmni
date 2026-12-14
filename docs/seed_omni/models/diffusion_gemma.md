@@ -170,7 +170,7 @@ python tasks/omni/infer_omni.py \
 ```bash
 python tasks/omni/infer_omni_native.py \
   --model_path /abs/path/to/diffusiongemma-26B-A4B-it \
-  --infer_type infer_gen \
+  --infer_type default \
   --prompt "Explain block diffusion language models." \
   --max_new_tokens 128
 ```

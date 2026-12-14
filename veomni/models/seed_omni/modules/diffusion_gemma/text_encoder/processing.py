@@ -640,17 +640,25 @@ class DiffusionGemmaTextEncoderPreprocessor(ModulePreprocessorBase):
 
     def _encode_for_inference(self, conversation_list: list[list[Any]]) -> None:
         for index, sample in enumerate(conversation_list):
-            content: list[dict[str, Any]] = []
+            messages: list[dict[str, Any]] = []
             for item in sample:
-                if getattr(item, "type", None) == "image":
-                    content.append({"type": "image", "image": _to_pil(item.value)})
-                elif getattr(item, "type", None) == "text":
-                    content.append({"type": "text", "text": getattr(item, "value", "")})
-            if not content:
+                item_type = getattr(item, "type", None)
+                if item_type == "image":
+                    part: dict[str, Any] = {"type": "image", "image": _to_pil(item.value)}
+                elif item_type == "text":
+                    part = {"type": "text", "text": getattr(item, "value", "")}
+                else:
+                    continue
+                role = getattr(item, "role", None) or "user"
+                if messages and messages[-1]["role"] == role:
+                    messages[-1]["content"].append(part)
+                else:
+                    messages.append({"role": role, "content": [part]})
+            if not messages:
                 continue
             encoder = self._processor if self._processor is not None else self._chat_template.tokenizer
             encoded = encoder.apply_chat_template(
-                [{"role": "user", "content": content}],
+                messages,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,

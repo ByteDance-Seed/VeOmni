@@ -139,8 +139,8 @@ python tasks/omni/infer_omni.py \
 ```bash
 python tasks/omni/infer_omni_native.py \
   --model_path /abs/path/to/LLaDA-V \
-  --infer_type infer_gen \
+  --infer_type default \
   --prompt "Describe what is in this image." \
   --image /path/to/image.jpg \
-  --max_new_tokens 128
+  --max_new_tokens 257
 ```
