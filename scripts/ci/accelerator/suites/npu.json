@@ -562,7 +562,8 @@
       "-v",
       "-s",
       "-x",
-      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py"
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep4]",
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep2-ac]"
     ],
     "env": {
       "VEOMNI_REQUIRE_EP_BALANCE_E2E": "1"

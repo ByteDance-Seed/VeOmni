@@ -93,7 +93,7 @@ Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `d
 | max_replicas_per_rank | `int` | `1` | Bound the number of temporary expert replicas per EP rank. |
 | optimize_memory | `bool` | `False` | Use separate local and replica weights and a layer-local buffer pool. Requires `enabled=true`. |
 
-Set these fields under `train.moe_ep_load_balance`. See the [supported training scope](../design/qwen3_5_moe_ep_load_balance.md#usage-and-scope).
+Set these fields under `train.moe_ep_load_balance`. See the [supported training scope](../key_features/qwen3_5_moe_ep_load_balance.md#usage-and-scope).
 
 ### DPOConfig
 

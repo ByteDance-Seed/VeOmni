@@ -214,6 +214,7 @@ class EnvelopeLogSink(Callback):
 
 
 def main():
+    assert os.environ["CUDA_LAUNCH_BLOCKING"] == "0", "EP tests require asynchronous CUDA launches"
     args = parse_args(VeOmniVLMArguments)
     trainer = TestVLMTrainer(args)
     experts = [
@@ -352,12 +353,21 @@ def _finite_curve(envelope: dict, name: str) -> list[float]:
     return curve
 
 
-@pytest.mark.launch_plan(provider=CasePlan.sequential(_EP_BALANCE_LAUNCH, _EP_BALANCE_LAUNCH))
-@pytest.mark.parametrize("ep_size", [2, 4])
-@pytest.mark.parametrize("optimize_memory,checkpointing", [(False, False), (True, False), (True, True)])
-def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
-    tmp_path, ep_size, optimize_memory, checkpointing
-):
+def _balance_launch_plan(context):
+    return CasePlan.sequential(*([_EP_BALANCE_LAUNCH] * (1 + len(context.params["modes"]))))
+
+
+@pytest.mark.launch_plan(provider=_balance_launch_plan)
+@pytest.mark.parametrize(
+    "ep_size,checkpointing,modes",
+    [
+        pytest.param(2, False, ("legacy", "memory"), id="ep2"),
+        pytest.param(4, False, ("legacy", "memory"), id="ep4"),
+        pytest.param(2, True, ("memory",), id="ep2-ac"),
+        pytest.param(4, True, ("memory",), id="ep4-ac"),
+    ],
+)
+def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(tmp_path, ep_size, checkpointing, modes):
     _require_accelerators()
 
     from tests.tools import DummyDataset, ParallelConfig, build_torchrun_cmd
@@ -380,7 +390,6 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
     )
 
     baseline_output = tmp_path / "baseline"
-    candidate_output = tmp_path / "candidate"
     common_args = [
         "--train.seed=0",
         "--data.max_seq_len=2048",
@@ -411,36 +420,36 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
         model_name="qwen3_5_moe",
     )
     baseline_command = _replace_exact_arg(baseline_command, "--train.max_steps=2", "--train.max_steps=3")
-    candidate_command = _replace_exact_arg(
-        baseline_command,
-        f"--train.checkpoint.output_dir={baseline_output}",
-        f"--train.checkpoint.output_dir={candidate_output}",
-    )
-    candidate_command = _replace_exact_arg(
-        candidate_command,
-        "--train.moe_ep_load_balance.enabled=False",
-        "--train.moe_ep_load_balance.enabled=True",
-    )
-    candidate_command = _replace_exact_arg(
-        candidate_command,
-        "--train.moe_ep_load_balance.optimize_memory=False",
-        f"--train.moe_ep_load_balance.optimize_memory={optimize_memory}",
-    )
-
-    base_env = os.environ.copy()
-    base_env["CUDA_LAUNCH_BLOCKING"] = "1"
-    base_env["VEOMNI_REPO_ROOT"] = str(Path.cwd())
+    env = os.environ.copy()
+    env["CUDA_LAUNCH_BLOCKING"] = "0"
+    env["VEOMNI_REPO_ROOT"] = str(Path.cwd())
     if IS_CUDA_AVAILABLE:
         # Keep each rank's paired kernel choices stable across OFF and ON.
-        base_env["VEOMNI_EP_BALANCE_TRITON_CACHE"] = str(tmp_path / "triton")
+        env["VEOMNI_EP_BALANCE_TRITON_CACHE"] = str(tmp_path / "triton")
     try:
-        for run_label, command in (("baseline", baseline_command), ("candidate", candidate_command)):
-            run_env = dict(base_env)
-            run_env["VEOMNI_EP_BALANCE_RUN_LABEL"] = run_label
-            run_bounded_process_group(command, env=run_env, timeout=600.0)
+        for mode in ("baseline", *modes):
+            command = _replace_exact_arg(
+                baseline_command,
+                f"--train.checkpoint.output_dir={baseline_output}",
+                f"--train.checkpoint.output_dir={tmp_path / mode}",
+            )
+            for flag, enabled in (("enabled", mode != "baseline"), ("optimize_memory", mode == "memory")):
+                option = f"--train.moe_ep_load_balance.{flag}"
+                command = _replace_exact_arg(command, f"{option}=False", f"{option}={enabled}")
+            env["VEOMNI_EP_BALANCE_RUN_LABEL"] = mode
+            run_bounded_process_group(command, env=env, timeout=600.0)
+            if mode != "baseline":
+                _check_pair(baseline_output, tmp_path / mode, toy_config, checkpointing)
     finally:
         del dataset
 
+    # Preserve all tensor dumps on failure, including the shared reference.
+    for mode in ("baseline", *modes):
+        for rank in range(_REQUIRED_DEVICES):
+            (tmp_path / mode / f"expert_precision_rank{rank}.pt").unlink()
+
+
+def _check_pair(baseline_output, candidate_output, toy_config, checkpointing):
     baseline = _load_envelope(baseline_output)
     candidate = _load_envelope(candidate_output)
     for name in ("loss", "grad_norm"):
@@ -468,10 +477,10 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
 
     assert baseline["metadata"]["run_label"] == "baseline"
     assert baseline["metadata"]["feature_enabled"] is False
-    assert candidate["metadata"]["run_label"] == "candidate"
+    assert candidate["metadata"]["run_label"] == candidate_output.name
     assert candidate["metadata"]["feature_enabled"] is True
     assert baseline["metadata"]["optimize_memory"] is False
-    assert candidate["metadata"]["optimize_memory"] is optimize_memory
+    assert candidate["metadata"]["optimize_memory"] is (candidate_output.name == "memory")
     assert baseline["metadata"]["gradient_checkpointing"] is checkpointing
     assert candidate["metadata"]["gradient_checkpointing"] is checkpointing
     assert len(_finite_curve(baseline, "moe/max_vio/avg")) == 3
@@ -498,8 +507,3 @@ def test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry(
     # Two accumulated microbatches, four layers: EP2 has two groups with
     # one replica each; EP4 has one group with two replicas.
     assert replicas == [16 * forward_calls] * 3
-
-    # Keep the precision dumps available when an assertion fails.
-    for output_dir in (baseline_output, candidate_output):
-        for rank in range(_REQUIRED_DEVICES):
-            (output_dir / f"expert_precision_rank{rank}.pt").unlink()
