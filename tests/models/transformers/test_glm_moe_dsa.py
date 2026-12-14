@@ -269,7 +269,12 @@ def test_glm_moe_dsa_sdpa_masks_on_accelerator(sdpa_mask_models, index_topk):
     eager_logits = eager(input_ids=input_ids, **padded_kwargs).logits
     logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **padded_kwargs)
     assert torch.isfinite(logits).all()
-    torch.testing.assert_close(logits, eager_logits, rtol=5e-2, atol=5e-2)
+    if IS_NPU_AVAILABLE:
+        # Ascend FlashAttentionScore does not zero fully-masked rows (token 0 has no visible keys),
+        # unlike eager's _softmax_without_fully_blocked_rows; check parity on all valid tokens.
+        torch.testing.assert_close(logits[:, 1:5], eager_logits[:, 1:5], rtol=5e-2, atol=5e-2)
+    else:
+        torch.testing.assert_close(logits, eager_logits, rtol=5e-2, atol=5e-2)
 
     changed_padding = torch.tensor([[9, 5, 6, 7, 8, 10]], device=device)
     padding_logits = sdpa(input_ids=changed_padding, **padded_kwargs).logits
