@@ -232,9 +232,11 @@ def offload_optimizer(optimizer: "torch.optim.Optimizer") -> None:
 @torch.no_grad()
 def load_optimizer(
     optimizer: "torch.optim.Optimizer",
-    device: Union[str, "torch.device", int],
+    device: Optional[Union[str, "torch.device", int]] = None,
 ) -> None:
     """Move all optimizer state tensors back to ``device`` in place."""
+    if device is None:
+        device = get_device_id() if get_device_type() != "cpu" else "cpu"
     for opt in _iter_inner_optimizers(optimizer):
         if not opt.state:
             continue

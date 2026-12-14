@@ -621,11 +621,11 @@ class VeOmniRLTrainer:
                 offload_gradients(self.model)
         else:
             if model:
-                load_model_to_gpu(self.model)
+                load_model_to_gpu(self.model, device=target)
             if optimizer and self.optimizer is not None:
-                load_optimizer(self.optimizer)
+                load_optimizer(self.optimizer, device=target)
             if grad:
-                load_gradients(self.model)
+                load_gradients(self.model, device=target)
 
     @contextmanager
     def train_mode(self) -> Iterator[VeOmniRLTrainer]:
