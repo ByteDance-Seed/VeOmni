@@ -466,6 +466,22 @@ def test_build_omni_model_runtime_args_rejects_a_launcher_compile_under_the_comp
         build_omni_model_runtime_args(args)
 
 
+def test_only_a_composed_wrap_rejects_child_low_precision_all_gather_override():
+    args = _fake_args(
+        modules_override={
+            MODULE_B: {"accelerator": {"fsdp_config": {"fsdp_mode": "fsdp2", "low_precision_all_gather": ["mxfp8"]}}}
+        }
+    )
+    args.model.accelerator.fsdp_config.fsdp_scope = "model"
+    with pytest.raises(ValueError, match=rf"low_precision_all_gather.*{MODULE_B}"):
+        build_omni_model_runtime_args(args)
+
+    # An eager parent leaves the distributed inference module to own its wrap.
+    args.model.accelerator.fsdp_config.fsdp_mode = "eager"
+    resolved = build_omni_model_runtime_args(args, for_inference=True)
+    assert resolved.modules[MODULE_B].accelerator.fsdp_config.low_precision_all_gather == ["mxfp8"]
+
+
 def test_build_omni_model_runtime_args_rejects_extra_parallel_only_under_composed_wrap():
     """``fsdp_scope='model'`` rejects both top-level and per-module ``extra_parallel_only=True``."""
     # Root extra_parallel_only=True must be rejected even when every child overrides it to False,

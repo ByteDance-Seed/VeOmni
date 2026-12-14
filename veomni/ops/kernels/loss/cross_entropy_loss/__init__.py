@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Token-level cross-entropy implementations (``standard``)."""
+"""Token-level cross-entropy implementations (``standard``, ``weighted``)."""

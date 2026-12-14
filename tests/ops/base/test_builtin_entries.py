@@ -26,6 +26,7 @@ from veomni.ops.platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
     RocmGpuPlatform,
+    XpuKernelRequirement,
 )
 
 
@@ -52,11 +53,16 @@ _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
 _MLU = ("mlu", ())
+_XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
+    ("dllm_hole_attention", "standard", "eager", "any", _ANY, ()),
+    ("dllm_hole_attention", "standard", "triton", "cuda", _GPU_NVIDIA, ("triton",)),
+    ("wide_varlen_attention", "standard", "eager", "any", _ANY, ()),
+    ("wide_varlen_attention", "standard", "triton", "cuda", _GPU_NVIDIA, ("triton",)),
     ("async_ulysses_qkv", "standard", "eager", "any", _ANY, ()),
     ("async_ulysses_qkv", "dit", "eager", "any", _ANY, ()),
     ("async_ulysses_qkv", "bagel", "eager", "any", _ANY, ()),
@@ -69,6 +75,7 @@ _BUILTIN_ENTRIES = (
     ("attention", "standard", "flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     ("attention", "standard", "flash_attention_3", "cuda", _GPU_NVIDIA_SM90, ("flash_attn_interface",)),
     ("attention", "standard", "flash_attention_3_hub", "cuda", _GPU_NVIDIA_SM90, ("kernels",)),
     ("attention", "standard", "flash_attention_4", "cuda", _GPU_NVIDIA_SM90, ("flash_attn.cute",)),
@@ -86,6 +93,7 @@ _BUILTIN_ENTRIES = (
     ("attention", "standard", "veomni_flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "veomni_flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "veomni_flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "veomni_flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     (
         "attention",
         "standard",
@@ -159,6 +167,8 @@ _BUILTIN_ENTRIES = (
     ("cross_entropy_loss", "standard", "liger_kernel", "mlu", _MLU, ("liger_kernel",)),
     ("cross_entropy_loss", "standard", "chunk_loss", "any", _ANY, ()),
     ("cross_entropy_loss", "standard", "chunk_loss", "npu", _NPU, ()),
+    ("cross_entropy_loss", "weighted", "eager", "any", _ANY, ()),
+    ("cross_entropy_loss", "weighted", "chunk_loss", "any", _ANY, ()),
     ("token_logprobs", "standard", "eager", "any", _ANY, ()),
     ("token_logprobs", "standard", "flash_attn", "cuda", _GPU, ("flash_attn.ops.triton.cross_entropy",)),
     ("token_logprobs", "standard", "torch_npu", "npu", _NPU, ()),
@@ -298,6 +308,8 @@ def _requirement_metadata(requirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):
         return "mlu", ()
+    if isinstance(requirement, XpuKernelRequirement):
+        return "xpu", ()
     raise AssertionError(f"unexpected requirement type: {type(requirement).__name__}")
 
 
