@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers.cache_utils import StaticCache
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM as HFGlmMoeDsaForCausalLM
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaModel as HFGlmMoeDsaModel
@@ -201,6 +202,49 @@ def test_glm_moe_dsa_sdpa_shifted_position_ids_stays_causal(sdpa_mask_models, in
 
     expected_counts = torch.tensor([[1, 2, 3, 4]]).clamp(max=index_topk)
     torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_static_cache_prefill_and_decode(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    prefill_ids = torch.tensor([[5, 6]])
+    eager_cache = StaticCache(config=eager.config, max_cache_len=8)
+    sdpa_cache = StaticCache(config=sdpa.config, max_cache_len=8)
+
+    eager_prefill = eager(input_ids=prefill_ids, past_key_values=eager_cache, use_cache=True).logits
+    sdpa_prefill, prefill_indices = _logits_and_first_layer_topk(
+        sdpa, prefill_ids, past_key_values=sdpa_cache, use_cache=True
+    )
+    torch.testing.assert_close(sdpa_prefill, eager_prefill, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_prefill_counts = torch.tensor([[1, 2]]).clamp(max=index_topk)
+    torch.testing.assert_close(prefill_indices.ne(-1).sum(dim=-1), expected_prefill_counts)
+    assert prefill_indices[0, 0, 0].item() == 0
+    assert (prefill_indices[0, 0, 1:] == -1).all()
+
+    changed_prefill_cache = StaticCache(config=sdpa.config, max_cache_len=8)
+    changed_prefill = sdpa(
+        input_ids=torch.tensor([[5, 11]]), past_key_values=changed_prefill_cache, use_cache=True
+    ).logits
+    torch.testing.assert_close(changed_prefill[:, :1], sdpa_prefill[:, :1], rtol=0.0, atol=0.0)
+
+    chunk_ids = torch.tensor([[7, 8]])
+    eager_chunk = eager(input_ids=chunk_ids, past_key_values=eager_cache, use_cache=True).logits
+    sdpa_chunk, chunk_indices = _logits_and_first_layer_topk(
+        sdpa, chunk_ids, past_key_values=sdpa_cache, use_cache=True
+    )
+    torch.testing.assert_close(sdpa_chunk, eager_chunk, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_chunk_counts = torch.tensor([[3, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(chunk_indices.ne(-1).sum(dim=-1), expected_chunk_counts)
+
+    decode_ids = torch.tensor([[9]])
+    eager_decode = eager(input_ids=decode_ids, past_key_values=eager_cache, use_cache=True).logits
+    sdpa_decode, decode_indices = _logits_and_first_layer_topk(
+        sdpa, decode_ids, past_key_values=sdpa_cache, use_cache=True
+    )
+    torch.testing.assert_close(sdpa_decode, eager_decode, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    expected_decode_counts = torch.tensor([[5]]).clamp(max=index_topk)
+    torch.testing.assert_close(decode_indices.ne(-1).sum(dim=-1), expected_decode_counts)
 
 
 @pytest.mark.skipif(

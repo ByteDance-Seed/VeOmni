@@ -43,7 +43,12 @@ from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.attention.ulysses import should_apply_ulysses
-from veomni.ops.kernels.dsa.mask import copy_dsa_mask_provenance, create_standard_causal_mask, translate_fused_dsa_mask
+from veomni.ops.kernels.dsa.mask import (
+    copy_dsa_mask_provenance,
+    create_standard_causal_mask,
+    mark_standard_causal_mask,
+    translate_fused_dsa_mask,
+)
 from veomni.utils.model_outputs import CausalLMOutputWithLogProbs
 from veomni.utils.moe_monitor import record_router_indices
 
@@ -380,6 +385,7 @@ class GlmMoeDsaAttention(nn.Module):
 
         q_pe, k_pe = self.veomni_rope(q_pe, k_pe, cos, sin)
 
+        past_seen_tokens = past_key_values.get_seq_length(self.layer_idx) if past_key_values is not None else 0
         eager_attention = self.veomni_dsa_attention.impl == "eager"
         if eager_attention:
             if should_apply_ulysses(skip_ulysses=False):
@@ -406,6 +412,16 @@ class GlmMoeDsaAttention(nn.Module):
             kv_states = k_compressed.unsqueeze(1)
             if past_key_values is not None:
                 k_pe_states, kv_states = past_key_values.update(k_pe_states, kv_states, self.layer_idx)
+
+        if attention_mask is None and (eager_attention or past_key_values is not None):
+            kv_length = key_states.shape[2] if eager_attention else k_pe_states.shape[2]
+            if isinstance(past_seen_tokens, torch.Tensor):
+                past_seen_tokens = past_seen_tokens.to(hidden_states.device)
+            q_positions = torch.arange(seq_length, device=hidden_states.device)[:, None] + past_seen_tokens
+            key_positions = torch.arange(kv_length, device=hidden_states.device)[None, :]
+            attention_mask = (key_positions <= q_positions)[None, None, :, :]
+            if past_key_values is None:
+                attention_mask = mark_standard_causal_mask(attention_mask)
 
         if self.indexer is not None:
             indexer_mask = (
@@ -439,10 +455,6 @@ class GlmMoeDsaAttention(nn.Module):
                 .scatter(-1, scatter_indices, False)[..., :kv_length]
                 .unsqueeze(1)
             )
-            if attention_mask is None:
-                q_positions = torch.arange(seq_length, device=hidden_states.device)[:, None] + (kv_length - seq_length)
-                key_positions = torch.arange(kv_length, device=hidden_states.device)[None, :]
-                attention_mask = (key_positions <= q_positions)[None, None, :, :]
             if attention_mask.dtype == torch.bool:
                 attention_mask = attention_mask & ~index_mask
             else:
