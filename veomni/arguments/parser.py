@@ -192,7 +192,7 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
 
 
 # --- Main Entry Point ---
-def parse_args(root_class: Type[T]) -> T:
+def parse_args(root_class: Type[T], argv: list[str] | None = None) -> T:
     """
     Parses arguments from both a YAML configuration file and Command Line Arguments.
     CLI arguments override YAML configurations.
@@ -200,7 +200,7 @@ def parse_args(root_class: Type[T]) -> T:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("config_file", nargs="?", help="Path to YAML config file")
     _add_arguments_recursive(parser, root_class)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     final_config = {}
 

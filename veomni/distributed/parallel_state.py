@@ -764,6 +764,9 @@ def _init_parallel_state(
     return parallel_state
 
 
+init_parallel_state = _init_parallel_state
+
+
 def init_parallel_state_from_config(accelerator: "AcceleratorConfig", name: Optional[str]) -> "ParallelState":
     """Build the mesh an :class:`AcceleratorConfig` describes and register it as ``name``.
 

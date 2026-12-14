@@ -1,0 +1,32 @@
+model:
+  model_path: Qwen/Qwen3.5-27B
+  modeling_backend: veomni
+  ops_implementation:
+    attn_implementation: flash_attention_2
+    cross_entropy_loss_implementation: liger_kernel
+    rmsnorm_implementation: liger_kernel
+    swiglu_mlp_implementation: liger_kernel
+
+train:
+  init_device: meta
+  seed: 42
+  accelerator:
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+      offload: false
+      mixed_precision:
+        enable: true
+    ulysses_size: 1
+    ep_size: 1
+  gradient_checkpointing:
+    enable: true
+    enable_reentrant: false
+  optimizer:
+    type: adamw
+    lr: 1.0e-6
+    betas: [0.9, 0.999]
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    lr_decay_style: constant
+    lr_warmup_ratio: 0.0

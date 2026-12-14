@@ -180,6 +180,8 @@ class AnyPrecisionAdamW(Optimizer):
             "variance_dtype": variance_dtype,
             "compensation_buffer_dtype": compensation_buffer_dtype,
         }
+        self.tracks_update_sq_norm: bool = True
+        self._last_step_update_sq_norm: float = 0.0
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -195,6 +197,7 @@ class AnyPrecisionAdamW(Optimizer):
             with torch.enable_grad():
                 closure()
 
+        sq_norm_acc = 0.0
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
             lr = group["lr"]
@@ -230,23 +233,26 @@ class AnyPrecisionAdamW(Optimizer):
                 # Main processing
                 # update the steps for each param group update
                 state["step"] += 1
-                step = state["step"]
+                step = float(state["step"].item())
 
                 exp_avg = state["exp_avg"]
                 exp_avg_sq = state["exp_avg_sq"]
                 grad = p.grad
 
+                p_local = p.data._local_tensor if hasattr(p.data, "_local_tensor") else p.data
+                prev_local = p_local.detach().clone()
+
                 if weight_decay:  # weight decay, AdamW style
-                    p.data.mul_(1 - lr * weight_decay)
+                    p.data.mul_(1.0 - lr * weight_decay)
 
-                exp_avg.mul_(beta1).add_(grad, alpha=1 - beta1)  # update momentum
-                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)  # update uncentered variance
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)  # update momentum
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)  # update uncentered variance
 
-                bias_correction1 = 1 - beta1**step  # adjust using bias1
-                step_size = lr / bias_correction1
+                bias_correction1 = 1.0 - beta1**step  # adjust using bias1
+                step_size = float(lr / bias_correction1)
 
-                denom_correction = (1 - beta2**step) ** 0.5  # adjust using bias2 and avoids math import
-                centered_variance = (exp_avg_sq.sqrt() / denom_correction).add_(eps, alpha=1)
+                denom_correction = float((1.0 - beta2**step) ** 0.5)  # adjust using bias2 and avoids math import
+                centered_variance = (exp_avg_sq.sqrt() / denom_correction).add_(eps, alpha=1.0)
 
                 if use_kahan_summation:  # lr update to compensation
                     compensation = state["compensation"]
@@ -259,6 +265,14 @@ class AnyPrecisionAdamW(Optimizer):
                     compensation.add_(temp_buffer.sub_(p.data))
                 else:  # usual AdamW updates
                     p.data.addcdiv_(exp_avg, centered_variance, value=-step_size)
+
+                diff_local = p_local.float() - prev_local.float()
+                sq_norm_acc += float(diff_local.pow(2).sum().item())
+                del prev_local, diff_local
+                if group.get("release_grad", False):
+                    p.grad = None
+
+        self._last_step_update_sq_norm = sq_norm_acc
 
 
 class MultiOptimizer(Optimizer, Stateful):

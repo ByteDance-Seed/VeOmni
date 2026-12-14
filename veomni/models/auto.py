@@ -155,10 +155,12 @@ def build_processor(processor_path: str, **kwargs) -> ProcessorMixin:
     return get_model_processor(processor_path, padding_side="right", trust_remote_code=True, **kwargs)
 
 
-def build_config(config_path: str, **config_kwargs) -> PretrainedConfig:
+def build_config(config_path: str, modeling_backend: str | None = None, **config_kwargs) -> PretrainedConfig:
     """Build a model config from ``config_path``."""
     trust_remote_code = config_kwargs.pop("trust_remote_code", True)
-    return get_model_config(config_path, trust_remote_code=trust_remote_code, **config_kwargs)
+    return get_model_config(
+        config_path, modeling_backend=modeling_backend, trust_remote_code=trust_remote_code, **config_kwargs
+    )
 
 
 def _iter_configs(config: PretrainedConfig) -> list[PretrainedConfig]:
@@ -225,6 +227,7 @@ def build_foundation_model(
     encoder_data_balance: bool | None = False,
     encoder_data_balance_sorting_algo: str | None = "post_mbs_balancing_greedy_without_pad",
     ops_implementation: OpsImplementationConfig | None = None,
+    modeling_backend: str | None = None,
 ) -> PreTrainedModel:
     """Build a foundation model from the models registry.
 
@@ -258,8 +261,11 @@ def build_foundation_model(
         _validate_attention_parallelism(effective_attn)
     else:
         for cfg in _iter_configs(config_path):
+            cfg_ops = getattr(cfg, "ops_config", None)
             _validate_attention_parallelism(
-                attn_implementation if attn_implementation is not None else cfg.ops_config.attn_implementation
+                attn_implementation
+                if attn_implementation is not None
+                else getattr(cfg_ops, "attn_implementation", None)
             )
 
     if config_kwargs is None:
@@ -267,14 +273,24 @@ def build_foundation_model(
 
     if isinstance(config_path, PretrainedConfig):
         config = config_path
-        config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
+        if hasattr(config, "_apply_ops_overrides"):
+            config._apply_ops_overrides(ops_implementation=ops_implementation, attn_implementation=attn_implementation)
     else:
         load_kwargs = {**config_kwargs, "ops_implementation": ops_implementation}
         if attn_implementation is not None:
             load_kwargs["attn_implementation"] = attn_implementation
-        config = build_config(config_path, **load_kwargs)
+        config = build_config(config_path, modeling_backend=modeling_backend, **load_kwargs)
 
-    effective_attn = attn_implementation if attn_implementation is not None else config.ops_config.attn_implementation
+    config_ops = getattr(config, "ops_config", None)
+    effective_attn = (
+        attn_implementation
+        if attn_implementation is not None
+        else (
+            config_ops.attn_implementation
+            if config_ops is not None
+            else (ops_implementation.attn_implementation if ops_implementation is not None else None)
+        )
+    )
 
     check_context_parallel_supported(config)
     check_model_build_prerequisites(config)
@@ -300,7 +316,7 @@ def build_foundation_model(
     else:
         config.encoder_data_balance = False
 
-    loader = get_loader(config)
+    loader = get_loader(config, modeling_backend=modeling_backend)
 
     init_kwargs = {
         "config": config,

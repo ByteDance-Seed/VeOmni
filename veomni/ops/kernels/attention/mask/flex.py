@@ -24,11 +24,17 @@ from transformers.masking_utils import (
     and_masks,
     bidirectional_mask_function,
     causal_mask_function,
-    fast_all,
     or_masks,
     padding_mask_function,
     prepare_padding_mask,
 )
+
+
+try:
+    from transformers.masking_utils import fast_all
+except ImportError:
+    def fast_all(x: torch.Tensor) -> bool:
+        return bool(x.all().item())
 
 from .....utils.device import get_gpu_compute_capability, is_nvidia_cuda_device
 from ..ulysses import should_apply_ulysses, ulysses_mask_lengths
