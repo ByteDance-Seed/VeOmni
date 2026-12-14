@@ -229,3 +229,23 @@ denominator. In particular, do not compare it across SP configurations for
 objectives whose collator does not shift labels, or treat it as the exact DPO,
 classification, or MTP target count. Token throughput uses the step timer,
 which starts after meter input collection and does not include its overhead.
+
+## Native Telemetry and Profiler Summaries
+
+When `train.metrics.enable=true` (enabled by default) and `train.checkpoint.output_dir` (`train.output_dir`) is set, the trainer writes structured JSON telemetry directly into `output_dir`:
+
+- **`run_manifest.json`** (rank 0 at `on_train_begin`): captures hardware (`device_name`, `peak_tflops_per_gpu`, `flops_known`), parallel topology (`dp_size`, `fsdp_mode`, `tp_size`, `ep_size`, `ulysses_size`), model parameter counts and bound `VeomniOp` implementations (`model.ops_bound`), memory-saving settings, and batching configuration.
+- **`metrics.jsonl`** (rank 0 per step, flushed immediately): records loss and `grad_norm` finiteness, host phase timings (`data_wait_s`, `fwd_bwd_s`, `optim_s`, `ckpt_s`, `profile_s`), cross-rank `straggler_ratio`, throughput (`tokens_per_s`, `tflops_per_gpu`, `mfu_pct`), per-step and lifetime device memory watermarks (`step_peak_allocated_gb`, `step_peak_reserved_gb`, `headroom_gb`, `step_alloc_retries`), and `torch.compile` frame deltas.
+- **`run_summary.json`** (rank 0 at `on_train_end`): aggregates steady-state `p50`, `p90`, `mean`, `min`, `max`, and `cv` for `step_time_s`, `tokens_per_s`, `tflops_per_gpu`, and `mfu_pct`, automatically excluding initial warmup steps (`train.metrics.steady_warmup_steps`, default `3`) and `profiler_active` steps, alongside `nan_or_inf_steps`, `steady_alloc_retries_total`, `steady_recompiles_total`, and `memory_headroom_min_gb`. Set `train.metrics.sync_steady_window=true` when `train.sync_each_train_step=false` to synchronize device boundaries once around the steady-state window.
+- **`crash_rank_<r>.json`** (rank-local on uncaught exception or OOM): written with zero distributed collectives so single-rank failures never hang collectives; records `phase`, `is_oom`, offending micro-batch shapes and `cu_seq_lens_q` metadata, local allocator counters (`num_alloc_retries`, `inactive_split_bytes`), host RAM, and compact traceback before re-raising.
+
+### Interval-Union Profiler Summaries
+
+When `train.profile.enable=true`, `create_profiler()` automatically summarizes exported Chrome/Ascend traces into `<trace_dir>/profile_summary_rank<r>_<stem>.json` and `<trace_dir>/profile_summary_latest.json` (from rank 0). Multi-stream compute, collective communication, and memory copy intervals are merged via interval union (`veomni/utils/profile_summary.py`) rather than raw duration sums, reporting `compute_union_ms`, `comm_union_ms`, `comm_overlapped_ms`, `comm_exposed_pct`, `memcpy_exposed_ms`, `gpu_idle_exposed_pct`, `host_sync_total_ms`, sub-category breakdowns, and `top_kernels` / `top_comm_kernels`.
+
+You can also summarize any historical `.json`, `.pt.trace.json.gz`, or Ascend profiler output directory standalone:
+
+```bash
+python3 -m veomni.utils.profile_summary <trace.pt.trace.json.gz> --out <summary.json> --top-k 15
+```
+
