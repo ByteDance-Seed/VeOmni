@@ -7,9 +7,10 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe.ep_load_balance.replicas import _build_ep_balance_plan_from_counts
-from veomni.distributed.moe.ep_load_balance.weighted_combine import _WeightedCombine, weighted_combine
-from veomni.distributed.moe.moe_utils import alias_permute, compact_unpermute
+from veomni.distributed.moe.moe_utils import alias_permute, compact_unpermute, generate_weights_idx, unpermute
+from veomni.ops import VeomniOp, resolve_op
 from veomni.ops.kernels.moe_experts.shared.unpermute import eager
+from veomni.ops.kernels.moe_experts.shared.weighted_combine import _WeightedCombine
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -17,6 +18,18 @@ from veomni.utils.device import (
     get_torch_device,
     is_nvidia_cuda_device,
 )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_alias_dispatch_without_ascend_compiler(monkeypatch):
+    from veomni.ops.kernels.moe_experts.standard import npu
+
+    monkeypatch.setattr("veomni.ops.registry.get_device_type", lambda: "npu")
+    monkeypatch.setattr("veomni.ops.platform.requirement.IS_NPU_AVAILABLE", True)
+    monkeypatch.setattr(npu, "_is_triton_ascend_available", lambda: False)
+    assert resolve_op("moe_unpermute", "alias").impl == "eager"
+    with pytest.raises(RuntimeError, match="Triton-Ascend"):
+        resolve_op("moe_unpermute", "alias", "triton")
 
 
 @pytest.mark.skipif(
@@ -78,7 +91,7 @@ def test_native_weighted_combine_matches_standard(tokens, hidden, topk):
     )
     expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
     with patch.object(_WeightedCombine, "apply", wraps=_WeightedCombine.apply) as fused:
-        actual = weighted_combine(values, weights, (tokens, hidden), logical_order, logical_to_physical)
+        actual = VeomniOp("moe_unpermute", "alias")(values, weights, logical_order, logical_to_physical)
         fused.assert_called_once()
     actual_gradients = torch.autograd.grad(actual, (values, weights), gradient)
     get_torch_device().synchronize()
@@ -121,18 +134,21 @@ def test_cuda_alias_fallback_matches_standard_output_and_gradients(dtype, hidden
     reference_values = values.detach().clone().requires_grad_()
     reference_weights = weights.detach().clone().requires_grad_()
     gradient = torch.randn(tokens, hidden, dtype=dtype, device=device)
-    expected = compact_unpermute(
+    selected = selections[0].to(device)
+    routing_map = torch.nn.functional.one_hot(selected, experts).sum(1).T
+    expected = unpermute(
         reference_values.index_select(0, logical_to_physical),
-        reference_weights,
+        generate_weights_idx(reference_weights, selected, experts),
         (tokens, hidden),
-        logical_order,
+        logical_order // topk,
+        routing_map,
     )
     expected_gradients = torch.autograd.grad(expected, (reference_values, reference_weights), gradient)
     with (
         patch.object(_WeightedCombine, "apply", side_effect=AssertionError("Expected the alias fallback")),
         patch.object(WeightedUnpermute, "apply", wraps=WeightedUnpermute.apply) as fused_fallback,
     ):
-        actual = weighted_combine(values, weights, (tokens, hidden), logical_order, logical_to_physical)
+        actual = VeomniOp("moe_unpermute", "alias")(values, weights, logical_order, logical_to_physical)
         fused_fallback.assert_called_once()
         actual_gradients = torch.autograd.grad(actual, (values, weights), gradient)
     get_torch_device().synchronize()

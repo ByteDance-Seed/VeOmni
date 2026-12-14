@@ -142,18 +142,17 @@ def compact_unpermute(tokens, routing_weights, hidden_states_shape, occurrence_o
 
 class _OrderedAliasGather(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, tokens, logical_indices, physical_indices, logical_to_physical):
-        ctx.num_tokens = tokens.shape[0]
-        ctx.save_for_backward(logical_indices, logical_to_physical)
+    def forward(ctx, tokens, physical_indices, backward_rows):
+        ctx.save_for_backward(backward_rows)
         return tokens.index_select(0, physical_indices)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, gradient):
-        logical_indices, logical_to_physical = ctx.saved_tensors
-        logical_gradient = gradient.index_select(0, logical_to_physical)
-        token_gradient = sum_entries_per_token(logical_gradient, logical_indices, ctx.num_tokens)
-        return token_gradient, None, None, None
+        (backward_rows,) = ctx.saved_tensors
+        ordered = gradient.index_select(0, backward_rows.flatten())
+        grouped = ordered.view(*backward_rows.shape, gradient.shape[1])
+        return grouped.float().sum(dim=1).to(gradient.dtype), None, None
 
 
 def alias_permute(tokens: torch.Tensor, physical_experts: torch.Tensor, logical_experts: torch.Tensor):
@@ -176,18 +175,21 @@ def alias_permute(tokens: torch.Tensor, physical_experts: torch.Tensor, logical_
     physical_to_logical = inverse_logical.index_select(0, physical_order)
     logical_to_physical = torch.empty_like(physical_to_logical)
     logical_to_physical.scatter_(0, physical_to_logical, positions)
-    logical_token_indices = torch.div(logical_order, topk, rounding_mode="floor")
     if logical_order.device != tokens.device:
         physical_token_indices = torch.div(physical_order, topk, rounding_mode="floor")
-        indices = torch.stack((logical_order, logical_token_indices, physical_token_indices, logical_to_physical))
-        logical_order, logical_token_indices, physical_token_indices, logical_to_physical = (
+        # Each token has exactly topk occurrences. Keep their stable logical
+        # order so backward needs only one gather and the same FP32 reduction.
+        logical_rows = inverse_logical.view(-1, topk).sort(dim=1).values
+        backward_rows = logical_to_physical[logical_rows]
+        # Save only the backward map across the loss.
+        backward_rows = backward_rows.pin_memory().to(tokens.device, non_blocking=True)
+        indices = torch.stack((logical_order, physical_token_indices, logical_to_physical))
+        logical_order, physical_token_indices, logical_to_physical = (
             indices.pin_memory().to(tokens.device, non_blocking=True).unbind()
         )
-        # Gather physical rows directly; accumulate duplicate input gradients in logical order.
-        physical_tokens = _OrderedAliasGather.apply(
-            tokens, logical_token_indices, physical_token_indices, logical_to_physical
-        )
+        physical_tokens = _OrderedAliasGather.apply(tokens, physical_token_indices, backward_rows)
         return physical_tokens, (logical_order, logical_to_physical)
+    logical_token_indices = torch.div(logical_order, topk, rounding_mode="floor")
     logical_tokens = _PermuteTokens.apply(tokens, logical_token_indices, topk)
     return logical_tokens.index_select(0, physical_to_logical), (logical_order, logical_to_physical)
 

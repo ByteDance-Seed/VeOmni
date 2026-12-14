@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe.ep_load_balance import cat_local_and_replica_weights
 from veomni.distributed.moe.ep_load_balance.buffer import ReplicaBufferPool
+from veomni.distributed.moe.ep_load_balance.chunk_permutation import ChunkPermutation
 from veomni.distributed.moe.ep_load_balance.dispatch import _validate_ep_balance_dispatch
 from veomni.distributed.moe.ep_load_balance.replicas import (
     _build_ep_balance_plan_from_counts,
@@ -67,6 +68,20 @@ def test_custom_balancer_validates_actual_routes_and_discards_host_copy(monkeypa
             _validate_ep_balance_dispatch(4, selected, gate, down, balancer)
 
 
+@pytest.mark.parametrize("sizes", [(0, 4, 1, 0, 3, 2), (0,) * 6])
+def test_chunk_maps_preserve_rows_and_input_gradients(sizes):
+    order = [0, 3, 1, 4, 2, 5]
+    permutation = ChunkPermutation(sizes, order, "cpu")
+    tokens = torch.randn(sum(sizes), 8, requires_grad=True)
+    chunks = tokens.split(sizes)
+    expected = torch.cat([chunks[i] for i in order])
+    actual = permutation.apply(tokens)
+    assert torch.equal(actual, expected)
+    assert torch.equal(permutation.apply(actual, inverse=True), tokens)
+    grad = torch.randn_like(actual)
+    assert torch.equal(torch.autograd.grad(actual, tokens, grad)[0], torch.autograd.grad(expected, tokens, grad)[0])
+
+
 @pytest.mark.parametrize("layout", ["compact", "alias", "host_alias"])
 def test_balanced_permute_matches_ep_input_gradients(layout):
     generator = torch.Generator().manual_seed(372)
@@ -86,9 +101,8 @@ def test_balanced_permute_matches_ep_input_gradients(layout):
         actual, (logical_order, logical_to_physical) = alias_permute(tokens, physical, logical)
         if layout == "host_alias":
             physical_order = torch.argsort(physical.flatten(), stable=True)
-            actual = _OrderedAliasGather.apply(
-                tokens, logical_order // topk, physical_order // topk, logical_to_physical
-            )
+            rows = logical_to_physical[(logical_order // topk).argsort(stable=True)]
+            actual = _OrderedAliasGather.apply(tokens, physical_order // topk, rows.view(len(tokens), topk))
         torch.testing.assert_close(actual.index_select(0, logical_to_physical), reference, rtol=0, atol=0)
         actual_gradient = torch.empty_like(gradient).index_copy_(0, logical_to_physical, gradient)
     actual.backward(actual_gradient)

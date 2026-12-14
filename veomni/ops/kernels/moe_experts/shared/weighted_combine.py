@@ -3,14 +3,17 @@
 import torch
 from torch.autograd.function import once_differentiable
 
-from ....utils.device import get_torch_device, is_nvidia_cuda_device
-from ..moe_utils import compact_unpermute
+from .....utils.device import get_torch_device, is_nvidia_cuda_device
+from . import unpermute
 
 
 class _WeightedCombine(torch.autograd.Function):
+    """Combine physical expert rows using the dispatcher's bijective occurrence maps."""
+
     @staticmethod
     def forward(ctx, value, weights, logical_order, logical_to_physical):
-        from ....ops.kernels.moe_experts.shared.ep_combine import build_alias_maps, weighted_combine_forward
+        """Accumulate weighted rows in logical expert order without gathering a copy."""
+        from .ep_combine import build_alias_maps, weighted_combine_forward
 
         direct = torch.empty_like(logical_order)
         inverse = torch.empty_like(logical_order)
@@ -27,16 +30,17 @@ class _WeightedCombine(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, gradient):
-        from ....ops.kernels.moe_experts.shared.ep_combine import weighted_combine_backward
-
+        """Use the same router-gradient reduction as standard EP on each backend."""
         value, weights, inverse = ctx.saved_tensors
         if is_nvidia_cuda_device(value.device):
-            from ....ops.kernels.moe_experts.shared.unpermute_triton import combine_backward
+            from .unpermute_triton import combine_backward
 
             dx, dw = combine_backward(
                 value, weights, inverse, gradient, *ctx.needs_input_grad[:2], alias_topk=weights.shape[1]
             )
             return dx, dw, None, None
+        from .ep_combine import weighted_combine_backward
+
         dx = torch.empty_like(value) if ctx.needs_input_grad[0] else None
         product = torch.empty_like(value) if ctx.needs_input_grad[1] else None
         with get_torch_device().device(value.device):
@@ -51,21 +55,12 @@ class _WeightedCombine(torch.autograd.Function):
         return dx, dw, None, None
 
 
-def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
-    """Combine validated alias rows in the original logical occurrence order.
-
-    Maps must be permutations produced by the EP dispatcher (not arbitrary
-    user indices). Metadata shape/device checks do not add GPU value scans.
-    The CUDA and Ascend BF16 paths support first-order gradients for hidden
-    widths aligned to 16 elements. Ascend additionally bounds packed sort keys
-    to exact FP32 integers and requires Triton-Ascend. Other inputs restore
-    logical rows and use the standard routed-row combine.
-    """
+def _validate(value, weights, logical_order, logical_to_physical):
     if value.ndim != 2 or weights.ndim != 2 or weights.shape[1] <= 0:
         raise ValueError("Expected expert rows and nonempty top-k weights as matrices.")
     count = weights.numel()
-    if value.shape[0] != count or tuple(shape) != (weights.shape[0], value.shape[1]):
-        raise ValueError("Value, weight and output shapes do not match.")
+    if value.shape[0] != count:
+        raise ValueError("Expected one expert row per routing weight.")
     if value.device != weights.device or value.layout != torch.strided or weights.layout != torch.strided:
         raise ValueError("Values and weights must be dense and on the same device.")
     for mapping in (logical_order, logical_to_physical):
@@ -76,13 +71,34 @@ def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
             or mapping.device != value.device
         ):
             raise ValueError("Alias maps must be matching one-dimensional int64 tensors on the value device.")
-    supported_device = is_nvidia_cuda_device(value.device)
-    if value.device.type == "npu" and count * weights.shape[1] <= 1 << 24:
-        from ....ops.kernels.moe_experts.standard.npu import _is_triton_ascend_available
 
-        supported_device = _is_triton_ascend_available()
+
+def _restore(value, weights, order, physical, combine):
+    return combine(
+        value.index_select(0, physical),
+        weights.flatten().index_select(0, order),
+        order // weights.shape[1],
+        num_tokens=weights.shape[0],
+    )
+
+
+def eager(value, weights, logical_order, logical_to_physical):
+    """Restore logical rows and combine with ordinary PyTorch autograd."""
+    _validate(value, weights, logical_order, logical_to_physical)
+    return _restore(value, weights, logical_order, logical_to_physical, unpermute.eager)
+
+
+def triton(value, weights, logical_order, logical_to_physical):
+    """Combine aligned BF16 aliases or restore rows for the standard backend.
+
+    The two maps must be permutations produced by EP dispatch. The fused
+    implementation supports first-order gradients. No host scan is needed.
+    """
+    _validate(value, weights, logical_order, logical_to_physical)
+    count = weights.numel()
+    cuda = is_nvidia_cuda_device(value.device)
     compatible = (
-        supported_device
+        (cuda or (value.device.type == "npu" and count * weights.shape[1] <= 1 << 24))
         and value.dtype == weights.dtype == torch.bfloat16
         # ATen's vectorized sum handles a misaligned row head separately.
         # Reordering rows is bit-preserving only when every row starts at the
@@ -97,5 +113,9 @@ def weighted_combine(value, weights, shape, logical_order, logical_to_physical):
         and all(tensor.is_contiguous() for tensor in (value, weights, logical_order, logical_to_physical))
     )
     if not compatible:
-        return compact_unpermute(value.index_select(0, logical_to_physical), weights, shape, logical_order)
+        dtypes = (torch.float16, torch.bfloat16, torch.float32)
+        fused = cuda and value.dtype in dtypes and weights.dtype in dtypes
+        return _restore(
+            value, weights, logical_order, logical_to_physical, unpermute.triton if fused else unpermute.eager
+        )
     return _WeightedCombine.apply(value, weights, logical_order, logical_to_physical)

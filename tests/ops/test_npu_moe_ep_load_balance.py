@@ -142,6 +142,18 @@ def _singleton_fsdp_gradient_worker(reduce_dtype):
         torch.testing.assert_close(upstream, saved, rtol=0, atol=0)
 
 
+def _alias_state():
+    return _init_parallel_state(
+        dp_size=2, dp_shard_size=2, device_type="npu", extra_parallel_sizes=(2,), name="npu_replica_test"
+    )
+
+
+@pytest.fixture(scope="module")
+def alias_parallel_state(real_npu_ep_group):
+    # A local pytest invocation spawns fresh workers that must initialize their own mesh.
+    return _alias_state() if real_npu_ep_group is not None else None
+
+
 @pytest.mark.launch_plan(provider=_EP_LAUNCH)
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Real NPU fused MoE balance requires torch_npu and Ascend hardware")
 @pytest.mark.parametrize(
@@ -149,19 +161,22 @@ def _singleton_fsdp_gradient_worker(reduce_dtype):
     [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, True, True)],
 )
 def test_real_npu_two_rank_alias_forward_backward_and_owner_gradient(
-    optimize_memory, mixed_routing, strided_replica_rank, real_npu_ep_group
+    optimize_memory, mixed_routing, strided_replica_rank, alias_parallel_state
 ):
     _run_npu_ep_case(
-        real_npu_ep_group, _alias_forward_backward_worker, optimize_memory, mixed_routing, strided_replica_rank
+        alias_parallel_state,
+        _alias_forward_backward_worker,
+        alias_parallel_state,
+        optimize_memory,
+        mixed_routing,
+        strided_replica_rank,
     )
 
 
-def _alias_forward_backward_worker(optimize_memory, mixed_routing, strided_replica_rank):
+def _alias_forward_backward_worker(parallel, optimize_memory, mixed_routing, strided_replica_rank):
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-
-    parallel = _init_parallel_state(
-        dp_size=2, dp_shard_size=2, device_type="npu", extra_parallel_sizes=(2,), name="npu_replica_test"
-    )
+    if parallel is None:
+        parallel = _alias_state()
     group = parallel.ep_group
     rank = dist.get_rank(group)
     device = torch.device(f"npu:{local_rank}")
@@ -293,13 +308,14 @@ def _direct_owner_return_worker():
     grad = torch.randn(rows, 1024, dtype=torch.bfloat16, generator=generator).to(device)
     with torch.no_grad():
         reference = restore_owner_wgrad_inputs(tokens, grad, plan, real_npu_ep_group, device_counts)
-        # Exercise the direct receiver and the staged receiver in one exchange.
-        direct = restore_owner_wgrad_inputs(
-            tokens, grad, plan, real_npu_ep_group, device_counts, reuse_views=rank == 0
-        )
-        get_torch_device().synchronize()
-    assert all(torch.equal(a, b) for a, b in zip(reference, direct, strict=True))
-    assert all(item.is_contiguous() for item in direct)
+        # Cover mixed layouts and a prefix inserted between two local runs.
+        for direct_receiver in (rank == 0, True):
+            direct = restore_owner_wgrad_inputs(
+                tokens, grad, plan, real_npu_ep_group, device_counts, reuse_views=direct_receiver
+            )
+            get_torch_device().synchronize()
+            assert all(torch.equal(a, b) for a, b in zip(reference, direct, strict=True))
+            assert all(item.is_contiguous() for item in direct)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Real NPU grouped matmul requires Ascend hardware")

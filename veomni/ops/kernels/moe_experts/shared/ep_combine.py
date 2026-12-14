@@ -136,13 +136,19 @@ def build_alias_maps(logical_order, logical_to_physical, direct, inverse, ranks)
     )
 
 
+def _combine_block(value, weights):
+    # Process a full top-8 row on Ascend to avoid repeating the slot sort per tile.
+    return 2048 if value.device.type == "npu" and value.shape[1] == 2048 and weights.shape[1] == 8 else 256
+
+
 def weighted_combine_forward(value, weights, ranks, direct, output):
     """Combine weighted replica rows into the caller-provided output."""
     rows, hidden = output.shape
     on_npu = value.device.type == "npu"
+    block = _combine_block(value, weights)
     _launch_combine_kernel(
         _weighted_combine_forward,
-        rows * triton.cdiv(hidden, 256),
+        rows * triton.cdiv(hidden, block),
         on_npu,
         value,
         weights,
@@ -151,7 +157,7 @@ def weighted_combine_forward(value, weights, ranks, direct, output):
         output,
         hidden,
         weights.shape[1],
-        256,
+        block,
         on_npu,
         num_warps=4,
         enable_fp_fusion=False,
@@ -161,9 +167,10 @@ def weighted_combine_forward(value, weights, ranks, direct, output):
 def weighted_combine_backward(value, weights, gradient, inverse, dx, product):
     """Write the requested value gradients and routing-weight products."""
     rows, hidden = value.shape
+    block = _combine_block(value, weights)
     _launch_combine_kernel(
         _weighted_combine_backward,
-        rows * triton.cdiv(hidden, 256),
+        rows * triton.cdiv(hidden, block),
         value.device.type == "npu",
         value,
         weights,
@@ -175,7 +182,7 @@ def weighted_combine_backward(value, weights, gradient, inverse, dx, product):
         weights.shape[1],
         dx is not None,
         product is not None,
-        256,
+        block,
         num_warps=4,
         enable_fp_fusion=False,
     )

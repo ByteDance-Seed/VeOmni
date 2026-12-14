@@ -33,7 +33,7 @@ class ChunkPermutation:
 
     The maps are permutations, not reductions. Forward and backward only copy
     values and therefore do not change floating-point accumulation order.
-    CPU is a reference implementation; CUDA builds both maps in one kernel.
+    CUDA builds both maps in one kernel. Ascend uses the host plan directly.
     """
 
     def __init__(self, split_sizes, sorted_idxs, device):
@@ -45,9 +45,23 @@ class ChunkPermutation:
             raise ValueError("sorted_idxs must be a permutation of every chunk.")
         self.rows = sum(sizes)
         self.device = torch.device(device)
-        accelerated = is_nvidia_cuda_device(self.device)
-        if self.device.type != "cpu" and not accelerated:
-            raise ValueError("ChunkPermutation supports CUDA and its CPU reference only.")
+        if self.device.type in ("cpu", "npu"):
+            lengths = torch.tensor(sizes, dtype=torch.long, device="cpu")
+            indices = torch.tensor(order, dtype=torch.long, device="cpu")
+            ordered = lengths[indices]
+            # A whole chunk shares one source-to-destination displacement.
+            shifts = (lengths.cumsum(0) - lengths)[indices] - (ordered.cumsum(0) - ordered)
+            rows = torch.arange(self.rows, device="cpu")
+            direct = rows + shifts.repeat_interleave(ordered)
+            inverse = torch.empty_like(direct).scatter_(0, direct, rows)
+            if self.device.type == "npu":
+                maps = torch.stack((direct, inverse)).pin_memory().to(self.device, non_blocking=True)
+                direct, inverse = maps.unbind()
+            self._direct, self._inverse = direct, inverse
+            self.device = direct.device
+            return
+        if not is_nvidia_cuda_device(self.device):
+            raise ValueError("ChunkPermutation requires NVIDIA CUDA, Ascend or CPU.")
 
         starts = []
         offset = 0
@@ -65,18 +79,11 @@ class ChunkPermutation:
         self.device = self._direct.device
         if not self.rows:
             return
-        if accelerated:
-            from ....ops.kernels.moe_experts.shared.ep_permutation import fill_chunk_row_maps
+        from ....ops.kernels.moe_experts.shared.ep_permutation import fill_chunk_row_maps
 
-            with get_torch_device().device(self.device):
-                metadata = torch.tensor(
-                    [ends, [starts[index] for index in order]], device=self.device, dtype=torch.long
-                )
-                fill_chunk_row_maps(metadata, self._direct, self._inverse, len(sizes), self.rows)
-        else:
-            chunks = torch.arange(self.rows).split(sizes)
-            self._direct = torch.cat([chunks[index] for index in order])
-            self._inverse.scatter_(0, self._direct, torch.arange(self.rows))
+        with get_torch_device().device(self.device):
+            metadata = torch.tensor([ends, [starts[index] for index in order]], device=self.device, dtype=torch.long)
+            fill_chunk_row_maps(metadata, self._direct, self._inverse, len(sizes), self.rows)
 
     def apply(self, value, *, inverse=False):
         if value.ndim != 2 or value.layout != torch.strided or value.shape[0] != self.rows:

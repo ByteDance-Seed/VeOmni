@@ -63,14 +63,10 @@ def _validate_executor_plan(
     plan: EPBalancePlan,
     ep_group: dist.ProcessGroup,
 ) -> int:
-    if not isinstance(local_weight, torch.Tensor):
-        raise TypeError("local_weight must be a torch.Tensor.")
     if local_weight.layout != torch.strided:
         raise ValueError("local_weight must use a dense strided layout.")
     if local_weight.ndim < 1:
         raise ValueError("local_weight must have an expert-row dimension.")
-    if not isinstance(plan, EPBalancePlan):
-        raise TypeError("plan must be an EPBalancePlan.")
     if ep_group is None:
         raise ValueError("Expert replica transfer requires a real expert-parallel process group.")
 
@@ -90,8 +86,6 @@ def _validate_executor_plan(
     used_target_slots: set[tuple[int, int]] = set()
     stride = plan.num_local_experts + plan.max_replicas_per_rank
     for replica in plan.replicas:
-        if not isinstance(replica, ExpertReplica):
-            raise TypeError("plan.replicas must contain only ExpertReplica entries.")
         if not 0 <= replica.source_rank < plan.ep_size or not 0 <= replica.target_rank < plan.ep_size:
             raise ValueError("Replica source and target ranks must be valid EP-local ranks.")
         if replica.source_rank == replica.target_rank:

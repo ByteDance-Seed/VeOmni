@@ -24,7 +24,6 @@ from .comm import all_to_all
 from .ep_load_balance import ExpertReplicaTransfer
 from .ep_load_balance.chunk_permutation import ChunkPermutation
 from .ep_load_balance.dispatch import _record_ep_balance, _validate_ep_balance_dispatch
-from .ep_load_balance.weighted_combine import weighted_combine
 from .moe_utils import (
     alias_permute,
     compact_permute,
@@ -267,7 +266,7 @@ def dispatch_to_ep_with_replicas(
     exchanged = all_to_all(group, tokens, plan.output_splits, plan.input_splits)
     order = torch.arange(counts.numel()).reshape(counts.shape).T.ravel().tolist()
     chunk = None
-    if is_nvidia_cuda_device(exchanged.device):
+    if is_nvidia_cuda_device(exchanged.device) or (memory and exchanged.device.type == "npu"):
         chunk = ChunkPermutation(counts.ravel(), order, exchanged.device)
         permuted = chunk.apply(exchanged)
     else:
@@ -285,7 +284,9 @@ def dispatch_to_ep_with_replicas(
         expert_output = chunk.apply(expert_output, inverse=True)
     returned = all_to_all(group, expert_output, plan.input_splits, plan.output_splits)
     if plan.replicas:
-        return weighted_combine(returned, routing_weights, output_shape, *mapping)
+        from ...ops import VeomniOp
+
+        return VeomniOp("moe_unpermute", "alias")(returned, routing_weights, *mapping)
     return compact_unpermute(returned, routing_weights, output_shape, mapping)
 
 

@@ -194,7 +194,7 @@ def merged_same_nk_tile_prefix(cumsum_M: torch.Tensor, total_M: int) -> Optional
         "HAS_ACTIVATION": lambda args: args["ACTIVATION"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["max_M", "total_M"])
 def group_gemm_same_nk_kernel(
     a_ptr,
     b_ptr,
@@ -460,7 +460,7 @@ def group_gemm_same_nk(
         "N_ALIGNED": lambda args: args["N"] % args["BLOCK_N"] == 0,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["total_K"])
 def group_gemm_same_mn_kernel(
     a_ptr,
     b_ptr,

@@ -151,11 +151,16 @@ Triton SwiGLU limits temporary storage. See [FP8 MoE training](../../docs/usage/
 for dependency installation, configuration, precision and distributed coverage.
 
 The common EP combine uses the registered `moe_unpermute/standard` op:
-`triton` on NVIDIA GPUs and `eager` elsewhere or in deterministic mode. It accepts routed tokens
+`triton` on NVIDIA GPUs and `eager` elsewhere. Both paths are deterministic. It accepts routed tokens
 `[R,H]`, route weights `[R]`, valid destination indices `[R]`, and the output
 token count. The Triton implementation fuses weighting with FP32 scatter
 accumulation and computes both token and router-weight gradients without
 expanded intermediate tensors. This optimization also applies to BF16 GEMMs.
+
+For active replicas, `moe_unpermute/alias` takes physical expert rows,
+`[tokens, top_k]` weights and two occurrence permutations. The registered
+CUDA and Ascend Triton implementations combine aligned BF16 rows directly.
+Other layouts restore logical order before the standard backend reduction.
 
 ## Registering an op
 

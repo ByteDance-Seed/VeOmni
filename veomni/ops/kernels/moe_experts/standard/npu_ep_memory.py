@@ -48,20 +48,18 @@ def _restore_owner_wgrad_inputs_direct(tokens, grad_output, plan, group, offsets
         owner_offsets = list(accumulate(counts, initial=0))
         receive_offsets = owner_offsets[:-1]
         owner_inputs = tuple(tensor.new_empty((owner_offsets[-1], tensor.shape[1])) for tensor in inputs)
-        if local_rows:
-            positions = torch.tensor(
-                [
-                    row
-                    for i, extra in enumerate(incoming)
-                    for row in range(owner_offsets[i] + extra, owner_offsets[i + 1])
-                ],
-                dtype=torch.long,
-            )
-            if tokens.device.type == "npu":
-                positions = positions.pin_memory()
-            positions = positions.to(tokens.device, non_blocking=True)
-            for output, tensor in zip(owner_inputs, inputs, strict=True):
-                output.index_copy_(0, positions, tensor[:local_rows])
+        # Copy the contiguous runs between received prefixes, leaving each
+        # prefix gap for its P2P receives. The sentinel flushes the last run.
+        start = shift = 0
+        for i, extra in enumerate([*incoming, 0]):
+            if not extra and i < local_experts:
+                continue
+            end = offsets[i]
+            if end > start:
+                for output, tensor in zip(owner_inputs, inputs, strict=True):
+                    output[start + shift : end + shift].copy_(tensor[start:end])
+            start = end
+            shift += extra
     else:
         owner_inputs = tuple(tensor[:local_rows].contiguous() for tensor in inputs)
 

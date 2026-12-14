@@ -275,6 +275,10 @@ class EPMergedFc1GroupGemm(torch.autograd.Function):
         ctx.activation = activation
         ctx.swiglu_alpha = swiglu_alpha
         ctx.tile_prefix_total = tile_total_M
+        # Memory mode already retains both weight stores and the routed input.
+        # Drop the unclamped projection before the loss reaches its peak.
+        if replica_fc1_weight is not None and swiglu_limit is None:
+            fc1_1_output = fc1_2_output = None
         ctx.save_for_backward(
             permute_tokens,
             cumsum,
@@ -316,6 +320,17 @@ class EPMergedFc1GroupGemm(torch.autograd.Function):
         weight_grad_fn = group_gemm_same_mn if weight_grad_fn is None else weight_grad_fn
         max_tokens = getattr(ctx, "max_tokens_per_expert", grad_output.shape[0])
 
+        if fc1_1_output is None:
+            fc1_1_output, fc1_2_output = group_gemm_same_nk(
+                permute_tokens,
+                fc1_1_2_weight,
+                cumsum,
+                max_tokens,
+                transpose_b=True,
+                tile_cumsum=tile_cumsum,
+                tile_total_M=tile_total_M,
+                b_extra=replica_fc1_weight,
+            ).chunk(2, dim=-1)
         grad_fc1_result = group_gemm_same_nk(
             a=grad_output,
             b=fc2_weight,

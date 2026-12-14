@@ -23,6 +23,10 @@ Hard invariants for `OP_REGISTRY`, `OpEntry`, `VeomniOp`, quantization-aware tra
 - `gated_mlp` passes `activation=config.hidden_act` at call time (`veomni/ops/activation.py`); `moe_experts` rows also take `activation=`, with `apply_activation_backward` using exact ATen backward ops (`aten.silu_backward`, `aten.gelu_backward`) for `torch.compile` and activation-offload compatibility.
 - **DeepGEMM** (`moe_implementation: deepgemm`, CUDA SM90/SM100 only) requires one CUDA device per process (`GroupedLayout.from_counts()` enforces device context) and SiLU activation only.
 
+## EP Alias Combine
+
+- `moe_unpermute/alias` consumes two dispatcher-owned permutations mapping logical rows to routing occurrences and physical rows. Kernels preserve logical accumulation order and the standard backend's gradient reduction. Keep hardware and layout selection inside the op.
+
 ## MoE Weighted Gather (non-EP)
 
 - `moe_weighted_gather` and `moe_weighted_gather_backward` (`veomni/ops/kernels/moe_experts/shared/dispatch.py`) fuse post-FC2 routing-weight scaling with top-k gather/scatter for non-EP `moe_experts` (`standard`/`fused_triton`, `swiglu_oai`/`fused_triton` and `qat` via delegation, `gpt_oss`/`fused_quack`) and `moe_experts_lora` (`shared`/`fused_triton`, `independent`/`fused_triton`). `standard`/`fused_quack` scales pre-FC2 and calls unweighted `moe_gather`; EP combine dispatches through `VeomniOp("moe_unpermute", "standard", ...)` in `veomni/distributed/moe/moe_utils.py` (`triton` via `shared/unpermute_triton.py` on NVIDIA CUDA; `eager` on ROCm and non-CUDA backends).
