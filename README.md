@@ -66,6 +66,7 @@ Our guiding principles when building VeOmni are:
 ### Quick Start
   - [Installation](https://veomni.readthedocs.io/en/latest/get_started/installation/install.html)
   - [Quick Start with Qwen3](https://veomni.readthedocs.io/en/latest/examples/qwen3.html)
+  - [Multi-turn data example for Qwen3 SFT](docs/examples/qwen3.md#custom-multi-turn-conversations)
 
 
 ## ✏️ Supported Models

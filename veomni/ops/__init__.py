@@ -25,13 +25,14 @@ layout helpers that are not registry rows live in ``layout``.
 
 from . import kernels as _op_families  # noqa: F401
 from .install import apply_ops_patch
-from .registry import OP_REGISTRY, OpsSelection, SiteOverride, VeomniOp, register_op, resolve_op
+from .registry import OP_REGISTRY, AllGatherSpec, OpsSelection, SiteOverride, VeomniOp, register_op, resolve_op
 
 
 apply_ops_patch()
 
 
 __all__ = [
+    "AllGatherSpec",
     "OP_REGISTRY",
     "OpsSelection",
     "SiteOverride",

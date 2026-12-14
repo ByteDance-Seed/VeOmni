@@ -36,7 +36,8 @@ class GmmFunction(torch.autograd.Function):
         """Grouped matmul ``x @ weight`` per expert."""
         import torch_npu
 
-        ctx.save_for_backward(x, weight)
+        need_dx, need_dw, _ = ctx.needs_input_grad
+        ctx.save_for_backward(x if need_dw else None, weight if need_dx else None)
         ctx.group_list = group_list
 
         fwd_output = torch_npu.npu_grouped_matmul(

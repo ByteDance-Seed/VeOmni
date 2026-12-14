@@ -24,12 +24,23 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 
+> **Non-EP `fused_triton` weighted gather**: On NVIDIA CUDA, non-EP `fused_triton` (plus `swiglu_oai`, `qat`, `moe_experts_lora` `fused_triton`, and `gpt_oss` `fused_quack`) fuses post-FC2 routing-weight scaling into the top-k gather/scatter kernels. ROCm and MLU retain the unfused `moe_gather`/`moe_scatter` fallback (no non-NVIDIA Triton CI coverage). Direct callers of these MoE entry points must pass `routing_weights` as a 2-D `[B*S, topk]` tensor matching `selected_experts.shape` rather than a flat 1-D tensor.
+
 ## DeepSeek-V4 Lightning Indexer Training
 
 Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.
 Select `triton` for both DSA indexer and attention on AMD ROCm, or `tilelang`
 for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
 `ulysses_size: 1` and `cp_size: 1`.
+
+## DeepSeek-V4 mHC on ROCm
+
+Set `model.ops_implementation.mhc_implementation: triton` to use the ROCm
+Triton backend for DeepSeek-V4 `pre`, `post`, and `head`. The kernels are adapted
+from AMD Primus. The mix projection stays in FP32 `F.linear`, and the mix
+coefficients stay in FP32. The backend supports `hc_mult` values 1, 2, 4, 8, and
+16 and first-order gradients only. DeepSeek-V4.1 staggered mHC is not supported.
+This setting is independent of the DSA indexer and attention implementations.
 
 ## Quantization-Aware Training & Low-Precision Kernels
 
@@ -42,7 +53,7 @@ for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
       moe_implementation: qat
       kv_round_implementation: triton
   ```
-- **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.expert_weight_fp8_all_gather: true` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
+- **DeepGEMM FP8 MoE**: opt in with `moe_implementation: deepgemm` on NVIDIA SM90/SM100 (requires CUDA, SiLU activation, and one GPU per process; optional `fsdp_config.low_precision_all_gather: [fp8]` requires FSDP2, BF16 mixed precision, no CPU offload, and is incompatible with `torch.compile`).
 - **Low-precision (`torchao`)**: install `--extra float8` and see [Low-Precision Training](low_precision_training.md). Note that optional extras (`float8`, `magi`) are excluded from default CI.
 
 ## Attention Adapter Contract
@@ -52,3 +63,4 @@ FlashAttention (`flash_attention_2`/`3`/`4`), `flex_attention`, and `magi_attent
 - **MagiAttention (`attn_implementation: magi_attention`, SM100+ `--extra magi`)**: for packed sequences, construct `MagiAttentionMask` via `MagiAttentionMask.from_cu_seqlens` or `MagiAttentionMask.from_ranges` (`veomni/ops/kernels/attention/mask/magi.py`; `magi_attention_mask_builder` builds a single unpacked range and does not preserve packed boundaries). The forward adapter validates packed Q/K range endpoints after sequence exchange and restores FFA's `[sequence, heads]` LSE tensor to `[batch, heads, local_sequence]`. Context parallel (`cp_size > 1`) is outside the current adapter contract.
 - **FlexAttention (`attn_implementation: flex_attention`)**: models construct a native `BlockMask` (head-broadcast `BlockMask.shape[1] == 1` required under Ulysses SP); the adapter slices 1D `s_aux` tensors to rank-local query heads and restores LSE layout.
 - **Ulysses SP transport**: exchanges local-sequence/global-head Q/K/V to full-sequence/local-head tensors before kernel execution and reverses the layout afterward; pass `skip_ulysses=True` for submodules that execute independently of the active Ulysses group.
+- **Qwen-Image masked joint attention**: on FlashAttention rows (`flash_attention_2`/`3`/`4`, `veomni_flash_attention_*`), masked joint attention packs kept tokens into one varlen call without attending to padding and requires an exact 2-D `(batch_size, joint_len)` boolean or binary-integer keep-mask; select `sdpa` / `veomni_sdpa` for 4-D query-specific masks.

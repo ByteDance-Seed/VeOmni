@@ -8,12 +8,19 @@ every in-tree source.
 from __future__ import annotations
 
 from . import (  # noqa: F401
+    audio_choice,
     imagenet1k,
     llava_video,
     seed_edit,
     sharegpt4v,
     tulu_3_sft_mixture,
     voice_assistant,
+)
+from .audio_choice import (
+    cota_choice_chat_preprocess,
+    cota_choice_preprocess,
+    esc50_choice_chat_preprocess,
+    esc50_choice_preprocess,
 )
 from .cosmos3_sft_jsonl import cosmos3_sft_jsonl_preprocess
 from .imagenet1k import imagenet1k_preprocess
@@ -33,6 +40,10 @@ __all__ = [
     "SEED_OMNI_PREPROCESSOR_REGISTRY",
     "conv_preprocess",
     "cosmos3_sft_jsonl_preprocess",
+    "cota_choice_chat_preprocess",
+    "cota_choice_preprocess",
+    "esc50_choice_chat_preprocess",
+    "esc50_choice_preprocess",
     "imagenet1k_preprocess",
     "llava_video_preprocess",
     "seed_edit_p23_multi_turn_preprocess",

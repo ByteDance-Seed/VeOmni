@@ -90,6 +90,7 @@ register_op(
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) gated MLP with optional activation clamping",
     wrapper=standard_torchao.wrapper,
     requires=("torchao",),
+    all_gather=standard_torchao.all_gather_spec,
 )
 
 register_op(

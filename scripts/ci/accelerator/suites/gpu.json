@@ -494,6 +494,16 @@
     ]
   },
   {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
+    ]
+  },
+  {
     "name": "46-unit",
     "suite": "unit",
     "conditional": false,

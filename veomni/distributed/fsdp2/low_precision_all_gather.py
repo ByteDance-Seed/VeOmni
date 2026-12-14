@@ -1,0 +1,300 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native FSDP2 low-precision parameter all-gather driven by ``OpEntry.all_gather``."""
+
+from collections.abc import Mapping, Sequence
+from types import MethodType
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
+
+from ...arguments.arguments_types import normalize_low_precision_all_gather
+from ...ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
+from ...ops.registry import AllGatherSpec, VeomniOp
+from ...ops.torchao import MXFP8_BLOCK_SIZE, _require_mxfp8_runtime
+from ...utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device
+from .low_precision_weight import MXFP8AllGather
+
+
+class _ExpertAllGather:
+    def __init__(self, shape, shard_dim):
+        self.shape = tuple(shape)
+        self.shard_dim = shard_dim
+
+    def pre(self, local, mesh, outer_size, outer_stride, module, mp_policy):
+        from ...ops.kernels.moe_experts.shared.deepgemm import quantize_weights
+
+        qdata, scale, _, _ = quantize_weights(local, store_transpose=False, round_bf16=True)
+        gathered = scale.new_empty((mesh.size(), *scale.shape))
+        work = dist.all_gather_into_tensor(gathered.flatten(), scale.flatten(), group=mesh.get_group(), async_op=True)
+        # Keep both buffers alive until completion. Compact scales cannot be a
+        # second native extension output: Torch 2.11's Shard(1) copy-out reshapes
+        # every output using the original parameter's (much larger) shard shape.
+        # Byte views preserve the FP8 bits and avoid ATen's scalar float8-copy
+        # conversion kernels in native FSDP packing and nonzero-dim copy-out.
+        return (qdata.view(torch.uint8),), (gathered, scale, work)
+
+    def post(self, local, outputs, metadata, param_dtype, *, out=None):
+        gathered, local_scale, work = metadata
+        work.wait()
+        # Scale AG was launched on FSDP's copy-in stream. Its consumer runs on
+        # the copy-out stream; prevent the allocator recycling that input early.
+        stream = get_torch_device().current_stream(gathered.device)
+        gathered.record_stream(stream)
+        local_scale.record_stream(stream)
+        scale = torch.cat(gathered.unbind(0), dim=self.shard_dim)
+        qdata = outputs[0].view(torch.float8_e4m3fn).view(self.shape)
+        if out is not None:
+            target = out.to_local() if isinstance(out, DTensor) else out
+            target.qdata.view(torch.uint8).copy_(qdata.view(torch.uint8))
+            target.scale.copy_(scale)
+            return None
+        weight = FP8ExpertWeight(qdata, scale)
+        # Native FSDP owns the qdata all-gather buffer; ask it to allocate/free
+        # scales on the same unshard/reshard lifecycle too.
+        return weight, (scale,)
+
+
+def build_deepgemm_fp8_expert_hook(param, fqn: str) -> _ExpertAllGather:
+    """Validate one FSDP2-managed DeepGEMM 3D expert weight and build its FP8 hook."""
+    local = param._sharded_local_tensor
+    shape, dim, world = param._orig_size, param.fsdp_placement.dim, param.shard_mesh_from_root.size()
+    if (
+        not IS_CUDA_AVAILABLE
+        or local.device.type != get_device_type()
+        or torch.version.hip is not None
+        or get_torch_device().get_device_capability(local.device) not in ((9, 0), (10, 0))
+        or local.dtype not in (torch.float32, torch.bfloat16)
+        or not local.is_contiguous()
+        or min(local.shape) == 0
+        or local.shape[1] % 128
+        or local.shape[2] % 128
+        or shape[dim] % world
+    ):
+        raise ValueError(
+            f"FP8 all-gather needs contiguous CUDA BF16/FP32, even shards and full 128x128 blocks: {fqn}, {tuple(local.shape)}."
+        )
+    return _ExpertAllGather(shape, dim)
+
+
+def _validate_mxfp8_param(param, fqn: str) -> None:
+    """Reject an FSDP parameter whose layout the MXFP8 transport cannot serve.
+
+    Split out from :func:`build_mxfp8_dense_hook` so each rejection is
+    reachable in a unit test; a tensor-parallel wrap in particular cannot be
+    built on a CPU-only Gloo mesh.
+    """
+    if param.is_dtensor:
+        # A DTensor parameter means the wrap also carries a TP spec; FSDP would
+        # re-wrap the gathered payload with that spec, which the compute-only
+        # MXFP8 view cannot express. Say so rather than letting it fall through
+        # to the shard-shape message below.
+        raise ValueError(
+            f"MXFP8 all-gather does not support tensor parallel; {fqn} is sharded by TP as well as FSDP2."
+        )
+    shape = param._orig_size
+    local = param._sharded_local_tensor
+    world = param.shard_mesh_from_root.size()
+    if (
+        param.fsdp_placement.dim != 0
+        or len(shape) != 2
+        or shape[0] % world
+        or tuple(local.shape) != (shape[0] // world, shape[1])
+        or any(n == 0 or n % MXFP8_BLOCK_SIZE for n in local.shape)
+        or not local.is_contiguous()
+        or local.is_meta
+        or local.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        raise ValueError(f"MXFP8 all-gather needs an even dim-0 shard of complete 32-element blocks: {fqn}.")
+
+
+def build_mxfp8_dense_hook(param, fqn: str, *, emulated: bool) -> MXFP8AllGather:
+    """Validate one FSDP2-managed dense projection weight and build its MXFP8 hook."""
+    _validate_mxfp8_param(param, fqn)
+    local = param._sharded_local_tensor
+    _require_mxfp8_runtime(None if emulated else local.device)
+    return MXFP8AllGather(emulated)
+
+
+def _iter_model_all_gather_specs(
+    model: nn.Module,
+    modes: Sequence[str] | None = None,
+):
+    """Yield every :class:`AllGatherSpec` declared by ``VeomniOp`` handles on ``model``.
+
+    Each op row owns its own ``all_gather(owner, path, attr, op)`` provider and
+    resolves its own ``dtype`` / kwargs. Multiple ops may declare the same
+    ``dtype`` with distinct hook/payload formats, and a single op row may serve
+    multiple dtypes independently.
+    """
+    allowed = None if modes is None or tuple(modes) == ("auto",) else frozenset(modes)
+    for path, owner in model.named_modules(remove_duplicate=False):
+        for attr, op in vars(owner).items():
+            if not isinstance(op, VeomniOp):
+                continue
+            provider = op.entry.all_gather
+            if provider is None:
+                continue
+            spec = provider(owner, path, attr, op)
+            if spec is None:
+                continue
+            if allowed is not None and spec.dtype not in allowed:
+                continue
+            yield spec
+
+
+def _collect_selected_params(
+    model: nn.Module,
+    modes: Sequence[str] | None = None,
+) -> tuple[dict[int, tuple[str, AllGatherSpec]], dict[str, str]]:
+    """Collect unique selected parameters and shared-weight aliases across active op specs."""
+    selected: dict[int, tuple[str, AllGatherSpec]] = {}
+    shared_aliases: dict[str, str] = {}
+    selected_names: set[str] = set()
+    for spec in _iter_model_all_gather_specs(model, modes):
+        for fqn, param in spec.collect_targets():
+            param_id = id(param)
+            first_name, first_spec = selected.setdefault(param_id, (fqn, spec))
+            first_key = first_spec.key if first_spec.key is not None else first_spec.build_hook
+            spec_key = spec.key if spec.key is not None else spec.build_hook
+            if first_spec.dtype != spec.dtype or first_key != spec_key:
+                raise ValueError(
+                    f"Shared low-precision weight has conflicting all-gather configs: {first_name}, {fqn}."
+                )
+            if first_name != fqn:
+                shared_aliases[fqn] = first_name
+            selected_names.add(fqn)
+
+    # FSDP exposes the same gathered weight object at every alias. An unselected
+    # consumer (for example a tied embedding or an eager projection) cannot read
+    # an op-specific quantized payload.
+    guarded_ids = {pid for pid, (_, spec) in selected.items() if spec.reject_unselected_aliases}
+    if guarded_ids:
+        for fqn, weight in model.named_parameters(remove_duplicate=False):
+            if id(weight) in guarded_ids and fqn not in selected_names:
+                first_name, spec = selected[id(weight)]
+                raise ValueError(f"Selected {spec.dtype} weight {first_name} is also used by {fqn}.")
+    return selected, shared_aliases
+
+
+def resolve_low_precision_all_gather(
+    model: nn.Module,
+    modes,
+    mixed_precision,
+    *,
+    fsdp_mode: str = "fsdp2",
+    offload: bool = False,
+    extra_parallel_only: bool = False,
+    compile_enabled: bool = False,
+    sharded: bool = True,
+) -> tuple[str, ...]:
+    """Validate and resolve active low-precision all-gather dtypes for ``model``.
+
+    Queries every bound ``VeomniOp`` whose ``OpEntry.all_gather`` provider is
+    registered, returning the sorted concrete ``dtype`` names matched by
+    ``modes`` (or ``()`` when disabled or no bound op matches). A single-rank or
+    replica-only FSDP2 mesh (``sharded=False``) degrades cleanly to ordinary
+    all-gather.
+    """
+    requested = normalize_low_precision_all_gather(modes)
+    if not requested:
+        return ()
+
+    active = tuple(sorted({spec.dtype for spec in _iter_model_all_gather_specs(model, requested)}))
+    if not active:
+        return ()
+
+    if fsdp_mode == "fsdp2" and not sharded:
+        return ()
+
+    if (
+        fsdp_mode != "fsdp2"
+        or extra_parallel_only
+        or offload
+        or mixed_precision is None
+        or not mixed_precision.enable
+        or mixed_precision.param_dtype != "bfloat16"
+    ):
+        raise ValueError(
+            f"low_precision_all_gather ({', '.join(active)}) requires native FSDP2 "
+            "with BF16 mixed precision and no CPU offload."
+        )
+    if compile_enabled:
+        raise ValueError(f"low_precision_all_gather ({', '.join(active)}) does not support torch.compile.")
+    return active
+
+
+def prepare_low_precision_all_gather(model: nn.Module, modes: Sequence[str]) -> dict[str, str]:
+    """Validate shared-weight consumers and record selected aliases before FSDP sharding."""
+    _, shared_aliases = _collect_selected_params(model, modes)
+    return shared_aliases
+
+
+def validate_low_precision_all_gather_after_shard(model: nn.Module, shared_aliases: Mapping[str, str]) -> None:
+    """Verify every shared selected parameter landed in the same FSDP unit."""
+    for alias, first_name in shared_aliases.items():
+        if model.get_parameter(alias) is not model.get_parameter(first_name):
+            raise ValueError(f"Shared low-precision weights must belong to the same FSDP unit: {first_name}, {alias}.")
+
+
+def register_low_precision_all_gather(model: nn.Module, modes: Sequence[str] | None = None) -> dict[str, int]:
+    """Install native FSDP2 all-gather hooks after materialization and before first unshard."""
+    selected, _ = _collect_selected_params(model, modes)
+    if not selected:
+        return {}
+
+    pending = []
+    for module in model.modules():
+        if not isinstance(module, FSDPModule):
+            continue
+        group = module._get_fsdp_state()._fsdp_param_group
+        if group is None:
+            continue
+        for param in group.fsdp_params:
+            if id(param.sharded_param) not in selected:
+                continue
+            fqn, spec = selected[id(param.sharded_param)]
+            if group._reset_sharded_params or hasattr(param, "_unsharded_param"):
+                raise ValueError(f"Install {spec.dtype} all-gather before the first FSDP unshard of {fqn}.")
+            if param.offload_to_cpu or (
+                param.post_forward_mesh_info is not None and param.post_forward_mesh_info is not param.mesh_info
+            ):
+                raise ValueError(
+                    f"{spec.dtype} all-gather requires accelerator shards and full or no resharding: {fqn}."
+                )
+            if param.mp_policy.param_dtype != torch.bfloat16:
+                raise ValueError(f"{spec.dtype} all-gather requires BF16 mixed precision: {fqn}.")
+            local = param._sharded_local_tensor
+            if hasattr(local, "fsdp_pre_all_gather") or hasattr(local, "fsdp_post_all_gather"):
+                raise ValueError(f"An FSDP all-gather hook is already installed on {fqn}.")
+            hook = spec.build_hook(param, fqn)
+            pending.append((local, hook, spec.dtype))
+
+    if len(pending) != len(selected):
+        raise ValueError("Every selected low-precision parameter must be managed by native FSDP2.")
+    counts: dict[str, int] = {}
+    # Validate all parameters before installing any hooks.
+    for local, hook, dtype in pending:
+        local.fsdp_pre_all_gather = MethodType(hook.pre, local)
+        local.fsdp_post_all_gather = MethodType(hook.post, local)
+        counts[dtype] = counts.get(dtype, 0) + 1
+    return counts
+
+
+def has_mxfp8_all_gather_targets(model: nn.Module) -> bool:
+    """Whether this model bound an op declaring MXFP8 parameter all-gather."""
+    return next(_iter_model_all_gather_specs(model, ("mxfp8",)), None) is not None
+
+
+def register_mxfp8_all_gather(model: nn.Module) -> int:
+    """Register MXFP8 all-gather hooks on ``model``; convenience wrapper for unit tests."""
+    return register_low_precision_all_gather(model, ("mxfp8",)).get("mxfp8", 0)
+
+
+def register_deepgemm_fp8_all_gather(model: nn.Module) -> int:
+    """Register FP8 all-gather hooks on ``model``; convenience wrapper for unit tests."""
+    return register_low_precision_all_gather(model, ("fp8",)).get("fp8", 0)

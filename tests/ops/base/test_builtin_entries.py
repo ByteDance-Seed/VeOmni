@@ -26,6 +26,7 @@ from veomni.ops.platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
     RocmGpuPlatform,
+    XpuKernelRequirement,
 )
 
 
@@ -52,6 +53,7 @@ _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
 _MLU = ("mlu", ())
+_XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
@@ -69,6 +71,7 @@ _BUILTIN_ENTRIES = (
     ("attention", "standard", "flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     ("attention", "standard", "flash_attention_3", "cuda", _GPU_NVIDIA_SM90, ("flash_attn_interface",)),
     ("attention", "standard", "flash_attention_3_hub", "cuda", _GPU_NVIDIA_SM90, ("kernels",)),
     ("attention", "standard", "flash_attention_4", "cuda", _GPU_NVIDIA_SM90, ("flash_attn.cute",)),
@@ -86,6 +89,7 @@ _BUILTIN_ENTRIES = (
     ("attention", "standard", "veomni_flash_attention_2", "npu", _NPU, ()),
     ("attention", "standard", "veomni_flash_attention_2", "mlu", _MLU, ("flash_attn",)),
     ("attention", "standard", "veomni_flash_attention_2_hub", "cuda", _GPU_NVIDIA_SM80, ("kernels",)),
+    ("attention", "standard", "veomni_flash_attention_2_hub", "xpu", _XPU, ("kernels",)),
     (
         "attention",
         "standard",
@@ -162,12 +166,15 @@ _BUILTIN_ENTRIES = (
     ("token_logprobs", "standard", "torch_npu", "npu", _NPU, ()),
     ("mhc", "pre", "eager", "any", _ANY, ()),
     ("mhc", "pre", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "pre", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "pre", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("mhc", "post", "eager", "any", _ANY, ()),
     ("mhc", "post", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "post", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "post", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("mhc", "head", "eager", "any", _ANY, ()),
     ("mhc", "head", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
+    ("mhc", "head", "triton", "cuda", _GPU_ROCM, ("triton",)),
     ("mhc", "head", "cann", "npu", _NPU, ()),
     ("mhc", "collapse", "eager", "any", _ANY, ()),
     ("mhc", "collapse", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tile_kernels",)),
@@ -284,6 +291,8 @@ def _requirement_metadata(requirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):
         return "mlu", ()
+    if isinstance(requirement, XpuKernelRequirement):
+        return "xpu", ()
     raise AssertionError(f"unexpected requirement type: {type(requirement).__name__}")
 
 

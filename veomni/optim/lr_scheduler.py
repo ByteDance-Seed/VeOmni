@@ -96,6 +96,8 @@ def build_lr_scheduler(
             num_warmup_steps=lr_warmup_steps,
             num_training_steps=train_steps,
             init_lr=lr,
+            lr_decay_ratio=lr_decay_ratio,
+            min_lr=lr_min,
             lr_start=lr_start,
         )
 
@@ -140,23 +142,27 @@ def get_linear_schedule_with_warmup(
     num_training_steps: int,
     init_lr: float,
     last_epoch: int = -1,
+    lr_decay_ratio: float = 1.0,
     min_lr: float = 1e-7,
     lr_start: float = 0.0,
 ):
     """
-    Creates a schedule with a learning rate that decreases linearly from the initial lr set in the optimizer to 0,
-    after a warmup period during which it increases linearly from 0 to the initial lr set in the optimizer.
+    Creates a schedule with a learning rate that decreases linearly from the initial lr set in the optimizer to
+    min_lr, after a warmup period during which it increases linearly from 0 to the initial lr set in the optimizer.
     """
 
     def _lr_lambda(current_step: int):
+        lr_decay_steps = int(num_training_steps * lr_decay_ratio)
         if current_step < num_warmup_steps:
             return (lr_start + (init_lr - lr_start) * current_step / max(1, num_warmup_steps)) / init_lr
 
         min_lr_ratio = min_lr / init_lr
-        return max(
-            min_lr_ratio,
-            float(num_training_steps - current_step) / float(max(1, num_training_steps - num_warmup_steps)),
-        )
+        if current_step > lr_decay_steps:
+            return min_lr_ratio
+
+        progress = float(current_step - num_warmup_steps) / float(max(1, lr_decay_steps - num_warmup_steps))
+        factor = 1.0 - progress
+        return factor * (1 - min_lr_ratio) + min_lr_ratio
 
     return LambdaLR(optimizer, _lr_lambda, last_epoch)
 

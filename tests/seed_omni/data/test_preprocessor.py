@@ -14,6 +14,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.dataset import get_length_by_labels_fn, get_length_fn
 from veomni.data.seed_omni.collator import SeedOmniCollator
 from veomni.data.seed_omni.seedomni_transform import (
+    _build_conversation_list,
     process_seedomni_cached_example,
     process_seedomni_example,
 )
@@ -196,6 +197,32 @@ def test_seedomni_transform_runs_processor_and_supports_dyn_bsz_lengths():
     # Total includes the 4-token dummy; effective excludes dummy and user prompt.
     assert get_length_fn(cached_sample) == 4 + 2 + 4
     assert get_length_by_labels_fn(cached_sample) == 2
+
+
+def test_a_system_turn_survives_into_the_carrier():
+    """``_build_conversation_list`` passes a ``system`` row through under its own
+    role. The text encoders that understand one (DeepSeek-V4.1) render it as a
+    real system block, and folding it into a user turn here would take that
+    decision away from them."""
+    constructed = [
+        ["system", ("text", "Answer briefly.")],
+        ["user", ("text", "hi")],
+        ["assistant", ("text", "ok")],
+    ]
+    items = _build_conversation_list(constructed)
+
+    assert [(item.type, item.role, item.value) for item in items] == [
+        ("text", "system", "Answer briefly."),
+        ("text", "user", "hi"),
+        ("text", "assistant", "ok"),
+    ]
+
+
+def test_an_unknown_role_is_refused():
+    """A typo in a preprocessor's role would otherwise reach the chat template,
+    which decides what to do with it far from the source that produced it."""
+    with pytest.raises(AssertionError, match="role must be system, user, or assistant"):
+        _build_conversation_list([["human", ("text", "hi")]])
 
 
 def test_length_fns_size_a_packed_sample_by_its_packed_tensors():
