@@ -34,9 +34,10 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
+from tests.tools.common_utils import ieee_fp32_matmul
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.auto import build_foundation_model
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 
 
@@ -398,51 +399,71 @@ def test_glm_moe_dsa_cache_reorder_matches_hf():
     torch.testing.assert_close(ours_decode.logits, hf_swapped_decode.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
-def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf():
+_TEST_DEVICES = ["cpu", *([get_device_type()] if get_device_type() != "cpu" else [])]
+
+
+@pytest.mark.parametrize("device", _TEST_DEVICES)
+def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf(device: str):
     from transformers import StaticCache
 
     torch.manual_seed(0)
     config = _tiny_config()
-    hf = _build_hf(config).eval()
-    ours = _build_ours(config).eval()
+    hf = _build_hf(config).to(device).eval()
+    ours = _build_ours(config).to(device).eval()
     ours.load_state_dict(hf.state_dict())
+
+    torch_device = get_torch_device()
+    if device != "cpu" and hasattr(torch_device, "get_sync_debug_mode"):
+        for layer in ours.model.layers:
+            orig_forward = layer.self_attn.indexer.forward
+
+            def _no_sync_forward(*args, _orig=orig_forward, **kwargs):
+                prev_mode = torch_device.get_sync_debug_mode()
+                torch_device.set_sync_debug_mode("error")
+                try:
+                    return _orig(*args, **kwargs)
+                finally:
+                    torch_device.set_sync_debug_mode(prev_mode)
+
+            layer.self_attn.indexer.forward = _no_sync_forward
 
     hf_cache = StaticCache(config=config, max_cache_len=8)
     ours_cache = StaticCache(config=config, max_cache_len=8)
     steps = [
-        torch.tensor([[1, 2]]),
-        torch.tensor([[3]]),
-        torch.tensor([[4, 5]]),
+        torch.tensor([[1, 2]], device=device),
+        torch.tensor([[3]], device=device),
+        torch.tensor([[4, 5]], device=device),
     ]
-    with torch.no_grad():
+    with torch.no_grad(), ieee_fp32_matmul():
         for ids in steps:
             hf_out = hf(input_ids=ids, past_key_values=hf_cache, use_cache=True).logits
             ours_out = ours(input_ids=ids, past_key_values=ours_cache, use_cache=True).logits
             torch.testing.assert_close(ours_out, hf_out, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
-def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
+@pytest.mark.parametrize("device", _TEST_DEVICES)
+def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding(device: str):
     """Single-doc, multi-doc, and static-cache padded 2D masks must mask padding and isolate docs."""
     from transformers import StaticCache
 
     torch.manual_seed(0)
     config = _tiny_config()
-    ours = _build_ours(config).eval()
+    ours = _build_ours(config).to(device).eval()
 
-    ids_a = torch.tensor([[5, 6, 7]])
-    mask_a = torch.tensor([[0, 1, 1]])
-    pos_a = torch.tensor([[0, 1, 2]])
-    ids_b = torch.tensor([[8, 9, 10]])
-    mask_b = torch.tensor([[0, 1, 1]])
-    pos_b = torch.tensor([[0, 1, 2]])
+    ids_a = torch.tensor([[5, 6, 7]], device=device)
+    mask_a = torch.tensor([[0, 1, 1]], device=device)
+    pos_a = torch.tensor([[0, 1, 2]], device=device)
+    ids_b = torch.tensor([[8, 9, 10]], device=device)
+    mask_b = torch.tensor([[0, 1, 1]], device=device)
+    pos_b = torch.tensor([[0, 1, 2]], device=device)
 
     packed_ids = torch.cat([ids_a, ids_b], dim=1)
     packed_mask = torch.cat([mask_a, mask_b], dim=1)
     packed_pos = torch.cat([pos_a, pos_b], dim=1)
-    cu_single = torch.tensor([0, 3], dtype=torch.int32)
-    cu_packed = torch.tensor([0, 3, 6], dtype=torch.int32)
+    cu_single = torch.tensor([0, 3], dtype=torch.int32, device=device)
+    cu_packed = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
 
-    with torch.no_grad():
+    with torch.no_grad(), ieee_fp32_matmul():
         separate_a = ours(input_ids=ids_a, attention_mask=mask_a, position_ids=pos_a, use_cache=False).logits
         separate_b = ours(input_ids=ids_b, attention_mask=mask_b, position_ids=pos_b, use_cache=False).logits
         single_with_cu = ours(

@@ -208,10 +208,8 @@ class GlmMoeDsaIndexer(nn.Module):
             layer_cache = past_key_values.layers[self.layer_idx] if hasattr(past_key_values, "layers") else None
             max_cache_len = layer_cache.get_max_length() if layer_cache is not None else -1
             if max_cache_len is not None and max_cache_len > 0:
-                write_offset = kv_len - seq_len
-                compression_mask = torch.full(
-                    (batch_size, max_cache_len + 1), write_offset, device=k.device, dtype=torch.long
-                )
+                write_offset = torch.as_tensor(kv_len - seq_len, device=k.device, dtype=torch.long)
+                compression_mask = write_offset.expand(batch_size, max_cache_len + 1)
             else:
                 compression_mask = torch.arange(kv_len + 1, device=k.device).expand(batch_size, -1)
             k = past_key_values.update_compressed_states(k, self.layer_idx, compression_mask, seq_len)
