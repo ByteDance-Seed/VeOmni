@@ -440,8 +440,9 @@ class GlmMoeDsaAttention(nn.Module):
                 .unsqueeze(1)
             )
             if attention_mask is None:
-                key_positions = torch.arange(kv_length, device=hidden_states.device)
-                attention_mask = key_positions[None, None, None, :] <= position_ids[:, None, :, None]
+                q_positions = torch.arange(seq_length, device=hidden_states.device)[:, None] + (kv_length - seq_length)
+                key_positions = torch.arange(kv_length, device=hidden_states.device)[None, :]
+                attention_mask = (key_positions <= q_positions)[None, None, :, :]
             if attention_mask.dtype == torch.bool:
                 attention_mask = attention_mask & ~index_mask
             else:

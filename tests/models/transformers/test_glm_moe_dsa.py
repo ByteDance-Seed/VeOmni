@@ -35,7 +35,7 @@ from tests.models.tiny_configs import tiny_glm_moe_dsa_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.auto import build_foundation_model
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 from veomni.utils.moe_monitor import MoERouterMonitor, attach_moe_router_monitor, set_active_monitor
 
 
@@ -165,22 +165,91 @@ def test_glm_moe_dsa_sdpa_padding_and_causality(sdpa_mask_models, index_topk):
 @torch.no_grad()
 def test_glm_moe_dsa_sdpa_packed_document_isolation(sdpa_mask_models, index_topk):
     eager, sdpa = sdpa_mask_models
-    input_ids = torch.tensor([[5, 6, 7, 8]])
-    position_ids = torch.tensor([[0, 1, 0, 1]])
+    input_ids = torch.tensor([[5, 6, 7, 8, 9, 10]])
+    position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
     kwargs = {"position_ids": position_ids, "use_cache": False}
     eager_logits = eager(input_ids=input_ids, **kwargs).logits
     logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
     torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
 
-    changed_first_document = torch.tensor([[9, 10, 7, 8]])
+    changed_first_document = torch.tensor([[11, 12, 13, 8, 9, 10]])
     first_changed_logits = sdpa(input_ids=changed_first_document, **kwargs).logits
-    torch.testing.assert_close(first_changed_logits[:, 2:], logits[:, 2:], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(first_changed_logits[:, 3:], logits[:, 3:], rtol=0.0, atol=0.0)
 
-    changed_second_document = torch.tensor([[5, 6, 11, 12]])
+    changed_second_document = torch.tensor([[5, 6, 7, 14, 15, 16]])
     second_changed_logits = sdpa(input_ids=changed_second_document, **kwargs).logits
-    torch.testing.assert_close(second_changed_logits[:, :2], logits[:, :2], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(second_changed_logits[:, :3], logits[:, :3], rtol=0.0, atol=0.0)
 
-    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), torch.tensor([[1, 2, 1, 2]]))
+    expected_counts = torch.tensor([[1, 2, 3, 1, 2, 3]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.parametrize("index_topk", (2, 8))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_shifted_position_ids_stays_causal(sdpa_mask_models, index_topk):
+    eager, sdpa = sdpa_mask_models
+    input_ids = torch.tensor([[5, 6, 7, 8]])
+    position_ids = torch.tensor([[5, 6, 7, 8]])
+    kwargs = {"position_ids": position_ids, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **kwargs)
+    torch.testing.assert_close(logits, eager_logits, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+
+    changed_future = torch.tensor([[5, 6, 11, 12]])
+    future_logits = sdpa(input_ids=changed_future, **kwargs).logits
+    torch.testing.assert_close(future_logits[:, :2], logits[:, :2], rtol=0.0, atol=0.0)
+
+    expected_counts = torch.tensor([[1, 2, 3, 4]]).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_counts)
+
+
+@pytest.mark.skipif(
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
+    reason="Accelerator SDPA bool-mask regression requires CUDA or NPU",
+)
+@pytest.mark.parametrize("index_topk", (2,))
+@torch.no_grad()
+def test_glm_moe_dsa_sdpa_masks_on_accelerator(sdpa_mask_models, index_topk):
+    device = get_device_type()
+    dtype = torch.bfloat16
+    eager, sdpa = (model.to(device=device, dtype=dtype) for model in sdpa_mask_models)
+
+    input_ids = torch.tensor([[0, 5, 6, 7, 8, 0]], device=device)
+    attention_mask = torch.tensor([[0, 1, 1, 1, 1, 0]], device=device)
+    padded_kwargs = {"attention_mask": attention_mask, "use_cache": False}
+    eager_logits = eager(input_ids=input_ids, **padded_kwargs).logits
+    logits, indices = _logits_and_first_layer_topk(sdpa, input_ids, **padded_kwargs)
+    assert torch.isfinite(logits).all()
+    torch.testing.assert_close(logits, eager_logits, rtol=5e-2, atol=5e-2)
+
+    changed_padding = torch.tensor([[9, 5, 6, 7, 8, 10]], device=device)
+    padding_logits = sdpa(input_ids=changed_padding, **padded_kwargs).logits
+    torch.testing.assert_close(padding_logits[:, 1:5], logits[:, 1:5], rtol=0.0, atol=0.0)
+
+    changed_future = torch.tensor([[0, 5, 6, 11, 12, 0]], device=device)
+    future_logits = sdpa(input_ids=changed_future, **padded_kwargs).logits
+    torch.testing.assert_close(future_logits[:, 1:3], logits[:, 1:3], rtol=0.0, atol=0.0)
+
+    expected_padded = torch.tensor([[0, 1, 2, 3, 4, 4]], device=device).clamp(max=index_topk)
+    torch.testing.assert_close(indices.ne(-1).sum(dim=-1), expected_padded)
+
+    packed_ids = torch.tensor([[5, 6, 7, 8, 9, 10]], device=device)
+    packed_pos = torch.tensor([[0, 1, 2, 0, 1, 2]], device=device)
+    packed_kwargs = {"position_ids": packed_pos, "use_cache": False}
+    eager_packed = eager(input_ids=packed_ids, **packed_kwargs).logits
+    packed_logits, packed_indices = _logits_and_first_layer_topk(sdpa, packed_ids, **packed_kwargs)
+    assert torch.isfinite(packed_logits).all()
+    torch.testing.assert_close(packed_logits, eager_packed, rtol=5e-2, atol=5e-2)
+
+    changed_first = torch.tensor([[11, 12, 13, 8, 9, 10]], device=device)
+    torch.testing.assert_close(
+        sdpa(input_ids=changed_first, **packed_kwargs).logits[:, 3:],
+        packed_logits[:, 3:],
+        rtol=0.0,
+        atol=0.0,
+    )
+    expected_packed = torch.tensor([[1, 2, 3, 1, 2, 3]], device=device).clamp(max=index_topk)
+    torch.testing.assert_close(packed_indices.ne(-1).sum(dim=-1), expected_packed)
 
 
 def test_glm_moe_dsa_base_model_eager_matches_hf():
