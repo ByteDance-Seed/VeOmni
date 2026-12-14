@@ -36,6 +36,7 @@ from ....torchao import (
     MXFP8_BLOCK_SIZE,
     _mxfp8_model_projection,
     default_emulated,
+    torchao_all_gather_spec,
     torchao_fake_quant,
     torchao_fp8_linear,
     validate_float8_recipe,
@@ -117,7 +118,22 @@ def _native_fp4(dtype: str) -> Tensor:
     )
 
 
+def _linear_child_names(path: str, attr: str) -> tuple[str, ...]:
+    if not attr.startswith("veomni_"):
+        owner_attr = f"{path}.{attr}" if path else attr
+        raise ValueError(
+            f"MXFP8 all-gather expects linear VeomniOp attribute '{owner_attr}' to be named 'veomni_<child_attr>'."
+        )
+    return (attr.removeprefix("veomni_"),)
+
+
+def all_gather_spec(owner: nn.Module, path: str, attr: str, op):
+    """Declare FSDP2 low-precision parameter all-gather for ``linear/standard/torchao``."""
+    return torchao_all_gather_spec(owner, path, attr, op, get_child_names=_linear_child_names)
+
+
 __all__ = [
     "SUPPORTED_DTYPES",
+    "all_gather_spec",
     "wrapper",
 ]

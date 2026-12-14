@@ -140,7 +140,7 @@ module call:
 class ConversationItem:
     type: str       # "text" | "image" | "video" | "audio" | "output"
     value: Any      # raw content -> embedding tensor -> hidden state (mutated in place)
-    role: str       # "user" | "assistant"
+    role: str       # "system" | "user" | "assistant"
     is_dummy: bool  # FSDP placeholder, see below
     meta: dict      # data tags (``_img_tag``) + per-module baggage: labels, attention_mask, ...
 ```

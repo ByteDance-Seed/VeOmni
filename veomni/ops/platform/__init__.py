@@ -32,6 +32,7 @@ from .requirement import (
     KernelRequirement,
     MluKernelRequirement,
     NpuKernelRequirement,
+    XpuKernelRequirement,
 )
 
 
@@ -51,4 +52,5 @@ __all__ = [
     "ROCM_GFX942_GFX950",
     "ROCM_GPU",
     "RocmGpuPlatform",
+    "XpuKernelRequirement",
 ]

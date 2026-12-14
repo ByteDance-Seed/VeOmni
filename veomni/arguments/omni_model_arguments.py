@@ -36,13 +36,15 @@ from .arguments_types import ModelArguments
 
 
 LAUNCHER_CONFIG_KEYS = frozenset({"modules", "train_graph", "train_type", "infer_graph", "infer_type"})
+ROOT_LOAD_CONFIG_KEYS = frozenset({"device_map", "torch_dtype"})
 
 
-def hf_module_model_config(model_config: Optional[dict]) -> dict:
+def hf_module_model_config(model_config: Optional[dict], *, drop_root_load_keys: bool = False) -> dict:
     """Drop launcher layout keys before merging or exporting per-module ``model_config``."""
     if not model_config:
         return {}
-    return {key: value for key, value in model_config.items() if key not in LAUNCHER_CONFIG_KEYS}
+    dropped = LAUNCHER_CONFIG_KEYS | ROOT_LOAD_CONFIG_KEYS if drop_root_load_keys else LAUNCHER_CONFIG_KEYS
+    return {key: value for key, value in model_config.items() if key not in dropped}
 
 
 @dataclass

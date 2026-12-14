@@ -36,6 +36,7 @@ _FIELD_TO_OP = {
     "chunk_gated_delta_rule_implementation": "chunk_gated_delta_rule",
     "chunk_kda_implementation": "chunk_kda",
     "cross_entropy_loss_implementation": "cross_entropy_loss",
+    "dllm_hole_attention_implementation": "dllm_hole_attention",
     "dsa_attention_implementation": "dsa_attention",
     "dsa_indexer_implementation": "dsa_indexer",
     "load_balancing_loss_implementation": "load_balancing_loss",
@@ -50,6 +51,7 @@ _FIELD_TO_OP = {
     "rotary_pos_emb_implementation": "rope",
     "rotary_pos_emb_vision_implementation": "rope",
     "situ_and_mul_implementation": "situ_and_mul",
+    "wide_varlen_attention_implementation": "wide_varlen_attention",
     "gated_mlp_implementation": "gated_mlp",
 }
 

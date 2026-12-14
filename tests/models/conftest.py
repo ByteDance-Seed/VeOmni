@@ -25,7 +25,7 @@ from tests.tools.model_fixtures import cpu_model_attention_kernel_guard as cpu_m
 from veomni.ops import VeomniOp
 from veomni.ops import registry as op_registry
 from veomni.ops.platform import GpuKernelRequirement, NvidiaGpuPlatform
-from veomni.utils.device import IS_NPU_AVAILABLE
+from veomni.utils.import_utils import is_torch_npu_available
 
 
 @pytest.fixture(autouse=True)
@@ -54,11 +54,12 @@ def cpu_safe_diffusers_rms_norm(monkeypatch, request):
     """Keep Diffusers RMSNorm on CPU math when tensors are not on NPU.
 
     Upstream ``RMSNorm.forward`` calls ``npu_rms_norm`` whenever torch_npu is
-    importable, including CPU unit tests on Ascend hosts. Qwen-Image inherits
-    that module as ``txt_norm``.
+    importable, including CPU unit tests on Ascend hosts (even in CPU workers
+    where ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` leaves ``IS_NPU_AVAILABLE``
+    false). Qwen-Image inherits that module as ``txt_norm``.
     """
     # Indirect parametrization exercises the Ascend-host CPU path on any host.
-    if not IS_NPU_AVAILABLE and not getattr(request, "param", False):
+    if not is_torch_npu_available() and not getattr(request, "param", False):
         yield
         return
 

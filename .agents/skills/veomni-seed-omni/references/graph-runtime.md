@@ -39,21 +39,26 @@ Flat edge list at the top level:
 
 - Endpoints are `module[.method]` strings (bare module names use the default method).
 - Active nodes are derived from edge endpoints; every sink needs `to: end`.
-- Topological sort determines execution order; data flows through the shared carrier.
+- Topological sort determines execution order; `conversation_list` carries
+  per-item payloads while auxiliary cross-module state flows via explicit
+  `batch` dict keys (`post_forward` → `pre_forward`, cleared to `None` after
+  consumption; use distinct keys per consumer on fan-out).
 
 ## Generation Graph
 
 FSM with `initial:` and `states:` at top level:
 
 - `states.<state>.body` is an ordered inline edge list.
-- Transitions match `module_signal` strings emitted by modules, with `default` last.
+- Transitions match `module_signal` strings
+  (`veomni/models/seed_omni/graphs/generation_graph.py`): `default` is optional
+  for signal-only wait states, and must be last when present.
 - `done` is injected automatically by the framework (do not declare a `done` state).
 - **Each endpoint runs at most once per state body**: `GenerationGraph.iter_nodes`
   deduplicates by canonical `module.method`. Express a second pass over the same
-  endpoint as a separate state.
+  endpoint as a separate state (or distinct endpoint method).
 - **Body order is execution order**: list producer/prep nodes before the
-  backbone or consumer that reads their outputs. Assert state node order in
-  tests over `iter_nodes`.
+  consumer that reads their outputs; pass FSM step state through explicit `ctx`
+  kwargs/return keys (`ctx.update(out)`), and assert node order in tests.
 - Do not ship FSM scenarios that no available checkpoint or workflow can execute.
 
 One file declares one scenario; `model.model_config.infer_graph` maps scenario

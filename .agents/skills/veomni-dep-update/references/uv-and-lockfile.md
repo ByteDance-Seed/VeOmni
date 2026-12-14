@@ -12,6 +12,7 @@
 uv sync --extra gpu --dev                          # NVIDIA GPU
 uv sync --extra gpu --extra magi --dev             # NVIDIA GPU + MagiAttention (SM100+)
 uv sync --extra gpu --extra float8 --dev           # NVIDIA GPU + torchao
+uv sync --extra rocm --dev                         # AMD ROCm (gfx942 / gfx950)
 uv sync --extra npu --dev                          # Ascend NPU x86_64
 uv sync --extra npu_aarch64 --dev                  # Ascend NPU aarch64
 uv lock                                            # regenerate uv.lock after pyproject.toml edits

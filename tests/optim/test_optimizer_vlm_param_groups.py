@@ -66,6 +66,76 @@ def test_build_optimizer_skips_empty_vlm_param_groups():
     assert opt.param_groups[0]["lr"] == 2e-5
 
 
+class _TinyVLM(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.visual = torch.nn.Linear(4, 4)
+        self.norm = torch.nn.LayerNorm(4)
+        self.lm_head = torch.nn.Linear(4, 4)
+
+
+def _vlm_param_groups(model):
+    return [
+        {"params": list(model.visual.parameters()), "lr": 1e-6},
+        {"params": list(model.norm.parameters()) + list(model.lm_head.parameters()), "lr": 2e-5},
+    ]
+
+
+def _lr_and_weight_decay_by_name(model, opt):
+    name_by_param = {p: n for n, p in model.named_parameters()}
+    return {
+        name_by_param[p]: (group["lr"], group["weight_decay"]) for group in opt.param_groups for p in group["params"]
+    }
+
+
+def test_build_optimizer_vlm_param_groups_honor_no_decay():
+    """VLM param groups must still exclude no_decay_* params from weight decay."""
+    model = _TinyVLM()
+    opt = build_optimizer(
+        model,
+        lr=2e-5,
+        weight_decay=0.1,
+        param_groups=_vlm_param_groups(model),
+        no_decay_modules=["LayerNorm"],
+        no_decay_params=["bias"],
+    )
+    assert _lr_and_weight_decay_by_name(model, opt) == {
+        "visual.weight": (1e-6, 0.1),
+        "visual.bias": (1e-6, 0.0),
+        "norm.weight": (2e-5, 0.0),
+        "norm.bias": (2e-5, 0.0),
+        "lm_head.weight": (2e-5, 0.1),
+        "lm_head.bias": (2e-5, 0.0),
+    }
+
+
+def test_build_optimizer_param_groups_keep_their_weight_decay():
+    """A caller group's own weight_decay still applies to its decayed params."""
+    model = _TinyVLM()
+    param_groups = _vlm_param_groups(model)
+    param_groups[0]["weight_decay"] = 0.7
+    opt = build_optimizer(
+        model,
+        lr=2e-5,
+        weight_decay=0.1,
+        param_groups=param_groups,
+        no_decay_modules=["LayerNorm"],
+        no_decay_params=["bias"],
+    )
+    weight_decay_by_name = {name: wd for name, (_, wd) in _lr_and_weight_decay_by_name(model, opt).items()}
+    assert weight_decay_by_name["visual.weight"] == 0.7
+    assert weight_decay_by_name["visual.bias"] == 0.0
+    assert weight_decay_by_name["lm_head.weight"] == 0.1
+
+
+def test_build_optimizer_vlm_param_groups_without_no_decay_keep_groups():
+    """Without no_decay_* the caller groups are kept one-to-one, so existing checkpoints resume."""
+    model = _TinyVLM()
+    opt = build_optimizer(model, lr=2e-5, weight_decay=0.1, param_groups=_vlm_param_groups(model))
+    assert [len(group["params"]) for group in opt.param_groups] == [2, 4]
+    assert [(group["lr"], group["weight_decay"]) for group in opt.param_groups] == [(1e-6, 0.1), (2e-5, 0.1)]
+
+
 def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
     """Reproduces production freeze_vit resume: save/load must keep betas."""
     model = _TinyModel()

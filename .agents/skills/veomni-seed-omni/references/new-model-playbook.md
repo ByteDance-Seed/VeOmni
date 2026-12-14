@@ -20,8 +20,13 @@ Determine from upstream modeling code (not just `config.json`):
 - **Position encoding & cross-config fields**: whether RoPE/M-RoPE/TMRoPE helpers
   read fields from a sibling config (e.g. `audio_config.n_window`) that a split
   submodule config lacks — build a compatible adapter if so.
-- **Checkpoint extras**: stored duplicates of tied weights, per-expert keys
-  needing a checkpoint tensor converter, or non-standard shard layouts.
+- **Checkpoint extras**: stored duplicates of tied weights, weights needing a
+  checkpoint tensor converter (e.g. repacking, quantization, or divisibility
+  padding), auxiliary heads/stages, or non-standard shard layouts.
+- **Missing ops or kernels**: if the model needs kernels not yet in
+  `veomni/ops/kernels/`, register them via `/veomni-new-op` (`VeomniOp`) rather
+  than writing inline kernel wrappers or `inspect.unwrap` workarounds inside
+  module `modeling.py`.
 
 ## Phase 1 — Module Split & Registration
 
@@ -34,9 +39,14 @@ Check:
 - `modeling.py` holds one class: weights, `forward` / `generate`, and the
   training hooks (a local `TrainingMixin` listed as a base).
 - `InferenceMixin` and the hook mixins precede `PretrainedOmniModule` in bases.
+- Follow the two-channel handoff and single-compute-path rules in
+  `module-contract.md` (explicit `batch` / `ctx` keys instead of `carrier.py`;
+  compute-performing inference endpoints delegate through `self.forward(...)`).
 - Declare attention capability flags (`_supports_sdpa`, `_supports_flash_attn`)
   on attention-owning wrappers so unset `attn_implementation` does not silently
   degrade to `eager` and explicit `"sdpa"` does not raise.
+- Use standard `freeze: bool` + `freeze_model()` for independently freezable
+  modules rather than model-specific `freeze_<name>` config aliases.
 - Guard `TrainingMixin` typing-only stubs under `if TYPE_CHECKING:`.
 
 ## Phase 2 — Configs & Graphs
@@ -95,18 +105,29 @@ Check:
 - All distributed modules and `model.accelerator` share one `dp_size`.
 - Choose SP shard axis by attention type: sequence-dim for Ulysses-aware modules;
   batch-dim + `skip_ulysses=True` (verified to reach attention) for non-Ulysses towers.
+- Zero implicit host-device syncs: compute sequence lengths, per-item geometric
+  metadata, and supervised target counts on CPU before `.to(device, non_blocking=True)`.
+- Keep every collective-owning module participating symmetrically on empty shards.
+- Enforce custom frozen parameter storage dtypes across/after `mixed_precision`
+  `model.float()` (never rely on casting only in `freeze_model()`).
 - Use `sum() * 0` (never `mean()`) for dummy / empty-slice anchors.
 - Match `is_dummy` handling between `forward_pre` and `forward` on SP and non-SP paths.
 - Add `sp_size=2` vs `sp_size=1` numerical parity tests (loss, all `named_parameters()`
   gradients, optimizer step) **with media items in the batch** so media shard
-  branches actually execute.
+  branches actually execute, plus `sp_size=2` parity for any module whose
+  `generate()` supports SP.
 
 ## Phase 6 — Training & Loss Verification
 
 Run a short training + DCP resume smoke test, then verify:
 
-- Every auxiliary loss (router balancing, VQ) reaches `_loss` and is gathered
-  before batch-level reductions under SP.
+- Every auxiliary loss reaches `_loss` and is gathered before batch-level
+  reductions under SP.
+- Multi-loss modules emit matching `_loss_tokens` dicts (reduced over the exact
+  same group as `_loss`) and implement `count_loss_tokens(method, micro_batches)`
+  for `train.loss_reduction="token_mean"` (`docs/seed_omni/mixins/loss_tokens.md`).
+- Zero-supervision micro-batches route via host-side counts to the eager
+  fallback without `NaN` or GPU-to-CPU syncs.
 - Every selectable CE backend (`eager`, `chunk_loss`, `liger_kernel`) is tested
   on realistic `[1, T, H]` training shapes, preserving head bias and gradients,
   on a device where it actually executes.
@@ -118,8 +139,12 @@ Run a short training + DCP resume smoke test, then verify:
 Bring up one scenario end to end before adding others.
 
 Check:
+- Follow `module-contract.md` for inference endpoint delegation, wrapped
+  dispatch, dtype-safe device transfers, and text/FSM `max_new_tokens` budgets.
 - Generation prompts align token-for-token with training prefixes (including any
   forced modality-start tokens).
+- Test real `GenerationGraph` execution directly against the shipped
+  `infer/graph_infer*.yaml` files (`graph-runtime.md`).
 - Generation paths that do not shard prompts refuse `sp_size > 1` explicitly.
 - Codecs whose decode bypasses FSDP2 unshard hooks (e.g. direct codebook lookup)
   either register unsharding or explicitly reject FSDP2 inference.
@@ -128,9 +153,13 @@ Check:
 ## Phase 8 — Documentation & Final Gate
 
 Add `docs/seed_omni/models/<family>.md` (modules, checkpoint, data, train,
-resume, inference, tests) and register it in `docs/index.md`.
+resume, inference, tests) and **register it in `docs/index.md` toctree**.
 
 Check:
+- Organize tests into the canonical family layout under
+  `tests/seed_omni/modules/<family>/`: `test_<family>_modules.py`,
+  `test_<family>_hf_layout.py`, and `test_<family>_accel_align.py` (plus
+  optional `test_<family>_chat_template.py`).
 - Link files or classes instead of fragile `#L<line>` anchors.
 - Execute every documented CLI command once (use local paths where converters do
   not resolve Hub IDs; verify CLI flag nesting under `--model.*`).
@@ -138,4 +167,4 @@ Check:
   any shared contract changed.
 - Run `references/validation.md` checks (`pytest tests/seed_omni -q`,
   `make quality`, device-API & doc-path scanners, Sphinx `-W` docs build, and
-  `/veomni-review`).
+  `/veomni-pr`).

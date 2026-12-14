@@ -329,7 +329,8 @@ def test_qwen3_and_llama_bind_float8_handles(monkeypatch):
 
 
 @cpu
-def test_dpo_reference_builds_cleanly_without_trainer_float8_patch(monkeypatch):
+@pytest.mark.parametrize("mxfp8_transport", [False, True])
+def test_dpo_reference_builds_cleanly_without_trainer_float8_patch(monkeypatch, mxfp8_transport):
     """Frozen DPO reference disables mixed precision without needing any float8 trainer patch."""
     from tests.tools.training_utils import make_eager_ops_config
     from veomni.trainer import text_dpo_trainer as dpo
@@ -341,15 +342,25 @@ def test_dpo_reference_builds_cleanly_without_trainer_float8_patch(monkeypatch):
             self.proj = nn.Linear(32, 32)
 
     ops = make_eager_ops_config()
-    ops.linear_implementation = _fp8_selection(recipe="rowwise")
-    ops.gated_mlp_implementation = _fp8_selection(recipe="rowwise")
+    row = (
+        OpsSelection(name="torchao", kwargs={"dtype": "mxfp8"})
+        if mxfp8_transport
+        else _fp8_selection(recipe="rowwise")
+    )
+    ops.linear_implementation = row
+    ops.gated_mlp_implementation = row
     args = ModelArguments(config_path="/tmp/qwen3", ops_implementation=ops)
+    expected_transport = ["fp8", "mxfp8"] if mxfp8_transport else []
+    args.accelerator.fsdp_config.low_precision_all_gather = list(expected_transport)
     monkeypatch.setattr(dpo.DPOReferenceModelRuntime, "setup", lambda self: None)
     monkeypatch.setattr(dpo, "use_parallel_state", lambda _: nullcontext())
     monkeypatch.setattr("veomni.models.auto.build_foundation_model", lambda **kwargs: _DummyModel())
     monkeypatch.setattr(dpo.DPOReferenceModelRuntime, "_build_parallelized_model", lambda self: None)
 
     reference = dpo.DPOReferenceModelRuntime(args, train=None)
+    assert args.accelerator.fsdp_config.low_precision_all_gather == expected_transport
+    assert reference.args.ops_implementation.linear_implementation == row
+    assert reference.args.accelerator.fsdp_config.low_precision_all_gather == []
     assert not reference.args.accelerator.fsdp_config.mixed_precision.enable
     assert not hasattr(reference.args.accelerator.fsdp_config.mixed_precision, "float8")
 
@@ -427,6 +438,138 @@ def test_float8_linear_and_gated_mlp_dispatch_scaled_mm(recipe, expected_linear_
     assert torch.isfinite(mlp_out).all() and torch.isfinite(x_mlp.grad).all()
     rel_err = (mlp_out.float() - ref_mlp_out.float()).norm() / ref_mlp_out.float().norm().clamp(min=1e-6)
     assert rel_err < 0.20
+
+
+#: The seven quantized projections of a decoder layer, in the order the forward calls them.
+_FP8_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+def _tiny_float8_qwen3(monkeypatch, recipe: str):
+    """A one-layer BF16 Qwen3 on CUDA with eager attention and the float8 rows on ``recipe``."""
+    from transformers import Qwen3Config
+
+    from tests.tools.training_utils import make_eager_ops_config
+    from veomni.models.transformers.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+    monkeypatch.setattr("veomni.utils.device.IS_NPU_AVAILABLE", False)
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    ops = make_eager_ops_config()
+    ops.linear_implementation = _fp8_selection(recipe=recipe)
+    ops.gated_mlp_implementation = _fp8_selection(recipe=recipe)
+    config = _attach_ops(
+        Qwen3Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            attn_implementation="eager",
+        ),
+        ops,
+    )
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    input_ids = torch.arange(17, device="cuda").reshape(1, 17) % 64
+    return model, input_ids
+
+
+def _layer0_projections(model) -> list:
+    attn, mlp = model.model.layers[0].self_attn, model.model.layers[0].mlp
+    return [attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj]
+
+
+def _captured_weight_codes(model, input_ids: torch.Tensor) -> list:
+    """Weight-side E4M3 codes (``[in, out]``) and divisor scales of layer 0's forward GEMMs, in
+    call order, read from the operands torchao hands to ``aten::_scaled_mm``; all on the host."""
+    expected = [(m.weight.shape[1], m.weight.shape[0]) for m in _layer0_projections(model)]
+    original = torch._scaled_mm
+    captured = []
+
+    def spy(*args, **kwargs):
+        mat2 = kwargs.get("mat2")
+        if mat2 is None and len(args) > 1:
+            mat2 = args[1]
+        scale_b = kwargs.get("scale_b")
+        if scale_b is None and len(args) > 3:
+            scale_b = args[3]
+        if torch.is_tensor(mat2) and mat2.dtype == torch.float8_e4m3fn:
+            captured.append((mat2.detach().cpu(), scale_b.detach().float().cpu().reshape(-1)))
+        return original(*args, **kwargs)
+
+    torch._scaled_mm = spy
+    try:
+        with torch.no_grad():
+            model(input_ids=input_ids, use_cache=False)
+            device.synchronize()
+    finally:
+        torch._scaled_mm = original
+    # One layer casts exactly these seven weights and nothing else: ``lm_head`` never goes through the row.
+    shapes = [tuple(c[0].shape) for c in captured]
+    assert shapes == expected, f"the weight operands have shapes {shapes}, expected {expected}"
+    return captured
+
+
+def test_float8_tensorwise_weight_codes_match_rollout_per_tensor_fp8(monkeypatch):
+    """``tensorwise`` casts each weight with the scale an inference engine derives when it
+    quantizes the exported weight online per tensor (``amax / 448``), and to the same E4M3 codes
+    except, at worst, where the exact scaled value sits on an E4M3 midpoint."""
+    _require_native_float8()
+    model, input_ids = _tiny_float8_qwen3(monkeypatch, "tensorwise")
+    for name, module, (codes, divisor) in zip(
+        _FP8_PROJECTIONS, _layer0_projections(model), _captured_weight_codes(model, input_ids)
+    ):
+        weight = module.weight.detach().cpu()  # the captured operands are on the host
+        amax = weight.float().abs().amax()
+        # A tensor divisor keeps the true division; a Python float would multiply by a reciprocal.
+        scale = amax / torch.full((), _FP8_MAX, dtype=torch.float32)
+        torch.testing.assert_close(divisor, scale.reshape(1), rtol=1e-5, atol=0)
+        # vLLM's static per-tensor kernel multiplies by the reciprocal of ``amax / 448``.
+        expected = (weight.float() * scale.reciprocal()).clamp(-_FP8_MAX, _FP8_MAX)
+        expected = expected.to(torch.float8_e4m3fn)
+        actual = codes.t()
+        different = actual.float() != expected.float()
+        assert different.float().mean() < 0.1, f"{name}: {different.float().mean():.2%} of the weight codes differ"
+        # The two multipliers are separate float32 roundings of ``448 / amax``, so the two products
+        # differ by at most a few float32 ulps: they can only round to different codes either side
+        # of an E4M3 midpoint, each to one of its two neighbours.
+        if different.any():
+            exact = (weight.double() * (_FP8_MAX / amax.double()))[different]
+            midpoint = ((actual.float()[different] + expected.float()[different]) / 2).double()
+            torch.testing.assert_close(exact, midpoint, rtol=1e-6, atol=0, msg=lambda m, name=name: f"{name}: {m}")
+            code_a = actual.contiguous().view(torch.uint8)[different].to(torch.int16)
+            code_b = expected.contiguous().view(torch.uint8)[different].to(torch.int16)
+            assert torch.all((code_a - code_b).abs() == 1), f"{name}: differing codes are not E4M3 neighbours"
+
+
+@pytest.mark.parametrize("recipe", ["rowwise", "rowwise_with_gw_hp"])
+def test_float8_rowwise_weight_codes_use_power_of_two_scales(monkeypatch, recipe):
+    """The ``rowwise`` recipes scale each output channel by the largest power of two not exceeding
+    ``448 / amax`` (torchao rounds rowwise scales down to powers of two), so their codes are the
+    exact rounding of ``W * 2**k`` and are not shared with an engine that scales by ``amax / 448``."""
+    _require_native_float8()
+    model, input_ids = _tiny_float8_qwen3(monkeypatch, recipe)
+    for name, module, (codes, divisor) in zip(
+        _FP8_PROJECTIONS, _layer0_projections(model), _captured_weight_codes(model, input_ids)
+    ):
+        weight = module.weight.detach().cpu().double()
+        assert divisor.shape == (weight.shape[0],), (
+            f"{name}: expected one scale per output channel, got {tuple(divisor.shape)}"
+        )
+        multiplier = divisor.reciprocal()  # one per output channel
+        assert torch.all(multiplier == torch.exp2(torch.log2(multiplier).round())), (
+            f"{name}: scale is not a power of two"
+        )
+        target = _FP8_MAX / weight.float().abs().amax(dim=-1)
+        assert torch.all((multiplier <= target * (1 + 1e-6)) & (multiplier > target / 2)), (
+            f"{name}: not the largest power of two"
+        )
+        expected = (weight * multiplier.double()[:, None]).to(torch.float8_e4m3fn)
+        assert torch.equal(codes.t().float(), expected.float()), (
+            f"{name}: codes are not the exact power-of-two rounding"
+        )
 
 
 @pytest.mark.parametrize("recipe", ["tensorwise", "rowwise", "rowwise_with_gw_hp"])

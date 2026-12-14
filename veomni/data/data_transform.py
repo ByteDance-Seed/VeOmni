@@ -73,7 +73,16 @@ def _prepare_vlm_media_inputs(
         image_inputs = processor.image_processor(images=images, return_tensors="pt")
 
     if sample.get("videos"):
-        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **kwargs)
+        video_kwargs = kwargs
+        if "min_frames" not in kwargs:
+            video_processor = getattr(processor, "video_processor", None)
+            temporal_patch_size = getattr(video_processor, "temporal_patch_size", None)
+            if temporal_patch_size:
+                # Qwen-VL video processors reject frame counts below the temporal patch
+                # grid. A floor pads short clips while leaving valid frame counts to the
+                # processor, which pads odd counts itself during patchification.
+                video_kwargs = {**kwargs, "min_frames": temporal_patch_size}
+        videos, metadata, _, _ = fetch_videos_metadata(sample["videos"], **video_kwargs)
         video_inputs = processor.video_processor(
             videos=videos,
             video_metadata=metadata,

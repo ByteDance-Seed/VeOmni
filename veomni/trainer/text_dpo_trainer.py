@@ -160,6 +160,7 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         # policy (any low-precision op rows configured there also apply to the
         # reference model unless changed explicitly in the caller's config).
         args.accelerator.fsdp_config.mixed_precision.enable = False
+        args.accelerator.fsdp_config.low_precision_all_gather = []
         args.accelerator.gradient_checkpointing.enable = False
         args.accelerator.torch_compile.enable = False
         # A second PinnedBufferPool on the frozen copy is wasted host RAM.
@@ -358,6 +359,7 @@ class TextDPOTrainer:
         if sp_enabled:
             sp_group = get_parallel_state().sp_group
             log_probs_packed = gather_outputs(log_probs_packed, gather_dim=0, group=sp_group)
+        if sp_enabled or "tail_padding_length" in micro_batch:
             log_probs_packed = log_probs_packed[: sum(seq_lens)]
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
 

@@ -85,6 +85,7 @@ register_op(
     description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) dense linear projection",
     wrapper=standard_torchao.wrapper,
     requires=("torchao",),
+    all_gather=standard_torchao.all_gather_spec,
 )
 
 register_op(

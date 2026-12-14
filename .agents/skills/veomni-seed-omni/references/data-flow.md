@@ -66,8 +66,19 @@ chat templates, raw data transforms, or request preprocessing.
      sums `(labels != IGNORE_INDEX).sum()` for text, `_OMNI_TOKEN_LEN` for
      `role == "assistant"` media, and `0` for `role == "user"` media.
 
-## Item Routing & Carrier Invariants
+## Item Routing, Handoff, & Zero-Sync Metadata
 
+- **Carrier vs `batch` / `ctx` ownership**: keep per-item modality payloads and
+  immutable CPU item metadata on `ConversationItem`; pass training cross-module
+  auxiliary activations via explicit `batch` keys (distinct per consumer on
+  fan-out so each consumer clears its own key to `None`) and inference
+  activations / FSM step state via `ctx` keys — never a `carrier.py`
+  side-channel or `conversation_list[0][0].meta`.
+- **Zero-sync host metadata**: compute sequence lengths, per-item geometric
+  metadata, and supervised target counts on CPU **before**
+  `.to(device, non_blocking=True)`, and keep host copies alongside device
+  tensors so packing, RoPE, and loss branching never read device tensors back
+  via `.tolist()` or `.item()`.
 - Filter by `iter_desired_items(..., types=, roles=, meta=)` using the same
   filter in CPU preprocessors and GPU hooks (`meta[_IMG_TAG_KEY]` = `"und"` /
   `"gen"` / `"edit"`). Use family-specific `meta` keys when splitting an item

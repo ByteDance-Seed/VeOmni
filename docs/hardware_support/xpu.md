@@ -41,7 +41,8 @@ bash train.sh tasks/train_text.py configs/text/qwen3.yaml \
 
 ## Known Limitations
 
-- **No fused kernels yet.** Liger, fused MoE and the other CUDA kernels are not available, and the FlashAttention backends are not registered for Intel GPU yet; ops run on `eager` and attention on `sdpa`.
+- **Kernel rows are not registered for Intel GPU yet.** VeOmni registers its Liger, Triton and fused MoE rows for CUDA, MLU or NPU only, so on Intel GPU an unset op resolves to `eager` and an explicit `liger_kernel` or `fused_triton` is rejected as not registered for `xpu`. The kernels themselves are mostly Triton, but they have not been validated on Intel GPU in VeOmni. Rows registered for any device, such as `sdpa` and the `chunk_loss` cross-entropy, can be selected.
+- **Attention: use `sdpa` or `veomni_flash_attention_2_hub`.** The default `flash_attention_2` needs the `flash_attn` package, which has no Intel GPU build. `veomni_flash_attention_2_hub` loads FlashAttention 2 from the Hugging Face Hub and needs the `kernels` package.
 - **No linear-attention models yet.** Models with gated delta net layers, such as Qwen3.5, need the `fla` kernels for packed sequences, and those are not registered for Intel GPU.
 - **No expert parallelism.** Set `model.accelerator.ep_size=1` until an XPU-compatible implementation is available.
 - **Low-precision ReduceScatter transport is CUDA-only.**
