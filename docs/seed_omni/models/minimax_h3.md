@@ -35,7 +35,7 @@ Config dir: `configs/seed_omni/MiniMaxH3/` (`fl2va/` for AV and `image/` for Ima
 | `fl2va/infer/{t2va,fl2va,ref2va}.yaml` | Single-process inference launchers for T2VA, FL2VA, and Ref2VA |
 | `image/infer/{t2i,i2i}.yaml` | Single-process inference launchers for T2I and I2I (6-step PDD) |
 
-### Task Parity with `train_omni.py` / `infer_omni.py`
+## Task Parity with `train_omni.py` / `infer_omni.py`
 
 All MiniMax-H3 training and inference workflows run through `tasks/omni/train_omni.py`
 and `tasks/omni/infer_omni.py` by choosing the corresponding YAML:
