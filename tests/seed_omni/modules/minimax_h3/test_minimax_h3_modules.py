@@ -494,7 +494,7 @@ def test_generation_graph_fsm_av_and_image():
     # AV T2VA + CFG GenerationGraph FSM
     dit_av = MiniMaxH3DiTModule(_tiny_dit_config(audio_enabled=True))
     dit_av.eval()
-    fsm_av = GenerationGraph(yaml.safe_load((CONFIG_ROOT / "fl2va" / "infer" / "graph_t2va.yaml").read_text()))
+    fsm_av = GenerationGraph(yaml.safe_load((CONFIG_ROOT / "av" / "graphs" / "infer_t2va.yaml").read_text()))
     fsm_av.reset()
 
     te_mock = MagicMock()
@@ -560,7 +560,7 @@ def test_generation_graph_fsm_av_and_image():
         MiniMaxH3ImageVaeConfig(height=64, width=64, vae_config=_tiny_image_vae_config())
     )
     img_vae.eval()
-    fsm_img = GenerationGraph(yaml.safe_load((CONFIG_ROOT / "image" / "infer" / "graph_t2i.yaml").read_text()))
+    fsm_img = GenerationGraph(yaml.safe_load((CONFIG_ROOT / "image" / "graphs" / "infer_t2i.yaml").read_text()))
     fsm_img.reset()
     ctx_i: dict = {
         "conversation_list": [[ConversationItem(type="text", value="teapot", role="user")]],
@@ -587,23 +587,23 @@ def test_generation_graph_fsm_av_and_image():
 
 def test_all_yaml_graphs_parse_cleanly():
     train_graphs = [
-        CONFIG_ROOT / "fl2va" / "train" / "graph_online.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "graph_offline_embedding.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "graph_offline_training.yaml",
-        CONFIG_ROOT / "image" / "train" / "graph_online.yaml",
-        CONFIG_ROOT / "image" / "train" / "graph_offline_embedding.yaml",
-        CONFIG_ROOT / "image" / "train" / "graph_offline_training.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "train_online.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "train_offline_embedding.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "train_offline_training.yaml",
+        CONFIG_ROOT / "image" / "graphs" / "train_online.yaml",
+        CONFIG_ROOT / "image" / "graphs" / "train_offline_embedding.yaml",
+        CONFIG_ROOT / "image" / "graphs" / "train_offline_training.yaml",
     ]
     for path in train_graphs:
         g = TrainingGraph(yaml.safe_load(path.read_text()))
         assert list(g.iter_nodes()), f"Empty training graph: {path}"
 
     infer_graphs = [
-        CONFIG_ROOT / "fl2va" / "infer" / "graph_t2va.yaml",
-        CONFIG_ROOT / "fl2va" / "infer" / "graph_fl2va.yaml",
-        CONFIG_ROOT / "fl2va" / "infer" / "graph_ref2va.yaml",
-        CONFIG_ROOT / "image" / "infer" / "graph_t2i.yaml",
-        CONFIG_ROOT / "image" / "infer" / "graph_i2i.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "infer_t2va.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "infer_fl2va.yaml",
+        CONFIG_ROOT / "av" / "graphs" / "infer_ref2va.yaml",
+        CONFIG_ROOT / "image" / "graphs" / "infer_t2i.yaml",
+        CONFIG_ROOT / "image" / "graphs" / "infer_i2i.yaml",
     ]
     for path in infer_graphs:
         g = GenerationGraph(yaml.safe_load(path.read_text()))
@@ -622,25 +622,37 @@ def test_all_launch_yamls_and_lora_targets():
     }
     repo_root = CONFIG_ROOT.parents[2]
     launch_yamls = [
-        CONFIG_ROOT / "fl2va" / "train" / "offline_embedding.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "offline_training.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "online.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "ref2va_offline_embedding.yaml",
-        CONFIG_ROOT / "fl2va" / "train" / "ref2va_cfg_offline.yaml",
-        CONFIG_ROOT / "image" / "train" / "offline_embedding.yaml",
-        CONFIG_ROOT / "image" / "train" / "offline_training.yaml",
-        CONFIG_ROOT / "image" / "train" / "online.yaml",
-        CONFIG_ROOT / "image" / "train" / "i2i_offline_embedding.yaml",
-        CONFIG_ROOT / "image" / "train" / "i2i_offline_training.yaml",
-        CONFIG_ROOT / "image" / "train" / "i2i_online.yaml",
-        CONFIG_ROOT / "fl2va" / "infer" / "t2va.yaml",
-        CONFIG_ROOT / "fl2va" / "infer" / "fl2va.yaml",
-        CONFIG_ROOT / "fl2va" / "infer" / "ref2va.yaml",
-        CONFIG_ROOT / "image" / "infer" / "t2i.yaml",
-        CONFIG_ROOT / "image" / "infer" / "i2i.yaml",
+        CONFIG_ROOT / "av" / "fl2va" / "offline_embedding" / "base.yaml",
+        CONFIG_ROOT / "av" / "fl2va" / "offline_training" / "base.yaml",
+        CONFIG_ROOT / "av" / "fl2va" / "online" / "base.yaml",
+        CONFIG_ROOT / "av" / "fl2va" / "infer" / "base.yaml",
+        CONFIG_ROOT / "av" / "ref2va" / "offline_embedding" / "base.yaml",
+        CONFIG_ROOT / "av" / "ref2va" / "cfg_lora_offline" / "base.yaml",
+        CONFIG_ROOT / "av" / "ref2va" / "infer" / "base.yaml",
+        CONFIG_ROOT / "av" / "t2va" / "infer" / "base.yaml",
+        CONFIG_ROOT / "image" / "t2i" / "offline_embedding" / "base.yaml",
+        CONFIG_ROOT / "image" / "t2i" / "offline_training" / "base.yaml",
+        CONFIG_ROOT / "image" / "t2i" / "online" / "base.yaml",
+        CONFIG_ROOT / "image" / "t2i" / "infer" / "base.yaml",
+        CONFIG_ROOT / "image" / "i2i" / "offline_embedding" / "base.yaml",
+        CONFIG_ROOT / "image" / "i2i" / "offline_training" / "base.yaml",
+        CONFIG_ROOT / "image" / "i2i" / "online" / "base.yaml",
+        CONFIG_ROOT / "image" / "i2i" / "infer" / "base.yaml",
     ]
     for path in launch_yamls:
         doc = yaml.safe_load(path.read_text())
+        # Ensure all configured paths are relative (no hardcoded absolute paths).
+        for field_val in (
+            doc["model"].get("model_path"),
+            doc.get("data", {}).get("train_path"),
+            (doc.get("data", {}).get("mm_configs") or {}).get("data_dir"),
+            doc.get("train", {}).get("offline_cache_dir"),
+            (doc.get("train", {}).get("checkpoint") or {}).get("output_dir"),
+            doc.get("infer", {}).get("output_dir"),
+        ):
+            if isinstance(field_val, str):
+                assert not field_val.startswith("/"), f"Absolute path {field_val!r} found in {path}"
+
         model_cfg = doc["model"]["model_config"]
         modules_path = repo_root / model_cfg["modules"]
         assert modules_path.is_file(), f"Missing modules YAML {modules_path} referenced by {path}"
@@ -651,12 +663,16 @@ def test_all_launch_yamls_and_lora_targets():
             cfg_cls = config_classes[mod_name]
             cfg_kwargs = {k: v for k, v in (mod_spec.get("model_config") or {}).items() if k != "freeze"}
             cfg_cls(**cfg_kwargs)
-        graph_key = "train_graph" if "train_graph" in model_cfg else "infer_graph"
-        graph_path = repo_root / model_cfg[graph_key]
-        assert graph_path.is_file(), f"Missing graph YAML {graph_path} referenced by {path}"
+        if "train_graph" in model_cfg:
+            assert (repo_root / model_cfg["train_graph"]).is_file(), f"Missing train_graph in {path}"
+        if "infer_graph" in model_cfg:
+            ig = model_cfg["infer_graph"]
+            ig_paths = ig.values() if isinstance(ig, dict) else [ig]
+            for rel in ig_paths:
+                assert (repo_root / rel).is_file(), f"Missing infer_graph {rel} in {path}"
 
-    # Verify ref2va_cfg_offline.yaml LoRA regex matches MiniMaxH3DiTModule main blocks only (not refiner).
-    ref2va_cfg = yaml.safe_load((CONFIG_ROOT / "fl2va" / "train" / "ref2va_cfg_offline.yaml").read_text())
+    # Verify Ref2VA CFG+LoRA regex matches MiniMaxH3DiTModule main blocks only (not refiner).
+    ref2va_cfg = yaml.safe_load((CONFIG_ROOT / "av" / "ref2va" / "cfg_lora_offline" / "base.yaml").read_text())
     lora_pattern = re.compile(ref2va_cfg["model"]["lora_config"]["lora_modules"])
     dit = MiniMaxH3DiTModule(_tiny_dit_config(audio_enabled=True, num_pdd_heads=0))
     matched = [

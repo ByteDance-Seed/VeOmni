@@ -1,0 +1,31 @@
+# MiniMax-H3 FL2VA inference modules.
+minimax_h3_text_encoder:
+  model_path: minimax_h3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    task_mode: fl2va
+    use_keyframe_condition: true
+
+minimax_h3_video_vae:
+  model_path: minimax_h3_video_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    use_keyframe_condition: true
+
+minimax_h3_audio_vae:
+  model_path: minimax_h3_audio_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+
+minimax_h3_dit:
+  model_path: minimax_h3_dit
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    use_keyframe_condition: true

@@ -1,0 +1,55 @@
+# MiniMax-H3-Image I2I (image editing) inference (6-step PDD).
+#
+#   python tasks/omni/infer_omni.py configs/seed_omni/MiniMaxH3/image/i2i/infer/base.yaml \
+#     --infer.prompt "Replace the background with a misty mountain lake." \
+#     --infer.images input.png
+
+model:
+  model_path: pretrained_models/MiniMax-H3-Image
+  model_config:
+    modules: configs/seed_omni/MiniMaxH3/image/i2i/infer/modules.yaml
+    train_graph: configs/seed_omni/MiniMaxH3/image/graphs/train_online.yaml
+    infer_graph:
+      t2i: configs/seed_omni/MiniMaxH3/image/graphs/infer_t2i.yaml
+      i2i: configs/seed_omni/MiniMaxH3/image/graphs/infer_i2i.yaml
+    infer_type: i2i
+  ops_implementation:
+    attn_implementation: veomni_flash_attention_2
+    rms_norm_implementation: eager
+    rotary_pos_emb_implementation: eager
+    gated_mlp_implementation: eager
+    cross_entropy_loss_implementation: eager
+    load_balancing_loss_implementation: eager
+    moe_implementation: eager
+
+  accelerator:
+    init_device: meta
+    ulysses_size: 1
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+      mixed_precision:
+        enable: false
+        param_dtype: bfloat16
+        reduce_dtype: bfloat16
+
+data:
+  train_path: dataset/minimax_h3_image_i2i/metadata.jsonl
+  datasets_type: mapping
+  data_type: seedomni
+  source_name: minimax_h3_image
+
+train:
+  training_task: online_training
+  global_batch_size: 1
+  micro_batch_size: 1
+  max_steps: 1
+  seed: 0
+
+infer:
+  output_dir: outputs/minimax_h3_image_i2i_infer
+  generation_kwargs:
+    height: 1024
+    width: 1024
+    seed: 0
