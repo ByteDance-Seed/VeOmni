@@ -202,7 +202,7 @@ class AudioMetadata:
 
     sampling_rate: int | None = None
     num_samples: int = 0
-    num_channels: int = 1
+    num_channels: int | None = None
 
     @property
     def duration_seconds(self) -> float | None:
@@ -242,7 +242,7 @@ class AudioMetadata:
         return AudioMetadata(
             sampling_rate=int(sampling_rate),
             num_samples=int(num_samples),
-            num_channels=int(self.num_channels),
+            num_channels=self.num_channels,
         )
 
 
