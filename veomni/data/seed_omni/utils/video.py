@@ -227,7 +227,9 @@ def load_video(
     max_frames: int | None = None,
     video_max_pixels: int | None = None,
     use_audio_in_video: bool = False,
+    audio_mono: bool = True,
     frames_fps: float | None = None,
+    max_duration_seconds: float | None = None,
     **kwargs,
 ) -> tuple[VideoInputs, dict[str, Any]]:
     """Decode + sample + OOM-cap one clip into ``(payload, meta)``.
@@ -296,6 +298,8 @@ def load_video(
             )
         source_num_frames = max(1, source_meta.num_frames)
         if window_start is None:
+            if max_duration_seconds is not None:
+                source_num_frames = min(source_num_frames, max(1, math.ceil(max_duration_seconds * source_fps) + 1))
             indices = _sample_frame_indices(source_num_frames, source_fps, fps, max_frames)
             file_indices = indices
         else:
@@ -319,9 +323,14 @@ def load_video(
             # does not state a duration.
             video_duration = source_meta.duration_seconds or source_num_frames / source_fps
             max_audio_duration = video_duration + 1.0
-            audio, audio_rate = extract_audio_from_video(video, max_duration_seconds=max_audio_duration)
+            if audio_mono:
+                audio, audio_rate = extract_audio_from_video(video, max_duration_seconds=max_audio_duration)
+            else:
+                audio, audio_rate = extract_audio_from_video(
+                    video, max_duration_seconds=max_audio_duration, mono=False
+                )
             if audio is not None:
-                audio_metadata = AudioMetadata(sampling_rate=audio_rate, num_samples=len(audio))
+                audio_metadata = AudioMetadata(sampling_rate=audio_rate, num_samples=int(audio.shape[-1]))
                 _warn_if_audio_hit_the_cap(audio_metadata, max_audio_duration)
 
     frames = _resize_frames_to_max_pixels(frames, video_max_pixels)
@@ -344,7 +353,9 @@ def fetch_videos(
     max_frames: int | None = None,
     video_max_pixels: int | None = None,
     use_audio_in_video: bool = False,
+    audio_mono: bool = True,
     frames_fps: float | None = None,
+    max_duration_seconds: float | None = None,
     **kwargs,
 ) -> list[tuple[VideoInputs, dict[str, Any]]]:
     """Decode + OOM-cap a list of clips into ``(payload, meta)`` pairs.
@@ -376,7 +387,9 @@ def fetch_videos(
                 max_frames=max_frames,
                 video_max_pixels=video_max_pixels,
                 use_audio_in_video=use_audio_in_video,
+                audio_mono=audio_mono,
                 frames_fps=frames_fps,
+                max_duration_seconds=max_duration_seconds,
             )
             out.append(cache[key])
     return out

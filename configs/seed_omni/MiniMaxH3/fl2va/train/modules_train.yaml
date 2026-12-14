@@ -1,0 +1,62 @@
+# MiniMax-H3 FL2VA modules for online and offline_training recipes.
+minimax_h3_text_encoder:
+  model_path: minimax_h3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    num_retained_layers: 64
+    task_mode: fl2va
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    height: 192
+    width: 320
+    use_keyframe_condition: true
+    keyframe_indices: [0, -1]
+    freeze: true
+
+minimax_h3_video_vae:
+  model_path: minimax_h3_video_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    height: 192
+    width: 320
+    use_keyframe_condition: true
+    keyframe_indices: [0, -1]
+    freeze: true
+
+minimax_h3_audio_vae:
+  model_path: minimax_h3_audio_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    sample_rate: 32000
+    fps: 24.0
+    min_frames: 22
+    max_frames: 22
+    freeze: true
+
+minimax_h3_dit:
+  model_path: minimax_h3_dit
+  model_config:
+    audio_enabled: true
+    num_pdd_heads: 0
+    num_train_timesteps: 1000
+    sigma_shift_video: 12.0
+    sigma_shift_audio: 3.0
+    imgvid_cond_noise_aug: 0.999
+    audio_cond_noise_aug: 1.0
+    use_keyframe_condition: true
+    keyframe_indices: [0, -1]
+    training_cfg_scale: 1.0
+    training_cfg_schedule: constant
+    training_cfg_curvature_power: 2.0
+    seed: 42
+    freeze: false

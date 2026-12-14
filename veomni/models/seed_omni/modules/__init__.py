@@ -128,6 +128,7 @@ from . import (  # noqa: F401  E402
     deepseek_v41,
     fake_model,
     janus,
+    minimax_h3,
     qwen3,
     qwen3_moe,
     qwen3omni,

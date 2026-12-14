@@ -1,0 +1,21 @@
+# MiniMax-H3-Image I2I stage 1 modules (frozen text encoder + Image VAE only; encodes target + reference images).
+minimax_h3_text_encoder:
+  model_path: minimax_h3_text_encoder
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    num_retained_layers: 50
+    task_mode: i2i
+    max_sequence_length: 4096
+    freeze: true
+
+minimax_h3_image_vae:
+  model_path: minimax_h3_image_vae
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+  model_config:
+    height: 1024
+    width: 1024
+    freeze: true

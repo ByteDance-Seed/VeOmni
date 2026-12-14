@@ -114,6 +114,7 @@ seed_omni/mixins/module_rng_state.md
 
 seed_omni/models/cosmos3.md
 seed_omni/models/janus.md
+seed_omni/models/minimax_h3.md
 seed_omni/models/qwen3.md
 seed_omni/models/qwen3_moe.md
 seed_omni/models/qwen3omni.md
