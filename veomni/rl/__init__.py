@@ -37,6 +37,7 @@ from .golden import (
 )
 from .invariants import apply_rl_model_invariants
 from .mtp import collect_mtp_auxiliary_modules, get_mtp_auxiliary_module_fqns, isolate_mtp_modules
+from .prefetcher import RLMicroBatchPrefetch, RLMicroBatchPrefetcher, validate_cpu_microbatch_payload
 from .preprocessor import RLMicroBatchPreprocessor
 from .protocol import RLBatch, RLStepResult
 from .weight_export import export_hf_weight_shards, export_hf_weights, save_hf_weights_safetensors
@@ -47,6 +48,8 @@ __all__ = [
     "GoldenStepRecord",
     "PackedRLBatchMeta",
     "RLBatch",
+    "RLMicroBatchPrefetch",
+    "RLMicroBatchPrefetcher",
     "RLMicroBatchPreprocessor",
     "RLRuntimeConfig",
     "RLStepResult",
@@ -70,4 +73,5 @@ __all__ = [
     "save_hf_weights_safetensors",
     "snapshot_parameters",
     "strip_rl_padding",
+    "validate_cpu_microbatch_payload",
 ]

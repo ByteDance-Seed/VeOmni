@@ -23,7 +23,7 @@ veRL without owning the rollout loop or dataloader.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields
 from numbers import Integral
@@ -60,6 +60,7 @@ from ..rl.config import RLRuntimeConfig
 from ..rl.data import PackedRLBatchMeta, strip_rl_padding
 from ..rl.invariants import apply_rl_model_invariants
 from ..rl.mtp import isolate_mtp_modules
+from ..rl.prefetcher import RLMicroBatchPrefetcher
 from ..rl.preprocessor import RLMicroBatchPreprocessor
 from ..rl.protocol import RLStepResult
 from ..rl.weight_export import (
@@ -187,6 +188,8 @@ class VeOmniRLTrainer:
         parallelize: bool | None = None,
         build_optimizer: bool = True,
         policy_head_fn: Callable[..., Any] | None = None,
+        enable_prefetch: bool | None = None,
+        resolve_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.args: VeOmniArguments | None = args
         self.rl_config: RLRuntimeConfig = rl_config or RLRuntimeConfig()
@@ -195,6 +198,10 @@ class VeOmniRLTrainer:
         self._parallelize_override: bool | None = parallelize
         self._build_optimizer_on_init: bool = build_optimizer
         self._policy_head_fn: Callable[..., Any] | None = policy_head_fn
+        self._enable_prefetch: bool = (
+            self.rl_config.enable_microbatch_prefetch if enable_prefetch is None else bool(enable_prefetch)
+        )
+        self._resolve_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = resolve_fn
         self._initialized: bool = False
         self._rl_role_prepared: bool = False
         self._forward_only: bool = self.rl_config.role == "ref"
@@ -222,6 +229,7 @@ class VeOmniRLTrainer:
         self.isolated_mtp_fqns: list[str] = []
         self.applied_invariants: dict[str, Any] = {}
         self.checkpointer: Any = None
+        self._prefetcher: RLMicroBatchPrefetcher | None = None
 
         if auto_initialize:
             self.initialize()
@@ -519,6 +527,9 @@ class VeOmniRLTrainer:
                     ckpt_manager=self.args.train.checkpoint.manager,
                 )
 
+            if self._enable_prefetch:
+                self._prefetcher = self.build_prefetcher(resolve_fn=self._resolve_fn)
+
         self._initialized = True
         self._rl_role_prepared = True
         return self
@@ -562,6 +573,9 @@ class VeOmniRLTrainer:
 
     def release_process_resources(self) -> None:
         """Release role-level cached state when shutting down a dedicated worker process."""
+        if self._prefetcher is not None:
+            self._prefetcher.close()
+            self._prefetcher = None
         if self.router_replay is not None:
             self.router_replay.clear()
         if torch.cuda.is_available():
@@ -671,6 +685,41 @@ class VeOmniRLTrainer:
             sequence_parallel_size=sp_size,
             sequence_parallel_rank=sp_rank,
         )
+
+    def build_prefetcher(
+        self,
+        *,
+        preprocessor: RLMicroBatchPreprocessor | None = None,
+        resolve_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> RLMicroBatchPrefetcher:
+        """Return a depth-1 async CPU prefetcher bound to this trainer's preprocessor."""
+        eff_resolve = self._resolve_fn if resolve_fn is None else resolve_fn
+        return RLMicroBatchPrefetcher(
+            preprocessor if preprocessor is not None else self.build_preprocessor(),
+            resolve_fn=eff_resolve,
+        )
+
+    @contextmanager
+    def prefetch_microbatches(
+        self,
+        microbatches: Iterable[Any],
+        *,
+        options: Mapping[str, Any] | None = None,
+        contexts: Sequence[Any] | None = None,
+        resolve_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        stage_fn: Callable[[int, Any], tuple[dict[str, Any], dict[str, Any], Any]] | None = None,
+    ) -> Iterator[tuple[Iterator[tuple[dict[str, Any], dict[str, Any], Any]], Callable[..., None]]]:
+        """Overlap CPU packing/SP slicing for microbatch ``i + 1`` with GPU compute for ``i``."""
+        if self._prefetcher is None:
+            self._prefetcher = self.build_prefetcher()
+        with self._prefetcher.start(
+            microbatches,
+            options=options,
+            contexts=contexts,
+            resolve_fn=resolve_fn,
+            stage_fn=stage_fn,
+        ) as stream_and_release:
+            yield stream_and_release
 
     def _prepare_micro_batch(
         self,
@@ -1027,7 +1076,7 @@ class VeOmniRLTrainer:
                 result["router_mismatch"] = self.router_replay.take_expert_mismatch()
         return result
 
-    def forward_backward_batch(
+    def _run_forward_backward_batch(
         self,
         microbatches: Iterable[tuple[dict[str, Any], dict[str, Any], Any]],
         process_output: Callable[[dict[str, Any], Any], Any],
@@ -1036,17 +1085,6 @@ class VeOmniRLTrainer:
         release: Callable[[Any], None] | None = None,
         reshard_root_module: bool = False,
     ) -> list[Any]:
-        """Execute ready ``(batch, options, context)`` triples in input order.
-
-        - Consumes a lazy iterator so external prefetchers overlap CPU/GPU work.
-        - Calls ``process_output(output, context)`` per microbatch; in training,
-          the returned scalar loss is already weighted for the minibatch and is
-          backpropagated directly without dividing by ``len(microbatches)``.
-        - Releases every acquired item in ``finally`` even when processing fails.
-        """
-        if not self._rl_role_prepared:
-            raise RuntimeError("forward_backward_batch requires a prepared role")
-
         results: list[Any] = []
         mismatch_values: list[float] = []
         release_takes_item = _release_accepts_item(release)
@@ -1088,9 +1126,65 @@ class VeOmniRLTrainer:
         )
         return results
 
+    def forward_backward_batch(
+        self,
+        microbatches: Iterable[Any],
+        process_output: Callable[[dict[str, Any], Any], Any],
+        *,
+        forward_only: bool = False,
+        release: Callable[[Any], None] | None = None,
+        reshard_root_module: bool = False,
+    ) -> list[Any]:
+        """Execute microbatches in input order.
+
+        - When initialized with ``enable_microbatch_prefetch=True`` (or ``enable_prefetch=True``),
+          accepts raw micro-batch dicts or ``(batch, options, context)`` triples and overlaps
+          CPU preparation via :meth:`prefetch_microbatches` with automatic slot release.
+        - Otherwise consumes a caller-provided lazy iterator of ``(batch, options, context)``
+          triples directly (e.g. from an external orchestrator prefetcher).
+        - Calls ``process_output(output, context)`` per microbatch; in training,
+          the returned scalar loss is already weighted for the minibatch and is
+          backpropagated directly without dividing by ``len(microbatches)``.
+        - Releases every acquired item in ``finally`` even when processing fails.
+        """
+        if not self._rl_role_prepared:
+            raise RuntimeError("forward_backward_batch requires a prepared role")
+
+        if self._enable_prefetch:
+            with self.prefetch_microbatches(microbatches) as (prefetched_iter, prefetch_release):
+                if release is None:
+                    chained_release: Callable[..., None] = prefetch_release
+                else:
+                    caller_takes_item = _release_accepts_item(release)
+
+                    def chained_release(item: Any = None) -> None:
+                        try:
+                            if caller_takes_item:
+                                release(item)
+                            else:
+                                release()
+                        finally:
+                            prefetch_release(item)
+
+                return self._run_forward_backward_batch(
+                    prefetched_iter,
+                    process_output,
+                    forward_only=forward_only,
+                    release=chained_release,
+                    reshard_root_module=reshard_root_module,
+                )
+
+        return self._run_forward_backward_batch(
+            microbatches,
+            process_output,
+            forward_only=forward_only,
+            release=release,
+            reshard_root_module=reshard_root_module,
+        )
+
     def forward_minibatch(
         self,
-        microbatches: Iterable[tuple[dict[str, Any], dict[str, Any], Any]],
+        microbatches: Iterable[Any],
         process_output: Callable[[dict[str, Any], Any], Any],
         *,
         release: Callable[[Any], None] | None = None,
@@ -1107,7 +1201,7 @@ class VeOmniRLTrainer:
 
     def train_minibatch(
         self,
-        microbatches: Iterable[tuple[dict[str, Any], dict[str, Any], Any]],
+        microbatches: Iterable[Any],
         loss_fn: Callable[[dict[str, Any], Any], torch.Tensor],
         *,
         release: Callable[[Any], None] | None = None,

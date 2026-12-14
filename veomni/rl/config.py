@@ -101,6 +101,14 @@ class RLRuntimeConfig:
         default=0,
         metadata={"help": "Bucket multiple for pad_to_length (0 = align to lcm(sp_size, fp8) only)."},
     )
+    enable_microbatch_prefetch: bool = field(
+        default=False,
+        metadata={
+            "help": "Use VeOmniRLTrainer's built-in depth-1 async CPU prefetcher in "
+            "forward_minibatch/train_minibatch (leave False when an external orchestrator "
+            "already supplies a prefetched iterator)."
+        },
+    )
     param_offload: bool = field(
         default=False,
         metadata={"help": "Manually offload model parameters to CPU outside active train/eval scopes."},

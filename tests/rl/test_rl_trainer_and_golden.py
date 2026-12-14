@@ -37,6 +37,7 @@ from veomni.plugins import (
     unregister_ops_hook,
 )
 from veomni.rl import (
+    RLMicroBatchPrefetcher,
     RLRuntimeConfig,
     compare_golden_parity,
     compute_alignment_factor,
@@ -570,3 +571,132 @@ def test_precompute_data_zero_arg_release_entropy_grad_and_scheduler_ckpt(tmp_pa
     assert loaded["external_state"]["gather_seed_offset"] == 99
     assert abs(trainer.get_learning_rates()[0] - 0.05) < 1e-8
     assert torch.equal(torch.rand(4), expected_rand)
+
+
+def test_builtin_prefetcher_and_trainer_closure():
+    import copy
+    import threading
+
+    torch.manual_seed(31)
+    model_a = _ToyCausalLMWithMTP(vocab_size=32, hidden_size=16)
+    model_b = copy.deepcopy(model_a)
+
+    main_tid = threading.get_ident()
+    resolver_tids: list[int] = []
+    resolved_tokens: list[str] = []
+
+    def _resolve(batch: dict) -> dict:
+        resolver_tids.append(threading.get_ident())
+        token = batch.pop("ref_token", None)
+        if token is not None:
+            resolved_tokens.append(token)
+        return batch
+
+    trainer_prefetch = VeOmniRLTrainer(
+        rl_config=RLRuntimeConfig(
+            role="actor",
+            use_fused_policy_head=False,
+            enable_microbatch_prefetch=True,
+        ),
+        model=model_a,
+        device="cpu",
+        parallelize=False,
+        resolve_fn=_resolve,
+    )
+    trainer_manual = VeOmniRLTrainer(
+        rl_config=RLRuntimeConfig(role="actor", use_fused_policy_head=False),
+        model=model_b,
+        device="cpu",
+        parallelize=False,
+    )
+    assert trainer_prefetch._prefetcher is not None
+    assert trainer_manual._prefetcher is None
+    trainer_prefetch.optimizer = torch.optim.SGD(model_a.parameters(), lr=0.05)
+    trainer_manual.optimizer = torch.optim.SGD(model_b.parameters(), lr=0.05)
+
+    # Second sample has trailing padding (attention_mask=0) to verify attention_mask
+    # is retained for pack_and_pad_rl_inputs while algorithm keys stay in context.
+    raw_batches = [
+        {
+            "input_ids": torch.randint(1, 30, (1, 10)),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long),
+            "advantages": torch.linspace(-1.0, 1.0, 8),
+            "response_mask": torch.tensor([0, 0, 1, 1, 1, 1, 1, 1], dtype=torch.float32),
+            "ref_token": "ext_0",
+        },
+        {
+            "input_ids": torch.randint(1, 30, (1, 10)),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.long),
+            "advantages": torch.linspace(0.5, -0.5, 6),
+            "response_mask": torch.tensor([0, 0, 1, 1, 1, 1], dtype=torch.float32),
+            "ref_token": "ext_1",
+        },
+    ]
+
+    def _loss_fn(out, ctx):
+        lp = out["log_probs"].reshape(-1)
+        adv = ctx["advantages"].to(lp.device)
+        mask = ctx["response_mask"].to(lp.device)
+        return -(lp * adv * mask).sum() / (mask.sum() * 2.0)
+
+    # 1. Forward-only parity with init-configured built-in prefetch vs manual triples.
+    pre = trainer_manual.build_preprocessor()
+    manual_fwd = trainer_manual.forward_minibatch(
+        (pre.precompute_data({k: v for k, v in rb.items() if k != "ref_token"}, context=rb) for rb in raw_batches),
+        lambda out, _ctx: out["log_probs"].detach().clone(),
+    )
+    prefetched_fwd = trainer_prefetch.forward_minibatch(
+        raw_batches,
+        lambda out, _ctx: out["log_probs"].detach().clone(),
+    )
+    assert len(prefetched_fwd) == len(manual_fwd) == 2
+    assert prefetched_fwd[0].numel() == 8 and prefetched_fwd[1].numel() == 6
+    for a, b in zip(prefetched_fwd, manual_fwd):
+        assert torch.allclose(a, b, atol=1e-6)
+    assert resolved_tokens == ["ext_0", "ext_1"]
+    assert all(tid != main_tid for tid in resolver_tids)
+    # Source dicts must remain untouched.
+    assert raw_batches[0]["ref_token"] == "ext_0" and raw_batches[1]["ref_token"] == "ext_1"
+
+    # 2. Full train_minibatch closure matches manual parity without per-step flags.
+    manual_res = trainer_manual.train_minibatch(
+        (pre.precompute_data({k: v for k, v in rb.items() if k != "ref_token"}, context=rb) for rb in raw_batches),
+        _loss_fn,
+    )
+    caller_released: list[int] = []
+    prefetch_res = trainer_prefetch.train_minibatch(
+        raw_batches,
+        _loss_fn,
+        release=lambda: caller_released.append(1),
+    )
+    assert len(caller_released) == 2
+    assert trainer_prefetch._prefetcher.released_count == 4
+    assert abs(float(prefetch_res.grad_norm) - float(manual_res.grad_norm)) < 1e-6
+    for (_, pa), (_, pb) in zip(model_a.named_parameters(), model_b.named_parameters()):
+        assert torch.allclose(pa, pb, atol=1e-6)
+
+    # 3. Standalone RLMicroBatchPrefetcher rejects autograd tensors and cleans up on error.
+    standalone = trainer_prefetch.build_prefetcher()
+    assert isinstance(standalone, RLMicroBatchPrefetcher)
+    bad_batch = {"input_ids": torch.randint(1, 10, (1, 4)), "aux": torch.ones(4, requires_grad=True)}
+    try:
+        with standalone.start([bad_batch]) as (it, _rel):
+            next(it)
+        raise AssertionError("Expected ValueError for requires_grad tensor")
+    except ValueError as exc:
+        assert "without gradients" in str(exc)
+
+    def _boom(_out, ctx):
+        if ctx["ref_token"] == "ext_1":
+            raise RuntimeError("prefetch boom")
+        return -_out["log_probs"].mean()
+
+    try:
+        trainer_prefetch.train_minibatch(raw_batches, _boom)
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        assert "prefetch boom" in str(exc)
+    assert all(p.grad is None for p in trainer_prefetch.model.parameters())
+
+    trainer_prefetch.release_process_resources()
+    assert trainer_prefetch._prefetcher is None
