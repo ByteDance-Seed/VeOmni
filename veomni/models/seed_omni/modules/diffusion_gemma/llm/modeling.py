@@ -859,11 +859,10 @@ def _create_encoder_masks_for_generate(
         "cache": past_key_values,
         "position_ids": position_ids,
     }
-    if getattr(text_cfg, "use_bidirectional_attention", None) == "vision":
-        block_sequence_ids = torch.full([*inputs_embeds.size()[:-1]], -1, device=inputs_embeds.device)
-        if mm_token_type_ids is not None:
-            block_sequence_ids = _get_block_sequence_ids_for_mask(mm_token_type_ids, device=inputs_embeds.device)
-        mask_kwargs["block_sequence_ids"] = block_sequence_ids
+    if getattr(text_cfg, "use_bidirectional_attention", None) == "vision" and mm_token_type_ids is not None:
+        mask_kwargs["block_sequence_ids"] = _get_block_sequence_ids_for_mask(
+            mm_token_type_ids, device=inputs_embeds.device
+        )
     with uncompiled_block_masks(text_cfg._attn_implementation in _FLEX_ATTENTION_IMPLS):
         return create_masks_for_generate(**mask_kwargs)
 
