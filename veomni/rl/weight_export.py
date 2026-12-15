@@ -51,15 +51,32 @@ def _to_full_tensor(
     ep_group: dist.ProcessGroup | None = None,
     ep_size: int = 1,
     spec_info: object | None = None,
-) -> torch.Tensor:
+    target_dtype: torch.dtype | None = None,
+    target_device: torch.device | str | None = None,
+    keep_on_rank: bool = True,
+) -> torch.Tensor | None:
     """Materialize a DTensor (or plain Tensor) onto a dense full tensor.
 
     Handles standard FSDP2 1D DTensors, 2D (EP x EP-FSDP) DTensors, non-persistent
     ExtraParallel parameters sharded across ``spec_info.para_mesh`` outside FSDP2,
     and CPU-offloaded DTensors whose device mesh uses an NCCL GPU backend.
+
+    When ``keep_on_rank=False``, all distributed collectives still execute in
+    lockstep across ranks to avoid NCCL deadlocks, while skipping host copies
+    and concatenation on non-owning ranks.
     """
     del ep_group, ep_size
     was_2d_dtensor = isinstance(param, DTensor) and param.device_mesh.ndim >= 2
+    needs_ep_gather = (
+        not was_2d_dtensor
+        and spec_info is not None
+        and getattr(spec_info, "persistent_fsdp_shard_dim", None) is None
+        and isinstance(getattr(spec_info, "placement", None), Shard)
+        and getattr(spec_info, "para_mesh", None) is not None
+        and spec_info.para_mesh.size() > 1
+    )
+    want_cpu = target_device is not None and str(target_device) == "cpu"
+
     if isinstance(param, DTensor):
         local = getattr(param, "_local_tensor", None)
         if local is not None and local.device.type == "cpu" and torch.cuda.is_available():
@@ -71,39 +88,46 @@ def _to_full_tensor(
                 shape=param.shape,
                 stride=param.stride(),
             )
-            full = gpu_dtensor.full_tensor().cpu()
+            full = gpu_dtensor.full_tensor()
             del gpu_dtensor, gpu_local
         else:
             full = param.full_tensor()
     else:
         full = param
 
-    if (
-        not was_2d_dtensor
-        and spec_info is not None
-        and getattr(spec_info, "persistent_fsdp_shard_dim", None) is None
-        and isinstance(getattr(spec_info, "placement", None), Shard)
-    ):
-        para_mesh = getattr(spec_info, "para_mesh", None)
-        if para_mesh is not None and para_mesh.size() > 1:
-            para_group = para_mesh.get_group()
-            para_size = para_mesh.size()
-            shard_dim = spec_info.placement.dim
-            was_cpu = full.device.type == "cpu"
-            if was_cpu and torch.cuda.is_available():
-                local_t = full.to(device=torch.cuda.current_device(), non_blocking=False).contiguous()
-                gathered = [torch.empty_like(local_t) for _ in range(para_size)]
-                dist.all_gather(gathered, local_t, group=para_group)
-                del local_t
-                full = torch.cat([g.cpu() for g in gathered], dim=shard_dim)
-                del gathered
-            else:
-                local_t = full.contiguous()
-                gathered = [torch.empty_like(local_t) for _ in range(para_size)]
-                dist.all_gather(gathered, local_t, group=para_group)
-                del local_t
-                full = torch.cat(gathered, dim=shard_dim)
-                del gathered
+    if not needs_ep_gather and not keep_on_rank:
+        del full
+        return None
+
+    # Cast on GPU before EP all_gather / CPU offload to halve comm and host RAM traffic.
+    if target_dtype is not None and full.is_floating_point() and full.dtype != target_dtype:
+        full = full.to(dtype=target_dtype)
+
+    if needs_ep_gather:
+        para_mesh = spec_info.para_mesh
+        para_group = para_mesh.get_group()
+        para_size = para_mesh.size()
+        shard_dim = spec_info.placement.dim
+        if full.device.type == "cpu" and torch.cuda.is_available():
+            local_t = full.to(device=torch.cuda.current_device(), non_blocking=False).contiguous()
+        else:
+            local_t = full.contiguous()
+        del full
+        gathered = [torch.empty_like(local_t) for _ in range(para_size)]
+        dist.all_gather(gathered, local_t, group=para_group)
+        del local_t
+        if not keep_on_rank:
+            del gathered
+            return None
+        if want_cpu and gathered[0].device.type != "cpu":
+            full = torch.cat([g.cpu() for g in gathered], dim=shard_dim)
+        else:
+            full = torch.cat(gathered, dim=shard_dim)
+        del gathered
+        return full
+
+    if want_cpu and full.device.type != "cpu":
+        full = full.cpu()
     return full
 
 
@@ -145,6 +169,9 @@ def export_hf_weights(
     include_buffers: bool = False,
     split_fused_gate_up: bool = False,
     skip_predicate: Callable[[str, nn.Parameter], bool] | None = None,
+    shard_rank: int | None = None,
+    shard_world_size: int | None = None,
+    keep_only_rank: int | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Stream full HuggingFace-named ``(name, tensor)`` pairs from a VeOmni model.
 
@@ -170,14 +197,33 @@ def export_hf_weights(
     fqn2spec_info = (
         getattr(model, "_fqn2spec_info", None) or getattr(_unwrap_model(model), "_fqn2spec_info", None) or {}
     )
+    my_rank = dist.get_rank() if dist.is_initialized() else 0
 
     with torch.no_grad():
+        param_idx = 0
         for name, param in model.named_parameters():
             clean_name = name.replace("_fsdp_wrapped_module.", "").replace("_orig_mod.", "")
             if skip_predicate is not None and skip_predicate(clean_name, param):
                 continue
+            is_owner = True
+            if keep_only_rank is not None:
+                is_owner = my_rank == keep_only_rank
+            elif shard_rank is not None and shard_world_size is not None:
+                is_owner = (param_idx % shard_world_size) == shard_rank
+            param_idx += 1
+
             spec_info = fqn2spec_info.get(clean_name) or fqn2spec_info.get(name)
-            full = _to_full_tensor(param.detach(), ep_group=ep_group, ep_size=ep_size, spec_info=spec_info)
+            full = _to_full_tensor(
+                param.detach(),
+                ep_group=ep_group,
+                ep_size=ep_size,
+                spec_info=spec_info,
+                target_dtype=dtype,
+                target_device=device,
+                keep_on_rank=is_owner,
+            )
+            if full is None:
+                continue
             converted = conv(clean_name, full)
             for out_name, out_tensor in converted:
                 if split_fused_gate_up and out_name.endswith("gate_up_proj.weight") and out_tensor.ndim >= 2:
@@ -199,8 +245,22 @@ def export_hf_weights(
             for name, buf in model.named_buffers():
                 if buf is None:
                     continue
+                is_owner = True
+                if keep_only_rank is not None:
+                    is_owner = my_rank == keep_only_rank
+                elif shard_rank is not None and shard_world_size is not None:
+                    is_owner = (param_idx % shard_world_size) == shard_rank
+                param_idx += 1
                 clean_name = name.replace("_fsdp_wrapped_module.", "").replace("_orig_mod.", "")
-                full = _to_full_tensor(buf.detach(), ep_group=ep_group, ep_size=ep_size)
+                full = _to_full_tensor(
+                    buf.detach(),
+                    ep_group=ep_group,
+                    ep_size=ep_size,
+                    target_device=device,
+                    keep_on_rank=is_owner,
+                )
+                if full is None:
+                    continue
                 for out_name, out_tensor in conv(clean_name, full):
                     yield out_name, _maybe_cast_and_move(out_tensor, dtype=None, device=device)
                 del full
@@ -221,28 +281,24 @@ def export_hf_weight_shards(
 
     All ranks participate in collective ``full_tensor()`` materialization in
     identical parameter order (avoiding NCCL deadlocks), while only the owning
-    rank ``idx % shard_world_size == shard_rank`` yields the converted tensor
-    to disk or distributed storage.
+    rank ``param_idx % shard_world_size == shard_rank`` copies to CPU and yields
+    the converted tensor to disk or distributed storage.
     """
     if shard_world_size is None:
         shard_world_size = dist.get_world_size() if dist.is_initialized() else 1
     if shard_rank is None:
         shard_rank = dist.get_rank() if dist.is_initialized() else 0
 
-    for idx, (name, tensor) in enumerate(
-        export_hf_weights(
-            model,
-            dtype=dtype,
-            device=device,
-            converter=converter,
-            split_fused_gate_up=split_fused_gate_up,
-            skip_predicate=skip_predicate,
-        )
-    ):
-        if idx % shard_world_size == shard_rank:
-            yield name, tensor
-        else:
-            del tensor
+    yield from export_hf_weights(
+        model,
+        dtype=dtype,
+        device=device,
+        converter=converter,
+        split_fused_gate_up=split_fused_gate_up,
+        skip_predicate=skip_predicate,
+        shard_rank=shard_rank,
+        shard_world_size=shard_world_size,
+    )
 
 
 def _drop_page_cache(path: str) -> None:
@@ -294,6 +350,7 @@ def save_hf_weights_safetensors(
             converter=converter,
             split_fused_gate_up=split_fused_gate_up,
             skip_predicate=skip_predicate,
+            keep_only_rank=0,
         ):
             if rank == 0:
                 tensors[name] = tensor.contiguous()
