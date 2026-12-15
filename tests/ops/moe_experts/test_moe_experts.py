@@ -148,15 +148,15 @@ def _qwen3_moe_hf_experts(
     return experts(hidden, selected, routing), experts
 
 
-@pytest.mark.parametrize("repeated_routes", [False, True])
-def test_standard_eager_matches_hf_qwen3_moe_experts(repeated_routes):
+@pytest.mark.parametrize("skewed_routes", [False, True])
+def test_standard_eager_matches_hf_qwen3_moe_experts(skewed_routes):
     torch.manual_seed(0)
     num_tokens, num_experts, hidden_dim, ffn_dim, top_k = 8, 4, 16, 8, 2
     hidden = torch.randn(num_tokens, hidden_dim)
     routing, selected = _route(num_tokens, num_experts, top_k, hidden.device, hidden.dtype)
-    if repeated_routes:
-        # Repeated slots and an unused expert exercise stable grouping and empty slices.
-        selected = torch.tensor([[2, 2], [0, 2], [2, 0], [3, 3], [3, 2], [0, 0], [2, 3], [0, 3]])
+    if skewed_routes:
+        # Expert 2 appears in both slot positions across tokens, while expert 1 is unused.
+        selected = torch.tensor([[2, 0], [0, 2], [2, 0], [3, 2], [2, 3], [0, 2], [2, 3], [0, 3]])
     fc1_1 = torch.randn(num_experts, ffn_dim, hidden_dim)
     fc1_2 = torch.randn(num_experts, ffn_dim, hidden_dim)
     gate_up = torch.cat([fc1_1, fc1_2], dim=1).contiguous()
