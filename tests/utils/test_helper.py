@@ -16,7 +16,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments import DataArguments, ModelArguments, TrainingArguments, VeOmniArguments, parse_args
 from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.lora import VeOmniLoraConfig
-from veomni.utils import helper, omni_helper
+from veomni.utils import device, helper, omni_helper
 from veomni.utils.device import (
     get_device_rng_state,
     get_device_total_memory_bytes,
@@ -171,16 +171,27 @@ def run_environ_meter(args):
         train_meter.add(micro_batch)
 
     delta_time = 0.1
-    train_metrics = train_meter.step(delta_time, global_step=1)
+    train_metrics = train_meter.step(delta_time, global_step=1, step_compute_s=float(rank + 1))
+    assert train_metrics["tokens/max_over_mean"] == pytest.approx(1)
+    assert train_metrics["tokens/seqlen_sq_max_over_mean"] == pytest.approx(1)
+    assert train_metrics["timing/straggler_imbalance_ratio"] == pytest.approx(2 * world_size / (world_size + 1))
+    if "memory/peak_device_used(GB)" in train_metrics:
+        assert train_metrics["memory/headroom(GB)"] + train_metrics["memory/peak_device_used(GB)"] == pytest.approx(
+            train_metrics["memory/vram_total(GB)"]
+        )
     print(train_metrics)
+    dist.destroy_process_group()
 
 
 def test_environ_meter():
+    nproc = min(8, _usable_devices())
+    if nproc < 2:
+        pytest.skip("requires at least two usable accelerators for cross-rank telemetry")
     port = 12345 + random.randint(0, 100)
 
     command = [
         "torchrun",
-        "--nproc_per_node=8",
+        f"--nproc_per_node={nproc}",
         f"--master_port={port}",
         "tests/utils/test_helper.py",
         "--model.config_path=test",
@@ -426,8 +437,13 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
         device_module.set_device(previous_device)
 
 
-def test_device_memory_helpers_handle_cpu_and_mocks():
+def test_device_memory_helpers_handle_cpu_and_mocks(monkeypatch):
+    monkeypatch.setattr(device, "get_device_type", lambda: "cpu")
+    assert device.get_device_mem_info() is None
     bare_device = SimpleNamespace()
+    assert device.get_device_mem_info(bare_device) is None
+    assert device.get_device_mem_info(SimpleNamespace(mem_get_info=lambda: (1, 0))) is None
+    assert device.get_device_mem_info(SimpleNamespace(mem_get_info=lambda: (0, 80))) == (0, 80)
     reset_peak_memory_stats(bare_device)
     assert get_device_total_memory_bytes(bare_device) == 0
 
@@ -442,11 +458,108 @@ def test_device_memory_helpers_handle_cpu_and_mocks():
     assert events == ["reset"]
 
     broken_device = SimpleNamespace(
+        mem_get_info=lambda: (_ for _ in ()).throw(RuntimeError("driver unavailable")),
         get_device_properties=lambda idx: (_ for _ in ()).throw(RuntimeError("driver unavailable")),
         reset_peak_memory_stats=lambda: (_ for _ in ()).throw(RuntimeError("not initialized")),
     )
     assert get_device_total_memory_bytes(broken_device) == 0
+    assert device.get_device_mem_info(broken_device) is None
     reset_peak_memory_stats(broken_device)
+
+
+@pytest.mark.parametrize("backend", ["CUDA", "NPU", "MLU", "XPU", "CPU"])
+def test_allocator_config_precedence(monkeypatch, backend):
+    monkeypatch.setattr(device, "get_device_type", lambda: backend.lower())
+    monkeypatch.setattr(device, "is_caching_allocator_active", lambda: False)
+    for name in (
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_NPU_ALLOC_CONF",
+        "PYTORCH_ALLOC_CONF",
+        f"PYTORCH_{backend}_ALLOC_CONF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert device.get_allocator_config_info() == {
+        "env_var": None,
+        "raw": None,
+        "expandable_segments": False,
+        "caching_active": backend != "CUDA",
+    }
+    specific = f"PYTORCH_{backend}_ALLOC_CONF" if backend != "CPU" else "PYTORCH_CUDA_ALLOC_CONF"
+    monkeypatch.setenv(specific, "max_split_size_mb:32, expandable_segments: True")
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
+    config = device.get_allocator_config_info()
+    assert config["env_var"] == ("PYTORCH_ALLOC_CONF" if backend == "CPU" else specific)
+    assert config["raw"] == os.environ[config["env_var"]]
+    assert config["expandable_segments"] is (backend != "CPU")
+    monkeypatch.setenv(specific, " ")
+    assert device.get_allocator_config_info()["env_var"] == "PYTORCH_ALLOC_CONF"
+
+
+def test_device_peak_is_paired_before_max_and_shares_compile_reduction(monkeypatch):
+    gib = 1024**3
+    events = []
+    dev = SimpleNamespace(
+        max_memory_allocated=lambda: 18 * gib,
+        max_memory_reserved=lambda: 24 * gib,
+        memory_reserved=lambda: events.append("reserved") or 16 * gib,
+        mem_get_info=lambda: events.append("driver") or (62 * gib, 80 * gib),
+        memory_stats=lambda: {"inactive_split_bytes.all.peak": gib // 2},
+        reset_peak_memory_stats=lambda: events.append("reset"),
+    )
+    monkeypatch.setattr(helper, "get_torch_device", lambda: dev)
+
+    def reduce(values, op):
+        assert op == "max"
+        events.append("max")
+        assert values[9:14] == (18, 26, 2, 0.25, 0.5)
+        # A peer has more outside-allocator memory but a smaller paired peak.
+        peer = [*values[:9], 20, 23, 8, 0.1, 0, 3, 2, 1, 2, 3, 4, 5.5, 10, 1]
+        return [max(a, b) for a, b in zip(values, peer, strict=True)]
+
+    monkeypatch.setattr(helper, "all_reduce", reduce)
+    metrics = helper.compute_device_memory_metrics(extra_max_scalars=[4, 8])
+    assert events == ["reserved", "driver", "reset", "max"]
+    assert metrics["memory/device_used(GB)"] == 20
+    assert metrics["memory/peak_device_used(GB)"] == 26
+    assert metrics["memory/non_pytorch(GB)"] == 8
+    assert metrics["memory/headroom(GB)"] == 54
+    assert metrics["memory/allocator_headroom(GB)"] == 56
+    assert metrics["memory/frag_ratio"] == 0.25
+    assert metrics["memory/inactive_split_peak(GB)"] == 0.5
+    assert metrics["memory/step_device_allocs"] == 3
+    assert metrics["memory/step_device_frees"] == 2
+    assert metrics["memory/step_ooms"] == 1
+    assert metrics["compile/triton_compiles_delta"] == 2
+    assert metrics["compile/triton_cache_hits_delta"] == 3
+    assert metrics["compile/triton_loads_delta"] == 4
+    assert metrics["compile/triton_load_ms"] == 5.5
+    assert metrics["_extra_max_reduced"] == [10, 8]
+
+
+@pytest.mark.parametrize("driver_counters", [True, False])
+def test_allocator_churn_is_local_step_delta(monkeypatch, driver_counters):
+    stats = {"segment.all.allocated": 50, "segment.all.freed": 41, "num_ooms": 4}
+    if driver_counters:
+        stats.update(num_device_alloc=100, num_device_free=90)
+    monkeypatch.setattr(helper, "get_torch_device", lambda: SimpleNamespace(memory_stats=lambda: stats))
+    monkeypatch.setattr(helper, "all_reduce", lambda values, **kwargs: values)
+
+    def deltas():
+        metrics = helper.compute_device_memory_metrics()
+        assert "memory/device_used(GB)" not in metrics
+        assert metrics["memory/frag_ratio"] == 0
+        return tuple(metrics[f"memory/step_{key}"] for key in ("device_allocs", "device_frees", "ooms"))
+
+    assert deltas() == (0, 0, 0)
+    stats.update({"segment.all.allocated": 52, "segment.all.freed": 42, "num_ooms": 5})
+    if driver_counters:
+        stats.update(num_device_alloc=107, num_device_free=93)
+    assert deltas() == ((7, 3, 1) if driver_counters else (2, 1, 1))
+    stats.clear()
+    assert deltas() == (0, 0, 0)
+    stats.update(num_device_alloc=99, num_device_free=5, num_ooms=2)
+    helper._reset_memory_meter_state()
+    assert deltas() == (0, 0, 0)
 
 
 def test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing(monkeypatch):
@@ -526,6 +639,8 @@ def test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing(mo
     assert m1["memory/active_allocated(GB)"] == pytest.approx(12.0)
     assert m1["memory/vram_total(GB)"] == pytest.approx(80.0)
     assert m1["memory/headroom(GB)"] == pytest.approx(56.0)
+    assert m1["memory/allocator_headroom(GB)"] == pytest.approx(56.0)
+    assert "memory/peak_device_used(GB)" not in m1
     assert m1["memory/step_alloc_retries"] == 2
     assert m1["max_num_alloc_retries"] == 2
     assert m1["memory/proc_rss(GB)"] == pytest.approx(1.5)
@@ -640,6 +755,85 @@ def test_omni_meter_padding_dummy_items_and_timing_fallback(monkeypatch):
     assert not any(k.startswith("training/") for k in metrics)
     assert meter._padding_micro_batches == 0
     assert meter._dummy_items == 0
+
+
+@pytest.mark.parametrize("omni", [False, True])
+def test_skew_uses_only_existing_reductions(monkeypatch, omni):
+    calls = []
+    dp = object()
+    state = SimpleNamespace(dp_group=dp, sp_enabled=False)
+    monkeypatch.setattr(helper.dist, "get_world_size", lambda group=None: 2 if group is dp else 4)
+    monkeypatch.setattr(helper, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(helper, "get_torch_device", SimpleNamespace)
+    monkeypatch.setattr(omni_helper, "get_device_flops", lambda: 100.0)
+
+    def reduce(values, op, group=None):
+        calls.append(op)
+        if op == "max":
+            assert group is None
+            assert values[9:12] == (1, -1, 0.2)
+            assert values[24:] == ((10, 8, 6, 34, 36) if omni else (8, 34, 6, 12, 2, 10))
+            peer_max = [30, 4, 0, 16, 0] if omni else [4, 16, 0, 4, 6, 30]
+            peer = [*values[:9], 3, -3, 0, *values[12:24], *peer_max]
+            return [max(a, b) for a, b in zip(values, peer, strict=True)]
+        assert group is dp
+        if isinstance(values, torch.Tensor):
+            return values
+        peer = [30, 1, 1, 4, 0, 0, 0, 0, 0, 3, 16, 0] if omni else [30, 4, 1, 0, 4, 6, 16, 3]
+        return [a + b for a, b in zip(values, peer, strict=True)]
+
+    monkeypatch.setattr(helper, "all_reduce", reduce)
+    monkeypatch.setattr(omni_helper, "all_reduce", reduce)
+    kwargs = dict(global_batch_size=2, empty_cache_steps=0, parallel_state=state)
+    timing = dict(step_compute_s=1, data_wait_s=0.2)
+    if omni:
+        meter = omni_helper.OmniEnvironMeter(**kwargs)
+        modules = {"vision": (4.0, [6]), "backbone": (6.0, [3, 5])}
+        metrics = meter.step(1, 1, modules, **timing)
+        assert calls == ["sum", "max"]
+        assert metrics["omni/flops_max_over_mean"] == 1.5
+        assert metrics["trace/vision/tokens_max_over_mean"] == 2
+        assert metrics["trace/vision/seqlen_sq_max_over_mean"] == 2
+        assert metrics["trace/backbone/tokens_max_over_mean"] == pytest.approx(8 / 6)
+        assert metrics["trace/backbone/seqlen_sq_max_over_mean"] == pytest.approx(34 / 25)
+    else:
+        meter = helper.EnvironMeter(config=SimpleNamespace(model_type="qwen3"), **kwargs)
+        meter.estimate_flops = lambda *a, **kw: (10.0, 100.0)
+        meter.add(
+            [
+                {
+                    "cu_seq_lens_q": torch.tensor([0, 3, 8]),
+                    "image_grid_thw": torch.tensor([[1, 2, 3]]),
+                    "video_grid_thw": torch.tensor([[2, 2, 3]]),
+                    "audio_grid_thw": torch.tensor([[1, 1, 2]]),
+                    "pixel_values": torch.empty(100, 3),
+                },
+                {"padding_flag": True, "pixel_values": torch.empty(100, 3)},
+            ]
+        )
+        metrics = meter.step(1, 1, **timing)
+        assert calls == ["sum", "max", "sum"]
+        assert metrics["tokens/max_over_mean"] == pytest.approx(8 / 6)
+        assert metrics["tokens/seqlen_sq_max_over_mean"] == pytest.approx(34 / 25)
+        assert metrics["multimodal/flops_max_over_mean"] == 1.5
+        for modality, total, ratio in [("vision", 6, 2), ("video", 16, 1.5), ("audio", 8, 1.5)]:
+            assert metrics[f"multimodal/{modality}_tokens_sum"] == total
+            assert metrics[f"multimodal/{modality}_tokens_max_over_mean"] == ratio
+        monkeypatch.setattr(helper, "all_reduce", lambda values, **kwargs: values)
+        meter.add({"attention_mask": torch.ones(2, 3), "pixel_values": torch.empty(7, 3)})
+        assert meter._seqlen_sq == 18
+        next_metrics = meter.step(1, 2)
+        assert next_metrics["multimodal/vision_tokens_sum"] == 7
+        assert "multimodal/video_tokens_sum" not in next_metrics
+        assert "multimodal/audio_tokens_sum" not in next_metrics
+        assert "timing/straggler_imbalance_ratio" not in next_metrics
+        meter.add({"cu_seqlens": torch.tensor([0, 3, 4]), "attention_mask": torch.ones(1, 4)})
+        assert meter._seqlen_sq == 10
+        assert meter.batch_seqlens == [4]
+    assert metrics["timing/mean_rank_step_time(s)"] == 2
+    assert metrics["timing/straggler_imbalance_ratio"] == 1.5
+    assert metrics["timing/straggler_ratio"] == 3
+    assert "_extra_max_reduced" not in metrics
 
 
 if __name__ == "__main__":

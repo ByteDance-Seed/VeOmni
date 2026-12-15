@@ -27,7 +27,7 @@ import warnings
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import psutil
@@ -46,6 +46,7 @@ from .device import (
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
     IS_XPU_AVAILABLE,
+    get_device_mem_info,
     get_device_total_memory_bytes,
     get_device_type,
     get_torch_device,
@@ -55,6 +56,7 @@ from .dist_utils import all_reduce
 from .flops_meter import get_flops_metadata_callback
 from .multisource_utils import parse_multisource_config
 from .seqlen_pos_transform_utils import valid_seqlens_from_cu_seqlens
+from .triton_metrics import get_and_reset_triton_metrics, maybe_install_triton_hooks, reset_triton_metrics
 
 
 try:
@@ -93,12 +95,15 @@ logger = logging.get_logger(__name__)
 CACHE_DIR = os.path.expanduser(os.getenv("CACHE_DIR", os.path.join("~/.cache", "veomni")))
 
 
-def _compute_seqlens(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
-    if "cu_seq_lens_q" in micro_batch:
+def _compute_seqlens(micro_batch: Dict[str, "torch.Tensor"], *, per_sequence: bool = False) -> List[int]:
+    cu = micro_batch.get("cu_seq_lens_q")
+    if cu is None and per_sequence:
+        cu = micro_batch.get("cu_seqlens")
+    if cu is not None:
         # packed micro batch
-        tail_padding_length = micro_batch.get("tail_padding_length")
+        tail_padding_length = micro_batch.get("tail_padding_length", None if "cu_seq_lens_q" in micro_batch else 0)
         seqlens = valid_seqlens_from_cu_seqlens(
-            micro_batch["cu_seq_lens_q"],
+            cu,
             tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else None,
         ).tolist()
         return seqlens
@@ -106,6 +111,8 @@ def _compute_seqlens(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
     elif "attention_mask" in micro_batch:
         # unpacked sample
         attention_mask = micro_batch["attention_mask"]
+        if per_sequence and attention_mask.ndim == 2:
+            return attention_mask.sum(dim=-1).tolist()
         seqlens = attention_mask.sum().item()
         return [seqlens]
     elif "chosen_attention_mask" in micro_batch:
@@ -117,23 +124,32 @@ def _compute_seqlens(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]:
         return [0]
 
 
-def _compute_image_seqlens(
+def _modality_seqlens(
     micro_batch: Dict[str, "torch.Tensor"], config: Optional["PretrainedConfig"] = None
-) -> List[int]:
-    image_shape_keys = ["image_grid_thw", "video_grid_thw", "audio_grid_thw"]
-    image_seqlens = []
-    for key in image_shape_keys:
-        if key in micro_batch:
-            grid_thw = micro_batch[key]
-            seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).tolist()
-            image_seqlens.extend(seqlens)
-    if not image_seqlens and config is not None and getattr(config, "model_type", None) == "gemma3":
+) -> tuple[list[int], list[int], list[int]]:
+    """Split the existing encoder FLOP inputs by modality before flattening."""
+
+    def grid_lengths(key):
+        grid = micro_batch.get(key)
+        if grid is None:
+            return []
+        return torch.repeat_interleave(grid[:, 1] * grid[:, 2], grid[:, 0]).tolist()
+
+    vision = grid_lengths("image_grid_thw")
+    if not vision and getattr(config, "model_type", None) == "gemma3":
         pixel_values = micro_batch.get("pixel_values")
         if isinstance(pixel_values, torch.Tensor) and pixel_values.ndim == 4:
             patch_size = config.vision_config.patch_size
             tokens_per_image = (pixel_values.shape[-2] // patch_size) * (pixel_values.shape[-1] // patch_size)
-            image_seqlens.extend([tokens_per_image] * pixel_values.shape[0])
-    return image_seqlens
+            vision = [tokens_per_image] * pixel_values.shape[0]
+    return vision, grid_lengths("video_grid_thw"), grid_lengths("audio_grid_thw")
+
+
+def _compute_image_seqlens(
+    micro_batch: Dict[str, "torch.Tensor"], config: Optional["PretrainedConfig"] = None
+) -> List[int]:
+    vision, video, audio = _modality_seqlens(micro_batch, config)
+    return vision + video + audio
 
 
 def _as_index_list(ds_idx: Any) -> List[int]:
@@ -160,14 +176,35 @@ def _get_multisource_ds_idx(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]
 _LIFETIME_MAX_ALLOCATED_GB: float = 0.0
 _LIFETIME_MAX_RESERVED_GB: float = 0.0
 _LAST_MAX_ALLOC_RETRIES: int = 0
+_LAST_LOCAL_DEV_ALLOCS: int | None = None
+_LAST_LOCAL_DEV_FREES: int | None = None
+_LAST_LOCAL_OOMS: int | None = None
 
 
 def _reset_memory_meter_state() -> None:
-    """Reset module-level lifetime memory watermarks and retry delta state."""
+    """Start a new meter lifetime with fresh watermarks and local baselines."""
     global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_MAX_ALLOC_RETRIES
+    global _LAST_LOCAL_DEV_ALLOCS, _LAST_LOCAL_DEV_FREES, _LAST_LOCAL_OOMS
     _LIFETIME_MAX_ALLOCATED_GB = 0.0
     _LIFETIME_MAX_RESERVED_GB = 0.0
     _LAST_MAX_ALLOC_RETRIES = 0
+    _LAST_LOCAL_DEV_ALLOCS = _LAST_LOCAL_DEV_FREES = _LAST_LOCAL_OOMS = None
+    reset_triton_metrics()
+
+
+def _allocator_step_deltas(stats: dict) -> tuple[int, int, int]:
+    """Difference counters locally: the busiest rank may change between steps."""
+    global _LAST_LOCAL_DEV_ALLOCS, _LAST_LOCAL_DEV_FREES, _LAST_LOCAL_OOMS
+    allocs = int(stats.get("num_device_alloc", stats.get("segment.all.allocated", 0)))
+    frees = int(stats.get("num_device_free", stats.get("segment.all.freed", 0)))
+    ooms = int(stats.get("num_ooms", 0))
+    deltas = (
+        max(0, allocs - _LAST_LOCAL_DEV_ALLOCS) if _LAST_LOCAL_DEV_ALLOCS is not None else 0,
+        max(0, frees - _LAST_LOCAL_DEV_FREES) if _LAST_LOCAL_DEV_FREES is not None else 0,
+        max(0, ooms - _LAST_LOCAL_OOMS) if _LAST_LOCAL_OOMS is not None else 0,
+    )
+    _LAST_LOCAL_DEV_ALLOCS, _LAST_LOCAL_DEV_FREES, _LAST_LOCAL_OOMS = allocs, frees, ooms
+    return deltas
 
 
 def _get_process_rss_gb() -> float:
@@ -190,6 +227,7 @@ def compute_device_memory_metrics(
     reset_step_peak: bool = True,
     step_compute_s: Optional[float] = None,
     data_wait_s: Optional[float] = None,
+    extra_max_scalars: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Device + host memory metrics (and optional step timing), reduced across all ranks.
 
@@ -216,9 +254,28 @@ def compute_device_memory_metrics(
     # The Intel GPU caching allocator does not count retries, and CPU exposes no memory_stats.
     memory_stats_fn = getattr(dev, "memory_stats", None)
     memory_stats = memory_stats_fn() if callable(memory_stats_fn) else {}
-    num_alloc_retries = int(memory_stats.get("num_alloc_retries", 0)) if isinstance(memory_stats, dict) else 0
+    if not isinstance(memory_stats, dict):
+        memory_stats = {}
+    num_alloc_retries = int(memory_stats.get("num_alloc_retries", 0))
+    step_dev_allocs, step_dev_frees, step_ooms = _allocator_step_deltas(memory_stats)
+    frag_ratio = 1.0 - raw_peak_allocated / raw_peak_reserved if raw_peak_reserved > 0 else 0.0
+    inactive_split_peak_gb = float(memory_stats.get("inactive_split_bytes.all.peak", 0)) / (1024**3)
 
-    vram_total_gb = get_device_total_memory_bytes(dev) / (1024**3)
+    # Estimate physical peak on each rank before reducing: the largest allocator
+    # peak and the largest outside-allocator usage need not share a device.
+    reserved_fn = getattr(dev, "memory_reserved", None)
+    cur_reserved_b = float(reserved_fn()) if callable(reserved_fn) else raw_peak_reserved
+    mem_info = get_device_mem_info(dev)
+    device_used_gb = peak_device_used_gb = non_pytorch_gb = -1.0
+    if mem_info is not None:
+        free_b, total_b = mem_info
+        device_used_gb = (total_b - free_b) / (1024**3)
+        non_pytorch_gb = max(0.0, (total_b - free_b - cur_reserved_b) / (1024**3))
+        peak_device_used_gb = max(device_used_gb, raw_peak_reserved / (1024**3) + non_pytorch_gb)
+    else:
+        total_b = get_device_total_memory_bytes(dev)
+    vram_total_gb = total_b / (1024**3)
+    triton = get_and_reset_triton_metrics()
     proc_rss_gb = _get_process_rss_gb()
 
     try:
@@ -253,6 +310,27 @@ def compute_device_memory_metrics(
         wait_s = float(data_wait_s or 0.0)
         packed.extend([step_s, -step_s, wait_s])
 
+    ext = len(packed)
+    packed.extend(
+        [
+            device_used_gb,
+            peak_device_used_gb,
+            non_pytorch_gb,
+            frag_ratio,
+            inactive_split_peak_gb,
+            float(step_dev_allocs),
+            float(step_dev_frees),
+            float(step_ooms),
+            float(triton["triton_compiles_delta"]),
+            float(triton["triton_cache_hits_delta"]),
+            float(triton["triton_loads_delta"]),
+            float(triton["triton_load_ms"]),
+        ]
+    )
+    extra_start = len(packed)
+    if extra_max_scalars is not None:
+        packed.extend(extra_max_scalars)
+
     reduced = list(all_reduce(tuple(packed), op="max"))
     if len(reduced) < len(packed):
         reduced.extend(packed[len(reduced) :])
@@ -286,10 +364,29 @@ def compute_device_memory_metrics(
         "memory/active_allocated(GB)": max_active_alloc,
         "memory/step_alloc_retries": step_alloc_retries,
         "memory/proc_rss(GB)": max_proc_rss_gb,
+        "memory/frag_ratio": reduced[ext + 3],
+        "memory/inactive_split_peak(GB)": reduced[ext + 4],
+        "memory/step_device_allocs": int(reduced[ext + 5]),
+        "memory/step_device_frees": int(reduced[ext + 6]),
+        "memory/step_ooms": int(reduced[ext + 7]),
+        "compile/triton_compiles_delta": int(reduced[ext + 8]),
+        "compile/triton_cache_hits_delta": int(reduced[ext + 9]),
+        "compile/triton_loads_delta": int(reduced[ext + 10]),
+        "compile/triton_load_ms": reduced[ext + 11],
     }
+    if extra_max_scalars is not None:
+        metrics["_extra_max_reduced"] = [float(x) for x in reduced[extra_start:]]
+    max_peak_device_used_gb = reduced[ext + 1]
+    if max_peak_device_used_gb >= 0:
+        metrics["memory/device_used(GB)"] = reduced[ext]
+        metrics["memory/peak_device_used(GB)"] = max_peak_device_used_gb
+        metrics["memory/non_pytorch(GB)"] = reduced[ext + 2]
     if vram_total_gb > 0:
         metrics["memory/vram_total(GB)"] = vram_total_gb
-        metrics["memory/headroom(GB)"] = vram_total_gb - max_step_reserved
+        metrics["memory/allocator_headroom(GB)"] = vram_total_gb - max_step_reserved
+        metrics["memory/headroom(GB)"] = vram_total_gb - (
+            max_peak_device_used_gb if max_peak_device_used_gb >= 0 else max_step_reserved
+        )
 
     if step_compute_s is not None:
         max_step_s = float(reduced[9])
@@ -300,6 +397,39 @@ def compute_device_memory_metrics(
         metrics["timing/straggler_ratio"] = max_step_s / max(min_step_s, 1e-9) if max_step_s > 0 else 1.0
         metrics["timing/max_rank_data_wait_time(s)"] = max_data_wait_s
 
+    return metrics
+
+
+def _memory_and_skew_metrics(
+    memory_fn: Callable[..., dict[str, Any]],
+    *,
+    step_compute_s: Optional[float],
+    data_wait_s: Optional[float],
+    step_time_sum: float,
+    dp_size: int,
+    skew: dict[str, tuple[float, float]],
+) -> dict[str, Any]:
+    """Pair each (local value, DP sum) with its maximum from the memory collective."""
+    try:
+        metrics = memory_fn(
+            step_compute_s=step_compute_s,
+            data_wait_s=data_wait_s,
+            extra_max_scalars=[float(local) for local, _ in skew.values()],
+        )
+    except TypeError as exc:
+        if "unexpected keyword argument" not in str(exc):
+            raise
+        return memory_fn()  # Legacy zero-argument providers.
+
+    maxima = metrics.pop("_extra_max_reduced", None)
+    if maxima is not None:
+        for (key, (_, total)), maximum in zip(skew.items(), maxima, strict=True):
+            if total > 0:
+                metrics[key] = maximum / (total / dp_size)
+    if step_compute_s is not None and "timing/max_rank_step_time(s)" in metrics:
+        mean_step_s = step_time_sum / dp_size
+        metrics["timing/mean_rank_step_time(s)"] = mean_step_s
+        metrics["timing/straggler_imbalance_ratio"] = metrics["timing/max_rank_step_time(s)"] / max(mean_step_s, 1e-9)
     return metrics
 
 
@@ -317,6 +447,7 @@ class EnvironMeter:
     """
 
     supports_step_timing: bool = True
+    _vision_tokens = _video_tokens = _audio_tokens = _seqlen_sq = 0
 
     def __init__(
         self,
@@ -329,6 +460,8 @@ class EnvironMeter:
         gc_steps: int = 0,
         parallel_state: Optional["ParallelState"] = None,
     ) -> None:
+        maybe_install_triton_hooks()
+        _reset_memory_meter_state()
         self.config = config
         self.global_batch_size = global_batch_size
         self.enable_multisource = enable_multisource
@@ -390,22 +523,29 @@ class EnvironMeter:
             return
 
         if getattr(self.config, "condition_model_type", None) is None:  # hf model
-            if isinstance(micro_batch, List):
-                for sample in micro_batch:
-                    if isinstance(sample, dict) and sample.get("padding_flag", False):
-                        self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
-                        continue
-                    self.batch_seqlens.extend(_compute_seqlens(sample))
-                    self.images_seqlens.extend(_compute_image_seqlens(sample, self.config))
-                    self._record_token_stats(sample)
-                    if self.enable_multisource:
-                        self.batch_ds_idx.extend(_get_multisource_ds_idx(sample))
-            else:
-                self.batch_seqlens.extend(_compute_seqlens(micro_batch))
-                self.images_seqlens.extend(_compute_image_seqlens(micro_batch, self.config))
-                self._record_token_stats(micro_batch)
+            for sample in micro_batch if isinstance(micro_batch, list) else (micro_batch,):
+                if sample.get("padding_flag", False):
+                    self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
+                    continue
+                lengths = _compute_seqlens(sample, per_sequence=True)
+                self._seqlen_sq += sum(s * s for s in lengths)
+                if "cu_seq_lens_q" not in sample and "attention_mask" in sample:
+                    # Keep the existing single chunk for the data cursor.
+                    self.batch_seqlens.append(sum(lengths))
+                else:
+                    self.batch_seqlens.extend(lengths)
+                vision, video, audio = _modality_seqlens(sample, self.config)
+                self.images_seqlens.extend(vision + video + audio)
+                pixels = sample.get("pixel_values")
+                if not vision and isinstance(pixels, torch.Tensor) and pixels.ndim:
+                    self._vision_tokens += pixels.shape[0]
+                else:
+                    self._vision_tokens += sum(vision)
+                self._video_tokens += sum(video)
+                self._audio_tokens += sum(audio)
+                self._record_token_stats(sample)
                 if self.enable_multisource:
-                    self.batch_ds_idx.extend(_get_multisource_ds_idx(micro_batch))
+                    self.batch_ds_idx.extend(_get_multisource_ds_idx(sample))
         else:
             if isinstance(micro_batch, List):
                 filtered = []
@@ -419,6 +559,7 @@ class EnvironMeter:
                 micro_batch = filtered
             seq_lens, model_metadata = self._flops_metadata_callback(micro_batch)
             self.batch_seqlens.extend(seq_lens)
+            self._seqlen_sq += sum(s * s for s in seq_lens)
             for name, values in model_metadata.items():
                 self._model_metadata.setdefault(name, []).extend(values)
 
@@ -519,10 +660,22 @@ class EnvironMeter:
         )
         if lora_flops_unavailable:
             flops_achieved = 0
-        flops_achieved, batch_tokens, real_global_batch_size = all_reduce(
-            (flops_achieved, sum(self.batch_seqlens), len(self.batch_seqlens)),
-            op="sum",
-            group=self.parallel_state.dp_group,
+        local_flops = flops_achieved
+        local_tokens = sum(self.batch_seqlens)
+        dp_group = self.parallel_state.dp_group
+        dp_size = dist.get_world_size(group=dp_group) if dp_group is not None else dist.get_world_size()
+        packed = [
+            local_flops,
+            local_tokens,
+            len(self.batch_seqlens),
+            self._vision_tokens,
+            self._video_tokens,
+            self._audio_tokens,
+            float(self._seqlen_sq),
+            float(step_compute_s or 0.0),
+        ]
+        flops_achieved, batch_tokens, real_global_batch_size, vision, video, audio, seqlen_sq, step_time_sum = (
+            all_reduce(packed, op="sum", group=dp_group)
         )
         flops_known = float(math.isfinite(flops_promised) and flops_promised > 0)
         flops_promised = flops_promised * self.world_size
@@ -547,17 +700,26 @@ class EnvironMeter:
             "consume_tokens(B)": self.consume_tokens / 1e9,
             "consumed_chunk_num": self.consume_chunks,
         }
-        if step_compute_s is None and data_wait_s is None:
-            mem_metrics = compute_device_memory_metrics()
-        else:
-            try:
-                mem_metrics = compute_device_memory_metrics(
-                    step_compute_s=step_compute_s,
-                    data_wait_s=data_wait_s,
-                )
-            except TypeError:
-                mem_metrics = compute_device_memory_metrics()
-        metrics.update(mem_metrics)
+        for modality, total in (("vision", vision), ("video", video), ("audio", audio)):
+            if total > 0:
+                metrics[f"multimodal/{modality}_tokens_sum"] = int(total)
+        metrics.update(
+            _memory_and_skew_metrics(
+                compute_device_memory_metrics,
+                step_compute_s=step_compute_s,
+                data_wait_s=data_wait_s,
+                step_time_sum=step_time_sum,
+                dp_size=dp_size,
+                skew={
+                    "tokens/max_over_mean": (local_tokens, batch_tokens),
+                    "tokens/seqlen_sq_max_over_mean": (self._seqlen_sq, seqlen_sq),
+                    "multimodal/vision_tokens_max_over_mean": (self._vision_tokens, vision),
+                    "multimodal/video_tokens_max_over_mean": (self._video_tokens, video),
+                    "multimodal/audio_tokens_max_over_mean": (self._audio_tokens, audio),
+                    "multimodal/flops_max_over_mean": (local_flops, flops_achieved),
+                },
+            )
+        )
 
         stats = self._batch_token_stats
         local_loss = sum(item[2] for item in stats)
@@ -589,7 +751,7 @@ class EnvironMeter:
         )
         if int(padding_micro_batches) > 0:
             metrics["environ/padding_micro_batches"] = int(padding_micro_batches)
-        if complete_ranks and complete_ranks == sp_size * dist.get_world_size(group=self.parallel_state.dp_group):
+        if complete_ranks and complete_ranks == sp_size * dp_size:
             metrics.update(
                 {
                     "token_accounting/physical_window_tokens": capacity,
@@ -619,6 +781,7 @@ class EnvironMeter:
         self.batch_seqlens = []
         self.batch_ds_idx = []
         self.images_seqlens = []
+        self._vision_tokens = self._video_tokens = self._audio_tokens = self._seqlen_sq = 0
         self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True

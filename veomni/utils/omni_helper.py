@@ -35,9 +35,12 @@ from .dist_utils import all_reduce
 from .helper import (
     MultiSourceInfoTracker,
     _get_multisource_ds_idx,
+    _memory_and_skew_metrics,
+    _reset_memory_meter_state,
     compute_device_memory_metrics,
     empty_cache,
 )
+from .triton_metrics import maybe_install_triton_hooks
 
 
 if TYPE_CHECKING:
@@ -104,6 +107,8 @@ class OmniEnvironMeter:
         gc_steps: int = 0,
         parallel_state: Optional["ParallelState"] = None,
     ) -> None:
+        maybe_install_triton_hooks()
+        _reset_memory_meter_state()
         self.global_batch_size = global_batch_size
         self.parallel_state = parallel_state if parallel_state is not None else get_parallel_state()
         self.enable_multisource = enable_multisource
@@ -208,9 +213,9 @@ class OmniEnvironMeter:
           image tokens the text-encoder / vision modules also count, so merging
           would double-count. Each module gets its own ``trace/<module>/`` tokens.
 
-        Everything is DP-reduced in a single all-reduce, then the one whole-graph
-        ``delta_time`` is applied. ``module_metrics`` must have the same keys on
-        every DP rank; they are packed in sorted order, so insertion order may differ.
+        Totals use the DP sum; per-module maxima share the world memory reduction.
+        ``module_metrics`` must have the same keys on every rank; they are packed
+        in sorted order, so insertion order may differ.
         """
         module_metrics = module_metrics or {}
         names = sorted(module_metrics)
@@ -220,12 +225,15 @@ class OmniEnvironMeter:
         local_dummy_items = int(getattr(self, "_dummy_items", 0))
 
         # Pack one DP all-reduce:
-        # [total_flops, real_samples, num_ranks, tokens_m..., ranks_aligned_m..., padding_mb, dummy_items].
+        # Preserve the existing slots and append rank time and squared lengths.
         total_flops_local = sum(flops for flops, _ in module_metrics.values())
+        tokens = [float(sum(module_metrics[name][1])) for name in names]
+        seqlen_sq = [float(sum(s * s for s in module_metrics[name][1])) for name in names]
         packed = [float(total_flops_local), float(self.batch_count), 1.0]
-        packed += [float(sum(module_metrics[name][1])) for name in names]
+        packed += tokens
         packed += [float(len(module_metrics[name][1]) == num_samples) for name in names]
         packed += [float(local_padding_mb), float(local_dummy_items)]
+        packed += [float(step_compute_s or 0.0), *seqlen_sq]
         reduced = all_reduce(tuple(packed), op="sum", group=self.parallel_state.dp_group)
 
         total_flops = reduced[0]
@@ -235,6 +243,7 @@ class OmniEnvironMeter:
         ranks_aligned = dict(zip(names, reduced[3 + n_mods : 3 + 2 * n_mods]))
         padding_micro_batches = int(reduced[3 + 2 * n_mods])
         dummy_items = int(reduced[4 + 2 * n_mods])
+        step_time_sum, *global_seqlen_sq = reduced[5 + 2 * n_mods :]
 
         flops_achieved = total_flops / delta_time if delta_time else 0
         device_flops = get_device_flops()
@@ -271,17 +280,21 @@ class OmniEnvironMeter:
             # avg_seq_len: this module's tokens per configured sample slot (global_batch_size).
             metrics[prefix + "avg_seq_len"] = tokens_m / self.global_batch_size if self.global_batch_size else 0
 
-        if step_compute_s is None and data_wait_s is None:
-            mem_metrics = compute_device_memory_metrics()
-        else:
-            try:
-                mem_metrics = compute_device_memory_metrics(
-                    step_compute_s=step_compute_s,
-                    data_wait_s=data_wait_s,
-                )
-            except TypeError:
-                mem_metrics = compute_device_memory_metrics()
-        metrics.update(mem_metrics)
+        skew = {"omni/flops_max_over_mean": (total_flops_local, total_flops)}
+        for i, name in enumerate(names):
+            skew[f"trace/{name}/tokens_max_over_mean"] = (tokens[i], global_tokens[name])
+        for i, name in enumerate(names):
+            skew[f"trace/{name}/seqlen_sq_max_over_mean"] = (seqlen_sq[i], global_seqlen_sq[i])
+        metrics.update(
+            _memory_and_skew_metrics(
+                compute_device_memory_metrics,
+                step_compute_s=step_compute_s,
+                data_wait_s=data_wait_s,
+                step_time_sum=step_time_sum,
+                dp_size=num_ranks,
+                skew=skew,
+            )
+        )
 
         if self.enable_multisource:
             # The tracker step is a DP collective, so every rank enters it, and the

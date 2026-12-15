@@ -108,6 +108,24 @@ def is_caching_allocator_active() -> bool:
         return False
 
 
+def get_allocator_config_info() -> dict[str, Any]:
+    """Report the first nonempty allocator configuration in backend precedence order."""
+    dev_type = get_device_type()
+    if dev_type in ("cuda", "npu", "xpu", "mlu"):
+        candidates = (f"PYTORCH_{dev_type.upper()}_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    else:
+        candidates = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF")
+
+    source = next((key for key in candidates if os.environ.get(key, "").strip()), None)
+    raw = os.environ[source].strip() if source else ""
+    return {
+        "env_var": source,
+        "raw": raw or None,
+        "expandable_segments": "expandable_segments:true" in raw.lower().replace(" ", "").split(","),
+        "caching_active": is_caching_allocator_active() if dev_type == "cuda" else True,
+    }
+
+
 def normalize_cuda_device(device: torch.types.Device | int | None = None) -> torch.device | None:
     """Resolve a PyTorch CUDA/ROCm device, or return ``None`` off that device namespace."""
     if not IS_CUDA_AVAILABLE:
@@ -177,6 +195,21 @@ def reset_peak_memory_stats(device_mod: Any = None) -> None:
             reset_fn()
         except Exception:
             pass
+
+
+def get_device_mem_info(device_mod: Any = None) -> tuple[int, int] | None:
+    """Return driver-reported (free, total) bytes, or None when unavailable."""
+    if device_mod is None and get_device_type() == "cpu":
+        return None
+    dev = get_torch_device() if device_mod is None else device_mod
+    mem_get_info = getattr(dev, "mem_get_info", None)
+    if not callable(mem_get_info):
+        return None
+    try:
+        free, total = mem_get_info()
+        return (int(free), int(total)) if int(total) > 0 else None
+    except Exception:
+        return None
 
 
 def get_device_total_memory_bytes(device_mod: Any = None) -> int:
