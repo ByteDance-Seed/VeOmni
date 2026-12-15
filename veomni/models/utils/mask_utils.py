@@ -336,6 +336,7 @@ def create_causal_mask(
             and block_sequence_ids is None
             and getattr(config, "is_causal", True)
             and allow_is_causal_skip
+            and (cu_seqlens_k is None or cu_seqlens_k.numel() == cu_seqlens.numel())
             and _is_padding_free_2d_mask(attention_mask, kwargs)
         ):
             return None

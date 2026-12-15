@@ -188,6 +188,25 @@ def test_is_padding_free_2d_mask_prefers_collator_hint():
     # Non-CPU masks without the collator hint stay on the dense path instead
     # of issuing a device-wide reduction.
     assert not _is_padding_free_2d_mask(torch.ones(1, 8, device="meta"), {})
+    # The hint answers for a non-CPU mask without reading its data.
+    assert _is_padding_free_2d_mask(torch.ones(1, 8, device="meta"), {"attention_mask_is_all_ones": True})
+
+
+def test_create_causal_mask_padding_free_packed_sdpa_keeps_fail_fast_for_mismatched_segments():
+    """Mismatched query/key segment counts still raise here instead of deferring to the adapter."""
+    config = PreTrainedConfig()
+    config._attn_implementation = "sdpa"
+    hidden = torch.randn(1, 8, 4)
+
+    with pytest.raises(ValueError):
+        create_causal_mask(
+            config=config,
+            inputs_embeds=hidden,
+            attention_mask=None,
+            past_key_values=None,
+            cu_seq_lens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
+            cu_seq_lens_k=torch.tensor([0, 2, 5, 8], dtype=torch.int32),
+        )
 
 
 @pytest.mark.parametrize("impl", ["sdpa", "eager"])

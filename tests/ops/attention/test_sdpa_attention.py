@@ -236,17 +236,33 @@ def test_sdpa_splits_unmasked_packed_cu_seqlens(entrypoint, is_causal, metadata_
         torch.testing.assert_close(actual_grad, expected_grad, rtol=EAGER_GRAD_RTOL, atol=EAGER_GRAD_ATOL)
 
 
+_ACCELERATOR_AVAILABLE = (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()
+
+
 @pytest.mark.parametrize("entrypoint", ("sdpa", "veomni_sdpa", "adapter"))
 @pytest.mark.parametrize("shared_key", (True, False))
-def test_sdpa_splits_packed_from_host_slices_without_copy_back(monkeypatch, entrypoint, shared_key):
-    """Collator host slices drive the split without reading GPU cu_seqlens back to the host."""
+@pytest.mark.parametrize(
+    "device",
+    (
+        "cpu",
+        pytest.param(
+            get_device_type(),
+            marks=pytest.mark.skipif(
+                not _ACCELERATOR_AVAILABLE, reason="host slices on device tensors require a visible CUDA or NPU device"
+            ),
+        ),
+    ),
+)
+def test_sdpa_splits_packed_from_host_slices_without_copy_back(monkeypatch, entrypoint, shared_key, device):
+    """Collator host slices drive the split without reading device cu_seqlens back to the host."""
+    device = torch.device(device)
     lengths = [3, 2, 4]
     slices = ((0, 3), (3, 5), (5, 9))
-    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32)
-    generator = torch.Generator().manual_seed(29)
-    query = torch.randn(1, 4, 9, 8, generator=generator)
-    key = torch.randn(1, 2, 9, 8, generator=generator)
-    value = torch.randn(1, 2, 9, 8, generator=generator)
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device=device)
+    generator = torch.Generator(device=device).manual_seed(29)
+    query = torch.randn(1, 4, 9, 8, generator=generator, device=device)
+    key = torch.randn(1, 2, 9, 8, generator=generator, device=device)
+    value = torch.randn(1, 2, 9, 8, generator=generator, device=device)
     module = _FakeAttentionModule()
     module.num_key_value_groups = 2
     scaling = 8**-0.5
@@ -296,7 +312,37 @@ def test_sdpa_splits_packed_from_host_slices_without_copy_back(monkeypatch, entr
     )
 
     assert lse is None
-    torch.testing.assert_close(output, expected, rtol=EAGER_RTOL, atol=EAGER_ATOL)
+    rtol, atol = (EAGER_RTOL, EAGER_ATOL) if device.type == "cpu" else (ATTN_RTOL, ATTN_ATOL)
+    torch.testing.assert_close(output, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "slices, match",
+    (
+        (((0, 3), (3, 9)), "has 2 segments, but cu_seqlens has 3"),
+        (((0, 3), (1, 6), (6, 9)), "contiguous positive slices"),
+        (((1, 4), (4, 6), (6, 10)), "contiguous positive slices"),
+        (((0, 3), (3, 3), (3, 9)), "contiguous positive slices"),
+    ),
+)
+def test_sdpa_rejects_host_slices_that_disagree_with_cu_seqlens(slices, match):
+    """Stale, overlapping or shifted host slices must not replace the cu_seqlens segments."""
+    module = _FakeAttentionModule()
+    query = torch.randn(1, 4, 9, 8)
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match=match):
+        _sdpa_forward("adapter")(
+            module,
+            query,
+            query,
+            query,
+            None,
+            dropout=0.0,
+            cu_seq_lens_q=cu_seqlens,
+            cu_seq_lens_k=cu_seqlens,
+            packed_sequence_slices=slices,
+        )
 
 
 def test_sdpa_splits_unmasked_packed_cu_seqlens_after_ulysses_prepare(monkeypatch):
