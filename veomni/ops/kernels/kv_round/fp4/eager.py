@@ -20,6 +20,7 @@ import torch
 from torch import Tensor
 
 from ....registry import SavedState
+from ..e4m3 import round_e4m3
 
 
 FP4_MAX = 6.0
@@ -98,7 +99,9 @@ def _pow2_scale(amax: Tensor) -> Tensor:
     ratio = (amax * (1.0 / FP4_MAX)).clamp_min(torch.finfo(torch.float32).tiny).contiguous()
     bits = ratio.view(torch.int32)
     exp_byte = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)).clamp(max=254)
-    return (exp_byte << 23).view(torch.float32)
+    # Use integer multiplication instead of tensor ``<< 23`` to avoid Ascend
+    # CANN AICPU ``LeftShift`` fallback (exp_byte <= 254 fits in signed int32).
+    return (exp_byte * (1 << 23)).view(torch.float32)
 
 
 def fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3") -> Tensor:
@@ -137,7 +140,7 @@ def fp4_roundtrip(x: Tensor, block_size: int = 16, scale_fmt: str = "e4m3") -> T
         # inputs and the two rows are compared bitwise), then clamp before the
         # narrowing cast.
         ratio = (amax.clamp_min(_E4M3_AMAX_FLOOR) / FP4_MAX).clamp(max=_E4M3_MAX_RATIO)
-        scale = ratio.to(torch.float8_e4m3fn).float()
+        scale = round_e4m3(ratio)
     else:
         scale = _pow2_scale(amax.clamp_min(_UE8M0_AMAX_FLOOR))
     quantized = _round_to_fp4((blocks / scale).clamp(-FP4_MAX, FP4_MAX))

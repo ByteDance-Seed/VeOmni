@@ -46,6 +46,7 @@ full precision while the config claimed otherwise, so :func:`render` raises ther
 
 from __future__ import annotations
 
+import torch
 from torch import nn
 
 
@@ -137,7 +138,8 @@ def render(mlp: nn.Module, *, impl: str | None, activation: str) -> Rendered:
 
     if plain and served:
         gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
-        empty = gate.weight.new_empty(0)
+        # Float8TrainingTensor does not implement new_empty.
+        empty = torch.empty(0, device=gate.weight.device, dtype=gate.weight.dtype)
         return Rendered(
             weights=(
                 gate.weight,

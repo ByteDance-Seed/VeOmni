@@ -33,7 +33,9 @@ def wrapper(
 
     SiLU and swish use ``npu_swiglu`` on ``cat(gate, normed)``. That op
     hard-codes SiLU, so a sigmoid gate (Qwen4-Exp ``output_gate_type``)
-    multiplies the eager activation in fp32 instead. Lazy-imports ``torch_npu``.
+    multiplies the eager activation instead. Low-precision inputs use fp32
+    through the norm and gate, and the result is cast back to the input dtype.
+    Lazy-imports ``torch_npu``.
     """
     from ...optional import optional_tensor
 
@@ -44,7 +46,13 @@ def wrapper(
 
     import torch_npu
 
+    output_dtype = x.dtype
+    if output_dtype in {torch.bfloat16, torch.float16}:
+        # Keep the gate's gradient into RMSNorm in fp32 until the weight reduction.
+        x, gate, weight = x.float(), gate.float(), weight.float()
     normed = torch_npu.npu_rms_norm(x, weight, eps)[0]
     if activation in {None, "silu", "swish"}:
-        return torch_npu.npu_swiglu(torch.cat([gate, normed], dim=-1), dim=-1)
-    return (normed * torch.sigmoid(gate.float())).to(dtype=x.dtype)
+        output = torch_npu.npu_swiglu(torch.cat([gate, normed], dim=-1), dim=-1)
+    else:
+        output = normed * torch.sigmoid(gate.float())
+    return output.to(dtype=output_dtype)

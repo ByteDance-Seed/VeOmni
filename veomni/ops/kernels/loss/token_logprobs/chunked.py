@@ -200,7 +200,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
@@ -209,7 +209,7 @@ class _ChunkedLinearLogProbs(torch.autograd.Function):
             #     δ(j == labels[i]) - softmax(logits)[i, j]
             # so dlogits[i, j] = dlog_probs[i] * (one_hot[i, j] - probs[i, j]).
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
@@ -424,13 +424,13 @@ class _ChunkedLinearTopkDistill(torch.autograd.Function):
             logits = logits.float()
 
             probs = logits.softmax(dim=-1)
-            mask = (l_chunk != ctx.ignore_index).float()
+            mask = l_chunk != ctx.ignore_index
 
             dlogits = torch.zeros_like(probs)
 
             # ── log_probs gradient path ──────────────────────────────────
             if dlp_chunk is not None:
-                safe_labels = l_chunk.clamp(min=0).unsqueeze(-1)
+                safe_labels = l_chunk.masked_fill(~mask, 0).unsqueeze(-1)
                 one_hot = torch.zeros_like(probs).scatter_(-1, safe_labels, 1.0)
                 masked_dlp = (dlp_chunk * mask).unsqueeze(-1)
                 dlogits = dlogits + masked_dlp * (one_hot - probs)
