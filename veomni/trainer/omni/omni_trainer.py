@@ -53,6 +53,7 @@ Division of labour
 import json
 import math
 import os
+import time
 from dataclasses import asdict
 from typing import Any, Dict, List, Mapping
 
@@ -83,7 +84,13 @@ from ...utils.device import (
     is_nccl_backend,
     synchronize,
 )
-from ...utils.loss_utils import OmniLossAccumulator, scale_omni_micro_batch_loss
+from ...utils.loss_utils import (
+    OmniLossAccumulator,
+    contains_padding,
+    fetch_training_micro_batches,
+    scale_omni_micro_batch_loss,
+    synchronize_step_begin_error,
+)
 from ...utils.omni_helper import OmniEnvironMeter
 from ..base import VeOmniIter
 from ..callbacks import (
@@ -514,6 +521,8 @@ class OmniTrainer:
         Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
         :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`.
         """
+        if contains_padding(micro_batch):
+            raise ValueError("Omni training does not support padded micro-batches")
         micro_batch = self.preforward(micro_batch)
 
         # Forward: spill activations to CPU (if enabled) + batch-invariant ops.
@@ -571,11 +580,21 @@ class OmniTrainer:
     def train_step(self, data_iterator: Any) -> None:
         # Fetch first: an iterator that runs dry before ``train_steps`` raises
         # here, and must not leave a step counted that never ran.
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        micro_batches: List[Dict[str, Any]] = fetch_training_micro_batches(data_iterator, objective="Omni training")
+        self._step_preflight_start_time = time.time()
+        previous_step = self.state.global_step
         self.state.global_step += 1
-
-        self._reset_async_activation_offload_if_enabled()
-        self.on_step_begin(micro_batches=micro_batches)
+        try:
+            error = None
+            try:
+                self._reset_async_activation_offload_if_enabled()
+                self.on_step_begin(micro_batches=micro_batches)
+            except Exception as exc:  # noqa: BLE001 - synchronize before distributed model collectives
+                error = exc
+            synchronize_step_begin_error(error, "Omni training")
+        except BaseException:
+            self.state.global_step = previous_step
+            raise
         self.sync_before_train_step()
 
         loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
@@ -618,10 +637,20 @@ class OmniTrainer:
         if self.offline_cache_writer is None:
             raise RuntimeError("offline_cache_step requires an initialized SeedOmniOfflineCacheWriter.")
 
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        micro_batches: List[Dict[str, Any]] = fetch_training_micro_batches(data_iterator, objective="Omni training")
+        self._step_preflight_start_time = time.time()
+        previous_step = self.state.global_step
         self.state.global_step += 1
-
-        self.on_step_begin(micro_batches=micro_batches)
+        try:
+            error = None
+            try:
+                self.on_step_begin(micro_batches=micro_batches)
+            except Exception as exc:  # noqa: BLE001 - synchronize before distributed model collectives
+                error = exc
+            synchronize_step_begin_error(error, "Omni training")
+        except BaseException:
+            self.state.global_step = previous_step
+            raise
         self.sync_before_train_step()
 
         num_micro_steps = len(micro_batches)

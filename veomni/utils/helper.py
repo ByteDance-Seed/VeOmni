@@ -470,14 +470,17 @@ class EnvironMeter:
         if self.gc_steps > 0 and global_step % self.gc_steps == 0:
             gc.collect()
 
+        self.discard_pending_step()
+        return metrics
+
+    def discard_pending_step(self) -> None:
+        """Discard observations that were not committed to the training totals."""
         self.batch_seqlens = []
         self.batch_ds_idx = []
         self.images_seqlens = []
         self._model_metadata = {}
         self._batch_token_stats = []
         self._batch_token_stats_complete = True
-
-        return metrics
 
 
 @dataclass

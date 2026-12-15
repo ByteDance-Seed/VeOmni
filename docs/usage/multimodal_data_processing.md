@@ -18,6 +18,44 @@ The multimodal data pipeline lives in `veomni/data/multimodal/` and handles:
 
 All processing parameters are configured through the `mm_configs` section in your YAML config.
 
+## Per-message loss weights for Qwen-VL
+
+For `sharegpt4v_sft` and `sharegpt4v_captioner_sft` samples consumed by the
+Qwen2-VL or Qwen3-VL template, an assistant turn may set binary `loss_mask`
+and a `loss_weight` between 0 and 1. For example:
+
+```json
+{"conversations": [
+  {"from": "human", "value": "<image>Describe this image."},
+  {"from": "gpt", "value": "A short response.", "loss_mask": 1, "loss_weight": 0.25},
+  {"from": "gpt", "value": "Not supervised.", "loss_mask": 0}
+], "images": ["image.jpg"], "source": "sharegpt4v_sft"}
+```
+
+The weight scales each supervised token's cross-entropy and the weighted mean
+uses the sum of token weights. A zero mask excludes the turn. Missing weights
+default to the binary mask. Fractional weights are currently supported only by the `qwen4_exp` VLM model and require
+the `chunk_loss` cross entropy implementation. Other models reject weighted batches. Batches containing MTP labels are not supported. Other
+multimodal preprocessors reject a supplied weight rather than discarding it.
+Router auxiliary loss with fractional loss weights is not supported and is rejected.
+Uncollated list-valued micro-batches, including the RL trainer path, reject
+weighted loss; ordinary unweighted RL batches continue to use their normal path.
+Channel loss remains an unweighted per-source CE metric; it does not represent
+the weighted optimization objective.
+A weighted step with no supervised causal target mass is rejected before the
+optimizer runs. Unweighted training retains its existing label counting and
+update behavior. Weighted DPO
+is not supported and is rejected.
+Distributed training also coordinates loader and validation failures before
+forward: this standalone path adds one small world all-reduce per SFT step and
+two per DPO step. Measure the effect on the target interconnect; the stacked
+padding-safe path can reuse its existing preflight instead. In single-process
+SFT, marked padding is excluded from the loss and metrics, and its model
+forward/backward is skipped. Distributed loaders must not inject padded
+micro-batches. Distributed main-process dynamic batching with independent DP
+streams requires `drop_last=True` until tail step counts can be coordinated. DPO, Omni and DiT
+reject marked padding.
+
 ## Image Resolution Control
 
 Images are resized by `smart_resize` to satisfy three constraints simultaneously:
@@ -267,3 +305,32 @@ python scripts/multimodal/convert_data/lerobot_to_parquet.py \
 
 - **Default episode layout**: one row per episode keeping `state`, `action`, `index`, `frame_index`, `timestamp`, `task_index` (indexing `tasks`), and extra 1D `float32` `observations` aligned on the timestep axis (single-component vectors stored as 1-element lists). Video-backed RGB cameras record `{path, start, end}` windows in `videos` (paired with `video_keys`, relative to `--root`, half-open `[start, end)` seconds on the shared MP4 timeline); image-backed RGB cameras store PNG sequences under `images`.
 - **Frame layout (`--layout frame`)**: one row per timestep with inline PNGs and original `observation.state` / `action` columns.
+
+## Weighted supervision with custom templates
+
+For text SFT examples containing message-level `loss_weight`, a custom template must
+expose `supports_loss_weights = True` and handle the weights in
+`encode_messages`. Otherwise [`process_conversation_example`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/data/data_transform.py)
+rejects the example before calling the template. The attribute can be inherited;
+an overriding encoder must preserve the weight handling or set it to `False`.
+When a fractional weight survives truncation on a supervised target, return
+`loss_weights` alongside `input_ids`, `attention_mask`, and `labels`: it must contain one finite float per
+token, aligned with `labels`, with values in `[0, 1]` (positive values must be
+normal FP32 values). Apply the same truncation to all four fields. Use zero for
+tokens excluded from supervision. For example, a three-token encoding could
+return labels `[-100, -100, 12]` and weights `[0.0, 0.0, 0.5]`.
+If all surviving target weights are binary, the template may instead encode
+weight 0 as label `-100`, leave weight 1 supervised, and omit `loss_weights`;
+the built-in ChatML template uses this optimization.
+
+The data collator packs and pads the weights with the corresponding labels. The
+training loss is `sum(weight * token_cross_entropy) / sum(weight)` over supervised
+targets: a single target weighted `0.5` is therefore not a halved mean loss. An
+entire step with zero supervised weight is rejected. An entirely unweighted step
+uses normal supervision. In a mixed batch, samples without `loss_weights` receive
+weight 1 for supervised labels and share the weighted denominator.
+
+Any non-`None` `loss_weights` field currently requires the VeOmni `qwen4_exp`
+VLM model and `chunk_loss`; it is not supported with DPO, MTP targets or router
+auxiliary loss. See [per-message loss weights](multimodal_data_processing.md#per-message-loss-weights-for-qwen-vl)
+for the supported configurations and other restrictions.
