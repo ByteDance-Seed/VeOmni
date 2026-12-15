@@ -313,6 +313,7 @@ class VLMTrainer:
         self.base.data_transform = build_data_transform(
             model_type,
             processor=self.base.model.processor,
+            tokenizer=self.base.model.tokenizer,
             chat_template=self.base.model.chat_template,
             position_id_func=self.base.model.unwrapped_module.get_position_id_func(),
             max_seq_len=args.data.max_seq_len,

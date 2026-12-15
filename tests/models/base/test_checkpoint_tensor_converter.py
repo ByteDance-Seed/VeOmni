@@ -33,6 +33,8 @@ from veomni.models.checkpoint.convert import (
     get_checkpoint_tensor_converter,
     get_fqn_to_index_mapping_converter,
     maybe_convert_checkpoint_tensor,
+    parse_fqn_to_index_mapping_from_json,
+    shard_index_from_filename,
     split_moe_params,
 )
 from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
@@ -2460,6 +2462,27 @@ class TestMiniMaxM3VLConverter:
         model_keys = set(model.state_dict())
         assert sorted(model_keys - converted) == []
         assert sorted(converted - model_keys) == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("model-00003-of-00014.safetensors", 3),
+        ("part-00001.safetensors", 1),
+        ("weights/part-00012.safetensors", 12),
+        ("model.safetensors", 0),
+    ],
+)
+def test_shard_index_from_filename_accepts_non_hf_shard_prefixes(filename: str, expected: int):
+    assert shard_index_from_filename(filename) == expected
+
+
+def test_parse_fqn_to_index_mapping_handles_released_part_shards(tmp_path):
+    index_path = tmp_path / "model.safetensors.index.json"
+    index_path.write_text(
+        '{"metadata": {}, "weight_map": {"a.weight": "part-00001.safetensors", "b.weight": "part-00001.safetensors"}}'
+    )
+    assert parse_fqn_to_index_mapping_from_json(str(index_path)) == {"a.weight": 1, "b.weight": 1}
 
 
 @pytest.mark.parametrize(

@@ -91,9 +91,12 @@ def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):
 
 def test_vlm_data_transform_receives_configured_max_seq_len(monkeypatch):
     args = SimpleNamespace(data=SimpleNamespace(max_seq_len=16384, mm_configs={}))
+    processor = object()
+    tokenizer = object()
     model = SimpleNamespace(
         model_config=SimpleNamespace(model_type="gemma3"),
-        processor=object(),
+        processor=processor,
+        tokenizer=tokenizer,
         chat_template=object(),
         unwrapped_module=SimpleNamespace(get_position_id_func=lambda: object()),
     )
@@ -112,6 +115,8 @@ def test_vlm_data_transform_receives_configured_max_seq_len(monkeypatch):
 
     assert captured["model_type"] == "gemma3"
     assert captured["max_seq_len"] == 16384
+    assert captured["processor"] is processor
+    assert captured["tokenizer"] is tokenizer
 
 
 @pytest.mark.parametrize("freeze_vit", [False, True])

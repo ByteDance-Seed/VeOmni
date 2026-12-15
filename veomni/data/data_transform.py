@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import partial
+import json
+import math
+import os
+import re
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Sequence, Union
 
 import torch
@@ -736,6 +740,324 @@ def process_sample_qwen_omni(
         labels[assis_i + 2 : user_start_index[user_i] - 1] = input_ids[assis_i + 2 : user_start_index[user_i] - 1]
     model_inputs["labels"] = labels
     return [model_inputs]
+
+
+JEV_MODEL_NAME = "qwen-audio-jev"
+JEV_SYSTEM = "You are an audio decision model. Base each answer on the supplied audio."
+JEV_DECISION_TOKEN = "<decide>"
+JEV_STREAMING_DECISION_TOKEN = "<decide_streaming>"
+JEV_AUDIO_MARKER_RE = re.compile(r"<\|FUNAUDIO:([^|]+)\|>")
+_JEV_REQUEST_FIELDS = {
+    "task",
+    "type",
+    "question",
+    "instructions",
+    "criteria",
+    "range",
+    "audio",
+    "audio_roles",
+    "question_id",
+    "score_values",
+    "streaming",
+    "pad_final_chunk",
+}
+
+
+def _jev_compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _jev_parse_if_json_text(value: Any) -> Any:
+    """Nested fields can arrive as JSON text when a file mixes task schemas."""
+    if isinstance(value, str) and value.strip()[:1] in ("{", "["):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _jev_criteria(task: str, value: Any) -> Any:
+    if task == "choice":
+        if isinstance(value, list):
+            if all(isinstance(option, str) for option in value):
+                pairs = [(name, name) for name in value]
+            elif all(
+                isinstance(option, dict) and set(option) == {"name", "description"} and isinstance(option["name"], str)
+                for option in value
+            ):
+                pairs = [(option["name"], option["description"]) for option in value]
+            else:
+                raise ValueError("Choice criteria must be option names or {name, description} records.")
+            value = dict(pairs)
+            if len(value) != len(pairs):
+                raise ValueError("Choice option names must be distinct.")
+        if not isinstance(value, dict) or not 2 <= len(value) <= 64:
+            raise ValueError("Choice criteria must contain 2-64 options.")
+        if not all(
+            isinstance(key, str)
+            and key.strip()
+            and (description is None or isinstance(description, str) and description.strip())
+            for key, description in value.items()
+        ):
+            raise ValueError("Choice criteria must map nonempty option names to descriptions or null.")
+    elif task == "noul":
+        named = (
+            isinstance(value, dict)
+            and set(value) == {"true", "false"}
+            and all(isinstance(item, str) and item.strip() for item in value.values())
+        )
+        numeric = isinstance(value, list) and value == [0, 1] and not any(isinstance(x, bool) for x in value)
+        if not named and not numeric:
+            raise ValueError("Noul criteria must be [0,1] or a true/false description object.")
+    elif task == "score":
+        if not isinstance(value, list) or not 2 <= len(value) <= 10:
+            raise ValueError("Score criteria must contain 2-10 ordered level descriptions.")
+        if not all(isinstance(item, str) and item.strip() for item in value) or len(set(value)) != len(value):
+            raise ValueError("Score levels must be distinct nonempty strings, ordered low to high.")
+    else:
+        raise ValueError("Task must be choice, noul, or score.")
+    return value
+
+
+def _jev_validate_target(task: str, criteria: Any, target: Any) -> None:
+    if task == "choice":
+        if not isinstance(target, str) or target not in criteria:
+            raise ValueError("Choice target must be an exact criteria key.")
+        return
+    upper = 1 if task == "noul" else len(criteria) - 1
+    if type(target) not in (int, float) or not math.isfinite(target) or not 0 <= target <= upper:
+        raise ValueError(f"{task} target must be finite and in [0, {upper}].")
+
+
+def _jev_audio_token_count(frames: int, window_size: int, frames_per_token: int) -> int:
+    windows, tail = divmod(frames, window_size)
+    window_tokens = (window_size + frames_per_token - 1) // frames_per_token
+    return windows * window_tokens + (tail + frames_per_token - 1) // frames_per_token
+
+
+@lru_cache(maxsize=8)
+def _jev_mel_filters(filters_path: str) -> torch.Tensor:
+    from .multimodal.audio_utils import load_mel_filters
+
+    return load_mel_filters(filters_path, n_mels=128)
+
+
+def _jev_normalize_request(request: Dict[str, Any], audio_root: str) -> tuple[str, Dict[str, Any], List[str]]:
+    """Validate a Jev request and return ``(task, normalized_request, audio_paths)``."""
+    request = {
+        key: _jev_parse_if_json_text(value) if key in {"criteria", "range", "audio", "audio_roles"} else value
+        for key, value in request.items()
+    }
+    unknown = set(request) - _JEV_REQUEST_FIELDS
+    if unknown:
+        raise ValueError("Unknown request fields: " + ", ".join(sorted(map(str, unknown))))
+
+    def aliased(name: str, alias: str, default: Any = None) -> Any:
+        if name in request and alias in request and request[name] != request[alias]:
+            raise ValueError(f"Conflicting {name!r} and {alias!r} fields.")
+        return request.get(name, request.get(alias, default))
+
+    task = aliased("task", "type")
+    question = aliased("question", "instructions")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Question must be nonempty.")
+    if request.get("streaming", False):
+        raise ValueError("Streaming Jev requests are not supported by qwen_audio_jev training yet.")
+    if task == "noul":
+        if "criteria" not in request and "range" not in request:
+            criteria = [0, 1]
+        else:
+            criteria = aliased("criteria", "range", [0, 1])
+    else:
+        criteria = aliased("criteria", "range")
+    criteria = _jev_criteria(task, criteria)
+    audio = request.get("audio")
+    if isinstance(audio, str):
+        audio = [audio]
+    if not isinstance(audio, list) or not 1 <= len(audio) <= 2:
+        raise ValueError("Exactly 1 or 2 audio attachments are required.")
+    roles = request.get("audio_roles")
+    if roles is None:
+        roles = ["input"] * len(audio)
+    if len(roles) != len(audio) or any(role not in {"input", "reference", "comparison"} for role in roles):
+        raise ValueError("Audio roles must match the attachment count.")
+    qid = request.get("question_id", "q1")
+    if not isinstance(qid, str) or not qid.strip():
+        raise ValueError("Question ID must be nonempty.")
+    audio_paths = []
+    for path in audio:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Audio path must be nonempty.")
+        if "://" in path:
+            raise ValueError("Audio must be a local file path.")
+        resolved = os.path.abspath(os.path.join(audio_root, os.path.expanduser(path)))
+        if not os.path.isfile(resolved) or os.path.getsize(resolved) <= 0:
+            raise ValueError(f"Local audio file is missing or empty: {resolved}")
+        audio_paths.append(resolved)
+    normalized = {
+        "task": task,
+        "question": question,
+        "criteria": criteria,
+        "question_id": qid,
+        "audio_roles": list(roles),
+    }
+    return task, normalized, audio_paths
+
+
+@DATA_TRANSFORM_REGISTRY.register("qwen_audio_jev")
+def process_sample_qwen_audio_jev(
+    sample: Dict[str, Any],
+    tokenizer: "PreTrainedTokenizer" = None,
+    processor: Any = None,
+    max_seq_len: int = 2048,
+    mel_filters_path: str | None = None,
+    audio_root: str | None = None,
+    window_size: int = 6000,
+    frames_per_token: int = 16,
+    **kwargs,
+) -> List[Dict[str, Any]]:
+    """Pack one labelled Jev audio decision request (Choice/Noul/Score).
+
+    Reads the upstream labelled JSONL row shape (``id``, ``split``, ``request``,
+    ``target``) and reproduces the upstream prompt and audio packing: system
+    request JSON, ``<|audio_start|><|FUNAUDIO:i|><|audio_end|>`` prompt spans
+    tokenized into audio placeholder tokens, and a trailing ``<decide>`` token
+    whose hidden state feeds the three decision heads.
+    """
+    from .multimodal.audio_utils import load_audio_from_path, whisper_log_mel_spectrogram
+
+    if tokenizer is None:
+        tokenizer = getattr(processor, "tokenizer", None) or processor
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        raise ValueError("The qwen_audio_jev data transform needs a tokenizer.")
+    if not isinstance(sample, dict) or "request" not in sample or "target" not in sample:
+        raise ValueError("A qwen_audio_jev record needs `request` and `target` fields.")
+    if "split" in sample and sample["split"] != "train":
+        raise ValueError("Training requires split=train; make a validation or test split for evaluation.")
+    request = sample["request"]
+    if not isinstance(request, dict):
+        raise ValueError("`request` must be a JSON object.")
+    request = {str(key): value for key, value in request.items()}
+    if audio_root is None:
+        audio_root = "."
+    try:
+        task, normalized, audio_paths = _jev_normalize_request(request, audio_root)
+    except ValueError as error:
+        raise ValueError(f"Invalid qwen_audio_jev request: {error}") from error
+    target = sample["target"]
+    _jev_validate_target(task, normalized["criteria"], target)
+
+    criteria = normalized["criteria"]
+    request_criteria = (
+        {"true": "The proposition in the question is true.", "false": "The proposition in the question is false."}
+        if task == "noul" and criteria == [0, 1]
+        else criteria
+    )
+    question_data = {"type": task, "instructions": normalized["question"], "criteria": request_criteria}
+    request_object = {
+        "state": {
+            "audio": [{"id": f"audio_{index}", "role": role} for index, role in enumerate(normalized["audio_roles"])]
+        },
+        "model": JEV_MODEL_NAME,
+        "questions": {normalized["question_id"]: question_data},
+    }
+    request_text = _jev_compact(request_object)
+    if JEV_DECISION_TOKEN in request_text or JEV_STREAMING_DECISION_TOKEN in request_text:
+        raise ValueError("Request text must not contain reserved decision tokens.")
+    system = f"{JEV_SYSTEM}\n\n{request_text}"
+    user_content = (
+        "".join(f"<|audio_start|><|FUNAUDIO:{index}|><|audio_end|>" for index in range(len(audio_paths)))
+        + JEV_DECISION_TOKEN
+    )
+
+    try:
+        decision_token_id = _get_exact_token_id(tokenizer, JEV_DECISION_TOKEN)
+    except ValueError as error:
+        raise ValueError("The checkpoint tokenizer must encode <decide> as one trained token.") from error
+    if tokenizer.encode(JEV_DECISION_TOKEN, add_special_tokens=False) != [decision_token_id]:
+        raise ValueError("The checkpoint tokenizer must encode <decide> as one trained token.")
+    if mel_filters_path is None:
+        mel_filters_path = os.path.join(getattr(tokenizer, "name_or_path", "") or "", "mel_filters.npz")
+    if not os.path.isfile(mel_filters_path):
+        raise ValueError(f"Cannot find mel_filters.npz at {mel_filters_path}; set data.mm_configs.mel_filters_path.")
+    mel_filters = _jev_mel_filters(os.path.abspath(mel_filters_path))
+
+    encode = tokenizer.encode
+    input_ids = list(encode(f"<|im_start|>system\n{system}<|im_end|>\n"))
+    input_ids.extend(encode("<|im_start|>user\n"))
+    waveforms = {}
+    for index, path in enumerate(audio_paths):
+        waveform = torch.from_numpy(load_audio_from_path(path, sample_rate=16000)).float()
+        if waveform.numel() == 0:
+            raise ValueError(f"Audio file decoded to zero samples: {path}")
+        waveforms[str(index)] = waveform
+
+    parts = JEV_AUDIO_MARKER_RE.split(user_content)
+    speech_features: List[torch.Tensor] = []
+    feature_lengths: List[int] = []
+    spans: List[tuple[int, int]] = []
+    for index, part in enumerate(parts):
+        if index % 2 == 0:
+            if part:
+                input_ids.extend(encode(part))
+            continue
+        signals = [waveforms[key] for key in part.split(",")]
+        waveform = signals[0] if len(signals) == 1 else torch.cat(signals)
+        features = whisper_log_mel_spectrogram(waveform, mel_filters)
+        frames = int(waveform.numel() // 160)
+        if features.shape != (frames, 128):
+            raise ValueError(f"Unexpected mel feature shape {tuple(features.shape)} for {frames} frames.")
+        count = _jev_audio_token_count(frames, window_size, frames_per_token)
+        begin = len(input_ids)
+        input_ids.extend([AUDIO_INPUT_INDEX] * count)
+        speech_features.append(features)
+        feature_lengths.append(frames)
+        spans.append((begin, count))
+
+    if len(input_ids) > max_seq_len:
+        audio_tokens = sum(count for _, count in spans)
+        raise ValueError(
+            f"Audio packing failed: request requires {len(input_ids)} tokens "
+            f"({audio_tokens} audio, {len(input_ids) - audio_tokens} non-audio); "
+            f"max_seq_len is {max_seq_len}. Shorten the audio or prompt."
+        )
+    if not input_ids or input_ids[-1] != decision_token_id or input_ids.count(decision_token_id) != 1:
+        raise ValueError("Audio packing failed: expected exactly one decision token at the end.")
+
+    length = len(input_ids)
+    active_choice = torch.tensor([IGNORE_INDEX], dtype=torch.long)
+    active_noul = torch.tensor([float(IGNORE_INDEX)], dtype=torch.float32)
+    active_score = torch.tensor([float(IGNORE_INDEX)], dtype=torch.float32)
+    choice_counts = torch.tensor([0], dtype=torch.long)
+    score_counts = torch.tensor([0], dtype=torch.long)
+    if task == "choice":
+        active_choice = torch.tensor([list(criteria).index(target)], dtype=torch.long)
+        choice_counts = torch.tensor([len(criteria)], dtype=torch.long)
+    elif task == "noul":
+        active_noul = torch.tensor([float(target)], dtype=torch.float32)
+    else:
+        active_score = torch.tensor([float(target)], dtype=torch.float32)
+        score_counts = torch.tensor([len(criteria)], dtype=torch.long)
+
+    return [
+        {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.ones(length, dtype=torch.long),
+            "position_ids": torch.arange(length, dtype=torch.long),
+            "labels": torch.full((length,), IGNORE_INDEX, dtype=torch.long),
+            "choice_labels": active_choice,
+            "choice_counts": choice_counts,
+            "noul_labels": active_noul,
+            "score_labels": active_score,
+            "score_counts": score_counts,
+            "audio_features": torch.cat(speech_features, dim=0),
+            "audio_feature_lengths": torch.tensor(feature_lengths, dtype=torch.long),
+            "audio_spans": torch.tensor(spans, dtype=torch.long),
+            "audio_num_attachments": torch.tensor([len(speech_features)], dtype=torch.long),
+            "audio_sample_length": torch.tensor([length], dtype=torch.long),
+        }
+    ]
 
 
 @DATA_TRANSFORM_REGISTRY.register("kimi_k3")
