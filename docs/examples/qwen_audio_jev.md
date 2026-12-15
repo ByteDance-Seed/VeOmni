@@ -51,7 +51,9 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
 - VeOmni loads JSONL through `datasets`/Arrow, which unifies the schema across all rows and files of one dataset load.
   Keep one task (and one `target` type) per dataset load: run one task per training run, or load different tasks from
   independently loaded dataset sources (e.g. separate entries in a multisource config), because separate files placed
-  together under one `data.train_path` are still combined by a single `load_dataset` call and cast to one schema. For
+  together under one `data.train_path` are still combined by a single `load_dataset` call and cast to one schema. The
+  default `interleave` multisource type requires aligned schemas, so mixed-schema sources need
+  `data.multisource_datasets_type: veomni_weighted_multisource` with `data.datasets_type: iterable`. For
   Choice requests whose option sets differ between rows, encode `criteria` as a list of names /
   `{name, description}` records or as a JSON-encoded string (both are parsed per row); a dict-form `criteria` shares
   one key set across the load because Arrow fills keys missing from a row with `null` descriptions.
