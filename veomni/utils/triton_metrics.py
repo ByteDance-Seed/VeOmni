@@ -20,6 +20,7 @@ import threading
 from time import perf_counter_ns
 
 
+# TorchInductor AsyncCompile and C++ autograd threads can invoke Triton hooks off the main thread.
 _LOCK = threading.Lock()
 _TLS = threading.local()
 _INSTALLED = False

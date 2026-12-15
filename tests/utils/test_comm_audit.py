@@ -20,9 +20,13 @@ import torch
 import torch.distributed as dist
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed import parallel_state
 from veomni.trainer.callbacks.comm_audit_callback import CommAuditCallback
 from veomni.utils.comm_audit import CommAuditor
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 @pytest.fixture

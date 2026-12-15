@@ -28,6 +28,7 @@ import torch.nn as nn
 
 import veomni.trainer.base as base_trainer_module
 import veomni.trainer.callbacks.metrics_callback as metrics_cb_module
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.arguments.arguments_types import CommAuditConfig, MetricsConfig, OffloadConfig, TrainingArguments
 from veomni.arguments.omni_arguments_types import OmniTrainingArguments
 from veomni.data.data_collator import MainCollator
@@ -43,6 +44,9 @@ from veomni.trainer.callbacks import (
     write_crash_snapshot,
 )
 from veomni.trainer.text_trainer import TextTrainer
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 class _BlockWithOps(nn.Module):
@@ -194,6 +198,7 @@ def test_metrics_log_callback_end_to_end_lifecycle(tmp_path, monkeypatch):
 
     fake_frames = {"ok": 10}
     monkeypatch.setattr(metrics_cb_module, "_read_dynamo_frames_ok", lambda: fake_frames["ok"])
+    monkeypatch.setattr(metrics_cb_module.count_flops, "is_device_flops_known", lambda: True)
     monkeypatch.setattr(metrics_cb_module.count_flops, "get_device_flops", lambda unit="T": 989.0)
 
     cb.on_train_begin(trainer.state)
@@ -1226,7 +1231,6 @@ def test_local_device_memory_snapshot_enriched_fields(monkeypatch):
     )
     monkeypatch.setattr(metrics_cb_module, "get_device_type", lambda: "accelerator")
     monkeypatch.setattr(metrics_cb_module, "get_torch_device", lambda: fake_dev)
-    monkeypatch.setattr(metrics_cb_module, "get_device_mem_info", None)
 
     snap = metrics_cb_module._collect_local_device_memory_snapshot()
     assert snap["device_used_gb"] == pytest.approx(16.0)

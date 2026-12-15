@@ -35,41 +35,21 @@ import psutil
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.tensor import DTensor as _DTensor
 
 from veomni.ops.registry import VeomniOp
 from veomni.utils import count_flops, logging
 from veomni.utils.device import (
+    get_allocator_config_info,
+    get_device_mem_info,
     get_device_name,
     get_device_type,
     get_torch_device,
     synchronize,
 )
+from veomni.utils.triton_metrics import maybe_install_triton_hooks
 
 from .base import Callback, TrainerState
-
-
-try:
-    from veomni.utils.device import get_device_mem_info
-except ImportError:
-    get_device_mem_info = None  # type: ignore[assignment]
-
-try:
-    from veomni.utils.device import get_allocator_config_info
-except ImportError:
-    get_allocator_config_info = None  # type: ignore[assignment]
-
-try:
-    from veomni.utils.triton_metrics import maybe_install_triton_hooks
-except ImportError:
-    maybe_install_triton_hooks = None  # type: ignore[assignment]
-
-try:
-    from torch.distributed.tensor import DTensor as _DTensor
-except ImportError:
-    try:
-        from torch.distributed._tensor import DTensor as _DTensor  # type: ignore[no-redef]
-    except ImportError:
-        _DTensor = None  # type: ignore[assignment]
 
 
 logger = logging.get_logger(__name__)
@@ -331,64 +311,6 @@ def _collect_env_snapshot(environ: Optional[Mapping[str, str]] = None) -> Dict[s
     return snapshot
 
 
-def _get_device_mem_info_safe(device_mod: Any = None) -> Optional[Tuple[int, int]]:
-    """Query `(free_bytes, total_bytes)` from driver memory info without stream synchronization."""
-    if get_device_mem_info is not None:
-        try:
-            return get_device_mem_info(device_mod)
-        except Exception:
-            pass
-    if device_mod is None and get_device_type() == "cpu":
-        return None
-    dev = get_torch_device() if device_mod is None else device_mod
-    mem_info_fn = getattr(dev, "mem_get_info", None)
-    if not callable(mem_info_fn):
-        return None
-    try:
-        free_b, total_b = mem_info_fn()
-        if total_b and int(total_b) > 0:
-            return int(free_b), int(total_b)
-    except Exception:
-        pass
-    return None
-
-
-def _get_allocator_config_info_safe() -> Dict[str, Any]:
-    """Return active caching-allocator env configuration across device backends."""
-    if get_allocator_config_info is not None:
-        try:
-            info = get_allocator_config_info()
-            if isinstance(info, dict):
-                return info
-        except Exception:
-            pass
-
-    dev_type = get_device_type()
-    if dev_type == "cpu":
-        candidates: Tuple[str, ...] = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF")
-    else:
-        candidates = (f"PYTORCH_{dev_type.upper()}_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
-
-    source_var: Optional[str] = None
-    raw_conf = ""
-    for var in candidates:
-        val = os.environ.get(var, "").strip()
-        if val:
-            source_var = var
-            raw_conf = val
-            break
-
-    tokens = [tok.strip().lower().replace(" ", "") for tok in raw_conf.split(",") if tok.strip()]
-    expandable = any(tok == "expandable_segments:true" for tok in tokens)
-    caching_disabled = os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING", "0") not in ("0", "")
-    return {
-        "env_var": source_var,
-        "raw": raw_conf or None,
-        "expandable_segments": expandable,
-        "caching_active": not caching_disabled,
-    }
-
-
 def _detect_accelerator_runtime_version() -> Optional[str]:
     torch_ver_mod = getattr(torch, "version", None)
     dev_type = get_device_type()
@@ -407,16 +329,12 @@ def _detect_accelerator_runtime_version() -> Optional[str]:
 
 def _detect_hardware_device_name() -> str:
     dev_type = get_device_type()
-    hw_name = get_device_name()
-    if dev_type != "cpu":
-        dev_mod = get_torch_device()
-        if hasattr(dev_mod, "get_device_name"):
-            try:
-                if not hasattr(dev_mod, "is_available") or dev_mod.is_available():
-                    hw_name = str(dev_mod.get_device_name())
-            except Exception:
-                pass
-    return str(hw_name)
+    if dev_type == "cpu":
+        return "cpu"
+    try:
+        return str(get_device_name())
+    except Exception:
+        return str(dev_type)
 
 
 def _detect_vram_total_gb() -> Optional[float]:
@@ -1040,7 +958,7 @@ def _collect_local_device_memory_snapshot() -> Dict[str, Any]:
         "large_pool_reserved_gb": None,
         "small_pool_reserved_gb": None,
         "num_ooms": None,
-        "allocator_conf": _get_allocator_config_info_safe(),
+        "allocator_conf": get_allocator_config_info(),
     }
     if get_device_type() == "cpu":
         return snapshot
@@ -1058,7 +976,7 @@ def _collect_local_device_memory_snapshot() -> Dict[str, Any]:
         if hasattr(dev_mod, "max_memory_allocated"):
             snapshot["max_allocated_gb"] = _safe_float(dev_mod.max_memory_allocated() / (1024**3))
 
-        mem_info = _get_device_mem_info_safe(dev_mod)
+        mem_info = get_device_mem_info(dev_mod)
         if mem_info is not None:
             free_b, total_b = mem_info
             used_b = max(0, total_b - free_b)
@@ -1234,11 +1152,7 @@ class MetricsLogCallback(Callback):
         self._adam_update_rms_last: Optional[float] = None
         self._clip_eligible_steps: set[int] = set()
 
-        if maybe_install_triton_hooks is not None:
-            try:
-                maybe_install_triton_hooks()
-            except Exception:
-                pass
+        maybe_install_triton_hooks()
 
     def _get_args(self) -> Any:
         core = _unwrap_trainer_core(self.trainer)
@@ -1389,18 +1303,10 @@ class MetricsLogCallback(Callback):
         model_config = _resolve_model_config(self.trainer)
         model_type = getattr(model_config, "model_type", None) if model_config is not None else None
 
-        is_known_fn = getattr(count_flops, "is_device_flops_known", None)
-        if callable(is_known_fn):
-            try:
-                flops_known = bool(is_known_fn())
-            except Exception:
-                flops_known = False
-        else:
-            try:
-                raw_peak = float(count_flops.get_device_flops("T"))
-                flops_known = math.isfinite(raw_peak) and raw_peak > 0
-            except Exception:
-                flops_known = False
+        try:
+            flops_known = bool(count_flops.is_device_flops_known())
+        except Exception:
+            flops_known = False
 
         peak_tflops: Optional[float] = None
         if flops_known:
@@ -1411,21 +1317,9 @@ class MetricsLogCallback(Callback):
             if peak_tflops is None:
                 flops_known = False
 
-        has_est_fn = getattr(count_flops, "has_flops_estimator", None)
-        if callable(has_est_fn):
-            try:
-                flops_estimator_supported = bool(has_est_fn(model_config))
-            except TypeError:
-                flops_estimator_supported = bool(has_est_fn(model_type))
-            except Exception:
-                flops_estimator_supported = False
-        elif model_config is not None:
-            try:
-                counter = count_flops.VeomniFlopsCounter(model_config)
-                flops_estimator_supported = model_type in getattr(counter, "estimate_func", {})
-            except Exception:
-                flops_estimator_supported = False
-        else:
+        try:
+            flops_estimator_supported = bool(count_flops.has_flops_estimator(model_config))
+        except Exception:
             flops_estimator_supported = False
 
         roots = _iter_trainer_nn_modules(self.trainer)
@@ -1467,7 +1361,7 @@ class MetricsLogCallback(Callback):
                 "max_seq_len": getattr(data_args, "max_seq_len", None),
                 "seed": getattr(train_args, "seed", None),
             },
-            "allocator": _get_allocator_config_info_safe(),
+            "allocator": get_allocator_config_info(),
             "env": _collect_env_snapshot(),
             "startup_timing": self._startup_timing_base,
         }

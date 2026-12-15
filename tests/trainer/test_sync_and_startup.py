@@ -138,11 +138,11 @@ def test_train_step_defers_scalar_materialization_until_after_zero_grad(monkeypa
     base.on_step_end = lambda **kw: (events.append("on_step_end"), recorded.update(kw))
 
     def _fake_base_fwd_bwd(mb):
-        events.append(f"fwd_bwd_{mb['idx']}")
+        events.append(f"fwd_bwd_{mb['idx'][0]}")
         return torch.tensor(2.0), {"ce_loss": torch.tensor(2.0)}, {"metric_a": torch.tensor(4.0)}
 
     base.forward_backward_step = _fake_base_fwd_bwd
-    micro_batches = [{"idx": 0}, {"idx": 1}]
+    micro_batches = [{"idx": [0]}, {"idx": [1]}]
 
     if trainer_kind == "base":
         driver = base
@@ -157,7 +157,7 @@ def test_train_step_defers_scalar_materialization_until_after_zero_grad(monkeypa
         driver.base = base
         driver.training_task = "online_training"
         driver.forward_backward_step = lambda mb: (
-            events.append(f"fwd_bwd_{mb['idx']}"),
+            events.append(f"fwd_bwd_{mb['idx'][0]}"),
             (torch.tensor(2.0), {"dit_loss": torch.tensor(2.0)}),
         )[1]
     else:
@@ -165,7 +165,7 @@ def test_train_step_defers_scalar_materialization_until_after_zero_grad(monkeypa
         driver.base = base
         driver.policy_model = model
         driver.forward_backward_step = lambda mb: (
-            events.append(f"fwd_bwd_{mb['idx']}"),
+            events.append(f"fwd_bwd_{mb['idx'][0]}"),
             (torch.tensor(2.0), {"dpo_loss": torch.tensor(2.0)}),
         )[1]
 
@@ -204,7 +204,7 @@ def test_mean_global_loss_sp_device_tensor_avoids_item_sync(monkeypatch):
 
     def _fake_dist_all_reduce(tensor, op=None, group=None):
         all_reduce_calls.append((tensor.shape, group))
-        tensor.mul_(2.0)
+        tensor.add_(tensor.clone())
 
     monkeypatch.setattr(loss_utils.dist, "all_reduce", _fake_dist_all_reduce)
 

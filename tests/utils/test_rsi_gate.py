@@ -21,6 +21,9 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import pytest
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils.rsi_gate import (
     build_markdown_summary,
     compare_runs,
@@ -28,6 +31,9 @@ from veomni.utils.rsi_gate import (
 from veomni.utils.rsi_gate import (
     main as rsi_gate_main,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _write_run_dir(

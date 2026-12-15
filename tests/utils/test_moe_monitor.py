@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils import moe_monitor
 from veomni.utils.moe_monitor import (
     EXTERNAL_RECORD_ROUTERS,
@@ -46,6 +47,9 @@ from veomni.utils.moe_monitor import (
     register_router_extractor,
     set_active_monitor,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 # ---------------------------------------------------------------------------

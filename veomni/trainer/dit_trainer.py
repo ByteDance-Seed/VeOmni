@@ -619,23 +619,14 @@ class DiTTrainer:
         micro_batch_num_samples = [self._num_samples(micro_batch) for micro_batch in micro_batches]
         total_num_samples = sum(micro_batch_num_samples)
 
-<<<<<<< HEAD
-        for micro_step, micro_batch in enumerate(micro_batches):
-            self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
-            self._active_micro_batch = micro_batch
-            self.base._active_micro_batch = micro_batch
-            if self.training_task != "offline_embedding":
-                self.base.model_reshard(micro_step, num_micro_batches)
-                self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
-=======
         with torch.profiler.record_function("veomni/forward_backward"):
             for micro_step, micro_batch in enumerate(micro_batches):
+                self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
                 self._active_micro_batch = micro_batch
                 self.base._active_micro_batch = micro_batch
                 if self.training_task != "offline_embedding":
                     self.base.model_reshard(micro_step, num_micro_batches)
                     self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
->>>>>>> c1cab7dbe ([trainer, utils, distributed, models] perf: defer scalar syncs, add StartupTimer and stage profiling)
 
                 loss: torch.Tensor
                 loss_dict: Dict[str, torch.Tensor]

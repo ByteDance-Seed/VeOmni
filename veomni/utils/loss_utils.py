@@ -47,7 +47,9 @@ def count_loss_token(batches: Union[list[dict[str, torch.Tensor]], dict[str, tor
                         token_name = key.split("_labels")[0]
                         token_len.setdefault(f"{token_name}_tokens", torch.tensor(0))
                 return
-            token_len["foundation_tokens"] += torch.sum(obj["labels"] != IGNORE_INDEX)  # text tokens
+            token_len["foundation_tokens"] = token_len["foundation_tokens"] + torch.sum(
+                obj["labels"] != IGNORE_INDEX
+            )  # text tokens
 
             for key in obj.keys():
                 if key.endswith("_labels"):
@@ -72,10 +74,12 @@ def _reduce_scalar_sum_device(
     group: Any = None,
 ) -> torch.Tensor:
     """All-reduce a scalar token count on ``device`` without a GPU->CPU ``.item()`` sync."""
+    is_float = isinstance(value, float) or (isinstance(value, torch.Tensor) and value.is_floating_point())
+    dtype = torch.float32 if is_float else torch.int64
     if isinstance(value, torch.Tensor):
-        tensor = value.detach().to(device=device, dtype=torch.float32).reshape(())
+        tensor = value.detach().to(device=device, dtype=dtype).reshape(())
     else:
-        tensor = torch.tensor(float(value), device=device, dtype=torch.float32)
+        tensor = torch.tensor(value, device=device, dtype=dtype)
     dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
     return tensor
 
@@ -121,14 +125,18 @@ def mean_global_loss(
             all_reduced_len = global_micro_batches_token_len[f"{loss_name}_tokens"]
 
         if isinstance(all_reduced_len, torch.Tensor) and is_tensor_loss:
-            denom = all_reduced_len.detach().to(device=cur_loss.device, dtype=cur_loss.dtype)
+            denom = all_reduced_len.detach().to(device=cur_loss.device, dtype=torch.float32)
             cur_tok = (
-                cur_token_len.detach().to(device=cur_loss.device, dtype=cur_loss.dtype)
+                cur_token_len.detach().to(device=cur_loss.device, dtype=torch.float32)
                 if isinstance(cur_token_len, torch.Tensor)
-                else cur_token_len
+                else float(cur_token_len)
             )
-            scaled = cur_loss * cur_tok / denom.clamp_min(1) * ps.fsdp_size
-            cur_loss = torch.where(denom > 0, scaled, torch.zeros_like(cur_loss))
+            weight = torch.where(
+                denom > 0,
+                cur_tok / denom.clamp_min(1.0) * float(ps.fsdp_size),
+                torch.zeros_like(denom),
+            )
+            cur_loss = (cur_loss.float() * weight).to(dtype=cur_loss.dtype)
         elif all_reduced_len != 0:
             cur_tok = (
                 cur_token_len.detach().to(device=cur_loss.device, dtype=cur_loss.dtype)
@@ -164,12 +172,15 @@ def reduce_global_loss_token(
     if all_reduce is _DEFAULT_ALL_REDUCE and dist.is_initialized():
         keys = list(micro_batches_token_len.keys())
         device = torch.device(get_device_type())
+        vals = [micro_batches_token_len[k] for k in keys]
+        any_float = any(isinstance(v, float) or (isinstance(v, torch.Tensor) and v.is_floating_point()) for v in vals)
+        dtype = torch.float32 if any_float else torch.int64
         packed = torch.stack(
             [
-                value.detach().to(device=device, dtype=torch.float32).reshape(())
+                value.detach().to(device=device, dtype=dtype).reshape(())
                 if isinstance(value, torch.Tensor)
-                else torch.tensor(float(value), device=device, dtype=torch.float32)
-                for value in (micro_batches_token_len[k] for k in keys)
+                else torch.tensor(value, device=device, dtype=dtype)
+                for value in vals
             ]
         )
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)

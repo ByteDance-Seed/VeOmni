@@ -437,6 +437,7 @@ def test_the_fixture_restores_every_device_not_just_the_current_one():
         device_module.set_device(previous_device)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_device_memory_helpers_handle_cpu_and_mocks(monkeypatch):
     monkeypatch.setattr(device, "get_device_type", lambda: "cpu")
     assert device.get_device_mem_info() is None
@@ -467,6 +468,7 @@ def test_device_memory_helpers_handle_cpu_and_mocks(monkeypatch):
     reset_peak_memory_stats(broken_device)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("backend", ["CUDA", "NPU", "MLU", "XPU", "CPU"])
 def test_allocator_config_precedence(monkeypatch, backend):
     monkeypatch.setattr(device, "get_device_type", lambda: backend.lower())
@@ -495,6 +497,7 @@ def test_allocator_config_precedence(monkeypatch, backend):
     assert device.get_allocator_config_info()["env_var"] == "PYTORCH_ALLOC_CONF"
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_device_peak_is_paired_before_max_and_shares_compile_reduction(monkeypatch):
     gib = 1024**3
     events = []
@@ -536,6 +539,7 @@ def test_device_peak_is_paired_before_max_and_shares_compile_reduction(monkeypat
     assert metrics["_extra_max_reduced"] == [10, 8]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("driver_counters", [True, False])
 def test_allocator_churn_is_local_step_delta(monkeypatch, driver_counters):
     stats = {"segment.all.allocated": 50, "segment.all.freed": 41, "num_ooms": 4}
@@ -562,6 +566,7 @@ def test_allocator_churn_is_local_step_delta(monkeypatch, driver_counters):
     assert deltas() == (0, 0, 0)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing(monkeypatch):
     helper._reset_memory_meter_state()
     state = {
@@ -672,6 +677,7 @@ def test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing(mo
     assert m3["max_num_alloc_retries"] == 5
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_padding_guard_and_step_timing_in_meter(monkeypatch):
     # Verify padding guard on bare object.__new__(EnvironMeter) without __init__.
     bare = object.__new__(helper.EnvironMeter)
@@ -721,6 +727,7 @@ def test_padding_guard_and_step_timing_in_meter(monkeypatch):
     assert "environ/padding_micro_batches" not in fallback_metrics
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_omni_meter_padding_dummy_items_and_timing_fallback(monkeypatch):
     monkeypatch.setattr(omni_helper.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(omni_helper, "all_reduce", lambda values, **kwargs: list(values))
@@ -757,6 +764,7 @@ def test_omni_meter_padding_dummy_items_and_timing_fallback(monkeypatch):
     assert meter._dummy_items == 0
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("omni", [False, True])
 def test_skew_uses_only_existing_reductions(monkeypatch, omni):
     calls = []

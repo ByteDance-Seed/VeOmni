@@ -20,12 +20,16 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils.profile_summary import (
     _main,
     export_profile_summary,
     merge_intervals_us,
     summarize_chrome_trace,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _write_gzip_trace(path: Path, payload: dict) -> Path:
