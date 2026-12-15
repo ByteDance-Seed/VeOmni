@@ -18,6 +18,10 @@ python scripts/download_hf_data.py \
 
 This downloads all train and test Parquet files from the Hub into `./ultrafeedback_binarized/`.
 
+DPO supports binary supervision masks. Example-level fields, message-level fields
+and chat-template outputs must omit `loss_weight` and `loss_weights` or set them
+to `None`. Non-null values are rejected before training the batch.
+
 ---
 
 ## Step 2 — Prepare the model
