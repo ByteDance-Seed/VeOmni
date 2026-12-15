@@ -36,7 +36,7 @@ def _ue8m0_scale(amax: Tensor) -> Tensor:
     exponent = ((bits >> 23) & 0xFF) - 127
     log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
     # Use integer multiplication instead of tensor ``<< 23`` to avoid Ascend
-    # CANN AICPU ``LeftShift`` fallback (exponent + 127 <= 254 for finite amax).
+    # CANN AICPU ``LeftShift`` fallback (log2_ceil + 127 <= 247 <= 254 for finite amax).
     return ((log2_ceil + 127) * (1 << 23)).view(torch.float32)
 
 

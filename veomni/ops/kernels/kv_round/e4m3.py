@@ -53,8 +53,9 @@ def _round_e4m3_bits(values: Tensor) -> Tensor:
     code = torch.where(magnitude < (121 << 23), small_code, normal_code)
     # Use integer multiplication instead of tensor ``<< 20`` so Ascend CANN
     # stays on AI Core instead of falling back to AICPU ``LeftShift``, which
-    # can fail with 0x7110012 under memory pressure. Since clamped_mag <= 512.0,
-    # code <= 136 and ``code * (1 << 20)`` never overflows int32.
+    # can fail with 0x7110012 under memory pressure. Since clamped_mag <= 512.0
+    # (biased FP32 exponent 136), code <= (136 - 120) * 8 = 128 and
+    # ``code * (1 << 20)`` never overflows int32.
     normal_bits = code * (1 << 20) + (120 << 23)
     small_bits = (code.float() * (1.0 / 512.0)).view(torch.int32)
     decoded = torch.where(code < 8, small_bits, normal_bits)
