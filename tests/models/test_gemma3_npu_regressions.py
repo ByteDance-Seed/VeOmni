@@ -190,6 +190,7 @@ def test_gemma3_vlm_attention_mask_is_all_ones_hint_skips_only_the_full_mask():
     assert masks["sliding_attention"] is not None
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
     reason="Gemma 3 mask hint on a device mask requires a visible CUDA or NPU device",
