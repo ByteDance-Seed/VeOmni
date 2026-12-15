@@ -653,7 +653,7 @@ def test_checkpoint_profile_and_moe_callbacks_populate_telemetry_without_wandb()
     moe_cb = object.__new__(MoERouterMonitorCallback)
     moe_cb.monitor = SimpleNamespace(
         _last_step_range=(1, 2),
-        compute_metrics=lambda current_step, format_only_on=None: (
+        compute_metrics=lambda current_step, format_only_on=None, **kwargs: (
             {
                 "moe/expert_load_heatmap": object(),
                 "moe/max_vio/max": 0.42,
@@ -1165,19 +1165,22 @@ def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_
     cb = MetricsLogCallback(trainer)
     cb.on_train_begin(trainer.state)
 
-    # Step 1: on_step_begin should NOT arm _capture_modality_grads_next
-    trainer.state = TrainerState(global_step=0)
+    # Step 1: trainers increment global_step BEFORE on_step_begin -> should NOT arm on step 1
+    trainer.state = TrainerState(global_step=1)
     cb.on_step_begin(trainer.state)
     assert trainer.model._capture_modality_grads_next is False
-    trainer.state = TrainerState(global_step=1)
     trainer.step_train_metrics = {"training/total_loss": 1.2, "training/grad_norm": 1.0, "training/lr": 1e-4}
     cb.on_step_end(trainer.state, loss=1.2, grad_norm=1.0)
 
-    # Step 2: on_step_begin arms _capture_modality_grads_next -> runtime populates _pending_modality_grad_sq
+    # Step 2: on_step_begin arms _capture_modality_grads_next -> runtime populates last_modality_grad_sq
+    trainer.state = TrainerState(global_step=2)
     cb.on_step_begin(trainer.state)
     assert trainer.model._capture_modality_grads_next is True
-    trainer.model._pending_modality_grad_sq = torch.tensor([9.0, 0.0, 4.0, 16.0], dtype=torch.float64)
-    trainer.state = TrainerState(global_step=2)
+    trainer.model.last_modality_grad_sq = {
+        "vision": torch.tensor(9.0, dtype=torch.float64),
+        "connector": torch.tensor(4.0, dtype=torch.float64),
+        "language": torch.tensor(16.0, dtype=torch.float64),
+    }
     cb.on_step_end(trainer.state, loss=1.1, grad_norm=1.0)
     cb.on_train_end(trainer.state)
 

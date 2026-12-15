@@ -21,6 +21,7 @@ Provides callback system for customizing trainer behavior at various stages of t
 from .base import Callback, TrainerState
 from .channel_loss_callback import ChannelLossCallback, ChannelLossComputer
 from .checkpoint_callback import CheckpointCallback
+from .comm_audit_callback import CommAuditCallback
 from .evaluate_callback import EvaluateCallback
 from .global_state_callback import GlobalStateCallback
 from .metrics_callback import MetricsLogCallback, summarize_micro_batch_metadata, write_crash_snapshot
@@ -40,6 +41,7 @@ __all__ = [
     "ChannelLossCallback",
     "ChannelLossComputer",
     "CheckpointCallback",
+    "CommAuditCallback",
     "GlobalStateCallback",
     "EvaluateCallback",
     "MetricsLogCallback",

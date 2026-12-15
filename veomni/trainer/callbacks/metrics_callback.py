@@ -1602,18 +1602,36 @@ class MetricsLogCallback(Callback):
         has_pending_grad_sq = False
         if model_obj is not None:
             raw_pending = getattr(model_obj, "_pending_modality_grad_sq", None)
+            if raw_pending is None:
+                raw_pending = getattr(model_obj, "last_modality_grad_sq", None)
             if isinstance(raw_pending, torch.Tensor) and raw_pending.numel() == len(_MODALITIES):
                 pending_grad_sq = [float(x) for x in raw_pending.detach().to(dtype=torch.float64).cpu().tolist()]
                 has_pending_grad_sq = True
             elif isinstance(raw_pending, Mapping):
+                mod_keys: List[str] = []
+                tensor_vals: List[torch.Tensor] = []
                 for mod_name, val in raw_pending.items():
-                    if mod_name in _MODALITY_TO_IDX:
+                    if mod_name not in _MODALITY_TO_IDX:
+                        continue
+                    if isinstance(val, torch.Tensor):
+                        mod_keys.append(mod_name)
+                        tensor_vals.append(val.detach().reshape(()).to(dtype=torch.float64))
+                    else:
                         fval = _safe_float(val)
                         if fval is not None:
                             pending_grad_sq[_MODALITY_TO_IDX[mod_name]] += fval
                             has_pending_grad_sq = True
+                if tensor_vals:
+                    ref_dev = tensor_vals[0].device
+                    stacked = torch.stack([t.to(device=ref_dev) for t in tensor_vals])
+                    for mod_name, fval in zip(mod_keys, stacked.cpu().tolist()):
+                        if math.isfinite(float(fval)):
+                            pending_grad_sq[_MODALITY_TO_IDX[mod_name]] += float(fval)
+                            has_pending_grad_sq = True
             try:
                 model_obj._pending_modality_grad_sq = None
+                if hasattr(model_obj, "last_modality_grad_sq"):
+                    model_obj.last_modality_grad_sq = None
                 if hasattr(model_obj, "_capture_modality_grads_next"):
                     model_obj._capture_modality_grads_next = False
             except Exception:
@@ -1767,8 +1785,9 @@ class MetricsLogCallback(Callback):
         enabled, _warmup_steps, _sync_window, diagnostic_interval = self._get_metrics_config()
         if not enabled or diagnostic_interval <= 0:
             return
-        next_step = int(getattr(state, "global_step", 0)) + 1
-        if next_step % diagnostic_interval == 0:
+        # Every VeOmni trainer increments ``state.global_step`` before ``on_step_begin``.
+        step = int(getattr(state, "global_step", 0))
+        if step > 0 and step % diagnostic_interval == 0:
             model_obj = _resolve_model_obj(self.trainer)
             if model_obj is not None:
                 try:
@@ -2247,6 +2266,14 @@ class MetricsLogCallback(Callback):
         if router_metrics:
             record["router"] = router_metrics
 
+        comm_audit_metrics = {
+            k.removeprefix("comm_audit/"): _safe_float(v)
+            for k, v in env_metrics.items()
+            if k.startswith("comm_audit/") and isinstance(v, (int, float))
+        }
+        if comm_audit_metrics:
+            record["comm_audit"] = comm_audit_metrics
+
         lr_groups = {
             k.removeprefix("environ/"): _safe_float(v)
             for k, v in env_metrics.items()
@@ -2559,6 +2586,9 @@ class MetricsLogCallback(Callback):
                 "steady_triton_load_ms_total": steady_triton_load_ms_total,
                 "startup_timing": self._startup_timing_completed or self._startup_timing_base,
             }
+            raw_comm_audit = getattr(state, "comm_audit_summary", None)
+            if isinstance(raw_comm_audit, Mapping):
+                summary["comm_audit"] = {k: v for k, v in raw_comm_audit.items() if k != "ranks"}
 
             os.makedirs(output_dir, exist_ok=True)
             summary_path = os.path.join(output_dir, "run_summary.json")
