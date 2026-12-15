@@ -515,12 +515,15 @@ def _distributed_ep_fsdp2_worker(ckpt_dir: str) -> None:
         # 2D EP bias uses unfactored exp_avg_sq (so step 1 only validates finite update + DCP survival).
         assert torch.isfinite(model.experts.bias.full_tensor()).all()
 
-        # Save + load through production DistributedCheckpointer (with _ExtraParallelSavePlanner).
-        DistributedCheckpointer.save(ckpt_dir, {"model": model, "optimizer": opt})
+        # The proven MultiOptimizer protocol requires a completed step and explicit scheduler identity.
+        opt.zero_grad(set_to_none=True)
+        DistributedCheckpointer.save(ckpt_dir, {"model": model, "optimizer": opt, "_veomni_scheduler_object": None})
         dist.barrier()
 
         resumed_model, resumed_opt = _make_sharded_model_and_opt()
-        DistributedCheckpointer.load(ckpt_dir, {"model": resumed_model, "optimizer": resumed_opt})
+        DistributedCheckpointer.load(
+            ckpt_dir, {"model": resumed_model, "optimizer": resumed_opt, "_veomni_scheduler_object": None}
+        )
         dist.barrier()
 
         # Step 2: resumed run matches both live run and single-rank HF reference.
