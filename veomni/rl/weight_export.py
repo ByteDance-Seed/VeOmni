@@ -22,7 +22,7 @@ from typing import Callable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from ..distributed.parallel_state import get_parallel_state
 from ..utils import logging
@@ -50,12 +50,16 @@ def _to_full_tensor(
     *,
     ep_group: dist.ProcessGroup | None = None,
     ep_size: int = 1,
+    spec_info: object | None = None,
 ) -> torch.Tensor:
     """Materialize a DTensor (or plain Tensor) onto a dense full tensor.
 
-    Handles both standard FSDP2 1D DTensors and 2D (EP x EP-FSDP) DTensors,
-    including CPU-offloaded DTensors whose device mesh uses an NCCL GPU backend.
+    Handles standard FSDP2 1D DTensors, 2D (EP x EP-FSDP) DTensors, non-persistent
+    ExtraParallel parameters sharded across ``spec_info.para_mesh`` outside FSDP2,
+    and CPU-offloaded DTensors whose device mesh uses an NCCL GPU backend.
     """
+    del ep_group, ep_size
+    was_2d_dtensor = isinstance(param, DTensor) and param.device_mesh.ndim >= 2
     if isinstance(param, DTensor):
         local = getattr(param, "_local_tensor", None)
         if local is not None and local.device.type == "cpu" and torch.cuda.is_available():
@@ -69,10 +73,38 @@ def _to_full_tensor(
             )
             full = gpu_dtensor.full_tensor().cpu()
             del gpu_dtensor, gpu_local
-            return full
-        return param.full_tensor()
-    del ep_group, ep_size
-    return param
+        else:
+            full = param.full_tensor()
+    else:
+        full = param
+
+    if (
+        not was_2d_dtensor
+        and spec_info is not None
+        and getattr(spec_info, "persistent_fsdp_shard_dim", None) is None
+        and isinstance(getattr(spec_info, "placement", None), Shard)
+    ):
+        para_mesh = getattr(spec_info, "para_mesh", None)
+        if para_mesh is not None and para_mesh.size() > 1:
+            para_group = para_mesh.get_group()
+            para_size = para_mesh.size()
+            shard_dim = spec_info.placement.dim
+            was_cpu = full.device.type == "cpu"
+            if was_cpu and torch.cuda.is_available():
+                local_t = full.to(device=torch.cuda.current_device(), non_blocking=False).contiguous()
+                gathered = [torch.empty_like(local_t) for _ in range(para_size)]
+                dist.all_gather(gathered, local_t, group=para_group)
+                del local_t
+                full = torch.cat([g.cpu() for g in gathered], dim=shard_dim)
+                del gathered
+            else:
+                local_t = full.contiguous()
+                gathered = [torch.empty_like(local_t) for _ in range(para_size)]
+                dist.all_gather(gathered, local_t, group=para_group)
+                del local_t
+                full = torch.cat(gathered, dim=shard_dim)
+                del gathered
+    return full
 
 
 def _maybe_cast_and_move(
@@ -135,13 +167,17 @@ def export_hf_weights(
     ps = get_parallel_state()
     ep_group = ps.ep_group if ps.ep_enabled else None
     ep_size = ps.ep_size if ps.ep_enabled else 1
+    fqn2spec_info = (
+        getattr(model, "_fqn2spec_info", None) or getattr(_unwrap_model(model), "_fqn2spec_info", None) or {}
+    )
 
     with torch.no_grad():
         for name, param in model.named_parameters():
             clean_name = name.replace("_fsdp_wrapped_module.", "").replace("_orig_mod.", "")
             if skip_predicate is not None and skip_predicate(clean_name, param):
                 continue
-            full = _to_full_tensor(param.detach(), ep_group=ep_group, ep_size=ep_size)
+            spec_info = fqn2spec_info.get(clean_name) or fqn2spec_info.get(name)
+            full = _to_full_tensor(param.detach(), ep_group=ep_group, ep_size=ep_size, spec_info=spec_info)
             converted = conv(clean_name, full)
             for out_name, out_tensor in converted:
                 if split_fused_gate_up and out_name.endswith("gate_up_proj.weight") and out_tensor.ndim >= 2:
