@@ -1,5 +1,7 @@
 """Regression tests for VLM-style optimizer param groups + DCP resume."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch.distributed.checkpoint.state_dict import (
@@ -122,6 +124,33 @@ def test_build_optimizer_param_groups_keep_their_weight_decay():
         no_decay_modules=["LayerNorm"],
         no_decay_params=["bias"],
     )
+    weight_decay_by_name = {name: wd for name, (_, wd) in _lr_and_weight_decay_by_name(model, opt).items()}
+    assert weight_decay_by_name["visual.weight"] == 0.7
+    assert weight_decay_by_name["visual.bias"] == 0.0
+    assert weight_decay_by_name["lm_head.weight"] == 0.1
+
+
+def test_extra_parallel_optimizer_param_groups_keep_their_weight_decay(monkeypatch):
+    """The ExtraParallel+FSDP2 builder must apply a caller group's own weight_decay."""
+    import veomni.optim.optimizer as optimizer_module
+
+    model = _TinyVLM()
+    param_groups = _vlm_param_groups(model)
+    param_groups[0]["weight_decay"] = 0.7
+    parallel_state = SimpleNamespace(
+        dp_mode="fsdp2", any_extra_parallel_enabled=True, extra_parallel_names=[], dp_group=None
+    )
+    monkeypatch.setattr(optimizer_module, "get_parallel_state", lambda: parallel_state)
+
+    opt = build_optimizer(
+        model,
+        lr=2e-5,
+        weight_decay=0.1,
+        param_groups=param_groups,
+        no_decay_modules=["LayerNorm"],
+        no_decay_params=["bias"],
+    )
+
     weight_decay_by_name = {name: wd for name, (_, wd) in _lr_and_weight_decay_by_name(model, opt).items()}
     assert weight_decay_by_name["visual.weight"] == 0.7
     assert weight_decay_by_name["visual.bias"] == 0.0
