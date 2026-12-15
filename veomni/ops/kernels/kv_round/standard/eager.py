@@ -20,6 +20,7 @@ import torch
 from torch import Tensor
 
 from ....registry import SavedState
+from ..e4m3 import round_e4m3
 
 
 _FP8_MAX = 448.0
@@ -34,7 +35,9 @@ def _ue8m0_scale(amax: Tensor) -> Tensor:
     bits = scaled.view(torch.int32)
     exponent = ((bits >> 23) & 0xFF) - 127
     log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
-    return ((log2_ceil + 127) << 23).view(torch.float32)
+    # Use integer multiplication instead of tensor ``<< 23`` to avoid Ascend
+    # CANN AICPU ``LeftShift`` fallback (log2_ceil + 127 <= 247 <= 254 for finite amax).
+    return ((log2_ceil + 127) * (1 << 23)).view(torch.float32)
 
 
 def fp8_roundtrip(x: Tensor, block_size: int = 32, quant_features: int = -1) -> Tensor:
@@ -76,7 +79,7 @@ def fp8_roundtrip(x: Tensor, block_size: int = 32, quant_features: int = -1) -> 
     blocks = rows.reshape(rows.shape[0], n_blocks, block_size)
     amax = blocks.abs().amax(-1, keepdim=True).clamp_min(_AMAX_FLOOR)
     scale = _ue8m0_scale(amax)
-    quantized = (blocks / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).float()
+    quantized = round_e4m3((blocks / scale).clamp(-_FP8_MAX, _FP8_MAX))
     return (quantized * scale).reshape_as(x).to(orig_dtype)
 
 
