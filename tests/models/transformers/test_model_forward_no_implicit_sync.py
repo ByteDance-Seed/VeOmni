@@ -692,31 +692,41 @@ def test_no_implicit_sync_in_generated_forward(case):
         raise AssertionError(f"[{case.case_id}]\n" + "\n\n".join(problems))
 
 
-@pytest.mark.parametrize("boundaries", [[0, 4, 8], [0, 4, 8, 16]])
-def test_gemma4_packed_masks_have_no_implicit_sync(boundaries):
-    """Check full and sliding masks independently of the eager expert loop."""
+@pytest.mark.parametrize("lengths", [(4, 4), (4, 4, 8)])
+def test_gemma4_packed_masks_have_no_implicit_sync(lengths, monkeypatch):
+    """Check the collator path independently of the eager expert loop."""
     if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
         pytest.skip("Requires CUDA or NPU sync debug mode.")
     from tests.models.tiny_configs import tiny_gemma4_text_config
+    from veomni.data.data_collator import add_flash_attention_kwargs_from_position_ids
     from veomni.models.transformers.gemma4.modeling_gemma4 import create_gemma4_masks
 
     config = tiny_gemma4_text_config()
     config.sliding_window = 2
     device = get_device_type()
     api = get_torch_device()
+    batch = {"position_ids": torch.cat([torch.arange(n) for n in lengths]).view(-1, 8)}
+    add_flash_attention_kwargs_from_position_ids(batch)
     kwargs = dict(
         config=config,
-        inputs_embeds=torch.zeros(boundaries[-1] // 8, 8, config.hidden_size, device=device),
+        inputs_embeds=torch.zeros(*batch["position_ids"].shape, config.hidden_size, device=device),
         attention_mask=None,
         past_key_values=None,
-        position_ids=None,
-        cu_seq_lens_q=torch.tensor(boundaries, device=device, dtype=torch.int32),
-        attention_impl="eager",
-        packed_sequence_slices=tuple(zip(boundaries[:-1], boundaries[1:], strict=True)),
+        position_ids=batch["position_ids"].to(device),
+        cu_seq_lens_q=batch["cu_seq_lens_q"].to(device),
+        attention_impl="veomni_eager",
     )
-    reference = create_gemma4_masks(**{**kwargs, "packed_sequence_slices": None})
+    reference = create_gemma4_masks(**kwargs)
+    kwargs["packed_sequence_slices"] = batch["packed_sequence_slices"]
     create_gemma4_masks(**kwargs)
     synchronize()
+    if IS_NPU_AVAILABLE:
+        # NPU sync debug mode misses the CPU fallback for this operator.
+        def unexpected_assert(*args, **kwargs):
+            pytest.fail("Ascend packed masks must validate collator boundaries on the host")
+
+        monkeypatch.setattr(torch, "_assert_async", unexpected_assert)
+
     previous = api.get_sync_debug_mode()
     try:
         api.set_sync_debug_mode("error")
