@@ -107,10 +107,14 @@ def _chunked_dense_sparse_attn(
     query_chunk_size: int = SPARSE_QUERY_CHUNK,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Run ``dense_sparse_attn`` in query chunks, checkpointing each chunk when grads are enabled."""
+    # Accumulate KV gradients across chunks in FP32 so long sequences with many
+    # query chunks attending to the same compressed key do not lose updates to
+    # repeated BF16 rounding; ``dense_sparse_attn`` already promotes KV to FP32.
+    kv_compute = kv.float() if torch.is_grad_enabled() and kv.dtype != torch.float32 else kv
     outputs: list[Tensor] = []
     lses: list[Tensor] = []
     for q_chunk, idx_chunk in zip(q.split(query_chunk_size, dim=1), topk_idxs.split(query_chunk_size, dim=1)):
-        args = (q_chunk, kv, attn_sink, idx_chunk, sm_scale, return_lse)
+        args = (q_chunk, kv_compute, attn_sink, idx_chunk, sm_scale, return_lse)
         if torch.is_grad_enabled():
             # Recompute per-chunk gathered KV on backward to bound peak HBM on NPU.
             result = checkpoint(dense_sparse_attn, *args, use_reentrant=False, preserve_rng_state=False)

@@ -38,7 +38,7 @@ def _selected_student_scores(
     width = index_k.shape[1]
     offset = torch.arange(batch, device=q.device).view(-1, 1, 1) * width
     gathered = index_k.reshape(batch * width, -1).index_select(0, (selected + offset).flatten())
-    gathered = gathered.reshape(*selected.shape, index_k.shape[-1])
+    gathered = gathered.reshape(*selected.shape, index_k.shape[-1]).to(q.dtype)
     per_head = torch.einsum("bshd,bskd->bshk", q, gathered).float().relu()
     return (per_head * head_weights.float().unsqueeze(-1)).sum(dim=2).masked_fill(~reachable, -torch.inf)
 
@@ -73,6 +73,11 @@ def _bounded_indexer(
         num_blocks = (width + candidate_block_size - 1) // candidate_block_size
         emitted = torch.empty((batch, seq_len, num_blocks), dtype=torch.bool, device=device)
     students: list[Tensor] = []
+    # Accumulate differentiable index_k gradients across query chunks in FP32
+    # while casting gathered rows back to ``query.dtype`` to preserve scoring.
+    index_k_student = (
+        index_k.float() if return_scores and torch.is_grad_enabled() and index_k.dtype != torch.float32 else index_k
+    )
 
     for begin in range(0, seq_len, INDEXER_QUERY_CHUNK):
         end = min(begin + INDEXER_QUERY_CHUNK, seq_len)
@@ -113,7 +118,7 @@ def _bounded_indexer(
                 student_chunk = checkpoint(
                     _selected_student_scores,
                     q_chunk,
-                    index_k,
+                    index_k_student,
                     w_chunk,
                     selected,
                     reachable,
@@ -121,7 +126,7 @@ def _bounded_indexer(
                     preserve_rng_state=False,
                 )
             else:
-                student_chunk = _selected_student_scores(q_chunk, index_k, w_chunk, selected, reachable)
+                student_chunk = _selected_student_scores(q_chunk, index_k_student, w_chunk, selected, reachable)
             students.append(student_chunk)
 
     return output, (torch.cat(students, dim=1) if return_scores else None), emitted

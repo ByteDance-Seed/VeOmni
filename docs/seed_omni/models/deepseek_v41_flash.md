@@ -204,8 +204,8 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   - `deepseek_v41_text_encoder`: `cross_entropy_loss_implementation: liger_kernel`
     → `chunk_loss` (or `eager`);
   - `deepseek_v41_vision`: `attn_implementation: flash_attention_2` → a
-    registered NPU-compatible attention implementation (e.g., `sdpa` /
-    `veomni_sdpa` / `eager`).
+    registered Ulysses-compatible NPU attention implementation (e.g.,
+    `veomni_flash_attention_2` / `veomni_sdpa` / `veomni_eager`).
   The eager DSA indexer/attention paths chunk and checkpoint along the query/key
   axes, the shared block dequantizer decodes FP8/UE8M0 tensors via a cached
   device LUT, and quantized HF export (`quant_fp8_blockwise` /

@@ -189,9 +189,23 @@ _FP4_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 _MIN_AMAX = 1e-4
 
 
+def _ue8m0_scale_and_inv(amax: torch.Tensor, element_max: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return exact power-of-two ``scale`` and ``1 / scale`` as IEEE-754 FP32 tensors.
+
+    Constructing both powers of two from integer exponent bits (via multiplication
+    rather than tensor ``<< 23`` to stay on Ascend AI Core) avoids approximate
+    floating-point division error on Ascend NPU when scaling values that fall on
+    FP8/FP4 rounding midpoints.
+    """
+    exp = torch.ceil(torch.log2(amax.clamp_min(_MIN_AMAX) / element_max)).to(torch.int32)
+    scale = ((exp + 127).clamp(0, 254) * (1 << 23)).view(torch.float32)
+    inv_scale = ((127 - exp).clamp(1, 254) * (1 << 23)).view(torch.float32)
+    return scale, inv_scale
+
+
 def _ue8m0_scale(amax: torch.Tensor, element_max: float) -> torch.Tensor:
     """The power-of-two scale ``ue8m0`` stores: the smallest that fits ``amax`` in the element range."""
-    return torch.exp2(torch.ceil(torch.log2(amax.clamp_min(_MIN_AMAX) / element_max)))
+    return _ue8m0_scale_and_inv(amax, element_max)[0]
 
 
 def _encode_ue8m0_bits(scale: torch.Tensor) -> torch.Tensor:
@@ -229,8 +243,8 @@ def quant_fp8_blockwise(
     if weight.size(0) % out_block or weight.size(1) % in_block:
         raise ValueError(f"weight {tuple(weight.shape)} is not an integer number of {block} blocks")
     blocked = weight.float().unflatten(0, (-1, out_block)).unflatten(-1, (-1, in_block))
-    scale = _ue8m0_scale(blocked.abs().amax(dim=(1, 3)), FP8_E4M3_MAX)
-    values = (blocked / scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=(1, 3)), FP8_E4M3_MAX)
+    values = (blocked * inv_scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
     quantized = _encode_fp8_e4m3(values.flatten(2, 3).flatten(0, 1))
     return quantized, _encode_ue8m0(scale)
 
@@ -242,8 +256,8 @@ def quant_fp4_blockwise(weight: torch.Tensor, block: int = 32) -> tuple[torch.Te
     if weight.size(1) % block or block % 2:
         raise ValueError(f"weight {tuple(weight.shape)} does not split into blocks of {block} columns")
     blocked = weight.float().unflatten(-1, (-1, block))
-    scale = _ue8m0_scale(blocked.abs().amax(dim=-1), FP4_E2M1_MAX)
-    values = (blocked / scale[..., None]).flatten(1)
+    scale, inv_scale = _ue8m0_scale_and_inv(blocked.abs().amax(dim=-1), FP4_E2M1_MAX)
+    values = (blocked * inv_scale[..., None]).flatten(1)
     abs_vals = values.abs()
     midpoints = torch.tensor(_FP4_MIDPOINTS, dtype=torch.float32, device=weight.device)
     codes = torch.bucketize(abs_vals, midpoints).to(torch.uint8)
