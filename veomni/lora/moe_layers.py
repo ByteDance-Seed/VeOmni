@@ -150,7 +150,12 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from transformers.activations import SiLUActivation
+
+
+try:
+    from transformers.activations import SiLUActivation
+except ImportError:
+    SiLUActivation = nn.SiLU
 
 from ..distributed.parallel_state import get_parallel_state
 from ..utils import logging
