@@ -852,6 +852,25 @@ def test_deepseek_v4_triton_matches_eager(batch, heads, seqlen, head_dim, rope_d
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek-V4 Triton RoPE needs a GPU")
+def test_deepseek_v4_triton_offsets_above_int32():
+    pytest.importorskip("triton")
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
+        pytest.skip("Requires 12 GiB free for the large-address regression.")
+    eager = resolve_op("rope", "deepseek_v4", "eager").wrapper
+    other = resolve_op("rope", "deepseek_v4", "triton").wrapper
+    torch.manual_seed(7)
+    # A real 32769 * 128 * 512 view: its addresses pass 2^31 elements while the
+    # seq stride (65536) is still passed as int32, so ``rm * stride_x_seqlen``
+    # wraps at position 32768 (32768 * 65536 = 2^31). Only the last two
+    # positions are checked.
+    x, cos, sin = _dsv4_rope_inputs(1, 128, 2**31 // (128 * 512) + 1, 512, 64, True, torch.bfloat16)
+    expected = eager(x[:, :, -2:].contiguous(), cos[:, -2:].contiguous(), sin[:, -2:].contiguous(), unsqueeze_dim=1)
+    out = other(x, cos, sin, unsqueeze_dim=1)
+    torch.testing.assert_close(out[:, :, -2:], expected)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="DeepSeek-V4 Triton RoPE needs a GPU")
 def test_deepseek_v4_triton_inverse_rotation_round_trips():
     pytest.importorskip("triton")
     rope = resolve_op("rope", "deepseek_v4", "triton").wrapper
@@ -1118,6 +1137,47 @@ def test_wan_triton_matches_eager(seqlen: int, head_dim: int):
     out_e.backward(go)
     out_o.backward(go)
     assert torch.allclose(x_e.grad, x_o.grad, atol=ROPE_FUSED_GRAD_ATOL, rtol=ROPE_FUSED_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Wan Triton RoPE needs a GPU")
+@pytest.mark.parametrize("layout", ("dense", "varlen"))
+def test_wan_triton_offsets_above_int32(layout: str):
+    pytest.importorskip("triton")
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("Requires 10 GiB free for the large-address regression.")
+    torch.manual_seed(0)
+    head_dim = 128
+    seqlen = 2**31 // 4096 + 1
+    # 524289 real rows of 4096 elements: the last row starts at
+    # 524288 * 4096 = 2^31 while the row stride (4096) is still passed as int32.
+    # Only the tail rows are checked.
+    x = torch.randn(1, seqlen, 4096, device="cuda", dtype=torch.bfloat16)
+    angle = torch.randn(seqlen, 1, head_dim // 2, device="cuda", dtype=torch.float32)
+    freqs = torch.polar(torch.ones_like(angle), angle)
+    eager = resolve_op("rope", "wan", "eager").wrapper
+    if layout == "dense":
+        out = resolve_op("rope", "wan", "triton").wrapper(x, freqs, head_dim=head_dim)
+        expected = eager(x[:, -2:], freqs[-2:], head_dim=head_dim)
+        assert torch.allclose(out[:, -2:], expected, atol=ROPE_FUSED_ATOL, rtol=ROPE_FUSED_RTOL)
+    else:
+        # The packed path reaches the same row through ``start_idx * stride_x_seqlen``:
+        # the second sequence is the single last row.
+        from veomni.ops.kernels.rope.wan.triton import apply_rotary_interleaved
+
+        tail = x[0, -1].clone()
+        cu_seqlens = torch.tensor([0, seqlen - 1, seqlen], dtype=torch.int32, device="cuda")
+        apply_rotary_interleaved(
+            x.view(seqlen, -1, head_dim),
+            freqs.real.squeeze(1).contiguous(),
+            freqs.imag.squeeze(1).contiguous(),
+            cu_seqlens=cu_seqlens,
+            max_seqlen=seqlen - 1,
+            inplace=True,
+        )
+        # Positions restart at 0 inside a packed sequence, so the row takes freqs[0].
+        expected = eager(tail.view(1, 1, 4096), freqs[:1], head_dim=head_dim)
+        assert torch.allclose(x[0, -1], expected[0, 0], atol=ROPE_FUSED_ATOL, rtol=ROPE_FUSED_RTOL)
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU Wan RoPE needs NPU")

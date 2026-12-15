@@ -387,3 +387,35 @@ def test_matmul_persistent_preserves_ieee_fp32_precision_and_batch_invariance():
     )
     assert torch.equal(actual_mm, split_mm)
     assert torch.equal(actual_addmm, split_addmm)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="batch-invariant handlers require CUDA + Triton")
+@pytest.mark.parametrize("overflow", ("row_offset", "reduction_offset"))
+def test_mean_offsets_above_int32(overflow: str):
+    """``mean_kernel`` addresses more than 2^31 elements.
+
+    The tensors are real, not strided views: their tail sits past 2^31 bf16
+    elements while the stride of the overflowing product is still passed as
+    int32, so only the index arithmetic can wrap. Each case checks the rows
+    that read past 2^31.
+    """
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 8 * 2**30:
+        pytest.skip("Requires 8 GiB free for the large-address regression.")
+    if overflow == "row_offset":
+        # The last row starts at 524288 * 4096 = 2^31: ``m_idx * stride0`` wraps.
+        values = torch.ones(2**31 // 4096 + 1, 4096, device="cuda", dtype=torch.bfloat16)
+        values[-1] = 7.0
+        expected = torch.mean(values[-2:], dim=1)  # eager, taken before the patch is installed
+    else:
+        # Reduction index 32 sits at 32 * 2**26 = 2^31: ``n_offsets * stride1``
+        # wraps. Every output element reads that row, and it contributes 7 of the
+        # summed 39, so a wrong address that happens to be readable still fails.
+        values = torch.ones(1, 33, 2**26, device="cuda", dtype=torch.bfloat16)
+        values[0, 32] = 7.0
+        expected = torch.full((1, 2**26), 39 / 33, device="cuda", dtype=torch.bfloat16)
+
+    with batch_patch.set_batch_invariant_mode():
+        out = torch.mean(values, dim=1)
+
+    torch.testing.assert_close(out[-2:] if overflow == "row_offset" else out, expected)

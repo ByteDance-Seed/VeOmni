@@ -209,6 +209,39 @@ def test_triton_matches_eager(use_mask: bool, num_experts, top_k, num_layers, ba
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton load-balancing loss needs a GPU")
+def test_triton_row_offsets_above_int32():
+    pytest.importorskip("triton")
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 20 * 2**30:
+        pytest.skip("Requires 20 GiB free for the large-address regression.")
+    eager = resolve_op("load_balancing_loss", "standard", "eager").wrapper
+    other = resolve_op("load_balancing_loss", "standard", "triton").wrapper
+    torch.manual_seed(0)
+    rows, experts, top_k = 257, 256, 8
+    tiles = (8388609 + rows - 1) // rows
+    # Tiling ``base`` gives 8388737 real rows: row 8388608 sits at
+    # 8388608 * 256 = 2^31 while the row stride itself stays int32. Only the
+    # first and the last tile of the gradient are checked.
+    base = torch.randn(rows, experts, device="cuda", dtype=torch.bfloat16)
+    base_ref = base.float().requires_grad_(True)
+    loss_ref = eager(base_ref, _empty_mask("cuda"), top_k=top_k)
+    loss_ref.backward()
+
+    logits = base.repeat(tiles, 1).requires_grad_(True)
+    loss = other(logits, _empty_mask("cuda"), top_k=top_k)
+    loss.backward()
+
+    # Both normalize by total_weight**2: tiling the rows leaves the loss unchanged
+    # and scales each row's gradient by 1 / tiles.
+    assert torch.allclose(loss, loss_ref, atol=LB_FUSED_ATOL, rtol=LB_FUSED_RTOL)
+    # The fused backward returns the activation dtype, so ``logits.grad`` is bf16
+    # against an fp32 reference. The reference is normalized by total_weight**2
+    # and is O(1e-5) here, so LB_FUSED_GRAD_ATOL would exceed most entries.
+    for tile in (logits.grad[:rows], logits.grad[-rows:]):
+        assert torch.allclose(tile.float() * tiles, base_ref.grad, atol=1e-7, rtol=1.6e-2)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="triton load-balancing loss needs a GPU")
 def test_triton_zero_tokens_returns_connected_zero():
     pytest.importorskip("triton")
     gate_logits = torch.randn(0, 4, device="cuda", requires_grad=True)
