@@ -48,13 +48,11 @@ model:
     gradient_checkpointing:
       enable: true
     init_device: meta
-    # SP2 was tested with flash attention on the reduced fixture. The Ulysses
-    # adapter can repeat KV heads for larger groups. SP4 and eager SP are unverified.
+    # SP2 was tested with flash attention on the reduced fixture and eager
+    # attention on a tiny FP32 packed fixture. SP4 is unverified.
     ulysses_size: 1
-    # Expert parallelism is landed: `gemma4/parallel_plan.py` shards
-    # `experts.gate_up_proj` / `down_proj` on the expert axis, and ep=2/4 were
-    # verified equivalent on the reduced fixture. Keep 1 unless the memory win
-    # is needed.
+    # EP2/4 matched EP1 loss and gradient norm within tolerance on a reduced
+    # FP32 fixture. BF16 routing and accumulation can differ across EP sizes.
     ep_size: 1
     fsdp_config:
       fsdp_mode: fsdp2

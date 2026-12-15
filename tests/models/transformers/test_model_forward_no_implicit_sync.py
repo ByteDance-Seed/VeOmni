@@ -856,7 +856,7 @@ _ALLOWED_SYNCS[_PACKED_DSV4_FAST_PATH_ID] = {
         "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
         "merged_experts_act_fn_forward",
     ): (
-        "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate hit "
+        "HF-eager-only: the reference loop copies route counts to the host to iterate hit "
         "experts. This packed case forces eager_ops_config; production fused MoE "
         "bypasses the loop."
     ),
@@ -870,7 +870,7 @@ _ALLOWED_SYNCS["gemma4-text-eager"] = {
         "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
         "merged_experts_act_fn_forward",
     ): (
-        "HF-prod-pending-fix: the shared reference loop synchronizes to enumerate routed "
+        "HF-prod-pending-fix: the unsharded loop copies counts to the host once to iterate "
         "experts. The Ascend GELU fallback also executes this loop (PR #1601, discussion_r4911741272)."
     ),
 }

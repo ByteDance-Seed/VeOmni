@@ -103,17 +103,21 @@ Parallelism on this checkpoint:
 | Feature | Status on Ascend |
 |---|---|
 | FSDP2 | supported |
-| Expert parallel (`ep_size`) | supported — `experts.gate_up_proj` / `down_proj` shard on the expert axis; `ep_size` 2 and 4 verified equivalent on a layer-reduced fixture |
+| Expert parallel (`ep_size`) | Supported. EP2 and EP4 matched EP1 loss and gradient norm within tolerance on a layer-reduced FP32 fixture. BF16 results differ across EP sizes. |
 | Ulysses SP (`ulysses_size`) | SP2 verified with flash attention on a layer-reduced fixture at sequence length 64. Larger groups can repeat KV heads when divisibility permits. SP4 is unverified. |
 | Context parallel | not supported |
 | Packed sequences | supported when `past_key_values` is not passed; a packed call with a cache raises |
 
-Keep `ulysses_size: 1` with the default eager attention. Eager SP and long-context SP
-have not passed the same validation.
+Keep `ulysses_size: 1` with the default eager attention. Eager SP2 matched SP1 masks and
+logits on a tiny packed FP32 fixture. Long-context SP remains unverified.
 
 The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
 activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates
-to eager and no grouped GEMM is exercised. A fused GELU expert kernel is a follow-up.
+to eager and no grouped GEMM is exercised. The unsharded loop reads the expert counts
+once per nonempty layer. Sharded experts reuse the host offsets from all-to-all dispatch.
+FSDP2 can cast routing weights to BF16 at the sharded expert boundary. EP combine also
+accumulates weighted contributions in FP32, while the local loop rounds each contribution
+to the hidden dtype before adding it.
 
 ## Typical Launch & Profiling
 

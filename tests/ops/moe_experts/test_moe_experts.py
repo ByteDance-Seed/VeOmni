@@ -62,6 +62,8 @@ from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
+    get_device_type,
+    get_torch_device,
     is_sm90_or_above,
 )
 from veomni.utils.import_utils import is_fused_moe_available, is_quack_gemm_available
@@ -146,11 +148,15 @@ def _qwen3_moe_hf_experts(
     return experts(hidden, selected, routing), experts
 
 
-def test_standard_eager_matches_hf_qwen3_moe_experts():
+@pytest.mark.parametrize("repeated_routes", [False, True])
+def test_standard_eager_matches_hf_qwen3_moe_experts(repeated_routes):
     torch.manual_seed(0)
     num_tokens, num_experts, hidden_dim, ffn_dim, top_k = 8, 4, 16, 8, 2
     hidden = torch.randn(num_tokens, hidden_dim)
     routing, selected = _route(num_tokens, num_experts, top_k, hidden.device, hidden.dtype)
+    if repeated_routes:
+        # Repeated slots and an unused expert exercise stable grouping and empty slices.
+        selected = torch.tensor([[2, 2], [0, 2], [2, 0], [3, 3], [3, 2], [0, 0], [2, 3], [0, 3]])
     fc1_1 = torch.randn(num_experts, ffn_dim, hidden_dim)
     fc1_2 = torch.randn(num_experts, ffn_dim, hidden_dim)
     gate_up = torch.cat([fc1_1, fc1_2], dim=1).contiguous()
@@ -2421,6 +2427,49 @@ def test_an_unserved_activation_is_the_documented_compile_limit():
     compiled = torch.compile(_Row.apply, fullgraph=True, backend="eager")
     with pytest.raises(Exception, match="requires_grad_|Unsupported"):
         compiled(hidden, "relu").sum().backward()
+
+
+@pytest.mark.parametrize("counts", [(2, 0, 3), (0, 0, 0)])
+def test_eager_ep_uses_cached_boundaries_without_sync(counts):
+    """Local GELU experts reuse dispatch metadata, even on an empty rank."""
+    from veomni.ops.kernels.moe_experts.shared.act_fn_experts import _MergedExpertsActFnEP
+
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        pytest.skip("Requires accelerator sync debug mode.")
+    torch.manual_seed(12)
+    device = get_device_type()
+    api = get_torch_device()
+    x = torch.randn(sum(counts), 16, device=device, requires_grad=True)
+    gate_up = torch.randn(len(counts), 32, 16, device=device, requires_grad=True)
+    down = torch.randn(len(counts), 16, 16, device=device, requires_grad=True)
+    ends = torch.tensor(counts).cumsum(0)
+    bounds = ends.to(device)
+    bounds._cpu_tolist = ends.tolist()
+
+    def local():
+        return _MergedExpertsActFnEP.apply(x, bounds, gate_up, down, nn.functional.gelu)
+
+    expected = []
+    for i, chunk in enumerate(x.split(counts)):
+        gate, up = nn.functional.linear(chunk, gate_up[i]).chunk(2, dim=-1)
+        expected.append(nn.functional.linear(nn.functional.gelu(gate) * up, down[i]))
+    reference = torch.cat(expected)
+    local()
+    api.synchronize()
+    previous = api.get_sync_debug_mode()
+    try:
+        api.set_sync_debug_mode("error")
+        actual = local()
+    finally:
+        api.set_sync_debug_mode(previous)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    inputs = (x, gate_up, down)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), inputs),
+        torch.autograd.grad(reference.sum(), inputs),
+        atol=EAGER_GRAD_ATOL,
+        rtol=EAGER_GRAD_RTOL,
+    )
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
