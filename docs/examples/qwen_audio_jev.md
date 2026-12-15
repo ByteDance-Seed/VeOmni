@@ -48,11 +48,13 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
   released FunASR frontend uses FFmpeg, so resampled (non-16 kHz) clips can differ by resampling rounding.
 - `split` must be `train` when present (validation/test rows are rejected by the training transform, matching the
   upstream trainer). `target` is validated against `request`.
-- VeOmni loads JSONL through `datasets`/Arrow, which unifies the schema of a file across all rows: keep one task (and
-  one `target` type) per file, or split mixed-task data into separate files. For Choice requests whose option sets
-  differ between rows, encode `criteria` as a list of names / `{name, description}` records or as a JSON-encoded string
-  (both are parsed per row); a dict-form `criteria` shares one key set across the file because Arrow fills keys
-  missing from a row with `null` descriptions.
+- VeOmni loads JSONL through `datasets`/Arrow, which unifies the schema across all rows and files of one dataset load.
+  Keep one task (and one `target` type) per dataset load: run one task per training run, or load different tasks from
+  independently loaded dataset sources (e.g. separate entries in a multisource config), because separate files placed
+  together under one `data.train_path` are still combined by a single `load_dataset` call and cast to one schema. For
+  Choice requests whose option sets differ between rows, encode `criteria` as a list of names /
+  `{name, description}` records or as a JSON-encoded string (both are parsed per row); a dict-form `criteria` shares
+  one key set across the load because Arrow fills keys missing from a row with `null` descriptions.
 - The transform reproduces the upstream prompt exactly: system message `You are an audio decision model. Base each
   answer on the supplied audio.` plus the compact request JSON, then the user turn with
   `<|audio_start|><|FUNAUDIO:i|><|audio_end|>` spans tokenized into audio placeholder tokens and a trailing `<decide>`
