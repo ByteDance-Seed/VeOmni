@@ -307,9 +307,9 @@ class MultiOptimizer(Optimizer, Stateful):
         for opt in self.optimizers_dict.values():
             opt.step()
 
-    def zero_grad(self) -> None:
+    def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.optimizers_dict.values():
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=set_to_none)
 
     def state_dict(
         self,
