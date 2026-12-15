@@ -203,9 +203,9 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
     (`eager` / `torch_npu` / `cann`);
   - `deepseek_v41_text_encoder`: `cross_entropy_loss_implementation: liger_kernel`
     → `chunk_loss` (or `eager`);
-  - `deepseek_v41_vision`: `attn_implementation: flash_attention_2` → a
-    registered Ulysses-compatible NPU attention implementation (e.g.,
-    `veomni_flash_attention_2` / `veomni_sdpa` / `veomni_eager`).
+  - `deepseek_v41_vision`: `attn_implementation: flash_attention_2` →
+    `veomni_flash_attention_2` (preferred on NPU for Ulysses SP without
+    per-block host sync; `veomni_sdpa` / `veomni_eager` also work as fallbacks).
   The eager DSA indexer/attention paths chunk and checkpoint along the query/key
   axes, the shared block dequantizer decodes FP8/UE8M0 tensors via a cached
   device LUT, and quantized HF export (`quant_fp8_blockwise` /

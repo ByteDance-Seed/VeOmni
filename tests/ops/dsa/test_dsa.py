@@ -1596,10 +1596,13 @@ def test_dsa_deepseek_v41_npu_device_smoke():
 
     torch.manual_seed(31)
     # Use seq_len > SPARSE_QUERY_CHUNK (128) so NPU wrapper enters _chunked_dense_sparse_attn.
+    # Use strictly positive queries/weights and distinct per-key scales so every key and
+    # candidate block has a unique positive score (no ReLU zero ties across CPU vs NPU topk).
     batch, seq_len, heads, dim, comp_len, topk = 1, 140, 4, 16, 48, 8
-    q_idx = torch.randn(batch, seq_len, heads, dim)
-    k_idx = torch.randn(batch, comp_len, dim)
-    w_idx = torch.randn(batch, seq_len, heads) * 0.2
+    q_idx = torch.full((batch, seq_len, heads, dim), 0.25)
+    key_ranks = torch.randperm(comp_len, generator=torch.Generator().manual_seed(31)).float() + 1.0
+    k_idx = (key_ranks * 0.1).view(1, comp_len, 1).expand(batch, comp_len, dim).contiguous()
+    w_idx = torch.linspace(0.2, 0.5, heads).view(1, 1, heads).expand(batch, seq_len, heads).contiguous()
     range_starts = torch.zeros(seq_len, dtype=torch.int32)
     range_ends = torch.arange(1, seq_len + 1, dtype=torch.int32).clamp_max(comp_len)
 
