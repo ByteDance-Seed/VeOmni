@@ -61,6 +61,7 @@ from .arguments_types import (
     AcceleratorConfig,
     ChannelLossConfig,
     CheckpointConfig,
+    CommAuditConfig,
     DataloaderConfig,
     MetricsConfig,
     ModelArguments,
@@ -742,7 +743,12 @@ class OmniTrainingArguments:
     )
     moe_load_balance_monitor_interval: int = field(
         default=0,
-        metadata={"help": "MoE expert load heatmap interval. Not supported by OmniTrainer; must be <= 0 (disabled)."},
+        metadata={
+            "help": (
+                "Log MoE expert load metrics and optional heatmap every N steps. 0 = disabled. "
+                "Counts are reduced across DP/SP groups per router group."
+            )
+        },
     )
     training_task: OmniTrainingTask = field(
         default="online_training",
@@ -759,6 +765,7 @@ class OmniTrainingArguments:
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
+    comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
@@ -1036,10 +1043,6 @@ class OmniArguments:
                 "Make sure that `train.checkpoint.output_dir` is shared by all nodes. "
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
-
-        assert self.train.moe_load_balance_monitor_interval <= 0, (
-            "OmniTrainer does not support the MoE router monitor; set train.moe_load_balance_monitor_interval=0."
-        )
 
         self.train._derive_batch_config(self.model.accelerator)
 

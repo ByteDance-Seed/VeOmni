@@ -28,7 +28,7 @@ import torch.nn as nn
 
 import veomni.trainer.base as base_trainer_module
 import veomni.trainer.callbacks.metrics_callback as metrics_cb_module
-from veomni.arguments.arguments_types import MetricsConfig, OffloadConfig, TrainingArguments
+from veomni.arguments.arguments_types import CommAuditConfig, MetricsConfig, OffloadConfig, TrainingArguments
 from veomni.arguments.omni_arguments_types import OmniTrainingArguments
 from veomni.data.data_collator import MainCollator
 from veomni.ops.registry import VeomniOp
@@ -155,14 +155,36 @@ def test_metrics_config_defaults_and_validation():
     assert train_args.metrics.enable is True
     assert train_args.metrics.steady_warmup_steps == 3
     assert train_args.metrics.sync_steady_window is False
+    assert train_args.metrics.diagnostic_interval == 0
+    assert train_args.comm_audit.enable is False
+    assert train_args.comm_audit.start_step == 2
+    assert train_args.comm_audit.end_step == 5
 
-    omni_train_args = OmniTrainingArguments()
+    omni_train_args = OmniTrainingArguments(moe_load_balance_monitor_interval=10)
     assert omni_train_args.metrics.enable is True
     assert omni_train_args.metrics.steady_warmup_steps == 3
     assert omni_train_args.metrics.sync_steady_window is False
+    assert omni_train_args.metrics.diagnostic_interval == 0
+    assert omni_train_args.comm_audit.enable is False
+    assert omni_train_args.moe_load_balance_monitor_interval == 10
 
     with pytest.raises(ValueError, match="steady_warmup_steps"):
         MetricsConfig(steady_warmup_steps=-1)
+    with pytest.raises(ValueError, match="diagnostic_interval"):
+        MetricsConfig(diagnostic_interval=-2)
+    with pytest.raises(ValueError, match="diagnostic_interval"):
+        MetricsConfig(diagnostic_interval=True)
+
+    # CommAuditConfig validates end_step > start_step >= 1 when enabled
+    valid_audit = CommAuditConfig(enable=True, start_step=1, end_step=4)
+    assert valid_audit.start_step == 1
+    assert valid_audit.end_step == 4
+    with pytest.raises(ValueError, match="comm_audit"):
+        CommAuditConfig(enable=True, start_step=0, end_step=3)
+    with pytest.raises(ValueError, match="comm_audit"):
+        CommAuditConfig(enable=True, start_step=3, end_step=3)
+    with pytest.raises(ValueError, match="comm_audit"):
+        CommAuditConfig(enable=True, start_step=5, end_step=2)
 
 
 def test_metrics_log_callback_end_to_end_lifecycle(tmp_path, monkeypatch):
@@ -754,3 +776,461 @@ def test_environ_meter_to_metrics_log_callback_key_contract(tmp_path, monkeypatc
     assert rec["timing"]["max_rank_data_wait_s"] == pytest.approx(0.12)
     assert rec["throughput"]["padding_micro_batches"] == 1
     assert rec["lr_groups"] == {"lr_group_0": pytest.approx(1e-4), "lr_group_1": pytest.approx(2e-5)}
+
+
+def test_adaptive_robust_spike_detector_h20_baseline_and_negative_rl_losses():
+    # Exact 10-step 4x H20 Qwen3-8B baseline grad_norm sequence: Step 5 (34.95) must be the ONLY spike.
+    gn_detector = metrics_cb_module.AdaptiveRobustSpikeDetector(mode="log")
+    h20_grad_norms = [6.05, 11.48, 20.09, 5.46, 34.95, 7.15, 4.34, 1.93, 1.78, 1.69]
+    flagged_steps = []
+    for step, gn in enumerate(h20_grad_norms, start=1):
+        is_spike, _ = gn_detector.update(step, gn)
+        if is_spike:
+            flagged_steps.append(step)
+    assert flagged_steps == [5]
+
+    # Non-finite input must NOT wipe detector history, and Winsorization prevents a 1000x spike from blinding step+1.
+    det2 = metrics_cb_module.AdaptiveRobustSpikeDetector(mode="log")
+    for s in range(1, 6):
+        assert det2.update(s, 1.0)[0] is False
+    assert det2.update(6, float("nan")) == (False, None)
+    assert det2.update(7, 1000.0)[0] is True
+    assert det2.update(8, 20.0)[0] is True
+    # 3+ consecutive spikes escape Winsorization so genuine regime shifts adapt instead of locking forever.
+    assert det2.update(9, 20.0)[0] is True
+    for s in range(10, 18):
+        det2.update(s, 20.0)
+    assert det2.update(18, 20.0)[0] is False
+
+    # Loss detector (linear_rel): handles negative RL losses, catches upward jumps, ignores downward convergence.
+    rl_det = metrics_cb_module.AdaptiveRobustSpikeDetector(mode="linear_rel")
+    for step, loss_val in enumerate([-2.0, -2.1, -1.9, -2.05], start=1):
+        assert rl_det.update(step, loss_val)[0] is False
+    assert rl_det.update(5, -0.5)[0] is True  # Upward jump (+75% of |median|) -> spike
+    assert rl_det.update(6, -5.0)[0] is False  # Downward drop (improving RL loss) -> never a spike
+
+    # Positive baseline_after loss trajectory -> zero false positives.
+    pos_det = metrics_cb_module.AdaptiveRobustSpikeDetector(mode="linear_rel")
+    h20_losses = [1.223, 1.458, 1.814, 1.494, 1.459, 1.326, 1.234, 1.256, 1.311, 1.107]
+    assert [s for s, lv in enumerate(h20_losses, start=1) if pos_det.update(s, lv)[0]] == []
+
+
+def test_git_provenance_dirty_sha1_and_env_secret_redaction(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "tracked.py")
+    git("commit", "-m", "initial")
+
+    clean_prov = metrics_cb_module._detect_git_provenance(repo_root=repo)
+    assert clean_prov["git_commit"] is not None and len(clean_prov["git_commit"]) == 40
+    assert clean_prov["git_dirty"] is False
+    assert clean_prov["git_dirty_count"] == 0
+    assert clean_prov["git_dirty_files"] == []
+    assert clean_prov["git_diff_sha1"] is None
+
+    # Dirty tracked file + new untracked source file
+    (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "new_kernel.py").write_text("def k(): return 1\n", encoding="utf-8")
+    dirty1 = metrics_cb_module._detect_git_provenance(repo_root=repo)
+    assert dirty1["git_dirty"] is True
+    assert dirty1["git_dirty_count"] == 2
+    assert set(dirty1["git_dirty_files"]) == {"tracked.py", "new_kernel.py"}
+    assert dirty1["git_diff_sha1"] is not None and len(dirty1["git_diff_sha1"]) == 12
+
+    # Changing untracked file content produces a distinct diff SHA-1
+    (repo / "new_kernel.py").write_text("def k(): return 2\n", encoding="utf-8")
+    dirty2 = metrics_cb_module._detect_git_provenance(repo_root=repo)
+    assert dirty2["git_diff_sha1"] != dirty1["git_diff_sha1"]
+
+    # Env snapshot keeps allowlisted perf/allocator keys and strips all credential-like names
+    env_snap = metrics_cb_module._collect_env_snapshot(
+        {
+            "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            "NCCL_DEBUG": "WARN",
+            "VEOMNI_CUSTOM_FLAG": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+            "VEOMNI_API_TOKEN": "super-secret-tok",
+            "VEOMNI_SECRET_KEY": "dont-log-me",
+            "TRITON_CACHE_PASSWORD": "pw",
+            "NCCL_AUTH_COOKIE": "cookie",
+            "VEOMNI_WEBHOOK_URL": "https://hooks.example.com/abc",
+            "UNRELATED_VAR": "ignored",
+        }
+    )
+    assert env_snap == {
+        "NCCL_DEBUG": "WARN",
+        "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+        "TOKENIZERS_PARALLELISM": "false",
+        "VEOMNI_CUSTOM_FLAG": "1",
+    }
+
+
+def test_profiler_straddle_leak_exclusion_and_enriched_summary_blocks(tmp_path):
+    output_dir = str(tmp_path / "enriched_run")
+    trainer = _build_mock_trainer(output_dir=output_dir, warmup_steps=3)
+    trainer.args.train.empty_cache_steps = 9
+    trainer.args.train.profile = SimpleNamespace(enable=True, start_step=5, end_step=7)
+    trainer.args.model.optimizer = SimpleNamespace(max_grad_norm=1.0)
+    trainer.state.startup_timing = {
+        "dist_setup_s": 1.2,
+        "model_build_s": 5.4,
+        "dataloader_init_s": 0.3,
+        "ckpt_load_s": 0.0,
+    }
+
+    cb = MetricsLogCallback(trainer)
+    cb.on_train_begin(trainer.state)
+
+    manifest = json.loads((tmp_path / "enriched_run" / "run_manifest.json").read_text(encoding="utf-8"))
+    assert "git_dirty" in manifest and "allocator" in manifest and "env" in manifest
+    assert manifest["startup_timing"]["model_build_s"] == pytest.approx(5.4)
+
+    # Mirror the exact baseline_after pattern:
+    # Steps 1-3 warmup; Step 4 steady; Steps 5-7 profiler_active (big +0.384 GiB RSS & +0.50 GiB non_pytorch jump);
+    # Steps 8-10 steady (flat: +0.00001 GiB RSS, +0.0005 GiB/step non_pytorch).
+    h20_gn = [6.05, 11.48, 20.09, 5.46, 34.95, 7.15, 4.34, 1.93, 1.78, 1.69]
+    rss_seq = [2.122, 2.124, 2.126, 2.1333, 2.158, 2.516, 2.5169, 2.516930, 2.516933, 2.516941]
+    non_pt_seq = [3.00, 3.05, 3.08, 3.10, 3.30, 3.55, 3.60, 3.6000, 3.6005, 3.6010]
+
+    for idx in range(10):
+        step = idx + 1
+        prof = 5 <= step <= 7
+        trainer.state = TrainerState(
+            global_step=step,
+            epoch=0,
+            step_timing={
+                "data_wait_s": 0.01,
+                "fwd_bwd_s": 4.40,
+                "optim_s": 0.25,
+                "step_compute_s": 4.66 + 0.02 * (idx % 3),
+                "profiler_active": 1.0 if prof else 0.0,
+            },
+        )
+        trainer.step_train_metrics = {
+            "training/total_loss": 1.5 - 0.03 * idx,
+            "training/grad_norm": h20_gn[idx],
+            "training/lr": 1e-4,
+        }
+        trainer.step_env_metrics = {
+            "training/step_time(s)": 4.66 + 0.02 * (idx % 3),
+            "training/mfu(%)": 54.5,
+            "training/tflops_per_gpu": 81.0,
+            "consume_tokens(M)": 0.032 * step,
+            "max_memory_allocated(GB)": 39.15,
+            "max_memory_reserved(GB)": 48.37,
+            "memory/step_peak_allocated(GB)": 39.15,
+            "memory/step_peak_reserved(GB)": 48.37,
+            "memory/vram_total(GB)": 95.0,
+            "memory/device_used(GB)": 48.37 + non_pt_seq[idx],
+            "memory/peak_device_used(GB)": 48.37 + non_pt_seq[idx],
+            "memory/non_pytorch(GB)": non_pt_seq[idx],
+            "memory/inactive_split_peak(GB)": 0.25,
+            "memory/step_device_allocs": 4 if step == 9 else 1,  # step 9 is empty_cache_steps -> excluded!
+            "memory/step_device_frees": 4 if step == 9 else 0,
+            "memory/step_ooms": 0,
+            "memory/proc_rss(GB)": rss_seq[idx],
+            "cpu_used_memory(GB)": 48.0,
+            "cpu_available_memory(GB)": 900.0,
+            "cpu_memory_usage(%)": 5.1,
+            "compile/triton_compiles_delta": 2 if step == 1 else 0,
+            "compile/triton_cache_hits_delta": 1 if step == 8 else 0,
+            "compile/triton_loads_delta": 1 if step == 8 else 0,
+            "compile/triton_load_ms": 3.5 if step == 8 else 0.0,
+            "timing/max_rank_step_time(s)": 4.70,
+            "timing/min_rank_step_time(s)": 4.65,
+            "timing/mean_rank_step_time(s)": 4.68,
+            "timing/straggler_ratio": 1.0108,
+            "timing/straggler_imbalance_ratio": 1.0043,
+            "multimodal/vision_tokens_sum": 1024.0,
+            "multimodal/vision_tokens_max_over_mean": 1.15,
+            "multimodal/flops_max_over_mean": 1.08,
+            "tokens/max_over_mean": 1.04,
+            "tokens/seqlen_sq_max_over_mean": 1.22,
+        }
+        cb.on_step_end(trainer.state, loss=1.5 - 0.03 * idx, grad_norm=h20_gn[idx])
+
+    cb.on_train_end(trainer.state)
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "enriched_run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[4]["grad_norm_spike"] is True
+    assert records[0]["grad_clipped"] is True
+    assert records[7]["compile"]["triton_cache_hits_delta"] == 1
+    assert records[7]["timing"]["straggler_imbalance_ratio"] == pytest.approx(1.0043)
+    assert records[7]["multimodal"]["vision_tokens_max_over_mean"] == pytest.approx(1.15)
+    assert records[7]["multimodal"]["seqlen_sq_max_over_mean"] == pytest.approx(1.22)
+
+    summary = json.loads((tmp_path / "enriched_run" / "run_summary.json").read_text(encoding="utf-8"))
+    assert "p95" in summary["steady_state"]["step_time_s"]
+    assert summary["steady_state"]["grad_norm"]["max"] == pytest.approx(5.46)
+
+    # Clean steady pairs are ONLY (8, 9) and (9, 10); (4, 8) straddles profiler steps 5..7 and MUST be excluded!
+    assert summary["outside_allocator_leak_mb_per_step"] == pytest.approx(0.0005 * 1024.0, abs=1e-3)
+    assert summary["vram"]["outside_allocator_leak_mb_per_step"] == pytest.approx(0.512, abs=1e-3)
+    assert summary["host_rss_growth_gb"] == pytest.approx(2.516941 - 2.516930, abs=1e-6)
+    assert summary["host_memory"]["proc_rss_growth_gb"] == pytest.approx(2.516941 - 2.516930, abs=1e-6)
+    assert summary["host_memory"]["system_used_max_pct"] == pytest.approx(5.1)
+
+    # Step 9 is empty_cache_steps -> steady_device_allocs_total sums only steps 4, 8, 10 => 3 (not 7!)
+    assert summary["steady_device_allocs_total"] == 3
+    assert summary["steady_triton_compiles_total"] == 0
+    assert summary["steady_triton_cache_hits_total"] == 1
+    assert summary["stability"]["grad_clip_steps"] == 10
+    assert summary["stability"]["grad_clip_rate"] == pytest.approx(1.0)
+    assert summary["stability"]["grad_norm_spike_steps"] == [5]
+    assert summary["stability"]["loss_spike_count"] == 0
+    assert summary["startup_timing"]["first_step_warmup_s"] is not None
+    assert summary["startup_timing"]["total_time_to_first_step_s"] >= 6.9
+
+
+def test_grad_clipped_omni_override_and_offline_embedding_exclusion(tmp_path):
+    # Case 1: OmniModelRuntime explicit per-module last_grad_clipped overrides naive global norm check
+    out_omni = str(tmp_path / "omni_clip")
+    trainer = _build_mock_trainer(output_dir=out_omni, warmup_steps=0)
+    trainer.args.train.profile = SimpleNamespace(enable=False, start_step=0, end_step=-1)
+    trainer.args.model.optimizer = SimpleNamespace(max_grad_norm=1.0)
+    trainer.model.last_grad_clipped = False  # Neither module clipped even though combined norm 1.13 > 1.0
+    cb = MetricsLogCallback(trainer)
+    cb.on_train_begin(trainer.state)
+    trainer.state = TrainerState(global_step=1)
+    trainer.step_train_metrics = {"training/total_loss": 1.0, "training/grad_norm": 1.13, "training/lr": 1e-4}
+    cb.on_step_end(trainer.state, loss=1.0, grad_norm=1.13)
+
+    trainer.model.last_grad_clipped = True  # Vision module clipped at 0.5 even though combined norm 0.67 < 1.0
+    trainer.state = TrainerState(global_step=2)
+    trainer.step_train_metrics = {"training/total_loss": 1.0, "training/grad_norm": 0.67, "training/lr": 1e-4}
+    cb.on_step_end(trainer.state, loss=1.0, grad_norm=0.67)
+    cb.on_train_end(trainer.state)
+
+    recs = [
+        json.loads(ln) for ln in (tmp_path / "omni_clip" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert recs[0]["grad_clipped"] is False
+    assert recs[1]["grad_clipped"] is True
+
+    # Case 2: offline_embedding ignores synthetic 0.0 grad_norm & loss
+    out_off = str(tmp_path / "offline_emb")
+    tr_off = _build_mock_trainer(output_dir=out_off, warmup_steps=0)
+    tr_off.args.train.profile = SimpleNamespace(enable=False, start_step=0, end_step=-1)
+    tr_off.args.train.training_task = "offline_embedding"
+    tr_off.args.model.optimizer = SimpleNamespace(max_grad_norm=1.0)
+    cb_off = MetricsLogCallback(tr_off)
+    cb_off.on_train_begin(tr_off.state)
+    for s in (1, 2):
+        tr_off.state = TrainerState(global_step=s)
+        tr_off.step_train_metrics = {"training/total_loss": 0.0, "training/grad_norm": 0.0, "training/lr": 0.0}
+        cb_off.on_step_end(tr_off.state, loss=0.0, grad_norm=0.0)
+    cb_off.on_train_end(tr_off.state)
+    summary_off = json.loads((tmp_path / "offline_emb" / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary_off["stability"]["grad_clip_rate"] is None
+    assert summary_off["steady_state"]["grad_norm"] is None
+
+
+def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_optimizer(tmp_path):
+    """Verify placement deduplication (DTensor/HSDP/EP-LoRA), SwapAdamW._host_states, and nested MultiOptimizer."""
+
+    class _FakePlacement:
+        def __init__(self, replicate: bool) -> None:
+            self._rep = replicate
+
+        def is_replicate(self) -> bool:
+            return self._rep
+
+        def is_shard(self) -> bool:
+            return not self._rep
+
+    class _FakeMesh:
+        def __init__(self, ranks: list[int]) -> None:
+            self._ranks = ranks
+
+        def get_local_rank(self, dim: int) -> int:
+            return self._ranks[dim]
+
+    class _FakeDTensorParam:
+        def __init__(self, local: torch.Tensor, placements, mesh) -> None:
+            self._local = local
+            self.placements = placements
+            self.device_mesh = mesh
+            self.is_meta = False
+            self.requires_grad = True
+
+        def to_local(self) -> torch.Tensor:
+            return self._local
+
+        def detach(self):
+            return self
+
+        def numel(self) -> int:
+            return self._local.numel()
+
+    # 1. Placement deduplication unit checks (HSDP [Replicate, Shard] + EP replicated LoRA)
+    ps_ep1 = SimpleNamespace(ep_enabled=True, ep_rank=1, dp_enabled=True, dp_rank=0)
+    hsdp_owner = _FakeDTensorParam(
+        torch.ones(4),
+        [_FakePlacement(True), _FakePlacement(False)],
+        _FakeMesh([0, 1]),
+    )
+    hsdp_dup = _FakeDTensorParam(
+        torch.ones(4),
+        [_FakePlacement(True), _FakePlacement(False)],
+        _FakeMesh([1, 0]),
+    )
+    assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, None, ps_ep1) is True
+    assert metrics_cb_module._rank_owns_unique_shard(hsdp_dup, None, ps_ep1) is False
+
+    lora_owner_model = SimpleNamespace(_ep_replicated_lora_param_ids={id(hsdp_owner)})
+    assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, lora_owner_model, ps_ep1) is False
+    ps_ep0 = SimpleNamespace(ep_enabled=True, ep_rank=0, dp_enabled=True, dp_rank=0)
+    assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, lora_owner_model, ps_ep0) is True
+
+    # 2. Full MetricsLogCallback diagnostic_interval=2 with SwapAdamW._host_states + nested MultiOptimizer
+    class _MultiModalToy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = nn.Module()
+            self.visual.weight = nn.Parameter(torch.full((4,), 2.0))
+            self.merger = nn.Module()
+            self.merger.weight = nn.Parameter(torch.full((4,), 3.0))
+            self.language_model = nn.Module()
+            self.language_model.weight = nn.Parameter(torch.full((4,), 4.0))
+
+    mm_model = _MultiModalToy()
+
+    # Leaf opt A: SwapAdamW-style host offload (zero-byte placeholder in .state, live moments in ._host_states)
+    zero_shell_m = torch.empty(4)
+    zero_shell_m.untyped_storage().resize_(0)
+    zero_shell_v = torch.empty(4)
+    zero_shell_v.untyped_storage().resize_(0)
+
+    # For visual.weight (4 elements, eps=1e-8):
+    # - 2 elements have v=0 -> sqrt(v)=0 < eps (underflow_cnt += 2), m=0 -> ratio=0
+    # - 1 element has m=20.0, v=1.0 -> |ratio| = 20/(1+1e-8) > 10 (extreme_cnt += 1)
+    # - 1 element has m=1.0, v=1.0 -> |ratio| ~= 1.0
+    swap_opt = SimpleNamespace(
+        state_offload=True,
+        param_groups=[{"params": [mm_model.visual.weight], "eps": 1e-8}],
+        state={mm_model.visual.weight: {"exp_avg": zero_shell_m, "exp_avg_sq": zero_shell_v}},
+        _host_states={
+            mm_model.visual.weight: {
+                "exp_avg": torch.tensor([0.0, 0.0, 20.0, 1.0]),
+                "exp_avg_sq": torch.tensor([0.0, 0.0, 1.0, 1.0]),
+            }
+        },
+    )
+
+    # Leaf opt B: standard AdamW state for merger + language_model (8 elements, all healthy ratio=0.5, no underflow)
+    std_opt = SimpleNamespace(
+        param_groups=[{"params": [mm_model.merger.weight, mm_model.language_model.weight], "eps": 1e-8}],
+        state={
+            mm_model.merger.weight: {
+                "exp_avg": torch.full((4,), 0.5),
+                "exp_avg_sq": torch.ones(4),
+            },
+            mm_model.language_model.weight: {
+                "exp_avg": torch.full((4,), -0.5),
+                "exp_avg_sq": torch.ones(4),
+            },
+        },
+    )
+
+    # Nested MultiOptimizer: outer Omni-style `.optimizers` wrapping inner veomni `.optimizers_dict`
+    inner_multi = SimpleNamespace(optimizers_dict={"swap_part": swap_opt, "std_part": std_opt})
+    outer_multi = SimpleNamespace(optimizers={"root": inner_multi})
+
+    output_dir = str(tmp_path / "diag_run")
+    trainer = _build_mock_trainer(output_dir=output_dir, warmup_steps=0)
+    trainer.args.train.profile = SimpleNamespace(enable=False, start_step=0, end_step=-1)
+    trainer.args.train.metrics = MetricsConfig(enable=True, steady_warmup_steps=0, diagnostic_interval=2)
+    trainer.model = SimpleNamespace(
+        model=mm_model,
+        model_config=SimpleNamespace(model_type="qwen3_vl"),
+        optimizer=outer_multi,
+        parallel_state=SimpleNamespace(ep_enabled=False, ep_rank=0, dp_enabled=False, dp_rank=0),
+        _capture_modality_grads_next=False,
+        _pending_modality_grad_sq=None,
+    )
+
+    cb = MetricsLogCallback(trainer)
+    cb.on_train_begin(trainer.state)
+
+    # Step 1: on_step_begin should NOT arm _capture_modality_grads_next
+    trainer.state = TrainerState(global_step=0)
+    cb.on_step_begin(trainer.state)
+    assert trainer.model._capture_modality_grads_next is False
+    trainer.state = TrainerState(global_step=1)
+    trainer.step_train_metrics = {"training/total_loss": 1.2, "training/grad_norm": 1.0, "training/lr": 1e-4}
+    cb.on_step_end(trainer.state, loss=1.2, grad_norm=1.0)
+
+    # Step 2: on_step_begin arms _capture_modality_grads_next -> runtime populates _pending_modality_grad_sq
+    cb.on_step_begin(trainer.state)
+    assert trainer.model._capture_modality_grads_next is True
+    trainer.model._pending_modality_grad_sq = torch.tensor([9.0, 0.0, 4.0, 16.0], dtype=torch.float64)
+    trainer.state = TrainerState(global_step=2)
+    cb.on_step_end(trainer.state, loss=1.1, grad_norm=1.0)
+    cb.on_train_end(trainer.state)
+
+    recs = [
+        json.loads(ln) for ln in (tmp_path / "diag_run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "diagnostics" not in recs[0]
+    diag = recs[1]["diagnostics"]
+    # Total 12 elements: 2 underflow => 2/12; 1 extreme (|ratio|=20 > 10)
+    assert diag["adam_underflow_ratio"] == pytest.approx(2.0 / 12.0)
+    assert diag["adam_extreme_ratio_count"] == 1
+    assert diag["adam_max_update_ratio"] == pytest.approx(20.0, rel=1e-5)
+    assert diag["modality_weight_rms"]["vision"] == pytest.approx(2.0)
+    assert diag["modality_weight_rms"]["connector"] == pytest.approx(3.0)
+    assert diag["modality_weight_rms"]["language"] == pytest.approx(4.0)
+    assert diag["modality_grad_norm"] == {
+        "vision": pytest.approx(3.0),
+        "connector": pytest.approx(2.0),
+        "language": pytest.approx(4.0),
+    }
+
+    summary = json.loads((tmp_path / "diag_run" / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["stability"]["adam_underflow_ratio_last"] == pytest.approx(2.0 / 12.0)
+    assert summary["stability"]["adam_extreme_ratio_count_max"] == 1
+    assert summary["stability"]["adam_max_update_ratio_max"] == pytest.approx(20.0, rel=1e-5)
+
+
+def test_local_device_memory_snapshot_enriched_fields(monkeypatch):
+    fake_dev = SimpleNamespace(
+        is_available=lambda: True,
+        memory_allocated=lambda: 10 * 1024**3,
+        memory_reserved=lambda: 12 * 1024**3,
+        max_memory_allocated=lambda: 11 * 1024**3,
+        mem_get_info=lambda: (80 * 1024**3, 96 * 1024**3),
+        memory_stats=lambda: {
+            "num_alloc_retries": 3,
+            "inactive_split_bytes.all.current": 512 * 1024**2,
+            "inactive_split_bytes.all.peak": 1 * 1024**3,
+            "reserved_bytes.large_pool.current": 10 * 1024**3,
+            "reserved_bytes.small_pool.current": 2 * 1024**3,
+            "num_ooms": 1,
+        },
+    )
+    monkeypatch.setattr(metrics_cb_module, "get_device_type", lambda: "accelerator")
+    monkeypatch.setattr(metrics_cb_module, "get_torch_device", lambda: fake_dev)
+    monkeypatch.setattr(metrics_cb_module, "get_device_mem_info", None)
+
+    snap = metrics_cb_module._collect_local_device_memory_snapshot()
+    assert snap["device_used_gb"] == pytest.approx(16.0)
+    assert snap["driver_free_gb"] == pytest.approx(80.0)
+    assert snap["non_pytorch_gb"] == pytest.approx(4.0)
+    assert snap["inactive_split_peak_gb"] == pytest.approx(1.0)
+    assert snap["large_pool_reserved_gb"] == pytest.approx(10.0)
+    assert snap["small_pool_reserved_gb"] == pytest.approx(2.0)
+    assert snap["num_ooms"] == 1
+    assert isinstance(snap["allocator_conf"], dict)

@@ -51,13 +51,18 @@ Inspect the generated JSON artifacts in `<output_dir>` and `<trace_dir>` in orde
 1. **Configuration & Bound Ops (`<output_dir>/run_manifest.json`)**:
    - Check `model.ops_bound`: confirm attention, RMSNorm, RoPE, SwiGLU, MoE, and cross-entropy bound to fused backends rather than silent `eager` or `sdpa` fallbacks.
    - Check `hardware.flops_known` and `hardware.peak_tflops_per_gpu` before trusting `mfu_pct`, and verify `parallel` (`fsdp_mode`, `ulysses_size`, `ep_size`) plus `memory_saving` flags (`gradient_checkpointing`, `activation_offload`, `torch_compile`).
+   - Check dirty workspace provenance (`git_commit`, `git_dirty`, `git_dirty_files`, `git_diff_sha1`), `allocator` (`expandable_segments`, `env_var`), allowlisted `env`, and `startup_timing` (`dist_setup_s`, `model_build_s`, `dataloader_init_s`, `ckpt_load_s`).
 
-2. **Steady-State Step & Memory Telemetry (`<output_dir>/run_summary.json` & `<output_dir>/metrics.jsonl`)**:
-   - Read `steady_state.step_time_s` (`p50`, `p90`, `cv`), `steady_state.tokens_per_s.p50`, and `steady_state.mfu_pct.p50` (`cv` sets your run-to-run noise floor).
+2. **Steady-State Step, Memory & Stability Telemetry (`<output_dir>/run_summary.json` & `<output_dir>/metrics.jsonl`)**:
+   - Read `steady_state.step_time_s` (`p50`, `p90`, `p95`, `cv`), `steady_state.tokens_per_s.p50`, `steady_state.mfu_pct.p50`, and `steady_state.grad_norm` (`cv` sets your run-to-run noise floor; `p95` exposes periodic tail stalls).
    - Check host/rank stalls in `<output_dir>/metrics.jsonl`:
      - High `timing.data_wait_s` or `timing.max_rank_data_wait_s` -> dataloader starvation (`num_workers`, prefetch, CPU tokenization/packing).
-     - High `timing.straggler_ratio` (`max_rank_step_s / min_rank_step_s > 1.08`) -> sequence length imbalance across DP ranks or MoE expert load skew.
-   - Check memory pressure: `memory_headroom_min_gb`, `lifetime_max_reserved_gb`, `steady_alloc_retries_total` (`> 0` means PyTorch caching allocator thrashing!), and `steady_recompiles_total` (`> 0` means dynamic-shape `torch.compile` guard churn).
+     - High `timing.straggler_ratio` (`max/min`) AND high `timing.straggler_imbalance_ratio` (`max/mean > 1.08`) -> genuine rank bottleneck (inspect `multimodal.*_max_over_mean`, `tokens_max_over_mean`, `seqlen_sq_max_over_mean`, or `router.*` MoE skew).
+   - Check `vram` and `host_memory` blocks in `<output_dir>/run_summary.json`:
+     - `vram.device_used_max_gb`, `vram.outside_allocator_max_gb`, `vram.outside_allocator_leak_mb_per_step` (computed over clean consecutive steady steps excluding `profiler_active` transitions), `vram.true_headroom_min_gb`, `max_frag_ratio`, `steady_device_allocs_total`, and `steady_alloc_retries_total` (`> 0` means caching-allocator thrashing).
+     - `host_memory.proc_rss_max_gb`, `host_memory.proc_rss_growth_gb`, `host_memory.proc_rss_steady_leak_mb_per_step`, and `host_memory.system_used_max_pct`.
+   - Check `stability` block & compilation churn: `nan_or_inf_steps`, `grad_clip_rate`, `grad_norm_spike_count`, `loss_spike_count`, `steady_recompiles_total`, `steady_triton_compiles_total`, and (when `--train.metrics.diagnostic_interval=N` is enabled) `adam_underflow_ratio_last` and `adam_extreme_ratio_count_max`.
+   - Optional opt-in deep diagnostics: enable `--train.metrics.diagnostic_interval=10` for low-frequency FSDP2 Adam moment underflow and per-modality weight/grad RMS checks, or `--train.comm_audit.enable=true --train.comm_audit.start_step=2 --train.comm_audit.end_step=5` for bounded-window collective route auditing.
 
 3. **Stream-Overlap Trace Breakdown (`<trace_dir>/profile_summary_latest.json`)**:
    Generated automatically when `train.profile.enable=true`, or run standalone on any `.json` / `.pt.trace.json.gz` / Ascend directory:
@@ -76,27 +81,36 @@ Inspect the generated JSON artifacts in `<output_dir>` and `<trace_dir>` in orde
 
 ---
 
-## Step 3: Enforce the 3 Hard Acceptance Gates
+## Step 3: Enforce the Quantitative Acceptance Gate (`veomni/utils/rsi_gate.py`)
 
-Re-run the candidate against the exact baseline command (`--train.checkpoint.output_dir=<candidate_dir>`). A candidate MUST pass all three gates to be kept:
+Re-run the candidate against the exact baseline command (`--train.checkpoint.output_dir=<candidate_dir>`), then evaluate all 4 guardrail pillars and win criteria mechanically with `veomni/utils/rsi_gate.py`:
 
-### 1. Correctness Gate
+```bash
+python3 -m veomni.utils.rsi_gate <baseline_dir> <candidate_dir> \
+  --mode rsi \
+  --output <candidate_dir>/gate_verdict.json
+```
+
+Pass `--strict-math` for pure systems/overlap/dataloader/communication edits (`max |Δloss| <= 1e-4`, `max rel Δgrad_norm <= 1e-3`); omit it for fused BF16 kernel / reduction-order changes (`<= 1%` relative loss, `<= 2.5%` relative `grad_norm`). Use `--mode regression` for non-regression CI checks (`PASS`/`FAIL`). The CLI prints a Markdown comparison table, writes `gate_verdict.json`, and exits `0` (`KEEP`/`PASS`) or `1` (`REVERT`/`FAIL`).
+
+A candidate MUST pass all checks to be kept:
+
+### 1. Correctness & Numerical Health Gate
 - Run unit tests for touched modules (`pytest tests/...`), `make quality`, `make check-agent-docs`, and device API checks:
   ```bash
   python3 tests/special_sanity/check_device_api_usage.py -d tasks && python3 tests/special_sanity/check_device_api_usage.py -d veomni && python3 tests/special_sanity/check_device_api_usage.py -d tests
   ```
-- `nan_or_inf_steps == 0` in `<candidate_dir>/run_summary.json`.
-- **Loss trajectory parity** (`loss_first_5`, `loss_last_5`, and step-by-step `loss` in `<candidate_dir>/metrics.jsonl` vs `<baseline_dir>/metrics.jsonl`):
-  - Pure systems/overlap/sync/dataloader changes: bitwise identical or `max |delta_loss| <= 1e-4`.
-  - Fused math kernels / BF16 reduction-order changes: bounded statistical parity with zero divergence trend, backed by forward + backward numerical parity tests against eager via `/veomni-new-op`.
+- Manifest compatibility (`device_type`, `device_name`, `world_size`, `model_type`, `seed`), `status == "completed"`, and `stability.nan_or_inf_steps == 0`.
+- Stepwise `loss` and `grad_norm` parity in `metrics.jsonl`, non-increasing `loss_spike_count` and `grad_norm_spike_count`, and `adam_extreme_ratio_count_max == 0` when `diagnostic_interval > 0`.
 
-### 2. Stability Gate
-- `steady_alloc_retries_total == 0` (no caching-allocator OOM thrashing in steady state).
-- `steady_recompiles_total == 0` (no steady-state `torch._dynamo` recompilation).
-- Safe `memory_headroom_min_gb` (do not push reserved memory onto the allocator cliff unless explicitly trading headroom with verified zero retries on max-length batches).
-- If a candidate crashes or OOMs, inspect `<candidate_dir>/crash_rank_<r>.json` (`phase`, `is_oom`, offending micro-batch shapes / `cu_seq_lens_q`, `inactive_split_bytes`, `traceback`) before formulating the next fix.
+### 2. Runtime Hygiene, VRAM & Host Memory Gate
+- `steady_alloc_retries_total == 0`, `steady_recompiles_total == 0`, `steady_triton_compiles_total == 0`, and `max_straggler_ratio <= max(1.08, baseline + 0.02)`.
+- `vram.device_used_max_gb` (or `allocator_reserved_max_gb`) `Δ <= +1.0 GiB`, `vram.outside_allocator_max_gb` `Δ <= +0.50 GiB`, and `vram.outside_allocator_leak_mb_per_step <= 1.0 MiB/step`.
+- `host_memory.proc_rss_max_gb` `Δ <= +4.0 GiB`, `system_used_max_pct <= 90%`, `proc_rss_steady_leak_mb_per_step <= 5.0 MiB/step`, and `step_time_s.p95` regression `<= +2.5%` with `p95/p50 <= max(1.10, baseline + 0.03)`.
+- If a candidate crashes or OOMs, inspect `<candidate_dir>/crash_rank_<r>.json` (`phase`, `is_oom`, offending micro-batch shapes / `cu_seq_lens_q`, `device_used_gb`, `non_pytorch_gb`, `inactive_split_peak_gb`, `allocator_conf`, `traceback`) before formulating the next fix.
 
-### 3. Performance Gate
-- Measurable improvement in `steady_state.step_time_s.p50` (and `steady_state.tokens_per_s.p50`): require `>= 2%` speedup **and** delta exceeding `2 * baseline.steady_state.step_time_s.cv`, **or** a meaningful reduction in `lifetime_max_allocated_gb` / `lifetime_max_reserved_gb` with zero throughput regression (`<= 0.5%` step-time delta).
+### 3. Performance Win Gate (`--mode rsi`)
+- **Throughput win**: `steady_state.step_time_s.p50` improves by `>= max(2.0%, 2.0 * baseline.steady_state.step_time_s.cv)` (with matching `tokens_per_s.p50` gain), **or**
+- **VRAM win**: `vram.device_used_max_gb` (or `allocator_reserved_max_gb`) drops by `>= max(1.0 GiB, 3.0%)` with `Δstep_time_p50 <= +0.5%` and `Δstep_time_p95 <= +1.5%`.
 - Verify in `<candidate_dir>/traces/profile_summary_latest.json` that the targeted metric (`host_sync_total_ms`, `comm_exposed_ms`, `gpu_idle_exposed_ms`, or target kernel `total_ms`) actually moved as predicted by your hypothesis.
 - **Keep or Revert**: commit verified wins cleanly (`git commit`, English message, no `Co-Authored-By`) so each commit is a new validated baseline; revert failed or neutral experiments immediately so dead code never accumulates.

@@ -58,6 +58,8 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── metrics.*            → MetricsConfig
+#   ├── comm_audit.*         → CommAuditConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -375,6 +377,12 @@ class MetricsConfig:
             "help": "Synchronize device once at steady-state window start and end for exact wall-clock throughput when sync_each_train_step is False."
         },
     )
+    diagnostic_interval: int = field(
+        default=0,
+        metadata={
+            "help": "Step interval for low-frequency optimizer moment underflow and per-modality weight/grad health diagnostics. 0 disables."
+        },
+    )
 
     def __post_init__(self) -> None:
         if (
@@ -385,6 +393,47 @@ class MetricsConfig:
             raise ValueError(
                 f"train.metrics.steady_warmup_steps must be a non-negative integer, got {self.steady_warmup_steps!r}."
             )
+        if (
+            isinstance(self.diagnostic_interval, bool)
+            or not isinstance(self.diagnostic_interval, int)
+            or self.diagnostic_interval < 0
+        ):
+            raise ValueError(
+                f"train.metrics.diagnostic_interval must be a non-negative integer, got {self.diagnostic_interval!r}."
+            )
+
+
+@dataclass
+class CommAuditConfig:
+    """train.comm_audit.* — Opt-in bounded-window collective and ProcessGroup route audit."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable bounded-window distributed collective auditing on [start_step, end_step)."},
+    )
+    start_step: int = field(
+        default=2,
+        metadata={"help": "First global step (inclusive) to record distributed collectives."},
+    )
+    end_step: int = field(
+        default=5,
+        metadata={"help": "Stop step (exclusive) at which collective audit wrappers uninstall."},
+    )
+
+    def __post_init__(self) -> None:
+        if self.enable:
+            if (
+                isinstance(self.start_step, bool)
+                or not isinstance(self.start_step, int)
+                or isinstance(self.end_step, bool)
+                or not isinstance(self.end_step, int)
+                or self.start_step < 1
+                or self.end_step <= self.start_step
+            ):
+                raise ValueError(
+                    "train.comm_audit requires integer end_step > start_step >= 1 when enable=True, "
+                    f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+                )
 
 
 @dataclass
@@ -1450,6 +1499,7 @@ class TrainingArguments:
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
+    comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
