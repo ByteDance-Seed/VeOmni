@@ -48,6 +48,11 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
   released FunASR frontend uses FFmpeg, so resampled (non-16 kHz) clips can differ by resampling rounding.
 - `split` must be `train` when present (validation/test rows are rejected by the training transform, matching the
   upstream trainer). `target` is validated against `request`.
+- VeOmni loads JSONL through `datasets`/Arrow, which unifies the schema of a file across all rows: keep one task (and
+  one `target` type) per file, or split mixed-task data into separate files. For Choice requests whose option sets
+  differ between rows, encode `criteria` as a list of names / `{name, description}` records or as a JSON-encoded string
+  (both are parsed per row); a dict-form `criteria` shares one key set across the file because Arrow fills keys
+  missing from a row with `null` descriptions.
 - The transform reproduces the upstream prompt exactly: system message `You are an audio decision model. Base each
   answer on the supplied audio.` plus the compact request JSON, then the user turn with
   `<|audio_start|><|FUNAUDIO:i|><|audio_end|>` spans tokenized into audio placeholder tokens and a trailing `<decide>`
@@ -55,28 +60,35 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
   `data.mm_configs.mel_filters_path`) with the upstream Whisper log-mel formula (400-point FFT, 160 hop, 128 mel
   bins).
 - Long clips are split into `window_size`-frame windows (6000 by default) and encoded independently, matching the
-  upstream encoder.
+  upstream encoder. Batched chunks are padded to the longest chunk in the micro batch; conv1 rows past each chunk's
+  valid length are masked before conv2, so batched encoding matches encoding each clip on its own for every length.
 
 The model owns the packed layout through `get_extra_collate_infos()` and `get_metadata_collate_func()`: per sample
 audio features are concatenated into padded encoder chunks on CPU dataloader workers, placeholder spans and decision
-positions are shifted for packed rows, and the forward pass reads no host-device synced metadata. `choice_labels`,
-`noul_labels`, `score_labels` (inactive rows use `IGNORE_INDEX`) and their option/level counts drive the loss; the
-`labels` tensor stays `IGNORE_INDEX` because there is no next-token objective.
+positions are shifted for packed rows (and stay at real sample ends when `train.pad_to_length` adds a padding tail),
+and the forward pass reads no host-device synced metadata. `jev_labels`, `choice_labels`, `noul_labels`,
+`score_labels` (inactive rows use `IGNORE_INDEX`) and the option/level counts drive the loss; the `labels` tensor
+stays `IGNORE_INDEX` because there is no next-token objective.
 
 ## Loss
 
 `qwen_audio_jev_decision_loss` matches the upstream `supervised_loss`: Choice uses cross-entropy over the first
 `choice_counts` logits of each active row, Noul uses binary cross-entropy with logits, and Score preserves fractional
-levels through adjacent-level interpolation. The model returns `outputs.loss = {"choice_loss", "noul_loss",
-"score_loss"}`; VeOmni's `mean_global_loss` normalizes each head by its global active-sample count across micro
-batches and DP ranks, which equals the mean over all supervised questions in the optimizer step. Use the default
+levels through adjacent-level interpolation. Every supervised question contributes one per-row loss (Choice/Noul/Score
+rows are weighted equally, as in the upstream per-sample trainer). The model returns `outputs.loss = {"jev_loss":
+loss}`, the sum of active per-row losses over the supervised-row count (`jev_labels`); VeOmni's `mean_global_loss`
+normalizes it by the global supervised-question count across micro batches and DP ranks, so the optimizer step
+optimizes the mean loss over all supervised questions. Detached per-head means are reported through
+`outputs.aux_metrics` (`choice_loss`, `noul_loss`, `score_loss`) for diagnostics. Use the default
 `train.dyn_bsz_count_mode: total`; the `effective` count mode reads `labels` and sees zero supervised tokens.
 
 ## Training Example (ESC-10)
 
-Download the checkpoint (`Qwen-Audio-3.1-Jev-Tiny`) from Hugging Face or ModelScope and prepare the upstream ESC-10
-manifests (`train.jsonl`, `validation.jsonl`, `test.jsonl` plus `audio/`; see the ESC-10 notebook in
-[Qwen-Audio-Jev](https://github.com/QwenAudio/Qwen-Audio-Jev/tree/main/finetune)) under `data/esc10`. Then run:
+Download the checkpoint (`Qwen-Audio-3.1-Jev-Tiny`) from Hugging Face or ModelScope and place it at
+`Qwen-Audio-3.1-Jev-Tiny` in the repository root (or set `model.model_path` in the config to the directory where you
+saved it). Prepare the upstream ESC-10 manifests (`train.jsonl`, `validation.jsonl`, `test.jsonl` plus `audio/`; see
+the ESC-10 notebook in [Qwen-Audio-Jev](https://github.com/QwenAudio/Qwen-Audio-Jev/tree/main/finetune)) under
+`data/esc10`. Then run:
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml
@@ -97,7 +109,8 @@ model:
     attn_implementation: sdpa
 ```
 
-The exported directory holds `model.safetensors`, `config.json` and tokenizer files in the released key layout. To
+The exported directory holds `config.json`, tokenizer files and the weights in the released key layout. The weights
+are `model.safetensors`, or shard files plus `model.safetensors.index.json` when the source checkpoint is sharded. To
 run the upstream inference SDK on it, copy `modeling_jev.py`, `configuration_jev.py`, `audio_jev.py` and
 `mel_filters.npz` from the base checkpoint next to the exported weights, or load the tensors into the upstream
 `JevForAudioDecision` with `strict=True`.

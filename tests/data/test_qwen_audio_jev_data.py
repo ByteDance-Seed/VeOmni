@@ -158,6 +158,7 @@ def test_qwen_audio_jev_transform_packs_upstream_choice_prompt(audio_env):
     assert torch.equal(sample["attention_mask"], torch.ones_like(sample["input_ids"]))
     assert sample["choice_labels"].tolist() == [1]
     assert sample["choice_counts"].tolist() == [2]
+    assert sample["jev_labels"].tolist() == [0]
     assert sample["noul_labels"].item() == IGNORE_INDEX
     assert sample["score_labels"].item() == IGNORE_INDEX
     assert sample["score_counts"].tolist() == [0]
@@ -219,6 +220,66 @@ def test_qwen_audio_jev_transform_handles_noul_score_and_paired_audio(audio_env)
     assert score["score_counts"].tolist() == [3]
     assert score["noul_labels"].item() == IGNORE_INDEX
     assert score["choice_labels"].item() == IGNORE_INDEX
+
+
+def test_qwen_audio_jev_transform_handles_arrow_nulls_and_per_row_criteria(audio_env):
+    audio = audio_env.wav("clip.wav", 0.32)
+    # datasets/Arrow fills nested keys that other rows define with None.
+    row = _choice_row(audio)
+    row["request"].update({"type": None, "instructions": None, "range": None, "question_id": None})
+    sample = _run_transform(audio_env, row)
+    assert '"questions":{"q1":{"type":"choice"' in audio_env.tokenizer.decode(sample["input_ids"])
+    assert sample["choice_counts"].tolist() == [2]
+
+    noul_row = {
+        "id": "noul-arrow",
+        "split": "train",
+        "request": {
+            "task": "noul",
+            "question": "Is it speech?",
+            "criteria": None,
+            "audio": [audio],
+            "audio_roles": None,
+        },
+        "target": 0.5,
+    }
+    noul = _run_transform(audio_env, noul_row)
+    assert '"criteria":{"true":"The proposition in the question is true."' in audio_env.tokenizer.decode(
+        noul["input_ids"]
+    )
+    assert noul["noul_labels"].item() == 0.5
+
+    # Per-row option sets stay intact with list-of-records or JSON-string criteria.
+    records_row = {
+        "id": "records",
+        "split": "train",
+        "request": {
+            "task": "choice",
+            "question": "Which sound?",
+            "criteria": [
+                {"name": "cat", "description": "Cat"},
+                {"name": "bird", "description": "Bird"},
+            ],
+            "audio": [audio],
+        },
+        "target": "bird",
+    }
+    records = _run_transform(audio_env, records_row)
+    assert records["choice_labels"].tolist() == [1]
+    assert records["choice_counts"].tolist() == [2]
+    assert '"criteria":{"cat":"Cat","bird":"Bird"}' in audio_env.tokenizer.decode(records["input_ids"])
+
+    string_row = _choice_row(audio)
+    string_row["request"]["criteria"] = '{"dog":"Dog","rain":"Rain"}'
+    string_row["target"] = "dog"
+    encoded_string = _run_transform(audio_env, string_row)
+    assert encoded_string["choice_labels"].tolist() == [0]
+    assert encoded_string["choice_counts"].tolist() == [2]
+
+    conflict_row = _choice_row(audio)
+    conflict_row["request"]["type"] = "noul"
+    with pytest.raises(ValueError, match="Conflicting"):
+        _run_transform(audio_env, conflict_row)
 
 
 @pytest.mark.parametrize(
@@ -334,6 +395,7 @@ def test_qwen_audio_jev_packed_collation_builds_metadata(monkeypatch, audio_env)
     assert "audio_features" not in batch and "audio_spans" not in batch
     assert batch["choice_labels"].tolist() == [1, IGNORE_INDEX]
     assert batch["choice_counts"].tolist() == [2, 0]
+    assert batch["jev_labels"].tolist() == [0, 0]
     assert batch["noul_labels"].tolist() == [float(IGNORE_INDEX), 0.0]
     assert batch["score_counts"].tolist() == [0, 0]
     assert batch["attention_mask"].shape == (1, first_length + second_length)

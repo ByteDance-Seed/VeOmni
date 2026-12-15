@@ -854,9 +854,17 @@ def _jev_normalize_request(request: Dict[str, Any], audio_root: str) -> tuple[st
         raise ValueError("Unknown request fields: " + ", ".join(sorted(map(str, unknown))))
 
     def aliased(name: str, alias: str, default: Any = None) -> Any:
-        if name in request and alias in request and request[name] != request[alias]:
+        # datasets/Arrow fills keys absent from a row with None when other rows
+        # in the file define them, so None resolves like an absent key.
+        name_value = request.get(name)
+        alias_value = request.get(alias)
+        if name_value is not None and alias_value is not None and name_value != alias_value:
             raise ValueError(f"Conflicting {name!r} and {alias!r} fields.")
-        return request.get(name, request.get(alias, default))
+        if name_value is not None:
+            return name_value
+        if alias_value is not None:
+            return alias_value
+        return default
 
     task = aliased("task", "type")
     question = aliased("question", "instructions")
@@ -864,13 +872,7 @@ def _jev_normalize_request(request: Dict[str, Any], audio_root: str) -> tuple[st
         raise ValueError("Question must be nonempty.")
     if request.get("streaming", False):
         raise ValueError("Streaming Jev requests are not supported by qwen_audio_jev training yet.")
-    if task == "noul":
-        if "criteria" not in request and "range" not in request:
-            criteria = [0, 1]
-        else:
-            criteria = aliased("criteria", "range", [0, 1])
-    else:
-        criteria = aliased("criteria", "range")
+    criteria = aliased("criteria", "range", [0, 1] if task == "noul" else None)
     criteria = _jev_criteria(task, criteria)
     audio = request.get("audio")
     if isinstance(audio, str):
@@ -882,7 +884,9 @@ def _jev_normalize_request(request: Dict[str, Any], audio_root: str) -> tuple[st
         roles = ["input"] * len(audio)
     if len(roles) != len(audio) or any(role not in {"input", "reference", "comparison"} for role in roles):
         raise ValueError("Audio roles must match the attachment count.")
-    qid = request.get("question_id", "q1")
+    qid = request.get("question_id")
+    if qid is None:
+        qid = "q1"
     if not isinstance(qid, str) or not qid.strip():
         raise ValueError("Question ID must be nonempty.")
     audio_paths = []
@@ -924,6 +928,12 @@ def process_sample_qwen_audio_jev(
     request JSON, ``<|audio_start|><|FUNAUDIO:i|><|audio_end|>`` prompt spans
     tokenized into audio placeholder tokens, and a trailing ``<decide>`` token
     whose hidden state feeds the three decision heads.
+
+    VeOmni loads JSONL through ``datasets``/Arrow, which unifies the schema of a
+    file across its rows. A file must therefore keep one uniform field layout;
+    for Choice requests whose option sets differ between rows, encode
+    ``criteria`` as a list of names/``{name, description}`` records or as a
+    JSON-encoded string so Arrow cannot merge option keys across rows.
     """
     from .multimodal.audio_utils import load_audio_from_path, whisper_log_mel_spectrogram
 
@@ -1046,6 +1056,9 @@ def process_sample_qwen_audio_jev(
             "attention_mask": torch.ones(length, dtype=torch.long),
             "position_ids": torch.arange(length, dtype=torch.long),
             "labels": torch.full((length,), IGNORE_INDEX, dtype=torch.long),
+            # One active row per labelled question; counts the supervised
+            # questions in the trainer's global loss denominator (jev_loss).
+            "jev_labels": torch.tensor([0], dtype=torch.long),
             "choice_labels": active_choice,
             "choice_counts": choice_counts,
             "noul_labels": active_noul,
