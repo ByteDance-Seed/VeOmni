@@ -25,8 +25,10 @@ from veomni.data import build_data_transform
 from veomni.data.chat_template import build_chat_template
 from veomni.data.data_collator import MainCollator
 from veomni.models import build_foundation_model
+from veomni.models.checkpoint import resolve_fqn_to_index_mapping_for_save
 from veomni.models.checkpoint.weights import rename_checkpoint_keys
 from veomni.utils.constants import IGNORE_INDEX
+from veomni.utils.save_safetensor_utils import get_model_save_state
 
 
 class TinyQwen4Tokenizer:
@@ -110,13 +112,21 @@ def test_qwen4_template_requires_an_image_for_each_marker(content):
 def test_qwen4_moe_accepts_a_consolidated_ple_checkpoint_key():
     config = tiny_qwen4_moe_config()
     config.text_config.split_ngram_parts = 1
-    model = build_foundation_model(config, init_device="meta", ops_implementation=make_eager_ops_config())
+    model = build_foundation_model(config, init_device="cpu", ops_implementation=make_eager_ops_config())
     prefix = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
     source_key = f"{prefix}.weight"
     runtime_key = f"{prefix}.shard_0.weight"
     assert rename_checkpoint_keys({source_key: 0}, model) == {runtime_key: 0}
     assert runtime_key in dict(model.named_parameters())
     assert model._create_checkpoint_tensor_converter(model).is_dim0_zero_pad(runtime_key)
+
+    # HF export filters the state dict against the prepared source index.
+    index = resolve_fqn_to_index_mapping_for_save(model, {source_key: 3, "mtp.layers.0.weight": 4})
+    assert index == {runtime_key: 3}
+    assert resolve_fqn_to_index_mapping_for_save(model, index) == index
+    saved = get_model_save_state(model, index)
+    assert set(saved) == {runtime_key}
+    torch.testing.assert_close(saved[runtime_key], model.get_parameter(runtime_key).to(torch.bfloat16))
 
 
 class TinyImageProcessor:
