@@ -210,11 +210,13 @@ class TextDPOTrainer:
     base: BaseTrainer
     policy_model: VeOmniModelRuntime
     reference_model: DPOReferenceModelRuntime
-    # Set by ``train_step`` for the duration of one optimizer step: the divisor that
-    # turns a micro batch's retained-pair sums into that step's share of the backward
-    # pass, so every retained pair weighs the same after data-parallel averaging.
-    # ``None`` keeps a standalone ``forward_backward_step`` call a micro-batch mean
-    # over its retained pairs.
+    # Set by ``train_step`` for the duration of one optimizer step. Both turn a
+    # micro batch's retained-pair sums into that step's share of a global mean over
+    # the retained pairs, so every retained pair weighs the same across micro batches
+    # and data-parallel ranks: ``step_backward_denom`` divides the backward scalar,
+    # ``step_pair_denom`` divides the reported metrics. ``None`` keeps a standalone
+    # ``forward_backward_step`` call a micro-batch mean over its retained pairs.
+    step_backward_denom: Optional[float] = None
     step_pair_denom: Optional[float] = None
 
     def __init__(self, args: VeOmniDPOArguments):
@@ -464,16 +466,20 @@ class TextDPOTrainer:
             # dilutes the mean, and a wrong reward_accuracy entry. Keep such pairs
             # out of every mean instead of dropping rows from the batch.
             pair_weight = supervised_pairs.to(losses.dtype)
+            retained_loss = (losses * pair_weight).sum()
             if self.step_pair_denom is None:
                 pair_denom = pair_weight.sum().clamp(min=1)
+                loss = retained_loss / pair_denom
             else:
                 pair_denom = self.step_pair_denom
-
-            loss = (losses * pair_weight).sum() / pair_denom
+                # Backward uses the global pair count alone, so the accumulated
+                # gradient is the global mean over retained pairs no matter how
+                # many micro batches hold them.
+                loss = retained_loss / self.step_backward_denom
 
             reward_accuracies = ((chosen_rewards > rejected_rewards).float() * pair_weight).sum() / pair_denom
             loss_dict: Dict[str, torch.Tensor] = {
-                "dpo_loss": loss.detach(),
+                "dpo_loss": (retained_loss / pair_denom).detach(),
                 "chosen_rewards": ((chosen_rewards * pair_weight).sum() / pair_denom).detach(),
                 "rejected_rewards": ((rejected_rewards * pair_weight).sum() / pair_denom).detach(),
                 "reward_accuracy": reward_accuracies.detach(),
@@ -500,14 +506,15 @@ class TextDPOTrainer:
 
         self.base.sync_before_train_step()
 
-        total_loss = 0.0
         total_loss_dict: Dict[str, float] = defaultdict(float)
 
         num_micro_steps = len(micro_batches)
         # Every retained pair weighs the same across the whole optimizer step and
-        # across data-parallel ranks, so the denominator is the step's global
-        # supervised pair count. ``dp_size`` cancels the gradient averaging over
-        # ranks; the micro-batch sum keeps the pre-existing accumulation scale.
+        # across data-parallel ranks, so both scales use the step's global supervised
+        # pair count. ``dp_size`` cancels gradient averaging over ranks; the backward
+        # scalar additionally omits the micro-batch count, so the accumulated gradient
+        # is the global pair mean, while the reported values divide by it so the
+        # logger's cross-rank mean stays the global pair mean.
         with use_parallel_state(self.policy_model.parallel_state):
             parallel_state = get_parallel_state()
             supervised_pairs = sum(
@@ -516,7 +523,9 @@ class TextDPOTrainer:
             )
             if parallel_state.dp_size > 1 and dist.is_available() and dist.is_initialized():
                 supervised_pairs = int(all_reduce(supervised_pairs, op="sum", group=parallel_state.dp_group))
-            self.step_pair_denom = max(supervised_pairs, 1) / (num_micro_steps * parallel_state.dp_size)
+            global_supervised_pairs = max(supervised_pairs, 1)
+            self.step_backward_denom = global_supervised_pairs / parallel_state.dp_size
+            self.step_pair_denom = global_supervised_pairs / (num_micro_steps * parallel_state.dp_size)
 
         try:
             for micro_step, micro_batch in enumerate(micro_batches):
@@ -525,11 +534,11 @@ class TextDPOTrainer:
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
                 loss, loss_dict = self.forward_backward_step(micro_batch)
 
-                total_loss += loss.item()
                 for k, v in loss_dict.items():
                     total_loss_dict[k] += v.item()
         finally:
-            # A standalone forward pass must not reuse the previous step's divisor.
+            # A standalone forward pass must not reuse the previous step's divisors.
+            self.step_backward_denom = None
             self.step_pair_denom = None
 
         grad_norm = self.policy_model.clip_grad_norm()
@@ -538,12 +547,11 @@ class TextDPOTrainer:
         self.policy_model.lr_scheduler.step()
         self.policy_model.optimizer.zero_grad()
 
-        # ``forward_backward_step`` scaled every micro batch by the step's share of
-        # the global supervised pair count, so dividing the sums by the micro-batch
-        # count reports the step's mean over the retained pairs; a fully masked micro
-        # batch adds nothing to them.
-        total_loss /= num_micro_steps
+        # ``loss_dict`` already carries each micro batch's share of the step's global
+        # mean over retained pairs, so averaging the sums reports that mean; a fully
+        # masked micro batch adds nothing to them.
         total_loss_dict = {key: value / num_micro_steps for key, value in total_loss_dict.items()}
+        total_loss = total_loss_dict["dpo_loss"]
 
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
