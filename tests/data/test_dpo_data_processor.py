@@ -205,6 +205,105 @@ def test_dpo_loss_excludes_pairs_without_supervised_tokens(monkeypatch):
     assert policy_chosen.grad is not None
 
 
+def test_dpo_train_step_normalizes_supervised_pairs_across_micro_batches(monkeypatch):
+    """Every retained pair weighs the same across the step; masked ones add nothing."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    policy_model = types.SimpleNamespace(
+        parallel_state=object(),
+        clip_grad_norm=lambda: 0.0,
+        optimizer=types.SimpleNamespace(step=lambda: None, zero_grad=lambda: None),
+        lr_scheduler=types.SimpleNamespace(step=lambda: None),
+    )
+    # One (chosen, rejected) log-prob pair per micro batch; the second micro batch
+    # also carries the fully masked pair.
+    policy_logps = [
+        (torch.tensor([1.0], requires_grad=True), torch.tensor([0.5], requires_grad=True)),
+        (torch.tensor([0.7, 0.0], requires_grad=True), torch.tensor([0.2, 0.0], requires_grad=True)),
+        (torch.tensor([0.0], requires_grad=True), torch.tensor([0.0], requires_grad=True)),
+    ]
+    reference_logps = [
+        (torch.tensor([0.2]), torch.tensor([0.1])),
+        (torch.tensor([0.1, 0.05]), torch.tensor([0.05, 0.05])),
+        (torch.tensor([0.0]), torch.tensor([0.0])),
+    ]
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    trainer.base = types.SimpleNamespace(
+        args=types.SimpleNamespace(
+            train=types.SimpleNamespace(enable_batch_invariant_mode=False),
+            dpo_config=types.SimpleNamespace(
+                beta=0.1,
+                label_smoothing=0.0,
+                loss_type="sigmoid",
+                reference_free=False,
+            ),
+        ),
+        model_fwd_context=nullcontext(),
+        model_bwd_context=nullcontext(),
+        preforward=lambda micro_batch: micro_batch,
+        _reset_async_activation_offload_if_enabled=lambda model: None,
+        sync_before_train_step=lambda: None,
+        model_reshard=lambda *args: None,
+        _configure_hsdp_allreduce=lambda *args: None,
+    )
+    trainer.policy_model = policy_model
+    trainer.reference_model = reference_model
+    trainer.state = types.SimpleNamespace(global_step=0)
+    trainer.on_step_begin = lambda micro_batches=None: None
+    step_end = {}
+    trainer.on_step_end = lambda **kwargs: step_end.update(kwargs)
+    trainer.post_forward = types.SimpleNamespace(
+        compute_seqlens_func=lambda micro_batch: [2] * (micro_batch["labels"].numel() // 2)
+    )
+
+    micro_batches = [
+        # One supervised pair.
+        {"labels": torch.tensor([[1, 2, 3, 4]])},
+        # One supervised pair and one pair that lost every supervised token.
+        {"labels": torch.tensor([[5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]])},
+        # Fully masked micro batch.
+        {"labels": torch.tensor([[IGNORE_INDEX] * 4])},
+    ]
+    index_by_id = {id(micro_batch): index for index, micro_batch in enumerate(micro_batches)}
+
+    def concatenated_forward(model, micro_batch):
+        chosen, rejected = (reference_logps if model is reference_model else policy_logps)[
+            index_by_id[id(micro_batch)]
+        ]
+        return chosen, rejected
+
+    trainer.concatenated_forward = concatenated_forward
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([micro_batches]))
+
+    assert trainer.step_supervised_pairs == 2
+    expected_chosen = torch.tensor([1.0, 0.7], requires_grad=True)
+    expected_rejected = torch.tensor([0.5, 0.2], requires_grad=True)
+    expected_losses, expected_chosen_rewards, expected_rejected_rewards = dpo_trainer.TextDPOTrainer.dpo_loss(
+        expected_chosen, expected_rejected, torch.tensor([0.2, 0.1]), torch.tensor([0.1, 0.05]), beta=0.1
+    )
+    expected_losses.mean().backward()
+
+    torch.testing.assert_close(torch.tensor(step_end["loss"]), expected_losses.mean().detach())
+    torch.testing.assert_close(
+        torch.tensor(step_end["loss_dict"]["reward_accuracy"]),
+        (expected_chosen_rewards > expected_rejected_rewards).float().mean(),
+    )
+    # Both retained pairs carry the same weight, wherever their micro batch sits.
+    torch.testing.assert_close(policy_logps[0][0].grad, expected_chosen.grad[:1])
+    torch.testing.assert_close(policy_logps[1][0].grad[:1], expected_chosen.grad[1:])
+    torch.testing.assert_close(policy_logps[0][1].grad, expected_rejected.grad[:1])
+    torch.testing.assert_close(policy_logps[1][1].grad[:1], expected_rejected.grad[1:])
+    # The masked pair and the fully masked micro batch contribute nothing.
+    torch.testing.assert_close(policy_logps[1][0].grad[1:], torch.zeros(1))
+    torch.testing.assert_close(policy_logps[2][0].grad, torch.zeros(1))
+
+
 def test_dpo_main_collator_sp_enabled(monkeypatch):
     """MainCollator packs and SP-slices flat DPO samples."""
     import veomni.data.data_collator as m

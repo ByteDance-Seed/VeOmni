@@ -16,7 +16,7 @@ import copy
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -208,6 +208,10 @@ class TextDPOTrainer:
     base: BaseTrainer
     policy_model: VeOmniModelRuntime
     reference_model: DPOReferenceModelRuntime
+    # Supervised pair count of the current optimizer step. ``train_step`` sets it so
+    # every retained pair weighs the same across micro batches; ``None`` keeps a
+    # standalone ``forward_backward_step`` call normalized per micro batch.
+    step_supervised_pairs: Optional[int] = None
 
     def __init__(self, args: VeOmniDPOArguments):
         self.base = BaseTrainer.__new__(BaseTrainer)
@@ -456,7 +460,10 @@ class TextDPOTrainer:
             # dilutes the mean, and a wrong reward_accuracy entry. Keep such pairs
             # out of every mean instead of dropping rows from the batch.
             pair_weight = supervised_pairs.to(losses.dtype)
-            pair_denom = pair_weight.sum().clamp(min=1)
+            if self.step_supervised_pairs is None:
+                pair_denom = pair_weight.sum().clamp(min=1)
+            else:
+                pair_denom = max(self.step_supervised_pairs, 1)
 
             loss = (losses * pair_weight).sum() / pair_denom
 
@@ -493,6 +500,14 @@ class TextDPOTrainer:
         total_loss_dict: Dict[str, float] = defaultdict(float)
 
         num_micro_steps = len(micro_batches)
+        # Every retained pair weighs the same across the whole optimizer step, so the
+        # denominator is the step's supervised pair count, not a per-micro-batch one.
+        with use_parallel_state(self.policy_model.parallel_state):
+            self.step_supervised_pairs = sum(
+                int(self.supervised_pair_mask(self.base.preforward(micro_batch)).sum())
+                for micro_batch in micro_batches
+            )
+
         for micro_step, micro_batch in enumerate(micro_batches):
             mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
             self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
@@ -509,17 +524,10 @@ class TextDPOTrainer:
         self.policy_model.lr_scheduler.step()
         self.policy_model.optimizer.zero_grad()
 
-        # The other trainers may report the sum of their micro batches' losses
-        # because ``mean_global_loss`` has already scaled each one by its share of
-        # the step's tokens, so the sum is the step's mean. Nothing above carries
-        # that weight: ``forward_backward_step`` builds ``loss_dict`` out of plain
-        # per-micro-batch means, so the sums are averaged here instead. Reporting
-        # them raw scaled every value by ``gradient_accumulation_steps`` -- most
-        # visibly ``reward_accuracy``, a fraction of pairs that read above 1.
-        total_loss /= num_micro_steps
-        total_loss_dict = {key: value / num_micro_steps for key, value in total_loss_dict.items()}
-
-        self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
+        # ``forward_backward_step`` scaled every micro batch by the step's supervised
+        # pair count, so these sums are already the step's means over the retained
+        # pairs; a fully masked micro batch adds nothing to them.
+        self.on_step_end(loss=total_loss, loss_dict=dict(total_loss_dict), grad_norm=grad_norm)
 
     def train(self):
         args: VeOmniDPOArguments = self.base.args
