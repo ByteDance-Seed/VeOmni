@@ -27,6 +27,7 @@ import pytest
 import torch
 import yaml
 from safetensors.torch import save_file
+from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4ForCausalLM as HFGemma4ForCausalLM,
@@ -429,14 +430,55 @@ def test_gemma4_generation_and_optional_outputs():
         torch.testing.assert_close(generated, ids)
 
 
-def test_gemma4_shared_kv_rejects_reentrant_checkpointing():
-    model = _build_ours(_shared_kv_config())
+def test_gemma4_packed_samples_are_isolated():
+    torch.manual_seed(3)
+    model = _build_ours(_tiny_config()).eval()
+    ids = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]])
+    embeds = model.get_input_embeddings()(ids).detach().requires_grad_()
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    result = model(inputs_embeds=embeds, cu_seq_lens_q=cu, position_ids=torch.arange(4).repeat(1, 2))
+    assert result.past_key_values is None
+    with torch.no_grad():
+        standalone = model(ids[:, 4:], use_cache=False).logits
+    torch.testing.assert_close(result.logits[:, 4:], standalone, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    result.logits[:, 4:].sum().backward()
+    assert embeds.grad[:, :4].count_nonzero() == 0
+    assert embeds.grad[:, 4:].count_nonzero() > 0
+
+
+@pytest.mark.parametrize("prebuilt_mask", [False, True])
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_gemma4_packed_rejects_cache(prebuilt_mask, use_cache):
+    model = _build_ours(_tiny_config()).eval()
+    mask = dict.fromkeys(model.config.layer_types, torch.zeros(1, 1, 4, 4)) if prebuilt_mask else None
+    cache = None if use_cache else DynamicCache(config=model.config)
+    with pytest.raises(ValueError, match="Packed Gemma 4"):
+        model(
+            torch.tensor([[3, 4, 5, 6]]),
+            attention_mask=mask,
+            cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            use_cache=use_cache,
+            cache=cache,
+        )
+
+
+def test_gemma4_shared_kv_checkpointing():
+    torch.manual_seed(2)
+    model = _build_ours(_shared_kv_config()).train()
+    ids = torch.tensor([[3, 4, 5, 6]])
+    producers = [layer.self_attn.k_proj.weight for layer in model.model.layers if layer.self_attn.store_full_length_kv]
+    assert len(producers) == 2
+    model(ids, labels=ids, use_cache=False).loss.backward()
+    expected = [weight.grad for weight in producers]
+    model.zero_grad(set_to_none=True)
+
     with pytest.raises(ValueError, match="reentrant"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    ids = torch.tensor([[3, 4, 5, 6]])
     model(ids, labels=ids, use_cache=False).loss.backward()
-    assert model.model.layers[2].self_attn.k_proj.weight.grad is not None
+    for weight, grad in zip(producers, expected, strict=True):
+        assert grad is not None and weight.grad is not None
+        torch.testing.assert_close(weight.grad, grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
 
 
 def test_gemma4_text_model_parallel_plan():

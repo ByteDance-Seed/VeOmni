@@ -292,9 +292,9 @@ def test_packed_self_attention_reuses_shared_cu_seqlens(monkeypatch):
         counts["validated"] += 1
         return real_validated(cu_seqlens, length, device, batch_size)
 
-    def counting_segment_ids(cu_seqlens, length, device):
+    def counting_segment_ids(cu_seqlens, positions):
         counts["segment_ids"] += 1
-        return real_segment_ids(cu_seqlens, length, device)
+        return real_segment_ids(cu_seqlens, positions)
 
     monkeypatch.setattr(packed_mask, "_validated_cu_seqlens", counting_validated)
     monkeypatch.setattr(packed_mask, "_segment_ids", counting_segment_ids)
@@ -358,6 +358,50 @@ def test_packed_mask_reads_batch_flattened_cu_seqlens(impl):
     row0[3:, 3:] = torch.tril(torch.ones(5, 5, dtype=torch.bool))
     torch.testing.assert_close(mixed_visible[0], row0)
     torch.testing.assert_close(mixed_visible[1], causal)
+
+
+@pytest.mark.parametrize("impl", ("eager", "flex_attention"))
+@pytest.mark.parametrize("flattened", [False, True])
+def test_packed_cached_rows_use_local_key_positions(impl, flattened):
+    q = [0, 2, 3]
+    k = [0, 4, 6]
+    if flattened:
+        q.extend([4, 6])
+        k.extend([8, 12])
+    mask = packed_causal_mask(
+        3, 6, impl=impl, device="cpu", batch_size=2, cu_seqlens=torch.tensor(q), cu_seqlens_k=torch.tensor(k)
+    )
+    for row in range(2):
+        offset = 2 if flattened and row else 0
+        expected = packed_causal_mask(
+            3,
+            6,
+            impl="eager",
+            device="cpu",
+            cu_seqlens=torch.tensor(q[offset : offset + 3]) - q[offset],
+            cu_seqlens_k=torch.tensor(k[offset : offset + 3]) - k[offset],
+        )
+        actual = mask[row, 0] if impl == "eager" else mask.mask_mod(row, 0, torch.arange(3)[:, None], torch.arange(6))
+        torch.testing.assert_close(actual, expected[0, 0] if impl == "eager" else expected[0, 0] == 0)
+
+
+@pytest.mark.parametrize("cu", [[1, 2, 4], [0, 2, 3], [0, 2, 5]])
+def test_packed_mask_rejects_bad_endpoints(cu):
+    with pytest.raises(ValueError, match="must run from"):
+        packed_causal_mask(4, 4, impl="eager", device="cpu", cu_seqlens=torch.tensor(cu))
+
+
+def test_packed_mask_rejects_mixed_query_key_layouts():
+    with pytest.raises(ValueError, match="same number of batch rows"):
+        packed_causal_mask(
+            4,
+            4,
+            impl="eager",
+            device="cpu",
+            batch_size=2,
+            cu_seqlens=torch.tensor([0, 2, 4]),
+            cu_seqlens_k=torch.tensor([0, 4, 8]),
+        )
 
 
 def test_packed_mask_rejects_flattened_segments_that_cross_rows():

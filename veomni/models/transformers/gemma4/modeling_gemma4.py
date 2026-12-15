@@ -92,6 +92,7 @@ from veomni.models.loss_utils.chunk_logprobs import (
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask, create_sliding_window_causal_mask
 from veomni.ops import VeomniOp
+from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import FusedLinearAuxOutput, FusedLinearAuxOutputMixin
 
 
@@ -117,6 +118,7 @@ def create_gemma4_masks(
     position_ids: torch.Tensor | None,
     cu_seq_lens_q: torch.Tensor | None,
     attention_impl: str,
+    packed_sequence_slices: tuple[tuple[int, int], ...] | None = None,
 ) -> dict:
     """Build the ``full_attention`` / ``sliding_attention`` masks for Gemma 4 text.
 
@@ -124,6 +126,9 @@ def create_gemma4_masks(
     bidirectional image blocks in the text model, so ``token_type_ids`` is not
     threaded through. Packed ``cu_seq_lens_q`` still routes through
     ``veomni.models.utils.mask_utils`` so per-sample boundaries stay isolated.
+    For dense masks on Ascend, the collator's host slices, when supplied,
+    are the source of truth for boundaries. They must describe the same
+    samples as ``cu_seq_lens_q``.
     """
     mask_kwargs = {
         "config": config,
@@ -143,6 +148,21 @@ def create_gemma4_masks(
 
     if past_key_values is not None:
         raise ValueError("Packed Gemma 4 attention does not support past_key_values.")
+
+    # Ascend falls back to CPU for _assert_async. Use the collator's host
+    # boundaries for both validation and nonblocking dense-mask uploads.
+    if (
+        IS_NPU_AVAILABLE
+        and packed_sequence_slices is not None
+        and cu_seq_lens_q.device.type != "cpu"
+        and attention_impl.removeprefix("veomni_") in ("eager", "sdpa")
+    ):
+        if not packed_sequence_slices or cu_seq_lens_q.shape != (len(packed_sequence_slices) + 1,):
+            raise ValueError("packed_sequence_slices must match the number of segments")
+        starts, ends = zip(*packed_sequence_slices, strict=True)
+        if starts[1:] != ends[:-1]:
+            raise ValueError("packed_sequence_slices must be contiguous")
+        cu_seq_lens_q = torch.tensor((starts[0], *ends), device="cpu", dtype=cu_seq_lens_q.dtype, pin_memory=True)
 
     packed_mask_kwargs = {
         **mask_kwargs,
@@ -749,8 +769,11 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+        if cu_seq_lens_q is not None and (use_cache or cache is not None):
+            raise ValueError("Packed Gemma 4 attention does not support past_key_values.")
         if use_cache is None:
-            use_cache = self.config.use_cache and not self.training and kwargs.get("cu_seq_lens_q") is None
+            use_cache = self.config.use_cache and not self.training and cu_seq_lens_q is None
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
@@ -774,8 +797,9 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
                 attention_mask=attention_mask,
                 past_key_values=cache,
                 position_ids=position_ids,
-                cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+                cu_seq_lens_q=cu_seq_lens_q,
                 attention_impl=attn_impl,
+                packed_sequence_slices=kwargs.get("packed_sequence_slices"),
             )
 
         hidden_states = inputs_embeds

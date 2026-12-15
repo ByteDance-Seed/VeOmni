@@ -120,7 +120,7 @@ from tests.models.transformers._forward_cases import (
     release_device_memory as _release,
 )
 from tests.tools.training_utils import make_eager_ops_config
-from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_torch_device, synchronize
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device, synchronize
 
 
 # Per-case ``moe_implementation``. Defaults to ``"eager"``. Set to
@@ -690,6 +690,45 @@ def test_no_implicit_sync_in_generated_forward(case):
                 f"That function no longer issues a sync — drop the entry."
             )
         raise AssertionError(f"[{case.case_id}]\n" + "\n\n".join(problems))
+
+
+@pytest.mark.parametrize("boundaries", [[0, 4, 8], [0, 4, 8, 16]])
+def test_gemma4_packed_masks_have_no_implicit_sync(boundaries):
+    """Check full and sliding masks independently of the eager expert loop."""
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        pytest.skip("Requires CUDA or NPU sync debug mode.")
+    from tests.models.tiny_configs import tiny_gemma4_text_config
+    from veomni.models.transformers.gemma4.modeling_gemma4 import create_gemma4_masks
+
+    config = tiny_gemma4_text_config()
+    config.sliding_window = 2
+    device = get_device_type()
+    api = get_torch_device()
+    kwargs = dict(
+        config=config,
+        inputs_embeds=torch.zeros(boundaries[-1] // 8, 8, config.hidden_size, device=device),
+        attention_mask=None,
+        past_key_values=None,
+        position_ids=None,
+        cu_seq_lens_q=torch.tensor(boundaries, device=device, dtype=torch.int32),
+        attention_impl="eager",
+        packed_sequence_slices=tuple(zip(boundaries[:-1], boundaries[1:], strict=True)),
+    )
+    reference = create_gemma4_masks(**{**kwargs, "packed_sequence_slices": None})
+    create_gemma4_masks(**kwargs)
+    synchronize()
+    previous = api.get_sync_debug_mode()
+    try:
+        api.set_sync_debug_mode("error")
+        masks = create_gemma4_masks(**kwargs)
+    finally:
+        api.set_sync_debug_mode(previous)
+    for name, mask in masks.items():
+        torch.testing.assert_close(mask, reference[name], atol=0, rtol=0)
+        assert torch.isneginf(mask[0, 0, 4:, :4]).all()
+        assert mask[0, 0, 5, 4] == 0
+    assert masks["full_attention"][0, 0, 7, 4] == 0
+    assert masks["sliding_attention"][0, 0, 7, 4] < 0
 
 
 def test_minimax_m3_vl_vision_rope_grid_list_has_no_implicit_sync():
