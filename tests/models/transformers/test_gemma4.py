@@ -19,10 +19,14 @@ Direct-import the generated CausalLM. Compare a toy model against Hugging Face.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
+from safetensors.torch import save_file
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4ForCausalLM as HFGemma4ForCausalLM,
@@ -38,6 +42,16 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_gemma4_text_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.models import build_config, build_foundation_model, get_model_class
+from veomni.models.checkpoint.convert import (
+    checkpoint_converter_should_skip_without_loading,
+    get_checkpoint_tensor_converter,
+    maybe_convert_fqn_to_index_mapping,
+    parse_fqn_to_index_mapping_from_json,
+    resolve_fqn_to_index_mapping_for_save,
+)
+from veomni.models.checkpoint.weights import load_model_weights
 
 
 def _build_ours(config: Gemma4TextConfig, ops: SimpleNamespace | None = None):
@@ -81,7 +95,11 @@ def test_gemma4_eager_matches_hf_softcap():
     ours = _build_ours(config)
     ours.load_state_dict(hf.state_dict())
 
-    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    _assert_softcap_parity(hf, ours)
+
+
+def _assert_softcap_parity(hf, ours):
+    input_ids = torch.randint(3, hf.config.vocab_size, (2, 8))
     hf_logits = hf(input_ids=input_ids, use_cache=False).logits
     ours_logits = ours(input_ids=input_ids, use_cache=False).logits
     torch.testing.assert_close(ours_logits, hf_logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
@@ -374,8 +392,205 @@ def test_gemma4_config_override_keeps_explicit_layer_types():
     from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
 
     released = _tiny_config(layer_types=derive_layer_types(6))
-    explicit = ["full_attention"] + ["sliding_attention"] * 5
+    expected = ["full_attention"] + ["sliding_attention"] * 4 + ["full_attention"]
+    config = _registered_config_class().from_dict(released.to_dict(), layer_types=list(expected))
+    assert config.layer_types == expected
+    assert [config.per_layer_config[i].head_dim for i in range(6)] == [32, 16, 16, 16, 16, 32]
 
-    config = _registered_config_class().from_dict(released.to_dict(), layer_types=explicit, num_hidden_layers=6)
 
-    assert config.layer_types == explicit
+def test_gemma4_full_attention_geometry_override():
+    payload = _tiny_config().to_dict()
+    cfg = _registered_config_class().from_dict(payload, global_head_dim=48, num_global_key_value_heads=2)
+    assert cfg.per_layer_config[0].head_dim == 16
+    assert cfg.per_layer_config[5].head_dim == 48
+    assert cfg.per_layer_config[5].num_key_value_heads == 2
+
+
+def test_gemma4_generation_and_optional_outputs():
+    torch.manual_seed(3)
+    cfg = _tiny_config()
+    cfg.use_cache = True
+    model = _build_ours(cfg).eval()
+    assert get_model_class(cfg) is type(model)
+    ids = torch.tensor([[3, 4, 5, 6]])
+    with torch.no_grad():
+        out = model(ids, output_attentions=True, output_hidden_states=True)
+        assert out.past_key_values.get_seq_length() == ids.shape[1]
+        assert len(out.hidden_states) == cfg.num_hidden_layers + 1
+        assert len(out.attentions) == cfg.num_hidden_layers
+        assert out.attentions[0].shape[-2:] == (4, 4)
+        generated = model.generate(
+            ids, attention_mask=torch.ones_like(ids), max_new_tokens=3, do_sample=False, eos_token_id=None
+        )
+        for _ in range(3):
+            step = model(ids, use_cache=False)
+            assert step.past_key_values is None
+            ids = torch.cat([ids, step.logits[:, -1].argmax(dim=-1, keepdim=True)], dim=-1)
+        torch.testing.assert_close(generated, ids)
+
+
+def test_gemma4_shared_kv_rejects_reentrant_checkpointing():
+    model = _build_ours(_shared_kv_config())
+    with pytest.raises(ValueError, match="reentrant"):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    ids = torch.tensor([[3, 4, 5, 6]])
+    model(ids, labels=ids, use_cache=False).loss.backward()
+    assert model.model.layers[2].self_attn.k_proj.weight.grad is not None
+
+
+def test_gemma4_text_model_parallel_plan():
+    bare = _build_ours(_tiny_config()).model
+    plan = bare.get_parallel_plan()
+    assert "layers.*.experts.down_proj" in plan.extra_parallel_plan["ep"]
+
+
+@pytest.mark.parametrize("pre_shifted", [False, True])
+def test_gemma4_softcap_token_log_probs(pre_shifted):
+    torch.manual_seed(5)
+    model = _build_ours(_tiny_config(final_logit_softcapping=0.1))
+    ids = torch.tensor([[3, 4, 5, 6]])
+    labels = torch.tensor([[3, -100, 5, 6]])
+    targets = labels if pre_shifted else torch.tensor([[-100, 5, 6, -100]])
+    kwargs = {"shift_labels": labels} if pre_shifted else {}
+    output = model(ids, labels=labels, use_cache=False, return_log_probs=True, temperature=0.7, **kwargs)
+    logits = model(ids, use_cache=False).logits.float() / 0.7
+    lp = logits.log_softmax(-1)
+    expected = lp.gather(-1, targets.clamp_min(0).unsqueeze(-1)).squeeze(-1).masked_fill(targets == -100, 0)
+    entropy = -(lp.exp() * lp).sum(-1).masked_fill(targets == -100, 0)
+    assert output.logits is None and output.loss is None
+    torch.testing.assert_close(output.log_probs, expected)
+    torch.testing.assert_close(output.entropy, entropy)
+    actual_grad = torch.autograd.grad(output.log_probs.sum(), model.lm_head.weight)[0]
+    expected_grad = torch.autograd.grad(expected.sum(), model.lm_head.weight)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+def test_gemma4_dynamic_rope_updates_and_resets():
+    config = _tiny_config()
+    config.rope_parameters["sliding_attention"] = {"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 2.0}
+    rope = _build_ours(config).model.rotary_emb
+    original = rope.sliding_attention_inv_freq.clone()
+    x = torch.zeros(1, 1, config.hidden_size)
+    rope(x, torch.tensor([[128]]), layer_type="sliding_attention")
+    assert not torch.equal(rope.sliding_attention_inv_freq, original)
+    rope(x, torch.tensor([[0]]), layer_type="sliding_attention")
+    torch.testing.assert_close(rope.sliding_attention_inv_freq, original)
+
+
+def _write_gemma4_input(path, hf, *, composite=True, missing=None, overrides=None):
+    """Build two tiny input shards, keeping the same tied-head omission as the release."""
+    config = hf.config.to_dict()
+    config["architectures"] = ["Gemma4ForCausalLM"]
+    state = dict(hf.state_dict())
+    del state["lm_head.weight"]
+    if missing:
+        del state[missing]
+    if composite:
+        config = {
+            "model_type": "gemma4",
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "text_config": config,
+        }
+        state = {k.replace("model.", "model.language_model.", 1): v for k, v in state.items()}
+        state["model.vision_tower.patch_embedder.weight"] = torch.ones(1)
+        state["model.embed_vision.embedding_projection.weight"] = torch.ones(1)
+
+    state.update(overrides or {})
+    (path / "config.json").write_text(json.dumps(config))
+    weight_map = {}
+    for shard in (1, 2):
+        filename = f"model-{shard:05d}-of-00002.safetensors"
+        records = {key: state[key] for key in sorted(state)[shard - 1 :: 2]}
+        save_file(records, path / filename)
+        weight_map.update(dict.fromkeys(records, filename))
+    index = path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+    return parse_fqn_to_index_mapping_from_json(str(index))
+
+
+def _load_text_model(path, mapping):
+    recipe = Path(__file__).resolve().parents[3] / "configs/text/gemma4.yaml"
+    model = build_foundation_model(
+        config_path=str(path),
+        config_kwargs=yaml.safe_load(recipe.read_text())["model"]["model_config"],
+        weights_path=str(path),
+        init_device="meta",
+        torch_dtype="float32",
+        ops_implementation=make_eager_ops_config(),
+    )
+    load_model_weights(model, str(path), init_device="cpu", fqn_to_index_mapping=mapping)
+    return model
+
+
+@pytest.mark.parametrize("composite", [True, False], ids=["multimodal", "text"])
+def test_gemma4_text_checkpoint(tmp_path, composite):
+    torch.manual_seed(1)
+    config = _tiny_config()
+    if composite:
+        config.use_bidirectional_attention = "vision"
+    hf = HFGemma4ForCausalLM(config)
+    hf.model.layers[0].layer_scalar.fill_(0.75)
+    raw = _write_gemma4_input(tmp_path, hf, composite=composite)
+    model = _load_text_model(tmp_path, raw)
+    assert model.config.model_type == "gemma4_text"
+    assert model.config.architectures == ["Gemma4ForCausalLM"]
+    assert "text_only" not in model.config.to_dict()
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    torch.testing.assert_close(model.state_dict(), hf.state_dict(), atol=0, rtol=0)
+    _assert_softcap_parity(hf, model)
+
+    expected = {
+        k.replace("model.language_model.", "model.", 1): shard
+        for k, shard in raw.items()
+        if not k.startswith(("model.vision_tower.", "model.embed_vision."))
+    }
+    assert resolve_fqn_to_index_mapping_for_save(model, raw) == expected
+    assert maybe_convert_fqn_to_index_mapping(expected, model) == expected
+    if composite:
+        converter = get_checkpoint_tensor_converter(model)
+        assert {k for k in raw if checkpoint_converter_should_skip_without_loading(converter, k)} == {
+            "model.vision_tower.patch_embedder.weight",
+            "model.embed_vision.embedding_projection.weight",
+        }
+        with pytest.raises(ValueError, match="Duplicate"):
+            maybe_convert_fqn_to_index_mapping({**raw, "model.embed_tokens.weight": 1}, model)
+        with pytest.raises(ValueError, match="unexpected=.*unknown"):
+            maybe_convert_fqn_to_index_mapping({**raw, "model.unknown.weight": 1}, model)
+
+
+def test_gemma4_missing_text_weight_is_not_initialized(tmp_path):
+    hf = HFGemma4ForCausalLM(_tiny_config())
+    _write_gemma4_input(tmp_path, hf, missing="model.layers.0.self_attn.q_proj.weight")
+    # Read the shards without passing an export index to exercise the loader itself.
+    with pytest.raises(ValueError, match="missing=.*q_proj"):
+        _load_text_model(tmp_path, None)
+
+
+@pytest.mark.parametrize(
+    ("key", "error"),
+    [("model.language_model.norm.weight", "shape mismatch"), ("model.norm.weight", "Duplicate")],
+)
+def test_gemma4_invalid_text_tensor(tmp_path, key, error):
+    hf = HFGemma4ForCausalLM(_tiny_config())
+    tensor = torch.ones(1 if error == "shape mismatch" else hf.config.hidden_size)
+    _write_gemma4_input(tmp_path, hf, overrides={key: tensor})
+    with pytest.raises(ValueError, match=error):
+        _load_text_model(tmp_path, None)
+
+
+def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
+    root = {"model_type": "gemma4", "text_config": _tiny_config().to_dict()}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(root))
+    ops = make_eager_ops_config()
+    composite = build_config(str(tmp_path), ops_implementation=ops)
+    assert composite.model_type == "gemma4"
+    with pytest.raises(RuntimeError, match="gemma4 is not registered"):
+        get_model_class(composite)
+    config = build_config(str(tmp_path), text_only=True, num_hidden_layers=3, ops_implementation=ops)
+    assert config.model_type == "gemma4_text"
+    assert config.num_hidden_layers == len(config.layer_types) == 3
+    path.write_text(json.dumps({"model_type": "gemma4", "text_config": {"model_type": "other"}}))
+    with pytest.raises(ValueError, match="gemma4_text"):
+        build_config(str(tmp_path), text_only=True, ops_implementation=ops)

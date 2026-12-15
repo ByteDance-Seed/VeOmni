@@ -104,13 +104,12 @@ Parallelism on this checkpoint:
 |---|---|
 | FSDP2 | supported |
 | Expert parallel (`ep_size`) | supported — `experts.gate_up_proj` / `down_proj` shard on the expert axis; `ep_size` 2 and 4 verified equivalent on a layer-reduced fixture |
-| Ulysses SP (`ulysses_size`) | **2 at most** — the full-attention layers carry only 2 KV heads, so a larger size would split one KV head across ranks and the generic Ulysses head-divisibility assert rejects it |
+| Ulysses SP (`ulysses_size`) | SP2 verified with flash attention on a layer-reduced fixture at sequence length 64. Larger groups can repeat KV heads when divisibility permits. SP4 is unverified. |
 | Context parallel | not supported |
 | Packed sequences | supported when `past_key_values` is not passed; a packed call with a cache raises |
 
-Sequence parallelism is the one row that depends on the attention choice: the `ulysses_size`
-limit below was measured with the FlashAttention row, and combining SP with the default `eager`
-row has not been re-verified, so check it before relying on both at once.
+Keep `ulysses_size: 1` with the default eager attention. Eager SP and long-context SP
+have not passed the same validation.
 
 The routed experts run through the reference eager loop on Ascend: their `gelu_pytorch_tanh`
 activation has no fused expert row yet, so `moe_implementation` resolves to a row that delegates

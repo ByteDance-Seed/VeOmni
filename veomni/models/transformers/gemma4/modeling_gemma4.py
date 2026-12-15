@@ -67,21 +67,32 @@ import torch.nn as nn
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
+from transformers.generation import GenerationMixin
 from transformers.masking_utils import create_masks_for_generate
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
-from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import maybe_autocast
+from transformers.utils.output_capturing import capture_outputs
 
+from veomni.distributed.parallel_state import get_parallel_state
+from veomni.models.checkpoint.convert import ConvertedCheckpointTensor
+from veomni.models.checkpoint.weights import rename_checkpoint_keys
 from veomni.models.loss_utils import ForCausalLMLoss
+from veomni.models.loss_utils.chunk_logprobs import (
+    _pad_causal_chunk_outputs,
+    _per_token_entropy_from_logits,
+    _per_token_log_probs_from_logits,
+    _prepare_causal_chunk_inputs,
+)
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.utils.mask_utils import create_causal_mask, create_sliding_window_causal_mask
 from veomni.ops import VeomniOp
-from veomni.utils.model_outputs import FusedLinearAuxOutputMixin
+from veomni.utils.model_outputs import FusedLinearAuxOutput, FusedLinearAuxOutputMixin
 
 
 # ======================================================================
@@ -275,6 +286,7 @@ class Gemma4TextRotaryEmbedding(nn.Module):
         return inv_freq.to(device), attention_factor
 
     @torch.no_grad()
+    @dynamic_rope_update
     def forward(self, x, position_ids, layer_type):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
@@ -640,6 +652,13 @@ class Gemma4PreTrainedModel(PreTrainedModel):
     _can_compile_fullgraph = True
     _supports_attention_backend = True
 
+    def activation_checkpointing_enable(self, activation_checkpointing_kwargs=None, every_n_layers=1, offload=False):
+        # Reentrant checkpointing runs the KV producer under no_grad. Its
+        # side-channel dictionary cannot carry gradients back from reuse layers.
+        if self.config.num_kv_shared_layers and (activation_checkpointing_kwargs or {}).get("use_reentrant", False):
+            raise ValueError("Gemma4 shared KV requires non-reentrant activation checkpointing.")
+        return super().activation_checkpointing_enable(activation_checkpointing_kwargs, every_n_layers, offload)
+
     @torch.no_grad()
     def _init_weights(self, module):
         # Deliberately the HF base initializer, not Gemma 3's: that one zeroes
@@ -673,6 +692,7 @@ class Gemma4PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Gemma4TextModel(Gemma4PreTrainedModel):
+    _can_record_outputs = {"hidden_states": Gemma4TextDecoderLayer, "attentions": Gemma4TextAttention}
     config: Gemma4TextConfig
 
     def __init__(self, config: Gemma4TextConfig):
@@ -700,6 +720,12 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 
         self.post_init()
 
+    def get_parallel_plan(self):
+        from .parallel_plan import get_parallel_plan
+
+        return get_parallel_plan(text_module_prefix="")
+
+    @capture_outputs
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -723,6 +749,8 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        if use_cache is None:
+            use_cache = self.config.use_cache and not self.training and kwargs.get("cu_seq_lens_q") is None
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
@@ -784,8 +812,55 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 # ======================================================================
 
 
+_VISION_PREFIXES = ("model.vision_tower.", "model.embed_vision.")
+
+
+class _Gemma4TextCheckpoint:
+    """Discard the two vision subtrees before reading them from multimodal shards."""
+
+    def __init__(self, model):
+        self.model = model
+        self.seen = set()
+        self.loaded = set()
+
+    def can_handle(self, name: str) -> bool:
+        # Streaming loaders inspect keys more than once, including EP tensors
+        # that never pass through convert() on an individual rank.
+        self.seen.add(name)
+        return name.startswith(_VISION_PREFIXES)
+
+    def should_skip_without_loading(self, name: str) -> bool:
+        return name.startswith(_VISION_PREFIXES)
+
+    def can_handle_tensor(self, name: str, tensor: torch.Tensor) -> bool:
+        # EP streaming supplies local slices; the parallel loader validates those.
+        spec = getattr(self.model, "_fqn2spec_info", {}).get(name)
+        return name in self.model._text_shapes and (spec is None or not spec.placement.is_shard())
+
+    def convert(self, name: str, tensor: torch.Tensor) -> ConvertedCheckpointTensor | None:
+        if name.startswith(_VISION_PREFIXES):
+            return None
+        if name in self.loaded:
+            raise ValueError(f"Duplicate Gemma4 text weight: {name}")
+        self.loaded.add(name)
+        # copy_ would silently broadcast singleton dimensions into the target.
+        expected = self.model._text_shapes[name]
+        if tensor.shape != expected:
+            raise ValueError(f"Gemma4 shape mismatch for {name}: expected {expected}, got {tensor.shape}")
+        return ConvertedCheckpointTensor(name, tensor)
+
+    def finalize(self) -> list[ConvertedCheckpointTensor]:
+        # Catch incomplete source shards before the generic loader initializes
+        # missing parameters. Native text-only checkpoints keep their own policy.
+        if any(key.startswith(_VISION_PREFIXES) for key in self.seen):
+            self.model._check_text_keys({key for key in self.seen if not key.startswith(_VISION_PREFIXES)})
+        return []
+
+
 @auto_docstring
-class Gemma4ForCausalLM(Gemma4PreTrainedModel):
+class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
+    _checkpoint_conversion_mapping = {r"^model\.language_model\.": "model."}
+    _create_checkpoint_tensor_converter = staticmethod(_Gemma4TextCheckpoint)
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -804,6 +879,53 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel):
         # OP_REGISTRY.default_impl, which is ``chunk_loss`` on NPU.
         self._check_softcap_cross_entropy(getattr(self.veomni_ce, "impl", None))
         self.post_init()
+
+        # Capture shapes before FSDP or LoRA wraps the model. Include persistent
+        # layer_scalar buffers, excluding config-derived RoPE tables.
+        self._text_shapes = {k: v.shape for k, v in self.state_dict().items()}
+
+    def _check_text_keys(self, keys: set[str]) -> None:
+        missing = self._text_shapes.keys() - keys
+        if self.config.tie_word_embeddings:
+            missing = missing - {"lm_head.weight"}
+        unexpected = keys - self._text_shapes.keys()
+        if missing or unexpected:
+            raise ValueError(
+                f"Invalid Gemma4 text weights: missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+            )
+
+    @staticmethod
+    def _convert_fqn_to_index_mapping(fqn_to_index_mapping: dict[str, int], model) -> dict[str, int]:
+        """Preserve original shard numbers when exporting the text-only HF index."""
+        if not any(k.startswith(("model.language_model.", *_VISION_PREFIXES)) for k in fqn_to_index_mapping):
+            return fqn_to_index_mapping
+        text = {k: v for k, v in fqn_to_index_mapping.items() if not k.startswith(_VISION_PREFIXES)}
+        mapped = rename_checkpoint_keys(text, model)
+        if len(mapped) != len(text):
+            raise ValueError("Duplicate Gemma4 text keys after checkpoint prefix conversion.")
+        model._check_text_keys(set(mapped))
+        return mapped
+
+    @staticmethod
+    def _softcap_log_probs(logits, labels, *, shift_labels=None, ignore_index=-100, temperature=1.0, **kwargs):
+        """Use the capped distribution for DPO, preserving causal and SP label alignment."""
+        if any(
+            kwargs.get(k) is not None
+            for k in ("teacher_topk_ids", "teacher_topk_log_probs", "logits_bias", "logits_bias_weight")
+        ):
+            raise NotImplementedError(
+                "Gemma4 softcapped log-probabilities do not support distillation or logits bias."
+            )
+        logits, targets, _, pad = _prepare_causal_chunk_inputs(
+            logits, labels, shift_labels, sp_enabled=get_parallel_state().sp_enabled
+        )
+        logits = logits.float()
+        if temperature != 1.0:
+            logits = logits / temperature
+        log_probs = _per_token_log_probs_from_logits(logits, targets, ignore_index, impl="eager")
+        entropy = _per_token_entropy_from_logits(logits).masked_fill(targets == ignore_index, 0)
+        log_probs, entropy = _pad_causal_chunk_outputs((log_probs, entropy), needs_trailing_pad=pad)
+        return FusedLinearAuxOutput(log_probs=log_probs, entropy=entropy)
 
     def _check_softcap_cross_entropy(self, impl: str | None) -> None:
         """Reject CE backends that cannot consume already-softcapped logits.
@@ -864,14 +986,11 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel):
                 logits = logits / self.config.final_logit_softcapping
                 logits = torch.tanh(logits)
                 logits = logits * self.config.final_logit_softcapping
-                loss, _, fused_linear_aux = self.loss_function(
-                    logits=logits,
-                    labels=labels,
-                    vocab_size=self.vocab_size,
-                    **kwargs,
-                )
-                if fused_linear_aux is not None:
+                if kwargs.get("return_log_probs", False):
+                    fused_linear_aux = self._softcap_log_probs(logits, labels, **kwargs)
                     logits = None
+                else:
+                    loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs)
             else:
                 loss, logits, fused_linear_aux = self.loss_function(
                     logits=None,

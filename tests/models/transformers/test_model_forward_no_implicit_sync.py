@@ -821,9 +821,8 @@ _ALLOWED_SYNCS["gemma4-text-eager"] = {
         "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
         "merged_experts_act_fn_forward",
     ): (
-        "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate hit "
-        "experts. Gemma 4's gelu_pytorch_tanh experts have no fused row yet, so the eager "
-        "loop is the only path; production fused MoE bypasses it."
+        "HF-prod-pending-fix: the shared reference loop synchronizes to enumerate routed "
+        "experts. The Ascend GELU fallback also executes this loop (PR #1601, discussion_r4911741272)."
     ),
 }
 

@@ -46,6 +46,9 @@ from dataclasses import fields
 from typing import Any
 
 from transformers.models.gemma4.configuration_gemma4 import (
+    Gemma4Config as _Gemma4Config,
+)
+from transformers.models.gemma4.configuration_gemma4 import (
     Gemma4TextConfig as _Gemma4TextConfig,
 )
 
@@ -68,6 +71,20 @@ def derive_layer_types(num_hidden_layers: int) -> list[str]:
     ]
 
 
+class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
+    """Select the text schema before HF builds the composite config and its towers."""
+
+    @classmethod
+    def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any):
+        if kwargs.pop("text_only", False) is not True:
+            return super().from_dict(config_dict, **kwargs)
+
+        text = config_dict.get("text_config")
+        if not isinstance(text, dict) or text.get("model_type") != "gemma4_text":
+            raise ValueError("Gemma4 text_only requires a gemma4_text text_config.")
+        return Gemma4TextConfig.from_dict({**text, "architectures": ["Gemma4ForCausalLM"]}, **kwargs)
+
+
 class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
     """Gemma 4 text config whose per-depth state follows a depth override."""
 
@@ -80,13 +97,23 @@ class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
         describing the checkpoint's depth rather than the requested one.
         """
         field_names = {field.name for field in fields(cls)}
+        geometry = {"global_head_dim", "num_global_key_value_heads"}
         merged = dict(config_dict)
+        if "per_layer_config" not in kwargs and (
+            geometry.intersection(kwargs)
+            or ("layer_types" in kwargs and kwargs["layer_types"] != merged.get("layer_types"))
+        ):
+            # Rebuild serialized full-attention overrides even if the depth is unchanged.
+            cls._carry_over_full_attention_geometry(merged.pop("per_layer_config", None), merged)
         passthrough = {}
         for key, value in kwargs.items():
-            if key in field_names:
+            if key in field_names or key in geometry or key == "per_layer_config":
                 merged[key] = value
             else:
                 passthrough[key] = value
+        if merged.get("layer_types") is not None:
+            # HF normalizes the final layer in place.
+            merged["layer_types"] = list(merged["layer_types"])
         return super().from_dict(merged, **passthrough)
 
     def __post_init__(self, **kwargs: Any) -> None:

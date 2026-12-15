@@ -14,14 +14,18 @@
 
 """Gemma 4 text modeling that calls local ``VeomniOp`` handles.
 
-Only the text stack is ported today. The multimodal ``Gemma4Config``
-(``model_type="gemma4"``) is registered once its vision/audio towers are wired;
-``gemma4_text`` is what the T1/T2 parity tests exercise.
+The composite config supports explicit text extraction. Only gemma4_text
+has a modeling entry; the vision/audio towers are not implemented here.
 """
 
 from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
 
-from .configuration_gemma4 import Gemma4TextConfig
+from .configuration_gemma4 import Gemma4Config, Gemma4TextConfig
+
+
+@MODEL_CONFIG_REGISTRY.register("gemma4")
+def register_gemma4_config():
+    return Gemma4Config
 
 
 @MODEL_CONFIG_REGISTRY.register("gemma4_text")

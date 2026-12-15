@@ -2,6 +2,10 @@ model:
   # Gemma 4 26B-A4B (text): 30 layers = 25 sliding_attention + 5 full_attention,
   # 128 experts with top-8 routing, attention_k_eq_v on the full layers.
   model_path: google/gemma-4-26B-A4B
+  # Read the text stack from the original multimodal checkpoint. Point model_path
+  # at the complete snapshot to use local shards, index and tokenizer together.
+  model_config:
+    text_only: true
   ops_implementation:
     # NPU resolves cross_entropy_loss to `chunk_loss` by default, and
     # `chunk_loss` only accepts the fused-linear path (hidden_states + LM-head
@@ -44,10 +48,8 @@ model:
     gradient_checkpointing:
       enable: true
     init_device: meta
-    # Ulysses SP is verified only at sp <= 2: the full-attention layers have two
-    # KV heads with head_dim 512, so sp=4 would split a single KV head across
-    # ranks and the result is not a defined layout. Keep 1 unless the run fits
-    # on sp <= 2.
+    # SP2 was tested with flash attention on the reduced fixture. The Ulysses
+    # adapter can repeat KV heads for larger groups. SP4 and eager SP are unverified.
     ulysses_size: 1
     # Expert parallelism is landed: `gemma4/parallel_plan.py` shards
     # `experts.gate_up_proj` / `down_proj` on the expert axis, and ep=2/4 were

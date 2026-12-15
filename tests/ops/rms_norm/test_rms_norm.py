@@ -65,7 +65,7 @@ from veomni.ops.kernels.rms_norm.offset import torch_npu as offset_npu
 from veomni.ops.kernels.rms_norm.standard import eager as standard_eager
 from veomni.ops.kernels.rms_norm.standard import liger_kernel as standard_liger
 from veomni.ops.kernels.rms_norm.standard import torch_npu as standard_npu
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 def _hf_rms_norm(variant: str, hidden: int, eps: float) -> nn.Module:
@@ -189,6 +189,21 @@ def test_gemma4_eager_matches_hf_bitwise():
         if dtype is torch.bfloat16:
             shared = resolve_op("rms_norm", "unweighted", "eager").wrapper(x, eps=eps)
             assert not torch.equal(actual, shared), "the two weightless rows must not collapse"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gemma4_grouped_rms_norm(dtype):
+    torch.manual_seed(1)
+    x = torch.randn(2, 4, 64, requires_grad=True, device=get_device_type(), dtype=dtype)
+    op = resolve_op("rms_norm", "gemma4", "eager").wrapper
+    actual = op(x, eps=1e-6, group_size=16)
+    ref = Gemma4RMSNorm(16, eps=1e-6, with_scale=False).to(x.device)
+    expected = ref(x.reshape(2, 4, 4, 16)).reshape_as(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    dy = torch.randn_like(x)
+    torch.testing.assert_close(torch.autograd.grad(actual, x, dy)[0], torch.autograd.grad(expected, x, dy)[0])
+    with pytest.raises(ValueError, match="divisible"):
+        op(x, eps=1e-6, group_size=15)
 
 
 def test_gemma4_eager_gradient_matches_unweighted_row():
