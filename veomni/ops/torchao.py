@@ -166,12 +166,7 @@ _float8_linear_configs.cache_clear = _FLOAT8_CONFIG_CACHE.clear
 
 
 def _require_fp8_device(target):
-    if (
-        target.type != device.get_device_type()
-        or not device.IS_CUDA_AVAILABLE
-        or torch.version.hip
-        or device.get_gpu_compute_capability(target) < 89
-    ):
+    if not device.is_nvidia_cuda_device(target) or device.get_gpu_compute_capability(target) < 89:
         raise RuntimeError(
             "Native float8 linear (dtype='fp8', emulated=False) requires an NVIDIA CUDA SM89 or newer device."
         )
@@ -484,6 +479,8 @@ def torchao_all_gather_spec(owner: torch.nn.Module, path: str, attr: str, op, *,
     """
     dtype = op.kwargs.get("dtype", "nvfp4")
     recipe = op.kwargs.get("recipe")
+    if dtype == "fp8" and recipe is not None:
+        validate_float8_recipe(recipe)
     tensorwise = dtype == "fp8" and (DEFAULT_FLOAT8_RECIPE if recipe is None else recipe) == "tensorwise"
     if dtype != "mxfp8" and not tensorwise:
         return None

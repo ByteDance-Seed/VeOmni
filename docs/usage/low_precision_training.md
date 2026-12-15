@@ -105,7 +105,11 @@ scalar MAX AllReduce on the shard mesh gives all ranks the same absolute
 maximum for that projection. Each rank quantizes with the common scale
 and gathers one E4M3 byte per element. Forward and input gradients share
 the same weights and scalar scale. This halves the weight payload relative
-to BF16 before padding, at the cost of an extra reduction per projection.
+to BF16 before padding.
+
+The extra MAX AllReduce per projection adds latency on every unshard.
+For short sequences, that latency can outweigh the savings from the
+smaller payload. Benchmark against BF16 AllGather on your target workload.
 
 Use eager native FSDP2 with BF16 mixed precision, even dim-0 sharding,
 no tensor parallelism, no partial resharding and no parameter offload.

@@ -15,6 +15,8 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.ops.linear.test_linear import _mxfp8_reference, _mxfp8_roundtrip
 from veomni.distributed.fsdp2.low_precision_all_gather import (
+    _validate_dense_param,
+    prepare_low_precision_all_gather,
     register_low_precision_all_gather,
     register_mxfp8_all_gather,
 )
@@ -178,10 +180,10 @@ def _check_activation_offload(*weights):
     assert seen == []
 
 
-def _linear_target(name, *, emulated=True):
+def _linear_target(name, **kwargs):
     owner = nn.Module()
     setattr(owner, name, nn.Linear(64, 64, bias=False))
-    row = OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": emulated})
+    row = OpsSelection(name="torchao", kwargs={"dtype": "mxfp8", "emulated": True, **kwargs})
     setattr(owner, f"veomni_{name}", VeomniOp("linear", "standard", row))
     return owner
 
@@ -202,6 +204,21 @@ def test_shared_weight_consumers(mesh, shared):
         with pytest.raises(ValueError, match="conflicting all-gather configs|also used by"):
             register_mxfp8_all_gather(model)
         assert not hasattr(model[0].q_b_proj.weight._local_tensor, "fsdp_pre_all_gather")
+
+
+@pytest.mark.parametrize(
+    ("other", "error"),
+    [
+        ({"dtype": "fp8", "recipe": "rowwise"}, "also used by"),
+        ({"dtype": "mxfp8"}, "conflicting all-gather configs"),
+    ],
+)
+def test_shared_tensorwise_weight_rejects_incompatible_consumers(other, error):
+    pytest.importorskip("torchao")
+    model = nn.Sequential(_linear_target("q_proj", dtype="fp8"), _linear_target("k_proj", **other))
+    model[1].k_proj.weight = model[0].q_proj.weight
+    with pytest.raises(ValueError, match=error):
+        prepare_low_precision_all_gather(model, ["auto"])
 
 
 def test_invalid_shard_leaves_all_hooks_uninstalled(mesh):
@@ -349,15 +366,20 @@ def test_tensor_parallel_shards_get_their_own_rejection_message():
     ``is_dtensor`` is true whenever the wrap carries a TP spec, and folding it
     into the shard-shape checks used to send readers looking at divisibility.
     """
-    pytest.importorskip("torchao")
-    from veomni.distributed.fsdp2.low_precision_all_gather import _validate_dense_param
-
-    with pytest.raises(ValueError, match=r"does not support tensor parallel; .*q_proj\.weight"):
-        _validate_dense_param(_fake_fsdp_param(dtensor=True), "q_proj.weight", tensorwise=False)
+    for tensorwise in (False, True):
+        with pytest.raises(ValueError, match=r"does not support tensor parallel; .*q_proj\.weight"):
+            _validate_dense_param(_fake_fsdp_param(dtensor=True), "q_proj.weight", tensorwise=tensorwise)
 
     # The shard-shape rejection still applies when TP is not involved.
     with pytest.raises(ValueError, match="32-element blocks"):
         _validate_dense_param(_fake_fsdp_param(local_shape=(64, 48)), "q_proj.weight", tensorwise=False)
+
+
+@pytest.mark.parametrize("shape", [(40, 64), (64, 40)])
+def test_tensorwise_requires_aligned_global_dimensions(shape):
+    param = _fake_fsdp_param(orig_shape=shape, local_shape=(shape[0] // 2, shape[1]))
+    with pytest.raises(ValueError, match="global dimensions divisible by 16"):
+        _validate_dense_param(param, "q_proj.weight", tensorwise=True)
 
 
 def test_gathered_weight_repr_and_unsupported_op_messages():

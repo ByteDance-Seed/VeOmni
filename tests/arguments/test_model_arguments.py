@@ -272,6 +272,13 @@ def test_low_precision_all_gather_dispatches_per_mode_and_auto(monkeypatch):
         assert resolve_low_precision_all_gather(dense, ["fp8"], mp) == active
         assert resolve_low_precision_all_gather(dense, ["mxfp8"], mp) == ()
 
+    dense.veomni_q_proj = VeomniOp(
+        "linear", "standard", OpsSelection(name="torchao", kwargs={"dtype": "fp8", "recipe": "tensor_wise"})
+    )
+    assert resolve_low_precision_all_gather(dense, [], mp) == ()
+    with pytest.raises(ValueError, match="float8 recipe.*tensor_wise"):
+        resolve_low_precision_all_gather(dense, ["auto"], mp)
+
     # DeepGEMM moe_experts respects its handle's dtype instead of assuming every handle is fp8.
     non_fp8_moe = nn.Module()
     non_fp8_moe.veomni_moe = VeomniOp(
