@@ -131,14 +131,34 @@ def test_build_optimizer_param_groups_keep_their_weight_decay():
 
 
 def test_extra_parallel_optimizer_param_groups_keep_their_weight_decay(monkeypatch):
-    """The ExtraParallel+FSDP2 builder must apply a caller group's own weight_decay."""
+    """The ExtraParallel+FSDP2 builder must apply a caller group's own weight_decay in both buckets."""
+    from torch.distributed.tensor import Shard
+
     import veomni.optim.optimizer as optimizer_module
 
-    model = _TinyVLM()
-    param_groups = _vlm_param_groups(model)
-    param_groups[0]["weight_decay"] = 0.7
+    class _TinyExtraParallel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = torch.nn.Linear(4, 4)
+            self.lm_head = torch.nn.Linear(4, 4)
+            self.experts = torch.nn.Module()
+            self.experts.weight = torch.nn.Parameter(torch.randn(4, 4))
+            self.experts.bias = torch.nn.Parameter(torch.randn(4))
+            spec = SimpleNamespace(placement=Shard(0), para_name="ep")
+            self.experts.weight.spec_info = spec
+            self.experts.bias.spec_info = spec
+
+    model = _TinyExtraParallel()
+    param_groups = [
+        {
+            "params": [model.visual.weight, model.visual.bias, model.experts.weight, model.experts.bias],
+            "lr": 1e-6,
+            "weight_decay": 0.7,
+        },
+        {"params": list(model.lm_head.parameters()), "lr": 2e-5},
+    ]
     parallel_state = SimpleNamespace(
-        dp_mode="fsdp2", any_extra_parallel_enabled=True, extra_parallel_names=[], dp_group=None
+        dp_mode="fsdp2", any_extra_parallel_enabled=True, extra_parallel_names=["ep"], dp_group=None
     )
     monkeypatch.setattr(optimizer_module, "get_parallel_state", lambda: parallel_state)
 
@@ -152,9 +172,14 @@ def test_extra_parallel_optimizer_param_groups_keep_their_weight_decay(monkeypat
     )
 
     weight_decay_by_name = {name: wd for name, (_, wd) in _lr_and_weight_decay_by_name(model, opt).items()}
-    assert weight_decay_by_name["visual.weight"] == 0.7
-    assert weight_decay_by_name["visual.bias"] == 0.0
-    assert weight_decay_by_name["lm_head.weight"] == 0.1
+    assert weight_decay_by_name == {
+        "visual.weight": 0.7,
+        "visual.bias": 0.0,
+        "experts.weight": 0.7,
+        "experts.bias": 0.0,
+        "lm_head.weight": 0.1,
+        "lm_head.bias": 0.0,
+    }
 
 
 def test_build_optimizer_vlm_param_groups_without_no_decay_keep_groups():
