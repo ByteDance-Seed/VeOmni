@@ -22,13 +22,17 @@ Single-process tests covering the public surface:
 * compute_vio() numerical correctness on hand-built inputs
 * compute_metrics() returns the documented key set
 * unknown router class is silently skipped at attach time
-* extractor returning None triggers a single warning per class
+* extractor returning None fails loudly
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from veomni.utils import moe_monitor
 from veomni.utils.moe_monitor import (
@@ -141,8 +145,7 @@ def test_disable_is_sticky_against_resume():
         monitor.disable()
         monitor.resume()  # phase-scoped callers (e.g. verl) call this every batch
         model(torch.zeros(4, 8))
-        # Hook still fired but the paused check inside the hook short-circuited.
-        assert monitor._counts == {}
+        assert not any(c.any() for c in monitor._counts.values())
     finally:
         set_active_monitor(None)
 
@@ -223,6 +226,13 @@ def test_compute_metrics_key_shape():
                 "moe/avg_vio/max",
                 "moe/avg_vio/avg",
                 "moe/expert_load_heatmap",
+                "moe/neff2_mean",
+                "moe/neff2_min",
+                "moe/neff2_ratio_mean",
+                "moe/dead_experts_avg",
+                "moe/dead_experts_max",
+                "moe/healthy_experts_avg",
+                "moe/normal_experts_avg",
             }
         )
         assert set(metrics.keys()) == expected_keys
@@ -258,13 +268,12 @@ def test_hook_noop_when_inactive():
     model.router0.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
     model.router1.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
     model(torch.zeros(4, 8))
-    # Counts dict stays empty because record() was never invoked.
-    assert monitor._counts == {}
+    # Inactive hooks leave the preallocated tables unchanged.
+    assert not any(c.any() for c in monitor._counts.values())
 
 
 def test_extractor_returning_none_fails_loud():
     """A registered extractor that returns None means the router shape drifted."""
-    import pytest
 
     class _DriftRouter(nn.Module):
         def forward(self, x):
@@ -330,15 +339,8 @@ def test_unfired_layers_appear_as_zero_rows():
         set_active_monitor(None)
 
 
-def test_deepseek_v3_style_external_record_path():
-    """DeepSeek-V3's top-k math lives in the MoE block, not the router.
-
-    The router class is registered in EXTERNAL_RECORD_ROUTERS so attach
-    pre-registers it (stable layer order); the patched MoE block then calls
-    record_router_indices(self.gate, topk_indices) explicitly. This test
-    simulates that pattern with a fake router class and asserts the monitor
-    receives the indices correctly.
-    """
+def test_legacy_external_record_path():
+    """Third-party logits-only routers can still record their selections explicitly."""
 
     class FakeDeepSeekRouter(nn.Module):
         def __init__(self):
@@ -346,12 +348,10 @@ def test_deepseek_v3_style_external_record_path():
             self.weight = nn.Parameter(torch.zeros(8, 4))  # 8 experts, hidden=4
 
         def forward(self, x):
-            # DeepSeek-V3 router returns only logits — the MoE block does the topk.
             return x @ self.weight.T
 
-    # Register under the real class name so EXTERNAL_RECORD_ROUTERS picks it up.
-    FakeDeepSeekRouter.__name__ = "DeepseekV3TopkRouter"
-    assert "DeepseekV3TopkRouter" in EXTERNAL_RECORD_ROUTERS
+    register_external_record_router("FakeDeepSeekRouter")
+    assert "FakeDeepSeekRouter" in EXTERNAL_RECORD_ROUTERS
 
     class FakeDeepSeekMoE(nn.Module):
         """Mimics DeepseekV3MoE.forward calling record_router_indices."""
@@ -362,7 +362,6 @@ def test_deepseek_v3_style_external_record_path():
 
         def forward(self, hidden_states, topk_indices):
             self.gate(hidden_states)  # produces logits (unused here)
-            # Patched DeepseekV3MoE.forward calls this after route_tokens_to_experts.
             record_router_indices(self.gate, topk_indices)
             return hidden_states
 
@@ -396,32 +395,33 @@ def test_record_router_indices_noop_when_paused_or_inactive():
         def forward(self, x):
             return x
 
-    R.__name__ = "DeepseekV3TopkRouter"
+    register_external_record_router("R")
     monitor = MoERouterMonitor(num_experts=4)
     router = R()
     attach_moe_router_monitor(nn.ModuleList([router]), monitor)
 
     # Monitor not active — call must not crash and not record.
     record_router_indices(router, torch.zeros(2, 1, dtype=torch.long))
-    assert monitor._counts == {}
+    assert not any(c.any() for c in monitor._counts.values())
 
     set_active_monitor(monitor)
     try:
         monitor.pause()
         record_router_indices(router, torch.zeros(2, 1, dtype=torch.long))
-        assert monitor._counts == {}, "paused monitor must drop the record"
+        assert not any(c.any() for c in monitor._counts.values()), "paused monitor must drop the record"
         monitor.resume()
         record_router_indices(router, torch.zeros(2, 1, dtype=torch.long))
-        assert monitor._counts != {}, "resumed monitor must accept the record"
+        assert monitor._counts[id(router)].sum() == 2, "resumed monitor must accept the record"
     finally:
         set_active_monitor(None)
 
 
 def test_register_external_record_router_is_idempotent():
     """Registering the same class twice must not break anything."""
+    register_external_record_router("LegacyRouter")
     before = len(EXTERNAL_RECORD_ROUTERS)
-    register_external_record_router("DeepseekV3TopkRouter")  # already there
-    register_external_record_router("DeepseekV3TopkRouter")
+    register_external_record_router("LegacyRouter")
+    register_external_record_router("LegacyRouter")
     assert len(EXTERNAL_RECORD_ROUTERS) == before
 
 
@@ -452,3 +452,184 @@ def test_module_dunder_safety():
     # moe_monitor.__name__ sanity — guards against stray import-time errors
     # when the module is loaded by callbacks early in trainer init.
     assert moe_monitor.MoERouterMonitor.__name__ == "MoERouterMonitor"
+
+
+@pytest.fixture
+def active_monitor():
+    monitor = MoERouterMonitor()
+    set_active_monitor(monitor)
+    try:
+        yield monitor
+    finally:
+        set_active_monitor(None)
+
+
+def test_health_and_bias_delta(active_monitor, monkeypatch):
+    model = TwoLayerModel()
+    model.router0.register_buffer("e_score_correction_bias", torch.tensor([-1.0, 0, 1, 2]))
+    model.router0.register_buffer("e_score_correction_bias_vl", torch.tensor([3.0, 0, 0, 0]))
+    model.router0.set_next_indices(torch.arange(4, dtype=torch.int32))
+    active_monitor.ep_size = 2
+    attach_moe_router_monitor(model, active_monitor)
+    monkeypatch.setattr(active_monitor, "build_heatmap_image", lambda *args: pytest.fail("unexpected render"))
+    model(torch.zeros(2, 4))
+    metrics = active_monitor.compute_metrics(1, render_heatmap=False)
+    assert metrics["moe/neff2_mean"] == 2.5
+    assert metrics["moe/neff2_min"] == 1
+    assert metrics["moe/neff2_ratio_mean"] == 0.625
+    assert metrics["moe/dead_experts_avg"] == 1.5
+    assert metrics["moe/dead_experts_max"] == 3
+    assert metrics["moe/healthy_experts_avg"] == 2
+    assert metrics["moe/normal_experts_avg"] == 2.5
+    assert metrics["moe/ep_load_max_over_mean"] == 2
+    assert metrics["moe/bias_spread_max"] == 3
+    assert metrics["moe/bias_absmean"] == 1
+    assert metrics["moe/bias_vl_absmean"] == 0.75
+    assert metrics["moe/bias_delta_absmean"] == 0
+    assert "moe/expert_load_heatmap" not in metrics
+    model.router0.e_score_correction_bias.add_(0.5)
+    model(torch.zeros(2, 4))
+    assert active_monitor.compute_metrics(2, render_heatmap=False)["moe/bias_delta_absmean"] == 0.5
+    model(torch.zeros(2, 4))
+    assert active_monitor.compute_metrics(3, format_only_on=False) == {}
+    assert all(not row.any() for row in active_monitor._counts.values())
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Qwen3MoeTopKRouter",
+        "Qwen3VLMoeTextTopKRouter",
+        "Qwen3OmniMoeTextTopKRouter",
+        "Qwen3OmniMoeThinkerTextTopKRouter",
+        "Qwen3_5MoeTopKRouter",
+        "Qwen4ExpTextTopKRouter",
+        "GptOssTopKRouter",
+        "MiniMaxM3VLTopKRouter",
+        "DeepseekV3TopkRouter",
+        "GlmMoeDsaTopkRouter",
+        "DeepseekV4TopKRouter",
+        "DeepseekV4HashRouter",
+        "DeepseekV41TopKRouter",
+        "FutureTopKRouter",
+    ],
+)
+def test_router_discovery(active_monitor, name):
+    router = type(name, (nn.Module,), {"n_routed_experts": 3, "forward": lambda self, x: (None, None, x)})()
+    assert attach_moe_router_monitor(SimpleNamespace(unwrapped_module=router), active_monitor) == 1
+    router(torch.tensor([0, 1, 1]))
+    assert torch.equal(active_monitor._counts[id(router)], torch.tensor([1, 2, 0]))
+
+
+def test_omni_groups_and_kimi(active_monitor):
+    class KimiMoEGate(nn.Module):
+        num_local_experts = 2
+
+        def forward(self, indices):
+            return indices, indices.float()
+
+    llm = TwoLayerModel()
+    mtp = KimiMoEGate()
+    model = SimpleNamespace(module_runtimes={"llm": SimpleNamespace(model=llm), "mtp": SimpleNamespace(model=mtp)})
+    assert attach_moe_router_monitor(model, active_monitor) == 3
+    llm(torch.zeros(3, 4))
+    mtp(torch.tensor([0, 1]))
+    metrics = active_monitor.compute_metrics(1, render_heatmap=False)
+    assert metrics["moe/llm/neff2_ratio_mean"] == 0.25
+    assert metrics["moe/mtp/neff2_ratio_mean"] == 1
+    assert metrics["moe/neff2_ratio_mean"] == 0.5
+
+
+def test_large_counts_and_inclusive_health_boundaries(active_monitor):
+    router = FakeQwenRouter(8, 2)
+    attach_moe_router_monitor(router, active_monitor)
+    # Ratios: 0, .05, .1, .5, 2, 5, .35, 0. Squaring the total as int64 overflows.
+    counts = torch.tensor([0, 1, 2, 10, 40, 100, 7, 0])
+    active_monitor._counts[id(router)].copy_(counts * 100_000_000)
+    metrics = active_monitor.compute_metrics(1, render_heatmap=False)
+    assert metrics["moe/neff2_mean"] == pytest.approx(160**2 / 11754)
+    assert metrics["moe/dead_experts_avg"] == 2
+    assert metrics["moe/healthy_experts_avg"] == 2
+    assert metrics["moe/normal_experts_avg"] == 5
+
+
+def test_fullgraph_counting_and_pause(active_monitor):
+    model = TwoLayerModel()
+    attach_moe_router_monitor(model, active_monitor)
+    compiled = torch.compile(model, backend="aot_eager", fullgraph=True)
+    for active in (True, False, True):
+        active_monitor.resume() if active else active_monitor.pause()
+        compiled(torch.zeros(2, 4))
+    assert all(row.tolist() == [8, 0, 0, 0] for row in active_monitor._counts.values())
+
+
+def test_checkpoint_recompute_does_not_count(active_monitor):
+    model = TwoLayerModel()
+    attach_moe_router_monitor(model, active_monitor)
+    x = torch.ones(2, 4, requires_grad=True)
+    checkpoint(lambda x: model(x).sin(), x, use_reentrant=True).sum().backward()
+    assert all(row.tolist() == [4, 0, 0, 0] for row in active_monitor._counts.values())
+
+
+@pytest.mark.parametrize("per_layer", [True, False])
+def test_monitor_callback_composite_config_without_wandb(monkeypatch, per_layer):
+    from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
+
+    train = SimpleNamespace(
+        global_rank=0,
+        moe_load_balance_monitor_interval=1,
+        moe_monitor_log_per_layer=per_layer,
+        wandb=SimpleNamespace(enable=False),
+        metrics=SimpleNamespace(enable=True),
+    )
+    model = SimpleNamespace(model_config=SimpleNamespace(), unwrapped_module=TwoLayerModel())
+    trainer = SimpleNamespace(args=SimpleNamespace(train=train), model=model)
+    callback = MoERouterMonitorCallback(trainer)
+    state = SimpleNamespace(global_step=1)
+    callback.on_train_begin(state)
+    try:
+        monkeypatch.setattr(callback.monitor, "build_heatmap_image", lambda *args: pytest.fail("unexpected render"))
+        model.unwrapped_module(torch.zeros(2, 4))
+        callback.on_step_end(state)
+        assert trainer.step_env_metrics["moe/neff2_ratio_mean"] == 0.25
+        assert ("moe/max_vio/layer_0" in trainer.step_env_metrics) == per_layer
+    finally:
+        callback.on_train_end(state)
+    assert not model.unwrapped_module.router0._forward_hooks
+
+
+def test_meter_batches_mixed_scalar_inputs(monkeypatch):
+    from veomni.trainer.callbacks import trace_callback
+    from veomni.utils.device import get_device_type
+
+    calls = []
+
+    def reduce(values, group):
+        assert values.device.type == get_device_type()
+        assert not values.requires_grad
+        calls.append(group)
+        return values.cpu().tolist()
+
+    monkeypatch.setattr(trace_callback, "all_reduce", reduce)
+    callback = object.__new__(trace_callback.EnvironMeterCallback)
+    callback.start_time = 0
+    callback.lora_config = callback.freeze_vit = None
+    callback.trainer = SimpleNamespace(
+        model=SimpleNamespace(lr_scheduler=None), environ_meter=SimpleNamespace(step=lambda *a, **kw: {})
+    )
+    callback.parallel_state = SimpleNamespace(fsdp_group="test")
+    loss = torch.tensor(3.0, device=get_device_type(), requires_grad=True)
+    callback.on_step_end(
+        SimpleNamespace(global_step=1),
+        loss=loss,
+        loss_dict={"token_loss": 2.0},
+        grad_norm=loss * 2,
+        aux_metrics={"indexer_kl": torch.tensor(0.5)},
+    )
+    assert calls == ["test"]
+    assert callback.trainer.step_train_metrics == {
+        "training/total_loss": 3.0,
+        "training/token_loss": 2.0,
+        "training/grad_norm": 6.0,
+        "training/indexer_kl": 0.5,
+    }

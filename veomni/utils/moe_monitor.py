@@ -12,100 +12,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MoE Router Load Balance Monitor.
+"""Driver-attached router telemetry. No modeling imports or host reads in forward."""
 
-Monitors expert load distribution across MoE layers during training. Produces a
-``[num_moe_layers, num_experts]`` heatmap and per-layer violation metrics.
-
-Architecture
-------------
-The monitor is **driver-attached**, not patch-registered. The trainer (VeOmni
-``MoERouterMonitorCallback`` or verl ``VeOmniEngine``) constructs a
-:class:`MoERouterMonitor`, then calls :func:`attach_moe_router_monitor` once on
-the fully-constructed model. That function walks the model, finds every
-recognized router/gate module via :data:`ROUTER_EXTRACTORS`, and registers a
-forward hook on each. No model-patch code needs to know about the monitor.
-
-Each registered hook is gated by :func:`get_active_monitor` so the cost when
-disabled is one ``if`` per router forward.
-
-At logging cadence the caller invokes :meth:`MoERouterMonitor.compute_metrics`
-to get a plain dict of scalars + a PIL heatmap; the caller wraps it for its
-logging backend (wandb / tensorboard / mlflow / verl ``Tracking``).
-
-Adding a new model family
--------------------------
-**Case A — router forward output exposes top-k indices** (Qwen3 family).
-Register an extractor::
-
-    @register_router_extractor("MyNewRouter")
-    def _extract(output):
-        return output["indices"]  # or output[2], etc.
-
-**Case B — top-k math lives downstream of the router** (DeepSeek-V3 family).
-The router only produces logits; the actual top-k is computed inside the
-patched MoE block (with sigmoid + bias correction + group routing for
-DeepSeek-V3). For these families:
-
-1. Call :func:`register_external_record_router` for the router class so
-   :func:`attach_moe_router_monitor` pre-registers the layer (stable order
-   in the heatmap).
-2. Insert one line into the patched MoE block's ``forward`` right after the
-   indices are computed::
-
-       record_router_indices(self.gate, topk_indices)
-
-   Symmetric to :func:`maybe_replay_indices` in ``moe_router_replay.py``.
-
-Do not try to recompute the top-k inside this module — the gating math is
-family-specific and prone to drift.
-"""
-
-from typing import Any, Callable, Dict, List, Optional
+from collections import defaultdict
+from typing import Any, Callable, Optional
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from .logging import get_logger
+from .device import get_device_type
 
 
-logger = get_logger(__name__)
+@torch.library.custom_op("veomni::record_moe_expert_counts", mutates_args=("counts_table",))
+def record_moe_expert_counts(
+    counts_table: torch.Tensor, router_indices: torch.Tensor, active_flag: torch.Tensor, layer_slot: int
+) -> None:
+    """Scatter into a fixed-size row, skipping eager checkpoint recomputation."""
+    if torch._C._current_graph_task_id() != -1:
+        return
+    indices = router_indices.reshape(-1).long()
+    counts_table[layer_slot].scatter_add_(0, indices, active_flag.expand_as(indices))
 
 
-# ---------------------------------------------------------------------------
-# Global active monitor singleton.
-# Router forward hooks check this; when None, the hook is a no-op.
-# ---------------------------------------------------------------------------
+@record_moe_expert_counts.register_fake
+def _fake_record_moe_expert_counts(
+    counts_table: torch.Tensor, router_indices: torch.Tensor, active_flag: torch.Tensor, layer_slot: int
+) -> None:
+    return None
+
+
+# Keep the driver activation API for external engines. Compiled hooks capture
+# only tensors, the extractor and a fixed slot, never this Python singleton.
 _active_monitor: Optional["MoERouterMonitor"] = None
 
 
 def get_active_monitor() -> Optional["MoERouterMonitor"]:
-    """Return the currently active MoE router monitor, or None if disabled."""
     return _active_monitor
 
 
 def set_active_monitor(monitor: Optional["MoERouterMonitor"]) -> None:
-    """Activate or deactivate the global MoE router monitor."""
     global _active_monitor
-    _active_monitor = monitor
+    old, _active_monitor = _active_monitor, monitor
+    if old is not None:
+        old._update_flags()
+    if monitor is not None:
+        monitor._update_flags()
 
 
-# ---------------------------------------------------------------------------
-# Router class registry. Maps class name (string, to avoid importing patched
-# classes at module load time) -> extractor returning router indices.
-# ---------------------------------------------------------------------------
 RouterExtractor = Callable[[Any], Optional[torch.Tensor]]
-ROUTER_EXTRACTORS: Dict[str, RouterExtractor] = {}
+ROUTER_EXTRACTORS: dict[str, RouterExtractor] = {}
+EXTERNAL_RECORD_ROUTERS: set[str] = set()
 
 
 def register_router_extractor(class_name: str) -> Callable[[RouterExtractor], RouterExtractor]:
-    """Decorator: register an extractor for a router module class by name.
-
-    The extractor receives the router module's forward output and must return
-    a tensor of expert indices with shape ``[num_tokens, top_k]`` (int), or
-    ``None`` if it can't recover them (the forward will then be skipped).
-    """
+    """Register by class name so importing the monitor doesn't import models."""
 
     def deco(fn: RouterExtractor) -> RouterExtractor:
         ROUTER_EXTRACTORS[class_name] = fn
@@ -117,320 +78,332 @@ def register_router_extractor(class_name: str) -> Callable[[RouterExtractor], Ro
 @register_router_extractor("Qwen3MoeTopKRouter")
 @register_router_extractor("Qwen3VLMoeTopKRouter")
 @register_router_extractor("Qwen3OmniMoeTopKRouter")
-def _extract_qwen3_topk(output: Any) -> Optional[torch.Tensor]:
-    """Qwen3-family patched router returns ``(logits, top_value, indices)``."""
-    if isinstance(output, (tuple, list)) and len(output) >= 3:
-        cand = output[2]
-        if isinstance(cand, torch.Tensor) and cand.dtype in (torch.int32, torch.int64, torch.long):
-            return cand
+@register_router_extractor("Qwen3VLMoeTextTopKRouter")
+@register_router_extractor("Qwen3OmniMoeTextTopKRouter")
+@register_router_extractor("Qwen3OmniMoeThinkerTextTopKRouter")
+@register_router_extractor("Qwen3_5MoeTopKRouter")
+@register_router_extractor("Qwen4ExpTextTopKRouter")
+@register_router_extractor("GptOssTopKRouter")
+@register_router_extractor("MiniMaxM3VLTopKRouter")
+@register_router_extractor("DeepseekV3TopkRouter")
+@register_router_extractor("GlmMoeDsaTopkRouter")
+@register_router_extractor("DeepseekV4TopKRouter")
+@register_router_extractor("DeepseekV4HashRouter")
+@register_router_extractor("DeepseekV41TopKRouter")
+def _extract_topk(output: Any, index: int = 2) -> Optional[torch.Tensor]:
+    if isinstance(output, (tuple, list)) and len(output) > index:
+        indices = output[index]
+        if isinstance(indices, torch.Tensor) and indices.dtype in (torch.int32, torch.int64):
+            return indices
     return None
 
 
-# ---------------------------------------------------------------------------
-# External-record routers. Families whose router forward doesn't surface
-# indices (DeepSeek-V3, GLM-MoE-DSA) record by calling :func:`record_router_indices`
-# explicitly from the patched MoE block. We still want
-# :func:`attach_moe_router_monitor` to count and pre-register these modules
-# so the heatmap layer order is stable across resumes.
-# ---------------------------------------------------------------------------
-EXTERNAL_RECORD_ROUTERS: set[str] = set()
+@register_router_extractor("KimiMoEGate")
+def _extract_kimi(output: Any) -> Optional[torch.Tensor]:
+    return _extract_topk(output, 0)
 
 
 def register_external_record_router(class_name: str) -> None:
-    """Mark a router class as recording via explicit ``record_router_indices()``
-    calls rather than a forward hook."""
+    """Compatibility for third-party logits-only gates."""
     EXTERNAL_RECORD_ROUTERS.add(class_name)
 
 
-register_external_record_router("DeepseekV3TopkRouter")
-register_external_record_router("GlmMoeDsaTopkRouter")
-
-
 def record_router_indices(router_module: nn.Module, indices: torch.Tensor) -> None:
-    """Record expert selections from a family-patched MoE block.
-
-    Called from inside the patched ``DeepseekV3MoE.forward`` (and any other
-    family whose top-k math lives downstream of the router). No-op when no
-    monitor is active or the monitor is paused. Symmetric to
-    :func:`veomni.utils.moe_router_replay.maybe_replay_indices`.
-    """
-    monitor = _active_monitor
-    if monitor is None or monitor._paused:
-        return
-    monitor.record(router_module, indices)
+    if _active_monitor is not None and not _active_monitor._paused:
+        _active_monitor.record(router_module, indices)
 
 
-# ---------------------------------------------------------------------------
-# Hook builder.
-# ---------------------------------------------------------------------------
-
-
-def _make_router_hook(extractor: RouterExtractor):
-    def _hook(module: nn.Module, inputs, output):  # noqa: ANN001
-        monitor = _active_monitor
-        if monitor is None or monitor._paused:
-            return
+def _make_router_hook(extractor, table, flag, slot):
+    def hook(module, inputs, output):
         indices = extractor(output)
-        # A registered extractor that returns None means its router class's
-        # forward output shape changed. Fail loud — silently skipping would
-        # produce empty heatmaps that look like a balanced model.
-        assert indices is not None, (
-            f"MoE router extractor for {type(module).__name__} returned None. "
-            "Update the extractor in veomni/utils/moe_monitor.py to match the "
-            "router's current forward output."
-        )
-        monitor.record(module, indices)
+        assert indices is not None, f"MoE router extractor for {type(module).__name__} returned None."
+        record_moe_expert_counts(table, indices, flag, slot)
 
-    return _hook
+    return hook
 
 
-def attach_moe_router_monitor(model: nn.Module, monitor: "MoERouterMonitor") -> int:
-    """Walk ``model`` and wire up every recognized router module.
-
-    Two recognition paths:
-
-    * :data:`ROUTER_EXTRACTORS` — routers whose forward output exposes top-k
-      indices. A forward hook is registered.
-    * :data:`EXTERNAL_RECORD_ROUTERS` — routers whose patched MoE block calls
-      :func:`record_router_indices` directly. No hook is registered, but the
-      layer is pre-registered so the heatmap row order is stable.
-
-    Each router's order is captured at attach time so logs are consistent
-    across resumes. Returns the number of routers wired up. The caller should
-    treat 0 as an error — the monitor is enabled but will never accumulate data.
-    """
-    attached = 0
-    for mod in model.modules():
-        cls_name = type(mod).__name__
-        extractor = ROUTER_EXTRACTORS.get(cls_name)
-        if extractor is not None:
-            mod.register_forward_hook(_make_router_hook(extractor))
-            monitor._register_layer(mod)
-            attached += 1
-        elif cls_name in EXTERNAL_RECORD_ROUTERS:
-            monitor._register_layer(mod)
-            attached += 1
-    monitor._attached_count = attached
-    return attached
+def _expert_count(module):
+    return (
+        getattr(module, "num_experts", None)
+        or getattr(module, "n_routed_experts", None)
+        or getattr(module, "num_local_experts", None)
+    )
 
 
-# ---------------------------------------------------------------------------
-# Monitor.
-# ---------------------------------------------------------------------------
+def attach_moe_router_monitor(model, monitor: "MoERouterMonitor") -> int:
+    """Discover routers once, preserving traversal order within each tower and expert count."""
+    towers = getattr(model, "module_runtimes", {"": model})
+    seen = set()
+    for name, runtime in towers.items():
+        root = runtime if isinstance(runtime, nn.Module) else getattr(runtime, "unwrapped_module", None)
+        if root is None:
+            root = runtime.model
+        state = getattr(runtime, "parallel_state", None)
+        groups = defaultdict(list)
+        for path, module in root.named_modules():
+            cls = type(module).__name__
+            extractor = ROUTER_EXTRACTORS.get(cls)
+            experts = _expert_count(module)
+            if extractor is None and cls not in EXTERNAL_RECORD_ROUTERS:
+                # Expert banks and parent MoE blocks also have num_experts.
+                if not experts or not cls.endswith(("Router", "MoEGate")):
+                    continue
+                extractor = _extract_kimi if cls.endswith("MoEGate") else _extract_topk
+            seen.add(id(module))
+            if id(module) in monitor._counts:
+                continue
+            experts = experts or monitor.num_experts
+            if not experts:
+                raise ValueError(f"No expert count for {cls} at {path}")
+            tower = name or next((p for p in path.split(".") if p in ("thinker", "talker", "llm", "mtp")), "")
+            groups[tower, experts].append((module, extractor))
+
+        for (tower, experts), entries in groups.items():
+            routers = [module for module, _ in entries]
+            first = routers[0]
+            param = next(first.parameters(), None)
+            if param is None:
+                param = next(first.buffers(), None)
+            device = param.device if param is not None else torch.get_default_device()
+            if device.type == "meta":
+                device = get_device_type()
+            elif device.type == "cpu":
+                # Offloaded parameters may live on the host between forwards.
+                device = getattr(state, "device_type", device)
+            group = monitor._add_group(tower, experts, routers, device, state)
+            for slot, (module, extractor) in enumerate(entries):
+                if extractor is not None:
+                    hook = _make_router_hook(extractor, group.counts, group.active, slot)
+                    monitor._handles.append(module.register_forward_hook(hook))
+    return len(seen)
+
+
+class _RouterGroup:
+    """A static [layers, experts] table for routers sharing a parallel layout."""
+
+    def __init__(self, tower, experts, routers, device, dp_group, ep_size):
+        self.tower = tower
+        self.routers = routers
+        self.dp_group = dp_group
+        self.ep_size = ep_size
+        self.counts = torch.zeros((len(routers), experts), device=device, dtype=torch.int64)
+        self.active = self.counts.new_zeros(())
+        self.previous_bias = {}
+
+    def reduce(self):
+        if self.dp_group is not None and dist.is_initialized():
+            dist.all_reduce(self.counts, op=dist.ReduceOp.SUM, group=self.dp_group)
+
+    def statistics(self):
+        counts = self.counts.double()
+        layers, experts = counts.shape
+        totals = counts.sum(1)
+        ratio = counts / (totals[:, None] / experts).clamp_min(1e-12)
+        deviation = ratio - 1
+        neff2 = totals.square() / counts.square().sum(1).clamp_min(1e-12)
+        stats = {
+            "max_vio": deviation.amax(1),
+            "min_vio": deviation.amin(1),
+            "avg_vio": deviation.abs().mean(1),
+            "neff2": neff2,
+            "neff2_ratio": neff2 / experts,
+            "dead_experts": (ratio < 0.05).sum(1).float(),
+            "healthy_experts": ((ratio >= 0.5) & (ratio <= 2)).sum(1).float(),
+            "normal_experts": ((ratio >= 0.1) & (ratio <= 5)).sum(1).float(),
+        }
+        if self.ep_size > 1 and experts % self.ep_size == 0:
+            loads = counts.view(layers, self.ep_size, -1).sum(-1)
+            stats["ep_load"] = loads.amax(1) / (totals / self.ep_size).clamp_min(1e-12)
+
+        # Hash routers and uncorrected gates may coexist with biased routers.
+        for suffix in ("", "_vl"):
+            biases = [getattr(router, f"e_score_correction_bias{suffix}", None) for router in self.routers]
+            biases = [bias.detach().float() for bias in biases if bias is not None]
+            if biases:
+                bias = torch.stack(biases)
+                previous = self.previous_bias.get(suffix, bias)
+                stats[f"bias{suffix}_spread"] = bias.amax(1) - bias.amin(1)
+                stats[f"bias{suffix}_absmean"] = bias.abs().mean(1)
+                stats[f"bias{suffix}_delta_absmean"] = (bias - previous).abs().mean(1)
+                self.previous_bias[suffix] = bias
+        return stats
+
+
+_VIOLATIONS = ("max_vio", "min_vio", "avg_vio")
+
+
+def _aggregate(stats):
+    scalars = {
+        "neff2_mean": stats["neff2"].mean(),
+        "neff2_min": stats["neff2"].amin(),
+        "neff2_ratio_mean": stats["neff2_ratio"].mean(),
+        "dead_experts_avg": stats["dead_experts"].mean(),
+        "dead_experts_max": stats["dead_experts"].amax(),
+        "healthy_experts_avg": stats["healthy_experts"].mean(),
+        "normal_experts_avg": stats["normal_experts"].mean(),
+    }
+    for name in _VIOLATIONS:
+        scalars[f"{name}/max"] = stats[name].amax()
+        scalars[f"{name}/avg"] = stats[name].mean()
+    if "ep_load" in stats:
+        scalars["ep_load_max_over_mean"] = stats["ep_load"].amax()
+    for key, values in stats.items():
+        if key.endswith("_spread"):
+            scalars[f"{key}_max"] = values.amax()
+        elif key.endswith("_absmean"):
+            scalars[key] = values.mean()
+    return scalars
 
 
 class MoERouterMonitor:
-    """Accumulates per-layer per-expert token counts and produces summary metrics.
-
-    Counts accumulate on device. The only CPU-sync points are inside
-    :meth:`compute_metrics` (one all-reduce + one host transfer per interval).
-    """
+    """Accumulate device counts and reduce once per homogeneous router group."""
 
     def __init__(
-        self,
-        num_experts: int,
-        dp_group: Optional["dist.ProcessGroup"] = None,
+        self, num_experts: Optional[int] = None, dp_group: Optional[dist.ProcessGroup] = None, ep_size: int = 1
     ):
-        """
-        Args:
-            num_experts: Total experts per MoE layer (global, not per-EP-rank).
-            dp_group: The process group to all-reduce expert counts across.
-                Should span every rank that holds a *distinct* token slice
-                (data-parallel × sequence-parallel). Do **not** include EP
-                siblings: the router gate is replicated across EP, so they
-                produce identical indices and summing them inflates counts
-                by ``ep_size``. In VeOmni this is ``parallel_state.fsdp_group``
-                (which is the ``dp_sp`` mesh dim).
-        """
         self.num_experts = num_experts
         self.dp_group = dp_group
-        # Sticky disable, separate from pause/resume so callers using
-        # pause/resume for phase scoping can't clobber a hard disable.
-        self._disabled: bool = False
+        self.ep_size = ep_size
+        self._groups: list[_RouterGroup] = []
+        self._handles = []
+        self._counts: dict[int, torch.Tensor] = {}
+        self._disabled = False
+        self._paused = False
+        self._accumulate_start_step = 0
+        self._last_step_range = (0, 0)
 
-        # Layer order captured at attach time (stable across resumes).
-        self._layer_order: List[int] = []
-        # Per-module accumulated counts, lazily allocated on first record.
-        self._counts: Dict[int, torch.Tensor] = {}
+    def _update_flags(self):
+        for group in self._groups:
+            group.active.fill_(int(_active_monitor is self and not self._paused))
 
-        # Step range tracking for heatmap captions.
-        self._accumulate_start_step: int = 0
-        self._last_step_range: tuple = (0, 0)
-
-        # Pause/resume support (used by verl during rollout phase).
-        self._paused: bool = False
-
-        # Diagnostics.
-        self._attached_count: int = 0
-
-    # ---------------------- Lifecycle ----------------------
-
-    def pause(self) -> None:
-        """Stop accumulating counts. Hooks become no-ops until :meth:`resume`."""
+    def pause(self):
         self._paused = True
+        self._update_flags()
 
-    def resume(self) -> None:
-        """Resume count accumulation. No-op if the monitor was permanently disabled."""
+    def resume(self):
         if not self._disabled:
             self._paused = False
+            self._update_flags()
 
-    def disable(self) -> None:
-        """Permanently disable accumulation. Survives subsequent ``resume()`` calls."""
+    def disable(self):
         self._disabled = True
-        self._paused = True
+        self.pause()
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
 
-    # ---------------------- Internal ----------------------
-
-    def _register_layer(self, module: nn.Module) -> None:
-        """Capture the layer's stable order at attach time.
-
-        Idempotent: calling :func:`attach_moe_router_monitor` more than once
-        on the same model (or otherwise re-registering a router) must not
-        produce duplicate rows in the heatmap.
-        """
-        mid = id(module)
-        if mid not in self._layer_order:
-            self._layer_order.append(mid)
-
-    def _reset_counts(self) -> None:
-        for mid in self._counts:
-            self._counts[mid].zero_()
-
-    # ---------------------- Recording ----------------------
+    def _add_group(self, tower, experts, routers, device, state=None):
+        group = _RouterGroup(
+            tower,
+            experts,
+            routers,
+            device,
+            getattr(state, "fsdp_group", self.dp_group),
+            getattr(state, "ep_size", self.ep_size),
+        )
+        group.active.fill_(int(_active_monitor is self and not self._paused))
+        self._groups.append(group)
+        for slot, module in enumerate(routers):
+            self._counts[id(module)] = group.counts[slot]
+        return group
 
     def record(self, module: nn.Module, router_indices: torch.Tensor) -> None:
-        """Record expert selections from one router forward.
+        """Eager API for external drivers that supply already-selected indices."""
+        if self._paused:
+            return
+        if id(module) not in self._counts:
+            experts = _expert_count(module) or self.num_experts
+            if not experts:
+                raise ValueError("record requires an expert count")
+            self._add_group("", experts, [module], router_indices.device)
+        row = self._counts[id(module)]
+        record_moe_expert_counts(row.unsqueeze(0), router_indices, row.new_ones(()), 0)
 
-        Called by the forward hook. Pure on-device accumulation.
-        """
-        mid = id(module)
-        if mid not in self._counts:
-            # First-seen forward for this router — lazily allocate counts.
-            # If the layer wasn't pre-registered at attach time (e.g.
-            # dynamically-added router), append to layer order now.
-            if mid not in self._layer_order:
-                self._layer_order.append(mid)
-            self._counts[mid] = torch.zeros(self.num_experts, dtype=torch.long, device=router_indices.device)
-        counts = torch.bincount(
-            router_indices.reshape(-1).to(torch.long),
-            minlength=self.num_experts,
-        )
-        self._counts[mid] += counts.detach()
-
-    # ---------------------- Reduction & metrics ----------------------
-
-    def _stack_and_reduce(self) -> torch.Tensor:
-        """Stack per-layer counts and all-reduce across the configured DP+SP group.
-
-        Returns an on-device ``[num_moe_layers, num_experts]`` long tensor.
-        Layers that were registered at attach time but did not fire during
-        the interval (e.g. routing-gated layers, partial-network warmup) are
-        included as zero rows so the heatmap shape stays stable across
-        intervals.
-        """
-        if not self._counts:
-            # No data recorded yet — return an empty tensor on CPU.
-            return torch.zeros(0, self.num_experts, dtype=torch.long)
-
-        # Device hint from any allocated counts tensor — we need it to
-        # synthesize zero rows for layers that haven't fired yet.
-        device = next(iter(self._counts.values())).device
-        zero_row = torch.zeros(self.num_experts, dtype=torch.long, device=device)
-        matrix = torch.stack([self._counts.get(mid, zero_row) for mid in self._layer_order])
-
-        # All-reduce across the DP+SP group so the heatmap aggregates every
-        # distinct token slice. EP siblings hold the replicated gate and
-        # produce identical counts, so we deliberately do not reduce across
-        # EP — that would inflate by ``ep_size``.
-        if self.dp_group is not None and dist.is_initialized():
-            dist.all_reduce(matrix, op=dist.ReduceOp.SUM, group=self.dp_group)
-        return matrix
+    def _reset(self, current_step):
+        self._last_step_range = (self._accumulate_start_step, current_step)
+        self._accumulate_start_step = current_step + 1
+        for group in self._groups:
+            group.counts.zero_()
 
     def get_load_matrix(self, current_step: int = 0) -> torch.Tensor:
-        """Return normalized ``[num_moe_layers, num_experts]`` load matrix and reset.
-
-        Rows sum to 1.0. Issues one CUDA sync via the host transfer.
-        """
-        matrix = self._stack_and_reduce()
-        if matrix.numel() == 0:
-            return matrix.float()
-        matrix = matrix.float().cpu()
-        row_sums = matrix.sum(dim=1, keepdim=True).clamp(min=1.0)
-        matrix = matrix / row_sums
-        self._last_step_range = (self._accumulate_start_step, current_step)
-        self._reset_counts()
-        self._accumulate_start_step = current_step + 1
-        return matrix
+        """Return normalized loads, right-padding narrower towers with zeroes."""
+        if not self._groups:
+            return torch.empty(0, self.num_experts or 0)
+        width = max(group.counts.size(1) for group in self._groups)
+        rows = []
+        for group in self._groups:
+            group.reduce()
+            rows.append(nn.functional.pad(group.counts.float(), (0, width - group.counts.size(1))))
+        matrix = torch.cat(rows).cpu()
+        self._reset(current_step)
+        return matrix / matrix.sum(1, keepdim=True).clamp_min(1)
 
     @staticmethod
-    def compute_vio(load_matrix: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Per-layer load-balance violation metrics.
-
-        With ``deviation = load_matrix * num_experts - 1``:
-
-        - ``max_vio``: most-overloaded expert per layer, in ``[0, num_experts - 1]``.
-        - ``min_vio``: most-underloaded expert per layer, in ``[-1, 0]``.
-        - ``avg_vio``: mean absolute deviation per layer, ``[0, +inf)``.
-
-        All three are 0 under perfect uniform routing.
-        """
-        num_experts = load_matrix.shape[1]
-        deviation = load_matrix * num_experts - 1.0
-        return {
-            "max_vio": deviation.max(dim=1).values,
-            "min_vio": deviation.min(dim=1).values,
-            "avg_vio": deviation.abs().mean(dim=1),
-        }
+    def compute_vio(load_matrix: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Centered expert load violations (zero for uniform routing)."""
+        deviation = load_matrix * load_matrix.shape[1] - 1.0
+        return {"max_vio": deviation.amax(1), "min_vio": deviation.amin(1), "avg_vio": deviation.abs().mean(1)}
 
     def compute_metrics(
         self,
         current_step: int,
         prefix: str = "moe",
         format_only_on: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        """Produce a backend-agnostic metrics dict for the current interval.
-
-        **Collective**: under EP/DP this calls ``all_reduce``. Every rank in
-        the EP/DP groups must call this method even if only one rank logs the
-        result. Pass ``format_only_on=False`` on non-logging ranks to skip the
-        scalar + heatmap build (still does the collective + reset).
-
-        Returns a dict with:
-
-        - ``{prefix}/expert_load_heatmap``: PIL ``Image`` (when matplotlib is available).
-        - ``{prefix}/{max,min,avg}_vio/layer_{i}``: per-layer scalars.
-        - ``{prefix}/{max,min,avg}_vio/{max,avg}``: across-layer aggregates.
-
-        Returns an empty dict if no data was recorded or ``format_only_on`` is False.
-        """
-        load_matrix = self.get_load_matrix(current_step=current_step)
-        num_layers = load_matrix.shape[0]
-        if num_layers == 0 or format_only_on is False:
+        render_heatmap: bool = True,
+        log_per_layer: bool = True,
+    ) -> dict[str, Any]:
+        """Collective on all ranks. Format all towers with a single host transfer."""
+        if not self._groups:
+            return {}
+        for group in self._groups:
+            group.reduce()
+        if format_only_on is False:
+            self._reset(current_step)
             return {}
 
-        vio = self.compute_vio(load_matrix)
-        max_vio, min_vio, avg_vio = vio["max_vio"], vio["min_vio"], vio["avg_vio"]
-
-        metrics: Dict[str, Any] = {}
-        metrics[f"{prefix}/expert_load_heatmap"] = self.build_heatmap_image(load_matrix)
-        for i in range(num_layers):
-            metrics[f"{prefix}/max_vio/layer_{i}"] = max_vio[i].item()
-            metrics[f"{prefix}/min_vio/layer_{i}"] = min_vio[i].item()
-            metrics[f"{prefix}/avg_vio/layer_{i}"] = avg_vio[i].item()
-        metrics[f"{prefix}/max_vio/max"] = max_vio.max().item()
-        metrics[f"{prefix}/max_vio/avg"] = max_vio.mean().item()
-        metrics[f"{prefix}/min_vio/max"] = min_vio.max().item()
-        metrics[f"{prefix}/min_vio/avg"] = min_vio.mean().item()
-        metrics[f"{prefix}/avg_vio/max"] = avg_vio.max().item()
-        metrics[f"{prefix}/avg_vio/avg"] = avg_vio.mean().item()
+        # Pack scalars, optional layer vectors and optional heatmaps together.
+        payload = {}
+        combined = defaultdict(list)
+        for group in self._groups:
+            path = prefix
+            stats = group.statistics()
+            if len(self._groups) > 1:
+                tower = group.tower
+                if not tower or sum(g.tower == tower for g in self._groups) > 1:
+                    tower = f"{tower}/e{group.counts.size(1)}" if tower else f"e{group.counts.size(1)}"
+                path = f"{prefix}/{tower}"
+                for key, values in stats.items():
+                    combined[key].append(values)
+            for key, scalar in _aggregate(stats).items():
+                payload[f"{path}/{key}"] = scalar
+            if log_per_layer:
+                for key in _VIOLATIONS:
+                    payload[f"{path}/{key}"] = stats[key]
+            if render_heatmap:
+                counts = group.counts.float()
+                payload[f"{path}/expert_load_heatmap"] = counts / counts.sum(1, keepdim=True).clamp_min(1)
+        if combined:
+            aggregate = _aggregate({k: torch.cat(v) for k, v in combined.items()})
+            payload.update({f"{prefix}/{k}": v for k, v in aggregate.items()})
+        packed = torch.cat([value.reshape(-1) for value in payload.values()])
+        self._reset(current_step)
+        values = packed.cpu().tolist()
+        metrics = {}
+        offset = 0
+        for key, tensor in payload.items():
+            end = offset + tensor.numel()
+            if tensor.ndim == 0:
+                metrics[key] = values[offset]
+            elif tensor.ndim == 1:
+                metrics.update({f"{key}/layer_{i}": v for i, v in enumerate(values[offset:end])})
+            else:
+                matrix = torch.tensor(values[offset:end], device="cpu").view(tensor.shape)
+                metrics[key] = self.build_heatmap_image(matrix)
+            offset = end
         return metrics
 
     def build_heatmap_image(self, load_matrix: torch.Tensor, caption: Optional[str] = None):
-        """Build a PIL ``Image`` of the load matrix.
-
-        The caller wraps it for its backend (e.g. ``wandb.Image(img, caption=...)``).
-        Requires matplotlib (declared in ``pyproject.toml``).
-        """
+        """Render the normalized host matrix as a PIL image."""
         import io
 
         import matplotlib

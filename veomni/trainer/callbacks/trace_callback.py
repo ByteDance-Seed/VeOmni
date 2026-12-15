@@ -16,10 +16,12 @@ import hashlib
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
+import torch
 import torch.distributed as dist
 from tqdm import trange
 
 from ...utils import helper
+from ...utils.device import get_device_type
 from ...utils.dist_utils import all_reduce
 from ...utils.logging import get_logger
 from .base import Callback, TrainerState
@@ -29,8 +31,6 @@ logger = get_logger(__name__)
 
 
 if TYPE_CHECKING:
-    import torch
-
     from ..base import BaseTrainer, VeOmniArguments
 
 
@@ -51,36 +51,19 @@ class MoERouterMonitorCallback(Callback):
             logger.info_rank0("MoE router monitor disabled (moe_load_balance_monitor_interval=0).")
             return
 
-        config = self.trainer.model.model_config
-        if not hasattr(config, "num_experts"):
-            logger.warning_rank0(
-                "moe_load_balance_monitor_interval > 0 but model config has no 'num_experts'. "
-                "MoE router monitor not activated."
-            )
-            return
+        from ...utils.moe_monitor import MoERouterMonitor
 
-        from ...utils.moe_monitor import MoERouterMonitor, set_active_monitor
-
-        # Process groups are read lazily in on_train_begin once the device
-        # mesh is guaranteed to be initialized.
-        self.monitor = MoERouterMonitor(num_experts=config.num_experts)
-        set_active_monitor(self.monitor)
-        ps = self.parallel_state
-        logger.info_rank0(
-            f"MoE router monitor created: num_experts={config.num_experts}, "
-            f"interval={args.train.moe_load_balance_monitor_interval}, "
-            f"ep_size={ps.ep_size if ps.ep_enabled else 1}"
-        )
+        config = getattr(self.trainer.model, "model_config", None)
+        self.monitor = MoERouterMonitor(num_experts=getattr(config, "num_experts", None))
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         if self.monitor is None:
             return
-        from ...utils.moe_monitor import attach_moe_router_monitor
+        from ...utils.moe_monitor import attach_moe_router_monitor, set_active_monitor
 
-        # fsdp_group is the dp_sp mesh dim — exactly the set of ranks that
-        # hold distinct token slices. EP is intentionally not in this group;
-        # see MoERouterMonitor.__init__ docstring.
+        # Omni runtimes override these defaults with their own tower's mesh.
         self.monitor.dp_group = self.parallel_state.fsdp_group
+        self.monitor.ep_size = self.parallel_state.ep_size if self.parallel_state.ep_enabled else 1
 
         attached = attach_moe_router_monitor(self.trainer.model, self.monitor)
         if attached == 0:
@@ -89,11 +72,9 @@ class MoERouterMonitorCallback(Callback):
                 "Disabling monitor. To add support for a new router class, register an "
                 "extractor in veomni/utils/moe_monitor.py (see ROUTER_EXTRACTORS)."
             )
-            from ...utils.moe_monitor import set_active_monitor
-
-            set_active_monitor(None)
             self.monitor = None
         else:
+            set_active_monitor(self.monitor)
             logger.info_rank0(f"MoE router monitor: attached to {attached} router module(s).")
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
@@ -105,10 +86,14 @@ class MoERouterMonitorCallback(Callback):
         metrics_cfg = getattr(args.train, "metrics", None)
         metrics_enabled = bool(metrics_cfg and metrics_cfg.enable)
         should_format = args.train.global_rank == 0 and (wandb_enabled or metrics_enabled)
-
-        # compute_metrics runs an all-reduce across EP/DP groups, so every rank
-        # must call it — only rank 0 formats/logs when wandb or native metrics is enabled.
-        metrics = self.monitor.compute_metrics(current_step=state.global_step, format_only_on=should_format)
+        per_layer = getattr(args.train, "moe_monitor_log_per_layer", False)
+        # All ranks participate in the reduction, only logging ranks format.
+        metrics = self.monitor.compute_metrics(
+            current_step=state.global_step,
+            format_only_on=should_format,
+            render_heatmap=wandb_enabled,
+            log_per_layer=per_layer or wandb_enabled,
+        )
         if not metrics or args.train.global_rank != 0:
             return
 
@@ -117,7 +102,11 @@ class MoERouterMonitorCallback(Callback):
             step_env_metrics = {}
             self.trainer.step_env_metrics = step_env_metrics
         for k, v in metrics.items():
-            if not k.endswith("expert_load_heatmap") and isinstance(v, (int, float)):
+            if (
+                not k.endswith("expert_load_heatmap")
+                and isinstance(v, (int, float))
+                and (per_layer or "/layer_" not in k)
+            ):
                 step_env_metrics[k] = float(v)
 
         if wandb_enabled:
@@ -145,6 +134,7 @@ class MoERouterMonitorCallback(Callback):
         if self.monitor is not None:
             from ...utils.moe_monitor import set_active_monitor
 
+            self.monitor.disable()
             set_active_monitor(None)
             self.monitor = None
             logger.info_rank0("MoE router monitor disabled.")
@@ -286,6 +276,23 @@ RESERVED_TRAINING_METRIC_NAMES = frozenset(
 )
 
 
+def _pack_step_metrics(values):
+    """Keep device scalars on device and upload any host values in one batch."""
+    if not any(isinstance(v, torch.Tensor) for v in values):
+        return values  # dist_utils.all_reduce already batches Python numbers.
+    tensors = [
+        v.detach().reshape(()) if isinstance(v, torch.Tensor) else torch.tensor(v, device="cpu") for v in values
+    ]
+    device = next((t.device for t in tensors if t.device.type != "cpu"), None)
+    if device is None:
+        return torch.stack(tensors).to(device=get_device_type(), dtype=torch.float32, non_blocking=True)
+    host = [t for t in tensors if t.device.type == "cpu"]
+    if host:
+        uploaded = iter(torch.stack(host).to(device, non_blocking=True).unbind())
+        tensors = [next(uploaded) if t.device.type == "cpu" else t for t in tensors]
+    return torch.stack(tensors).float()
+
+
 class EnvironMeterCallback(Callback):
     def __init__(self, trainer: "BaseTrainer") -> None:
         super().__init__(trainer)
@@ -316,10 +323,10 @@ class EnvironMeterCallback(Callback):
     def on_step_end(
         self,
         state: TrainerState,
-        loss: float,
-        loss_dict: Dict[str, float],
-        grad_norm: Union[float, "torch.Tensor"],
-        aux_metrics: Dict[str, float] = None,
+        loss: Union[float, torch.Tensor],
+        loss_dict: Dict[str, Union[float, torch.Tensor]],
+        grad_norm: Union[float, torch.Tensor],
+        aux_metrics: Dict[str, Union[float, torch.Tensor]] = None,
         **kwargs,
     ) -> None:
         step_timing = getattr(state, "step_timing", None) or {}
@@ -353,23 +360,9 @@ class EnvironMeterCallback(Callback):
         raw_train_metrics.update(aux_metrics or {})
         raw_train_metrics["grad_norm"] = grad_norm
 
-        # Gather training_step_info from all ranks in a single batched collective
-        metric_keys = list(raw_train_metrics.keys())
-        if len(metric_keys) == 1:
-            only_val = raw_train_metrics[metric_keys[0]]
-            scalar_val = float(only_val.detach().item()) if hasattr(only_val, "detach") else float(only_val)
-            reduced_vals = [all_reduce(scalar_val, group=self.parallel_state.fsdp_group)]
-        elif len(metric_keys) > 1:
-            metric_vals = [
-                float(v.detach().item()) if hasattr(v, "detach") else float(v)
-                for v in (raw_train_metrics[k] for k in metric_keys)
-            ]
-            reduced_raw = all_reduce(metric_vals, group=self.parallel_state.fsdp_group)
-            reduced_vals = list(reduced_raw) if isinstance(reduced_raw, (list, tuple)) else [reduced_raw]
-        else:
-            reduced_vals = []
-
-        step_train_metrics = {f"training/{k}": float(v) for k, v in zip(metric_keys, reduced_vals)}
+        values = _pack_step_metrics(list(raw_train_metrics.values()))
+        reduced = all_reduce(values, group=self.parallel_state.fsdp_group)
+        step_train_metrics = {f"training/{k}": float(v) for k, v in zip(raw_train_metrics, reduced, strict=True)}
 
         if self.trainer.model.lr_scheduler is not None:
             lrs = [float(lr_val) for lr_val in self.trainer.model.lr_scheduler.get_last_lr()]
