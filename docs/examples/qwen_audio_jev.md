@@ -1,0 +1,111 @@
+# Qwen-Audio-3.1-Jev-Tiny
+
+[Qwen-Audio-3.1-Jev-Tiny](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) (`qwen-audio-jev`, `variant: tiny`)
+is an audio decision model: given a recording, a question and candidate specifications it returns a structured
+decision through three heads:
+
+- **Choice** — select one option from 2–64 candidates.
+- **Noul** — probability in `[0, 1]` that a proposition about the audio is true.
+- **Score** — expected level over 2–10 ordered rating levels.
+
+The model combines a Whisper-style log-mel frontend, a Qwen3-block audio encoder, an audio adaptor, a Qwen3.5 dense
+text backbone (`Qwen3_5TextModel`) and three linear decision heads that read the hidden state at a trailing `<decide>`
+token. It does not generate text.
+
+## Supported Scope
+
+VeOmni registers the model as `qwen_audio_jev` for the Hugging Face / ModelScope checkpoint layout:
+
+- `QwenAudioJevConfig` (`veomni/models/transformers/qwen_audio_jev/configuration_qwen_audio_jev.py`) loads the released
+  `config.json` (`variant: tiny`, nested `text_config`, `audio_config` dict) and keeps the original `audio_config` keys.
+- `QwenAudioJevForAudioDecision` (`veomni/models/transformers/qwen_audio_jev/modeling_qwen_audio_jev.py`) reuses
+  VeOmni's standalone `Qwen3_5TextModel` and `Qwen3DecoderLayer` / `Qwen3RMSNorm` building blocks, so every op goes
+  through the shared `VeomniOp` handles (`rms_norm`, `gated_mlp`, `rope`, `attention`, and the Qwen3.5 GatedDeltaNet
+  rows). Parameter names match the released checkpoint one-to-one (`language_model.*`, `audio_encoder.*`,
+  `audio_adaptor.*`, `jev_decision_head.*`), so no conversion is needed on load or export.
+- The audio encoder attention uses a block-causal mask that varlen FlashAttention cannot express, so it always runs on
+  `sdpa`/`eager` even when `model.ops_implementation.attn_implementation` selects a FlashAttention backend for the
+  text backbone.
+- Only the **Tiny** variant is ported. The base variant (Qwen3.5-MoE backbone, 32-block audio encoder, adaptor layers)
+  raises `NotImplementedError`.
+- Sequence/context parallelism (`ulysses_size > 1`, `cp_size > 1`), streaming decision rows and `train.freeze_*`
+  shortcuts are not supported yet; both the packed audio placeholder spans and the audio features are not sharded
+  across SP ranks. Full fine-tuning and VeOmni LoRA work.
+
+## Data Format
+
+The `qwen_audio_jev` data transform (`veomni/data/data_transform.py`) reads the upstream labelled Jev JSONL format,
+so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/Qwen-Audio-Jev) trains directly:
+
+```json
+{"id":"dog-0001","task_id":"esc10","split":"train","request":{"task":"choice","question":"Which sound is most prominent in audio_0?","criteria":["chainsaw","dog","rain"],"audio":["audio/dog.wav"]},"target":"dog"}
+```
+
+- `request.task` is `choice`, `noul` or `score`. Choice `criteria` accepts an option list or `{name: description}`
+  mapping; Noul accepts `[0, 1]` or `{"true": ..., "false": ...}`; Score accepts 2–10 ordered level strings.
+- `request.audio` holds one or two 16 kHz-friendly local audio paths. Relative paths resolve against
+  `data.mm_configs.audio_root` (default: current working directory). Decoding uses `librosa`/`soundfile`; the
+  released FunASR frontend uses FFmpeg, so resampled (non-16 kHz) clips can differ by resampling rounding.
+- `split` must be `train` when present (validation/test rows are rejected by the training transform, matching the
+  upstream trainer). `target` is validated against `request`.
+- The transform reproduces the upstream prompt exactly: system message `You are an audio decision model. Base each
+  answer on the supplied audio.` plus the compact request JSON, then the user turn with
+  `<|audio_start|><|FUNAUDIO:i|><|audio_end|>` spans tokenized into audio placeholder tokens and a trailing `<decide>`
+  token. Mel features come from the checkpoint's `mel_filters.npz` (looked up next to the tokenizer or via
+  `data.mm_configs.mel_filters_path`) with the upstream Whisper log-mel formula (400-point FFT, 160 hop, 128 mel
+  bins).
+- Long clips are split into `window_size`-frame windows (6000 by default) and encoded independently, matching the
+  upstream encoder.
+
+The model owns the packed layout through `get_extra_collate_infos()` and `get_metadata_collate_func()`: per sample
+audio features are concatenated into padded encoder chunks on CPU dataloader workers, placeholder spans and decision
+positions are shifted for packed rows, and the forward pass reads no host-device synced metadata. `choice_labels`,
+`noul_labels`, `score_labels` (inactive rows use `IGNORE_INDEX`) and their option/level counts drive the loss; the
+`labels` tensor stays `IGNORE_INDEX` because there is no next-token objective.
+
+## Loss
+
+`qwen_audio_jev_decision_loss` matches the upstream `supervised_loss`: Choice uses cross-entropy over the first
+`choice_counts` logits of each active row, Noul uses binary cross-entropy with logits, and Score preserves fractional
+levels through adjacent-level interpolation. The model returns `outputs.loss = {"choice_loss", "noul_loss",
+"score_loss"}`; VeOmni's `mean_global_loss` normalizes each head by its global active-sample count across micro
+batches and DP ranks, which equals the mean over all supervised questions in the optimizer step. Use the default
+`train.dyn_bsz_count_mode: total`; the `effective` count mode reads `labels` and sees zero supervised tokens.
+
+## Training Example (ESC-10)
+
+Download the checkpoint (`Qwen-Audio-3.1-Jev-Tiny`) from Hugging Face or ModelScope and prepare the upstream ESC-10
+manifests (`train.jsonl`, `validation.jsonl`, `test.jsonl` plus `audio/`; see the ESC-10 notebook in
+[Qwen-Audio-Jev](https://github.com/QwenAudio/Qwen-Audio-Jev/tree/main/finetune)) under `data/esc10`. Then run:
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml
+```
+
+`configs/multimodal/qwen_audio_jev/qwen_audio_jev_tiny_esc10.yaml` sets `audio_root: data/esc10`,
+`max_seq_len: 512`, `train_size: 32000` (tokens; with `dyn_bsz`, steps per epoch is
+`ceil(train_size / (global_batch_size * max_seq_len))`), `dyn_bsz_buffer_size: 32`, and exports Hugging Face weights
+(`checkpoint.save_hf_weights` defaults to true) to `outputs/qwen_audio_jev_tiny_esc10/checkpoints/global_step_*/hf_ckpt`.
+
+On a single GPU (no multi-rank FSDP2 wrap) use `accelerator.fsdp_config.fsdp_mode: ddp`,
+`init_device: cuda`, `mixed_precision.enable: false` (bfloat16 weights), and on hosts without a usable FlashAttention
+build add:
+
+```yaml
+model:
+  ops_implementation:
+    attn_implementation: sdpa
+```
+
+The exported directory holds `model.safetensors`, `config.json` and tokenizer files in the released key layout. To
+run the upstream inference SDK on it, copy `modeling_jev.py`, `configuration_jev.py`, `audio_jev.py` and
+`mel_filters.npz` from the base checkpoint next to the exported weights, or load the tensors into the upstream
+`JevForAudioDecision` with `strict=True`.
+
+## Verification
+
+- `tests/models/transformers/qwen/test_qwen_audio_jev.py` covers registry/config loading, forward/loss/gradient
+  parity against a Transformers-module reference, packed micro-batch parity (including per-head loss means), padded
+  audio batch parity, the collate hook, and save/reload round-trip.
+- `tests/data/test_qwen_audio_jev_data.py` checks the exact upstream prompt layout, Choice/Noul/Score targets,
+  paired-audio spans, validation errors, and packed metadata construction.

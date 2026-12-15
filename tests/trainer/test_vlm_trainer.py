@@ -93,9 +93,12 @@ def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):
 @pytest.mark.parametrize("mm_configs, expected_key", [(None, "dialog"), ({"text_keys": "messages"}, "messages")])
 def test_vlm_data_transform_receives_data_options(monkeypatch, mm_configs, expected_key):
     args = SimpleNamespace(data=SimpleNamespace(max_seq_len=16384, text_keys="dialog", mm_configs=mm_configs))
+    processor = object()
+    tokenizer = object()
     model = SimpleNamespace(
         model_config=SimpleNamespace(model_type="gemma3"),
-        processor=object(),
+        processor=processor,
+        tokenizer=tokenizer,
         chat_template=object(),
         unwrapped_module=SimpleNamespace(get_position_id_func=lambda: object()),
     )
@@ -115,6 +118,8 @@ def test_vlm_data_transform_receives_data_options(monkeypatch, mm_configs, expec
     assert captured["model_type"] == "gemma3"
     assert captured["max_seq_len"] == 16384
     assert captured["text_keys"] == expected_key
+    assert captured["processor"] is processor
+    assert captured["tokenizer"] is tokenizer
 
 
 @pytest.mark.parametrize("freeze_vit", [False, True])

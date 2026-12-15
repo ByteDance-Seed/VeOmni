@@ -106,6 +106,39 @@ def fetch_audios(audios: List[AudioInput], **kwargs):
     return audios
 
 
+def load_mel_filters(filters_path: str, n_mels: int = 128) -> torch.Tensor:
+    """Load a Whisper-style mel filter bank from a checkpoint ``mel_filters.npz``."""
+    import numpy as np
+
+    with np.load(filters_path, allow_pickle=False) as handle:
+        key = f"mel_{n_mels}"
+        if key not in handle:
+            raise KeyError(f"{filters_path} has no {key!r} mel filter bank.")
+        return torch.from_numpy(handle[key]).float()
+
+
+def whisper_log_mel_spectrogram(
+    waveform: Union[torch.Tensor, np.ndarray],
+    mel_filters: torch.Tensor,
+    *,
+    n_fft: int = 400,
+    hop_length: int = 160,
+) -> torch.Tensor:
+    """Compute Whisper log-mel features ``[frames, n_mels]`` for a 16 kHz waveform."""
+    if not isinstance(waveform, torch.Tensor):
+        waveform = torch.from_numpy(np.asarray(waveform))
+    waveform = waveform.to(torch.float32).reshape(1, -1)
+    window = torch.hann_window(n_fft).to(waveform.device)
+    stft = torch.stft(waveform, n_fft, hop_length, window=window, return_complex=True)
+    magnitudes = stft[..., :-1].abs() ** 2
+    mel_spec = mel_filters.to(waveform.device) @ magnitudes
+    log_spec = torch.clamp(mel_spec, min=1e-10).log10()
+    peak = log_spec.view(waveform.shape[0], -1).max(dim=-1)[0][:, None, None]
+    log_spec = torch.maximum(log_spec, peak - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    return log_spec[0].transpose(0, 1).contiguous()
+
+
 def extract_audio_from_video(
     video_input: Union[str, bytes], max_duration_seconds: Optional[float] = None
 ) -> Tuple[Optional[np.ndarray], Optional[int]]:
