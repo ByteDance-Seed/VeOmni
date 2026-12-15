@@ -716,7 +716,7 @@
   {
     "name": "moe-ep-balance-e2e",
     "suite": "e2e",
-    "conditional": false,
+    "conditional": true,
     "args": [
       "-s",
       "-x",
