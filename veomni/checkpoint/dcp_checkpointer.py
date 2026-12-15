@@ -318,7 +318,9 @@ class OptimizerState(Stateful):
             assert self.optimizer._is_multi_optimizer, (
                 "ExtraParallel is enabled but optimizer is not a MultiOptimizer instance"
             )
-            vanilla_optim_sd = self.optimizer.state_dict()
+            # Saves stay sparse too: a dense state_dict would synthesize zero state
+            # for unstepped sub-optimizers and write it into the checkpoint.
+            vanilla_optim_sd = self.optimizer.state_dict() if self._load else self.optimizer._sparse_state_dict()
             optim_sd_with_extra_parallel_dim = self.get_state_dict_with_extra_parallel_dim_preprocess(
                 vanilla_optim_sd, "restore"
             )

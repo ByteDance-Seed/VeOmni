@@ -215,6 +215,37 @@ class TestMultiOptimizerState:
             _fsdp2_multi_optimizer_worker, args=(_CI_ACCELERATOR_2.nproc, tmp_path), nprocs=_CI_ACCELERATOR_2.nproc
         )
 
+    def test_extra_parallel_aware_state_dict_keeps_sparse_save(self, monkeypatch):
+        """An ExtraParallel-aware save must not materialize synthetic state for unstepped sub-optimizers."""
+        import veomni.checkpoint.dcp_checkpointer as checkpointer
+        from veomni.checkpoint.dcp_checkpointer import OptimizerState
+        from veomni.optim.optimizer import MultiOptimizer
+
+        model = nn.Linear(4, 4)
+        optimizer = MultiOptimizer(
+            model,
+            {
+                "adamw_w": torch.optim.AdamW([model.weight], lr=1e-3),
+                "adamw_b": torch.optim.AdamW([model.bias], lr=1e-3),
+            },
+            ["adamw_w", "adamw_b"],
+        )
+        # Only bias gets a gradient; the adamw_w sub-optimizer remains empty.
+        model.bias.grad = torch.randn_like(model.bias)
+        optimizer.step()
+        model._fqn2spec_info = {}
+        monkeypatch.setattr(checkpointer, "_validate_extra_parallel_meshes", lambda parallel_state: None)
+        parallel_state = SimpleNamespace(dp_mode="fsdp2")
+
+        saved = OptimizerState(model, optimizer, parallel_state=parallel_state).state_dict()
+
+        assert "state.bias.exp_avg" in saved
+        assert not any(k.startswith("state.weight.") for k in saved)
+        assert not optimizer.optimizers_dict["adamw_w"].state
+
+        dense = OptimizerState(model, optimizer, parallel_state=parallel_state, load=True).state_dict()
+        assert "state.weight.exp_avg" in dense
+
     def test_multi_optimizer_sparse_state_excludes_synthetic(self, tmp_path):
         """A fresh sub-optimizer must not have synthetic state materialized in the checkpoint."""
         from torch.distributed.checkpoint import FileSystemReader
