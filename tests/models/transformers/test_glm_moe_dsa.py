@@ -493,6 +493,19 @@ def test_glm_moe_dsa_static_cache_and_packed_forward_have_no_host_sync():
     assert compressed[:, :5].abs().sum() > 0
     assert (compressed[:, 5:] == 0).all()
 
+    # Reusing StaticCache after reset() must also run packed prefill with zero host sync.
+    cache.reset()
+    reset_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=prefill_ids,
+            attention_mask=prefill_mask,
+            past_key_values=cache,
+            use_cache=True,
+            cu_seq_lens_q=cu_packed,
+        )
+    )
+    assert reset_out.last_hidden_state.shape == (1, 4, config.hidden_size)
+
 
 def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
     """Single-doc, multi-doc, all-ones, mask=None, and static-cache packed cu_seq_lens must isolate docs."""
@@ -573,6 +586,26 @@ def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
                 **extra_kwargs,
             ).logits
             torch.testing.assert_close(out_orig[:, 3:], out_alt[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        # Reusing a StaticCache after reset() with omitted position_ids must still isolate packed docs.
+        static_cache.reset()
+        reset_orig = ours(
+            input_ids=packed_ids,
+            attention_mask=packed_mask,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            past_key_values=static_cache,
+            use_cache=True,
+        ).logits
+        static_cache.reset()
+        reset_alt = ours(
+            input_ids=packed_ids_alt,
+            attention_mask=packed_mask,
+            cu_seq_lens_q=cu_packed,
+            cu_seq_lens_k=cu_packed,
+            past_key_values=static_cache,
+            use_cache=True,
+        ).logits
+        torch.testing.assert_close(reset_orig[:, 4:6], reset_alt[:, 4:6], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(single_with_cu, separate_a, atol=0.0, rtol=0.0)
     torch.testing.assert_close(packed_out[:, 1:3], separate_a[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(packed_out[:, 4:6], separate_b[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)

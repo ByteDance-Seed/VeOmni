@@ -760,8 +760,13 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
 # ======================================================================
 
 
-def _is_cache_empty(past_key_values: Cache | None) -> bool:
-    """Return True when ``past_key_values`` has no cached tokens, without syncing device tensors."""
+def _cache_empty_flag(past_key_values: Cache | None, device: torch.device) -> bool | torch.Tensor:
+    """Return whether ``past_key_values`` has 0 cached tokens without syncing device tensors.
+
+    Returns a Python ``bool`` when known host-side, or a 0-D bool tensor on ``device`` when an
+    initialized ``StaticCache`` tracks ``cumulative_length`` as a device tensor (e.g. after
+    ``StaticCache.reset()`` or ``early_initialization()``).
+    """
     if past_key_values is None:
         return True
     layers = getattr(past_key_values, "layers", None)
@@ -771,10 +776,10 @@ def _is_cache_empty(past_key_values: Cache | None) -> bool:
         layer0 = layers[0]
         if hasattr(layer0, "is_initialized") and not layer0.is_initialized:
             return True
-        if isinstance(getattr(layer0, "cumulative_length", None), torch.Tensor):
-            return False
     seq_len = past_key_values.get_seq_length()
-    return False if isinstance(seq_len, torch.Tensor) else seq_len == 0
+    if isinstance(seq_len, torch.Tensor):
+        return seq_len.to(device=device) == 0
+    return seq_len == 0
 
 
 @auto_docstring
@@ -837,25 +842,34 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                     is_all_ones = bool(attention_mask.all())
                 if is_all_ones is True:
                     mask_for_causal = None
-            if cu_seq_lens_q is not None and _is_cache_empty(past_key_values):
-                batch_size, seq_len = inputs_embeds.shape[:2]
-                kv_len = seq_len
-                if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
-                    max_cache_len = past_key_values.layers[0].get_max_length()
-                    if max_cache_len is not None and max_cache_len > kv_len:
-                        kv_len = max_cache_len
-                doc_ids = None
-                if batch_size == 1 and torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1:
-                    if cu_seq_lens_q.numel() > 2:
-                        cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
-                        positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
-                        doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
-                elif mask_for_causal is not None:
-                    doc_ids = find_packed_sequence_indices(position_ids)
-                    if doc_ids is not None and kv_len > seq_len:
-                        doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
-                if doc_ids is not None:
-                    and_mask_function = packed_sequence_mask_function(doc_ids)
+            if cu_seq_lens_q is not None:
+                cache_empty = _cache_empty_flag(past_key_values, inputs_embeds.device)
+                if cache_empty is not False:
+                    batch_size, seq_len = inputs_embeds.shape[:2]
+                    kv_len = seq_len
+                    if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
+                        max_cache_len = past_key_values.layers[0].get_max_length()
+                        if max_cache_len is not None and max_cache_len > kv_len:
+                            kv_len = max_cache_len
+                    doc_ids = None
+                    if batch_size == 1 and torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1:
+                        if cu_seq_lens_q.numel() > 2:
+                            cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
+                            positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
+                            doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
+                    elif mask_for_causal is not None and cache_empty is True:
+                        doc_ids = find_packed_sequence_indices(position_ids)
+                        if doc_ids is not None and kv_len > seq_len:
+                            doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
+                    if doc_ids is not None:
+                        base_mask_fn = packed_sequence_mask_function(doc_ids)
+                        if isinstance(cache_empty, torch.Tensor):
+                            not_empty = ~cache_empty
+
+                            def and_mask_function(batch_idx, head_idx, q_idx, kv_idx, _fn=base_mask_fn, _ne=not_empty):
+                                return _ne | _fn(batch_idx, head_idx, q_idx, kv_idx)
+                        else:
+                            and_mask_function = base_mask_fn
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
