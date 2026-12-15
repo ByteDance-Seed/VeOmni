@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -209,7 +210,10 @@ class MakeMicroBatchCollator(DataCollator):
     internal_data_collator: "DataCollator"
 
     def __call__(self, features: Sequence[Tuple[Dict[str, "torch.Tensor"]]]) -> List[Dict[str, "torch.Tensor"]]:
-        micro_batch_size = len(features) // self.num_micro_batch
+        # The last batch is smaller when ``drop_last=False``, so round the split
+        # size up: every sample lands in a non-empty micro batch and the split
+        # never emits more than ``num_micro_batch`` chunks.
+        micro_batch_size = math.ceil(len(features) / self.num_micro_batch)
         for i in range(len(features)):
             features[i] = features[i][0]  # 1-to-N inverse transform
 
