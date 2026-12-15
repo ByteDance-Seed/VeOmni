@@ -437,6 +437,53 @@ def test_liger_swiglu_limit_matches_fp32_activation_contract():
         )
 
 
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="liger SwiGLU needs a GPU")
+def test_liger_honors_clamp_dtype_input():
+    """``clamp_dtype='input'`` keeps the liger unclamp masks in the projection dtype."""
+    pytest.importorskip("liger_kernel")
+    torch.manual_seed(5)
+    hidden, intermediate, limit = 64, 128, 0.5
+    mlp = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        mlp.gate_proj.weight.mul_(4)
+        mlp.up_proj.weight.mul_(4)
+    mlp_liger = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    mlp_ref = _mlp_of(
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(hidden, intermediate, bias=False),
+        nn.Linear(intermediate, hidden, bias=False),
+    ).to(device="cuda", dtype=torch.bfloat16)
+    mlp_liger.load_state_dict(mlp.state_dict())
+    mlp_ref.load_state_dict(mlp.state_dict())
+
+    x = torch.randn(2, 16, hidden, device="cuda", dtype=torch.bfloat16)
+    x_liger = x.detach().clone().requires_grad_(True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    liger = resolve_op("gated_mlp", "standard", "liger_kernel").wrapper
+    out = liger(mlp_liger, x_liger, swiglu_limit=limit, clamp_dtype="input")
+    expected = _reference(mlp_ref, x_ref, swiglu_limit=limit, clamp_dtype="input")
+    torch.testing.assert_close(out, expected, atol=SWIGLU_FUSED_ATOL, rtol=SWIGLU_FUSED_RTOL)
+
+    go = torch.randn_like(out)
+    out.backward(go)
+    expected.backward(go)
+    leaves = (x_liger, *mlp_liger.parameters())
+    ref_leaves = (x_ref, *mlp_ref.parameters())
+    for actual, reference in zip(leaves, ref_leaves, strict=True):
+        torch.testing.assert_close(
+            actual.grad, reference.grad, atol=SWIGLU_FUSED_GRAD_ATOL, rtol=SWIGLU_FUSED_GRAD_RTOL
+        )
+
+
 def _tiny_gemma3_mlp(hidden_size: int = 64, intermediate_size: int = 128) -> Gemma3MLP:
     config = Gemma3TextConfig(
         hidden_size=hidden_size,
@@ -1236,6 +1283,44 @@ def test_torchao_fp8_honors_explicit_fp32_clamp(monkeypatch):
         torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
 
 
+@_cpu
+def test_torchao_mxfp8_honors_explicit_fp32_clamp(monkeypatch):
+    """MXFP8 path casts the FP32-widened activation back to gate.dtype before down-proj."""
+    from veomni.ops.kernels.gated_mlp.standard import torchao as gated_torchao
+
+    def fake_mxfp8(inp, weight, bias=None, *, emulated):
+        return F.linear(inp, weight, bias)
+
+    monkeypatch.setattr(gated_torchao, "_mxfp8_model_projection", fake_mxfp8)
+    hidden_dim = 64
+    limit = 10.0
+    eye = torch.eye(hidden_dim, dtype=torch.bfloat16)
+    empty = eye.new_empty(0)
+    mlp = _mlp_from_tensors(eye, empty, eye, empty, eye, empty)
+    torch.manual_seed(1)
+    x = (torch.randn(1, hidden_dim, dtype=torch.bfloat16) * 40).requires_grad_(True)
+
+    actual = gated_torchao.wrapper(
+        mlp,
+        x,
+        dtype="mxfp8",
+        emulated=True,
+        swiglu_limit=limit,
+        clamp_dtype="fp32",
+    )
+    expected = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="fp32")
+    default_width = _reference(mlp, x, swiglu_limit=limit, clamp_dtype="input")
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, default_width)
+
+    leaves = (x, *mlp.parameters())
+    actual_grads = torch.autograd.grad(actual.sum(), leaves, retain_graph=True)
+    expected_grads = torch.autograd.grad(expected.sum(), leaves)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 @_requires_torchao
 @pytest.mark.parametrize(
     ("activation_dtype", "autocast", "emulated"),
@@ -1315,6 +1400,20 @@ def test_the_deepgemm_row_refuses_a_block_size_it_cannot_honor():
     x = torch.randn(2, 256, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="only block_size=128"):
         deepgemm.wrapper(mlp, x, block_size=64)
+
+
+@_cpu
+def test_the_deepgemm_row_refuses_explicit_fp32_clamp():
+    """``RecomputedSwiGLU`` only clamps in model dtype; refuse a silent fp32 request."""
+    from veomni.ops.kernels.gated_mlp.standard import deepgemm
+
+    mlp = torch.nn.Module()
+    mlp.gate_proj = torch.nn.Linear(256, 384, bias=False, dtype=torch.bfloat16)
+    mlp.up_proj = torch.nn.Linear(256, 384, bias=False, dtype=torch.bfloat16)
+    mlp.down_proj = torch.nn.Linear(384, 256, bias=False, dtype=torch.bfloat16)
+    x = torch.randn(2, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="only supports clamp_dtype='input'"):
+        deepgemm.wrapper(mlp, x, swiglu_limit=1.0, clamp_dtype="fp32")
 
 
 def test_the_deepgemm_row_refuses_a_wrapped_projection():

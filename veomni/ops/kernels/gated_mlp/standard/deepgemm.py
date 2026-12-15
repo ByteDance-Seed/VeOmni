@@ -65,12 +65,19 @@ def wrapper(
     and ``torchao``; the ``qat`` row defaults it to 128 and honors the value.
 
     ``clamp_dtype`` is accepted for API parity with eager; ``RecomputedSwiGLU``
-    always clamps in the model dtype (preserving existing DeepSeek-V4 callers).
+    always clamps in the model dtype. Explicit ``clamp_dtype="fp32"`` with an
+    active ``swiglu_limit`` is refused rather than silently ignored (DeepSeek-V4
+    callers that omit ``clamp_dtype`` keep the ``"input"`` default).
     """
     from .._module import render
 
     if clamp_dtype not in _eager.CLAMP_DTYPES:
         raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
+    if swiglu_limit is not None and clamp_dtype != "input":
+        raise ValueError(
+            "gated_mlp/standard/deepgemm only supports clamp_dtype='input' when swiglu_limit is set, "
+            f"got clamp_dtype={clamp_dtype!r}."
+        )
     if dtype not in SUPPORTED_DTYPES:
         raise ValueError(
             f"gated_mlp/standard/deepgemm supports dtype={SUPPORTED_DTYPES}, got {dtype!r}. "

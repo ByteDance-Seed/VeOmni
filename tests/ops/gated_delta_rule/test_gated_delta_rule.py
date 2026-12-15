@@ -576,6 +576,8 @@ def test_chunk_gated_delta_rule_npu_l2norm_preserves_grad_chain(
     torch.manual_seed(6)
     shape = (1, 4, 2, 8)
     query = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        query[0, 0, 0] = query.new_tensor([1, 1, 1, 1, 0, 0, 0, 0])
     key = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
     value = torch.randn(shape, dtype=torch.bfloat16, requires_grad=True)
     g = torch.randn(shape[:3], dtype=torch.float32, requires_grad=True)
@@ -598,13 +600,21 @@ def test_chunk_gated_delta_rule_npu_l2norm_preserves_grad_chain(
         scale=explicit_scale,
     )
     grad_output = torch.randn_like(output)
+    # Near cancellation in the backward projection exposes BF16 rounding.
+    grad_output[0, 0, 0] = grad_output.new_tensor([1, 1, 1, 1 + 2**-7, 0, 0, 0, 0])
     output.backward(grad_output)
+
+    def reference_norm(tensor):
+        tensor_fp32 = tensor.float()
+        inv_norm = torch.rsqrt(tensor_fp32.square().sum(dim=-1, keepdim=True) + 1e-6)
+        return (tensor_fp32 * inv_norm).to(tensor.dtype)
 
     query_ref = query.detach().requires_grad_(True)
     key_ref = key.detach().requires_grad_(True)
-    query_norm = query_ref * torch.rsqrt((query_ref * query_ref).sum(dim=-1, keepdim=True) + 1e-6)
-    key_norm = key_ref * torch.rsqrt((key_ref * key_ref).sum(dim=-1, keepdim=True) + 1e-6)
-    (query_norm + 2 * key_norm).backward(grad_output)
+    output_ref = reference_norm(query_ref) + 2 * reference_norm(key_ref)
+    torch.testing.assert_close(output, output_ref, atol=0, rtol=0)
+    output_ref.backward(grad_output)
+    torch.testing.assert_close(query.grad[0, 0, 0], query_ref.grad[0, 0, 0], atol=0, rtol=0)
 
     assert torch.allclose(query.grad, query_ref.grad, atol=2e-2, rtol=2e-2)
     assert torch.allclose(key.grad, key_ref.grad, atol=2e-2, rtol=2e-2)

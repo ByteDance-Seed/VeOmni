@@ -20,7 +20,13 @@ import torch
 from torch import Tensor
 
 from .....distributed.parallel_state import get_parallel_state
-from ...moe_experts.shared.dispatch import expert_histogram, moe_gather, moe_scatter
+from ...moe_experts.shared.dispatch import (
+    expert_histogram,
+    moe_gather,
+    moe_scatter,
+    moe_weighted_gather,
+    moe_weighted_gather_backward,
+)
 from ...moe_experts.shared.group_gemm import group_gemm_same_mn, group_gemm_same_nk, same_nk_tile_schedule
 
 
@@ -234,10 +240,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
         fc1_1_activation = torch.ops.aten.silu(fc1_1_output)
         fc1_activation = fc1_1_activation * fc1_2_output  # mid in eager terms — [T, I]
 
-        reshaped_gate_weight = gate_weights.reshape(-1, 1)
-        scattered_gate_weight = torch.empty_like(reshaped_gate_weight)
-        scattered_gate_weight[scatter_index.flatten()] = reshaped_gate_weight
-
         # Base fc2 (group-gemm): [T, H]. Keep fc2 and down-LoRA unweighted so
         # non-EP matches EP's post-fc2 routing-weight order and zero-init
         # ``lora_b_down`` preserves the base fused MoE output exactly.
@@ -273,9 +275,8 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
         )  # [T, H]
         lora_delta_down = lora_delta_down * lora_scale_down
         fc2_output = fc2_output + lora_delta_down
-        weighted_fc2_output = fc2_output * scattered_gate_weight
 
-        expert_output = moe_gather(weighted_fc2_output, scatter_index)
+        expert_output = moe_weighted_gather(fc2_output, gate_weights, scatter_index)
         output = expert_output.reshape(hidden_states.shape)
 
         ctx.num_experts = num_experts
@@ -294,7 +295,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             lora_a_gate,
             lora_b_gate,
@@ -324,7 +324,6 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
             fc1_1_output,
             fc1_2_output,
             fc1_activation,
-            scattered_gate_weight,
             fc2_output,
             lora_a_gate,
             lora_b_gate,
@@ -343,15 +342,17 @@ class MergedFc1IndependentTritonFusedLoRAMoeExpertFunction(torch.autograd.Functi
         scale_down = ctx.lora_scale_down
 
         hidden_dim = grad_output.shape[-1]
-        grad_output = grad_output.view(-1, hidden_dim)
+        grad_output = grad_output.reshape(-1, hidden_dim)
 
-        # MoE step 10: undo gather → grad on per-(token,slot) weighted fc2 output.
-        grad_unweighted_output = moe_scatter(grad_output, scatter_index)  # [T, H]
-        max_t = grad_unweighted_output.shape[0]
-        grad_fc2_output = grad_unweighted_output * scattered_gate_weight
-        grad_scattered_gate_weight = torch.sum(fc2_output * grad_unweighted_output, dim=-1)
-        grad_gate_weight = grad_scattered_gate_weight[scatter_index.flatten()]
-        grad_gate_weight = grad_gate_weight.reshape(gate_weights.shape)
+        # MoE step 8-10: fused weighted-gather backward matches base fused MoE.
+        grad_fc2_output, grad_gate_weight = moe_weighted_gather_backward(
+            grad_output,
+            fc2_output,
+            gate_weights,
+            scatter_index,
+            need_weights_grad=ctx.needs_input_grad[1],
+        )
+        max_t = grad_fc2_output.shape[0]
 
         # ---- LoRA fc2 backward (per-expert closed form). ----------------
         grad_lora_a_down, grad_lora_b_down, grad_fc1_activation_lora = _per_expert_lora_half_backward(
@@ -834,6 +835,11 @@ def group_gemm_fused_independent_lora_moe_forward(
           with :class:`EPMergedFc1IndependentLoRAGroupGemm` (mirrors the
           non-LoRA EP fused path).
     """
+    if routing_weights.ndim != 2 or routing_weights.shape != selected_experts.shape:
+        raise ValueError(
+            "routing_weights must have 2-D shape [B*S, topk] matching selected_experts "
+            f"{tuple(selected_experts.shape)}, got {tuple(routing_weights.shape)}."
+        )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     if get_parallel_state().ep_enabled:
         from .....distributed.moe import dispatch_to_ep_class

@@ -1813,8 +1813,8 @@ class Glm5NextTextAttention(nn.Module):
         # Final mask 0 == False (not visible), 1 == True (visible)
         mask = selected_counts.ne(0).unsqueeze(1)
 
-        # SDPA
-        if self.config._attn_implementation == "sdpa":
+        # SDPA / veomni_sdpa (YAML ``sdpa`` normalizes to ``veomni_sdpa``).
+        if self.config._attn_implementation in ("sdpa", "veomni_sdpa"):
             return mask
 
         # Eager
@@ -2048,16 +2048,23 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
         # Collator keeps attention_mask full-sequence (sp_slice=False) while
         # input_ids / embeds are local. Slice the mask to the local shard so
         # create_recurrent_attention_mask and KDA/DSA Ulysses paths see matching
-        # lengths. Skip when already local (e.g. VLM pre-sliced).
+        # lengths. Skip when already local (e.g. VLM pre-sliced). Mirror
+        # Glm5NextModel for dict causal_mask_mapping entries.
         # Gate on ulysses_enabled; CP is refused above.
-        if (
-            get_parallel_state().ulysses_enabled
-            and attention_mask is not None
-            and not isinstance(attention_mask, dict)
-            and attention_mask.dim() >= 2
-            and attention_mask.shape[-1] != inputs_embeds.shape[1]
-        ):
-            attention_mask = slice_input_tensor(attention_mask, dim=-1, group=get_parallel_state().sp_group)
+        if get_parallel_state().ulysses_enabled and attention_mask is not None:
+            sp_group = get_parallel_state().sp_group
+            if isinstance(attention_mask, dict):
+                full_seq_len = inputs_embeds.shape[1] * get_parallel_state().ulysses_size
+                attention_mask = {
+                    k: (
+                        slice_input_tensor(v, dim=-1, group=sp_group)
+                        if isinstance(v, torch.Tensor) and v.dim() >= 2 and v.shape[-1] == full_seq_len
+                        else v
+                    )
+                    for k, v in attention_mask.items()
+                }
+            elif attention_mask.dim() >= 2 and attention_mask.shape[-1] != inputs_embeds.shape[1]:
+                attention_mask = slice_input_tensor(attention_mask, dim=-1, group=sp_group)
 
         if position_ids is None and get_parallel_state().ulysses_enabled:
             raise RuntimeError(
