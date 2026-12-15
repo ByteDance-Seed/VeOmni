@@ -62,7 +62,7 @@ DEFAULT_RSI_TOLERANCES: Dict[str, float] = {
 
 
 def _finite(val: Any) -> Optional[float]:
-    if val is None or isinstance(val, bool):
+    if val is None:
         return None
     try:
         fval = float(val)
@@ -292,9 +292,7 @@ def compare_runs(
     checks: List[Dict[str, Any]] = []
     checks.extend(validate_manifest_compatibility(base_art["manifest"], cand_art["manifest"]))
 
-    # ------------------------------------------------------------------
     # Pillar 1: Correctness, Spikes & Adam Invariants
-    # ------------------------------------------------------------------
     cand_status = cand_sum.get("status")
     checks.append(
         _check_entry(
@@ -434,9 +432,7 @@ def compare_runs(
     else:
         checks.append(_check_entry("correctness", "adam_extreme_ratio_count_max", "SKIP", threshold="== 0"))
 
-    # ------------------------------------------------------------------
     # Pillar 2: Runtime Hygiene (retries, recompiles, Triton, stragglers)
-    # ------------------------------------------------------------------
     for zero_key in ("steady_alloc_retries_total", "steady_recompiles_total", "steady_triton_compiles_total"):
         b_val = _finite(_resolve_stability_val(base_sum, zero_key, zero_key))
         c_val = _finite(_resolve_stability_val(cand_sum, zero_key, zero_key))
@@ -480,9 +476,7 @@ def compare_runs(
             )
         )
 
-    # ------------------------------------------------------------------
     # Pillar 3: VRAM & Outside-Allocator Memory
-    # ------------------------------------------------------------------
     vram_label, base_vram, cand_vram = _resolve_vram_pair(base_sum, cand_sum)
     if base_vram is not None and cand_vram is not None:
         vram_delta = cand_vram - base_vram
@@ -567,9 +561,7 @@ def compare_runs(
             )
         )
 
-    # ------------------------------------------------------------------
     # Pillar 4: Host Memory & p95 Tail Latency
-    # ------------------------------------------------------------------
     b_rss = _finite(_get_nested(base_sum, "host_memory", "proc_rss_max_gb"))
     if b_rss is None:
         b_rss = _finite(base_sum.get("host_rss_max_gb"))
@@ -698,9 +690,7 @@ def compare_runs(
             )
         )
 
-    # ------------------------------------------------------------------
     # Throughput / Win Decision
-    # ------------------------------------------------------------------
     b_tps = _finite(_get_nested(base_sum, "steady_state", "tokens_per_s", "p50"))
     c_tps = _finite(_get_nested(cand_sum, "steady_state", "tokens_per_s", "p50"))
     tps_gain_pct: Optional[float] = None

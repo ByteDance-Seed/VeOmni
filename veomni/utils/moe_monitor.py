@@ -90,6 +90,7 @@ def register_router_extractor(class_name: str) -> Callable[[RouterExtractor], Ro
 @register_router_extractor("DeepseekV4TopKRouter")
 @register_router_extractor("DeepseekV4HashRouter")
 @register_router_extractor("DeepseekV41TopKRouter")
+@register_router_extractor("DiffusionGemmaTextRouter")
 def _extract_topk(output: Any, index: int = 2) -> Optional[torch.Tensor]:
     if isinstance(output, (tuple, list)) and len(output) > index:
         indices = output[index]
@@ -99,6 +100,7 @@ def _extract_topk(output: Any, index: int = 2) -> Optional[torch.Tensor]:
 
 
 @register_router_extractor("KimiMoEGate")
+@register_router_extractor("LLaDA2UniGate")
 def _extract_kimi(output: Any) -> Optional[torch.Tensor]:
     return _extract_topk(output, 0)
 
@@ -127,6 +129,7 @@ def _expert_count(module):
         getattr(module, "num_experts", None)
         or getattr(module, "n_routed_experts", None)
         or getattr(module, "num_local_experts", None)
+        or getattr(getattr(module, "config", None), "num_experts", None)
     )
 
 
@@ -218,7 +221,9 @@ class _RouterGroup:
         # Hash routers and uncorrected gates may coexist with biased routers.
         for suffix in ("", "_vl"):
             biases = [getattr(router, f"e_score_correction_bias{suffix}", None) for router in self.routers]
-            biases = [bias.detach().float() for bias in biases if bias is not None]
+            biases = [
+                bias.detach().to(device=counts.device, dtype=torch.float32) for bias in biases if bias is not None
+            ]
             if biases:
                 bias = torch.stack(biases)
                 previous = self.previous_bias.get(suffix, bias)
@@ -293,13 +298,18 @@ class MoERouterMonitor:
         self._handles.clear()
 
     def _add_group(self, tower, experts, routers, device, state=None):
+        extra_sizes = getattr(state, "extra_parallel_sizes", None)
+        if isinstance(extra_sizes, dict):
+            ep_size = int(extra_sizes.get("ep", 1))
+        else:
+            ep_size = int(getattr(state, "ep_size", self.ep_size) or 1)
         group = _RouterGroup(
             tower,
             experts,
             routers,
             device,
             getattr(state, "fsdp_group", self.dp_group),
-            getattr(state, "ep_size", self.ep_size),
+            ep_size,
         )
         group.active.fill_(int(_active_monitor is self and not self._paused))
         self._groups.append(group)

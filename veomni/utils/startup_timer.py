@@ -126,12 +126,6 @@ def get_active_startup_timer() -> Optional[StartupTimer]:
     return _ACTIVE_STARTUP_TIMER
 
 
-def clear_active_startup_timer() -> None:
-    """Reset the active :class:`StartupTimer` to ``None``."""
-    global _ACTIVE_STARTUP_TIMER
-    _ACTIVE_STARTUP_TIMER = None
-
-
 def track_active_model_build():
     """Context manager timing model construction into the active :class:`StartupTimer`."""
     timer = _ACTIVE_STARTUP_TIMER
@@ -147,7 +141,6 @@ def track_active_dataloader_init():
 __all__ = [
     "StartupTimer",
     "begin_startup_timer",
-    "clear_active_startup_timer",
     "get_active_startup_timer",
     "track_active_dataloader_init",
     "track_active_model_build",

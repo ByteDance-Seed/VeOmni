@@ -55,7 +55,6 @@ from veomni.utils.profile_summary import summarize_chrome_trace
 from veomni.utils.startup_timer import (
     StartupTimer,
     begin_startup_timer,
-    clear_active_startup_timer,
     get_active_startup_timer,
     track_active_dataloader_init,
     track_active_model_build,
@@ -446,7 +445,9 @@ def test_veomni_model_runtime_captures_pre_clip_modality_grad_norms_only_when_ar
         mr_mod, "get_parallel_state_by_name", lambda _name: SimpleNamespace(dp_enabled=False, ep_enabled=False)
     )
 
-    def _fake_clip(m, max_norm):
+    def _fake_clip(m, max_norm, pre_clip_hook=None):
+        if pre_clip_hook is not None:
+            pre_clip_hook()
         return torch.nn.utils.clip_grad_norm_(m.parameters(), max_norm)
 
     monkeypatch.setattr(mr_mod, "veomni_clip_grad_norm", _fake_clip)
@@ -472,9 +473,11 @@ def test_veomni_model_runtime_captures_pre_clip_modality_grad_norms_only_when_ar
     assert captured["language"].item() == pytest.approx(100.0)
 
 
-def test_startup_timer_nested_build_and_checkpoint_callbacks():
+def test_startup_timer_nested_build_and_checkpoint_callbacks(monkeypatch):
     """StartupTimer avoids nested double-counting and works cleanly when callbacks see startup_timing=None."""
-    clear_active_startup_timer()
+    import veomni.utils.startup_timer as st_mod
+
+    monkeypatch.setattr(st_mod, "_ACTIVE_STARTUP_TIMER", None)
     assert get_active_startup_timer() is None
 
     timer = begin_startup_timer()
@@ -536,7 +539,6 @@ def test_startup_timer_nested_build_and_checkpoint_callbacks():
     d_full = timer.to_dict(include_first_step=True)
     assert "first_step_warmup_s" in d_full and "total_time_to_first_step_s" in d_full
     assert d_full["first_step_warmup_s"] >= 0.0
-    clear_active_startup_timer()
 
 
 def test_base_trainer_emits_record_function_stage_annotations_into_chrome_trace(monkeypatch, tmp_path: Path):

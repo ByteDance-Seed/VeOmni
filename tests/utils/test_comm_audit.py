@@ -191,7 +191,9 @@ def test_callback_window_and_single_gather(monkeypatch, tmp_path, local_group):
             dist.all_reduce(torch.zeros(4))
             trainer.step_env_metrics = {}
             callback.on_step_end(trainer.state)
-            if step == 4:
+            if step == 3:
+                # Window [2, 4) finishes at step 3 on_step_end so post-step checkpoint/eval collectives are excluded.
+                dist.all_reduce(torch.zeros(4))
                 assert trainer.step_env_metrics["comm_audit/calls_per_step"] == 1
                 assert trainer.step_env_metrics["comm_audit/small_lt4kb_calls_per_step"] == 1
     finally:

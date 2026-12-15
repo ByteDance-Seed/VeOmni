@@ -385,21 +385,13 @@ class MetricsConfig:
     )
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.steady_warmup_steps, bool)
-            or not isinstance(self.steady_warmup_steps, int)
-            or self.steady_warmup_steps < 0
-        ):
+        if self.steady_warmup_steps < 0:
             raise ValueError(
-                f"train.metrics.steady_warmup_steps must be a non-negative integer, got {self.steady_warmup_steps!r}."
+                f"train.metrics.steady_warmup_steps must be non-negative, got {self.steady_warmup_steps!r}."
             )
-        if (
-            isinstance(self.diagnostic_interval, bool)
-            or not isinstance(self.diagnostic_interval, int)
-            or self.diagnostic_interval < 0
-        ):
+        if self.diagnostic_interval < 0:
             raise ValueError(
-                f"train.metrics.diagnostic_interval must be a non-negative integer, got {self.diagnostic_interval!r}."
+                f"train.metrics.diagnostic_interval must be non-negative, got {self.diagnostic_interval!r}."
             )
 
 
@@ -421,19 +413,11 @@ class CommAuditConfig:
     )
 
     def __post_init__(self) -> None:
-        if self.enable:
-            if (
-                isinstance(self.start_step, bool)
-                or not isinstance(self.start_step, int)
-                or isinstance(self.end_step, bool)
-                or not isinstance(self.end_step, int)
-                or self.start_step < 1
-                or self.end_step <= self.start_step
-            ):
-                raise ValueError(
-                    "train.comm_audit requires integer end_step > start_step >= 1 when enable=True, "
-                    f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
-                )
+        if self.enable and (self.start_step < 1 or self.end_step <= self.start_step):
+            raise ValueError(
+                "train.comm_audit requires end_step > start_step >= 1 when enable=True, "
+                f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+            )
 
 
 @dataclass

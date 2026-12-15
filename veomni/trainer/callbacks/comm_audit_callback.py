@@ -102,11 +102,18 @@ class CommAuditCallback(Callback):
         state.comm_audit_summary = summary
         self._pending_metrics = metrics
         train = self.trainer.args.train
-        output = Path(getattr(train, "output_dir", None) or train.checkpoint.output_dir)
-        output.mkdir(parents=True, exist_ok=True)
-        (output / "comm_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        ckpt = getattr(train, "checkpoint", None)
+        raw_output = (
+            getattr(train, "output_dir", None) or getattr(ckpt, "output_dir", None) or getattr(ckpt, "save_path", None)
+        )
+        if raw_output:
+            output = Path(raw_output)
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "comm_audit_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     def on_step_end(self, state: TrainerState, **kwargs):
+        if self.window is not None and state.global_step == self.window[1] - 1:
+            self._finish(state)
         # The environment meter replaces step_env_metrics every step.
         if self._pending_metrics is not None:
             if getattr(self.trainer, "step_env_metrics", None) is None:

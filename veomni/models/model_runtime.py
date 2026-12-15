@@ -71,14 +71,16 @@ _CONNECTOR_TOKENS = (
     ".multi_modal_projector.",
     ".audio_tower.proj",
     ".aligner.",
+    ".connector.",
+    ".projector.",
 )
-_VISION_TOKENS = (".visual.", ".vision_tower.")
-_AUDIO_TOKENS = (".audio_tower.", ".talker.", ".token2wav.")
+_VISION_TOKENS = (".visual.", ".vision_tower.", ".vision.")
+_AUDIO_TOKENS = (".audio_tower.", ".talker.", ".token2wav.", ".audio.")
 
 
 def _classify_param_modality(fqn: str) -> str:
     """Classify a parameter FQN into ``connector``, ``vision``, ``audio``, or ``language``."""
-    padded = f".{fqn}."
+    padded = f".{fqn.lower()}."
     if any(tok in padded for tok in _CONNECTOR_TOKENS):
         return "connector"
     if any(tok in padded for tok in _VISION_TOKENS):
@@ -88,10 +90,27 @@ def _classify_param_modality(fqn: str) -> str:
     return "language"
 
 
-def _rank_owns_unique_shard(param: torch.nn.Parameter, model: torch.nn.Module, ps: Any) -> bool:
+def _get_ep_size_and_rank(ps: Any) -> tuple[int, int]:
+    """Read ``(ep_size, ep_rank)`` without raising ``KeyError`` when ``ep`` is not in ``extra_parallel_names``."""
+    if ps is None:
+        return 1, 0
+    extra_sizes = getattr(ps, "extra_parallel_sizes", None)
+    if isinstance(extra_sizes, dict):
+        ep_size = int(extra_sizes.get("ep", 1))
+        if ep_size > 1:
+            return ep_size, int(ps.extra_parallel_rank("ep"))
+        return 1, 0
+    ep_size = int(getattr(ps, "ep_size", 1) or 1)
+    if ep_size > 1 or getattr(ps, "ep_enabled", False):
+        return max(ep_size, 2 if getattr(ps, "ep_enabled", False) else 1), int(getattr(ps, "ep_rank", 0))
+    return 1, 0
+
+
+def _rank_owns_unique_shard(param: torch.nn.Parameter, model: Optional[torch.nn.Module], ps: Any) -> bool:
     """Return ``True`` iff this rank owns a unique (non-replicated) shard of ``param``."""
-    if id(param) in getattr(model, "_ep_replicated_lora_param_ids", ()):
-        if getattr(ps, "ep_enabled", False) and getattr(ps, "ep_rank", 0) != 0:
+    if model is not None and id(param) in getattr(model, "_ep_replicated_lora_param_ids", ()):
+        ep_size, ep_rank = _get_ep_size_and_rank(ps)
+        if ep_size > 1 and ep_rank != 0:
             return False
     if isinstance(param, DTensor):
         mesh = param.device_mesh
@@ -101,7 +120,10 @@ def _rank_owns_unique_shard(param: torch.nn.Parameter, model: torch.nn.Module, p
         return True
     spec = getattr(param, "spec_info", None)
     if spec is not None and getattr(spec, "placement", None) is not None and spec.placement.is_shard():
-        return (not getattr(ps, "dp_enabled", False)) or getattr(ps, "dp_rank", 0) == 0
+        para_fsdp_mesh = getattr(spec, "para_fsdp_mesh", None)
+        if para_fsdp_mesh is not None:
+            return all(para_fsdp_mesh.get_local_rank(i) == 0 for i in range(para_fsdp_mesh.ndim - 1))
+        return (not getattr(ps, "dp_replicate_enabled", False)) or int(getattr(ps, "dp_replicate_rank", 0)) == 0
     return dist.get_rank() == 0 if dist.is_initialized() else True
 
 
@@ -761,10 +783,14 @@ class VeOmniModelRuntime:
         if max_norm is None:
             max_norm = self.args.optimizer.max_grad_norm
         with use_parallel_state(self.model_name):
-            if getattr(self, "_capture_modality_grads_next", False):
+            capture = bool(getattr(self, "_capture_modality_grads_next", False))
+            if capture:
                 self._capture_modality_grads_next = False
-                self.capture_modality_grad_norms_sq()
-            return veomni_clip_grad_norm(self.model, max_norm)
+            return veomni_clip_grad_norm(
+                self.model,
+                max_norm,
+                pre_clip_hook=self.capture_modality_grad_norms_sq if capture else None,
+            )
 
     def build_checkpoint(self) -> None:
         """Attach the component that checkpoints this model.

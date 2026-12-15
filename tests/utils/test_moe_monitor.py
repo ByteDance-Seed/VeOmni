@@ -52,12 +52,6 @@ from veomni.utils.moe_monitor import (
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-# ---------------------------------------------------------------------------
-# Fake router modules — one whose forward returns the qwen3-style tuple, one
-# that returns nothing useful (to exercise the None-extractor path).
-# ---------------------------------------------------------------------------
-
-
 class FakeQwenRouter(nn.Module):
     """Mimics Qwen3MoeTopKRouter's patched output shape: (logits, scores, indices)."""
 
@@ -100,11 +94,6 @@ class TwoLayerModel(nn.Module):
         self.router0(hidden_states)
         self.router1(hidden_states)
         return hidden_states
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
 
 
 def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2):
@@ -637,3 +626,43 @@ def test_meter_batches_mixed_scalar_inputs(monkeypatch):
         "training/grad_norm": 6.0,
         "training/indexer_kl": 0.5,
     }
+
+
+def test_seed_omni_router_classes_and_non_ep_extra_parallel(active_monitor):
+    class LLaDA2UniGate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.n_routed_experts = 4
+
+        def forward(self, x):
+            return torch.tensor([[0, 1], [2, 3]], dtype=torch.int64), torch.ones(2, 2)
+
+    class DiffusionGemmaTextRouter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(num_experts=4)
+
+        def forward(self, x):
+            return torch.ones(2, 4), torch.ones(2, 2), torch.tensor([[0, 2], [1, 3]], dtype=torch.int64)
+
+    class OmniStub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.llada_gate = LLaDA2UniGate()
+            self.gemma_router = DiffusionGemmaTextRouter()
+
+        def forward(self, x):
+            self.llada_gate(x)
+            self.gemma_router(x)
+            return x
+
+    stub = OmniStub()
+    ps_non_ep = SimpleNamespace(extra_parallel_sizes={"emb": 2})
+    omni_runtime = SimpleNamespace(
+        module_runtimes={"llm": SimpleNamespace(unwrapped_module=stub, parallel_state=ps_non_ep)}
+    )
+    assert attach_moe_router_monitor(omni_runtime, active_monitor) == 2
+    assert active_monitor._groups[0].ep_size == 1
+    stub(torch.zeros(2, 4))
+    metrics = active_monitor.compute_metrics(1, render_heatmap=False)
+    assert metrics["moe/neff2_ratio_mean"] == 1.0

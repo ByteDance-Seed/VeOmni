@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Mapping
@@ -24,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 import torch
 
 from ...checkpoint import layout
-from ...distributed.clip_grad_norm import veomni_omni_model_clip_grad_norm
+from ...distributed.clip_grad_norm import _omni_model_clip_grad_norm_with_details
 from ...distributed.parallel_state import use_parallel_state
 from ...utils.logging import get_logger
 from ...utils.startup_timer import track_active_model_build
@@ -486,54 +485,14 @@ class OmniModelRuntime:
         runtimes the norm is 0.0. Also records :attr:`last_grad_clipped` and
         :attr:`last_module_grad_norms` with zero extra device syncs.
         """
-        if not self.module_runtimes:
-            self.last_grad_clipped = False
-            self.last_module_grad_norms = {}
-            return 0.0
         optimizer = self.omni_model_runtime_args.optimizer
         scope = getattr(optimizer, "grad_clip_scope", None) or "per_module"
-        max_grad_norm = optimizer.max_grad_norm
-
-        if scope == "per_module":
-            module_norms: dict[str, float] = {}
-            any_clipped = False
-            for name, rt in self.module_runtimes.items():
-                rt_max = rt.args.optimizer.max_grad_norm
-                norm = float(rt.clip_grad_norm(rt_max))
-                module_norms[name] = norm
-                if rt_max is not None and rt_max > 0 and math.isfinite(norm) and norm > float(rt_max):
-                    any_clipped = True
-            self.last_module_grad_norms = module_norms
-            self.last_grad_clipped = any_clipped
-            return math.sqrt(sum(g * g for g in module_norms.values()))
-
-        if scope == "global":
-            module_norms = {}
-            for name, rt in self.module_runtimes.items():
-                module_norms[name] = float(rt.clip_grad_norm(float("inf")))
-            total = math.sqrt(sum(g * g for g in module_norms.values()))
-            clipped = bool(
-                max_grad_norm is not None
-                and max_grad_norm > 0
-                and math.isfinite(total)
-                and total > float(max_grad_norm)
-            )
-            if clipped:
-                coeff = float(max_grad_norm) / (total + 1e-6)
-                for rt in self.module_runtimes.values():
-                    with rt._scoped():
-                        for p in rt.model.parameters():
-                            if p.grad is not None:
-                                p.grad.mul_(coeff)
-            self.last_module_grad_norms = module_norms
-            self.last_grad_clipped = clipped
-            return total
-
-        return veomni_omni_model_clip_grad_norm(
+        total, self.last_module_grad_norms, self.last_grad_clipped = _omni_model_clip_grad_norm_with_details(
             self.module_runtimes,
-            max_grad_norm,
+            optimizer.max_grad_norm,
             grad_clip_scope=scope,
         )
+        return total
 
     def generate(
         self,

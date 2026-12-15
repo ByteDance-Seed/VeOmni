@@ -42,7 +42,7 @@ _FUNCTIONAL_OPS = {
     torch.ops._c10d_functional.reduce_scatter_tensor.default: ("reduce_scatter_tensor", 3),
     torch.ops._c10d_functional.all_to_all_single.default: ("all_to_all_single", 3),
 }
-_MESH_NAMES = (
+_BASE_MESH_NAMES = (
     "fsdp",
     "dp",
     "dp_replicate",
@@ -51,34 +51,51 @@ _MESH_NAMES = (
     "sp",
     "ulysses",
     "cp",
-    "ep",
-    "ep_fsdp",
-    "ep_flat",
 )
 
 
 def _mesh_groups():
     for module, state in parallel_state._PARALLEL_STATE_REGISTRY.items():
         prefix = "" if module in ("base", "default", None) else f"{module}:"
-        extra_sizes = getattr(state, "extra_parallel_sizes", None)
-        for mesh in _MESH_NAMES:
-            # Size-one replica dimensions and optional flattened EP meshes
-            # may not exist. Never create a group for diagnostics.
+        for mesh in _BASE_MESH_NAMES:
             if mesh == "dp_replicate" and not getattr(state, "dp_replicate_enabled", True):
                 continue
-            if mesh == "ep" and extra_sizes is not None and extra_sizes.get("ep", 1) <= 1:
-                continue
             group = getattr(state, f"{mesh}_group", None)
-            if group is None and mesh == "ep_fsdp":
-                fsdp_mesh = getattr(state, "extra_parallel_fsdp_device_mesh", {}).get("ep")
-                if fsdp_mesh is not None:
-                    group = fsdp_mesh.get_group("ep_fsdp")
-            if group is None and mesh == "ep_flat":
-                flat_mesh = getattr(state, "extra_parallel_flat_device_mesh", {}).get("ep")
-                if flat_mesh is not None:
-                    group = flat_mesh.get_group()
             if group is not None:
                 yield group, prefix + mesh
+
+        extra_sizes = getattr(state, "extra_parallel_sizes", None)
+        extra_names = getattr(state, "extra_parallel_names", None)
+        if not extra_names:
+            extra_names = tuple(extra_sizes.keys()) if isinstance(extra_sizes, dict) else ("ep",)
+        fsdp_meshes = getattr(state, "extra_parallel_fsdp_device_mesh", None) or {}
+        flat_meshes = getattr(state, "extra_parallel_flat_device_mesh", None) or {}
+        for para in extra_names:
+            if isinstance(extra_sizes, dict) and extra_sizes.get(para, 1) <= 1:
+                continue
+            para_group = None
+            if hasattr(state, "extra_parallel_group"):
+                para_mesh = fsdp_meshes.get(para)
+                if para_mesh is not None:
+                    para_group = para_mesh[para].get_group()
+            if para_group is None and para == "ep":
+                para_group = getattr(state, "ep_group", None)
+            if para_group is not None:
+                yield para_group, f"{prefix}{para}"
+
+            fsdp_mesh = fsdp_meshes.get(para)
+            fsdp_group = (
+                fsdp_mesh.get_group(f"{para}_fsdp")
+                if fsdp_mesh is not None
+                else getattr(state, f"{para}_fsdp_group", None)
+            )
+            if fsdp_group is not None:
+                yield fsdp_group, f"{prefix}{para}_fsdp"
+
+            flat_mesh = flat_meshes.get(para)
+            flat_group = flat_mesh.get_group() if flat_mesh is not None else getattr(state, f"{para}_flat_group", None)
+            if flat_group is not None:
+                yield flat_group, f"{prefix}{para}_flat"
 
 
 def _arg(args, kwargs, index, key):

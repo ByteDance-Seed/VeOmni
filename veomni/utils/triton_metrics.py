@@ -29,10 +29,7 @@ _COMPILES = _CACHE_HITS = _LOADS = _LOAD_NS = 0
 
 def _on_load_start(*args, **kwargs) -> None:
     # A failed binary load can skip the end hook. Always replace its timestamp.
-    try:
-        _TLS.load_start_ns = perf_counter_ns()
-    except Exception:
-        _TLS.load_start_ns = None
+    _TLS.load_start_ns = perf_counter_ns()
 
 
 def _on_load_end(*args, **kwargs) -> None:
@@ -41,10 +38,7 @@ def _on_load_end(*args, **kwargs) -> None:
     _TLS.load_start_ns = None
     if start is None:
         return
-    try:
-        elapsed = max(0, perf_counter_ns() - start)
-    except Exception:
-        return
+    elapsed = max(0, perf_counter_ns() - start)
     with _LOCK:
         _LOADS += 1
         _LOAD_NS += elapsed

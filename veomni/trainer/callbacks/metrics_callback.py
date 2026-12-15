@@ -37,6 +37,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor as _DTensor
 
+from veomni.models.model_runtime import _classify_param_modality, _rank_owns_unique_shard
 from veomni.ops.registry import VeomniOp
 from veomni.utils import count_flops, logging
 from veomni.utils.device import (
@@ -47,6 +48,7 @@ from veomni.utils.device import (
     get_torch_device,
     synchronize,
 )
+from veomni.utils.startup_timer import StartupTimer
 from veomni.utils.triton_metrics import maybe_install_triton_hooks
 
 from .base import Callback, TrainerState
@@ -122,17 +124,14 @@ def _utc_now_iso() -> str:
 
 def _safe_float(val: Any) -> Optional[float]:
     """Convert numeric/scalar tensor to finite Python float, or None if missing/non-finite."""
-    if val is None or isinstance(val, bool):
+    if val is None:
         return None
     try:
         if isinstance(val, torch.Tensor):
-            if val.device.type != "cpu":
-                val = val.detach().float().item()
-            else:
-                val = float(val.detach().item())
+            val = float(val.detach().float().item()) if val.device.type != "cpu" else float(val.detach().item())
         else:
             val = float(val)
-    except Exception:
+    except (TypeError, ValueError):
         return None
     return val if math.isfinite(val) else None
 
@@ -147,21 +146,14 @@ def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
 
 def _raw_float(val: Any) -> float:
     """Convert numeric/scalar to float preserving NaN/Inf for finiteness checks."""
-    if val is None or isinstance(val, bool):
+    if val is None:
         return float("nan")
     try:
         if isinstance(val, torch.Tensor):
             return float(val.detach().item())
         return float(val)
-    except Exception:
+    except (TypeError, ValueError):
         return float("nan")
-
-
-def _lookup_metric(mapping: Dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            return mapping[key]
-    return None
 
 
 def _read_dynamo_frames_ok() -> int:
@@ -394,7 +386,7 @@ class AdaptiveRobustSpikeDetector:
         self._consecutive_spikes = 0
 
     def update(self, step: int, value: Optional[float]) -> Tuple[bool, Optional[float]]:
-        if value is None or isinstance(value, bool) or not math.isfinite(value):
+        if value is None or not math.isfinite(value):
             return False, None
         if self.mode == "log" and value <= 0.0:
             return False, None
@@ -465,43 +457,39 @@ def _resolve_model_obj(trainer: Any) -> Any:
     return None
 
 
-def _iter_trainer_nn_modules(trainer: Any) -> List[Tuple[str, nn.Module]]:
-    """Collect root nn.Modules owned by a trainer or runtime without materializing weights."""
-    roots: List[Tuple[str, nn.Module]] = []
+def _iter_trainer_nn_modules(trainer: Any) -> List[Tuple[str, nn.Module, Any]]:
+    """Collect ``(prefix, nn.Module, parallel_state)`` roots owned by a trainer or runtime."""
+    roots: List[Tuple[str, nn.Module, Any]] = []
     seen_ids: set[int] = set()
 
-    def _add(prefix: str, obj: Any) -> None:
+    def _add(prefix: str, obj: Any, default_ps: Any = None) -> None:
         if obj is None:
             return
         if isinstance(obj, nn.Module):
             if id(obj) not in seen_ids:
                 seen_ids.add(id(obj))
-                roots.append((prefix, obj))
+                roots.append((prefix, obj, default_ps))
             return
+        obj_ps = getattr(obj, "parallel_state", default_ps)
         module_runtimes = getattr(obj, "module_runtimes", None)
         if isinstance(module_runtimes, dict):
             for mod_name, rt in module_runtimes.items():
                 inner = getattr(rt, "model", None)
+                rt_ps = getattr(rt, "parallel_state", obj_ps)
                 if isinstance(inner, nn.Module) and id(inner) not in seen_ids:
                     seen_ids.add(id(inner))
-                    roots.append((str(mod_name), inner))
+                    roots.append((str(mod_name), inner, rt_ps))
         inner_model = getattr(obj, "model", None)
         if isinstance(inner_model, nn.Module) and id(inner_model) not in seen_ids:
             seen_ids.add(id(inner_model))
-            roots.append((prefix, inner_model))
+            roots.append((prefix, inner_model, obj_ps))
 
     core = _unwrap_trainer_core(trainer)
     if hasattr(trainer, "__dict__") and "policy_model" in trainer.__dict__:
         _add("policy", trainer.__dict__["policy_model"])
-    try:
-        model_obj = getattr(trainer, "model", None)
-    except Exception:
-        model_obj = None
+    model_obj = getattr(trainer, "model", None)
     if model_obj is None and core is not trainer:
-        try:
-            model_obj = getattr(core, "model", None)
-        except Exception:
-            model_obj = None
+        model_obj = getattr(core, "model", None)
     _add("", model_obj)
     return roots
 
@@ -511,10 +499,7 @@ def _resolve_model_config(trainer: Any) -> Any:
     for owner in (trainer, core):
         if owner is None:
             continue
-        try:
-            model_obj = getattr(owner, "model", None)
-        except Exception:
-            model_obj = None
+        model_obj = getattr(owner, "model", None)
         if model_obj is None:
             continue
         for attr in ("model_config", "config"):
@@ -524,103 +509,29 @@ def _resolve_model_config(trainer: Any) -> Any:
     return None
 
 
-def _count_parameters_safe(roots: Iterable[Tuple[str, nn.Module]]) -> Tuple[int, int]:
-    """Count global total and trainable parameters safely (including DTensor without materializing)."""
+def _count_parameters_safe(roots: Iterable[Tuple[str, nn.Module, Any]]) -> Tuple[int, int]:
+    """Count global total and trainable parameters (including DTensor without materializing)."""
     total_params = 0
     trainable_params = 0
     seen_params: set[int] = set()
-    for _, root in roots:
-        try:
-            params_iter = root.parameters()
-        except Exception:
-            continue
-        for param in params_iter:
+    for _, root, _ in roots:
+        for param in root.parameters():
             if id(param) in seen_params:
                 continue
             seen_params.add(id(param))
-            try:
-                count = int(param.numel())
-            except Exception:
-                continue
+            count = int(param.numel())
             total_params += count
-            if getattr(param, "requires_grad", False):
+            if param.requires_grad:
                 trainable_params += count
     return total_params, trainable_params
-
-
-def _classify_param_modality(fqn: str) -> str:
-    """Classify a parameter FQN into one of ('vision', 'audio', 'connector', 'language')."""
-    lower = fqn.lower()
-    padded = f".{lower}."
-    if (
-        ".merger." in padded
-        or ".deepstack_merger_list." in padded
-        or ".multi_modal_projector." in padded
-        or ".audio_tower.proj" in padded
-        or ".aligner." in padded
-        or lower.startswith(("connector.", "projector.", "merger."))
-    ):
-        return "connector"
-    if ".visual." in padded or ".vision_tower." in padded or lower.startswith(("vision.", "visual.")):
-        return "vision"
-    if (
-        ".audio_tower." in padded
-        or ".talker." in padded
-        or ".token2wav." in padded
-        or lower.startswith(("audio.", "talker.", "token2wav."))
-    ):
-        return "audio"
-    return "language"
-
-
-def _is_dtensor(tensor: Any) -> bool:
-    if _DTensor is not None and isinstance(tensor, _DTensor):
-        return True
-    placements = getattr(tensor, "placements", None)
-    return (
-        isinstance(placements, (tuple, list))
-        and callable(getattr(tensor, "to_local", None))
-        and getattr(tensor, "device_mesh", None) is not None
-    )
 
 
 def _to_local_tensor(tensor: Any) -> Optional[torch.Tensor]:
     if tensor is None:
         return None
-    if _is_dtensor(tensor):
-        try:
-            local = tensor.to_local()
-            return local if isinstance(local, torch.Tensor) else None
-        except Exception:
-            return None
+    if isinstance(tensor, _DTensor):
+        return tensor.to_local()
     return tensor if isinstance(tensor, torch.Tensor) else None
-
-
-def _rank_owns_unique_shard(param: Any, model: Optional[nn.Module], ps: Any) -> bool:
-    """Return True on exactly one owner rank per unique parameter shard across HSDP/EP/DDP."""
-    ep_rep_ids = getattr(model, "_ep_replicated_lora_param_ids", None) if model is not None else None
-    if ep_rep_ids and id(param) in ep_rep_ids:
-        if ps is not None and getattr(ps, "ep_enabled", False) and int(getattr(ps, "ep_rank", 0)) != 0:
-            return False
-
-    if _is_dtensor(param):
-        mesh = param.device_mesh
-        for dim_idx, placement in enumerate(param.placements):
-            is_rep_fn = getattr(placement, "is_replicate", None)
-            if callable(is_rep_fn) and is_rep_fn():
-                if int(mesh.get_local_rank(dim_idx)) != 0:
-                    return False
-        return True
-
-    spec = getattr(param, "spec_info", None)
-    spec_placement = getattr(spec, "placement", None) if spec is not None else None
-    is_shard_fn = getattr(spec_placement, "is_shard", None) if spec_placement is not None else None
-    if callable(is_shard_fn) and is_shard_fn():
-        if ps is not None and getattr(ps, "dp_enabled", False):
-            return int(getattr(ps, "dp_rank", 0)) == 0
-        return True
-
-    return dist.get_rank() == 0 if dist.is_initialized() else True
 
 
 def _iter_leaf_optimizers(optimizer: Any, _seen: Optional[set[int]] = None) -> Iterable[Any]:
@@ -704,15 +615,11 @@ def _extract_veomni_op_info(op_handle: VeomniOp) -> Tuple[Optional[str], Dict[st
     return canonical_key, {"impl": str(impl), "backend": str(backend)}
 
 
-def _collect_ops_bound(roots: Iterable[Tuple[str, nn.Module]]) -> Dict[str, Dict[str, str]]:
+def _collect_ops_bound(roots: Iterable[Tuple[str, nn.Module, Any]]) -> Dict[str, Dict[str, str]]:
     """Walk all modules and collect bound VeomniOp implementations, deduplicated cleanly."""
     ops_bound: Dict[str, Dict[str, str]] = {}
-    for root_prefix, root in roots:
-        try:
-            named_mods = list(root.named_modules())
-        except Exception:
-            continue
-        for mod_path, mod in named_mods:
+    for root_prefix, root, _ in roots:
+        for mod_path, mod in root.named_modules():
             mod_dict = getattr(mod, "__dict__", {})
             for attr_name, attr_val in mod_dict.items():
                 if not isinstance(attr_val, VeomniOp):
@@ -825,38 +732,20 @@ def _compute_clean_steady_growth_gb(
 
 
 def _extract_startup_timing_base(raw_st: Any) -> Tuple[Optional[Dict[str, Optional[float]]], Optional[float]]:
-    """Normalize `state.startup_timing` (StartupTimer or dict) into manifest phase durations."""
+    """Extract manifest pre-step phase durations from ``StartupTimer`` or dict."""
     if raw_st is None:
         return None, None
-    setup_start_perf: Optional[float] = None
-    data: Optional[Mapping[str, Any]] = None
+    if isinstance(raw_st, StartupTimer):
+        return raw_st.to_dict(include_first_step=False), _safe_float(raw_st.setup_start_perf)
     if isinstance(raw_st, Mapping):
-        data = raw_st
-        setup_start_perf = _safe_float(raw_st.get("setup_start_perf"))
-    else:
-        setup_start_perf = _safe_float(getattr(raw_st, "setup_start_perf", None))
-        to_dict_fn = getattr(raw_st, "to_dict", None)
-        if callable(to_dict_fn):
-            try:
-                data = to_dict_fn(include_first_step=False)
-            except TypeError:
-                data = to_dict_fn()
-        else:
-            data = {
-                k: getattr(raw_st, k, None)
-                for k in ("dist_setup_s", "model_build_s", "dataloader_init_s", "ckpt_load_s")
-            }
-
-    if not isinstance(data, Mapping):
-        return None, setup_start_perf
-
-    base = {
-        "dist_setup_s": _safe_float(data.get("dist_setup_s")),
-        "model_build_s": _safe_float(data.get("model_build_s")),
-        "dataloader_init_s": _safe_float(data.get("dataloader_init_s")),
-        "ckpt_load_s": _safe_float(data.get("ckpt_load_s")),
-    }
-    return base, setup_start_perf
+        base = {
+            "dist_setup_s": _safe_float(raw_st.get("dist_setup_s")),
+            "model_build_s": _safe_float(raw_st.get("model_build_s")),
+            "dataloader_init_s": _safe_float(raw_st.get("dataloader_init_s")),
+            "ckpt_load_s": _safe_float(raw_st.get("ckpt_load_s")),
+        }
+        return base, _safe_float(raw_st.get("setup_start_perf"))
+    return None, None
 
 
 def summarize_micro_batch_metadata(micro_batch: Any) -> Optional[Dict[str, Any]]:
@@ -1128,6 +1017,8 @@ class MetricsLogCallback(Callback):
 
     def __init__(self, trainer: Any) -> None:
         self.trainer = trainer
+        model_obj = _resolve_model_obj(trainer)
+        self.parallel_state = getattr(model_obj, "parallel_state", None) if model_obj is not None else None
         self._jsonl_file: Optional[IO[str]] = None
         self._step_records: List[Dict[str, Any]] = []
         self._train_start_perf: float = 0.0
@@ -1232,6 +1123,17 @@ class MetricsLogCallback(Callback):
                     ps = getattr(first_rt, "parallel_state", None)
 
         def _dim(name: str, default: int = 1) -> int:
+            if name == "ep_size":
+                extra_sizes = getattr(ps, "extra_parallel_sizes", None) if ps is not None else None
+                if isinstance(extra_sizes, dict):
+                    val = extra_sizes.get("ep", 1)
+                    if val is not None and val > 0:
+                        return int(val)
+                if accel is not None:
+                    val = getattr(accel, "ep_size", None)
+                    if val is not None and val > 0:
+                        return int(val)
+                return default
             for src in (ps, accel):
                 if src is not None:
                     val = getattr(src, name, None)
@@ -1303,24 +1205,13 @@ class MetricsLogCallback(Callback):
         model_config = _resolve_model_config(self.trainer)
         model_type = getattr(model_config, "model_type", None) if model_config is not None else None
 
-        try:
-            flops_known = bool(count_flops.is_device_flops_known())
-        except Exception:
-            flops_known = False
-
+        flops_known = bool(count_flops.is_device_flops_known())
         peak_tflops: Optional[float] = None
         if flops_known:
-            try:
-                peak_tflops = _safe_float(count_flops.get_device_flops("T"))
-            except Exception:
-                peak_tflops = None
+            peak_tflops = _safe_float(count_flops.get_device_flops("T"))
             if peak_tflops is None:
                 flops_known = False
-
-        try:
-            flops_estimator_supported = bool(count_flops.has_flops_estimator(model_config))
-        except Exception:
-            flops_estimator_supported = False
+        flops_estimator_supported = bool(count_flops.has_flops_estimator(model_config))
 
         roots = _iter_trainer_nn_modules(self.trainer)
         total_params, trainable_params = _count_parameters_safe(roots)
@@ -1372,13 +1263,13 @@ class MetricsLogCallback(Callback):
         """Run placement-deduplicated, chunked Adam moment and modality weight/grad diagnostics."""
         model_obj = _resolve_model_obj(self.trainer)
         core = _unwrap_trainer_core(self.trainer)
-        ps = getattr(model_obj, "parallel_state", None) if model_obj is not None else None
-        if ps is None:
-            ps = getattr(self, "parallel_state", None)
+        default_ps = getattr(model_obj, "parallel_state", None) if model_obj is not None else None
+        if default_ps is None:
+            default_ps = self.parallel_state
 
         roots = _iter_trainer_nn_modules(self.trainer)
         param_to_root: Dict[int, nn.Module] = {}
-        param_to_modality: Dict[int, str] = {}
+        param_to_ps: Dict[int, Any] = {}
 
         # Per-device accumulators avoid per-parameter host syncs during chunked reductions.
         adam_sum_by_dev: Dict[torch.device, torch.Tensor] = {}
@@ -1387,12 +1278,9 @@ class MetricsLogCallback(Callback):
         mod_w_numel_by_dev: Dict[torch.device, torch.Tensor] = {}
 
         seen_model_params: set[int] = set()
-        for root_prefix, root in roots:
-            try:
-                named_params = list(root.named_parameters())
-            except Exception:
-                continue
-            for fqn, param in named_params:
+        for root_prefix, root, root_ps in roots:
+            eff_ps = root_ps if root_ps is not None else default_ps
+            for fqn, param in root.named_parameters():
                 pid = id(param)
                 if pid in seen_model_params:
                     continue
@@ -1400,11 +1288,9 @@ class MetricsLogCallback(Callback):
                 full_fqn = f"{root_prefix}.{fqn}" if root_prefix else fqn
                 modality = _classify_param_modality(full_fqn)
                 param_to_root[pid] = root
-                param_to_modality[pid] = modality
+                param_to_ps[pid] = eff_ps
 
-                if getattr(param, "is_meta", False):
-                    continue
-                if not _rank_owns_unique_shard(param, root, ps):
+                if param.is_meta or not _rank_owns_unique_shard(param, root, eff_ps):
                     continue
                 w_local = _to_local_tensor(param.detach())
                 if w_local is None or w_local.numel() == 0:
@@ -1438,7 +1324,8 @@ class MetricsLogCallback(Callback):
                         continue
                     seen_opt_params.add(pid)
                     root_mod = param_to_root.get(pid)
-                    if not _rank_owns_unique_shard(param, root_mod, ps):
+                    eff_ps = param_to_ps.get(pid, default_ps)
+                    if not _rank_owns_unique_shard(param, root_mod, eff_ps):
                         continue
                     p_state = _resolve_param_optimizer_state(opt, param)
                     if not p_state:
@@ -1491,17 +1378,12 @@ class MetricsLogCallback(Callback):
                 total_w_sq[i] += float(sq_vals[i])
                 total_w_numel[i] += float(n_vals[i])
 
-        # Consume pre-clip modality grad norms (either OmniModelRuntime or VeOmniModelRuntime hook).
+        # Consume pre-clip modality grad norms from VeOmniModelRuntime / OmniModelRuntime.
         pending_grad_sq = [0.0] * len(_MODALITIES)
         has_pending_grad_sq = False
         if model_obj is not None:
-            raw_pending = getattr(model_obj, "_pending_modality_grad_sq", None)
-            if raw_pending is None:
-                raw_pending = getattr(model_obj, "last_modality_grad_sq", None)
-            if isinstance(raw_pending, torch.Tensor) and raw_pending.numel() == len(_MODALITIES):
-                pending_grad_sq = [float(x) for x in raw_pending.detach().to(dtype=torch.float64).cpu().tolist()]
-                has_pending_grad_sq = True
-            elif isinstance(raw_pending, Mapping):
+            raw_pending = getattr(model_obj, "last_modality_grad_sq", None)
+            if isinstance(raw_pending, Mapping):
                 mod_keys: List[str] = []
                 tensor_vals: List[torch.Tensor] = []
                 for mod_name, val in raw_pending.items():
@@ -1522,14 +1404,10 @@ class MetricsLogCallback(Callback):
                         if math.isfinite(float(fval)):
                             pending_grad_sq[_MODALITY_TO_IDX[mod_name]] += float(fval)
                             has_pending_grad_sq = True
-            try:
-                model_obj._pending_modality_grad_sq = None
-                if hasattr(model_obj, "last_modality_grad_sq"):
-                    model_obj.last_modality_grad_sq = None
-                if hasattr(model_obj, "_capture_modality_grads_next"):
-                    model_obj._capture_modality_grads_next = False
-            except Exception:
-                pass
+            if hasattr(model_obj, "last_modality_grad_sq"):
+                model_obj.last_modality_grad_sq = None
+            if hasattr(model_obj, "_capture_modality_grads_next"):
+                model_obj._capture_modality_grads_next = False
 
         # Perform 1 SUM + 1 MAX tiny collective across WORLD when distributed.
         packed_sum = [*total_adam_sum, *total_w_sq, *total_w_numel, *pending_grad_sq]
@@ -1748,35 +1626,32 @@ class MetricsLogCallback(Callback):
         self._last_step_end_perf = now_perf
 
         if self._startup_timing_completed is None and len(self._step_records) == 0:
-            first_step_warmup_s = _safe_float(max(0.0, now_perf - self._train_start_perf))
-            base = (
-                dict(self._startup_timing_base)
-                if self._startup_timing_base is not None
-                else {
-                    "dist_setup_s": None,
-                    "model_build_s": None,
-                    "dataloader_init_s": None,
-                    "ckpt_load_s": None,
-                }
-            )
-            if self._setup_start_perf is not None:
-                total_ttfs = _safe_float(max(0.0, now_perf - self._setup_start_perf))
+            if isinstance(self._raw_startup_timing, StartupTimer):
+                self._raw_startup_timing.record_first_step_done(self._train_start_perf, step_end_perf=now_perf)
+                self._startup_timing_completed = self._raw_startup_timing.to_dict(include_first_step=True)
             else:
-                phase_vals = [v for v in base.values() if v is not None]
-                total_ttfs = _safe_float((sum(phase_vals) if phase_vals else 0.0) + (first_step_warmup_s or 0.0))
-            base["first_step_warmup_s"] = first_step_warmup_s
-            base["total_time_to_first_step_s"] = total_ttfs
-            self._startup_timing_completed = base
-            if self._raw_startup_timing is not None:
+                first_step_warmup_s = _safe_float(max(0.0, now_perf - self._train_start_perf))
+                base = (
+                    dict(self._startup_timing_base)
+                    if self._startup_timing_base is not None
+                    else {
+                        "dist_setup_s": None,
+                        "model_build_s": None,
+                        "dataloader_init_s": None,
+                        "ckpt_load_s": None,
+                    }
+                )
+                if self._setup_start_perf is not None:
+                    total_ttfs = _safe_float(max(0.0, now_perf - self._setup_start_perf))
+                else:
+                    phase_vals = [v for v in base.values() if v is not None]
+                    total_ttfs = _safe_float((sum(phase_vals) if phase_vals else 0.0) + (first_step_warmup_s or 0.0))
+                base["first_step_warmup_s"] = first_step_warmup_s
+                base["total_time_to_first_step_s"] = total_ttfs
+                self._startup_timing_completed = base
                 if isinstance(self._raw_startup_timing, dict):
                     self._raw_startup_timing["first_step_warmup_s"] = first_step_warmup_s
                     self._raw_startup_timing["total_time_to_first_step_s"] = total_ttfs
-                else:
-                    try:
-                        self._raw_startup_timing.first_step_warmup_s = first_step_warmup_s
-                        self._raw_startup_timing.total_time_to_first_step_s = total_ttfs
-                    except Exception:
-                        pass
 
         core = _unwrap_trainer_core(self.trainer)
         train_metrics = getattr(self.trainer, "step_train_metrics", None)
@@ -1848,9 +1723,7 @@ class MetricsLogCallback(Callback):
                     extra_losses[str(k)] = _safe_float(v)
 
         step_time_s = _safe_float(
-            _lookup_metric(env_metrics, "training/step_time(s)", "step_time(s)")
-            or step_timing.get("step_compute_s")
-            or step_wall_s
+            env_metrics.get("training/step_time(s)") or step_timing.get("step_compute_s") or step_wall_s
         )
         timing_dict: Dict[str, Any] = {
             "step_time_s": step_time_s,
@@ -1861,31 +1734,19 @@ class MetricsLogCallback(Callback):
             "ckpt_s": _safe_float(step_timing.get("ckpt_s", 0.0)),
             "profile_s": _safe_float(step_timing.get("profile_s", 0.0)),
         }
-        rank_timing_aliases = (
-            ("max_rank_step_s", ("timing/max_rank_step_time(s)", "max_rank_step_s", "timing/max_rank_step_s")),
-            ("min_rank_step_s", ("timing/min_rank_step_time(s)", "min_rank_step_s", "timing/min_rank_step_s")),
-            ("mean_rank_step_s", ("timing/mean_rank_step_time(s)", "mean_rank_step_s", "timing/mean_rank_step_s")),
-            ("straggler_ratio", ("timing/straggler_ratio", "straggler_ratio", "environ/straggler_ratio")),
-            (
-                "straggler_imbalance_ratio",
-                ("timing/straggler_imbalance_ratio", "straggler_imbalance_ratio", "environ/straggler_imbalance_ratio"),
-            ),
-            (
-                "max_rank_data_wait_s",
-                ("timing/max_rank_data_wait_time(s)", "max_rank_data_wait_s", "timing/max_rank_data_wait_s"),
-            ),
-        )
-        for out_key, aliases in rank_timing_aliases:
-            val = _lookup_metric(env_metrics, *aliases)
-            if val is not None:
-                timing_dict[out_key] = _safe_float(val)
+        for out_key, env_key in (
+            ("max_rank_step_s", "timing/max_rank_step_time(s)"),
+            ("min_rank_step_s", "timing/min_rank_step_time(s)"),
+            ("mean_rank_step_s", "timing/mean_rank_step_time(s)"),
+            ("straggler_ratio", "timing/straggler_ratio"),
+            ("straggler_imbalance_ratio", "timing/straggler_imbalance_ratio"),
+            ("max_rank_data_wait_s", "timing/max_rank_data_wait_time(s)"),
+        ):
+            if env_key in env_metrics and env_metrics[env_key] is not None:
+                timing_dict[out_key] = _safe_float(env_metrics[env_key])
 
-        consume_tokens_m = _safe_float(_lookup_metric(env_metrics, "consume_tokens(M)", "training/consume_tokens(M)"))
-        tokens_per_s = _safe_float(
-            _lookup_metric(
-                env_metrics, "tokens_per_s", "tokens_per_sec", "training/tokens_per_s", "environ/tokens_per_s"
-            )
-        )
+        consume_tokens_m = _safe_float(env_metrics.get("consume_tokens(M)"))
+        tokens_per_s = _safe_float(env_metrics.get("tokens_per_s"))
         if tokens_per_s is None and consume_tokens_m is not None:
             delta_m = max(0.0, consume_tokens_m - self._prev_consume_tokens_m)
             self._prev_consume_tokens_m = consume_tokens_m
@@ -1896,18 +1757,14 @@ class MetricsLogCallback(Callback):
 
         throughput_dict: Dict[str, Any] = {
             "tokens_per_s": tokens_per_s,
-            "tflops_per_gpu": _safe_float(_lookup_metric(env_metrics, "training/tflops_per_gpu", "tflops_per_gpu")),
+            "tflops_per_gpu": _safe_float(env_metrics.get("training/tflops_per_gpu")),
             "flops_achieved_t": _safe_float(
-                _lookup_metric(env_metrics, "training/flops_achieved(T)", "flops_achieved(T)")
+                env_metrics.get("training/flops_achieved(T)", env_metrics.get("flops_achieved(T)"))
             ),
-            "mfu_pct": _safe_float(_lookup_metric(env_metrics, "training/mfu(%)", "mfu(%)")),
+            "mfu_pct": _safe_float(env_metrics.get("training/mfu(%)")),
             "consume_tokens_m": consume_tokens_m,
-            "avg_effective_len": _safe_float(
-                _lookup_metric(env_metrics, "training/avg_effective_len", "avg_effective_len")
-            ),
-            "avg_sample_seq_len": _safe_float(
-                _lookup_metric(env_metrics, "training/avg_sample_seq_len", "avg_sample_seq_len")
-            ),
+            "avg_effective_len": _safe_float(env_metrics.get("training/avg_effective_len")),
+            "avg_sample_seq_len": _safe_float(env_metrics.get("training/avg_sample_seq_len")),
         }
         token_accounting = {
             k.removeprefix("token_accounting/"): _safe_float(v)
@@ -1916,96 +1773,44 @@ class MetricsLogCallback(Callback):
         }
         if token_accounting:
             throughput_dict["token_accounting"] = token_accounting
-        padding_mbs = _lookup_metric(env_metrics, "environ/padding_micro_batches", "padding_micro_batches")
-        if padding_mbs is not None:
-            throughput_dict["padding_micro_batches"] = int(padding_mbs)
-        omni_dummy = _lookup_metric(env_metrics, "omni/dummy_items", "dummy_items")
-        if omni_dummy is not None:
-            throughput_dict["omni_dummy_items"] = int(omni_dummy)
+        if env_metrics.get("environ/padding_micro_batches") is not None:
+            throughput_dict["padding_micro_batches"] = int(env_metrics["environ/padding_micro_batches"])
+        if env_metrics.get("omni/dummy_items") is not None:
+            throughput_dict["omni_dummy_items"] = int(env_metrics["omni/dummy_items"])
 
-        tokens_max_over_mean = _safe_float(_lookup_metric(env_metrics, "tokens/max_over_mean", "tokens_max_over_mean"))
-        seqlen_sq_max_over_mean = _safe_float(
-            _lookup_metric(env_metrics, "tokens/seqlen_sq_max_over_mean", "seqlen_sq_max_over_mean")
-        )
+        tokens_max_over_mean = _safe_float(env_metrics.get("tokens/max_over_mean"))
+        seqlen_sq_max_over_mean = _safe_float(env_metrics.get("tokens/seqlen_sq_max_over_mean"))
         if tokens_max_over_mean is not None:
             throughput_dict["tokens_max_over_mean"] = tokens_max_over_mean
         if seqlen_sq_max_over_mean is not None:
             throughput_dict["seqlen_sq_max_over_mean"] = seqlen_sq_max_over_mean
 
-        lifetime_max_alloc_gb = _safe_float(
-            _lookup_metric(env_metrics, "max_memory_allocated(GB)", "lifetime_max_allocated_gb")
-        )
-        lifetime_max_res_gb = _safe_float(
-            _lookup_metric(env_metrics, "max_memory_reserved(GB)", "lifetime_max_reserved_gb")
-        )
-        step_peak_alloc_gb = _safe_float(
-            _lookup_metric(
-                env_metrics,
-                "memory/step_peak_allocated(GB)",
-                "step_peak_allocated_gb",
-                "step_peak_memory_allocated(GB)",
-            )
-        )
-        rank_min_peak_alloc_gb = _safe_float(
-            _lookup_metric(
-                env_metrics,
-                "memory/rank_min_peak_allocated(GB)",
-                "rank_min_peak_allocated_gb",
-                "min_memory_allocated(GB)",
-            )
-        )
-        step_peak_res_gb = _safe_float(
-            _lookup_metric(
-                env_metrics,
-                "memory/step_peak_reserved(GB)",
-                "step_peak_reserved_gb",
-                "step_peak_memory_reserved(GB)",
-            )
-        )
-        active_alloc_gb = _safe_float(
-            _lookup_metric(
-                env_metrics,
-                "memory/active_allocated(GB)",
-                "active_allocated_gb",
-                "memory_allocated(GB)",
-            )
-        )
-        vram_total_gb = (
-            _safe_float(_lookup_metric(env_metrics, "memory/vram_total(GB)", "vram_total_gb")) or self._vram_total_gb
-        )
-        device_used_gb = _safe_float(_lookup_metric(env_metrics, "memory/device_used(GB)", "device_used_gb"))
-        peak_device_used_gb = _safe_float(
-            _lookup_metric(env_metrics, "memory/peak_device_used(GB)", "peak_device_used_gb")
-        )
+        lifetime_max_alloc_gb = _safe_float(env_metrics.get("max_memory_allocated(GB)"))
+        lifetime_max_res_gb = _safe_float(env_metrics.get("max_memory_reserved(GB)"))
+        step_peak_alloc_gb = _safe_float(env_metrics.get("memory/step_peak_allocated(GB)"))
+        rank_min_peak_alloc_gb = _safe_float(env_metrics.get("memory/rank_min_peak_allocated(GB)"))
+        step_peak_res_gb = _safe_float(env_metrics.get("memory/step_peak_reserved(GB)"))
+        active_alloc_gb = _safe_float(env_metrics.get("memory/active_allocated(GB)"))
+        vram_total_gb = _safe_float(env_metrics.get("memory/vram_total(GB)")) or self._vram_total_gb
+        device_used_gb = _safe_float(env_metrics.get("memory/device_used(GB)"))
+        peak_device_used_gb = _safe_float(env_metrics.get("memory/peak_device_used(GB)"))
         if peak_device_used_gb is None and device_used_gb is not None:
             peak_device_used_gb = device_used_gb
-        non_pytorch_gb = _safe_float(
-            _lookup_metric(
-                env_metrics,
-                "memory/non_pytorch(GB)",
-                "memory/outside_allocator(GB)",
-                "non_pytorch_gb",
-                "outside_allocator_gb",
-            )
-        )
+        non_pytorch_gb = _safe_float(env_metrics.get("memory/non_pytorch(GB)"))
 
         ref_res = step_peak_res_gb if step_peak_res_gb is not None else lifetime_max_res_gb
-        allocator_headroom_gb = _safe_float(
-            _lookup_metric(env_metrics, "memory/allocator_headroom(GB)", "allocator_headroom_gb")
-        )
+        allocator_headroom_gb = _safe_float(env_metrics.get("memory/allocator_headroom(GB)"))
         if allocator_headroom_gb is None and vram_total_gb is not None and ref_res is not None:
             allocator_headroom_gb = _safe_float(vram_total_gb - ref_res)
 
-        headroom_gb = _safe_float(
-            _lookup_metric(env_metrics, "memory/headroom(GB)", "memory/true_headroom(GB)", "headroom_gb")
-        )
+        headroom_gb = _safe_float(env_metrics.get("memory/headroom(GB)"))
         if headroom_gb is None and vram_total_gb is not None:
             if peak_device_used_gb is not None:
                 headroom_gb = _safe_float(vram_total_gb - peak_device_used_gb)
             elif ref_res is not None:
                 headroom_gb = _safe_float(vram_total_gb - ref_res)
 
-        frag_ratio = _safe_float(_lookup_metric(env_metrics, "memory/frag_ratio", "frag_ratio"))
+        frag_ratio = _safe_float(env_metrics.get("memory/frag_ratio"))
         if (
             frag_ratio is None
             and step_peak_alloc_gb is not None
@@ -2014,44 +1819,27 @@ class MetricsLogCallback(Callback):
         ):
             frag_ratio = _safe_float(max(0.0, 1.0 - step_peak_alloc_gb / step_peak_res_gb))
 
-        inactive_split_peak_gb = _safe_float(
-            _lookup_metric(env_metrics, "memory/inactive_split_peak(GB)", "inactive_split_peak_gb")
-        )
-        step_device_allocs = _safe_int(
-            _lookup_metric(env_metrics, "memory/step_device_allocs", "step_device_allocs"), default=0
-        )
-        step_device_frees = _safe_int(
-            _lookup_metric(env_metrics, "memory/step_device_frees", "step_device_frees"), default=0
-        )
-        step_ooms = _safe_int(_lookup_metric(env_metrics, "memory/step_ooms", "step_ooms"), default=0)
+        inactive_split_peak_gb = _safe_float(env_metrics.get("memory/inactive_split_peak(GB)"))
+        step_device_allocs = _safe_int(env_metrics.get("memory/step_device_allocs"), default=0)
+        step_device_frees = _safe_int(env_metrics.get("memory/step_device_frees"), default=0)
+        step_ooms = _safe_int(env_metrics.get("memory/step_ooms"), default=0)
 
-        raw_total_retries = _lookup_metric(
-            env_metrics, "max_num_alloc_retries", "num_alloc_retries", "total_alloc_retries"
-        )
+        raw_total_retries = env_metrics.get("max_num_alloc_retries")
         total_alloc_retries = int(raw_total_retries) if raw_total_retries is not None else self._prev_alloc_retries
-        raw_step_retries = _lookup_metric(env_metrics, "memory/step_alloc_retries", "step_alloc_retries")
+        raw_step_retries = env_metrics.get("memory/step_alloc_retries")
         if raw_step_retries is not None:
             step_alloc_retries = int(raw_step_retries)
         else:
             step_alloc_retries = max(0, total_alloc_retries - self._prev_alloc_retries)
         self._prev_alloc_retries = total_alloc_retries
 
-        proc_rss_gb = _safe_float(_lookup_metric(env_metrics, "memory/proc_rss(GB)", "proc_rss_gb"))
+        proc_rss_gb = _safe_float(env_metrics.get("memory/proc_rss(GB)"))
         if proc_rss_gb is None:
-            try:
-                proc_rss_gb = _safe_float(psutil.Process().memory_info().rss / (1024**3))
-            except Exception:
-                proc_rss_gb = None
+            proc_rss_gb = _safe_float(psutil.Process().memory_info().rss / (1024**3))
 
-        cpu_used_gb = _safe_float(
-            _lookup_metric(env_metrics, "cpu_used_memory(GB)", "memory/cpu_used(GB)", "cpu_used_gb")
-        )
-        cpu_avail_gb = _safe_float(
-            _lookup_metric(env_metrics, "cpu_available_memory(GB)", "memory/cpu_available(GB)", "cpu_avail_gb")
-        )
-        cpu_used_pct = _safe_float(
-            _lookup_metric(env_metrics, "cpu_memory_usage(%)", "memory/cpu_used_pct", "cpu_used_pct")
-        )
+        cpu_used_gb = _safe_float(env_metrics.get("cpu_used_memory(GB)"))
+        cpu_avail_gb = _safe_float(env_metrics.get("cpu_available_memory(GB)"))
+        cpu_used_pct = _safe_float(env_metrics.get("cpu_memory_usage(%)"))
 
         memory_dict: Dict[str, Any] = {
             "step_peak_allocated_gb": step_peak_alloc_gb,
@@ -2082,20 +1870,12 @@ class MetricsLogCallback(Callback):
         curr_frames_ok = _read_dynamo_frames_ok()
         dynamo_delta = max(0, curr_frames_ok - self._last_frames_ok)
         self._last_frames_ok = curr_frames_ok
-        explicit_compile_delta = _lookup_metric(
-            env_metrics, "frames_compiled_delta", "recompiles_delta", "compile/frames_compiled_delta"
-        )
+        explicit_compile_delta = env_metrics.get("frames_compiled_delta")
         frames_compiled_delta = int(explicit_compile_delta) if explicit_compile_delta is not None else dynamo_delta
-        triton_compiles_delta = _safe_int(
-            _lookup_metric(env_metrics, "compile/triton_compiles_delta", "triton_compiles_delta"), default=0
-        )
-        triton_cache_hits_delta = _safe_int(
-            _lookup_metric(env_metrics, "compile/triton_cache_hits_delta", "triton_cache_hits_delta"), default=0
-        )
-        triton_loads_delta = _safe_int(
-            _lookup_metric(env_metrics, "compile/triton_loads_delta", "triton_loads_delta"), default=0
-        )
-        triton_load_ms = _safe_float(_lookup_metric(env_metrics, "compile/triton_load_ms", "triton_load_ms")) or 0.0
+        triton_compiles_delta = _safe_int(env_metrics.get("compile/triton_compiles_delta"), default=0)
+        triton_cache_hits_delta = _safe_int(env_metrics.get("compile/triton_cache_hits_delta"), default=0)
+        triton_loads_delta = _safe_int(env_metrics.get("compile/triton_loads_delta"), default=0)
+        triton_load_ms = _safe_float(env_metrics.get("compile/triton_load_ms")) or 0.0
 
         record: Dict[str, Any] = {
             "step": step,
@@ -2123,28 +1903,23 @@ class MetricsLogCallback(Callback):
             },
         }
 
-        multimodal_aliases = (
-            ("vision_tokens_sum", ("multimodal/vision_tokens_sum", "vision_tokens_sum")),
-            (
-                "vision_tokens_max_over_mean",
-                ("multimodal/vision_tokens_max_over_mean", "vision_tokens_max_over_mean"),
-            ),
-            ("video_tokens_sum", ("multimodal/video_tokens_sum", "video_tokens_sum")),
-            ("video_tokens_max_over_mean", ("multimodal/video_tokens_max_over_mean", "video_tokens_max_over_mean")),
-            ("audio_tokens_sum", ("multimodal/audio_tokens_sum", "audio_tokens_sum")),
-            ("audio_tokens_max_over_mean", ("multimodal/audio_tokens_max_over_mean", "audio_tokens_max_over_mean")),
-            (
-                "flops_max_over_mean",
-                ("multimodal/flops_max_over_mean", "omni/flops_max_over_mean", "flops_max_over_mean"),
-            ),
-        )
         multimodal_dict: Dict[str, Optional[float]] = {}
-        for out_key, aliases in multimodal_aliases:
-            val = _lookup_metric(env_metrics, *aliases)
-            if val is not None:
-                fval = _safe_float(val)
-                if fval is not None:
-                    multimodal_dict[out_key] = fval
+        for out_key, env_key in (
+            ("vision_tokens_sum", "multimodal/vision_tokens_sum"),
+            ("vision_tokens_max_over_mean", "multimodal/vision_tokens_max_over_mean"),
+            ("video_tokens_sum", "multimodal/video_tokens_sum"),
+            ("video_tokens_max_over_mean", "multimodal/video_tokens_max_over_mean"),
+            ("audio_tokens_sum", "multimodal/audio_tokens_sum"),
+            ("audio_tokens_max_over_mean", "multimodal/audio_tokens_max_over_mean"),
+        ):
+            fval = _safe_float(env_metrics.get(env_key))
+            if fval is not None:
+                multimodal_dict[out_key] = fval
+        flops_skew = _safe_float(
+            env_metrics.get("multimodal/flops_max_over_mean", env_metrics.get("omni/flops_max_over_mean"))
+        )
+        if flops_skew is not None:
+            multimodal_dict["flops_max_over_mean"] = flops_skew
         if tokens_max_over_mean is not None:
             multimodal_dict["tokens_max_over_mean"] = tokens_max_over_mean
         if seqlen_sq_max_over_mean is not None:

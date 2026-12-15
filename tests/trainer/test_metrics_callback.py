@@ -176,8 +176,6 @@ def test_metrics_config_defaults_and_validation():
         MetricsConfig(steady_warmup_steps=-1)
     with pytest.raises(ValueError, match="diagnostic_interval"):
         MetricsConfig(diagnostic_interval=-2)
-    with pytest.raises(ValueError, match="diagnostic_interval"):
-        MetricsConfig(diagnostic_interval=True)
 
     # CommAuditConfig validates end_step > start_step >= 1 when enabled
     valid_audit = CommAuditConfig(enable=True, start_step=1, end_step=4)
@@ -293,9 +291,9 @@ def test_metrics_log_callback_end_to_end_lifecycle(tmp_path, monkeypatch):
             "token_accounting/effective_ratio": 0.95,
             "max_memory_allocated(GB)": 40.0 + idx,
             "max_memory_reserved(GB)": 44.0 + idx,
-            "vram_total_gb": 80.0,
-            "num_alloc_retries": monotonic_retries[idx],
-            "straggler_ratio": strag,
+            "memory/vram_total(GB)": 80.0,
+            "max_num_alloc_retries": monotonic_retries[idx],
+            "timing/straggler_ratio": strag,
             "moe/max_vio/max": 0.25,
         }
         cb.on_step_end(trainer.state, loss=loss_val, loss_dict={"ce_loss": loss_val - 0.1}, grad_norm=gnorm)
@@ -1043,27 +1041,22 @@ def test_grad_clipped_omni_override_and_offline_embedding_exclusion(tmp_path):
     assert summary_off["steady_state"]["grad_norm"] is None
 
 
-def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_optimizer(tmp_path):
-    """Verify placement deduplication (DTensor/HSDP/EP-LoRA), SwapAdamW._host_states, and nested MultiOptimizer."""
+def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_optimizer(tmp_path, monkeypatch):
+    """Verify placement deduplication (DTensor/HSDP/EP-LoRA/extra_parallel_only), SwapAdamW, and nested MultiOptimizer."""
+    from torch.distributed.tensor import Replicate, Shard
 
-    class _FakePlacement:
-        def __init__(self, replicate: bool) -> None:
-            self._rep = replicate
+    import veomni.models.model_runtime as model_runtime_module
 
-        def is_replicate(self) -> bool:
-            return self._rep
-
-        def is_shard(self) -> bool:
-            return not self._rep
-
-    class _FakeMesh:
+    # 1. Placement deduplication unit checks (HSDP [Replicate, Shard], EP replicated LoRA, and extra_parallel_only)
+    class _StubMesh:
         def __init__(self, ranks: list[int]) -> None:
             self._ranks = ranks
+            self.ndim = len(ranks)
 
         def get_local_rank(self, dim: int) -> int:
             return self._ranks[dim]
 
-    class _FakeDTensorParam:
+    class _StubDTensor:
         def __init__(self, local: torch.Tensor, placements, mesh) -> None:
             self._local = local
             self.placements = placements
@@ -1071,34 +1064,32 @@ def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_
             self.is_meta = False
             self.requires_grad = True
 
-        def to_local(self) -> torch.Tensor:
-            return self._local
-
-        def detach(self):
-            return self
-
-        def numel(self) -> int:
-            return self._local.numel()
-
-    # 1. Placement deduplication unit checks (HSDP [Replicate, Shard] + EP replicated LoRA)
-    ps_ep1 = SimpleNamespace(ep_enabled=True, ep_rank=1, dp_enabled=True, dp_rank=0)
-    hsdp_owner = _FakeDTensorParam(
-        torch.ones(4),
-        [_FakePlacement(True), _FakePlacement(False)],
-        _FakeMesh([0, 1]),
+    monkeypatch.setattr(model_runtime_module, "DTensor", _StubDTensor)
+    ps_ep1 = SimpleNamespace(
+        extra_parallel_sizes={"ep": 2}, extra_parallel_rank=lambda name: 1, dp_enabled=True, dp_rank=0
     )
-    hsdp_dup = _FakeDTensorParam(
-        torch.ones(4),
-        [_FakePlacement(True), _FakePlacement(False)],
-        _FakeMesh([1, 0]),
-    )
+    hsdp_owner = _StubDTensor(torch.ones(4), [Replicate(), Shard(0)], _StubMesh([0, 1]))
+    hsdp_dup = _StubDTensor(torch.ones(4), [Replicate(), Shard(0)], _StubMesh([1, 0]))
     assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, None, ps_ep1) is True
     assert metrics_cb_module._rank_owns_unique_shard(hsdp_dup, None, ps_ep1) is False
 
     lora_owner_model = SimpleNamespace(_ep_replicated_lora_param_ids={id(hsdp_owner)})
     assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, lora_owner_model, ps_ep1) is False
-    ps_ep0 = SimpleNamespace(ep_enabled=True, ep_rank=0, dp_enabled=True, dp_rank=0)
+    ps_ep0 = SimpleNamespace(
+        extra_parallel_sizes={"ep": 2}, extra_parallel_rank=lambda name: 0, dp_enabled=True, dp_rank=0
+    )
     assert metrics_cb_module._rank_owns_unique_shard(hsdp_owner, lora_owner_model, ps_ep0) is True
+
+    # Under extra_parallel_only=True, all ep_size shards (dp_rank=0..3) own unique shards; only replica axes deduplicate.
+    ep_only_param = nn.Parameter(torch.ones(4))
+    ep_only_param.spec_info = SimpleNamespace(placement=Shard(0), para_fsdp_mesh=_StubMesh([0, 2]))
+    ps_ep_only = SimpleNamespace(
+        extra_parallel_sizes={"ep": 4}, dp_enabled=True, dp_rank=2, dp_replicate_enabled=False
+    )
+    assert metrics_cb_module._rank_owns_unique_shard(ep_only_param, None, ps_ep_only) is True
+    ep_only_param.spec_info = SimpleNamespace(placement=Shard(0), para_fsdp_mesh=_StubMesh([1, 2]))
+    assert metrics_cb_module._rank_owns_unique_shard(ep_only_param, None, ps_ep_only) is False
+    monkeypatch.setattr(model_runtime_module, "DTensor", metrics_cb_module._DTensor)
 
     # 2. Full MetricsLogCallback diagnostic_interval=2 with SwapAdamW._host_states + nested MultiOptimizer
     class _MultiModalToy(nn.Module):
@@ -1162,9 +1153,9 @@ def test_diagnostic_interval_adam_underflow_dtensor_swap_adamw_and_nested_multi_
         model=mm_model,
         model_config=SimpleNamespace(model_type="qwen3_vl"),
         optimizer=outer_multi,
-        parallel_state=SimpleNamespace(ep_enabled=False, ep_rank=0, dp_enabled=False, dp_rank=0),
+        parallel_state=SimpleNamespace(extra_parallel_sizes={"emb": 2}, dp_enabled=False, dp_rank=0),
         _capture_modality_grads_next=False,
-        _pending_modality_grad_sq=None,
+        last_modality_grad_sq=None,
     )
 
     cb = MetricsLogCallback(trainer)

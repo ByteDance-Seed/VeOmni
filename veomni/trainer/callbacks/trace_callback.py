@@ -63,7 +63,11 @@ class MoERouterMonitorCallback(Callback):
 
         # Omni runtimes override these defaults with their own tower's mesh.
         self.monitor.dp_group = self.parallel_state.fsdp_group
-        self.monitor.ep_size = self.parallel_state.ep_size if self.parallel_state.ep_enabled else 1
+        extra_sizes = getattr(self.parallel_state, "extra_parallel_sizes", None)
+        if isinstance(extra_sizes, dict):
+            self.monitor.ep_size = int(extra_sizes.get("ep", 1))
+        else:
+            self.monitor.ep_size = int(getattr(self.parallel_state, "ep_size", 1) or 1)
 
         attached = attach_moe_router_monitor(self.trainer.model, self.monitor)
         if attached == 0:

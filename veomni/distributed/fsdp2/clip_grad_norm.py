@@ -1,6 +1,7 @@
 import itertools
 import logging
 import math
+from collections.abc import Callable
 from typing import List
 
 import torch
@@ -16,10 +17,17 @@ logger = get_logger(__name__)
 
 
 def clip_grad_norm(
-    model, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach: bool | None = None
+    model,
+    max_norm: float,
+    norm_type: float = 2.0,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
+    pre_clip_hook: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     if getattr(get_parallel_state(), "extra_parallel_only", False):
         _average_extra_parallel_only_replicated_grads(model)
+    if pre_clip_hook is not None:
+        pre_clip_hook()
     if hasattr(model, "_extra_parallel_param_groups"):
         return extra_parallel_fsdp2_clip_grad_norm(
             model,
