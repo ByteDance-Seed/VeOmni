@@ -33,12 +33,12 @@ from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
+from ..utils.startup_timer import track_active_model_build
 from .base import (
     BaseTrainer,
     VeOmniIter,
     _accumulate_step_scalar,
-    _materialize_step_dict,
-    _materialize_step_scalar,
+    _materialize_step_metrics,
 )
 from .callbacks import TrainerState, write_crash_snapshot
 
@@ -181,12 +181,13 @@ class DPOReferenceModelRuntime(VeOmniModelRuntime):
         self.train_args = train
         self.model_assets = []
         self._torch_dtype = torch_dtype
-        self.setup()
-        with use_parallel_state(self.model_name):
-            self._build_model()
-            self.model.requires_grad_(False)
-            self._build_parallelized_model()
-            self.model.eval()
+        with track_active_model_build():
+            self.setup()
+            with use_parallel_state(self.model_name):
+                self._build_model()
+                self.model.requires_grad_(False)
+                self._build_parallelized_model()
+                self.model.eval()
 
     @property
     def skip_hf_weight_load(self) -> bool:
@@ -412,43 +413,49 @@ class TextDPOTrainer:
             if channel_loss_callback is not None:
                 channel_loss_callback.strip_model_inputs(micro_batch)
 
-            with torch.no_grad(), use_parallel_state(self.reference_model.parallel_state):
-                ref_chosen_logps, ref_rejected_logps = self.concatenated_forward(self.reference_model, micro_batch)
+            with torch.profiler.record_function("veomni/forward_mb"):
+                with torch.no_grad(), use_parallel_state(self.reference_model.parallel_state):
+                    ref_chosen_logps, ref_rejected_logps = self.concatenated_forward(self.reference_model, micro_batch)
 
-            channel_forward_context = (
-                channel_loss_callback.model_forward_context() if channel_loss_callback is not None else nullcontext()
-            )
+                channel_forward_context = (
+                    channel_loss_callback.model_forward_context()
+                    if channel_loss_callback is not None
+                    else nullcontext()
+                )
+                with (
+                    use_parallel_state(self.policy_model.parallel_state),
+                    self.base.model_fwd_context,
+                    set_batch_invariant_mode(args.train.enable_batch_invariant_mode),
+                    channel_forward_context,
+                ):
+                    policy_chosen_logps, policy_rejected_logps = self.concatenated_forward(
+                        self.policy_model, micro_batch
+                    )
+
+                losses, chosen_rewards, rejected_rewards = self.dpo_loss(
+                    policy_chosen_logps,
+                    policy_rejected_logps,
+                    ref_chosen_logps,
+                    ref_rejected_logps,
+                    beta=dpo_config.beta,
+                    label_smoothing=dpo_config.label_smoothing,
+                    loss_type=dpo_config.loss_type,
+                    reference_free=dpo_config.reference_free,
+                )
+
+                loss = losses.mean()
+
+                reward_accuracies = (chosen_rewards > rejected_rewards).float().mean()
+                loss_dict: Dict[str, torch.Tensor] = {
+                    "dpo_loss": loss.detach(),
+                    "chosen_rewards": chosen_rewards.mean().detach(),
+                    "rejected_rewards": rejected_rewards.mean().detach(),
+                    "reward_accuracy": reward_accuracies.detach(),
+                    "reward_margin": (chosen_rewards - rejected_rewards).mean().detach(),
+                }
+
             with (
-                use_parallel_state(self.policy_model.parallel_state),
-                self.base.model_fwd_context,
-                set_batch_invariant_mode(args.train.enable_batch_invariant_mode),
-                channel_forward_context,
-            ):
-                policy_chosen_logps, policy_rejected_logps = self.concatenated_forward(self.policy_model, micro_batch)
-
-            losses, chosen_rewards, rejected_rewards = self.dpo_loss(
-                policy_chosen_logps,
-                policy_rejected_logps,
-                ref_chosen_logps,
-                ref_rejected_logps,
-                beta=dpo_config.beta,
-                label_smoothing=dpo_config.label_smoothing,
-                loss_type=dpo_config.loss_type,
-                reference_free=dpo_config.reference_free,
-            )
-
-            loss = losses.mean()
-
-            reward_accuracies = (chosen_rewards > rejected_rewards).float().mean()
-            loss_dict: Dict[str, torch.Tensor] = {
-                "dpo_loss": loss.detach(),
-                "chosen_rewards": chosen_rewards.mean().detach(),
-                "rejected_rewards": rejected_rewards.mean().detach(),
-                "reward_accuracy": reward_accuracies.detach(),
-                "reward_margin": (chosen_rewards - rejected_rewards).mean().detach(),
-            }
-
-            with (
+                torch.profiler.record_function("veomni/backward_mb"),
                 use_parallel_state(self.policy_model.parallel_state),
                 self.base.model_bwd_context,
                 set_batch_invariant_mode(args.train.enable_batch_invariant_mode),
@@ -462,7 +469,8 @@ class TextDPOTrainer:
         self.state.global_step += 1
         self.state.phase = "dataloader"
         data_start = time.perf_counter()
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        with torch.profiler.record_function("veomni/data_wait"):
+            micro_batches: List[Dict[str, Any]] = next(data_iterator)
         data_wait_s = time.perf_counter() - data_start
         step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
         self.state.step_timing = step_timing
@@ -478,31 +486,34 @@ class TextDPOTrainer:
         total_loss_dict_acc: Dict[str, Any] = {}
 
         num_micro_steps = len(micro_batches)
-        for micro_step, micro_batch in enumerate(micro_batches):
-            self._active_micro_batch = micro_batch
-            self.base._active_micro_batch = micro_batch
-            mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
-            self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
-            self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
-            loss, loss_dict = self.forward_backward_step(micro_batch)
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                self._active_micro_batch = micro_batch
+                self.base._active_micro_batch = micro_batch
+                mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
+                self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
+                self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
+                loss, loss_dict = self.forward_backward_step(micro_batch)
 
-            total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
-            for k, v in loss_dict.items():
-                total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
+                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
+                for k, v in loss_dict.items():
+                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
         self._active_micro_batch = None
         self.base._active_micro_batch = None
-        total_loss = _materialize_step_scalar(total_loss_acc)
-        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
         self.state.phase = "optimizer"
         optim_start = time.perf_counter()
-        grad_norm = self.policy_model.clip_grad_norm()
+        with torch.profiler.record_function("veomni/clip_grad_norm"):
+            grad_norm = self.policy_model.clip_grad_norm()
 
-        self.policy_model.optimizer.step()
-        self.policy_model.lr_scheduler.step()
-        self.policy_model.optimizer.zero_grad()
+        with torch.profiler.record_function("veomni/optimizer_step"):
+            self.policy_model.optimizer.step()
+            self.policy_model.lr_scheduler.step()
+            self.policy_model.optimizer.zero_grad()
+
+        total_loss, total_loss_dict, _ = _materialize_step_metrics(total_loss_acc, total_loss_dict_acc)
         optim_s = time.perf_counter() - optim_start
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s

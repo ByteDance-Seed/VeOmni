@@ -328,3 +328,142 @@ def test_real_h20_trace_invariants(tmp_path: Path):
         + summary["gpu_idle_exposed_ms"]
     )
     assert partition_sum == pytest.approx(summary["trace_span_ms"], abs=1e-4)
+    assert summary["stage_breakdown"] == {}
+
+
+def test_summarize_chrome_trace_stage_breakdown_overlap(tmp_path: Path):
+    """``stage_breakdown`` computes host wall_ms/calls and overlapping device compute/exposed-comm."""
+    # Timeline (us):
+    # - data_wait:        [0, 100]        -> wall=0.1 ms, compute=0.0, comm_exposed=0.0
+    # - forward_backward: [100, 1100]     -> wall=1.0 ms (contains 2 forward_mb + 2 backward_mb)
+    #   - forward_mb #1:  [100, 350]      -> compute [100, 300] (0.2), comm [250, 350] (0.05 overlapped, 0.05 exposed)
+    #   - backward_mb #1: [350, 600]      -> compute [350, 550] (0.2), comm [500, 600] (0.05 overlapped, 0.05 exposed)
+    #   - forward_mb #2:  [600, 850]      -> compute [600, 850] (0.25), comm none
+    #   - backward_mb #2: [850, 1100]     -> compute [850, 1000] (0.15), comm [950, 1100] (0.05 overlapped, 0.10 exposed)
+    # - clip_grad_norm:   [1100, 1250]    -> compute [1100, 1150] (0.05), comm [1150, 1250] (0.10 exposed)
+    # - optimizer_step:   [1250, 1500]    -> compute [1250, 1450] (0.20), comm none
+    trace_payload = {
+        "traceEvents": [
+            {"ph": "X", "cat": "user_annotation", "pid": 1, "tid": 1, "name": "ProfilerStep#1", "ts": 0, "dur": 1500},
+            {"ph": "X", "cat": "user_annotation", "pid": 1, "tid": 1, "name": "veomni/data_wait", "ts": 0, "dur": 100},
+            {
+                "ph": "X",
+                "cat": "user_annotation",
+                "pid": 1,
+                "tid": 1,
+                "name": "veomni/forward_backward",
+                "ts": 100,
+                "dur": 1000,
+            },
+            # Mix user_annotation and cpu_op to verify both categories are matched.
+            {"ph": "X", "cat": "cpu_op", "pid": 1, "tid": 1, "name": "veomni/forward_mb", "ts": 100, "dur": 250},
+            {
+                "ph": "X",
+                "cat": "user_annotation",
+                "pid": 1,
+                "tid": 1,
+                "name": "veomni/backward_mb",
+                "ts": 350,
+                "dur": 250,
+            },
+            {"ph": "X", "cat": "cpu_op", "pid": 1, "tid": 1, "name": "veomni/forward_mb", "ts": 600, "dur": 250},
+            {
+                "ph": "X",
+                "cat": "user_annotation",
+                "pid": 1,
+                "tid": 1,
+                "name": "veomni/backward_mb",
+                "ts": 850,
+                "dur": 250,
+            },
+            # GPU mirror annotation must NOT double-count calls or wall_ms.
+            {
+                "ph": "X",
+                "cat": "gpu_user_annotation",
+                "pid": 0,
+                "tid": 7,
+                "name": "veomni/forward_backward",
+                "ts": 100,
+                "dur": 1000,
+            },
+            {
+                "ph": "X",
+                "cat": "user_annotation",
+                "pid": 1,
+                "tid": 1,
+                "name": "veomni/clip_grad_norm",
+                "ts": 1100,
+                "dur": 150,
+            },
+            {
+                "ph": "X",
+                "cat": "user_annotation",
+                "pid": 1,
+                "tid": 1,
+                "name": "veomni/optimizer_step",
+                "ts": 1250,
+                "dur": 250,
+            },
+            # Unrelated veomni/* annotation should be ignored.
+            {"ph": "X", "cat": "user_annotation", "pid": 1, "tid": 1, "name": "veomni/other", "ts": 0, "dur": 50},
+            # Device compute kernels
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "nvjet_gemm", "ts": 100, "dur": 200},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "nvjet_gemm", "ts": 350, "dur": 200},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "nvjet_gemm", "ts": 600, "dur": 250},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "nvjet_gemm", "ts": 850, "dur": 150},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "foreach_norm", "ts": 1100, "dur": 50},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 7, "name": "adamw_fused", "ts": 1250, "dur": 200},
+            # Device comm kernels
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 16, "name": "allgather_kernel", "ts": 250, "dur": 100},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 16, "name": "reducescatter_kernel", "ts": 500, "dur": 100},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 16, "name": "reducescatter_kernel", "ts": 950, "dur": 150},
+            {"ph": "X", "cat": "kernel", "pid": 0, "tid": 16, "name": "allreduce_kernel", "ts": 1150, "dur": 100},
+        ]
+    }
+    trace_file = _write_gzip_trace(tmp_path / "stages.pt.trace.json.gz", trace_payload)
+    summary = summarize_chrome_trace(trace_file)
+
+    stages = summary["stage_breakdown"]
+    assert list(stages.keys()) == [
+        "data_wait",
+        "forward_backward",
+        "forward_mb",
+        "backward_mb",
+        "clip_grad_norm",
+        "optimizer_step",
+    ]
+
+    assert stages["data_wait"]["calls"] == 1
+    assert stages["data_wait"]["wall_ms"] == pytest.approx(0.1)
+    assert stages["data_wait"]["compute_union_ms"] == pytest.approx(0.0)
+    assert stages["data_wait"]["comm_exposed_ms"] == pytest.approx(0.0)
+
+    assert stages["forward_backward"]["calls"] == 1
+    assert stages["forward_backward"]["wall_ms"] == pytest.approx(1.0)
+    assert stages["forward_backward"]["compute_union_ms"] == pytest.approx(0.8)
+    assert stages["forward_backward"]["comm_exposed_ms"] == pytest.approx(0.2)
+
+    assert stages["forward_mb"]["calls"] == 2
+    assert stages["forward_mb"]["wall_ms"] == pytest.approx(0.5)
+    assert stages["forward_mb"]["compute_union_ms"] == pytest.approx(0.45)
+    assert stages["forward_mb"]["comm_exposed_ms"] == pytest.approx(0.05)
+
+    assert stages["backward_mb"]["calls"] == 2
+    assert stages["backward_mb"]["wall_ms"] == pytest.approx(0.5)
+    assert stages["backward_mb"]["compute_union_ms"] == pytest.approx(0.35)
+    assert stages["backward_mb"]["comm_exposed_ms"] == pytest.approx(0.15)
+
+    assert stages["clip_grad_norm"]["calls"] == 1
+    assert stages["clip_grad_norm"]["wall_ms"] == pytest.approx(0.15)
+    assert stages["clip_grad_norm"]["compute_union_ms"] == pytest.approx(0.05)
+    assert stages["clip_grad_norm"]["comm_exposed_ms"] == pytest.approx(0.1)
+
+    assert stages["optimizer_step"]["calls"] == 1
+    assert stages["optimizer_step"]["wall_ms"] == pytest.approx(0.25)
+    assert stages["optimizer_step"]["compute_union_ms"] == pytest.approx(0.2)
+    assert stages["optimizer_step"]["comm_exposed_ms"] == pytest.approx(0.0)
+
+    # Top-level summary fields remain exact and unchanged.
+    assert summary["trace_span_ms"] == pytest.approx(1.5)
+    assert summary["compute_union_ms"] == pytest.approx(1.05)
+    assert summary["comm_exposed_ms"] == pytest.approx(0.3)

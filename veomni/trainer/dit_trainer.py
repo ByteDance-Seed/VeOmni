@@ -41,12 +41,12 @@ from ..utils.device import (
     get_device_type,
     synchronize,
 )
+from ..utils.startup_timer import track_active_dataloader_init
 from .base import (
     BaseTrainer,
     VeOmniIter,
     _accumulate_step_scalar,
-    _materialize_step_dict,
-    _materialize_step_scalar,
+    _materialize_step_metrics,
 )
 from .callbacks import TrainerState, write_crash_snapshot
 
@@ -445,36 +445,37 @@ class DiTTrainer:
 
     def _build_dataloader(self):
         """Build dataloader with dyn_bsz=False for DiT (fixed batch)."""
-        args = self.base.args
-        if not get_parallel_state().sp_enabled or get_parallel_state().sp_rank == 0:
-            self.base.train_dataloader = build_dataloader(
-                dataloader_type=args.data.dataloader.type,
-                dataset=self.base.train_dataset,
-                micro_batch_size=args.train.micro_batch_size,
-                global_batch_size=args.train.global_batch_size,
-                dataloader_batch_size=args.train.dataloader_batch_size,
-                max_seq_len=args.data.max_seq_len,
-                train_steps=args.train_steps,
-                bsz_warmup_ratio=args.train.bsz_warmup_ratio,
-                bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
-                dyn_bsz=args.train.dyn_bsz,
-                dyn_bsz_runtime=args.train.dyn_bsz_runtime,
-                dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
-                dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
-                dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
-                num_workers=args.data.dataloader.num_workers,
-                drop_last=args.data.dataloader.drop_last,
-                pin_memory=args.data.dataloader.pin_memory,
-                prefetch_factor=args.data.dataloader.prefetch_factor,
-                persistent_workers=args.data.dataloader.persistent_workers,
-                in_order=args.data.dataloader.in_order,
-                seed=args.train.seed,
-                shuffle=args.data.dataloader.shuffle,
-                collate_fn=DiTDataCollator(),
-                save_steps=args.train.checkpoint.save_steps,
-            )
-        else:
-            self.base.train_dataloader = None
+        with track_active_dataloader_init():
+            args = self.base.args
+            if not get_parallel_state().sp_enabled or get_parallel_state().sp_rank == 0:
+                self.base.train_dataloader = build_dataloader(
+                    dataloader_type=args.data.dataloader.type,
+                    dataset=self.base.train_dataset,
+                    micro_batch_size=args.train.micro_batch_size,
+                    global_batch_size=args.train.global_batch_size,
+                    dataloader_batch_size=args.train.dataloader_batch_size,
+                    max_seq_len=args.data.max_seq_len,
+                    train_steps=args.train_steps,
+                    bsz_warmup_ratio=args.train.bsz_warmup_ratio,
+                    bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
+                    dyn_bsz=args.train.dyn_bsz,
+                    dyn_bsz_runtime=args.train.dyn_bsz_runtime,
+                    dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
+                    dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
+                    dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
+                    num_workers=args.data.dataloader.num_workers,
+                    drop_last=args.data.dataloader.drop_last,
+                    pin_memory=args.data.dataloader.pin_memory,
+                    prefetch_factor=args.data.dataloader.prefetch_factor,
+                    persistent_workers=args.data.dataloader.persistent_workers,
+                    in_order=args.data.dataloader.in_order,
+                    seed=args.train.seed,
+                    shuffle=args.data.dataloader.shuffle,
+                    collate_fn=DiTDataCollator(),
+                    save_steps=args.train.checkpoint.save_steps,
+                )
+            else:
+                self.base.train_dataloader = None
 
     def on_train_begin(self):
         self.base.on_train_begin()
@@ -552,15 +553,20 @@ class DiTTrainer:
         with torch.no_grad():
             micro_batch = self.condition_model.process_condition(**micro_batch)
 
-        with use_parallel_state(self.base.model.parallel_state), self.base.model_fwd_context:
-            outputs = self.base.model(**micro_batch)
+        with torch.profiler.record_function("veomni/forward_mb"):
+            with use_parallel_state(self.base.model.parallel_state), self.base.model_fwd_context:
+                outputs = self.base.model(**micro_batch)
 
-        loss: torch.Tensor
-        loss_dict: Dict[str, torch.Tensor]
-        # DiT postforward does not read ambient ParallelState.
-        loss, loss_dict = self.postforward(outputs, micro_batch)
+            loss: torch.Tensor
+            loss_dict: Dict[str, torch.Tensor]
+            # DiT postforward does not read ambient ParallelState.
+            loss, loss_dict = self.postforward(outputs, micro_batch)
 
-        with use_parallel_state(self.base.model.parallel_state), self.base.model_bwd_context:
+        with (
+            torch.profiler.record_function("veomni/backward_mb"),
+            use_parallel_state(self.base.model.parallel_state),
+            self.base.model_bwd_context,
+        ):
             loss.backward()
 
         del micro_batch
@@ -572,7 +578,10 @@ class DiTTrainer:
         data_start = time.perf_counter()
 
         # SP broadcast of micro_batches
-        with use_parallel_state(self.base.model.parallel_state):
+        with (
+            torch.profiler.record_function("veomni/data_wait"),
+            use_parallel_state(self.base.model.parallel_state),
+        ):
             if get_parallel_state().sp_enabled:
                 if get_parallel_state().sp_rank == 0:
                     micro_batches = next(data_iterator)
@@ -610,6 +619,7 @@ class DiTTrainer:
         micro_batch_num_samples = [self._num_samples(micro_batch) for micro_batch in micro_batches]
         total_num_samples = sum(micro_batch_num_samples)
 
+<<<<<<< HEAD
         for micro_step, micro_batch in enumerate(micro_batches):
             self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
             self._active_micro_batch = micro_batch
@@ -617,30 +627,41 @@ class DiTTrainer:
             if self.training_task != "offline_embedding":
                 self.base.model_reshard(micro_step, num_micro_batches)
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
+=======
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                self._active_micro_batch = micro_batch
+                self.base._active_micro_batch = micro_batch
+                if self.training_task != "offline_embedding":
+                    self.base.model_reshard(micro_step, num_micro_batches)
+                    self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
+>>>>>>> c1cab7dbe ([trainer, utils, distributed, models] perf: defer scalar syncs, add StartupTimer and stage profiling)
 
-            loss: torch.Tensor
-            loss_dict: Dict[str, torch.Tensor]
+                loss: torch.Tensor
+                loss_dict: Dict[str, torch.Tensor]
 
-            loss, loss_dict = self.forward_backward_step(micro_batch)
+                loss, loss_dict = self.forward_backward_step(micro_batch)
 
-            if self.training_task != "offline_embedding":
-                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
-                for k, v in loss_dict.items():
-                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
+                if self.training_task != "offline_embedding":
+                    total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
+                    for k, v in loss_dict.items():
+                        total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
         self._active_micro_batch = None
         self.base._active_micro_batch = None
-        total_loss = _materialize_step_scalar(total_loss_acc)
-        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
         self.base.state.phase = "optimizer"
         optim_start = time.perf_counter()
         if self.training_task != "offline_embedding":
-            grad_norm = self.base.model.clip_grad_norm()
-            self.base.model.optimizer.step()
-            self.base.model.lr_scheduler.step()
-            self.base.model.optimizer.zero_grad()
+            with torch.profiler.record_function("veomni/clip_grad_norm"):
+                grad_norm = self.base.model.clip_grad_norm()
+            with torch.profiler.record_function("veomni/optimizer_step"):
+                self.base.model.optimizer.step()
+                self.base.model.lr_scheduler.step()
+                self.base.model.optimizer.zero_grad()
+
+        total_loss, total_loss_dict, _ = _materialize_step_metrics(total_loss_acc, total_loss_dict_acc)
         optim_s = time.perf_counter() - optim_start
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s

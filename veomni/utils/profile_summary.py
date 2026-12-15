@@ -70,6 +70,17 @@ _NORM_ROPE_LOSS_TRITON_RE = re.compile(
     r"rope|rotary|cross_entropy|swiglu|geglu|fused_linear",
     re.IGNORECASE,
 )
+_VEOMNI_STAGE_RE = re.compile(
+    r"^veomni/(data_wait|forward_mb|backward_mb|forward_backward|clip_grad_norm|optimizer_step)$"
+)
+_VEOMNI_STAGE_ORDER = (
+    "data_wait",
+    "forward_backward",
+    "forward_mb",
+    "backward_mb",
+    "clip_grad_norm",
+    "optimizer_step",
+)
 
 _NON_DEVICE_CATS = frozenset(
     {
@@ -115,28 +126,57 @@ class _KernelAgg:
             self.max_us = dur_us
 
 
-def merge_intervals_us(intervals: Sequence[tuple[float, float]]) -> float:
-    """Return exact interval-union duration in microseconds in ``O(N log N)`` time.
-
-    Non-positive intervals (``end <= start``) are ignored. Adjacent intervals
-    (``next_start == cur_end``) and overlapping intervals are merged into one span.
-    """
+def _merge_spans_us(intervals: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Return sorted disjoint merged ``(start, end)`` spans in microseconds."""
     valid = [(float(s), float(e)) for s, e in intervals if e > s]
     if not valid:
-        return 0.0
+        return []
 
     valid.sort(key=lambda iv: iv[0])
-    total = 0.0
+    merged: list[tuple[float, float]] = []
     cur_s, cur_e = valid[0]
     for s, e in valid[1:]:
         if s <= cur_e:
             if e > cur_e:
                 cur_e = e
         else:
-            total += cur_e - cur_s
+            merged.append((cur_s, cur_e))
             cur_s, cur_e = s, e
-    total += cur_e - cur_s
+    merged.append((cur_s, cur_e))
+    return merged
+
+
+def _intersect_merged_spans_us(
+    spans_a: Sequence[tuple[float, float]],
+    spans_b: Sequence[tuple[float, float]],
+) -> float:
+    """Return total overlap duration (in us) between two sorted disjoint span lists."""
+    i = 0
+    j = 0
+    n = len(spans_a)
+    m = len(spans_b)
+    total = 0.0
+    while i < n and j < m:
+        s_a, e_a = spans_a[i]
+        s_b, e_b = spans_b[j]
+        lo = s_a if s_a > s_b else s_b
+        hi = e_a if e_a < e_b else e_b
+        if hi > lo:
+            total += hi - lo
+        if e_a <= e_b:
+            i += 1
+        else:
+            j += 1
     return total
+
+
+def merge_intervals_us(intervals: Sequence[tuple[float, float]]) -> float:
+    """Return exact interval-union duration in microseconds in ``O(N log N)`` time.
+
+    Non-positive intervals (``end <= start``) are ignored. Adjacent intervals
+    (``next_start == cur_end``) and overlapping intervals are merged into one span.
+    """
+    return sum(e - s for s, e in _merge_spans_us(intervals))
 
 
 def _resolve_trace_file(trace_path: str | os.PathLike[str]) -> Path:
@@ -232,6 +272,7 @@ def summarize_chrome_trace(
                 ascend_hw_pids.add(ev.get("pid"))
 
     cpu_step_intervals: list[tuple[float, float]] = []
+    stage_intervals: dict[str, list[tuple[float, float]]] = {}
     compute_intervals: list[tuple[float, float]] = []
     comm_intervals: list[tuple[float, float]] = []
     memcpy_intervals: list[tuple[float, float]] = []
@@ -286,6 +327,10 @@ def summarize_chrome_trace(
                 is_device_event = True
 
         if not is_device_event:
+            if cat_l in ("user_annotation", "cpu_op"):
+                stage_match = _VEOMNI_STAGE_RE.match(name)
+                if stage_match is not None:
+                    stage_intervals.setdefault(stage_match.group(1), []).append(iv)
             if _HOST_SYNC_RE.search(name):
                 host_sync_calls += 1
                 host_sync_total_us += dur_f
@@ -330,11 +375,35 @@ def summarize_chrome_trace(
     else:
         trace_span_us = 0.0
 
-    compute_union_us = merge_intervals_us(compute_intervals)
-    comm_union_us = merge_intervals_us(comm_intervals)
+    compute_spans = _merge_spans_us(compute_intervals)
+    comm_spans = _merge_spans_us(comm_intervals)
+    compute_comm_spans = _merge_spans_us(compute_intervals + comm_intervals)
+    compute_union_us = sum(e - s for s, e in compute_spans)
+    comm_union_us = sum(e - s for s, e in comm_spans)
     memcpy_memset_union_us = merge_intervals_us(memcpy_intervals)
-    compute_comm_union_us = merge_intervals_us(compute_intervals + comm_intervals)
+    compute_comm_union_us = sum(e - s for s, e in compute_comm_spans)
     gpu_busy_us = merge_intervals_us(all_device_intervals)
+
+    stage_breakdown: dict[str, dict[str, Any]] = {}
+    if stage_intervals:
+        for stage_name in _VEOMNI_STAGE_ORDER:
+            raw_ivs = stage_intervals.get(stage_name)
+            if not raw_ivs:
+                continue
+            merged_stage = _merge_spans_us(raw_ivs)
+            wall_us = sum(e - s for s, e in merged_stage)
+            stage_compute_us = _intersect_merged_spans_us(compute_spans, merged_stage)
+            stage_comm_us = _intersect_merged_spans_us(comm_spans, merged_stage)
+            stage_compute_comm_us = _intersect_merged_spans_us(compute_comm_spans, merged_stage)
+            stage_comm_exposed_us = max(0.0, stage_compute_comm_us - stage_compute_us)
+            stage_breakdown[stage_name] = {
+                "calls": len(raw_ivs),
+                "wall_ms": round(wall_us / 1000.0, 6),
+                "pct_of_trace_span": _pct(wall_us, trace_span_us),
+                "compute_union_ms": round(stage_compute_us / 1000.0, 6),
+                "comm_union_ms": round(stage_comm_us / 1000.0, 6),
+                "comm_exposed_ms": round(stage_comm_exposed_us / 1000.0, 6),
+            }
 
     gpu_idle_exposed_us = max(0.0, trace_span_us - gpu_busy_us)
     comm_overlapped_us = max(0.0, compute_union_us + comm_union_us - compute_comm_union_us)
@@ -425,6 +494,7 @@ def summarize_chrome_trace(
         "kernel_launch_total_ms": round(kernel_launch_total_us / 1000.0, 6),
         "compute_breakdown": compute_breakdown,
         "comm_breakdown": comm_breakdown,
+        "stage_breakdown": stage_breakdown,
         "top_kernels": top_kernels,
         "top_comm_kernels": top_comm_kernels,
     }

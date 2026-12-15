@@ -31,8 +31,7 @@ from .base import (
     BaseTrainer,
     VeOmniIter,
     _accumulate_step_scalar,
-    _materialize_step_dict,
-    _materialize_step_scalar,
+    _materialize_step_metrics,
     mean_aux_metrics,
 )
 from .callbacks import TrainerState, write_crash_snapshot
@@ -113,7 +112,8 @@ class TextTrainer:
         self.base.state.global_step += 1
         self.base.state.phase = "dataloader"
         data_start = time.perf_counter()
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        with torch.profiler.record_function("veomni/data_wait"):
+            micro_batches: List[Dict[str, Any]] = next(data_iterator)
         data_wait_s = time.perf_counter() - data_start
         step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
         self.base.state.step_timing = step_timing
@@ -135,40 +135,44 @@ class TextTrainer:
         self.base.global_micro_batches_token_len = reduce_global_loss_token(self.base.micro_batches_token_len)
         num_micro_steps = len(micro_batches)
         # forward and backward pass with gradient_accumulationsteps
-        for micro_step, micro_batch in enumerate(micro_batches):
-            self._active_micro_batch = micro_batch
-            self.base._active_micro_batch = micro_batch
-            mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
-            self.base.model_reshard(micro_step, num_micro_steps)
-            self.base._configure_hsdp_allreduce(micro_step, num_micro_steps)
-            loss: torch.Tensor
-            loss_dict: Dict[str, torch.Tensor]
-            aux_metrics: Dict[str, torch.Tensor]
-            # token num for fixed_ce_loss in postforward
-            self.base.micro_batch_token_len = count_loss_token(micro_batch)
-            loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                self._active_micro_batch = micro_batch
+                self.base._active_micro_batch = micro_batch
+                mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
+                self.base.model_reshard(micro_step, num_micro_steps)
+                self.base._configure_hsdp_allreduce(micro_step, num_micro_steps)
+                loss: torch.Tensor
+                loss_dict: Dict[str, torch.Tensor]
+                aux_metrics: Dict[str, torch.Tensor]
+                # token num for fixed_ce_loss in postforward
+                self.base.micro_batch_token_len = count_loss_token(micro_batch)
+                loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
 
-            total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
-            for k, v in loss_dict.items():
-                total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
-            for k, v in aux_metrics.items():
-                total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
+                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
+                for k, v in loss_dict.items():
+                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
+                for k, v in aux_metrics.items():
+                    total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
         self._active_micro_batch = None
         self.base._active_micro_batch = None
-        total_loss = _materialize_step_scalar(total_loss_acc)
-        total_loss_dict = _materialize_step_dict(total_loss_dict_acc)
-        total_aux_metrics = _materialize_step_dict(total_aux_acc)
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
         # Gradient clipping and optimizer/scheduler step
         self.base.state.phase = "optimizer"
         optim_start = time.perf_counter()
-        grad_norm = self.base.model.clip_grad_norm()
+        with torch.profiler.record_function("veomni/clip_grad_norm"):
+            grad_norm = self.base.model.clip_grad_norm()
 
-        self.base.model.optimizer.step()
-        self.base.model.lr_scheduler.step()
-        self.base.model.optimizer.zero_grad()
+        with torch.profiler.record_function("veomni/optimizer_step"):
+            self.base.model.optimizer.step()
+            self.base.model.lr_scheduler.step()
+            self.base.model.optimizer.zero_grad()
+
+        total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
+            total_loss_acc, total_loss_dict_acc, total_aux_acc
+        )
         optim_s = time.perf_counter() - optim_start
 
         step_timing["fwd_bwd_s"] = fwd_bwd_s

@@ -31,6 +31,7 @@ here. It has its own schedule and its own files, in
 """
 
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from ...utils import helper
@@ -61,7 +62,12 @@ class CheckpointCallback(Callback):
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         self.trainer.save_model_assets()
-        self.trainer.load()
+        ckpt_cfg = getattr(getattr(getattr(self.trainer, "args", None), "train", None), "checkpoint", None)
+        load_path = getattr(ckpt_cfg, "load_path", None)
+        startup_timing = getattr(state, "startup_timing", None)
+        ctx = startup_timing.track_ckpt_load() if (startup_timing is not None and load_path) else nullcontext()
+        with ctx:
+            self.trainer.load()
         helper.empty_cache()
 
     def on_train_end(self, state: TrainerState, **kwargs) -> None:

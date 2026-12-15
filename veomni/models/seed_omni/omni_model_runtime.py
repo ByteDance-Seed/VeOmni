@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Mapping
@@ -26,6 +27,7 @@ from ...checkpoint import layout
 from ...distributed.clip_grad_norm import veomni_omni_model_clip_grad_norm
 from ...distributed.parallel_state import use_parallel_state
 from ...utils.logging import get_logger
+from ...utils.startup_timer import track_active_model_build
 from .mixins import MetricMeterMixin, MetricMeterResult
 from .modeling_omni import OmniModel
 from .omni_module_runtime import OmniModuleRuntime, build_omni_module_runtime, composed_model_owns_wrap
@@ -221,6 +223,7 @@ class OmniModelRuntime:
     """
 
     hf_source: HFSource | None = None
+    last_grad_clipped: bool | None = None
 
     def __init__(
         self,
@@ -239,6 +242,8 @@ class OmniModelRuntime:
         self.optimizer: MultiOptimizer | None = None
         self.lr_scheduler: MultiLRScheduler | None = None
         self._step_profiler: GraphProfiler | None = None
+        self.last_grad_clipped: bool | None = None
+        self.last_module_grad_norms: dict[str, float] = {}
 
     def _build_optimizer(self) -> None:
         """Wrap the trainable modules' optimizers in one :class:`MultiOptimizer`.
@@ -478,15 +483,56 @@ class OmniModelRuntime:
         ``optimizer.max_grad_norm`` (every OmniModule carries its own optimizer
         config); the returned norm is the L2 combination of the pre-clip module
         norms. Takes no threshold, since no single one applies. With no module
-        runtimes the norm is 0.0.
+        runtimes the norm is 0.0. Also records :attr:`last_grad_clipped` and
+        :attr:`last_module_grad_norms` with zero extra device syncs.
         """
         if not self.module_runtimes:
+            self.last_grad_clipped = False
+            self.last_module_grad_norms = {}
             return 0.0
         optimizer = self.omni_model_runtime_args.optimizer
+        scope = getattr(optimizer, "grad_clip_scope", None) or "per_module"
+        max_grad_norm = optimizer.max_grad_norm
+
+        if scope == "per_module":
+            module_norms: dict[str, float] = {}
+            any_clipped = False
+            for name, rt in self.module_runtimes.items():
+                rt_max = rt.args.optimizer.max_grad_norm
+                norm = float(rt.clip_grad_norm(rt_max))
+                module_norms[name] = norm
+                if rt_max is not None and rt_max > 0 and math.isfinite(norm) and norm > float(rt_max):
+                    any_clipped = True
+            self.last_module_grad_norms = module_norms
+            self.last_grad_clipped = any_clipped
+            return math.sqrt(sum(g * g for g in module_norms.values()))
+
+        if scope == "global":
+            module_norms = {}
+            for name, rt in self.module_runtimes.items():
+                module_norms[name] = float(rt.clip_grad_norm(float("inf")))
+            total = math.sqrt(sum(g * g for g in module_norms.values()))
+            clipped = bool(
+                max_grad_norm is not None
+                and max_grad_norm > 0
+                and math.isfinite(total)
+                and total > float(max_grad_norm)
+            )
+            if clipped:
+                coeff = float(max_grad_norm) / (total + 1e-6)
+                for rt in self.module_runtimes.values():
+                    with rt._scoped():
+                        for p in rt.model.parameters():
+                            if p.grad is not None:
+                                p.grad.mul_(coeff)
+            self.last_module_grad_norms = module_norms
+            self.last_grad_clipped = clipped
+            return total
+
         return veomni_omni_model_clip_grad_norm(
             self.module_runtimes,
-            optimizer.max_grad_norm,
-            grad_clip_scope=optimizer.grad_clip_scope,
+            max_grad_norm,
+            grad_clip_scope=scope,
         )
 
     def generate(
@@ -678,42 +724,43 @@ def build_omni_model_runtime(
             ``training_task`` and the shared checkpoint ``save_path``/``output_dir``/``load_path``.
         for_inference: Build for generation, which skips the optimizer and the training-only checks.
     """
-    omni_config = omni_model_runtime_args.to_hf_config()
-    omni_config.load_checkpoint_sidecars(omni_model_runtime_args.resolved_model_path)
-    module_runtime_args = omni_model_runtime_args.modules
-    module_runtimes: dict[str, OmniModuleRuntime] = {}
-    for name in omni_config.module_names:
-        module_args = module_runtime_args[name]
-        module_runtime = build_omni_module_runtime(
-            module_args,
-            module_name=name,
-            module_config=omni_config._module_configs[name],
+    with track_active_model_build():
+        omni_config = omni_model_runtime_args.to_hf_config()
+        omni_config.load_checkpoint_sidecars(omni_model_runtime_args.resolved_model_path)
+        module_runtime_args = omni_model_runtime_args.modules
+        module_runtimes: dict[str, OmniModuleRuntime] = {}
+        for name in omni_config.module_names:
+            module_args = module_runtime_args[name]
+            module_runtime = build_omni_module_runtime(
+                module_args,
+                module_name=name,
+                module_config=omni_config._module_configs[name],
+                train_args=train_args,
+                for_inference=for_inference,
+                global_accelerator=omni_model_runtime_args.accelerator,
+                hf_source=omni_config._hf_source,
+            )
+            module_runtimes[name] = module_runtime
+            logger.info_rank0(f"OmniModelRuntime: built OmniModuleRuntime '{name}' from {module_runtime.weights_path}")
+
+        logger.info_rank0(
+            f"OmniModelRuntime: composed OmniModel with {len(module_runtimes)} module(s) ({list(module_runtimes)})."
+        )
+        if not for_inference:
+            _reject_lora_that_matched_nothing(module_runtimes, train_args)
+            if bool(omni_model_runtime_args.accelerator.skip_sp_gather_between_modules):
+                _reject_sp_handoff_unsupported_modules(module_runtimes)
+        runtime = OmniModelRuntime(
+            OmniModel(omni_config, {name: rt.omni_module for name, rt in module_runtimes.items()}),
+            module_runtimes=module_runtimes,
+            omni_model_runtime_args=omni_model_runtime_args,
             train_args=train_args,
-            for_inference=for_inference,
-            global_accelerator=omni_model_runtime_args.accelerator,
             hf_source=omni_config._hf_source,
         )
-        module_runtimes[name] = module_runtime
-        logger.info_rank0(f"OmniModelRuntime: built OmniModuleRuntime '{name}' from {module_runtime.weights_path}")
-
-    logger.info_rank0(
-        f"OmniModelRuntime: composed OmniModel with {len(module_runtimes)} module(s) ({list(module_runtimes)})."
-    )
-    if not for_inference:
-        _reject_lora_that_matched_nothing(module_runtimes, train_args)
-        if bool(omni_model_runtime_args.accelerator.skip_sp_gather_between_modules):
-            _reject_sp_handoff_unsupported_modules(module_runtimes)
-    runtime = OmniModelRuntime(
-        OmniModel(omni_config, {name: rt.omni_module for name, rt in module_runtimes.items()}),
-        module_runtimes=module_runtimes,
-        omni_model_runtime_args=omni_model_runtime_args,
-        train_args=train_args,
-        hf_source=omni_config._hf_source,
-    )
-    runtime._parallelize_composed_model(for_inference=for_inference)
-    if not for_inference:
-        runtime._build_optimizer()
-    return runtime
+        runtime._parallelize_composed_model(for_inference=for_inference)
+        if not for_inference:
+            runtime._build_optimizer()
+        return runtime
 
 
 __all__ = ["MultiLRScheduler", "MultiOptimizer", "OmniModelRuntime", "build_omni_model_runtime"]
