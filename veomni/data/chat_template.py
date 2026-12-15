@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from veomni.utils import logging
 
-from ..utils.constants import IGNORE_INDEX, TYPE2INDEX
+from ..utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, TYPE2INDEX
 from ..utils.registry import Registry
 
 
@@ -192,6 +192,78 @@ class TokenizerTemplate(ChatTemplate):
         if not self.tokenizer.chat_template:
             raise ValueError("The tokenizer does not define a native chat template.")
         return self.tokenizer.chat_template
+
+
+@CHAT_TEMPLATE_REGISTRY.register("qwen4")
+class Qwen4Template(ChatTemplate):
+    """Use the checkpoint's Python encoder for Qwen4 SFT supervision."""
+
+    def __init__(self, tokenizer_or_processor):
+        from importlib import import_module
+
+        super().__init__(tokenizer_or_processor)
+        tokenizer_module = import_module(type(self.tokenizer).__module__)
+        encoder_class = getattr(tokenizer_module, "Qwen4ChatEncoder", None)
+        if encoder_class is None:
+            raise ValueError("The qwen4 chat template requires the official Qwen4 tokenizer.")
+        self.encoder = encoder_class(self.tokenizer)
+
+    def encode_messages(
+        self,
+        messages: Sequence[Dict[str, Any]],
+        max_seq_len: int = 8192,
+        *,
+        image_token_counts: Sequence[int] = (),
+    ) -> Dict[str, List[int]]:
+        supported_parts = {"text", "image", "image_url"} if image_token_counts else {"text"}
+        normalized_messages = []
+        for message in messages:
+            content = message.get("content")
+            if message["role"] == "user" and isinstance(content, str) and "<image>" in content:
+                parts = []
+                for index, text in enumerate(content.split("<image>")):
+                    if index:
+                        parts.append({"type": "image"})
+                    if text:
+                        parts.append({"type": "text", "text": text})
+                content = parts
+                message = {**message, "content": content}
+            if isinstance(content, list) and any(part.get("type") not in supported_parts for part in content):
+                raise ValueError("The qwen4 SFT template supports text and image parts with matching images.")
+            normalized_messages.append(message)
+
+        input_ids, labels = self.encoder.render_tokens_and_labels(normalized_messages, add_generation_prompt=False)
+        if image_token_counts:
+            input_ids, labels = self._expand_image_tokens(input_ids, labels, image_token_counts)
+            if len(input_ids) > max_seq_len:
+                raise ValueError(
+                    f"Qwen4 image conversation has {len(input_ids)} tokens after image expansion, "
+                    f"exceeding max_seq_len={max_seq_len}. Use a smaller image or a shorter conversation."
+                )
+        else:
+            input_ids = input_ids[-max_seq_len:]
+            labels = labels[-max_seq_len:]
+        return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
+
+    def _expand_image_tokens(self, input_ids, labels, image_token_counts):
+        image_pad_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        placeholder_count = input_ids.count(image_pad_id)
+        if placeholder_count != len(image_token_counts):
+            raise ValueError(
+                f"Found {placeholder_count} Qwen4 image placeholders for {len(image_token_counts)} images."
+            )
+
+        counts = iter(image_token_counts)
+        expanded_ids, expanded_labels = [], []
+        for token_id, label in zip(input_ids, labels, strict=True):
+            if token_id == image_pad_id:
+                count = next(counts)
+                expanded_ids.extend([IMAGE_INPUT_INDEX] * count)
+                expanded_labels.extend([IGNORE_INDEX] * count)
+            else:
+                expanded_ids.append(token_id)
+                expanded_labels.append(label)
+        return expanded_ids, expanded_labels
 
 
 @CHAT_TEMPLATE_REGISTRY.register("gpt_oss")
