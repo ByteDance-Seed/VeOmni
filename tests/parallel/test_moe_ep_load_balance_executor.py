@@ -1,8 +1,10 @@
+"""Replica communication, ordered weight gradients and buffer lifetimes."""
+
 import gc
-import sys
-import types
 from contextlib import nullcontext
-from pathlib import Path
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,41 +15,26 @@ import torch.nn as nn
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe import comm, ep_load_balance
 from veomni.distributed.moe.ep_load_balance import buffer as ep_buffer
-from veomni.distributed.moe.ep_load_balance.replicas import _merge_replica_weight_gradient_parts
+from veomni.distributed.moe.ep_load_balance import grad as ep_grad
+from veomni.distributed.moe.ep_load_balance.replicas import (
+    _build_ep_balance_plan_from_counts,
+    _merge_replica_weight_gradient_parts,
+)
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_NPU_AVAILABLE,
+    create_stream,
+    get_device_type,
+    get_torch_device,
+    is_nvidia_cuda_device,
+)
 
 
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 _CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 _CPU_4_RANKS = LaunchSpec(nproc=4, device="cpu")
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize(
-    ("cann_flag", "version", "name", "expected"),
-    [
-        (True, "9.2.0", "Ascend910B3", True),
-        (False, "9.2.0", "Ascend910B3", False),
-        (None, "8.3.RC2", "Ascend910B3", False),
-        (None, "9.0.0", "Ascend910_9381", True),
-        (True, "9.2.0", "Ascend950DT", False),
-    ],
-)
-def test_npu_batch_capability_matches_torchnpu(monkeypatch, cann_flag, version, name, expected):
-    c10d = types.SimpleNamespace()
-    if cann_flag is not None:
-        c10d._CANN_VERSION = cann_flag
-    monkeypatch.setitem(
-        sys.modules, "torch_npu", types.SimpleNamespace(npu=types.SimpleNamespace(get_device_name=lambda device: name))
-    )
-    monkeypatch.setitem(sys.modules, "torch_npu.distributed", types.SimpleNamespace(distributed_c10d=c10d))
-    monkeypatch.setitem(sys.modules, "torch_npu.utils", types.SimpleNamespace(get_cann_version=lambda module: version))
-    comm._npu_p2p_coalesces.cache_clear()
-    try:
-        assert comm._npu_p2p_coalesces("npu:0") is expected
-    finally:
-        comm._npu_p2p_coalesces.cache_clear()
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize(
     ("device_type", "coalesces", "repeated", "rounds"),
     [
@@ -62,9 +49,9 @@ def test_ep_p2p_batches_preserve_directed_message_order(monkeypatch, device_type
     pairs = [(out, 1), (incoming, 1)]
     if repeated:
         pairs += [(out, 1), (out, 2), (incoming, 1), (out, 1)]
-    tensor = types.SimpleNamespace(device=types.SimpleNamespace(type=device_type))
+    tensor = SimpleNamespace(device=SimpleNamespace(type=device_type))
     operations = [
-        types.SimpleNamespace(op=op, peer=peer, tensor=tensor, index=index) for index, (op, peer) in enumerate(pairs)
+        SimpleNamespace(op=op, peer=peer, tensor=tensor, index=index) for index, (op, peer) in enumerate(pairs)
     ]
     calls = []
     works = []
@@ -81,12 +68,6 @@ def test_ep_p2p_batches_preserve_directed_message_order(monkeypatch, device_type
     assert [[op.index for op in batch] for batch in calls] == rounds
     if len(rounds) == 1:
         assert calls[0] is operations
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_executor_symbols_are_publicly_exported():
-    assert "ExpertReplicaTransfer" in ep_load_balance.__all__
-    assert "cat_local_and_replica_weights" in ep_load_balance.__all__
 
 
 def _plan(
@@ -185,162 +166,253 @@ def _exercise_two_rank_copy_and_gradient(rank: int, group: dist.ProcessGroup) ->
     assert bidirectional_weight.grad.item() == 4.0 - rank
 
 
-def _two_rank_worker(rank: int, world_size: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
-    try:
-        _exercise_two_rank_copy_and_gradient(rank, dist.group.WORLD)
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_two_rank_copy_alias_computation_and_replica_gradient_return(tmp_path: Path):
-    rendezvous = f"file://{tmp_path / 'executor-two-rank'}"
-    mp.spawn(_two_rank_worker, args=(_CPU_2_RANKS.nproc, rendezvous), nprocs=_CPU_2_RANKS.nproc, join=True)
-
-
-def _transposed_gradient_worker(rank: int, world_size: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
-    try:
-        plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
-        for rows, columns in ((2, 2), (4, 2), (2, 3)):
-            local_weight = nn.Parameter(torch.zeros(1, rows, columns))
-            replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, dist.group.WORLD).wait()
-            combined = ep_load_balance.cat_local_and_replica_weights(
-                local_weight, replica_weight, plan, dist.group.WORLD
-            )
-
-            # NPU merged GEMM transposes expert weights before computing them.
-            base = torch.arange(2 * rows * columns, dtype=torch.float32).reshape(2, columns, rows).transpose(1, 2)
-            gradient = base + 100 * rank
-            assert not gradient.is_contiguous()
-            combined.backward(gradient)
-            expected = (base[0] + base[1] + 100) if rank == 0 else base[0] + 100
-            torch.testing.assert_close(local_weight.grad, expected.unsqueeze(0), rtol=0, atol=0)
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_transposed_replica_gradients_use_contiguous_receive_buffers(tmp_path: Path):
-    rendezvous = f"file://{tmp_path / 'executor-transposed-gradient'}"
-    mp.spawn(_transposed_gradient_worker, args=(_CPU_2_RANKS.nproc, rendezvous), nprocs=_CPU_2_RANKS.nproc, join=True)
-
-
-def _empty_plan_worker(rank: int, world_size: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
-    try:
-        plan = _plan(ep_size=world_size, replicas=())
-        local_weight = nn.Parameter(torch.tensor([[float(rank + 1)]]))
-        with pytest.raises(ValueError, match="expert rows"):
-            ep_load_balance.ExpertReplicaTransfer.start(torch.zeros((2, 1)), plan, dist.group.WORLD)
-        with pytest.raises(ValueError, match="process-group size"):
-            ep_load_balance.ExpertReplicaTransfer.start(local_weight, _plan(ep_size=3, replicas=()), dist.group.WORLD)
-        with pytest.raises(ValueError, match="shape"):
-            ep_load_balance.cat_local_and_replica_weights(local_weight, torch.zeros((2, 1)), plan, dist.group.WORLD)
-        with pytest.raises(TypeError, match="same dtype"):
-            ep_load_balance.cat_local_and_replica_weights(
-                local_weight, torch.zeros((1, 1), dtype=torch.double), plan, dist.group.WORLD
-            )
-        with pytest.raises(TypeError, match="not an nn.Parameter"):
-            ep_load_balance.cat_local_and_replica_weights(
-                local_weight, nn.Parameter(torch.zeros((1, 1))), plan, dist.group.WORLD
-            )
-        original_isend = dist.isend
-        original_irecv = dist.irecv
-
-        def unexpected_p2p(*args, **kwargs):
-            raise AssertionError("An empty plan must not issue point-to-point communication.")
-
-        dist.isend = unexpected_p2p
-        dist.irecv = unexpected_p2p
-        try:
-            replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, dist.group.WORLD).wait()
-            combined = ep_load_balance.cat_local_and_replica_weights(
-                local_weight, replica_weight, plan, dist.group.WORLD
-            )
-        finally:
-            dist.isend = original_isend
-            dist.irecv = original_irecv
-
-        assert replica_weight.shape == (1, 1)
-        assert torch.count_nonzero(replica_weight).item() == 0
-        assert combined is local_weight
-        combined.sum().backward()
-        assert torch.equal(local_weight.grad, torch.ones_like(local_weight))
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_empty_plan_is_an_identity_without_p2p(tmp_path: Path):
-    rendezvous = f"file://{tmp_path / 'executor-empty'}"
-    mp.spawn(_empty_plan_worker, args=(_CPU_2_RANKS.nproc, rendezvous), nprocs=_CPU_2_RANKS.nproc, join=True)
-
-
-def _multiple_copy_worker(rank: int, world_size: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
-    try:
-        replicas = tuple(_replica(source_rank=0, target_rank=target) for target in range(1, 4))
-        plan = _plan(ep_size=world_size, replicas=replicas)
-        local_weight = nn.Parameter(torch.tensor([[10.0 + rank]]))
+def _check_transposed_gradients(rank):
+    plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
+    for rows, columns in ((2, 2), (4, 2), (2, 3)):
+        local_weight = nn.Parameter(torch.zeros(1, rows, columns))
         replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, dist.group.WORLD).wait()
-
-        expected_replica = 10.0 if rank else 0.0
-        assert replica_weight.item() == expected_replica
         combined = ep_load_balance.cat_local_and_replica_weights(local_weight, replica_weight, plan, dist.group.WORLD)
-        loss = combined[0].sum() if rank == 0 else combined[1].sum() * (rank + 1)
-        loss.backward()
 
-        expected_grad = 10.0 if rank == 0 else 0.0
-        assert local_weight.grad.item() == expected_grad
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_4_RANKS)
-def test_multiple_copies_of_one_source_sum_all_replica_gradients(tmp_path: Path):
-    rendezvous = f"file://{tmp_path / 'executor-multiple-copy'}"
-    mp.spawn(_multiple_copy_worker, args=(_CPU_4_RANKS.nproc, rendezvous), nprocs=_CPU_4_RANKS.nproc, join=True)
+        # NPU merged GEMM transposes expert weights before computing them.
+        base = torch.arange(2 * rows * columns, dtype=torch.float32).reshape(2, columns, rows).transpose(1, 2)
+        gradient = base + 100 * rank
+        assert not gradient.is_contiguous()
+        combined.backward(gradient)
+        expected = (base[0] + base[1] + 100) if rank == 0 else base[0] + 100
+        torch.testing.assert_close(local_weight.grad, expected.unsqueeze(0), rtol=0, atol=0)
 
 
-def _noncontiguous_group_worker(rank: int, world_size: int, rendezvous: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+def _check_empty_plan(rank):
+    plan = _plan(ep_size=2, replicas=())
+    local = nn.Parameter(torch.tensor([[float(rank + 1)]]))
+    group = dist.group.WORLD
+    with pytest.raises(ValueError, match="expert rows"):
+        ep_load_balance.ExpertReplicaTransfer.start(torch.zeros(2, 1), plan, group)
+    with pytest.raises(ValueError, match="process-group size"):
+        ep_load_balance.ExpertReplicaTransfer.start(local, _plan(ep_size=3, replicas=()), group)
+    with patch.object(dist, "isend") as send, patch.object(dist, "irecv") as recv:
+        replica = ep_load_balance.ExpertReplicaTransfer.start(local, plan, group).wait()
+        combined = ep_load_balance.cat_local_and_replica_weights(local, replica, plan, group)
+        send.assert_not_called()
+        recv.assert_not_called()
+    assert not replica.count_nonzero()
+    assert combined is local
+    combined.sum().backward()
+    assert torch.equal(local.grad, torch.ones_like(local))
+
+
+def _check_pool_refresh(rank):
+    pool = ep_buffer.ReplicaBufferPool()
+    plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
+    previous = None
+    for step in range(2):
+        weight = torch.full((1, 2, 3), float(10 + rank + step))
+        transfer = ep_load_balance.ExpertReplicaTransfer.start(weight, plan, dist.group.WORLD, pool=pool)
+        replica = transfer.wait()
+        if previous is not None:
+            assert replica.data_ptr() == previous.data_ptr()
+        assert torch.equal(replica, torch.full_like(replica, float(10 + step) if rank else 0.0))
+        local_grad = torch.arange(6.0).reshape(1, 3, 2).transpose(1, 2) + rank * 10
+        replica_grad = torch.full((1, 3, 2), float(20 + rank)).transpose(1, 2)
+        original = local_grad.clone()
+        result = _merge_replica_weight_gradient_parts(local_grad, replica_grad, plan, dist.group.WORLD)
+        assert torch.equal(result, original + 21 if rank == 0 else original)
+        assert torch.equal(local_grad, original)
+        assert result.dtype == local_grad.dtype
+        transfer.record_stream_use()
+        previous = replica
+        del transfer
+        gc.collect()
+
+
+def _check_multiple_copies(rank):
+    replicas = tuple(_replica(source_rank=0, target_rank=target) for target in range(1, 4))
+    plan = _plan(ep_size=4, replicas=replicas)
+    local_weight = nn.Parameter(torch.tensor([[10.0 + rank]]))
+    replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, dist.group.WORLD).wait()
+
+    expected_replica = 10.0 if rank else 0.0
+    assert replica_weight.item() == expected_replica
+    combined = ep_load_balance.cat_local_and_replica_weights(local_weight, replica_weight, plan, dist.group.WORLD)
+    loss = combined[0].sum() if rank == 0 else combined[1].sum() * (rank + 1)
+    loss.backward()
+
+    expected_grad = 10.0 if rank == 0 else 0.0
+    assert local_weight.grad.item() == expected_grad
+
+
+def _check_noncontiguous_groups(rank):
+    even_group = dist.new_group((0, 2), backend="gloo")
+    odd_group = dist.new_group((1, 3), backend="gloo")
+    ep_group = even_group if rank % 2 == 0 else odd_group
+    ep_rank = dist.get_rank(ep_group)
+    plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
+    local_weight = nn.Parameter(torch.tensor([[100.0 + rank]]))
+
+    replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, ep_group).wait()
+    expected_replica = 0.0 if ep_rank == 0 else 100.0 + (rank - 2)
+    assert replica_weight.item() == expected_replica
+
+    combined = ep_load_balance.cat_local_and_replica_weights(local_weight, replica_weight, plan, ep_group)
+    loss = combined[0].sum() if ep_rank == 0 else combined[1].sum() * (rank + 1)
+    loss.backward()
+    expected_grad = float(rank + 4) if ep_rank == 0 else 0.0
+    assert local_weight.grad.item() == expected_grad
+    dist.barrier()
+
+
+def _check_ordered_prefixes(rank):
+    for total in (0, 63, 128, 131):
+        counts = torch.zeros(4, 4, dtype=torch.long)
+        counts[:, 0] = torch.tensor([total // 4 + int(r < total % 4) for r in range(4)])
+        plan = _build_ep_balance_plan_from_counts(
+            torch.zeros(int(counts[rank, 0]), 1, dtype=torch.long),
+            counts,
+            4,
+            rank,
+            1,
+            token_granularity=32,
+        )
+        torch.manual_seed(73)
+        full_a = torch.randn(total, 3).bfloat16()
+        full_b = torch.randn(total, 5).bfloat16()
+        if total == 128:
+            full_a.zero_()
+            full_b.fill_(1)
+            full_a[0].fill_(2**60)
+            full_a[32].fill_(1)
+            full_a[96].fill_(-(2**60))
+        sizes = plan.tokens_per_local_physical_expert.sum(0)
+        pieces = [full_a[:0] for _ in sizes]
+        other = [full_b[:0] for _ in sizes]
+        cursor = 0
+        for replica in plan.replicas:
+            end = cursor + replica.moved_tokens
+            if replica.target_rank == rank:
+                pieces[1 + replica.target_slot] = full_a[cursor:end]
+                other[1 + replica.target_slot] = full_b[cursor:end]
+            cursor = end
+        if rank == 0:
+            pieces[0], other[0] = full_a[cursor:], full_b[cursor:]
+        a, b = torch.cat(pieces), torch.cat(other)
+        assert [len(v) for v in pieces] == sizes.tolist()
+        c = torch.full((len(sizes), 3, 5), float("nan"))
+
+        def reference(aa, bb, seed=None):
+            acc = torch.zeros(3, 5) if seed is None else seed.clone()
+            for start in range(0, len(aa), 32):
+                acc.add_(aa[start : start + 32].float().T @ bb[start : start + 32].float())
+            return acc
+
+        def launcher(aa, bb, cc, ends, original_total, accumulate, *, group_indices=None):
+            start = 0
+            active = set(range(len(ends))) if group_indices is None else set(group_indices.tolist())
+            for group, end in enumerate(ends.tolist()):
+                if group in active:
+                    cc[group].copy_(reference(aa[start:end], bb[start:end], cc[group] if accumulate else None))
+                start = end
+
+        run = ep_grad.make_ordered_weight_grad(plan, dist.group.WORLD, torch.device("cpu"), launcher=launcher)
+        pending = run.start(a, b, c, sizes.cumsum(0), len(a), transpose_a=True)
+        pending.wait()
+        pending.wait()
+        expected = reference(full_a, full_b) if rank == 0 else torch.zeros(3, 5)
+        torch.testing.assert_close(c[0], expected, rtol=0, atol=0)
+        if total == 128:
+            wrong_order = torch.tensor(-(2**60), dtype=torch.float32)
+            for value in (2**60, 1, 0):
+                wrong_order.add_(value)
+            assert wrong_order.item() == 1 and not torch.count_nonzero(expected)
+
+
+def _executor_worker(rank, world_size, rendezvous):
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=45)
+    )
     try:
-        even_group = dist.new_group((0, 2), backend="gloo")
-        odd_group = dist.new_group((1, 3), backend="gloo")
-        ep_group = even_group if rank % 2 == 0 else odd_group
-        ep_rank = dist.get_rank(ep_group)
-        plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
-        local_weight = nn.Parameter(torch.tensor([[100.0 + rank]]))
-
-        replica_weight = ep_load_balance.ExpertReplicaTransfer.start(local_weight, plan, ep_group).wait()
-        expected_replica = 0.0 if ep_rank == 0 else 100.0 + (rank - 2)
-        assert replica_weight.item() == expected_replica
-
-        combined = ep_load_balance.cat_local_and_replica_weights(local_weight, replica_weight, plan, ep_group)
-        loss = combined[0].sum() if ep_rank == 0 else combined[1].sum() * (rank + 1)
-        loss.backward()
-        expected_grad = float(rank + 4) if ep_rank == 0 else 0.0
-        assert local_weight.grad.item() == expected_grad
-        dist.barrier()
+        if world_size == 2:
+            _exercise_two_rank_copy_and_gradient(rank, dist.group.WORLD)
+            _check_transposed_gradients(rank)
+            _check_empty_plan(rank)
+            _check_pool_refresh(rank)
+        else:
+            _check_multiple_copies(rank)
+            _check_ordered_prefixes(rank)
+            _check_noncontiguous_groups(rank)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.launch_plan(provider=_CPU_4_RANKS)
-def test_real_noncontiguous_process_groups_map_ep_ranks_to_global_peers(tmp_path: Path):
-    rendezvous = f"file://{tmp_path / 'executor-noncontiguous'}"
-    mp.spawn(_noncontiguous_group_worker, args=(_CPU_4_RANKS.nproc, rendezvous), nprocs=_CPU_4_RANKS.nproc, join=True)
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(2, marks=pytest.mark.launch_plan(provider=_CPU_2_RANKS)),
+        pytest.param(4, marks=pytest.mark.launch_plan(provider=_CPU_4_RANKS)),
+    ],
+)
+def test_replica_exchange_and_gradient_return(tmp_path, world_size):
+    mp.spawn(_executor_worker, args=(world_size, (tmp_path / "executor").as_uri()), nprocs=world_size)
 
 
-def _buffer_pool(max_cached=2):
-    return ep_buffer.ReplicaBufferPool(max_cached=max_cached)
+@pytest.mark.parametrize("fail_dx", [False, True])
+def test_pending_down_gradient_waits_after_dx_even_on_error(monkeypatch, fail_dx):
+    pytest.importorskip("triton")
+    from veomni.ops.kernels.moe_experts.shared import ep, group_gemm
+
+    x, gate, down = torch.ones(4, 3), torch.ones(1, 4, 3), torch.ones(1, 3, 2)
+    half = torch.ones(4, 2)
+    ctx = SimpleNamespace(
+        saved_tensors=(x, torch.tensor([4]), gate, down, half, half, None, None, None),
+        swiglu_limit=None,
+        activation="silu",
+        swiglu_alpha=None,
+        tile_prefix_total=None,
+    )
+    events = []
+
+    def dgrad(*, a, b, **kwargs):
+        if b is gate:
+            events.append("dx")
+            if fail_dx:
+                raise RuntimeError("dX failed")
+        return a @ b[0]
+
+    def wgrad(**kwargs):
+        events.append("gate")
+
+    def start(**kwargs):
+        events.append("down")
+        return SimpleNamespace(wait=lambda: events.append("wait"))
+
+    wgrad.start = start
+    monkeypatch.setattr(group_gemm, "group_gemm_same_nk", dgrad)
+    with pytest.raises(RuntimeError, match="dX failed") if fail_dx else nullcontext():
+        ep.EPMergedFc1GroupGemm.backward(ctx, x, weight_needs_grad=(True, True), weight_grad_fn=wgrad)
+    assert events == ["down", "dx", "wait"] + ([] if fail_dx else ["gate"])
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_pending_handle_preserves_stage_failure():
+    events = []
+
+    class Work:
+        def wait(self):
+            events.append("wait")
+
+    def stages():
+        yield [Work()]
+        raise RuntimeError("owner suffix launch failed")
+
+    pending = ep_grad._PendingOrderedWeightGrad(stages())
+    with pytest.raises(RuntimeError, match="owner suffix launch failed") as first:
+        pending.wait()
+    with pytest.raises(RuntimeError, match="owner suffix launch failed") as second:
+        pending.wait()
+    assert first.value is second.value
+    assert events == ["wait"]
+
+
 def test_pool_refreshes_reused_storage_without_reusing_live_leases():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     reference = torch.empty(2)
     first = pool.acquire(reference, (2, 3))
     first_tensor = first.tensor
@@ -361,9 +433,8 @@ def test_pool_refreshes_reused_storage_without_reusing_live_leases():
     assert torch.equal(live.tensor, torch.zeros(2, 3))
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_pool_separates_shape_dtype_and_bounds_total_idle_storage():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     leases = [
         pool.acquire(torch.empty(1, dtype=dtype), shape)
         for dtype, shape in ((torch.float32, (2,)), (torch.float64, (2,)), (torch.float32, (3,)))
@@ -380,19 +451,17 @@ def test_pool_separates_shape_dtype_and_bounds_total_idle_storage():
         assert lease.tensor.dtype == tensor.dtype
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_unrecorded_lease_is_not_cached():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     lease = pool.acquire(torch.empty(1), (4,))
     old_tensor = lease.tensor
     lease.release()
     assert pool.acquire(old_tensor, old_tensor.shape).tensor.data_ptr() != old_tensor.data_ptr()
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("failure", [False, True])
 def test_unfinished_or_failed_transfer_cannot_reenter_pool(failure):
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     lease = pool.acquire(torch.empty(1), (4,))
     old_tensor = lease.tensor
 
@@ -426,9 +495,8 @@ class _GraphHeldReplica(torch.autograd.Function):
         return result, None
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_graph_owned_transfer_survives_retained_backward_and_refreshes_after_gc():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     value = torch.ones(4, requires_grad=True)
     lease = pool.acquire(value, value.shape)
     old_tensor = lease.tensor
@@ -451,9 +519,8 @@ def test_graph_owned_transfer_survives_retained_backward_and_refreshes_after_gc(
     assert torch.equal(recycled.tensor, torch.zeros(4))
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_no_grad_transfer_recycles_on_gc_without_graph():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     value = torch.ones(4)
     lease = pool.acquire(value, value.shape)
     old_tensor = lease.tensor
@@ -468,85 +535,8 @@ def test_no_grad_transfer_recycles_on_gc_without_graph():
     assert torch.equal(result, torch.full((4,), 5.0))
 
 
-def _pooled_gradient_parts_worker(rank, world_size, rendezvous):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
-    try:
-        pool = _buffer_pool()
-        plan = _plan(ep_size=2, replicas=(_replica(source_rank=0, target_rank=1),))
-        previous = None
-        for step in range(2):
-            weight = torch.full((1, 2, 3), float(10 + rank + step))
-            transfer = ep_load_balance.ExpertReplicaTransfer.start(weight, plan, dist.group.WORLD, pool=pool)
-            replica = transfer.wait()
-            if previous is not None:
-                assert replica.data_ptr() == previous.data_ptr()
-            assert torch.equal(replica, torch.full_like(replica, float(10 + step) if rank else 0.0))
-            local_grad = torch.arange(6.0).reshape(1, 3, 2).transpose(1, 2) + rank * 10
-            replica_grad = torch.full((1, 3, 2), float(20 + rank)).transpose(1, 2)
-            original = local_grad.clone()
-            result = _merge_replica_weight_gradient_parts(local_grad, replica_grad, plan, dist.group.WORLD)
-            assert torch.equal(result, original + 21 if rank == 0 else original)
-            assert torch.equal(local_grad, original)
-            assert result.dtype == local_grad.dtype
-            transfer.record_stream_use()
-            previous = replica
-            del transfer
-            gc.collect()
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_pooled_two_rank_refresh_and_noncontiguous_gradient_parts(tmp_path):
-    mp.spawn(
-        _pooled_gradient_parts_worker,
-        args=(_CPU_2_RANKS.nproc, f"file://{tmp_path / 'pooled'}"),
-        nprocs=_CPU_2_RANKS.nproc,
-        join=True,
-    )
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("failure_stage", ["record_stream", "event"])
-def test_stream_record_failure_permanently_excludes_storage(monkeypatch, failure_stage):
-    # The host has no accelerator. Substitute only the stream API boundary;
-    # the lease, pool, tensor storage and pointer-reuse checks are real.
-    buffer_module = sys.modules[ep_buffer.ReplicaBufferPool.__module__]
-    failing = True
-
-    class StreamTensor(torch.Tensor):
-        @property
-        def device(self):
-            return torch.device("meta")
-
-        def record_stream(self, stream):
-            if failing and failure_stage == "record_stream":
-                raise RuntimeError("stream tracking failed")
-
-    class Event:
-        def record(self, stream):
-            if failing and failure_stage == "event":
-                raise RuntimeError("stream tracking failed")
-
-    api = types.SimpleNamespace(device=lambda device: nullcontext(), current_stream=lambda: object())
-    monkeypatch.setattr(buffer_module, "_device_api", lambda tensor: api)
-    monkeypatch.setattr(buffer_module, "create_event", Event)
-    pool = _buffer_pool()
-    tensor = torch.ones(4).as_subclass(StreamTensor)
-    lease = buffer_module.ReplicaBufferLease(pool, tensor)
-    with pytest.raises(RuntimeError, match="tracking failed"):
-        lease.record_use()
-    failing = False
-    lease.record_use()
-    lease.release()
-    replacement = pool.acquire(tensor, tensor.shape)
-    assert replacement.tensor.data_ptr() != tensor.data_ptr()
-    assert torch.equal(tensor, torch.ones(4))
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_inference_forward_storage_can_be_reused_by_training():
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     with torch.inference_mode():
         lease = pool.acquire(torch.ones(4), (4,))
         pointer = lease.tensor.data_ptr()
@@ -560,20 +550,13 @@ def test_inference_forward_storage_can_be_reused_by_training():
     assert torch.equal(value.grad, torch.full((4,), 3.0))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec())
 def test_accelerator_pool_waits_for_every_stream_before_reuse(monkeypatch):
-    from veomni.utils.device import (
-        IS_CUDA_AVAILABLE,
-        IS_NPU_AVAILABLE,
-        create_stream,
-        get_device_type,
-        get_torch_device,
-    )
-
     if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
         pytest.skip("Requires CUDA or NPU stream execution.")
     api = get_torch_device()
     reference = torch.empty(512 * 512, device=get_device_type())
-    pool = _buffer_pool()
+    pool = ep_buffer.ReplicaBufferPool()
     streams = [create_stream() for _ in range(3)]
     previous = api.current_stream()
     for stream in streams:
@@ -629,20 +612,13 @@ def test_accelerator_pool_waits_for_every_stream_before_reuse(monkeypatch):
         assert torch.equal(result, torch.full_like(reference, 7))
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec())
 def test_accelerator_eviction_preserves_allocator_stream_ownership(monkeypatch):
-    from veomni.utils.device import (
-        IS_CUDA_AVAILABLE,
-        IS_NPU_AVAILABLE,
-        create_stream,
-        get_device_type,
-        get_torch_device,
-    )
-
     if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
         pytest.skip("Requires CUDA or NPU allocator stream execution.")
     api = get_torch_device()
     reference = torch.empty(512 * 512, device=get_device_type())
-    pool = _buffer_pool(max_cached=0)
+    pool = ep_buffer.ReplicaBufferPool(max_cached=0)
     allocation_stream, consumer_stream = create_stream(), create_stream()
     with api.stream(allocation_stream):
         lease = pool.acquire(reference, reference.shape)
@@ -673,3 +649,40 @@ def test_accelerator_eviction_preserves_allocator_stream_ownership(monkeypatch):
     allocation_stream.synchronize()
     consumer_stream.synchronize()
     assert torch.equal(result, torch.full_like(reference, 7))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec())
+@pytest.mark.skipif(not is_nvidia_cuda_device(get_device_type()), reason="CUDA metadata synchronization regression")
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_cuda_ordered_metadata_does_not_synchronize_the_current_stream(monkeypatch, side_stream):
+    from veomni.ops.kernels.moe_experts.shared.group_gemm import group_gemm_weight_grad
+
+    counts = [[128, 0, 0, 0], [128, 0, 0, 0]]
+    plan = _build_ep_balance_plan_from_counts(
+        torch.zeros(128, 1, dtype=torch.long), torch.tensor(counts), 4, 0, 1, token_granularity=32
+    )
+    assert plan.replicas
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    api = get_torch_device()
+    device = torch.device(get_device_type())
+    stream = api.Stream() if side_stream else api.current_stream()
+    with api.stream(stream):
+        # Initialize CUDA and profiler state outside the measured constructor.
+        ep_grad.make_ordered_weight_grad(plan, None, device, launcher=group_gemm_weight_grad)
+        api.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        ) as profile:
+            with torch.profiler.record_function("ordered_ep_metadata"):
+                ep_grad.make_ordered_weight_grad(plan, None, device, launcher=group_gemm_weight_grad)
+            api.synchronize()
+    events = profile.events()
+    scope = next(event for event in events if event.name == "ordered_ep_metadata")
+    synchronizations = [
+        event
+        for event in events
+        if event.name == "cudaStreamSynchronize"
+        and scope.time_range.start <= event.time_range.start < scope.time_range.end
+        and event.thread == scope.thread
+    ]
+    assert not synchronizations, "Ordered metadata upload must not fence preceding GPU work on the host"

@@ -488,9 +488,11 @@ class BalancedEPMergedFc1GroupGemm(torch.autograd.Function):
         plan, group = ctx.replica_plan, ctx.replica_group
         need_weights = ctx.needs_input_grad[2:4]
         ordered = grad_output.is_cuda
-        weight_grad = (
-            make_ordered_weight_grad(plan, group, grad_output.device) if ordered and any(need_weights) else None
-        )
+        weight_grad = None
+        if ordered and any(need_weights):
+            from .group_gemm import group_gemm_weight_grad
+
+            weight_grad = make_ordered_weight_grad(plan, group, grad_output.device, launcher=group_gemm_weight_grad)
         try:
             dx, _, dgate, ddown, _, _, _ = EPMergedFc1GroupGemm.backward(
                 ctx,

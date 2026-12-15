@@ -132,92 +132,89 @@ def _cpu_experts(tokens, gate, down, plan, group, gate_transfer, down_transfer, 
     return result
 
 
-def _worker(rank, rendezvous, backend_name, memory, subclassed):
+def _check_dispatch(rank, state, backend, memory, controller_type):
+    with patch.object(backend, "_balanced_experts", _cpu_experts):
+        controller = controller_type(
+            ep_group=state.ep_group,
+            num_experts=4,
+            max_replicas_per_rank=1,
+            layer_index=0,
+            buffer_pool=ReplicaBufferPool() if memory else None,
+        )
+        all_tokens = torch.arange(32, dtype=torch.float32).reshape(16, 2).mul_(0.01).requires_grad_()
+        all_gate = torch.arange(32, dtype=torch.float32).reshape(4, 4, 2).mul_(0.01).requires_grad_()
+        all_down = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2).mul_(0.01).requires_grad_()
+        # Both senders contribute multiple chunks to the replica rank.
+        all_ids = torch.tensor(
+            [
+                [0, 1],
+                [0, 2],
+                [0, 1],
+                [0, 1],
+                [1, 0],
+                [0, 3],
+                [1, 0],
+                [0, 1],
+                [0, 1],
+                [3, 0],
+                [0, 1],
+                [1, 0],
+                [0, 1],
+                [0, 2],
+                [0, 1],
+                [0, 1],
+            ]
+        )
+        all_routing = torch.linspace(0.25, 0.75, all_ids.numel()).reshape_as(all_ids).requires_grad_()
+        token_slice = slice(8 * rank, 8 * (rank + 1))
+        expert_slice = slice(2 * rank, 2 * (rank + 1))
+        tokens, routing = [t[token_slice].detach().clone().requires_grad_() for t in (all_tokens, all_routing)]
+        gate, down = [t[expert_slice].detach().clone().requires_grad_() for t in (all_gate, all_down)]
+        ids = all_ids[token_slice]
+        empty = torch.empty(0)
+
+        def actual(down_weight):
+            return backend.wrapper(
+                tokens, routing, ids, empty, empty, down_weight, gate, num_experts=4, load_balancer=controller
+            )
+
+        # Invalid local weights propagate through the same histogram gather
+        # on both public rows, before either rank can start replica sends.
+        with pytest.raises(ValueError, match="same expert-row count|counts must be non-negative"):
+            actual(down[:1] if rank else down)
+
+        result = actual(down)
+        result.sum().backward()
+        selected = all_ids.flatten()
+        per_expert = _reference_mlp(
+            all_tokens.repeat_interleave(all_ids.shape[1], dim=0), all_gate[selected], all_down[selected]
+        )
+        expected = (per_expert.reshape(*all_ids.shape, -1) * all_routing.unsqueeze(-1)).sum(dim=1)
+        expected.sum().backward()
+        torch.testing.assert_close(result, expected[token_slice])
+        torch.testing.assert_close(tokens.grad, all_tokens.grad[token_slice])
+        torch.testing.assert_close(routing.grad, all_routing.grad[token_slice])
+        torch.testing.assert_close(gate.grad, all_gate.grad[expert_slice])
+        torch.testing.assert_close(down.grad, all_down.grad[expert_slice])
+
+
+def _worker(rank, rendezvous):
+    class InheritedBalancer(_Qwen3_5MoEEPLoadBalancer):
+        pass
+
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         state = _init_parallel_state(dp_size=2, dp_shard_size=2, device_type="cpu", extra_parallel_sizes=(2,))
-        backend = {"npu": npu, "triton": triton}[backend_name]
-
-        class InheritedBalancer(_Qwen3_5MoEEPLoadBalancer):
-            pass
-
-        controller_type = InheritedBalancer if subclassed else _Qwen3_5MoEEPLoadBalancer
-        with use_parallel_state(state), patch.object(backend, "_balanced_experts", _cpu_experts):
-            controller = controller_type(
-                ep_group=state.ep_group,
-                num_experts=4,
-                max_replicas_per_rank=1,
-                layer_index=0,
-                buffer_pool=ReplicaBufferPool() if memory else None,
-            )
-            all_tokens = torch.arange(32, dtype=torch.float32).reshape(16, 2).mul_(0.01).requires_grad_()
-            all_gate = torch.arange(32, dtype=torch.float32).reshape(4, 4, 2).mul_(0.01).requires_grad_()
-            all_down = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2).mul_(0.01).requires_grad_()
-            # Both senders contribute multiple chunks to the replica rank.
-            all_ids = torch.tensor(
-                [
-                    [0, 1],
-                    [0, 2],
-                    [0, 1],
-                    [0, 1],
-                    [1, 0],
-                    [0, 3],
-                    [1, 0],
-                    [0, 1],
-                    [0, 1],
-                    [3, 0],
-                    [0, 1],
-                    [1, 0],
-                    [0, 1],
-                    [0, 2],
-                    [0, 1],
-                    [0, 1],
-                ]
-            )
-            all_routing = torch.linspace(0.25, 0.75, all_ids.numel()).reshape_as(all_ids).requires_grad_()
-            token_slice = slice(8 * rank, 8 * (rank + 1))
-            expert_slice = slice(2 * rank, 2 * (rank + 1))
-            tokens, routing = [t[token_slice].detach().clone().requires_grad_() for t in (all_tokens, all_routing)]
-            gate, down = [t[expert_slice].detach().clone().requires_grad_() for t in (all_gate, all_down)]
-            ids = all_ids[token_slice]
-            empty = torch.empty(0)
-
-            def actual(down_weight):
-                return backend.wrapper(
-                    tokens, routing, ids, empty, empty, down_weight, gate, num_experts=4, load_balancer=controller
-                )
-
-            # Invalid local weights propagate through the same histogram gather
-            # on both public rows, before either rank can start replica sends.
-            with pytest.raises(ValueError, match="same expert-row count|counts must be non-negative"):
-                actual(down[:1] if rank else down)
-
-            result = actual(down)
-            result.sum().backward()
-            selected = all_ids.flatten()
-            per_expert = _reference_mlp(
-                all_tokens.repeat_interleave(all_ids.shape[1], dim=0), all_gate[selected], all_down[selected]
-            )
-            expected = (per_expert.reshape(*all_ids.shape, -1) * all_routing.unsqueeze(-1)).sum(dim=1)
-            expected.sum().backward()
-            torch.testing.assert_close(result, expected[token_slice])
-            torch.testing.assert_close(tokens.grad, all_tokens.grad[token_slice])
-            torch.testing.assert_close(routing.grad, all_routing.grad[token_slice])
-            torch.testing.assert_close(gate.grad, all_gate.grad[expert_slice])
-            torch.testing.assert_close(down.grad, all_down.grad[expert_slice])
+        with use_parallel_state(state):
+            for backend in (npu, triton):
+                for memory in (False, True):
+                    for controller in (_Qwen3_5MoEEPLoadBalancer, InheritedBalancer):
+                        _check_dispatch(rank, state, backend, memory, controller)
     finally:
         dist.destroy_process_group()
         clear_parallel_state()
 
 
-@pytest.mark.parametrize("backend", ["npu", "triton"])
-@pytest.mark.parametrize("memory", [False, True])
-@pytest.mark.parametrize("subclassed", [False, True])
 @pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_fused_row_dispatches_replicas_and_recovers_from_rank_local_validation(tmp_path, backend, memory, subclassed):
-    mp.spawn(
-        _worker,
-        args=((tmp_path / "balanced-dispatch").as_uri(), backend, memory, subclassed),
-        nprocs=_CPU_2_RANKS.nproc,
-        join=True,
-    )
+def test_fused_row_dispatches_replicas_and_recovers_from_rank_local_validation(tmp_path):
+    mp.spawn(_worker, args=((tmp_path / "dispatch").as_uri(),), nprocs=_CPU_2_RANKS.nproc)

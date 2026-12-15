@@ -571,6 +571,37 @@ def group_gemm_same_mn_kernel(
     store_block_with_pred_2d(c_block_ptr, out.to(c_block_ptr.dtype.element_ty), M_ALIGNED, N_ALIGNED)
 
 
+def weight_grad_tile_size() -> int:
+    """Return the reduction width that replica prefixes must preserve."""
+    return _GROUP_GEMM_BLOCK["BLOCK_K"]
+
+
+def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
+    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes."""
+    groups, m, n = c.shape
+    launch_groups = groups if group_indices is None else group_indices.numel()
+    if launch_groups == 0:
+        return
+    group_gemm_same_mn_kernel[
+        lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)
+    ](
+        a_ptr=a,
+        b_ptr=b,
+        c_ptr=c,
+        cumsum_K=cumsum,
+        total_K=original_total,
+        G=groups,
+        M=m,
+        N=n,
+        TRANSPOSE_A=True,
+        TRANSPOSE_B=False,
+        ACCUMULATE_TO_C=accumulate,
+        group_indices_ptr=group_indices,
+        HAS_GROUP_INDICES=group_indices is not None,
+        **_GROUP_GEMM_BLOCK,
+    )
+
+
 def group_gemm_same_mn(
     a: torch.Tensor,
     b: torch.Tensor,

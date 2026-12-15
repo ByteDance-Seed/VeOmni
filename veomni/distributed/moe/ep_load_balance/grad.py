@@ -4,35 +4,6 @@ import torch
 import torch.distributed as dist
 
 
-def _launch_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
-    import triton
-
-    from ....ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK, group_gemm_same_mn_kernel
-
-    groups, m, n = c.shape
-    launch_groups = groups if group_indices is None else group_indices.numel()
-    if launch_groups == 0:
-        return
-    group_gemm_same_mn_kernel[
-        lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)
-    ](
-        a_ptr=a,
-        b_ptr=b,
-        c_ptr=c,
-        cumsum_K=cumsum,
-        total_K=original_total,
-        G=groups,
-        M=m,
-        N=n,
-        TRANSPOSE_A=True,
-        TRANSPOSE_B=False,
-        ACCUMULATE_TO_C=accumulate,
-        group_indices_ptr=group_indices,
-        HAS_GROUP_INDICES=group_indices is not None,
-        **_GROUP_GEMM_BLOCK,
-    )
-
-
 class _PendingOrderedWeightGrad:
     """Keep operands and P2P buffers alive until the ordered stages finish.
 
@@ -62,7 +33,7 @@ class _PendingOrderedWeightGrad:
         self._stages = None
 
 
-def make_ordered_weight_grad(plan, ep_group, device, *, launcher=None):
+def make_ordered_weight_grad(plan, ep_group, device, *, launcher):
     """Build a per-backward closure that forwards original-order prefix states.
 
     Replica quotas consume consecutive prefixes of the global sender-ordered
@@ -73,9 +44,8 @@ def make_ordered_weight_grad(plan, ep_group, device, *, launcher=None):
     The callable also exposes ``start`` to submit the first communication stage
     before independent dX work. Its returned handle must be waited before return
     from backward. The synchronous callable retains the original contract.
-    ``launcher`` is a CPU-test seam; production calls the existing Triton kernel.
+    The expert backend supplies the local GEMM for each ordered segment.
     """
-    launch = _launch_weight_grad if launcher is None else launcher
     rank = dist.get_rank(ep_group)
     local = plan.num_local_experts
     chains = {}
@@ -107,7 +77,7 @@ def make_ordered_weight_grad(plan, ep_group, device, *, launcher=None):
             raise ValueError("Ordered expert wgrad shapes do not match the physical plan.")
 
         def segment(slot, owner, accumulate):
-            launch(
+            launcher(
                 a[offsets[slot] : offsets[slot + 1]],
                 b[offsets[slot] : offsets[slot + 1]],
                 c[slot : slot + 1],
@@ -120,8 +90,15 @@ def make_ordered_weight_grad(plan, ep_group, device, *, launcher=None):
         # a prefix before its suffix is accumulated below; an earlier suffix
         # result would be overwritten and would duplicate the GEMM work.
         if unaffected:
-            kwargs = {} if unaffected_indices is None else {"group_indices": unaffected_indices}
-            launch(a, b, c[:local], cumsum_K[:local], plan.rank_loads_before[rank], False, **kwargs)
+            launcher(
+                a,
+                b,
+                c[:local],
+                cumsum_K[:local],
+                plan.rank_loads_before[rank],
+                False,
+                group_indices=unaffected_indices,
+            )
         for stage in range(max((len(chain) for chain in chains.values()), default=0)):
             for chain in chains.values():
                 if stage < len(chain) and chain[stage].target_rank == rank:

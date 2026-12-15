@@ -651,10 +651,9 @@ def _build_ep_balance_plan_from_counts(
 
     flat_logical = selected_experts.reshape(-1)
     flat_logical_long = flat_logical.to(dtype=torch.long)
-    flat_physical = (
-        torch.div(flat_logical_long, num_local_experts, rounding_mode="floor") * stride
-        + torch.remainder(flat_logical_long, num_local_experts)
-    ).clone()
+    flat_physical = torch.div(flat_logical_long, num_local_experts, rounding_mode="floor") * stride + torch.remainder(
+        flat_logical_long, num_local_experts
+    )
     expert_offsets = [0] * num_experts
     for replica, row_allocations in zip(replicas, allocations_by_replica, strict=True):
         local_moved = row_allocations[ep_rank]
@@ -774,9 +773,9 @@ def build_ep_balance_plan(
         local_counts = selected_experts.new_full((num_experts,), -1, dtype=torch.long)
     granularity = 1
     if selected_experts.is_cuda:
-        from ....ops.kernels.moe_experts.shared.group_gemm import _GROUP_GEMM_BLOCK
+        from ....ops.kernels.moe_experts.shared.group_gemm import weight_grad_tile_size
 
-        granularity = _GROUP_GEMM_BLOCK["BLOCK_K"]
+        granularity = weight_grad_tile_size()
     gathered_counts_flat = local_counts.new_empty(ep_size * num_experts)
     dist.all_gather_into_tensor(gathered_counts_flat, local_counts, group=ep_group)
     gathered_counts = gathered_counts_flat.reshape(ep_size, num_experts)
