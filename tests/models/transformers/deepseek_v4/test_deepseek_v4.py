@@ -1128,7 +1128,9 @@ def test_deepseek_v4_model_ulysses_sliding_window_mask_does_not_double_scale(mon
 
 
 def test_deepseek_v4_compression_cache_state_lifecycle():
-    """Attached compression state must stay in sync across cache reorder/select/repeat/reset."""
+    """Attached compression state must stay in sync across cache reorder/select/repeat/reset and deepcopy."""
+    import copy
+
     from transformers import DynamicCache
 
     from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import _get_compression_cache_state
@@ -1155,7 +1157,22 @@ def test_deepseek_v4_compression_cache_state_lifecycle():
     orig_comp = state.compressed_kv["compressor"].clone()
     orig_ov = state.overlap_kv["compressor"].clone()
 
+    # Deep-copying a prefilled cache must rebind lifecycle hooks to the copied layer/state.
+    copied_cache = copy.deepcopy(cache)
+    copied_state = copied_cache.layers[0]._veomni_dsv4_state
+    assert copied_state is not state
     beam_idx = torch.tensor([1, 0])
+    copied_cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(copied_state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(copied_state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(copied_state.overlap_kv["compressor"], orig_ov[beam_idx])
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf)
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp)
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov)
+    copied_cache.reset()
+    assert copied_state.buffer_kv["compressor"] is None
+    assert state.buffer_kv["compressor"] is not None
+
     cache.reorder_cache(beam_idx)
     torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[beam_idx])
     torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[beam_idx])

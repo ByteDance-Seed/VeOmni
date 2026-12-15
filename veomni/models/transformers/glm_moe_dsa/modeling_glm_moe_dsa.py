@@ -760,6 +760,23 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
 # ======================================================================
 
 
+def _is_cache_empty(past_key_values: Cache | None) -> bool:
+    """Return True when ``past_key_values`` has no cached tokens, without syncing device tensors."""
+    if past_key_values is None:
+        return True
+    layers = getattr(past_key_values, "layers", None)
+    if layers is not None:
+        if not layers:
+            return True
+        layer0 = layers[0]
+        if hasattr(layer0, "is_initialized") and not layer0.is_initialized:
+            return True
+        if isinstance(getattr(layer0, "cumulative_length", None), torch.Tensor):
+            return False
+    seq_len = past_key_values.get_seq_length()
+    return False if isinstance(seq_len, torch.Tensor) else seq_len == 0
+
+
 @auto_docstring
 class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
     def __init__(self, config: GlmMoeDsaConfig):
@@ -806,44 +823,39 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            # When packed varlen metadata (``cu_seq_lens_q``) is supplied alongside a 2D
-            # mask, isolate packed documents while preserving any 0-padding entries:
-            # - all-ones 2D mask -> drop to ``None`` so ``create_causal_mask`` detects
-            #   packed boundaries from ``position_ids`` (matching HF 5.27.0's
-            #   ``create_compression_mask(..., cu_seq_lens_q=...)``).
-            # - padded 2D mask -> keep the 2D mask and overlay packed document isolation
-            #   via ``and_mask_function``.
+            # When packed varlen metadata (``cu_seq_lens_q``) is supplied:
+            # - drop a known all-ones 2D mask to ``None`` without syncing device tensors
+            # - decouple packed document isolation (``and_mask_function``) from whether a
+            #   2D mask was passed or dropped, so callers omitting ``position_ids`` still
+            #   get cross-document isolation whenever ``cu_seq_lens_q`` has >1 document.
             mask_for_causal = attention_mask
             and_mask_function = None
             cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
             if cu_seq_lens_q is not None and attention_mask is not None and attention_mask.ndim == 2:
                 is_all_ones = kwargs.get("attention_mask_is_all_ones")
-                if is_all_ones is None:
+                if is_all_ones is None and attention_mask.device.type == "cpu":
                     is_all_ones = bool(attention_mask.all())
-                if is_all_ones:
+                if is_all_ones is True:
                     mask_for_causal = None
-                elif past_key_values is None or past_key_values.get_seq_length() == 0:
-                    batch_size, seq_len = inputs_embeds.shape[:2]
-                    kv_len = seq_len
-                    if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
-                        max_cache_len = past_key_values.layers[0].get_max_length()
-                        if max_cache_len is not None and max_cache_len > kv_len:
-                            kv_len = max_cache_len
-                    if (
-                        batch_size == 1
-                        and torch.is_tensor(cu_seq_lens_q)
-                        and cu_seq_lens_q.ndim == 1
-                        and cu_seq_lens_q.numel() > 2
-                    ):
+            if cu_seq_lens_q is not None and _is_cache_empty(past_key_values):
+                batch_size, seq_len = inputs_embeds.shape[:2]
+                kv_len = seq_len
+                if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
+                    max_cache_len = past_key_values.layers[0].get_max_length()
+                    if max_cache_len is not None and max_cache_len > kv_len:
+                        kv_len = max_cache_len
+                doc_ids = None
+                if batch_size == 1 and torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1:
+                    if cu_seq_lens_q.numel() > 2:
                         cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
                         positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
                         doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
-                    else:
-                        doc_ids = find_packed_sequence_indices(position_ids)
-                        if doc_ids is not None and kv_len > seq_len:
-                            doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
-                    if doc_ids is not None:
-                        and_mask_function = packed_sequence_mask_function(doc_ids)
+                elif mask_for_causal is not None:
+                    doc_ids = find_packed_sequence_indices(position_ids)
+                    if doc_ids is not None and kv_len > seq_len:
+                        doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
+                if doc_ids is not None:
+                    and_mask_function = packed_sequence_mask_function(doc_ids)
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,

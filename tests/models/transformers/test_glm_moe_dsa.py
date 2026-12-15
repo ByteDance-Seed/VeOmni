@@ -424,71 +424,85 @@ def test_glm_moe_dsa_static_cache_prefill_and_decode_matches_hf():
     reason="Accelerator StaticCache sync regression requires CUDA or NPU",
 )
 @torch.no_grad()
-def test_glm_moe_dsa_indexer_static_cache_has_no_host_sync():
-    """GlmMoeDsaIndexer StaticCache writes must keep cumulative_length on device with zero host sync."""
-    from veomni.models.transformers.glm_moe_dsa.modeling_glm_moe_dsa import (
-        GlmMoeDsaIndexer,
-        GlmMoeDsaRotaryEmbedding,
-    )
-
+def test_glm_moe_dsa_static_cache_and_packed_forward_have_no_host_sync():
+    """GlmMoeDsaModel.forward and GlmMoeDsaIndexer StaticCache writes must trigger zero host syncs."""
     device = get_device_type()
     torch.manual_seed(0)
     config = _tiny_config()
-    config._set_ops_implementation(eager_ops_config())
-    indexer = GlmMoeDsaIndexer(config, layer_idx=0).to(device).eval()
-    rotary_emb = GlmMoeDsaRotaryEmbedding(config).to(device).eval()
+    # Avoid eager MoE `.nonzero()` syncs so strict sync mode guards GlmMoeDsaModel + Indexer end-to-end.
+    config.mlp_layer_types = ["dense"] * config.num_hidden_layers
+    ours = _build_ours(config).to(device).eval()
     cache = StaticCache(config=config, max_cache_len=8)
 
-    # Pre-allocate inputs before enabling strict sync checks.
-    prefill_hs = torch.randn(1, 2, config.hidden_size, device=device)
-    prefill_q = torch.randn(1, 2, config.q_lora_rank, device=device)
-    prefill_pos = torch.tensor([[0, 1]], device=device)
-    prefill_rope = rotary_emb(prefill_hs, prefill_pos)
-    prefill_k = torch.zeros(1, config.num_key_value_heads, 2, config.qk_head_dim, device=device)
-    prefill_v = torch.zeros(1, config.num_key_value_heads, 2, config.v_head_dim, device=device)
+    prefill_ids = torch.tensor([[1, 2, 3, 4]], device=device)
+    prefill_mask = torch.tensor([[0, 1, 1, 1]], device=device)
+    cu_packed = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    decode_ids = torch.tensor([[5]], device=device)
+    decode_mask = torch.tensor([[0, 1, 1, 1, 1]], device=device)
+    cu_decode = torch.tensor([0, 1], dtype=torch.int32, device=device)
 
-    decode_hs = torch.randn(1, 1, config.hidden_size, device=device)
-    decode_q = torch.randn(1, 1, config.q_lora_rank, device=device)
-    decode_pos = torch.tensor([[2]], device=device)
-    decode_rope = rotary_emb(decode_hs, decode_pos)
-    decode_k = torch.zeros(1, config.num_key_value_heads, 1, config.qk_head_dim, device=device)
-    decode_v = torch.zeros(1, config.num_key_value_heads, 1, config.v_head_dim, device=device)
+    # One-time prefill initializes StaticCache storage (HF lazy_initialization copies cumulative_length to device).
+    ours.model(
+        input_ids=prefill_ids,
+        attention_mask=prefill_mask,
+        past_key_values=cache,
+        use_cache=True,
+        cu_seq_lens_q=cu_packed,
+    )
 
     torch_device = get_torch_device()
     has_sync_debug = hasattr(torch_device, "get_sync_debug_mode")
 
-    def _run_indexer_no_sync(hs, q_resid, rope, pos):
+    def _run_no_sync(fn):
         if not has_sync_debug:
-            return indexer(hs, q_resid, rope, None, pos, past_key_values=cache)
+            return fn()
         prev_mode = torch_device.get_sync_debug_mode()
         torch_device.set_sync_debug_mode("error")
         try:
-            return indexer(hs, q_resid, rope, None, pos, past_key_values=cache)
+            return fn()
         finally:
             torch_device.set_sync_debug_mode(prev_mode)
 
-    cache.update(prefill_k, prefill_v, 0)
-    prefill_topk = _run_indexer_no_sync(prefill_hs, prefill_q, prefill_rope, prefill_pos)
-    assert prefill_topk.shape == (1, 2, config.index_topk)
+    # Decode with initialized StaticCache + 2D mask + cu_seq_lens_q (omitting attention_mask_is_all_ones)
+    # guards bool(attention_mask.all()), _is_cache_empty(), and GlmMoeDsaIndexer write_offset.
+    decode_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=decode_ids,
+            attention_mask=decode_mask,
+            past_key_values=cache,
+            use_cache=True,
+            cu_seq_lens_q=cu_decode,
+        )
+    )
+    assert decode_out.last_hidden_state.shape == (1, 1, config.hidden_size)
 
-    cache.update(decode_k, decode_v, 0)
-    decode_topk = _run_indexer_no_sync(decode_hs, decode_q, decode_rope, decode_pos)
-    assert decode_topk.shape == (1, 1, config.index_topk)
+    # No-cache packed 2D mask forward (omitting attention_mask_is_all_ones) guards searchsorted doc_ids.
+    packed_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=prefill_ids,
+            attention_mask=prefill_mask,
+            use_cache=False,
+            cu_seq_lens_q=cu_packed,
+        )
+    )
+    assert packed_out.last_hidden_state.shape == (1, 4, config.hidden_size)
 
     compressed = cache.layers[0].compressed_states["indexer"]
     assert compressed.device.type == device
     assert compressed.shape == (1, 8, config.index_head_dim)
-    assert compressed[:, :3].abs().sum() > 0
-    assert (compressed[:, 3:] == 0).all()
+    assert compressed[:, :5].abs().sum() > 0
+    assert (compressed[:, 5:] == 0).all()
 
 
 def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
-    """Single-doc, multi-doc, and static-cache padded 2D masks must mask padding and isolate docs."""
+    """Single-doc, multi-doc, all-ones, mask=None, and static-cache packed cu_seq_lens must isolate docs."""
     torch.manual_seed(0)
     config = _tiny_config()
+    config.mlp_layer_types = ["dense"] * config.num_hidden_layers
     ours = _build_ours(config).eval()
 
     ids_a = torch.tensor([[5, 6, 7]])
+    ids_a_alt = torch.tensor([[11, 12, 13]])
     mask_a = torch.tensor([[0, 1, 1]])
     pos_a = torch.tensor([[0, 1, 2]])
     ids_b = torch.tensor([[8, 9, 10]])
@@ -496,8 +510,10 @@ def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
     pos_b = torch.tensor([[0, 1, 2]])
 
     packed_ids = torch.cat([ids_a, ids_b], dim=1)
+    packed_ids_alt = torch.cat([ids_a_alt, ids_b], dim=1)
     packed_mask = torch.cat([mask_a, mask_b], dim=1)
     packed_pos = torch.cat([pos_a, pos_b], dim=1)
+    all_ones_mask = torch.ones_like(packed_ids)
     cu_single = torch.tensor([0, 3], dtype=torch.int32)
     cu_packed = torch.tensor([0, 3, 6], dtype=torch.int32)
 
@@ -536,6 +552,27 @@ def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
             past_key_values=static_cache,
             use_cache=True,
         ).logits
+        # Omitting position_ids with attention_mask=None or all-ones 2D mask must still isolate packed docs.
+        for extra_kwargs in (
+            {"attention_mask": None},
+            {"attention_mask": all_ones_mask},
+            {"attention_mask": all_ones_mask, "attention_mask_is_all_ones": True},
+        ):
+            out_orig = ours(
+                input_ids=packed_ids,
+                cu_seq_lens_q=cu_packed,
+                cu_seq_lens_k=cu_packed,
+                use_cache=False,
+                **extra_kwargs,
+            ).logits
+            out_alt = ours(
+                input_ids=packed_ids_alt,
+                cu_seq_lens_q=cu_packed,
+                cu_seq_lens_k=cu_packed,
+                use_cache=False,
+                **extra_kwargs,
+            ).logits
+            torch.testing.assert_close(out_orig[:, 3:], out_alt[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(single_with_cu, separate_a, atol=0.0, rtol=0.0)
     torch.testing.assert_close(packed_out[:, 1:3], separate_a[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
     torch.testing.assert_close(packed_out[:, 4:6], separate_b[:, 1:3], atol=EAGER_ATOL, rtol=EAGER_RTOL)

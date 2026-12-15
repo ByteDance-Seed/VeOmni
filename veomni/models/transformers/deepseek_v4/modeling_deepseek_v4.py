@@ -16,7 +16,7 @@
 # Base-Transformers-Version: 5.27.0
 
 from functools import partial
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Optional
 
 import torch
@@ -289,6 +289,22 @@ class _DeepseekV4CompressionCacheState:
         return prior_kv, prior_gate
 
 
+def _make_dsv4_cache_lifecycle_hook(method_name: str):
+    def _hook(self, *args, **kwargs):
+        res = getattr(type(self), method_name)(self, *args, **kwargs)
+        getattr(self._veomni_dsv4_state, method_name)(*args, **kwargs)
+        return res
+
+    _hook.__name__ = method_name
+    return _hook
+
+
+_DSV4_CACHE_LIFECYCLE_HOOKS = {
+    name: _make_dsv4_cache_lifecycle_hook(name)
+    for name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave")
+}
+
+
 def _get_compression_cache_state(
     past_key_values: Cache | None,
     layer_idx: int,
@@ -303,17 +319,9 @@ def _get_compression_cache_state(
     if state is None:
         state = _DeepseekV4CompressionCacheState(compress_rate, has_overlap=has_overlap)
         cache_layer._veomni_dsv4_state = state
-        for method_name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave"):
-            orig_method = getattr(cache_layer, method_name, None)
-            if callable(orig_method):
-                state_method = getattr(state, method_name)
-
-                def _wrapped(*args, _orig=orig_method, _state_fn=state_method, **kwargs):
-                    res = _orig(*args, **kwargs)
-                    _state_fn(*args, **kwargs)
-                    return res
-
-                setattr(cache_layer, method_name, _wrapped)
+        for method_name, hook in _DSV4_CACHE_LIFECYCLE_HOOKS.items():
+            if callable(getattr(type(cache_layer), method_name, None)):
+                setattr(cache_layer, method_name, MethodType(hook, cache_layer))
     return state
 
 
