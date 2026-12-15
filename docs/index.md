@@ -24,6 +24,9 @@ usage/arguments.md
 usage/ops.md
 usage/parallelism.md
 usage/checkpoint.md
+usage/checkpoint_scheduler_recipes.md
+usage/dpo_producer_contract.md
+usage/exact_data_resume.md
 usage/trainer.md
 usage/adding_models.md
 usage/multimodal_data_processing.md
@@ -125,6 +128,14 @@ seed_omni/models/llada_moe.md
 seed_omni/models/llada_v.md
 seed_omni/models/llada2_uni.md
 seed_omni/models/diffusion_gemma.md
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Design Notes
+
+design/rank_local_adamw_checkpoint_adapter.md
+design/selective_expert_cpu_offload.md
 ```
 
 ---
