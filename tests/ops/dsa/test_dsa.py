@@ -880,6 +880,35 @@ def test_dsa_indexer_glm_eager_underfull_topk_does_not_select_future():
     assert not (first > 0).any()
 
 
+@pytest.mark.parametrize("blocked", (False, float("-inf"), torch.finfo(torch.float16).min), ids=["bool", "inf", "min"])
+def test_dsa_indexer_glm_eager_excludes_masked_keys(blocked):
+    q = torch.ones(1, 2, 1, 1)
+    k = torch.tensor([[[1.0], [8.0], [4.0]]])
+    w = torch.ones(1, 2, 1)
+    # Include a trailing padded KV slot to verify mask slicing to kv_len.
+    mask = torch.tensor([[[True, False, True, True], [False, False, False, True]]])
+    if blocked is not False:
+        dtype = torch.float32 if blocked == float("-inf") else torch.float16
+        mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, blocked)
+
+    indexer = resolve_op("dsa_indexer", "glm", "eager").wrapper
+    indices = indexer(q, k, w, top_k=3, attention_mask=mask)
+
+    assert indices.tolist() == [[[2, 0, -1], [-1, -1, -1]]]
+
+
+def test_dsa_indexer_glm_eager_neginf_mask_blocks_overflowing_score():
+    q = torch.full((1, 1, 1, 1), 1e10)
+    k = torch.tensor([[[1.0], [1e38], [4.0]]])
+    w = torch.ones(1, 1, 1)
+    mask = torch.tensor([[[0.0, float("-inf"), 0.0]]])
+
+    indexer = resolve_op("dsa_indexer", "glm", "eager").wrapper
+    indices = indexer(q, k, w, top_k=2, attention_mask=mask)
+
+    assert indices.tolist() == [[[2, 0]]]
+
+
 def test_dsa_glm_indexer_attention_early_query_has_zero_future_kv_grad():
     """Indexer → attention: first query sees only KV 0, not the later values."""
     seq_len = 4
@@ -957,6 +986,29 @@ def test_dsa_attention_glm_eager_matches_hf_mask_path():
     eager_grads = torch.autograd.grad(ours, (q_pe_e, k_pe_e, kv_e, q_nope_e), grad_outputs=grad_output)
     for actual, expected in zip(eager_grads, hf_grads, strict=True):
         torch.testing.assert_close(actual, expected, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.parametrize("blocked", (False, float("-inf"), torch.finfo(torch.float32).min), ids=["bool", "inf", "min"])
+def test_dsa_attention_glm_eager_intersects_topk_with_mask(blocked):
+    q_pe = torch.tensor([[[[0.5]], [[-0.25]]]], requires_grad=True)
+    q_nope = torch.tensor([[[[0.75]], [[1.25]]]], requires_grad=True)
+    k_pe = torch.tensor([[[[0.5]], [[1.5]], [[-0.5]]]], requires_grad=True)
+    kv_cache = torch.tensor([[[[1.0]], [[8.0]], [[4.0]]]], requires_grad=True)
+    indices = torch.tensor([[[0, 1], [0, 1]]], dtype=torch.int32)
+    mask = torch.tensor([[[[True, False, True], [False, False, False]]]])
+    if blocked is not False:
+        mask = torch.zeros_like(mask, dtype=torch.float32).masked_fill(~mask, blocked)
+
+    attention = resolve_op("dsa_attention", "glm", "eager").wrapper
+    out, weights = attention(q_pe, k_pe, kv_cache, q_nope, indices, attention_mask=mask, return_attn_weights=True)
+
+    assert torch.equal(weights, torch.tensor([[[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]]))
+    assert torch.equal(out, torch.tensor([[[[1.0]], [[0.0]]]]))
+    out.sum().backward()
+    assert all(torch.isfinite(tensor.grad).all() for tensor in (q_pe, q_nope, k_pe, kv_cache))
+    assert torch.equal(kv_cache.grad.flatten(), torch.tensor([1.0, 0.0, 0.0]))
+    assert torch.equal(k_pe.grad[:, 1], torch.zeros_like(k_pe.grad[:, 1]))
+    assert all(torch.equal(tensor.grad, torch.zeros_like(tensor)) for tensor in (q_pe, q_nope, k_pe))
 
 
 def test_dsa_attention_glm_eager_training_dropout_zeros_output_and_grads():
