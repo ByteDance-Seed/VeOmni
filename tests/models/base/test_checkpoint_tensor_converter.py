@@ -77,6 +77,7 @@ from veomni.models.transformers.qwen3_vl_moe.checkpoint_tensor_converter import 
     create_qwen3_vl_moe_checkpoint_tensor_converter,
 )
 from veomni.ops import OpsSelection, SiteOverride
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 # ---------------------------------------------------------------------------
@@ -1390,6 +1391,18 @@ class TestDeepseekV4ConverterConvert:
             assert scale.grad is not None
         finally:
             _get_fp8_decode_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU FP8/UE8M0 dequant integration test requires Ascend NPU")
+    def test_dequantizes_scaled_fp8_weight_on_npu(self):
+        weight_cpu = _to_fp8(torch.arange(16, dtype=torch.float32).reshape(4, 4))
+        scale_cpu = torch.tensor([[1.0, 2.0], [4.0, 8.0]], dtype=torch.float32).to(torch.float8_e8m0fnu)
+        expected = _dequantize_scaled_weight(weight_cpu, scale_cpu)
+
+        weight_npu = weight_cpu.view(torch.uint8).to("npu").view(weight_cpu.dtype)
+        scale_npu = scale_cpu.view(torch.uint8).to("npu").view(scale_cpu.dtype)
+        actual = _dequantize_scaled_weight(weight_npu, scale_npu).cpu()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dequantizes_conventional_int8_weight_without_unpacking(self):

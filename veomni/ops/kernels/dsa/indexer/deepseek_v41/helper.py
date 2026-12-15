@@ -107,6 +107,7 @@ def select_topk_from_scores(
     inplace_mask: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
     """Run optional two-stage candidate filtering and sorted top-k selection on ``scores[B, S, C]``."""
+    on_npu = _use_npu_topk_workaround(scores)
     mask_value = topk_mask_value(scores)
     emitted: Tensor | None = None
     ranked = scores
@@ -126,6 +127,10 @@ def select_topk_from_scores(
             inplace=inplace_mask,
             mask_value=mask_value,
         )
+    if on_npu:
+        # Guard callers that pass -inf-masked scores directly so Ascend TopKV2
+        # never receives non-finite -inf inputs on NPU.
+        ranked = ranked.clamp_min(mask_value)
 
     topk_res = ranked.topk(topk, dim=-1, sorted=False)
     selected, order = topk_res.indices.sort(dim=-1)

@@ -51,6 +51,7 @@ from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import (
 from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import image_token_types
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.ops import VeomniOp
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1244,3 +1245,44 @@ class TestReviewRegressions:
 
         empty_topk = dense_sparse_mqa_target(q[:, :4], kv, torch.empty(batch, 4, 0, dtype=torch.int32), lse[:, :4])
         assert empty_topk.shape == (batch, 4, 0) and empty_topk.dtype == torch.float32
+
+    def test_encode_ue8m0_bits_matches_native_cast(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import _encode_ue8m0_bits
+
+        vals = [2.0**e for e in range(-127, 128)] + [float("inf"), float("nan")]
+        scales = torch.tensor(vals, dtype=torch.float32)
+        expected = scales.to(torch.float8_e8m0fnu).view(torch.uint8)
+        actual = _encode_ue8m0_bits(scales).view(torch.uint8)
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU quantized export round-trip requires Ascend NPU")
+    def test_quant_blockwise_roundtrip_on_npu(self):
+        from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
+            dequant_fp4_blockwise,
+            dequant_fp8_blockwise,
+            quant_fp4_blockwise,
+            quant_fp8_blockwise,
+        )
+
+        torch.manual_seed(37)
+        weight_cpu = torch.randn(32, 64, dtype=torch.bfloat16)
+        weight_npu = weight_cpu.to("npu")
+
+        q8_ref, s8_ref = quant_fp8_blockwise(weight_cpu, (32, 32))
+        q8_npu, s8_npu = quant_fp8_blockwise(weight_npu, (32, 32))
+        assert torch.equal(q8_npu.view(torch.uint8).cpu(), q8_ref.view(torch.uint8))
+        assert torch.equal(s8_npu.view(torch.uint8).cpu(), s8_ref.view(torch.uint8))
+        assert torch.equal(
+            dequant_fp8_blockwise(q8_npu, s8_npu).cpu(),
+            dequant_fp8_blockwise(q8_ref, s8_ref),
+        )
+
+        q4_ref, s4_ref = quant_fp4_blockwise(weight_cpu, block=32)
+        q4_npu, s4_npu = quant_fp4_blockwise(weight_npu, block=32)
+        assert torch.equal(q4_npu.cpu(), q4_ref)
+        assert torch.equal(s4_npu.view(torch.uint8).cpu(), s4_ref.view(torch.uint8))
+        assert torch.equal(
+            dequant_fp4_blockwise(q4_npu, s4_npu).cpu(),
+            dequant_fp4_blockwise(q4_ref, s4_ref),
+        )

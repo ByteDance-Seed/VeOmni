@@ -156,7 +156,7 @@ def wrapper(
         if is_candidate_source:
             num_blocks = (
                 0
-                if compressed_len == 0 or candidate_block_size <= 0
+                if compressed_len == 0 or topk == 0 or candidate_block_size <= 0
                 else (compressed_len + candidate_block_size - 1) // candidate_block_size
             )
             emitted = torch.empty((batch, seq_len, num_blocks), dtype=torch.bool, device=device)

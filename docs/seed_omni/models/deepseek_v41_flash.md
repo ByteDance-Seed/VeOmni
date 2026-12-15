@@ -196,9 +196,17 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
   On Ascend NPU, set `dsa_indexer_implementation: eager`,
   `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
   `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
-  GPU-only op selections in the shipped recipes (`mhc_implementation`,
-  `gated_mlp_implementation`, `rotary_pos_emb_implementation`,
-  `rms_norm_implementation`) with NPU-supported values (`eager` / `torch_npu` /
-  `cann`); the eager DSA indexer/attention paths chunk and checkpoint along the
-  query/key axes and the shared block dequantizer decodes FP8/UE8M0 tensors via
-  a cached device LUT.
+  GPU-only op selections in the shipped recipes with NPU-supported values:
+  - `deepseek_v41_llm` / `deepseek_v41_mtp`: `mhc_implementation`,
+    `gated_mlp_implementation`, `rotary_pos_emb_implementation`, and
+    `rms_norm_implementation` (`eager` / `torch_npu` / `cann`);
+  - `deepseek_v41_text_encoder`: `cross_entropy_loss_implementation: liger_kernel`
+    → `chunk_loss` (or `eager`);
+  - `deepseek_v41_vision`: `attn_implementation: flash_attention_2` → an
+    NPU-supported attention implementation (e.g., `npu_fusion_attention` /
+    `sdpa` / `eager`).
+  The eager DSA indexer/attention paths chunk and checkpoint along the query/key
+  axes, the shared block dequantizer decodes FP8/UE8M0 tensors via a cached
+  device LUT, and quantized HF export (`quant_fp8_blockwise` /
+  `quant_fp4_blockwise`) encodes UE8M0 scales bitwise and offloads FP8 casts on
+  NPU.

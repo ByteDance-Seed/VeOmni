@@ -64,7 +64,7 @@ from veomni.ops.kernels.dsa.mask import (
 )
 from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
 from veomni.ops.kernels.dsa.topk import mask_unselectable_topk_indices
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 # Installed Transformers implementations provide the DeepSeek-V4 and GLM eager references.
@@ -1403,8 +1403,7 @@ def test_dsa_indexer_deepseek_v41_bounded_matches_eager_and_handles_empty_seq(mo
         assert torch.allclose(g_chk, g_ref, atol=1e-5, rtol=1e-5)
 
     # Consumer stage with finite NPU sentinel mask still marks filtered-out slots as -1.
-    monkeypatch.setattr(v41_helper, "topk_mask_value", lambda t: float(torch.finfo(t.dtype).min))
-    monkeypatch.setattr(v41_eager, "topk_mask_value", lambda t: float(torch.finfo(t.dtype).min))
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
     sparse_cand = torch.zeros_like(cand_ref)
     sparse_cand[..., 0] = True
     idxs_cons, scores_cons, emitted = v41_eager._bounded_indexer(
@@ -1442,6 +1441,23 @@ def test_dsa_indexer_deepseek_v41_bounded_matches_eager_and_handles_empty_seq(mo
     assert e_idxs.shape == (batch, 0, topk)
     assert e_scores is not None and e_scores.shape == (batch, 0, topk)
     assert e_cand is not None and e_cand.shape == (batch, 0, 5)
+
+    # Zero topk with non-empty query/key returns zero-width emitted mask (no uninitialized bools).
+    z_idxs, z_scores, z_cand = v41_eager.wrapper(
+        q,
+        k,
+        w,
+        range_starts,
+        range_ends,
+        topk=0,
+        return_scores=True,
+        candidate_block_size=4,
+        candidate_topk_blocks=2,
+        is_candidate_source=True,
+    )
+    assert z_idxs.shape == (batch, seq_len, 0)
+    assert z_scores is not None and z_scores.shape == (batch, seq_len, 0)
+    assert z_cand is not None and z_cand.shape == (batch, seq_len, 0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1504,3 +1520,73 @@ def test_select_candidate_blocks_npu_finite_sentinel_and_tail_pad_match_referenc
 
     assert torch.equal(actual, expected)
     assert not actual[0, 0].any()
+
+    # ``select_topk_from_scores`` also clamps caller-supplied -inf scores on NPU.
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: False)
+    ref_sel, ref_reach, ref_idxs, _ = v41_helper.select_topk_from_scores(
+        scores, starts, ends, topk=4, inplace_mask=False
+    )
+    monkeypatch.setattr(v41_helper, "_use_npu_topk_workaround", lambda _t: True)
+    npu_sel, npu_reach, npu_idxs, _ = v41_helper.select_topk_from_scores(
+        scores, starts, ends, topk=4, inplace_mask=False
+    )
+    assert torch.equal(npu_idxs, ref_idxs)
+    assert torch.equal(npu_reach, ref_reach)
+    assert torch.equal(npu_sel[ref_reach], ref_sel[ref_reach])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU DSA device smoke test requires Ascend NPU")
+def test_dsa_deepseek_v41_npu_device_smoke():
+    """Real NPU tensors exercise NPU dispatch in v41 indexer and chunked sparse attention."""
+    from veomni.ops.kernels.dsa.attention.deepseek_v4 import eager as dsa_attn_eager
+    from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as v41_eager
+
+    torch.manual_seed(31)
+    # Use seq_len > SPARSE_QUERY_CHUNK (128) so NPU wrapper enters _chunked_dense_sparse_attn.
+    batch, seq_len, heads, dim, comp_len, topk = 1, 140, 4, 16, 48, 8
+    q_idx = torch.randn(batch, seq_len, heads, dim)
+    k_idx = torch.randn(batch, comp_len, dim)
+    w_idx = torch.randn(batch, seq_len, heads) * 0.2
+    range_starts = torch.zeros(seq_len, dtype=torch.int32)
+    range_ends = torch.arange(1, seq_len + 1, dtype=torch.int32).clamp_max(comp_len)
+
+    idxs_cpu, scores_cpu, cand_cpu = v41_eager.wrapper(
+        q_idx,
+        k_idx,
+        w_idx,
+        range_starts,
+        range_ends,
+        topk,
+        return_scores=True,
+        candidate_block_size=8,
+        candidate_topk_blocks=4,
+        is_candidate_source=True,
+    )
+    idxs_npu, scores_npu, cand_npu = v41_eager.wrapper(
+        q_idx.to("npu"),
+        k_idx.to("npu"),
+        w_idx.to("npu"),
+        range_starts.to("npu"),
+        range_ends.to("npu"),
+        topk,
+        return_scores=True,
+        candidate_block_size=8,
+        candidate_topk_blocks=4,
+        is_candidate_source=True,
+    )
+    assert torch.equal(idxs_npu.cpu(), idxs_cpu)
+    assert cand_npu is not None and cand_cpu is not None and torch.equal(cand_npu.cpu(), cand_cpu)
+    valid = idxs_cpu >= 0
+    assert scores_npu is not None and scores_cpu is not None
+    assert torch.allclose(scores_npu.cpu()[valid], scores_cpu[valid], atol=1e-4, rtol=1e-4)
+
+    q_attn = torch.randn(batch, seq_len, heads, dim)
+    kv_attn = torch.randn(batch, comp_len, dim)
+    sink = torch.randn(heads) * 0.2
+    out_cpu, lse_cpu = dsa_attn_eager.wrapper(q_attn, kv_attn, None, sink, topk_idxs=idxs_cpu, return_lse=True)
+    out_npu, lse_npu = dsa_attn_eager.wrapper(
+        q_attn.to("npu"), kv_attn.to("npu"), None, sink.to("npu"), topk_idxs=idxs_npu, return_lse=True
+    )
+    assert torch.allclose(out_npu.cpu(), out_cpu, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(lse_npu.cpu(), lse_cpu, atol=1e-4, rtol=1e-4)

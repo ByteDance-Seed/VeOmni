@@ -194,6 +194,30 @@ def _ue8m0_scale(amax: torch.Tensor, element_max: float) -> torch.Tensor:
     return torch.exp2(torch.ceil(torch.log2(amax.clamp_min(_MIN_AMAX) / element_max)))
 
 
+def _encode_ue8m0_bits(scale: torch.Tensor) -> torch.Tensor:
+    """Bitwise power-of-two FP32 -> ``float8_e8m0fnu`` conversion for Ascend NPU."""
+    # Power-of-two FP32 values store their exact biased exponent in bits 30..23,
+    # matching the UE8M0 bit pattern across 2^-127..2^127 and NaN/inf (0xFF).
+    exp_bits = (scale.contiguous().float().view(torch.int32) >> 23) & 0xFF
+    return exp_bits.to(torch.uint8).view(torch.float8_e8m0fnu)
+
+
+def _encode_ue8m0(scale: torch.Tensor) -> torch.Tensor:
+    """Convert a power-of-two FP32 scale tensor to ``float8_e8m0fnu``."""
+    if scale.device.type != "npu":
+        return scale.to(torch.float8_e8m0fnu)
+    return _encode_ue8m0_bits(scale)
+
+
+def _encode_fp8_e4m3(values: torch.Tensor) -> torch.Tensor:
+    """Convert FP32 values to ``float8_e4m3fn``, offloading the cast to CPU on NPU."""
+    if values.device.type != "npu":
+        return values.to(torch.float8_e4m3fn)
+    # Ascend 910B CANN lacks native float8_e4m3fn casts; checkpoint export runs off
+    # the training hot loop, so cast on CPU and transfer the 1-byte payload via uint8.
+    return values.cpu().to(torch.float8_e4m3fn).view(torch.uint8).to(values.device).view(torch.float8_e4m3fn)
+
+
 def quant_fp8_blockwise(
     weight: torch.Tensor,
     block: tuple[int, int] = (32, 32),
@@ -207,8 +231,8 @@ def quant_fp8_blockwise(
     blocked = weight.float().unflatten(0, (-1, out_block)).unflatten(-1, (-1, in_block))
     scale = _ue8m0_scale(blocked.abs().amax(dim=(1, 3)), FP8_E4M3_MAX)
     values = (blocked / scale[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
-    quantized = values.flatten(2, 3).flatten(0, 1).to(torch.float8_e4m3fn)
-    return quantized, scale.to(torch.float8_e8m0fnu)
+    quantized = _encode_fp8_e4m3(values.flatten(2, 3).flatten(0, 1))
+    return quantized, _encode_ue8m0(scale)
 
 
 def quant_fp4_blockwise(weight: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
@@ -229,7 +253,7 @@ def quant_fp4_blockwise(weight: torch.Tensor, block: int = 32) -> tuple[torch.Te
     codes = codes + odd_ties.to(torch.uint8)
     codes = codes | torch.signbit(values).to(torch.uint8) << 3
     packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
-    return packed.view(torch.int8), scale.to(torch.float8_e8m0fnu)
+    return packed.view(torch.int8), _encode_ue8m0(scale)
 
 
 def fuse_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
