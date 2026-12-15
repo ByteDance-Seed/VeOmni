@@ -1584,9 +1584,28 @@ def test_dsa_deepseek_v41_npu_device_smoke():
     q_attn = torch.randn(batch, seq_len, heads, dim)
     kv_attn = torch.randn(batch, comp_len, dim)
     sink = torch.randn(heads) * 0.2
-    out_cpu, lse_cpu = dsa_attn_eager.wrapper(q_attn, kv_attn, None, sink, topk_idxs=idxs_cpu, return_lse=True)
+    position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(batch, -1)
+    out_cpu, lse_cpu = dsa_attn_eager.wrapper(
+        q_attn,
+        kv_attn,
+        None,
+        sink,
+        position_ids,
+        sliding_window=1,
+        compress_ratio=1,
+        topk_idxs=idxs_cpu,
+        return_lse=True,
+    )
     out_npu, lse_npu = dsa_attn_eager.wrapper(
-        q_attn.to("npu"), kv_attn.to("npu"), None, sink.to("npu"), topk_idxs=idxs_npu, return_lse=True
+        q_attn.to("npu"),
+        kv_attn.to("npu"),
+        None,
+        sink.to("npu"),
+        position_ids.to("npu"),
+        sliding_window=1,
+        compress_ratio=1,
+        topk_idxs=idxs_npu,
+        return_lse=True,
     )
     assert torch.allclose(out_npu.cpu(), out_cpu, atol=1e-4, rtol=1e-4)
     assert torch.allclose(lse_npu.cpu(), lse_cpu, atol=1e-4, rtol=1e-4)
