@@ -151,6 +151,8 @@ def collate_audio_jev_metadata(
     Runs CPU-side in the collator after packing. It validates that every audio
     placeholder span in ``input_ids`` matches the encoded token count, then
     writes ``batch["multimodal_metadata"]`` and drops the raw audio fields.
+    ``input_ids`` may carry a trailing ``pad_to_length`` padding tail; decision
+    positions stay at the ends of the real samples.
     """
     if any(value for value in sp_pad.values()):
         raise ValueError("qwen_audio_jev does not support sequence-parallel padding.")
@@ -168,9 +170,9 @@ def collate_audio_jev_metadata(
         raise ValueError("Packed audio attachment counts do not match the packed samples.")
     if spans.shape != (len(feature_lengths), 2):
         raise ValueError(f"Expected audio_spans [{len(feature_lengths)}, 2], got {tuple(spans.shape)}.")
-    if sum(sample_lengths) != input_ids.shape[-1]:
+    if sum(sample_lengths) > input_ids.shape[-1]:
         raise ValueError(
-            f"Packed sample lengths sum to {sum(sample_lengths)}, but input_ids has {input_ids.shape[-1]} tokens."
+            f"Packed sample lengths sum to {sum(sample_lengths)}, more than input_ids' {input_ids.shape[-1]} tokens."
         )
 
     speech_features = []
@@ -233,54 +235,73 @@ def qwen_audio_jev_decision_loss(
     noul_labels: torch.Tensor | None = None,
     score_labels: torch.Tensor | None = None,
     score_counts: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
-    """Mean supervised loss per decision head over the active rows of a micro batch.
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Supervised Jev loss over the active rows of a micro batch.
 
-    Each head returns a mean over its active samples (``IGNORE_INDEX`` marks
-    inactive rows), or an exact zero when the micro batch has none. VeOmni's
-    ``mean_global_loss`` then reweights each head by its global active-sample
-    count across micro batches and DP ranks, so the total equals the mean over
-    all supervised questions in the step.
+    Returns ``({"jev_loss": loss}, aux_metrics)``. ``jev_loss`` is the sum of the
+    active per-row losses divided by the number of supervised rows (a row has
+    any active head, i.e. a label other than ``IGNORE_INDEX``), so VeOmni's
+    ``mean_global_loss`` reweights it by the global supervised-row count
+    (``jev_labels``) across micro batches and DP ranks and yields the global mean
+    over all supervised questions. The per-head means in ``aux_metrics`` are
+    diagnostic only.
+
+    Per-row math avoids boolean row selection, whose nonzero index build forces
+    a host-device sync on CUDA. Inactive rows use safe target indices and are
+    masked out before reduction; every head yields an exact differentiable zero
+    when it has no active rows, and targets are validated by the data transform.
     """
+    device = choice_logits.device
+    batch_size = choice_logits.shape[0]
+
     if choice_labels is None or choice_counts is None:
-        choice_loss = _zero_loss(choice_logits)
+        active_choice = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        choice_sum = _zero_loss(choice_logits)
     else:
-        active = choice_labels != IGNORE_INDEX
-        logits = choice_logits[active].float()
-        option_counts = choice_counts[active].long()
-        targets = choice_labels[active].long()
-        option_mask = torch.arange(logits.shape[-1], device=logits.device)[None, :] < option_counts[:, None]
+        active_choice = choice_labels != IGNORE_INDEX
+        option_counts = torch.where(active_choice, choice_counts, torch.zeros_like(choice_counts)).long()
+        targets = torch.where(active_choice, choice_labels, torch.zeros_like(choice_labels)).long()
+        logits = choice_logits.float()
+        option_mask = torch.arange(logits.shape[-1], device=device)[None, :] < option_counts[:, None]
         log_probs = F.log_softmax(logits.masked_fill(~option_mask, torch.finfo(logits.dtype).min), dim=-1)
-        nll = -log_probs.gather(-1, targets[:, None]).squeeze(-1)
-        choice_loss = nll.sum() / active.sum().clamp_min(1).float()
+        row_loss = -log_probs.gather(-1, targets[:, None]).squeeze(-1)
+        choice_sum = (row_loss * active_choice.float()).sum()
 
     if noul_labels is None:
-        noul_loss = _zero_loss(noul_logits)
+        active_noul = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        noul_sum = _zero_loss(noul_logits)
     else:
-        active = noul_labels != IGNORE_INDEX
-        logits = noul_logits[active].float()
-        targets = noul_labels[active].float()
-        noul_loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="sum") / (
-            active.sum().clamp_min(1).float()
-        )
+        active_noul = noul_labels != IGNORE_INDEX
+        targets = torch.where(active_noul, noul_labels, torch.zeros_like(noul_labels)).float()
+        row_loss = F.binary_cross_entropy_with_logits(noul_logits.float(), targets, reduction="none")
+        noul_sum = (row_loss * active_noul.float()).sum()
 
     if score_labels is None or score_counts is None:
-        score_loss = _zero_loss(score_logits)
+        active_score = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        score_sum = _zero_loss(score_logits)
     else:
-        active = score_labels != IGNORE_INDEX
-        logits = score_logits[active].float()
-        level_counts = score_counts[active].long()
-        targets = score_labels[active].float()
+        active_score = score_labels != IGNORE_INDEX
+        level_counts = torch.where(active_score, score_counts, torch.zeros_like(score_counts)).long()
+        targets = torch.where(active_score, score_labels, torch.zeros_like(score_labels)).float()
         lower = targets.floor()
         fraction = targets - lower
-        distribution = torch.zeros_like(logits)
-        distribution.scatter_add_(-1, lower.long()[:, None], (1.0 - fraction)[:, None])
-        distribution.scatter_add_(-1, targets.ceil().long()[:, None], fraction[:, None])
-        level_mask = torch.arange(logits.shape[-1], device=logits.device)[None, :] < level_counts[:, None]
+        levels = torch.arange(score_logits.shape[-1], device=device)[None, :]
+        distribution = (levels == lower.long()[:, None]).float() * (1.0 - fraction)[:, None]
+        distribution = distribution + (levels == targets.ceil().long()[:, None]).float() * fraction[:, None]
+        level_mask = levels < level_counts[:, None]
+        logits = score_logits.float()
         log_probs = F.log_softmax(logits.masked_fill(~level_mask, torch.finfo(logits.dtype).min), dim=-1)
-        score_loss = -(distribution * log_probs).sum() / active.sum().clamp_min(1).float()
+        row_loss = -(distribution * log_probs).sum(dim=-1)
+        score_sum = (row_loss * active_score.float()).sum()
 
-    return {"choice_loss": choice_loss, "noul_loss": noul_loss, "score_loss": score_loss}
+    supervised = (active_choice | active_noul | active_score).float().sum().clamp_min(1.0)
+    losses = {"jev_loss": (choice_sum + noul_sum + score_sum) / supervised}
+    aux_metrics = {
+        "choice_loss": choice_sum / active_choice.float().sum().clamp_min(1.0),
+        "noul_loss": noul_sum / active_noul.float().sum().clamp_min(1.0),
+        "score_loss": score_sum / active_score.float().sum().clamp_min(1.0),
+    }
+    return losses, aux_metrics
 
 
 # ============================================================================
@@ -316,8 +337,14 @@ class QwenAudioJevAudioEncoder(nn.Module):
 
     def forward(self, speech: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = F.gelu(self.conv1(speech.transpose(1, 2)))
+        # conv1's bias keeps rows past the valid length non-zero; zero them so
+        # conv2 pads with zeros exactly like a single-clip (unpadded) encode,
+        # keeping batched audio features independent of the longest peer.
+        conv1_lengths = (lengths + 1) // 2
+        conv1_valid = torch.arange(x.shape[-1], device=x.device)[None, :] < conv1_lengths[:, None]
+        x = x.masked_fill(~conv1_valid[:, None, :], 0)
         x = F.gelu(self.conv2(x)).transpose(1, 2)
-        lengths = ((lengths + 1) // 2 + 1) // 2
+        lengths = (conv1_lengths + 1) // 2
         valid = torch.arange(x.shape[1], device=x.device)[None, :] < lengths[:, None]
         positions = torch.arange(x.shape[1], device=x.device)
         blocks = positions // self.block_size
@@ -358,6 +385,7 @@ class QwenAudioJevDecisionHeads(nn.Module):
 @dataclass
 class QwenAudioJevOutput(ModelOutput):
     loss: dict[str, torch.Tensor] | None = None
+    aux_metrics: dict[str, torch.Tensor] | None = None
     choice_logits: torch.Tensor | None = None
     noul_logits: torch.Tensor | None = None
     score_logits: torch.Tensor | None = None
@@ -387,7 +415,10 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
 
     def get_extra_collate_infos(self):
         # Concatenate along dim 0 so a packed micro batch keeps per-sample rows.
+        # ``jev_labels`` marks each supervised question (one active row per
+        # question) for the trainer's global loss normalization.
         return {
+            "jev_labels": (0, False, None, None),
             "choice_labels": (0, False, None, None),
             "choice_counts": (0, False, None, None),
             "noul_labels": (0, False, None, None),
@@ -543,8 +574,9 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
         score_logits = heads.score(state)
 
         loss = None
+        aux_metrics = None
         if any(tensor is not None for tensor in (choice_labels, noul_labels, score_labels)):
-            loss = qwen_audio_jev_decision_loss(
+            loss, aux_metrics = qwen_audio_jev_decision_loss(
                 choice_logits,
                 noul_logits,
                 score_logits,
@@ -556,6 +588,7 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             )
         return QwenAudioJevOutput(
             loss=loss,
+            aux_metrics=aux_metrics,
             choice_logits=choice_logits,
             noul_logits=noul_logits,
             score_logits=score_logits,
