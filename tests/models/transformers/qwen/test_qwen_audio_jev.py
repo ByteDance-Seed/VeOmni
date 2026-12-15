@@ -331,7 +331,7 @@ def test_qwen_audio_jev_matches_reference_single_request(monkeypatch):
     noul_target = torch.tensor([0.75])
     score_target = torch.tensor([1.25])
     score_counts = torch.tensor([4])
-    ours_losses = qwen_audio_jev_decision_loss(
+    ours_losses, aux_metrics = qwen_audio_jev_decision_loss(
         ours_out.choice_logits,
         ours_out.noul_logits,
         ours_out.score_logits,
@@ -347,9 +347,11 @@ def test_qwen_audio_jev_matches_reference_single_request(monkeypatch):
         "score_loss": _reference_score_loss(ref_score, score_counts, score_target),
     }
     for key, ref_loss in ref_losses.items():
-        torch.testing.assert_close(ours_losses[key], ref_loss, atol=1e-6, rtol=1e-6)
-        ours_losses[key].backward(retain_graph=True)
-        ref_loss.backward(retain_graph=True)
+        torch.testing.assert_close(aux_metrics[key], ref_loss, atol=1e-6, rtol=1e-6)
+    ref_total = sum(ref_losses.values())
+    torch.testing.assert_close(ours_losses["jev_loss"], ref_total, atol=1e-6, rtol=1e-6)
+    ours_losses["jev_loss"].backward()
+    ref_total.backward()
     for name, parameter in ours.named_parameters():
         ref_parameter = dict(reference.named_parameters())[name]
         assert parameter.grad is not None, name
@@ -389,19 +391,50 @@ def test_qwen_audio_jev_audio_encoder_padded_batch_matches_separate():
     config = _tiny_config(layer_types=["full_attention"])
     ours = _build_ours(config).eval()
     encoder, adaptor = ours.audio_encoder, ours.audio_adaptor
-    features = [torch.randn(16, 8), torch.randn(8, 8)]
+    frame_lengths = [16, 8, 6, 5]
+    features = [torch.randn(length, 8) for length in frame_lengths]
+    max_frames = max(frame_lengths)
+    padded = torch.zeros(len(features), max_frames, 8)
+    for index, item in enumerate(features):
+        padded[index, : item.shape[0]] = item
+    lengths = torch.tensor(frame_lengths)
+    weights = torch.randn(len(features), (max_frames + 7) // 8, config.hidden_size)
     with torch.no_grad():
-        padded = torch.zeros(2, 16, 8)
-        padded[0, :16] = features[0]
-        padded[1, :8] = features[1]
-        lengths = torch.tensor([16, 8])
         encoded, encoded_lengths = encoder(padded, lengths)
         adapted, out_lengths = adaptor(encoded, encoded_lengths)
-        assert out_lengths.tolist() == [2, 1]
+        assert out_lengths.tolist() == [2, 1, 1, 1]
+        separate_outputs = []
         for index, item in enumerate(features):
             item_encoded, item_lengths = encoder(item[None], torch.tensor([item.shape[0]]))
-            item_adapted, _ = adaptor(item_encoded, item_lengths)
+            item_adapted, item_out_lengths = adaptor(item_encoded, item_lengths)
+            separate_outputs.append(item_adapted[0])
             torch.testing.assert_close(adapted[index, : out_lengths[index]], item_adapted[0], atol=1e-6, rtol=1e-6)
+        assert [out.shape[0] for out in separate_outputs] == [2, 1, 1, 1]
+    # Gradients of the valid outputs also match the per-attachment runs.
+    padded_input = padded.detach().clone().requires_grad_(True)
+    encoded, encoded_lengths = encoder(padded_input, lengths)
+    adapted, out_lengths = adaptor(encoded, encoded_lengths)
+    batch_loss = sum(
+        (adapted[index, : out_lengths[index]] * weights[index, : out_lengths[index]]).sum()
+        for index in range(len(features))
+    )
+    batch_loss.backward()
+    audio_params = [
+        (name, parameter)
+        for name, parameter in ours.named_parameters()
+        if name.startswith(("audio_encoder.", "audio_adaptor."))
+    ]
+    batch_grads = {name: parameter.grad.clone() for name, parameter in audio_params}
+    ours.zero_grad(set_to_none=True)
+    separate_loss = 0
+    for index, item in enumerate(features):
+        item_input = item.detach().clone().requires_grad_(True)
+        item_encoded, item_lengths = encoder(item_input[None], torch.tensor([item.shape[0]]))
+        item_adapted, item_out_lengths = adaptor(item_encoded, item_lengths)
+        separate_loss = separate_loss + (item_adapted[0] * weights[index, : item_out_lengths[0]]).sum()
+    separate_loss.backward()
+    for name, parameter in audio_params:
+        torch.testing.assert_close(parameter.grad, batch_grads[name], atol=1e-5, rtol=1e-4, msg=name)
 
 
 def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monkeypatch):
@@ -437,6 +470,7 @@ def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monke
             "attention_mask": torch.ones(sequence_length, dtype=torch.long),
             "position_ids": torch.arange(sequence_length, dtype=torch.long),
             "labels": torch.full((sequence_length,), IGNORE_INDEX, dtype=torch.long),
+            "jev_labels": torch.tensor([0], dtype=torch.long),
             "choice_labels": choice_labels,
             "choice_counts": choice_counts,
             "noul_labels": noul_labels,
@@ -464,14 +498,16 @@ def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monke
     assert metadata["speech_lengths"].tolist() == [16, 8, 16, 8]
 
     out = ours(**batch)
-    assert set(out.loss) == {"choice_loss", "noul_loss", "score_loss"}
+    assert set(out.loss) == {"jev_loss"}
+    assert set(out.aux_metrics) == {"choice_loss", "noul_loss", "score_loss"}
+    assert batch["jev_labels"].tolist() == [0, 0, 0, 0]
     assert out.choice_logits.shape == (4, config.max_choice_options)
     assert out.noul_logits.shape == (4,)
     assert out.score_logits.shape == (4, config.max_score_levels)
     assert out.noul_logits[2].requires_grad
 
-    # Reference losses per sample (2 choice samples averaged, 1 noul, 1 score).
-    ref_losses = {}
+    # Reference losses per sample (2 choice, 1 noul, 1 score -> equal weight per question).
+    ref_losses = []
     ref_audio = []
     for sample in samples:
         lengths = sample["audio_feature_lengths"].tolist()
@@ -485,31 +521,62 @@ def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monke
         )
         ref_audio.append(state)
         if sample["choice_labels"].item() != IGNORE_INDEX:
-            ref_losses.setdefault("choice_loss", []).append(
-                _reference_choice_loss(choice_logits, sample["choice_counts"], sample["choice_labels"])
-            )
+            ref_losses.append(_reference_choice_loss(choice_logits, sample["choice_counts"], sample["choice_labels"]))
         elif sample["noul_labels"].item() != IGNORE_INDEX:
-            ref_losses["noul_loss"] = _reference_noul_loss(noul_logits, sample["noul_labels"])
+            ref_losses.append(_reference_noul_loss(noul_logits, sample["noul_labels"]))
         else:
-            ref_losses["score_loss"] = _reference_score_loss(
-                score_logits, sample["score_counts"], sample["score_labels"]
-            )
+            ref_losses.append(_reference_score_loss(score_logits, sample["score_counts"], sample["score_labels"]))
 
     torch.testing.assert_close(out.decision_state, torch.cat(ref_audio, dim=0), atol=1e-5, rtol=1e-5)
+    ref_total = torch.stack(ref_losses).mean()
+    torch.testing.assert_close(out.loss["jev_loss"], ref_total, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(
-        out.loss["choice_loss"], torch.stack(ref_losses["choice_loss"]).mean(), atol=1e-5, rtol=1e-5
+        out.aux_metrics["choice_loss"], torch.stack(ref_losses[:2]).mean(), atol=1e-5, rtol=1e-5
     )
-    torch.testing.assert_close(out.loss["noul_loss"], ref_losses["noul_loss"], atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(out.loss["score_loss"], ref_losses["score_loss"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out.aux_metrics["noul_loss"], ref_losses[2], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out.aux_metrics["score_loss"], ref_losses[3], atol=1e-5, rtol=1e-5)
 
-    total_loss = sum(out.loss.values())
-    total_loss.backward()
-    ref_total = torch.stack(ref_losses["choice_loss"]).mean() + ref_losses["noul_loss"] + ref_losses["score_loss"]
+    out.loss["jev_loss"].backward()
     ref_total.backward()
     ours_params = dict(ours.named_parameters())
     for name, ref_parameter in reference.named_parameters():
         assert ours_params[name].grad is not None, name
         torch.testing.assert_close(ours_params[name].grad, ref_parameter.grad, atol=1e-4, rtol=1e-3, msg=name)
+
+
+def test_qwen_audio_jev_decision_loss_weights_every_question_equally():
+    torch.manual_seed(5)
+    choice_logits = torch.randn(3, 6, requires_grad=True)
+    noul_logits = torch.randn(3, requires_grad=True)
+    score_logits = torch.randn(3, 4, requires_grad=True)
+    choice_labels = torch.tensor([1, 4, IGNORE_INDEX])
+    choice_counts = torch.tensor([3, 5, 0])
+    noul_labels = torch.tensor([float(IGNORE_INDEX), float(IGNORE_INDEX), 0.5])
+    score_labels = torch.tensor([float(IGNORE_INDEX), float(IGNORE_INDEX), float(IGNORE_INDEX)])
+    losses, aux_metrics = qwen_audio_jev_decision_loss(
+        choice_logits,
+        noul_logits,
+        score_logits,
+        choice_labels=choice_labels,
+        choice_counts=choice_counts,
+        noul_labels=noul_labels,
+        score_labels=score_labels,
+        score_counts=torch.zeros(3, dtype=torch.long),
+    )
+    c0 = F.cross_entropy(choice_logits[0:1, :3].float(), choice_labels[0:1])
+    c1 = F.cross_entropy(choice_logits[1:2, :5].float(), choice_labels[1:2])
+    n2 = F.binary_cross_entropy_with_logits(noul_logits[2].float(), noul_labels[2].float())
+    # 2 Choice + 1 Noul questions -> equal 1/3 weight per question.
+    torch.testing.assert_close(losses["jev_loss"], (c0 + c1 + n2) / 3, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(aux_metrics["choice_loss"], (c0 + c1) / 2, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(aux_metrics["noul_loss"], n2, atol=1e-6, rtol=1e-6)
+    assert aux_metrics["score_loss"].item() == 0.0
+    losses["jev_loss"].backward()
+    assert torch.isfinite(choice_logits.grad).all()
+    assert torch.equal(choice_logits.grad[0, 3:], torch.zeros(3))
+    assert torch.equal(choice_logits.grad[2], torch.zeros(6))
+    assert torch.equal(noul_logits.grad[:2], torch.zeros(2))
+    assert torch.equal(score_logits.grad, torch.zeros_like(score_logits))
 
 
 def test_qwen_audio_jev_decision_loss_handles_empty_heads_and_option_widths():
@@ -518,7 +585,7 @@ def test_qwen_audio_jev_decision_loss_handles_empty_heads_and_option_widths():
     score_logits = torch.randn(3, 4, requires_grad=True)
     choice_labels = torch.tensor([1, IGNORE_INDEX, 0])
     choice_counts = torch.tensor([3, 0, 5])
-    losses = qwen_audio_jev_decision_loss(
+    losses, aux_metrics = qwen_audio_jev_decision_loss(
         choice_logits,
         noul_logits,
         score_logits,
@@ -529,11 +596,11 @@ def test_qwen_audio_jev_decision_loss_handles_empty_heads_and_option_widths():
         F.cross_entropy(choice_logits[0:1, :3].float(), choice_labels[0:1])
         + F.cross_entropy(choice_logits[2:3, :5].float(), choice_labels[2:3])
     ) / 2
-    torch.testing.assert_close(losses["choice_loss"], expected, atol=1e-6, rtol=1e-6)
-    assert losses["noul_loss"].item() == 0.0
-    assert losses["score_loss"].item() == 0.0
-    total = sum(losses.values())
-    total.backward()
+    torch.testing.assert_close(losses["jev_loss"], expected, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(aux_metrics["choice_loss"], expected, atol=1e-6, rtol=1e-6)
+    assert aux_metrics["noul_loss"].item() == 0.0
+    assert aux_metrics["score_loss"].item() == 0.0
+    losses["jev_loss"].backward()
     assert torch.isfinite(choice_logits.grad).all()
     assert torch.equal(noul_logits.grad, torch.zeros_like(noul_logits))
     assert torch.equal(score_logits.grad, torch.zeros_like(score_logits))
@@ -589,6 +656,22 @@ def test_collate_audio_jev_metadata_validates_and_removes_raw_fields():
     assert metadata["feature_beg"] == [2, 5]
     assert metadata["feature_len"] == [2, 1]
     assert metadata["speech_lengths"].tolist() == [8, 4]
+
+    # A pad_to_length tail is allowed; decision positions stay at real sample ends.
+    padded_batch = {
+        "input_ids": torch.cat([input_ids, torch.zeros(1, 3, dtype=torch.long)], dim=-1),
+        "audio_features": torch.randn(12, 8),
+        "audio_feature_lengths": torch.tensor([8, 4]),
+        "audio_spans": torch.tensor([[2, 2], [1, 1]]),
+        "audio_num_attachments": torch.tensor([1, 1]),
+        "audio_sample_length": torch.tensor([4, 3]),
+    }
+    collate_audio_jev_metadata(
+        padded_batch, {"pixel_values": 0, "pixel_values_videos": 0}, window_size=64, frames_per_token=4
+    )
+    padded_metadata = padded_batch["multimodal_metadata"]
+    assert padded_metadata["decision_positions"] == [3, 6]
+    assert padded_metadata["feature_beg"] == [2, 5]
 
     broken = {
         "input_ids": input_ids.clone(),
