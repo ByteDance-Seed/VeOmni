@@ -34,6 +34,11 @@ from .common import (
 )
 
 
+def _check_finite_action(values: torch.Tensor) -> None:
+    if not torch.isfinite(values).all():
+        raise ValueError("forward dynamics action values must be finite in FP32.")
+
+
 def _read_action_file(path: str, action_dim: int) -> tuple[torch.Tensor, int]:
     """A JSON list of action rows, padded with zeros out to ``action_dim``."""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -45,6 +50,7 @@ def _read_action_file(path: str, action_dim: int) -> tuple[torch.Tensor, int]:
     raw_dim = int(raw.shape[1])
     if raw_dim > int(action_dim):
         raise ValueError(f"forward dynamics action width {raw_dim} exceeds action_dim {action_dim}.")
+    _check_finite_action(raw)
     clean = torch.zeros(int(raw.shape[0]), int(action_dim), dtype=torch.float32)
     clean[:, :raw_dim] = raw
     return clean, raw_dim
@@ -86,6 +92,8 @@ def _forward_dynamics_action(
     raw_dim = int(raw_dim)
     if raw_dim < 1 or raw_dim > int(clean.shape[1]):
         raise ValueError(f"raw_action_dim must be in 1..{int(clean.shape[1])}, got {raw_dim}.")
+    if action is not None:
+        _check_finite_action(clean[:, :raw_dim])
     clean[:, raw_dim:] = 0
     return clean, raw_dim, int(domain_id), _positive_whole(action_fps, "action_fps")
 
@@ -199,6 +207,8 @@ class ForwardDynamicsInferenceMixin:
             clean_action=clean_action,
             video_mask=video_mask,
             action_mask=action_mask,
+            clean_frames=1,
+            clean_rows=clean_action.shape[0],
             raw_dim=raw_dim,
             domain_id=domain_id,
             action_fps=action_fps,

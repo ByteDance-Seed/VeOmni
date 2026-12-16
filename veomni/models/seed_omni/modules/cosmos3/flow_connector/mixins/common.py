@@ -9,6 +9,8 @@ from typing import Any
 import torch
 from diffusers import UniPCMultistepScheduler
 
+from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY, DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
+
 from .....utils.conversation import ConversationItem
 from ...core import unpatchify_latent
 from ...item_meta import FPS_KEY
@@ -118,6 +120,8 @@ class _WamState:
     clean_action: torch.Tensor
     video_mask: torch.Tensor
     action_mask: torch.Tensor
+    clean_frames: int
+    clean_rows: int
     raw_dim: int
     domain_id: int
     action_fps: float
@@ -129,6 +133,16 @@ class _WamState:
     step_index: int
     video_scheduler: Any
     action_scheduler: Any
+
+    def action_output(self) -> dict[str, Any]:
+        return {
+            "generated_action": self.action[:, : self.raw_dim].contiguous(),
+            "generated_action_meta": {
+                DOMAIN_ID_KEY: self.domain_id,
+                ACTION_FPS_KEY: self.action_fps,
+                RAW_ACTION_DIM_KEY: self.raw_dim,
+            },
+        }
 
 
 def _prompt_embedding(conversation_list: list[Any] | None) -> torch.Tensor:
@@ -246,12 +260,9 @@ class DenoiseMixin:
     def _pin_wam(self, state: _WamState) -> None:
         """Put conditioned video frames and the action history back, and clear the padded tail."""
         state.latents = state.latents.clone()
-        clean_frames = state.video_mask.reshape(-1) > 0
-        state.latents[:, clean_frames] = state.clean_latent[:, clean_frames]
-        history = int(state.action_mask[:, 0].sum().item())
+        state.latents[:, : state.clean_frames] = state.clean_latent[:, : state.clean_frames]
         state.action = state.action.clone()
-        if history:
-            state.action[:history] = state.clean_action[:history]
+        state.action[: state.clean_rows] = state.clean_action[: state.clean_rows]
         state.action[:, state.raw_dim :] = 0
 
     def _latent_channels(self) -> int:

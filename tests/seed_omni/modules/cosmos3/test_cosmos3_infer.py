@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,7 @@ from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
 from veomni.models.seed_omni.modules.cosmos3.action.modeling import Cosmos3Action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.forward_dynamics import _forward_dynamics_action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     Cosmos3FlowConnector,
     combine_cfg,
@@ -417,6 +419,7 @@ def test_wam_graph_emits_the_clip_and_the_action():
     assert len(videos) == 1 and len(actions) == 1
     assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
     assert tuple(actions[0]["value"].shape) == (4, 4)
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 20.0}
 
 
 @torch.no_grad()
@@ -743,6 +746,7 @@ def test_inverse_dynamics_graph_emits_only_the_action():
     actions = [item for item in generated if item["type"] == "action"]
     assert videos == [] and len(actions) == 1
     assert actions[0]["value"].shape == (4, 4)
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 7, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 5.0}
 
 
 def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():
@@ -797,6 +801,21 @@ def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():
     torch.testing.assert_close(state.action[:1], expected[:1])
     assert torch.count_nonzero(state.action[:, 4:]) == 0
     assert torch.count_nonzero(state.action[1:, :4] - before[1:, :4]) > 0
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e50"])
+def test_forward_dynamics_checks_only_effective_columns_in_fp32(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "action.json"
+    path.write_text(f"[[{value}]]", encoding="utf-8")
+    kwargs = {"action_path": str(path), "domain_id": 2, "raw_action_dim": 1}
+    with pytest.raises(ValueError, match="finite"):
+        _forward_dynamics_action(None, kwargs, 2, 15)
+    item = ConversationItem(type="action", value=torch.tensor([[float(value), 0]], dtype=torch.float64), role="user")
+    with pytest.raises(ValueError, match="finite"):
+        _forward_dynamics_action(item, kwargs, 2, 15)
+    item.value = item.value.flip(1)
+    clean, *_ = _forward_dynamics_action(item, kwargs, 2, 15)
+    assert torch.equal(clean, torch.zeros(1, 2))
 
 
 def test_forward_dynamics_reads_the_action_file(tmp_path):

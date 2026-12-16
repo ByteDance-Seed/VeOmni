@@ -126,7 +126,7 @@ class InverseDynamicsInferenceMixin:
         self._advance_policy(state, video_branches, action_velocities)
         outputs: dict[str, Any] = {"conversation_list": conversation_list}
         if state.step_index >= int(state.video_scheduler.timesteps.shape[0]):
-            outputs["generated_action"] = state.action[:, : state.raw_dim].contiguous()
+            outputs.update(state.action_output())
             outputs[FSM_SIGNAL_KEY] = SIGNAL_INVERSE_DYNAMICS_COMPLETE
             self._inverse_dynamics_state = None
         return outputs
@@ -192,6 +192,8 @@ class InverseDynamicsInferenceMixin:
             clean_action=clean_action,
             video_mask=video_mask,
             action_mask=action_mask,
+            clean_frames=clean_latent.shape[1],
+            clean_rows=history,
             raw_dim=raw_dim,
             domain_id=domain_id,
             action_fps=action_fps,

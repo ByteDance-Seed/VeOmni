@@ -121,7 +121,7 @@ class WamInferenceMixin:
         outputs: dict[str, Any] = {"conversation_list": conversation_list, "video_fps": state.fps}
         if state.step_index >= int(state.video_scheduler.timesteps.shape[0]):
             outputs["generated_latent"] = state.latents
-            outputs["generated_action"] = state.action[:, : state.raw_dim].contiguous()
+            outputs.update(state.action_output())
             outputs[FSM_SIGNAL_KEY] = SIGNAL_WAM_COMPLETE
             self._wam_state = None
         return outputs
@@ -130,13 +130,14 @@ class WamInferenceMixin:
     def read_action(
         self,
         generated_action: torch.Tensor | None = None,
+        generated_action_meta: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Emit the denoised action, already cut to ``raw_action_dim``."""
         del kwargs
         if generated_action is None or not torch.is_tensor(generated_action):
             raise ValueError("cosmos3_flow_connector.read_action needs generated_action from advance_wam.")
-        return {"generated": {"type": "action", "value": generated_action}}
+        return {"generated": {"type": "action", "value": generated_action, "meta": generated_action_meta or {}}}
 
     def _begin_wam(
         self,
@@ -200,6 +201,8 @@ class WamInferenceMixin:
             clean_action=clean_action,
             video_mask=video_mask,
             action_mask=action_mask,
+            clean_frames=1,
+            clean_rows=history,
             raw_dim=raw_dim,
             domain_id=domain_id,
             action_fps=action_fps,

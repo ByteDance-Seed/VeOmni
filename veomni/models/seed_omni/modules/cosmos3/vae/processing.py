@@ -64,7 +64,7 @@ def prefix_frame_indices(
     ``fps`` falls just short of ``total``, and the floor then drops four frames.
     """
     raw_count = total_frames / video_fps * fps
-    if round(raw_count) == total_frames:
+    if math.isclose(video_fps, fps, rel_tol=1e-12):
         raw_count = float(total_frames)
     count = max(raw_count, math.ceil((min_frames - remainder) / factor) * factor + remainder)
     count = min(count, int((max_frames - remainder) // factor) * factor + remainder)

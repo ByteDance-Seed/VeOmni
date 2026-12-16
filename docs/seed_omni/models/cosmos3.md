@@ -173,7 +173,7 @@ In both DROID modes, `cosmos3_text_encoder.encode` feeds the MoT directly. The V
 
 There is no inverse-dynamics SFT config, no RoboCasa config, and no `joint` SFT config. `joint` is the mid-training draw that picks one of the three modes per sample. RL is not part of this reproduction.
 
-For text-to-video, point `data.train_path` at your JSONL and `mm_configs.data_dir` at the clip root in `online_t2v.yaml` and `offline_embedding_t2v.yaml`. The recipes ship `dataset/cosmos3-demo/`.
+For text-to-video, provide your own JSONL and video clips. The default `dataset/cosmos3-demo/` path is a placeholder. Set `data.train_path` to your JSONL and `mm_configs.data_dir` to the clip root in `online_t2v.yaml` and `offline_embedding_t2v.yaml`.
 
 Two-stage training runs the VAE once instead of every step:
 

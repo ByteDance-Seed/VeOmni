@@ -633,6 +633,8 @@ def test_an_action_window_at_the_sample_rate_keeps_every_frame():
         assert pad == 0
     resampled, pad = prefix_frame_indices(33, 30.0, fps=15.0, min_frames=5, max_frames=117, factor=4, remainder=1)
     assert len(resampled) + pad == 13
+    resampled, pad = prefix_frame_indices(17, 5.125, fps=5.0, min_frames=5, max_frames=117, factor=4, remainder=1)
+    assert len(resampled) + pad == 13
 
 
 def test_prefix_frame_count_is_calculate_frame_indices():
@@ -673,6 +675,7 @@ def test_vae_preprocessor_stitches_camera_items_before_selecting_frames():
     The text value is already a token tensor, which is what the chat template
     leaves behind when it runs first. A cached latent is not stitched again.
     """
+    pytest.importorskip("av")
     from veomni.data.seed_omni.utils.action_meta import (
         CAMERA_KEY,
         STITCH_COL_KEY,

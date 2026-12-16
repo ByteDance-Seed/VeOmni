@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from scripts.seed_omni.data.convert_cosmos3_droid import _write_shards
 from veomni.data import build_data_transform, build_dataset
 from veomni.data.dataset import MappingDataset
 from veomni.data.seed_omni.preprocess import conv_preprocess
@@ -45,6 +46,15 @@ from veomni.data.seed_omni.utils.action_meta import (
 from veomni.data.seed_omni.utils.media import MEDIA_FETCHERS
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
+
+
+def test_conversion_refuses_to_mix_shard_sets(tmp_path: Path) -> None:
+    rows = [{"videos": [f"{i}.mp4"]} for i in range(2)]
+    paths = _write_shards(rows, tmp_path, 2)
+    before = [Path(path).read_bytes() for path in paths]
+    with pytest.raises(FileExistsError, match="already contains parquet"):
+        _write_shards(rows, tmp_path, 1)
+    assert [Path(path).read_bytes() for path in paths] == before
 
 
 def _frames(fill: int, count: int, height: int = 4, width: int = 4) -> VideoInputs:
