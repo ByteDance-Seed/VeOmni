@@ -37,7 +37,13 @@ from veomni.distributed.async_offload import (
     get_offload_modules,
     reset_async_activation_offload,
 )
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_torch_device
+from veomni.utils.device import (
+    IS_CUDA_AVAILABLE,
+    IS_MLU_AVAILABLE,
+    IS_NPU_AVAILABLE,
+    get_device_type,
+    get_torch_device,
+)
 
 
 _CI_ACCELERATOR_2 = LaunchSpec(nproc=2, device="accelerator")
@@ -196,8 +202,8 @@ def test_apply_async_activation_offload_auto_discovery_fails_closed(no_split_mod
 
 
 @pytest.mark.skipif(
-    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) and get_torch_device().is_available()),
-    reason="activation offload only packs tensors that live on an active accelerator",
+    not ((IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE) and get_torch_device().is_available()),
+    reason="activation offload only packs tensors that live on an active CUDA, NPU or MLU device",
 )
 def test_async_offload_context_stays_outside_the_gradient_checkpoint_boundary():
     """The offload hook must still capture what gradient checkpointing saves.
@@ -352,8 +358,8 @@ def test_private_dense_storage_allows_padded_contiguous_owner():
 
 
 @pytest.mark.skipif(
-    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
-    reason="CUDA or NPU is required for async D2H/H2D validation",
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE),
+    reason="CUDA, NPU or MLU is required for async D2H/H2D validation",
 )
 def test_wait_d2h_finished_preserves_offset_zero_set_alias():
     device = torch.device(get_device_type())
@@ -728,8 +734,8 @@ def test_async_offload_manager_resets_at_step_boundary():
 
 
 @pytest.mark.skipif(
-    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
-    reason="CUDA or NPU is required for async D2H/H2D validation",
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE),
+    reason="CUDA, NPU or MLU is required for async D2H/H2D validation",
 )
 def test_unpack_swap_tensor_survives_repeated_access():
     """PyTorch may unpack the same saved tensor twice (``retain_graph=True``)."""
@@ -752,8 +758,8 @@ def test_unpack_swap_tensor_survives_repeated_access():
 
 
 @pytest.mark.skipif(
-    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
-    reason="CUDA or NPU is required for async D2H/H2D validation",
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE),
+    reason="CUDA, NPU or MLU is required for async D2H/H2D validation",
 )
 def test_async_offload_accelerator_gradient_parity_and_peak_memory():
     device_api = get_torch_device()
@@ -916,8 +922,8 @@ def _run_async_offload_base_trainer_fsdp2_gc():
 
 @pytest.mark.launch_plan(provider=_CI_ACCELERATOR_2)
 @pytest.mark.skipif(
-    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
-    reason="CUDA or NPU is required for FSDP2 async-offload integration",
+    not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE),
+    reason="CUDA, NPU or MLU is required for FSDP2 async-offload integration",
 )
 def test_async_offload_base_trainer_fsdp2_gc_integration():
     from ..tools.launch_utils import torchrun
