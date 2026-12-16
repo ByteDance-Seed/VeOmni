@@ -104,6 +104,27 @@ def _row(
     }
 
 
+def _unpacked_forward(model, sample: dict, device: str):
+    offset = int(sample["audio_spans"][0, 0])
+    count = int(sample["audio_spans"][0, 1])
+    return model(
+        input_ids=sample["input_ids"][None].to(device),
+        speech=[sample["audio_features"].to(device)],
+        feature_beg=[offset],
+        fake_token_len=[count],
+        decision_position=int(sample["input_ids"].numel() - 1),
+        choice_labels=sample["choice_labels"].to(device),
+        choice_counts=sample["choice_counts"].to(device),
+        noul_labels=sample["noul_labels"].to(device),
+        score_labels=sample["score_labels"].to(device),
+        score_counts=sample["score_counts"].to(device),
+    )
+
+
+def _grads(model) -> dict[str, torch.Tensor]:
+    return {name: parameter.grad.detach().clone() for name, parameter in model.named_parameters()}
+
+
 def test_qwen_audio_jev_accelerator_packed_and_unpacked_forward_backward(monkeypatch):
     torch.manual_seed(7)
     monkeypatch.setattr(
@@ -119,10 +140,11 @@ def test_qwen_audio_jev_accelerator_packed_and_unpacked_forward_backward(monkeyp
     first = _row("choice", 16, 20, 4, choice_label=2, choice_count=4)
     second = _row("noul", 8, 16, 3, noul=0.25)
     batch = _to_device(collator([first, second]), device)
-    output = model(**batch)
-    assert set(output.loss) == {"jev_loss"}
-    assert torch.isfinite(output.loss["jev_loss"])
-    output.loss["jev_loss"].backward()
+    packed_out = model(**batch)
+    assert set(packed_out.loss) == {"jev_loss"}
+    assert torch.isfinite(packed_out.loss["jev_loss"])
+    packed_out.loss["jev_loss"].backward()
+    packed_grads = _grads(model)
     for name in (
         "audio_encoder.conv1.conv.weight",
         "audio_encoder.layers.0.self_attn.q_proj.weight",
@@ -131,52 +153,56 @@ def test_qwen_audio_jev_accelerator_packed_and_unpacked_forward_backward(monkeyp
         "language_model.layers.1.self_attn.q_proj.weight",
         "jev_decision_head.choice.weight",
     ):
-        parameter = dict(model.named_parameters())[name]
-        assert parameter.grad is not None, name
-        assert torch.isfinite(parameter.grad).all(), name
-    packed_state = output.decision_state[0].detach().clone()
+        assert name in packed_grads, name
+        assert torch.isfinite(packed_grads[name]).all(), name
     model.zero_grad(set_to_none=True)
 
-    # Same sample through the unpacked single-request fallback (varlen quartet set internally).
-    fallback = model(
-        input_ids=first["input_ids"][None].to(device),
-        speech=[first["audio_features"].to(device)],
-        feature_beg=[4],
-        fake_token_len=[2],
-        decision_position=19,
-        choice_labels=first["choice_labels"].to(device),
-        choice_counts=first["choice_counts"].to(device),
-    )
-    torch.testing.assert_close(fallback.decision_state[0], packed_state, atol=2e-3, rtol=2e-3)
-    assert torch.isfinite(fallback.loss["jev_loss"])
-    fallback.loss["jev_loss"].backward()
-    gate = dict(model.named_parameters())["language_model.layers.0.linear_attn.in_proj_qkv.weight"]
-    assert gate.grad is not None and torch.isfinite(gate.grad).all()
-    del model, batch, output, fallback
+    # Unpacked single-request fallback (varlen quartet set internally) for both samples.
+    unpacked_first = _unpacked_forward(model, first, device)
+    unpacked_second = _unpacked_forward(model, second, device)
+    unpacked_loss = (unpacked_first.loss["jev_loss"] + unpacked_second.loss["jev_loss"]) / 2
+    torch.testing.assert_close(unpacked_loss, packed_out.loss["jev_loss"], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(unpacked_first.decision_state, packed_out.decision_state[0:1], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(unpacked_second.decision_state, packed_out.decision_state[1:2], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(unpacked_first.choice_logits, packed_out.choice_logits[0:1], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(unpacked_second.noul_logits, packed_out.noul_logits[1:2], atol=2e-3, rtol=2e-3)
+    unpacked_loss.backward()
+    unpacked_grads = _grads(model)
+    assert set(unpacked_grads) == set(packed_grads)
+    for name, packed_grad in packed_grads.items():
+        torch.testing.assert_close(unpacked_grads[name], packed_grad, atol=2e-3, rtol=2e-2, msg=name)
+    del model, batch, packed_out, unpacked_first, unpacked_second
     empty_cache()
 
 
 def test_qwen_audio_jev_accelerator_mixed_linear_attention_fallback(monkeypatch):
     torch.manual_seed(8)
-    model, device = _build_model({"chunk_gated_delta_rule_implementation": "eager"})
-    gdn = model.language_model.layers[0].linear_attn
+    mixed, device = _build_model({"chunk_gated_delta_rule_implementation": "eager"})
+    gdn = mixed.language_model.layers[0].linear_attn
     assert gdn.veomni_chunk_gated_delta_rule.impl == "eager"
     if gdn.veomni_causal_conv1d.impl == "eager":
         pytest.skip("host default causal-conv backend is eager; mixed selection needs a kernel conv backend")
-    model.train()
+    reference, _ = _build_model()
+    reference.load_state_dict(mixed.state_dict())
+    mixed.train()
+    reference.train()
+
+    torch.manual_seed(9)
     sample = _row("choice", 16, 20, 4, choice_label=1, choice_count=4)
-    output = model(
-        input_ids=sample["input_ids"][None].to(device),
-        speech=[sample["audio_features"].to(device)],
-        feature_beg=[4],
-        fake_token_len=[2],
-        decision_position=19,
-        choice_labels=sample["choice_labels"].to(device),
-        choice_counts=sample["choice_counts"].to(device),
-    )
-    assert torch.isfinite(output.loss["jev_loss"])
-    output.loss["jev_loss"].backward()
-    parameter = dict(model.named_parameters())["language_model.layers.0.linear_attn.in_proj_qkv.weight"]
-    assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
-    del model, output
+    mixed.zero_grad(set_to_none=True)
+    reference.zero_grad(set_to_none=True)
+    mixed_out = _unpacked_forward(mixed, sample, device)
+    reference_out = _unpacked_forward(reference, sample, device)
+    torch.testing.assert_close(mixed_out.decision_state, reference_out.decision_state, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(mixed_out.choice_logits, reference_out.choice_logits, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(mixed_out.loss["jev_loss"], reference_out.loss["jev_loss"], atol=2e-3, rtol=2e-3)
+    mixed_out.loss["jev_loss"].backward()
+    reference_out.loss["jev_loss"].backward()
+    mixed_grads = _grads(mixed)
+    reference_grads = _grads(reference)
+    assert set(mixed_grads) == set(reference_grads)
+    for name, reference_grad in reference_grads.items():
+        assert torch.isfinite(mixed_grads[name]).all(), name
+        torch.testing.assert_close(mixed_grads[name], reference_grad, atol=2e-3, rtol=2e-2, msg=name)
+    del mixed, reference, mixed_out, reference_out
     empty_cache()
