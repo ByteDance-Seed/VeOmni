@@ -965,7 +965,7 @@ def create_profiler(
             nonlocal npu_trace_handler
             npu_trace_handler(p)
             trace_file = p.prof_if.prof_path
-        elif IS_CUDA_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE:
+        elif IS_CUDA_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE or IS_MUSA_AVAILABLE:
             p.export_chrome_trace(trace_file)
         logger.info(f"Profiling result saved at {trace_file}.")
 
@@ -1013,6 +1013,10 @@ def create_profiler(
     elif IS_XPU_AVAILABLE:
         profiler_module = torch.profiler
         activities = [profiler_module.ProfilerActivity.CPU, profiler_module.ProfilerActivity.XPU]
+        experimental_config = None
+    elif get_device_type() == "musa":
+        profiler_module = torch.profiler
+        activities = [profiler_module.ProfilerActivity.CPU, profiler_module.ProfilerActivity.MUSA]
         experimental_config = None
     else:
         profiler_module = torch.profiler
