@@ -862,7 +862,10 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                             cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
                             positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
                             doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
-                    elif mask_for_causal is not None:
+                    elif mask_for_causal is not None and (
+                        not (torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1)
+                        or cu_seq_lens_q.numel() > batch_size + 1
+                    ):
                         pos = (
                             position_ids.expand(batch_size, -1)
                             if position_ids.shape[0] != batch_size

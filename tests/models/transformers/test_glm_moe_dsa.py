@@ -493,14 +493,16 @@ def test_glm_moe_dsa_static_cache_and_packed_forward_have_no_host_sync():
     assert compressed[:, :5].abs().sum() > 0
     assert (compressed[:, 5:] == 0).all()
 
-    # Padded batch_size=2 forward with cu_seq_lens_q and no cache must also build doc_ids with zero host sync.
+    # Padded batch_size=2 forward with multi-doc cu_seq_lens_q and no cache must build doc_ids with zero host sync.
     batch2_ids = torch.randint(3, config.vocab_size, (2, 4), device=device)
     batch2_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], device=device)
-    batch2_cu = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
+    batch2_pos = torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3]], device=device)
+    batch2_cu = torch.tensor([0, 2, 3, 5], dtype=torch.int32, device=device)
     batch2_out = _run_no_sync(
         lambda: ours.model(
             input_ids=batch2_ids,
             attention_mask=batch2_mask,
+            position_ids=batch2_pos,
             use_cache=False,
             cu_seq_lens_q=batch2_cu,
         )

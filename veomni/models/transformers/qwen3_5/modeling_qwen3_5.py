@@ -1133,9 +1133,9 @@ class Qwen3_5MTP(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """Return one recurrently teacher-forced hidden-state row per MTP depth."""
         assert (
-            kwargs.get("cache") is None
-            and kwargs.get("past_key_values") is None
-            and not kwargs.get("use_cache", False)
+            kwargs.pop("cache", None) is None
+            and kwargs.pop("past_key_values", None) is None
+            and not kwargs.pop("use_cache", False)
         ), (
             "Qwen3.5 MTP only supports full-sequence objective computation; cached decoding runs in the "
             "inference engine."
