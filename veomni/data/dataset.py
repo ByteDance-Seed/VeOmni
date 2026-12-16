@@ -309,8 +309,12 @@ def _transform_interleaved_sample(transform, sample):
     if isinstance(transformed_sample, List):
         for idx in range(len(transformed_sample)):
             transformed_sample[idx]["ds_idx"] = ds_idx
+            if source_name is not None:
+                transformed_sample[idx]["source_name"] = source_name
     else:
         transformed_sample["ds_idx"] = ds_idx
+        if source_name is not None:
+            transformed_sample["source_name"] = source_name
     return transformed_sample
 
 
