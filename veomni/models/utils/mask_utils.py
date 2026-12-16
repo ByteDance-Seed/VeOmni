@@ -22,7 +22,7 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask
-from transformers.cache_utils import Cache
+from transformers.cache_utils import Cache, StaticCache, StaticLayer
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.masking_utils import (
     bidirectional_mask_function,
@@ -127,6 +127,13 @@ def _is_prebuilt_mask(attention_mask: Tensor | BlockMask | MagiAttentionMask | N
     if isinstance(attention_mask, (BlockMask, MagiAttentionMask)):
         return True
     return isinstance(attention_mask, Tensor) and attention_mask.ndim == 4
+
+
+def _is_static_cache(cache: Cache) -> bool:
+    """Return True when ``cache`` is a ``StaticCache`` or owns any ``StaticLayer``."""
+    return isinstance(cache, StaticCache) or any(
+        isinstance(layer, StaticLayer) for layer in getattr(cache, "layers", ())
+    )
 
 
 def _is_padding_free_2d_mask(
@@ -323,7 +330,7 @@ def create_causal_mask(
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
         if cache is not None:
-            if getattr(cache, "get_max_length", lambda: None)() not in (None, -1):
+            if _is_static_cache(cache):
                 raise ValueError("Packed causal attention mask does not support static caches.")
             past_seen = cache.get_seq_length(layer_idx or 0)
             if past_seen > 0:
@@ -424,7 +431,7 @@ def create_sliding_window_causal_mask(
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
         if cache is not None:
-            if getattr(cache, "get_max_length", lambda: None)() not in (None, -1):
+            if _is_static_cache(cache):
                 raise ValueError("Packed sliding-window attention mask does not support static caches.")
             past_seen = cache.get_seq_length(layer_idx or 0)
             if past_seen > 0:

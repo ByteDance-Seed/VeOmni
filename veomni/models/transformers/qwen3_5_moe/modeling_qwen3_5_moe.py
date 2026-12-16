@@ -729,9 +729,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 "Qwen3.5 MoE GatedDeltaNet does not support cache past-recording / assisted decoding rollback yet."
             )
 
-        use_precomputed_states = (
-            cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0) and seq_len == 1
-        )
+        # Keep single-token cached continuations on the update_conv_state + causal_conv1d +
+        # chunk_gated_delta_rule path until fused causal_conv1d_update decode is wired.
+        use_precomputed_states = False
 
         # getting projected states from cache if it exists
         recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0) if cache is not None else None
@@ -792,7 +792,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             # Modification: keep this disabled until FLA causal_conv1d_update decode path is validated.
             raise NotImplementedError("use_precomputed_states=True is not supported yet for causal_conv1d_update now.")
         else:
+            conv_input_len = mixed_qkv.shape[1]
             if cache is not None:
+                if cu_seq_lens_q is not None and cu_seq_lens_q.numel() - 1 > batch_size:
+                    raise ValueError(
+                        "Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache."
+                    )
                 mixed_qkv = cache.update_conv_state(
                     mixed_qkv.transpose(1, 2), self.layer_idx, conv_kernel_size=self.conv_kernel_size
                 ).transpose(1, 2)
@@ -827,7 +832,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                     backend="triton",
                 )
             if cache is not None:
-                mixed_qkv = mixed_qkv[:, -seq_len:]
+                mixed_qkv = mixed_qkv[:, -conv_input_len:]
 
         query, key, value = torch.split(
             mixed_qkv,
@@ -1232,9 +1237,20 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
             "cu_seq_lens_q must be provided to support varlen Flash Linear Attention, varlen Conv1D,"
             "and to remove the full Flash Attention CPU-GPU sync."
         )
-        linear_attn_cu_seq_lens_q = (
-            None if cache is not None else kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
-        )
+        raw_linear_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        if cache is not None:
+            if raw_linear_cu_seq_lens_q is not None and raw_linear_cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
+                raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
+            if (
+                position_ids is not None
+                and position_ids.shape[-1] > 1
+                and position_ids.device.type == "cpu"
+                and bool((position_ids[..., 1:] == 0).any())
+            ):
+                raise ValueError("Packed multi-segment `position_ids` is not supported with linear-attention cache.")
+            linear_attn_cu_seq_lens_q = None
+        else:
+            linear_attn_cu_seq_lens_q = raw_linear_cu_seq_lens_q
         linear_attn_cu_seqlens_list = kwargs.pop("cu_seqlens_list_q", None)
         linear_attn_chunk_indices = kwargs.pop("chunk_indices_q", None)
         linear_attn_chunk_indices_list = kwargs.pop("chunk_indices_list_q", None)
@@ -2913,7 +2929,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoePreTrainedModel, GenerationMi
         r"""
         cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
             Indices depicting the position of the input sequence tokens in the sequence.
-        mtp_labels (`torch.LongTensor` of shape `(batch_size, sequence_length, mtp_num_hidden_layers)`, *optional*):
+        mtp_labels (`torch.LongTensor` of shape `(batch_size, mtp_num_hidden_layers, sequence_length)`, *optional*):
             Target token ids for multi-token prediction heads when `self.mtp` is enabled.
         """
         output_router_logits = (

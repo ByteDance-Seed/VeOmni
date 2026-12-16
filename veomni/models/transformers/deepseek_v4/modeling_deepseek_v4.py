@@ -314,14 +314,6 @@ def _make_dsv4_cache_lifecycle_hook(method_name: str):
         def _hook(self, max_length: int):
             self._veomni_dsv4_state.crop(max_length)
             return getattr(type(self), method_name)(self, max_length)
-    elif method_name == "prefetch":
-
-        def _hook(self, *args, **kwargs):
-            res = getattr(type(self), method_name)(self, *args, **kwargs)
-            device = getattr(self, "device", None)
-            if device is not None:
-                self._veomni_dsv4_state.prefetch(device)
-            return res
     else:
 
         def _hook(self, *args, **kwargs):
@@ -333,17 +325,12 @@ def _make_dsv4_cache_lifecycle_hook(method_name: str):
     return _hook
 
 
+# Offload/prefetch are managed explicitly around compressor & attention execution
+# in DeepseekV4Attention.forward because HF 5.27 calls cache_layer.offload() inside
+# Cache.update() before the compressor has consumed the retained compression buffers.
 _DSV4_CACHE_LIFECYCLE_HOOKS = {
     name: _make_dsv4_cache_lifecycle_hook(name)
-    for name in (
-        "reset",
-        "reorder_cache",
-        "batch_select_indices",
-        "batch_repeat_interleave",
-        "offload",
-        "prefetch",
-        "crop",
-    )
+    for name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave", "crop")
 }
 
 
@@ -1348,6 +1335,16 @@ class DeepseekV4Attention(nn.Module):
         # any work. The decoder layer above and the model loop above that read the same
         # predicate to decide how many values to unpack; see its docstring.
         build_indexer_loss = _builds_indexer_kl(self)
+        offload_compression_state = (
+            cache is not None
+            and getattr(cache, "offloading", False)
+            and self.layer_idx < len(getattr(cache, "layers", ()))
+            and not (getattr(cache, "only_non_sliding", True) and cache.is_sliding[self.layer_idx])
+        )
+        if offload_compression_state:
+            existing_state = getattr(cache.layers[self.layer_idx], "_veomni_dsv4_state", None)
+            if existing_state is not None:
+                existing_state.prefetch(hidden_states.device)
         if self.compressor is not None:
             compressed_kv, compressed_candidates = self.compressor(
                 compressor_hidden,
@@ -1444,6 +1441,11 @@ class DeepseekV4Attention(nn.Module):
             attn_output, attn_weights = attn_result
         else:
             attn_output, attn_weights = attn_result, None
+
+        if offload_compression_state:
+            compression_state = getattr(cache.layers[self.layer_idx], "_veomni_dsv4_state", None)
+            if compression_state is not None:
+                compression_state.offload()
 
         if ulysses_enabled and not cp_enabled:
             # eager/TileLang return [B, S_full, H_local, D]; restore local seq + full heads.

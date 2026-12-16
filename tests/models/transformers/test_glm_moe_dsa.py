@@ -925,12 +925,29 @@ def test_glm_moe_dsa_packed_empty_cache_batch_isolation():
     config = _tiny_config()
     model = _build_ours(config).eval()
 
+    # Mutate document 1 while holding document 2 fixed so causal attention would leak if isolation failed.
     ids_a = torch.tensor([[1, 2, 3, 10, 11], [4, 5, 6, 20, 21]])
-    ids_b = torch.tensor([[1, 2, 3, 30, 31], [4, 5, 6, 40, 41]])
+    ids_b = torch.tensor([[30, 31, 32, 10, 11], [40, 41, 42, 20, 21]])
     pos = torch.tensor([[0, 1, 2, 0, 1], [0, 1, 2, 0, 1]])
+    cu_seq_lens_q = torch.tensor([0, 3, 5, 8, 10], dtype=torch.int32)
     with torch.no_grad():
-        logits_a = model(input_ids=ids_a, position_ids=pos, cache=DynamicCache(config=config), use_cache=True).logits
-        logits_b = model(input_ids=ids_b, position_ids=pos, cache=DynamicCache(config=config), use_cache=True).logits
-        logits_single = model(input_ids=ids_a[:1, :3], position_ids=pos[:1, :3], use_cache=False).logits
-    torch.testing.assert_close(logits_a[:, :3], logits_b[:, :3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
-    torch.testing.assert_close(logits_a[:1, :3], logits_single, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        logits_doc2 = model(input_ids=ids_a[:, 3:], position_ids=pos[:, 3:], use_cache=False).logits
+        for attention_mask in (None, torch.ones_like(ids_a)):
+            logits_a = model(
+                input_ids=ids_a,
+                attention_mask=attention_mask,
+                position_ids=pos,
+                cu_seq_lens_q=cu_seq_lens_q,
+                cache=DynamicCache(config=config),
+                use_cache=True,
+            ).logits
+            logits_b = model(
+                input_ids=ids_b,
+                attention_mask=attention_mask,
+                position_ids=pos,
+                cu_seq_lens_q=cu_seq_lens_q,
+                cache=DynamicCache(config=config),
+                use_cache=True,
+            ).logits
+            torch.testing.assert_close(logits_a[:, 3:], logits_b[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+            torch.testing.assert_close(logits_a[:, 3:], logits_doc2, atol=EAGER_ATOL, rtol=EAGER_RTOL)
