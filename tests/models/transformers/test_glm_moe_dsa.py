@@ -493,13 +493,27 @@ def test_glm_moe_dsa_static_cache_and_packed_forward_have_no_host_sync():
     assert compressed[:, :5].abs().sum() > 0
     assert (compressed[:, 5:] == 0).all()
 
+    # Padded batch_size=2 forward with cu_seq_lens_q and no cache must also build doc_ids with zero host sync.
+    batch2_ids = torch.randint(3, config.vocab_size, (2, 4), device=device)
+    batch2_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], device=device)
+    batch2_cu = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
+    batch2_out = _run_no_sync(
+        lambda: ours.model(
+            input_ids=batch2_ids,
+            attention_mask=batch2_mask,
+            use_cache=False,
+            cu_seq_lens_q=batch2_cu,
+        )
+    )
+    assert batch2_out.last_hidden_state.shape == (2, 4, config.hidden_size)
+
     # Reusing StaticCache after reset() must also run packed prefill with zero host sync.
     cache.reset()
     reset_out = _run_no_sync(
         lambda: ours.model(
             input_ids=prefill_ids,
             attention_mask=prefill_mask,
-            past_key_values=cache,
+            cache=cache,
             use_cache=True,
             cu_seq_lens_q=cu_packed,
         )
@@ -586,6 +600,25 @@ def test_glm_moe_dsa_padded_2d_mask_with_cu_seq_lens_preserves_padding():
                 **extra_kwargs,
             ).logits
             torch.testing.assert_close(out_orig[:, 3:], out_alt[:, 3:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        # Asymmetric packed docs with explicit reset position_ids + attention_mask=None + cu_seq_lens_q:
+        # physical doc_ids must not be remapped through position_ids (e.g. q=4, kv=2 both live in doc 1).
+        asym_a = torch.tensor([[5, 6]])
+        asym_b = torch.tensor([[8, 9, 10, 11]])
+        asym_packed_ids = torch.cat([asym_a, asym_b], dim=1)
+        asym_packed_pos = torch.tensor([[0, 1, 0, 1, 2, 3]])
+        asym_cu = torch.tensor([0, 2, 6], dtype=torch.int32)
+        asym_sep_a = ours(input_ids=asym_a, position_ids=torch.tensor([[0, 1]]), use_cache=False).logits
+        asym_sep_b = ours(input_ids=asym_b, position_ids=torch.tensor([[0, 1, 2, 3]]), use_cache=False).logits
+        asym_packed_out = ours(
+            input_ids=asym_packed_ids,
+            attention_mask=None,
+            position_ids=asym_packed_pos,
+            cu_seq_lens_q=asym_cu,
+            cu_seq_lens_k=asym_cu,
+            use_cache=False,
+        ).logits
+        torch.testing.assert_close(asym_packed_out[:, :2], asym_sep_a, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+        torch.testing.assert_close(asym_packed_out[:, 2:], asym_sep_b, atol=EAGER_ATOL, rtol=EAGER_RTOL)
         # Reusing a StaticCache after reset() with omitted position_ids must still isolate packed docs.
         static_cache.reset()
         reset_orig = ours(

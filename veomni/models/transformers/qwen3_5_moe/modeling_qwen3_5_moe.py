@@ -1300,7 +1300,11 @@ class Qwen3_5MoeMTP(nn.Module):
         self, hidden_states, inputs_embeds, position_embeddings, attention_mask=None, position_ids=None, **kwargs
     ):
         """Return recurrent hidden states and optional router logits for every MTP depth."""
-        assert kwargs.get("cache") is None and not kwargs.get("use_cache", False)
+        assert (
+            kwargs.get("cache") is None
+            and kwargs.get("past_key_values") is None
+            and not kwargs.get("use_cache", False)
+        )
         output_router_logits = kwargs.pop("output_router_logits", False)
         depth_hidden_states = []
         depth_router_logits = [] if output_router_logits else None

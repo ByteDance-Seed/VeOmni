@@ -26,7 +26,7 @@ from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
-from transformers.masking_utils import find_packed_sequence_indices, packed_sequence_mask_function
+from transformers.masking_utils import packed_sequence_mask_function
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -863,8 +863,13 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                             positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
                             doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
                     elif mask_for_causal is not None:
-                        doc_ids = find_packed_sequence_indices(position_ids)
-                        if doc_ids is not None and kv_len > seq_len:
+                        pos = (
+                            position_ids.expand(batch_size, -1)
+                            if position_ids.shape[0] != batch_size
+                            else position_ids
+                        )
+                        doc_ids = (torch.diff(pos, prepend=pos[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+                        if kv_len > seq_len:
                             doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
                     if doc_ids is not None:
                         base_mask_fn = packed_sequence_mask_function(doc_ids)
@@ -880,7 +885,10 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": mask_for_causal,
                 "cache": cache,
-                "position_ids": position_ids,
+                # When ``and_mask_function`` enforces physical document IDs, omit ``position_ids``
+                # so HF's ``create_causal_mask`` does not also detect packing and remap the
+                # overlay's physical (q_idx, kv_idx) coordinates through ``position_ids``.
+                "position_ids": None if and_mask_function is not None else position_ids,
                 "and_mask_function": and_mask_function,
             }
             causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
