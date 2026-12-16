@@ -307,16 +307,18 @@ FqnToIndexMappingConverter = Callable[[Dict[str, int]], Dict[str, int]]
 def shard_index_from_filename(filename: str) -> int:
     """Parse the shard index from a safetensors shard filename.
 
-    HuggingFace exports use ``model-00003-of-00014.safetensors``; released
-    checkpoints may use other prefixes (for example ``part-00001.safetensors``),
-    whose trailing integer before the extension is the shard index.
+    HuggingFace exports use ``model-00003-of-00014.safetensors`` (exporters may
+    append suffixes, e.g. ``model-00001-extra.safetensors``); released
+    checkpoints may use other prefixes such as ``part-00001.safetensors``. The
+    first numeric component of the stem is the shard index; names without one
+    map to shard 0.
     """
     stem = filename.rsplit("/", 1)[-1]
     if stem.endswith(".safetensors"):
         stem = stem[: -len(".safetensors")]
-    parts = stem.split("-")
-    if len(parts) >= 3 and parts[-2] == "of":
-        return int(parts[-3])
+    for part in stem.split("-"):
+        if part.isdigit():
+            return int(part)
     match = re.search(r"(\d+)$", stem)
     return int(match.group(1)) if match else 0
 

@@ -2468,6 +2468,8 @@ class TestMiniMaxM3VLConverter:
     ("filename", "expected"),
     [
         ("model-00003-of-00014.safetensors", 3),
+        ("model-00001-extra.safetensors", 1),
+        ("model-00002-extra.safetensors", 2),
         ("part-00001.safetensors", 1),
         ("weights/part-00012.safetensors", 12),
         ("model.safetensors", 0),

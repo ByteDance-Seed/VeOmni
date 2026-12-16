@@ -36,13 +36,14 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import initialization as init
 from transformers.modeling_outputs import ModelOutput
 
 from veomni.models.modeling_base import VeOmniPreTrainedModel
 from veomni.utils.constants import AUDIO_INPUT_INDEX, IGNORE_INDEX
 
 from ..qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm, Qwen3RotaryEmbedding
-from ..qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+from ..qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5RMSNorm, Qwen3_5TextModel
 from .configuration_qwen_audio_jev import QwenAudioJevConfig
 
 
@@ -139,23 +140,55 @@ def build_jev_metadata(
     }
 
 
+def _validate_jev_head_widths(
+    batch: dict[str, Any],
+    *,
+    max_choice_options: int,
+    max_score_levels: int,
+) -> None:
+    """Reject CPU-side requests whose candidates exceed the configured decision head."""
+    choice_counts = batch.get("choice_counts")
+    choice_labels = batch.get("choice_labels")
+    if choice_counts is not None and choice_labels is not None:
+        active = choice_labels != IGNORE_INDEX
+        invalid = active & ((choice_counts > max_choice_options) | (choice_counts < 2))
+        if bool(invalid.any()):
+            raise ValueError(
+                f"Choice questions need 2-{max_choice_options} options for this checkpoint; "
+                f"got {choice_counts[active].tolist()}."
+            )
+    score_counts = batch.get("score_counts")
+    score_labels = batch.get("score_labels")
+    if score_counts is not None and score_labels is not None:
+        active = score_labels != IGNORE_INDEX
+        invalid = active & ((score_counts > max_score_levels) | (score_counts < 2))
+        if bool(invalid.any()):
+            raise ValueError(
+                f"Score questions need 2-{max_score_levels} levels for this checkpoint; "
+                f"got {score_counts[active].tolist()}."
+            )
+
+
 def collate_audio_jev_metadata(
     batch: dict[str, Any],
     sp_pad: dict[str, int],
     *,
     window_size: int = 6000,
     frames_per_token: int = 16,
+    max_choice_options: int = 64,
+    max_score_levels: int = 10,
 ) -> None:
     """Model-owned collator hook: turn packed per-sample audio fields into metadata.
 
-    Runs CPU-side in the collator after packing. It validates that every audio
-    placeholder span in ``input_ids`` matches the encoded token count, then
-    writes ``batch["multimodal_metadata"]`` and drops the raw audio fields.
-    ``input_ids`` may carry a trailing ``pad_to_length`` padding tail; decision
-    positions stay at the ends of the real samples.
+    Runs CPU-side in the collator after packing. It validates decision-head widths
+    and that every audio placeholder span in ``input_ids`` matches the encoded
+    token count, then writes ``batch["multimodal_metadata"]`` and drops the raw
+    audio fields. ``input_ids`` may carry a trailing ``pad_to_length`` padding
+    tail; decision positions stay at the ends of the real samples.
     """
     if any(value for value in sp_pad.values()):
         raise ValueError("qwen_audio_jev does not support sequence-parallel padding.")
+    _validate_jev_head_widths(batch, max_choice_options=max_choice_options, max_score_levels=max_score_levels)
 
     audio_features = batch.pop("audio_features")
     feature_lengths = batch.pop("audio_feature_lengths").tolist()
@@ -407,6 +440,24 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
         self.jev_decision_head = QwenAudioJevDecisionHeads(config)
         self.post_init()
 
+    @torch.no_grad()
+    def _init_weights(self, module):
+        """Mirror ``Qwen3_5PreTrainedModel._init_weights`` for the embedded backbone.
+
+        ``init_weights()`` dispatches through the root model's method, so the
+        Qwen3.5 GatedDeltaNet scales and offset RMSNorm weights must be
+        initialized here as well as on the standalone text model.
+        """
+        super()._init_weights(module)
+        if isinstance(module, Qwen3_5GatedDeltaNet):
+            init.ones_(module.dt_bias)
+            init.copy_(
+                module.A_log,
+                torch.empty(module.num_v_heads, device=module.A_log.device).uniform_(0.01, 16).log_(),
+            )
+        elif isinstance(module, Qwen3_5RMSNorm):
+            init.zeros_(module.weight)
+
     def get_input_embeddings(self):
         return self.language_model.embed_tokens
 
@@ -438,6 +489,8 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             collate_audio_jev_metadata,
             window_size=audio["window_size"],
             frames_per_token=frames_per_token,
+            max_choice_options=self.config.max_choice_options,
+            max_score_levels=self.config.max_score_levels,
         )
 
     def encode_audio(self, speech_features: torch.Tensor, speech_lengths: torch.Tensor) -> torch.Tensor:
@@ -548,16 +601,22 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             if kwargs.get(key) is not None
         }
         if "cu_seq_lens_q" not in text_kwargs:
-            # Single unpacked request: one segment over the whole row. The eager
-            # causal-conv reference only accepts an empty varlen table.
+            # Single unpacked request: one segment over the whole row. Full
+            # attention needs the complete varlen quartet; only the eager
+            # causal-conv reference requires an empty linear-attention table.
             sequence_length = input_ids.shape[-1]
             gdn_layers = [layer.linear_attn for layer in self.language_model.layers if hasattr(layer, "linear_attn")]
+            cu_seq_lens_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=input_ids.device)
+            text_kwargs.update(
+                cu_seq_lens_q=cu_seq_lens_q,
+                cu_seq_lens_k=cu_seq_lens_q,
+                max_length_q=sequence_length,
+                max_length_k=sequence_length,
+            )
             if gdn_layers and gdn_layers[0].veomni_causal_conv1d.impl == "eager":
-                cu_seq_lens_q = torch.empty(0, dtype=torch.int32, device=input_ids.device)
+                text_kwargs["linear_attn_cu_seq_lens_q"] = torch.empty(0, dtype=torch.int32, device=input_ids.device)
             else:
-                cu_seq_lens_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=input_ids.device)
-            text_kwargs["cu_seq_lens_q"] = cu_seq_lens_q
-            text_kwargs["linear_attn_cu_seq_lens_q"] = cu_seq_lens_q
+                text_kwargs["linear_attn_cu_seq_lens_q"] = cu_seq_lens_q
         hidden = self.language_model(
             inputs_embeds=embeds,
             attention_mask=attention_mask,
