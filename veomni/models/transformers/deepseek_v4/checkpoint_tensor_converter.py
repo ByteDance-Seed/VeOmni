@@ -51,6 +51,7 @@ from transformers.core_model_loading import WeightRenaming, rename_source_key
 
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor, export_weights
 from veomni.utils import logging
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 from .configuration_deepseek_v4 import _effective_moe_qat_dtypes
 
@@ -441,6 +442,16 @@ def _weight_name_from_scale_name(name: str) -> str | None:
     if name.endswith(".weight_scale_inv"):
         return f"{name.removesuffix('.weight_scale_inv')}.weight"
     return None
+
+
+def _scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint block scales to float32, avoiding unsupported UE8M0 casts on Ascend NPU."""
+    if IS_NPU_AVAILABLE and scale.dtype == torch.float8_e8m0fnu and scale.device.type != "cpu":
+        # OCP MXFP8 UE8M0: 8-bit unsigned exponent with bias 127 (0 -> 2^-127, 255 -> NaN).
+        raw = scale.contiguous().view(torch.uint8).to(torch.int32)
+        bits = torch.where(raw == 0, 0x00400000, torch.where(raw == 255, 0x7FC00000, raw << 23))
+        return bits.view(torch.float32)
+    return scale.float()
 
 
 def _dequantize_scaled_weight(weight: torch.Tensor, scale: torch.Tensor, *, packed_fp4: bool = False) -> torch.Tensor:

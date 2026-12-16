@@ -827,6 +827,8 @@ def load_model_weights_ep_sharded(
     # parameter, so rename to module keys up front and convert with its ``inner``.
     source_converter = converter if callable(getattr(converter, "module_key", None)) else None
     if source_converter is not None:
+        if hasattr(source_converter, "set_source_path"):
+            source_converter.set_source_path(weights_path)
         converter = source_converter.inner
 
     # Runtime plan: PEFT-prefixes every pattern with ``base_model.model.`` and

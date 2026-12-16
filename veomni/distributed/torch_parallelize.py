@@ -1034,7 +1034,10 @@ def parallelize_model_fsdp2(
                     # decoder/root FSDP group through the normal bottom-up walk.
                     continue
                 # shard para module (e.g. expert/decoder.moe, embed_tokens/decoder.embed_tokens)
-                fully_shard(_para_mod, **extra_parallel_fsdp_kwargs[para])
+                _para_fsdp_kwargs = extra_parallel_fsdp_kwargs[para]
+                if mp_ignored_classes and isinstance(_para_mod, mp_ignored_classes):
+                    _para_fsdp_kwargs = {k: v for k, v in _para_fsdp_kwargs.items() if k != "mp_policy"}
+                fully_shard(_para_mod, **_para_fsdp_kwargs)
                 # average para (e.g. ep) grads across para (e.g. ep) ranks
                 # NOTE: in torch 2.8 and later we should use
                 # experts_mod.set_gradient_divide_factor(parallel_state.ep_size)
