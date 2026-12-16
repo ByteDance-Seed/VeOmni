@@ -371,3 +371,16 @@ def test_qwen3_5_moe_causal_aux_loss_sp_and_non_2d_mask(monkeypatch):
     for mask in ({"full_attention": None}, torch.zeros((1, 1, 4, 4))):
         out = model(input_ids=ids, attention_mask=mask, use_cache=False, cu_seq_lens_q=_empty_cu_seq_lens())
         assert out.aux_loss is not None and torch.isfinite(out.aux_loss)
+
+
+def test_qwen3_5_moe_dynamic_cache_prefill_and_continuation():
+    """GatedDeltaNet MoE uses HF 5.27.0 DynamicCache conv/recurrent APIs cleanly."""
+    torch.manual_seed(0)
+    config = _tiny_text_config(layer_types=["linear_attention", "full_attention"])
+    model = _build_causal(config).eval()
+    with torch.no_grad():
+        out1 = model(input_ids=torch.randint(3, config.vocab_size, (1, 5)), use_cache=True)
+        out2 = model(input_ids=torch.randint(3, config.vocab_size, (1, 2)), cache=out1.cache, use_cache=True)
+    assert out1.cache is not None and out1.cache.has_previous_state(0, state_idx=0)
+    assert out2.logits.shape == (1, 2, config.vocab_size)
+    assert torch.isfinite(out2.logits).all()

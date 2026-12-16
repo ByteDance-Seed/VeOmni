@@ -2655,11 +2655,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             # --- Patch.5 ---
 
         if attention_mask is not None and position_ids is None:
-            if (
-                cache_position is None
-                or (cache_position is not None and cache_position[0] == 0)
-                or self.rope_deltas is None
-            ):
+            past_length = cache.get_seq_length() if cache is not None else 0
+            if (past_length == 0 and (cache_position is None or cache_position[0] == 0)) or self.rope_deltas is None:
                 delta0 = (1 - attention_mask).sum(dim=-1).unsqueeze(1)
                 position_ids, rope_deltas = self.get_rope_index(
                     input_ids=input_ids,
@@ -2674,7 +2671,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 self.rope_deltas = rope_deltas
             else:
                 batch_size, seq_length = input_ids.shape
-                delta = cache_position[0] + self.rope_deltas if cache_position is not None else 0
+                offset = cache_position[0] if cache_position is not None else past_length
+                delta = offset + self.rope_deltas
                 position_ids = torch.arange(seq_length, device=input_ids.device)
                 position_ids = position_ids.view(1, -1).expand(batch_size, -1)
                 position_ids = position_ids.add(delta)

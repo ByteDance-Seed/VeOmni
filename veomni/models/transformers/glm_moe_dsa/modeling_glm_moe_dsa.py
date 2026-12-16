@@ -756,6 +756,26 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
             init.normal_(module.gate_up_proj, mean=0.0, std=self.config.initializer_range)
             init.normal_(module.down_proj, mean=0.0, std=self.config.initializer_range)
 
+    @staticmethod
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def create_masks_for_generate(
+        config: GlmMoeDsaConfig,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        cache: Cache | None = None,
+        position_ids: torch.Tensor | None = None,
+        **_,
+    ) -> dict[str, torch.Tensor | None]:
+        return {
+            "indexed_attention": create_causal_mask(
+                config=config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
+        }
+
 
 # ======================================================================
 # [MODIFIED CLASS] GlmMoeDsaModel
@@ -763,9 +783,8 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
 # ======================================================================
 
 
-@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def _cache_empty_flag(cache: Cache | None, device: torch.device) -> bool | torch.Tensor:
-    """Return whether ``past_key_values`` has 0 cached tokens without syncing device tensors.
+    """Return whether ``cache`` has 0 cached tokens without syncing device tensors.
 
     Returns a Python ``bool`` when known host-side, or a 0-D bool tensor on ``device`` when an
     initialized ``StaticCache`` tracks ``cumulative_length`` as a device tensor (e.g. after
@@ -862,7 +881,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                             cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
                             positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
                             doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
-                    elif mask_for_causal is not None and (
+                    elif (mask_for_causal is not None or cache is not None) and (
                         not (torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1)
                         or cu_seq_lens_q.numel() > batch_size + 1
                     ):

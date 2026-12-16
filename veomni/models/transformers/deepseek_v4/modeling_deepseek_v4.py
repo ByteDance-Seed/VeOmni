@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.cache_utils import Cache, DynamicCache
+from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.masking_utils import create_sliding_window_causal_mask
@@ -260,6 +260,25 @@ class _DeepseekV4CompressionCacheState:
                 if tensor is not None:
                     store[name] = tensor.repeat_interleave(repeats, dim=0)
 
+    def _move_tensors(self, device: torch.device | str) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.to(device, non_blocking=True)
+
+    def offload(self) -> None:
+        self._move_tensors("cpu")
+
+    def prefetch(self, device: torch.device | str) -> None:
+        self._move_tensors(device)
+
+    def crop(self, max_length: int) -> None:
+        raise NotImplementedError(
+            "DeepSeek-V4 streaming compression cache does not support `crop()`; "
+            "disable assisted decoding rollback or reset the cache instead."
+        )
+
     def store_compression_weights(
         self, name: str, kv: torch.Tensor, gate: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -290,10 +309,25 @@ class _DeepseekV4CompressionCacheState:
 
 
 def _make_dsv4_cache_lifecycle_hook(method_name: str):
-    def _hook(self, *args, **kwargs):
-        res = getattr(type(self), method_name)(self, *args, **kwargs)
-        getattr(self._veomni_dsv4_state, method_name)(*args, **kwargs)
-        return res
+    if method_name == "crop":
+
+        def _hook(self, max_length: int):
+            self._veomni_dsv4_state.crop(max_length)
+            return getattr(type(self), method_name)(self, max_length)
+    elif method_name == "prefetch":
+
+        def _hook(self, *args, **kwargs):
+            res = getattr(type(self), method_name)(self, *args, **kwargs)
+            device = getattr(self, "device", None)
+            if device is not None:
+                self._veomni_dsv4_state.prefetch(device)
+            return res
+    else:
+
+        def _hook(self, *args, **kwargs):
+            res = getattr(type(self), method_name)(self, *args, **kwargs)
+            getattr(self._veomni_dsv4_state, method_name)(*args, **kwargs)
+            return res
 
     _hook.__name__ = method_name
     return _hook
@@ -301,11 +335,18 @@ def _make_dsv4_cache_lifecycle_hook(method_name: str):
 
 _DSV4_CACHE_LIFECYCLE_HOOKS = {
     name: _make_dsv4_cache_lifecycle_hook(name)
-    for name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave")
+    for name in (
+        "reset",
+        "reorder_cache",
+        "batch_select_indices",
+        "batch_repeat_interleave",
+        "offload",
+        "prefetch",
+        "crop",
+    )
 }
 
 
-@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def _get_compression_cache_state(
     cache: Cache | None,
     layer_idx: int,
@@ -316,6 +357,11 @@ def _get_compression_cache_state(
     if cache is None:
         return None
     cache_layer = cache.layers[layer_idx]
+    if not isinstance(cache_layer, DynamicLayer):
+        raise NotImplementedError(
+            "DeepSeek-V4 compression cache currently requires DynamicCache (DynamicLayer); "
+            f"got {type(cache_layer).__name__}."
+        )
     state = getattr(cache_layer, "_veomni_dsv4_state", None)
     if state is None:
         state = _DeepseekV4CompressionCacheState(compress_rate, has_overlap=has_overlap)
@@ -2093,7 +2139,11 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         if mask_free_sparse:
             causal_mask = None
         elif isinstance(attention_mask, dict):
-            causal_mask = next(iter(attention_mask.values()))
+            causal_mask = (
+                attention_mask["sliding_attention"]
+                if "sliding_attention" in attention_mask
+                else next(iter(attention_mask.values()))
+            )
         else:
             mask_embeds = inputs_embeds
             mask_position_ids = position_ids

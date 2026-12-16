@@ -278,7 +278,7 @@ def _build_packed_mask_kwargs(
     return packed_kwargs
 
 
-@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
@@ -300,12 +300,15 @@ def create_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = cache.get_seq_length() if cache is not None else 0
-        if past_seen > 0:
-            raise ValueError("Packed causal attention mask does not support cached sequences.")
+        if cache is not None:
+            if getattr(cache, "get_max_length", lambda: None)() not in (None, -1):
+                raise ValueError("Packed causal attention mask does not support static caches.")
+            past_seen = cache.get_seq_length(layer_idx or 0)
+            if past_seen > 0:
+                raise ValueError("Packed causal attention mask does not support cached sequences.")
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
         q_len = inputs_embeds.shape[1]
-        kv_len = q_len + past_seen
+        kv_len = q_len
         if existing_4d is not None:
             _validate_existing_4d_mask(existing_4d, q_len, attn_impl, kwargs)
         packed_kwargs = _build_packed_mask_kwargs(
@@ -352,7 +355,7 @@ def create_causal_mask(
     )
 
 
-@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_sliding_window_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
@@ -381,13 +384,16 @@ def create_sliding_window_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = cache.get_seq_length() if cache is not None else 0
-        if past_seen > 0:
-            raise ValueError("Packed sliding-window attention mask does not support cached sequences.")
+        if cache is not None:
+            if getattr(cache, "get_max_length", lambda: None)() not in (None, -1):
+                raise ValueError("Packed sliding-window attention mask does not support static caches.")
+            past_seen = cache.get_seq_length(layer_idx or 0)
+            if past_seen > 0:
+                raise ValueError("Packed sliding-window attention mask does not support cached sequences.")
         resolved_window = _resolve_sliding_window(config, sliding_window)
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
         q_len = inputs_embeds.shape[1]
-        kv_len = q_len + past_seen
+        kv_len = q_len
         if existing_4d is not None:
             _validate_existing_4d_mask(existing_4d, q_len, attn_impl, kwargs)
         packed_kwargs = _build_packed_mask_kwargs(

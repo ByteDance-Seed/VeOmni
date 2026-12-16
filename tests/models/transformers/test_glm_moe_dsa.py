@@ -900,3 +900,37 @@ def test_glm_moe_dsa_moe_block_reports_router_indices_to_the_monitor(build_toy):
 
     assert counts.shape == (len(sparse_layers), config.n_routed_experts)
     assert counts[0].sum().item() == num_tokens * config.num_experts_per_tok
+
+
+def test_glm_moe_dsa_generate_static_cache_matches_hf():
+    """``generate(..., cache_implementation='static')`` matches HF 5.27.0 bitwise."""
+    torch.manual_seed(0)
+    config = _tiny_config()
+    hf = _build_hf(config).eval()
+    ours = _build_ours(config).eval()
+    ours.load_state_dict(hf.state_dict())
+
+    input_ids = torch.randint(3, config.vocab_size, (1, 5))
+    with torch.no_grad():
+        hf_ids = hf.generate(input_ids, max_new_tokens=3, do_sample=False, cache_implementation="static")
+        ours_ids = ours.generate(input_ids, max_new_tokens=3, do_sample=False, cache_implementation="static")
+    assert torch.equal(hf_ids, ours_ids)
+
+
+def test_glm_moe_dsa_packed_empty_cache_batch_isolation():
+    """Batch>1 packed inputs with an empty cache and attention_mask=None keep documents isolated."""
+    from transformers import DynamicCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+
+    ids_a = torch.tensor([[1, 2, 3, 10, 11], [4, 5, 6, 20, 21]])
+    ids_b = torch.tensor([[1, 2, 3, 30, 31], [4, 5, 6, 40, 41]])
+    pos = torch.tensor([[0, 1, 2, 0, 1], [0, 1, 2, 0, 1]])
+    with torch.no_grad():
+        logits_a = model(input_ids=ids_a, position_ids=pos, cache=DynamicCache(config=config), use_cache=True).logits
+        logits_b = model(input_ids=ids_b, position_ids=pos, cache=DynamicCache(config=config), use_cache=True).logits
+        logits_single = model(input_ids=ids_a[:1, :3], position_ids=pos[:1, :3], use_cache=False).logits
+    torch.testing.assert_close(logits_a[:, :3], logits_b[:, :3], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(logits_a[:1, :3], logits_single, atol=EAGER_ATOL, rtol=EAGER_RTOL)

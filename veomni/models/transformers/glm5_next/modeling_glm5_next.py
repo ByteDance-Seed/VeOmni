@@ -914,7 +914,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         KDA run on the full sequence restricted to this rank's head slice.
         ``g_post`` never crosses the SP group (o_norm after restore).
         """
-        if kwargs.get("cache_params") is not None:
+        if kwargs.get("cache") is not None or kwargs.get("cache_params") is not None:
             raise RuntimeError("glm5_next KDA Ulysses SP does not support KV-cache decode")
 
         parallel_state = get_parallel_state()
@@ -1004,10 +1004,11 @@ class Glm5NextTextLinearAttention(nn.Module):
         return self.o_proj(output)
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
@@ -1015,7 +1016,7 @@ class Glm5NextTextLinearAttention(nn.Module):
             return self._forward_ulysses(
                 hidden_states,
                 attention_mask,
-                cache_params=cache_params,
+                cache=cache,
                 **kwargs,
             )
 
@@ -1036,18 +1037,18 @@ class Glm5NextTextLinearAttention(nn.Module):
         ).transpose(1, 2)
 
         # Acts for normal prefill but also for multi-token prefill continue
-        if cache_params is not None and cache_params.is_recording_past(self.layer_idx):
+        if cache is not None and cache.is_recording_past(self.layer_idx):
             raise NotImplementedError(
                 "Glm5NextTextLinearAttention does not support cache past-recording / assisted decoding rollback yet."
             )
-        use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
+        use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx)
         if use_precomputed_states:
-            conv_state = cache_params.layers[self.layer_idx].conv_states[0]
-            recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0]
+            conv_state = cache.layers[self.layer_idx].conv_states[0]
+            recurrent_state = cache.layers[self.layer_idx].recurrent_states[0]
 
         # Single token decode path
         if use_precomputed_states and seq_len == 1:
-            cache_params.increase_count(self.layer_idx, 0)
+            cache.increase_count(self.layer_idx, 0)
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
                 conv_state,
@@ -1058,10 +1059,8 @@ class Glm5NextTextLinearAttention(nn.Module):
         # Multi token prefill or simple "full" prefill
         else:
             # Concatenated state for prefill
-            if cache_params is not None:
-                mixed_qkv = cache_params.update_conv_state(
-                    mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size
-                )
+            if cache is not None:
+                mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
 
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv,
@@ -1106,7 +1105,7 @@ class Glm5NextTextLinearAttention(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 **kwargs,
                 **_kda_gate_kwargs,
             )
@@ -1118,13 +1117,13 @@ class Glm5NextTextLinearAttention(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state if use_precomputed_states else None,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 **kwargs,
                 **_kda_gate_kwargs,
             )
 
-        if cache_params is not None:
-            cache_params.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
 
         # Final gated norm and proj
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(hidden_shape)
@@ -1884,7 +1883,7 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         if self.block_type == "linear_attention":
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
-                cache_params=cache,
+                cache=cache,
                 attention_mask=attention_mask,
                 **kwargs,
             )

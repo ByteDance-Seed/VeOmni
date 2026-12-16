@@ -660,10 +660,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         # --- Patch.1 ---
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
         cu_seq_lens_q: torch.Tensor | None = None,
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
@@ -691,14 +692,20 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(packed_seq_lens, batch_size, sequence_length)
         # --- Patch.2 ---
 
-        if sp_enabled and cache_params is not None:
+        if sp_enabled and cache is not None:
             raise NotImplementedError(
                 "Qwen4-Exp GatedDeltaNet does not support KV/recurrent cache state under Ulysses/CP."
             )
+        if (
+            cache is not None
+            and callable(getattr(cache, "is_recording_past", None))
+            and cache.is_recording_past(self.layer_idx)
+        ):
+            raise NotImplementedError(
+                "Qwen4-Exp GatedDeltaNet does not support cache past-recording / assisted decoding rollback."
+            )
 
-        use_precomputed_states = cache_params is not None and cache_params.has_previous_state(
-            self.layer_idx, state_idx=0
-        )
+        use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0)
         mixed_qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
         b = self.in_proj_b(hidden_states)
@@ -787,7 +794,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             local_key_dim = self.key_dim
             local_value_dim = self.value_dim
             if packed_seq_lens is not None:
-                if cache_params is not None:
+                if cache is not None:
                     raise ValueError("Qwen4-Exp packed GDN training does not support recurrent cache state.")
                 conv_weight = self.conv1d.weight.squeeze(1)
                 if self.veomni_causal_conv1d.impl == "eager":
@@ -817,10 +824,10 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         seq_idx=None,
                         backend="triton",
                     )
-            elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
-                cache_params.increase_count(self.layer_idx, 0)
+            elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
+                cache.increase_count(self.layer_idx, 0)
                 mixed_qkv = mixed_qkv.transpose(1, 2)
-                conv_state = cache_params.layers[self.layer_idx].conv_states[0]
+                conv_state = cache.layers[self.layer_idx].conv_states[0]
                 mixed_qkv = causal_conv1d_update(
                     mixed_qkv,
                     conv_state,
@@ -829,8 +836,8 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                     self.activation,
                 ).transpose(1, 2)
             else:
-                if cache_params is not None:
-                    mixed_qkv = cache_params.update_conv_state(
+                if cache is not None:
+                    mixed_qkv = cache.update_conv_state(
                         mixed_qkv.transpose(1, 2), self.layer_idx, conv_kernel_size=self.conv_kernel_size
                     ).transpose(1, 2)
                 mixed_qkv = self.veomni_causal_conv1d(
@@ -842,7 +849,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                     seq_idx=None,
                     backend="triton",
                 )
-                if cache_params is not None:
+                if cache is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
         query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
@@ -866,7 +873,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
-        recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
+        recurrent_state = cache.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
         if sp_enabled or (packed_seq_lens is not None and self.veomni_chunk_gated_delta_rule.impl != "eager"):
             core_attn_out, last_recurrent_state = self.veomni_chunk_gated_delta_rule(
                 query,
@@ -912,7 +919,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
                 **kwargs,
@@ -926,12 +933,12 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 beta,
                 recurrent_state,
                 kwargs.pop("cu_seq_lens_q", None),
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
 
-        if cache_params is not None:
-            cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         if sp_enabled:
             core_attn_out = gather_heads_scatter_seq(
@@ -2024,11 +2031,11 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
         # --- Patch.1: Thread the packed boundaries into the PLE token mixers. ---
+        # A cached forward with one segment is ordinary decode/prefill, not a
+        # packed batch. Keep the cache path's implicit history while retaining
+        # cu_seq_lens_q for the attention layers below.
+        cached_single_segment = cache is not None and packed_seq_lens is not None and len(packed_seq_lens) == 1
         if self.ple is not None:
-            # A cached forward with one segment is ordinary decode/prefill, not a
-            # packed batch. Keep the cache path's implicit history while retaining
-            # cu_seq_lens_q for the attention layers below.
-            cached_single_segment = cache is not None and packed_seq_lens is not None and len(packed_seq_lens) == 1
             hidden_states = hidden_states + self.ple(
                 hidden_states,
                 ple_input_ids,
@@ -2045,10 +2052,10 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(
                 hidden_states,
-                cache_params=cache,
+                cache=cache,
                 attention_mask=conv_mask,
-                cu_seq_lens_q=cu_seq_lens_q,
-                packed_seq_lens=packed_seq_lens,
+                cu_seq_lens_q=None if cached_single_segment else cu_seq_lens_q,
+                packed_seq_lens=None if cached_single_segment else packed_seq_lens,
                 **kwargs,
             )
         else:
@@ -3862,11 +3869,14 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
 
         text_positions = super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
 
-        # Early exit in case we are continuing generation from past kv
+        # Early exit in case we are continuing generation from past kv. The stored `rope_deltas` come from an earlier
+        # call, so if the uncached tokens hold new images or videos their 3D positions have to be computed below.
         past_length = 0
         if (cache := model_kwargs.get("cache")) is not None:
             past_length = cache.get_seq_length()
-        if past_length != 0 and self.model.rope_deltas is not None:
+        mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
+        has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
+        if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
             return position_ids
 

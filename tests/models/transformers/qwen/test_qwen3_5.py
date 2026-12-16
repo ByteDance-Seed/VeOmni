@@ -380,3 +380,16 @@ def test_qwen3_5_attention_binds_ops_and_runs_eager_forward_without_npu_varlen_h
         )
     assert torch.isfinite(out.logits).all()
     assert recorded == []
+
+
+def test_qwen3_5_dynamic_cache_prefill_and_continuation():
+    """GatedDeltaNet uses HF 5.27.0 DynamicCache conv/recurrent APIs cleanly."""
+    torch.manual_seed(0)
+    config = _tiny_text_config(layer_types=["linear_attention", "full_attention"])
+    model = _build_causal(config).eval()
+    with torch.no_grad():
+        out1 = model(input_ids=torch.randint(3, config.vocab_size, (1, 5)), use_cache=True)
+        out2 = model(input_ids=torch.randint(3, config.vocab_size, (1, 2)), cache=out1.cache, use_cache=True)
+    assert out1.cache is not None and out1.cache.has_previous_state(0, state_idx=0)
+    assert out2.logits.shape == (1, 2, config.vocab_size)
+    assert torch.isfinite(out2.logits).all()

@@ -631,10 +631,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         # Modification: plumb varlen sequence metadata to FLA / AscendC GDN kernels.
@@ -652,17 +653,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
 
+        if cache is not None and cache.is_recording_past(self.layer_idx):
+            raise NotImplementedError(
+                "Qwen3.5 GatedDeltaNet does not support cache past-recording / assisted decoding rollback yet."
+            )
+
         use_precomputed_states = (
-            cache_params is not None
-            and cache_params.has_previous_state
-            and seq_len == 1
-            and cache_position is not None
+            cache is not None and cache.has_previous_state(self.layer_idx, state_idx=0) and seq_len == 1
         )
 
         # getting projected states from cache if it exists
-        if cache_params is not None:
-            conv_state = cache_params.conv_states[self.layer_idx]
-            recurrent_state = cache_params.recurrent_states[self.layer_idx]
+        recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0) if cache is not None else None
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
 
@@ -720,10 +721,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # Modification: keep this disabled until FLA causal_conv1d_update decode path is validated.
             raise NotImplementedError("use_precomputed_states=True is not supported yet for causal_conv1d_update now.")
         else:
-            if cache_params is not None:
-                mixed_qkv_t = mixed_qkv.transpose(1, 2)
-                conv_state = F.pad(mixed_qkv_t, (self.conv_kernel_size - mixed_qkv_t.shape[-1], 0))
-                cache_params.conv_states[self.layer_idx] = conv_state
+            if cache is not None:
+                mixed_qkv = cache.update_conv_state(
+                    mixed_qkv.transpose(1, 2), self.layer_idx, conv_kernel_size=self.conv_kernel_size
+                ).transpose(1, 2)
             # Modification: shard conv1d weights per Ulysses rank to match head-sharded channels.
             if ulysses_enabled:
                 conv_weight = self._get_local_conv1d_weight(
@@ -749,11 +750,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     mixed_qkv,
                     conv_weight,
                     self.conv1d.bias,
-                    cu_seq_lens_q,
+                    None if cache is not None else cu_seq_lens_q,
                     activation=self.activation,
                     seq_idx=None,
                     backend="triton",
                 )
+            if cache is not None:
+                mixed_qkv = mixed_qkv[:, -seq_len:]
 
         query, key, value = torch.split(
             mixed_qkv,
@@ -818,9 +821,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     value,
                     g,
                     beta,
-                    None,
+                    recurrent_state,
                     cu_seq_lens_q,
-                    output_final_state=cache_params is not None,
+                    output_final_state=cache is not None,
                     use_qk_l2norm_in_kernel=True,
                     cu_seqlens_list=cu_seqlens_list,
                     chunk_indices=chunk_indices,
@@ -834,13 +837,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
 
         # Update cache
-        if cache_params is not None:
-            cache_params.recurrent_states[self.layer_idx] = last_recurrent_state
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         # Modification: gather attention output back to sequence-sharded layout before gated norm.
         if ulysses_enabled:
@@ -1050,11 +1053,13 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
         # A shared-prefix plan carries its own layouts and replaces cu_seq_lens_q.
         shared_prefix_plan = kwargs.get("shared_prefix_plan", None)
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q", None)
-        assert cu_seq_lens_q is not None or shared_prefix_plan is not None, (
+        assert cu_seq_lens_q is not None or shared_prefix_plan is not None or cache is not None, (
             "cu_seq_lens_q must be provided to support varlen Flash Linear Attention, varlen Conv1D,"
             "and to remove the full Flash Attention CPU-GPU sync."
         )
-        linear_attn_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        linear_attn_cu_seq_lens_q = (
+            None if cache is not None else kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        )
         linear_attn_cu_seqlens_list = kwargs.pop("cu_seqlens_list_q", None)
         linear_attn_chunk_indices = kwargs.pop("chunk_indices_q", None)
         linear_attn_chunk_indices_list = kwargs.pop("chunk_indices_list_q", None)
@@ -1064,7 +1069,7 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
             # Modification: pass linear-attention cu_seqlens + precomputed metadata through to Qwen3_5GatedDeltaNet.forward.
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
-                cache_params=cache,
+                cache=cache,
                 cache_position=cache_position,
                 attention_mask=attention_mask,
                 cu_seq_lens_q=linear_attn_cu_seq_lens_q,
@@ -1132,14 +1137,14 @@ class Qwen3_5MTP(nn.Module):
         **kwargs,
     ) -> tuple[torch.Tensor, ...]:
         """Return one recurrently teacher-forced hidden-state row per MTP depth."""
-        assert (
-            kwargs.pop("cache", None) is None
-            and kwargs.pop("past_key_values", None) is None
-            and not kwargs.pop("use_cache", False)
-        ), (
-            "Qwen3.5 MTP only supports full-sequence objective computation; cached decoding runs in the "
-            "inference engine."
-        )
+        cache = kwargs.pop("cache", None)
+        past_key_values = kwargs.pop("past_key_values", None)
+        use_cache = kwargs.pop("use_cache", False)
+        if cache is not None or past_key_values is not None or use_cache:
+            raise ValueError(
+                "Qwen3.5 MTP only supports full-sequence objective computation; cached decoding runs in the "
+                "inference engine."
+            )
 
         depth_hidden_states = []
         for depth, decoder_layer in enumerate(self.layers):
@@ -2604,7 +2609,12 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         mtp_labels: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3_5CausalLMOutputWithLogProbs:
-        """Run conditional generation and combine foundation and weighted MTP losses."""
+        r"""
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Indices depicting the position of the input sequence tokens in the sequence.
+        mtp_labels (`torch.LongTensor` of shape `(batch_size, sequence_length, mtp_num_hidden_layers)`, *optional*):
+            Target token ids for multi-token prediction heads when `self.mtp` is enabled.
+        """
         requires_mtp_context = self.mtp is not None and labels is not None
         if requires_mtp_context and mtp_labels is None:
             raise ValueError("Qwen3.5 MTP loss requires `mtp_labels` when `labels` are provided.")
@@ -2772,11 +2782,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
 
         text_positions = super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
 
-        # Early exit in case we are continuing generation from past kv
+        # Early exit in case we are continuing generation from past kv. The stored `rope_deltas` come from an earlier
+        # call, so if the uncached tokens hold new images or videos their 3D positions have to be computed below.
         past_length = 0
         if (cache := model_kwargs.get("cache")) is not None:
             past_length = cache.get_seq_length()
-        if past_length != 0 and self.model.rope_deltas is not None:
+        mm_token_type_ids = model_kwargs.get("mm_token_type_ids")
+        has_new_vision_tokens = mm_token_type_ids is not None and bool(mm_token_type_ids[:, past_length:].any())
+        if past_length != 0 and self.model.rope_deltas is not None and not has_new_vision_tokens:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
             return position_ids
 

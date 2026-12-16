@@ -1192,3 +1192,23 @@ def test_deepseek_v4_compression_cache_state_lifecycle():
     assert state.compressed_kv["compressor"] is None
     assert state.overlap_kv["compressor"] is None
     assert state.entry_count["compressor"] == 0
+
+
+def test_deepseek_v4_static_cache_and_crop_fail_fast():
+    """StaticCache and DynamicCache.crop fail fast rather than corrupting compression state."""
+    from transformers import DynamicCache, StaticCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+    input_ids = torch.randint(3, config.vocab_size, (1, 4))
+
+    static_cache = StaticCache(config=config, max_cache_len=16)
+    with pytest.raises(NotImplementedError, match="DynamicLayer"), torch.no_grad():
+        model(input_ids=input_ids, cache=static_cache, use_cache=True)
+
+    dynamic_cache = DynamicCache(config=config)
+    with torch.no_grad():
+        model(input_ids=input_ids, cache=dynamic_cache, use_cache=True)
+    with pytest.raises(NotImplementedError, match="crop"):
+        dynamic_cache.crop(2)

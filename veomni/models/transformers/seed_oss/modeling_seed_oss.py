@@ -426,6 +426,10 @@ class SeedOssForCausalLM(SeedOssPreTrainedModel, GenerationMixin):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
+        r"""
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Indices depicting the position of the input sequence tokens in the sequence.
+        """
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,

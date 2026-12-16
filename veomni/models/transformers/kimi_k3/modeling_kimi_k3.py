@@ -43,11 +43,10 @@ from transformers.generation import GenerationMixin
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple, logging
 from transformers.utils.deprecation import deprecate_kwarg
-from transformers.utils.generic import check_model_inputs
+from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder
 
 from veomni.distributed.parallel_state import get_parallel_state
@@ -58,6 +57,7 @@ from veomni.distributed.sequence_parallel.data import (
 )
 from veomni.distributed.sequence_parallel.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
 from veomni.models.loss_utils import ForCausalLMLoss
+from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.models.transformers.kimi_k3.configuration_kimi_k3 import KimiK3Config, KimiLinearConfig
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.kda.kimi_k3.eager import (
@@ -924,11 +924,12 @@ class KimiDeltaAttention(nn.Module):
         # otherwise.
         self.veomni_chunk_kda = VeomniOp("chunk_kda", "kimi_k3", config.ops_config.chunk_kda_implementation)
 
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        cache_params=None,
+        cache=None,
         **kwargs,
     ):
         if attention_mask is not None:
@@ -944,11 +945,7 @@ class KimiDeltaAttention(nn.Module):
         # all-to-all -- see _kda_forward_sp_head_shard. K3_KDA_HEAD_SHARD=0
         # selects the legacy full-sequence gather path below instead (also used
         # for the cache / inference case).
-        if (
-            get_parallel_state().sp_enabled
-            and cache_params is None
-            and os.environ.get("K3_KDA_HEAD_SHARD", "1") == "1"
-        ):
+        if get_parallel_state().sp_enabled and cache is None and os.environ.get("K3_KDA_HEAD_SHARD", "1") == "1":
             return _kda_forward_sp_head_shard(self, hidden_states, attention_mask, **kwargs)
         # Modification (SP, legacy path): linear attention is sequential across
         # tokens, so gather the local shard into the full sequence before the
@@ -957,7 +954,7 @@ class KimiDeltaAttention(nn.Module):
         # attention_mask arrive full-sequence.
         if get_parallel_state().sp_enabled:
             hidden_states = gather_outputs(hidden_states, gather_dim=1, group=get_parallel_state().sp_group)
-        use_cache = cache_params is not None
+        use_cache = cache is not None
         batch_size, q_len, _ = hidden_states.shape
         mode = "fused_recurrent" if use_cache and q_len == 1 else self.mode
         if mode == "fused_recurrent":
@@ -997,10 +994,10 @@ class KimiDeltaAttention(nn.Module):
 
         conv_state_q, conv_state_k, conv_state_v = None, None, None
         recurrent_state = None
-        if cache_params is not None:
-            if cache_params.conv_states[self.layer_idx] is not None:
-                conv_state_q, conv_state_k, conv_state_v = cache_params.conv_states[self.layer_idx]
-            recurrent_state = cache_params.recurrent_states[self.layer_idx]
+        if cache is not None:
+            if cache.conv_states[self.layer_idx] is not None:
+                conv_state_q, conv_state_k, conv_state_v = cache.conv_states[self.layer_idx]
+            recurrent_state = cache.recurrent_states[self.layer_idx]
 
         q_proj_states = self.q_proj(hidden_states)
         k_proj_states = self.k_proj(hidden_states)
@@ -1073,9 +1070,9 @@ class KimiDeltaAttention(nn.Module):
                 transpose_state_layout=True,
                 cu_seqlens=cu_seqlens,
             )
-        if cache_params is not None:
-            cache_params.recurrent_states[self.layer_idx] = recurrent_state
-            cache_params.conv_states[self.layer_idx] = (conv_state_q, conv_state_k, conv_state_v)
+        if cache is not None:
+            cache.recurrent_states[self.layer_idx] = recurrent_state
+            cache.conv_states[self.layer_idx] = (conv_state_q, conv_state_k, conv_state_v)
 
         if self.use_full_rank_gate:
             g = self.g_proj(hidden_states)
@@ -1362,7 +1359,7 @@ class KimiDecoderLayer(GradientCheckpointingLayer):
         return self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            cache_params=cache,
+            cache=cache,
             output_attentions=output_attentions,
             use_cache=use_cache,
             **kwargs,
@@ -1566,7 +1563,7 @@ class KimiPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["KimiDecoderLayer"]
-    _skip_keys_device_placement = "cache"
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn_2 = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(KimiBlockSparseMLP, index=1),
@@ -1703,7 +1700,7 @@ class KimiLinearModel(KimiPreTrainedModel):
             linear_attn_mask = None
         return linear_attn_mask
 
-    @check_model_inputs
+    @merge_with_config_defaults
     # @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -2881,7 +2878,7 @@ class KimiK3PreTrainedModel(PreTrainedModel):
         "PatchMergerMLP",
         "PatchMergerMLPV2",
     ]
-    _skip_keys_device_placement = "cache"
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn_2 = True
     _supports_sdpa = False
 
