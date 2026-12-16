@@ -9,13 +9,13 @@ from diffusers import AutoencoderKLWan
 from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import PreTrainedTokenizerFast
+from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3 import hf_layout as hf_layout_module
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import Cosmos3FlowConnector
-from veomni.models.seed_omni.modules.cosmos3.hf_layout import FLOW, MOT, TEXT, VAE
+from veomni.models.seed_omni.modules.cosmos3.hf_layout import ACTION, COSMOS3_HF_LAYOUT, FLOW, MOT, TEXT, VAE
 from veomni.models.seed_omni.modules.cosmos3.mot.modeling import Cosmos3Mot
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import (
@@ -57,8 +57,10 @@ def _release(root: Path, indexed=True):
         tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")), unk_token="<unk>", eos_token="<|im_end|>"
     )
     tok.save_pretrained(root / "text_tokenizer")
-    modules = _modules()
-    expected = {name: mod.to(torch.bfloat16).state_dict() for name, mod in modules.items()}
+    modules = _modules(with_action=True)
+    expected = {
+        name: mod.to(torch.float32 if name == ACTION else torch.bfloat16).state_dict() for name, mod in modules.items()
+    }
     tensors = {k: v for state in expected.values() for k, v in state.items()}
     tensors["blocks.0.unused.weight"] = torch.arange(4)
     # Deliberately use the same basename in both component directories.
@@ -80,7 +82,7 @@ def _load(root):
 
 
 def _assert_weights(model, expected):
-    assert set(model.modules_dict) == {TEXT, VAE, MOT, FLOW}
+    assert set(model.modules_dict) == set(expected) == {TEXT, VAE, MOT, FLOW, ACTION}
     for name, ref in expected.items():
         actual = model.modules_dict[name].state_dict()
         assert actual.keys() == ref.keys()
@@ -94,6 +96,20 @@ def _assert_weights(model, expected):
     assert set(model.config.generation_graphs) == {"t2v", "wam", "forward_dynamics", "inverse_dynamics"}
 
 
+def test_release_action_config_overrides_sampling_width_and_projection_domains() -> None:
+    config = PretrainedConfig(
+        transformer={"hidden_size": 128, "action_dim": 12, "num_embodiment_domains": 3},
+        module_dtypes={FLOW: "bfloat16", ACTION: "float32"},
+        scheduler=None,
+    )
+    action = COSMOS3_HF_LAYOUT.modules[ACTION].config_for(config)
+    flow = COSMOS3_HF_LAYOUT.modules[FLOW].config_for(config)
+    assert action.hidden_size == 128
+    assert action.action_dim == flow.action_dim == 12
+    assert action.num_embodiment_domains == 3
+    assert not hasattr(flow, "num_embodiment_domains")
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_load_and_convert_match_release(tmp_path, indexed):
     root = tmp_path / "release"
@@ -105,7 +121,8 @@ def test_load_and_convert_match_release(tmp_path, indexed):
     _assert_weights(_load(split), expected)
 
 
-def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path):
+@pytest.mark.parametrize("export_action", [False, True], ids=["carry-action", "update-action"])
+def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path: Path, export_action: bool) -> None:
     root = tmp_path / "release"
     expected = _release(root, indexed=True)
     (root / "scheduler").mkdir()
@@ -117,13 +134,20 @@ def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path):
     _json(index_file, {"weight_map": {k: "transformer/" + v for k, v in weight_map.items()}})
     model = _load(root)
     connector = model.modules_dict[FLOW]
+    action = model.modules_dict[ACTION]
     assert connector.config.scheduler_config == {"shift": 3}
     with torch.no_grad():
         connector.proj_in.bias.add_(1)
+        for parameter in action.parameters():
+            parameter.add_(1)
     expected[FLOW]["proj_in.bias"] = connector.proj_in.bias.detach().clone()
+    live = {FLOW: (connector, None)}
+    if export_action:
+        live[ACTION] = (action, None)
+        expected[ACTION] = {key: value.clone() for key, value in action.state_dict().items()}
     out = tmp_path / "exported"
     source = read_hf_source(resolve_omni_checkpoint_root(root / "transformer"))
-    save_hf_source_checkpoint(source, {FLOW: (connector, None)}, str(out))
+    save_hf_source_checkpoint(source, live, str(out))
     assert (out / index_file.name).read_bytes() == index_file.read_bytes()
     scheduler = "scheduler/scheduler_config.json"
     assert (out / scheduler).read_bytes() == (root / scheduler).read_bytes()
@@ -189,19 +213,36 @@ def test_missing_scheduler_config_names_the_fallback(tmp_path, monkeypatch):
     assert loaded.modules_dict[FLOW].config.scheduler_config == {"shift": 3}
 
 
-def test_missing_tensor_rejected_before_training(tmp_path):
+@pytest.mark.parametrize("module,key", [(FLOW, "proj_in.bias"), (ACTION, "action_proj_in.fc.weight")])
+def test_missing_tensor_rejected_before_training(tmp_path: Path, module: str, key: str) -> None:
     root = tmp_path / "release"
     _release(root, indexed=False)
     path = root / "transformer/diffusion_pytorch_model.safetensors"
     tensors = load_file(path)
-    del tensors["proj_in.bias"]
+    del tensors[key]
     save_file(tensors, path)
-    with pytest.raises(ValueError, match=r"missing=.*proj_in\.bias"):
+    with pytest.raises(ValueError, match=f"{module} weight mismatch: missing=") as exc:
         _load(root)
+    assert key in str(exc.value)
 
 
-@pytest.mark.parametrize("task", ["online_training", "offline_embedding", "offline_training"])
-def test_recipe_resolves_direct_checkpoint(task, tmp_path):
+@pytest.mark.parametrize(
+    "task,modules,graph,expected",
+    [
+        ("online_training", "t2v/modules_t2v.yaml", "t2v/graph_online_t2v.yaml", {TEXT, MOT, VAE, FLOW}),
+        ("offline_embedding", "t2v/modules_offline_embedding_t2v.yaml", "t2v/graph_offline_embedding_t2v.yaml", {VAE}),
+        ("offline_training", "t2v/modules_t2v.yaml", "t2v/graph_offline_training_t2v.yaml", {TEXT, MOT, VAE, FLOW}),
+        (
+            "online_training",
+            "action/modules_droid.yaml",
+            "action/graph_online_action.yaml",
+            {TEXT, MOT, VAE, FLOW, ACTION},
+        ),
+    ],
+)
+def test_recipe_resolves_direct_checkpoint(
+    task: str, modules: str, graph: str, expected: set[str], tmp_path: Path
+) -> None:
     from veomni.arguments.omni_arguments_types import (
         OmniArguments,
         OmniDataArguments,
@@ -212,20 +253,12 @@ def test_recipe_resolves_direct_checkpoint(task, tmp_path):
     root = tmp_path / "release"
     _release(root)
     recipe_dir = Path(__file__).resolve().parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
-    vae_only = task == "offline_embedding"
-    if vae_only:
-        modules = recipe_dir / "t2v/modules_offline_embedding_t2v.yaml"
-        graph = recipe_dir / "t2v/graph_offline_embedding_t2v.yaml"
-    else:
-        modules = recipe_dir / "t2v/modules_t2v.yaml"
-        graph_name = "graph_online_t2v.yaml" if task == "online_training" else "graph_offline_training_t2v.yaml"
-        graph = recipe_dir / "t2v" / graph_name
     args = OmniArguments(
         model=OmniModelRuntimeArguments(
             model_path=str(root),
             model_config={
-                "modules": str(modules),
-                "train_graph": str(graph),
+                "modules": str(recipe_dir / modules),
+                "train_graph": str(recipe_dir / graph),
             },
         ),
         data=OmniDataArguments(train_path=""),
@@ -233,7 +266,7 @@ def test_recipe_resolves_direct_checkpoint(task, tmp_path):
     args.train.training_task = task
     runtime = build_omni_model_runtime_args(args)
     assert read_hf_source(runtime.seed_omni_model_path).model_type == "cosmos3_omni"
-    assert set(runtime.modules) == ({VAE} if vae_only else {TEXT, MOT, VAE, FLOW})
+    assert set(runtime.modules) == expected
 
 
 def test_cosmos3_detection_is_registered_not_hardcoded():

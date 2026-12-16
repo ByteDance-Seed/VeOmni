@@ -1,21 +1,24 @@
 # Cosmos3-Nano (SeedOmni)
 
-VeOmni SFT for **Cosmos3-Nano**, starting from the released mid-trained checkpoint. Text-to-video trains the generation tower with the action projection frozen. Action SFT is the DROID policy and DROID forward-dynamics recipes. Pre-training, the mid-training action mixture, and RL are outside this checkout.
+VeOmni SFT for **Cosmos3-Nano**, starting from the released mid-trained checkpoint. Text-to-video trains the generation tower and flow connector without loading the action module. DROID policy and forward-dynamics SFT also train the action module. Pre-training, the mid-training action mixture, and RL are outside this checkout.
 
 This is an independent implementation written from the released checkpoint layout. Cosmos3-Nano is released under OpenMDW-1.1. Check its terms before redistributing the weights.
 
-The checkpoint is split into four OmniModules:
+The full checkpoint is split into five OmniModules:
 
 | Module | Holds | Role |
 |--------|-------|------|
 | `cosmos3_text_encoder` | `embed_tokens`, `lm_head` (never trained), tokenizer | Tokenizes and embeds prompts; inference also embeds the negative prompt for CFG |
 | `cosmos3_vae` | Wan2.2 `AutoencoderKLWan` | Encodes training clips to normalized latents and decodes generated latents to video. Frozen, cacheable |
 | `cosmos3_mot` | the 36 decoder blocks of both towers, the final norms, the 3-D mRoPE | Runs the prompt and the noised latent through the joint two-pass attention |
-| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder`, `action_proj_in`, `action_proj_out`, `action_modality_embed` | Computes the training loss or prepares denoising inputs, combines CFG velocities and steps UniPC. The action projection is frozen for t2v |
+| `cosmos3_flow_connector` | `proj_in`, `proj_out`, `time_embedder` | Samples noise and timesteps, embeds time for video and action, computes the video loss, combines CFG velocities and steps the schedulers |
+| `cosmos3_action` | Per-domain `action_proj_in` and `action_proj_out`, shared `action_modality_embed` | Embeds actions and projects the MoT output to action velocities for the action loss or inference |
 
 Both towers stay in `cosmos3_mot` because each block's two passes share one
 attention softmax: the generation queries read the reasoner's keys of the same
 block, so the blocks cannot be split between modules.
+
+All three action inference modes use the same denoising sequence. The flow connector's `prepare_<mode>_query` prepares the sample and `cosmos3_action.embed` embeds the action. `cosmos3_mot.forward_policy` packs the conditional and negative prompts for CFG and unpacks the two output branches. `cosmos3_action.read_velocity` projects each branch using the sample's `domain_id`. The flow connector's `advance_<mode>` combines the velocities and advances the schedule.
 
 Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 
@@ -26,21 +29,21 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
 | `train/action/droid_wam.yaml` | DROID policy SFT. `mode` is `wam`. 32 joint steps plus the first-frame joint state, `success/` only. |
 | `train/action/droid_forward_dynamics.yaml` | DROID forward-dynamics SFT. `mode` is `forward_dynamics`. |
-| `train/t2v/modules_t2v.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
-| `train/action/modules_droid.yaml` | DROID action modules. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. `freeze_action: false`. |
+| `train/t2v/modules_t2v.yaml` | Four T2V modules, omitting `cosmos3_action`. |
+| `train/action/modules_droid.yaml` | All five modules for DROID. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
 | `train/t2v/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
 | `train/t2v/graph_online_t2v.yaml` | T2V online DAG. |
-| `train/action/graph_online_action.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |
+| `train/action/graph_online_action.yaml` | Action online DAG with separate video and action losses after the MoT. |
 | `train/t2v/graph_offline_training_t2v.yaml` | T2V stage 2 DAG. |
 | `train/t2v/graph_offline_embedding_t2v.yaml` | T2V cache DAG. |
 | `infer/t2v/graph_t2v.yaml` | Text-to-video generation FSM. |
 | `infer/action/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
 | `infer/action/graph_forward_dynamics.yaml` | Forward-dynamics FSM. Latent frame 0 and the whole action stay clean. Only later video frames are denoised. |
 | `infer/action/graph_inverse_dynamics.yaml` | Inverse-dynamics FSM. Every latent frame stays clean. Only the action is denoised. |
-| `infer/t2v/modules_t2v.yaml` | Per-module eager loading and disabled gradient checkpointing. |
-| `infer/action/modules_wam.yaml` | Same eager load. The VAE keeps a 17-frame, 20 fps window. |
-| `infer/action/modules_forward_dynamics.yaml` | Same eager load. The VAE keeps a 61-frame, 30 fps clip. |
-| `infer/action/modules_inverse_dynamics.yaml` | Same eager load. The VAE keeps a 17-frame, 5 fps clip. |
+| `infer/t2v/modules_t2v.yaml` | Eager loading for the four T2V modules with gradient checkpointing disabled. |
+| `infer/action/modules_wam.yaml` | Eager loading for all five modules with gradient checkpointing disabled. The VAE keeps a 17-frame, 15 fps window. |
+| `infer/action/modules_forward_dynamics.yaml` | Same eager load. The VAE keeps a 61-frame, 15 fps clip. |
+| `infer/action/modules_inverse_dynamics.yaml` | Same eager load. The VAE keeps a 17-frame, 15 fps clip. |
 | `infer/t2v/t2v.yaml` | Single-process eager launcher for text-to-video. |
 | `infer/action/wam.yaml` | Single-process eager launcher for the wam FSM. |
 | `infer/action/forward_dynamics.yaml` | Single-process eager launcher for the forward-dynamics FSM. |
@@ -65,17 +68,16 @@ python scripts/seed_omni/convert_model.py \
   --output_dir pretrained_models/Cosmos3-Nano-omni
 ```
 
-An existing split checkpoint remains usable as `model.model_path`. On direct
-load and conversion the layout checks parameter names and shapes. The training modules skip the vision encoder, the audio projections, and `action_pos_embed` in the transformer shards. The action projection is loaded into `cosmos3_flow_connector`. A source-layout HF export preserves the skipped tensors.
+Full HF loading and conversion check parameter names and shapes and retain all five modules. The recipes select which modules to load. A source-layout HF export preserves tensors omitted by the recipe, including the action weights for T2V, as well as the unused vision encoder, audio projections and `action_pos_embed`.
+
+You can use a new split checkpoint as `model.model_path`. Older split checkpoints and distributed checkpoints (DCP) that stored action weights in `cosmos3_flow_connector` are not migrated automatically. To start from the release, load the original HF checkpoint directly or convert it again.
+
 Verify downloaded shard hashes against the checkpoint release: name and shape
 checks cannot detect corrupted tensor values.
 
-## 2. The freeze switch
+## 2. Trainable modules
 
-By default only the generation tower trains: the MoT parameters whose names
-contain `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` (the recipe's
-`keys_to_select`), plus the flow connector. The t2v recipe sets
-`freeze_action: true`, so the action projection stays out of that update. `train/action/modules_droid.yaml` sets `freeze_action: false`, so the action projection trains. The text encoder and the VAE train nothing.
+By default the SFT recipes train the flow connector and the generation tower in the MoT (parameters matching `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` in `keys_to_select`). The DROID recipes also train `cosmos3_action`. The text encoder and VAE stay frozen.
 
 `train_joint_reasoner: true` releases the reasoner too. Set it on both
 `cosmos3_mot` (the reasoner blocks) and `cosmos3_text_encoder` (`embed_tokens`)
@@ -160,7 +162,7 @@ Each recipe loads `pretrained_models/Cosmos3-Nano`. A finished run is not the ch
 
 | Order | Config | Dataset | What it trains |
 | --- | --- | --- | --- |
-| 1 | `train/t2v/online_t2v.yaml`, or the two-stage pair below | JSONL clips. The recipe ships `dataset/cosmos3-demo/video_dataset_file.jsonl`, with clips under `dataset/cosmos3-demo`. | Text-to-video. `freeze_action: true`. Optional, and not required before the action recipes. |
+| 1 | `train/t2v/online_t2v.yaml`, or the two-stage pair below | JSONL clips. The recipe ships `dataset/cosmos3-demo/video_dataset_file.jsonl`, with clips under `dataset/cosmos3-demo`. | Text-to-video. Optional, and not required before the action recipes. |
 | 2 | `train/action/droid_wam.yaml` | `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni` | DROID policy. `mode: wam`. 15 fps, resolution 480. Checkpoint `outputs/cosmos3_nano_droid_wam`. |
 | 3 | `train/action/droid_forward_dynamics.yaml` | The same `DROID_mini` shards | DROID forward dynamics. `mode: forward_dynamics`. Checkpoint `outputs/cosmos3_nano_droid_forward_dynamics`. |
 
@@ -171,6 +173,8 @@ bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/tr
 ```
 
 `droid_wam.yaml` follows the DROID policy window: `success/` only, 32 joint steps, the first-frame joint state prepended, and vision `loss_scale` 10. `droid_forward_dynamics.yaml` follows the forward-dynamics window: both splits and a 16-step chunk. Both still train on `DROID_mini` rather than the full release.
+
+In both DROID recipes, `cosmos3_text_encoder.encode` feeds the MoT directly. The VAE latents pass through `cosmos3_flow_connector.embed_policy` and `cosmos3_action.embed` before reaching the MoT. Its output feeds two terminal nodes: `cosmos3_flow_connector.decode_policy` computes the video loss and `cosmos3_action.decode` computes the action loss.
 
 There is no inverse-dynamics SFT config, no RoboCasa config, and no `joint` SFT config. `joint` is the mid-training draw that picks one of the three modes per sample. RL is not part of this reproduction.
 

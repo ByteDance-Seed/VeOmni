@@ -25,6 +25,8 @@ from veomni.distributed.parallel_state import _init_parallel_state, clear_parall
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.graphs.base import NodeDef
 from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
+from veomni.models.seed_omni.modules.cosmos3.action.modeling import Cosmos3Action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     Cosmos3FlowConnector,
@@ -371,6 +373,7 @@ def test_wam_graph_emits_the_clip_and_the_action():
         "cosmos3_text_encoder": text,
         "cosmos3_mot": mot,
         "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
         "cosmos3_vae": vae,
     }
     graph = yaml.safe_load(
@@ -418,6 +421,47 @@ def test_wam_graph_emits_the_clip_and_the_action():
     assert tuple(actions[0]["value"].shape) == (4, 4)
 
 
+@torch.no_grad()
+def test_policy_cfg_matches_separate_prompt_forwards() -> None:
+    """The action endpoint sees one sample. Only MoT packs and splits CFG branches."""
+    mot = _modules()["cosmos3_mot"]
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64, action_dim=8, num_embodiment_domains=3)).eval()
+    prompts = (torch.randn(5, 64), torch.randn(2, 64))
+    video = torch.randn(8, 64)
+    tokens = torch.randn(4, 8)
+    time = torch.randn(1, 64)
+    mask = torch.tensor([[1.0], [0.0], [0.0], [0.0]])
+    embedded = head.embed([tokens], [2], [time], [mask])
+    action = tokens @ head.action_proj_in.fc.weight[2].view(8, 64) + head.action_proj_in.bias.weight[2]
+    action = action + head.action_modality_embed + time * (1 - mask)
+    torch.testing.assert_close(embedded["action_hidden"][0], action)
+    branches = mot.forward_policy(
+        policy_prompt=prompts[0],
+        negative_hidden=prompts[1],
+        video_hidden=video,
+        latent_grid=(2, 2, 2),
+        video_fps=15.0,
+        action_fps=30.0,
+        action_start_frame_offset=1,
+        **embedded,
+    )
+    velocities = head.read_velocity(domain_ids=[2], **branches)["action_velocities"]
+    for index, prompt in enumerate(prompts):
+        rows = mot(
+            prompt,
+            torch.cat([video, action]),
+            und_lengths=[len(prompt)],
+            latent_grids=[(2, 2, 2)],
+            fps=[15.0],
+            action_lengths=[4],
+            action_fps=[30.0],
+            action_start_frame_offset=1,
+        )["hidden_gen"]
+        expected = rows[8:] @ head.action_proj_out.fc.weight[2].view(64, 8) + head.action_proj_out.bias.weight[2]
+        torch.testing.assert_close(branches["video_branches"][index], rows[:8], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(velocities[index], expected, atol=1e-5, rtol=1e-5)
+
+
 def test_wam_step_pins_the_observation_and_clears_the_pad():
     connector = Cosmos3FlowConnector(
         Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
@@ -457,17 +501,11 @@ def test_wam_step_pins_the_observation_and_clears_the_pad():
         negative_hidden=prompt,
         generation_kwargs={"num_inference_steps": 2, "num_history_actions": 1, "seed": 0},
     )
-    stepped = mot(
-        hidden_und=query["hidden_und"],
-        hidden_gen=query["hidden_gen"],
-        und_lengths=query["und_lengths"],
-        latent_grids=query["latent_grids"],
-        fps=query["fps"],
-        action_lengths=query["action_lengths"],
-        action_fps=query["action_fps"],
-        action_start_frame_offset=query["action_start_frame_offset"],
-    )
-    connector.advance_wam(hidden_gen=stepped["hidden_gen"], conversation_list=conversation)
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_wam(**query)
     state = connector._wam_state
     assert state is not None
     torch.testing.assert_close(state.latents[:, :1], clean[:, :1])
@@ -520,6 +558,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
         "cosmos3_text_encoder": text,
         "cosmos3_mot": mot,
         "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
         "cosmos3_vae": vae,
     }
     graph = yaml.safe_load(
@@ -611,17 +650,11 @@ def test_forward_dynamics_step_pins_the_observation_and_the_action():
         negative_hidden=prompt,
         generation_kwargs={"num_inference_steps": 2, "seed": 0},
     )
-    stepped = mot(
-        hidden_und=query["hidden_und"],
-        hidden_gen=query["hidden_gen"],
-        und_lengths=query["und_lengths"],
-        latent_grids=query["latent_grids"],
-        fps=query["fps"],
-        action_lengths=query["action_lengths"],
-        action_fps=query["action_fps"],
-        action_start_frame_offset=query["action_start_frame_offset"],
-    )
-    connector.advance_forward_dynamics(hidden_gen=stepped["hidden_gen"], conversation_list=conversation)
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_forward_dynamics(**query)
     state = connector._forward_dynamics_state
     assert state is not None
     torch.testing.assert_close(state.latents[:, :1], clean[:, :1])
@@ -667,6 +700,7 @@ def test_inverse_dynamics_graph_emits_only_the_action():
         "cosmos3_text_encoder": text,
         "cosmos3_mot": mot,
         "cosmos3_flow_connector": connector,
+        "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
         "cosmos3_vae": vae,
     }
     graph = yaml.safe_load(
@@ -752,17 +786,11 @@ def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():
         generation_kwargs={"num_inference_steps": 2, "seed": 0, "num_history_actions": 1},
     )
     before = connector._inverse_dynamics_state.action.clone()
-    stepped = mot(
-        hidden_und=query["hidden_und"],
-        hidden_gen=query["hidden_gen"],
-        und_lengths=query["und_lengths"],
-        latent_grids=query["latent_grids"],
-        fps=query["fps"],
-        action_lengths=query["action_lengths"],
-        action_fps=query["action_fps"],
-        action_start_frame_offset=query["action_start_frame_offset"],
-    )
-    connector.advance_inverse_dynamics(hidden_gen=stepped["hidden_gen"], conversation_list=conversation)
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
+    query.update(head.embed(**query))
+    query.update(mot.forward_policy(**query))
+    query.update(head.read_velocity(**query))
+    connector.advance_inverse_dynamics(**query)
     state = connector._inverse_dynamics_state
     assert state is not None
     torch.testing.assert_close(state.latents, clean)

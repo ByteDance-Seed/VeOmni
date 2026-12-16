@@ -54,11 +54,11 @@ infer:
   generation_kwargs:
     num_inference_steps: 30
     guidance_scale: 1.0
-    fps: 5
+    fps: 15
     seed: 0
     negative_prompt: ""
     domain_id: 7
     raw_action_dim: 10
     action_steps: 16
-    action_fps: 5
+    action_fps: 15
     num_history_actions: 0

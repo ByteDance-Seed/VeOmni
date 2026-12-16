@@ -1,9 +1,4 @@
-"""Shared denoise state, UniPC setup, and the video-plus-action row projection.
-
-Wam and forward dynamics both pack video rows then action rows and pin the
-conditioned coordinates after each UniPC step. Text-to-video uses the latent
-shape, CFG, and channel helpers from this module.
-"""
+"""Shared denoise state, UniPC setup and joint video/action diffusion steps."""
 
 from __future__ import annotations
 
@@ -15,7 +10,7 @@ import torch
 from diffusers import UniPCMultistepScheduler
 
 from .....utils.conversation import ConversationItem
-from ...core import add_time_conditioning, patchify_latent, unpatchify_latent
+from ...core import unpatchify_latent
 from ...item_meta import FPS_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS
 
@@ -205,33 +200,48 @@ class DenoiseMixin:
     what text-to-video uses to size its noise.
     """
 
-    def _wam_rows(self, state: _WamState, timestep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = patchify_latent(state.latents, self.patch_size)
-        video_hidden = self.proj_in(rows.to(dtype=self.proj_in.weight.dtype))
-        video_hidden = add_time_conditioning(
-            video_hidden,
-            timestep,
-            self.time_embedder,
-            self.config.timestep_scale,
-            row_weight=self._noisy_row_weight(state.video_mask, tuple(state.latents.shape), video_hidden.device),
-        )
-        projected = self._project_action(self.action_proj_in, state.action, state.domain_id)
-        projected = projected + self.action_modality_embed.to(dtype=projected.dtype).view(1, -1)
-        action_hidden = add_time_conditioning(
-            projected,
-            timestep,
-            self.time_embedder,
-            self.config.timestep_scale,
-            row_weight=(1.0 - state.action_mask).to(device=projected.device, dtype=torch.float32).reshape(-1, 1),
-        )
-        return video_hidden, action_hidden
+    def _prepare_policy_query(self, state: _WamState, conversation_list: list[Any] | None) -> dict[str, Any]:
+        timestep = state.video_scheduler.timesteps[state.step_index]
+        hidden, embedding = self._embed_policy_video(state.latents, state.video_mask, timestep)
+        return {
+            "conversation_list": conversation_list,
+            "policy_prompt": state.prompt,
+            "negative_hidden": state.negative,
+            "video_hidden": hidden,
+            "latent_grid": state.grid,
+            "video_fps": state.fps,
+            "action_fps": state.action_fps,
+            "action_start_frame_offset": 1,
+            # The same embed endpoint handles a training pack and this one inference sample.
+            "noisy_actions": [state.action],
+            "action_mask": [state.action_mask],
+            "time_embeddings": [embedding],
+            "domain_ids": [state.domain_id],
+        }
 
-    def _wam_velocity(
-        self, rows: torch.Tensor, state: _WamState, video_rows: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        video = unpatchify_latent(self.proj_out(rows[:video_rows]), tuple(state.latents.shape), self.patch_size)
-        action = self._project_action(self.action_proj_out, rows[video_rows:], state.domain_id)
-        return video.float(), action.float()
+    def _advance_policy(
+        self,
+        state: _WamState,
+        video_branches: tuple[torch.Tensor, torch.Tensor],
+        action_velocities: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """Guide projected velocities in fp32 and step the two schedules in lockstep."""
+        positive, negative = (
+            unpatchify_latent(
+                self.proj_out(rows.to(self.proj_out.weight)), tuple(state.latents.shape), self.patch_size
+            )
+            for rows in video_branches
+        )
+        video_velocity = combine_cfg(positive, negative, state.guidance_scale)
+        action_velocity = combine_cfg(*action_velocities, state.guidance_scale).to(state.action.device)
+        video_velocity = video_velocity * (1.0 - state.video_mask)
+        action_velocity = action_velocity * (1.0 - state.action_mask)
+        action_velocity[:, state.raw_dim :] = 0
+        timestep = state.video_scheduler.timesteps[state.step_index]
+        state.latents = state.video_scheduler.step(video_velocity, timestep, state.latents).prev_sample
+        state.action = state.action_scheduler.step(action_velocity, timestep, state.action).prev_sample
+        self._pin_wam(state)
+        state.step_index += 1
 
     def _pin_wam(self, state: _WamState) -> None:
         """Put conditioned video frames and the action history back, and clear the padded tail."""

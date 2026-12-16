@@ -27,6 +27,7 @@ from ...utils.hf_layout import (
     OmniHFModuleLayout,
     copy_source_non_weight_files,
 )
+from .action.configuration import Cosmos3ActionConfig
 from .flow_connector.configuration import T2V_GENERATION_DEFAULTS, Cosmos3FlowConnectorConfig
 from .mot.configuration import Cosmos3MotConfig
 from .text_encoder.configuration import Cosmos3TextEncoderConfig
@@ -39,6 +40,7 @@ TEXT = "cosmos3_text_encoder"
 VAE = "cosmos3_vae"
 MOT = "cosmos3_mot"
 FLOW = "cosmos3_flow_connector"
+ACTION = "cosmos3_action"
 _SIGNATURE = {"patch_latent_dim", "qk_norm_for_diffusion", "latent_patch_size"}
 _UNUSED = (
     "blocks.",
@@ -160,12 +162,19 @@ def _flow_config(c):
         "latent_patch_size",
         "timestep_scale",
         "action_dim",
-        "num_embodiment_domains",
     )
     return Cosmos3FlowConnectorConfig(
         **{k: c.transformer[k] for k in keys if k in c.transformer},
         scheduler_config=c.scheduler,
         dtype=c.module_dtypes[FLOW],
+    )
+
+
+def _action_config(c: PretrainedConfig) -> Cosmos3ActionConfig:
+    keys = ("hidden_size", "action_dim", "num_embodiment_domains")
+    return Cosmos3ActionConfig(
+        **{k: c.transformer[k] for k in keys if k in c.transformer},
+        dtype=c.module_dtypes[ACTION],
     )
 
 
@@ -266,7 +275,7 @@ class Cosmos3HFLayout(OmniHFLayout):
             copy_source_non_weight_files(str(root / component), str(out / component))
             for index in (root / component).glob("*.safetensors.index.json"):
                 shutil.copyfile(index, out / component / index.name)
-        # Other pipeline components are opaque to the four training modules.
+        # Other pipeline components are opaque to the training modules.
         # Keep their original assets (and a root-level upstream index, if present).
         for name in ("text_tokenizer", "sound_tokenizer", "vision_encoder", "scheduler", "assets", "images"):
             if (root / name).is_dir():
@@ -307,12 +316,13 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
             _prefixes("encoder", "decoder", "quant_conv", "post_quant_conv", target="vae."), _vae_config
         ),
         MOT: OmniHFModuleLayout(_prefixes("layers", "norm", "norm_moe_gen"), _mot_config),
-        FLOW: OmniHFModuleLayout(
+        FLOW: OmniHFModuleLayout(_prefixes("proj_in", "proj_out", "time_embedder"), _flow_config),
+        ACTION: OmniHFModuleLayout(
             (
-                *_prefixes("proj_in", "proj_out", "time_embedder", "action_proj_in", "action_proj_out"),
+                *_prefixes("action_proj_in", "action_proj_out"),
                 ("action_modality_embed", "action_modality_embed"),
             ),
-            _flow_config,
+            _action_config,
         ),
     },
     graph_dir="configs/seed_omni/Cosmos3/cosmos3_nano",

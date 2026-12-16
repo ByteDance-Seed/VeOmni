@@ -14,8 +14,10 @@ states:
 
   denoise_step:
     body:
-      - { from: cosmos3_flow_connector.prepare_inverse_dynamics_query, to: cosmos3_mot.forward }
-      - { from: cosmos3_mot.forward, to: cosmos3_flow_connector.advance_inverse_dynamics }
+      - { from: cosmos3_flow_connector.prepare_inverse_dynamics_query, to: cosmos3_action.embed }
+      - { from: cosmos3_action.embed, to: cosmos3_mot.forward_policy }
+      - { from: cosmos3_mot.forward_policy, to: cosmos3_action.read_velocity }
+      - { from: cosmos3_action.read_velocity, to: cosmos3_flow_connector.advance_inverse_dynamics }
       - { from: cosmos3_flow_connector.advance_inverse_dynamics, to: end }
     transitions:
       - { condition: { type: module_signal, key: inverse_dynamics_complete }, next_state: decode }

@@ -1,5 +1,4 @@
-# Cosmos3-Nano t2v modules. The action projection stays frozen: the video loss
-# does not read it.
+# Cosmos3-Nano t2v modules. The video loss does not need the action module.
 #
 # Recompute (`gradient_checkpointing`, on in the recipes) only applies to cosmos3_mot, the one
 # module with decoder blocks; the others have nothing to recompute and do not support it.
@@ -38,7 +37,6 @@ cosmos3_flow_connector:
     gradient_checkpointing:
       enable: false
   model_config:
-    freeze_action: true
     loss_scale: 1.0
     num_train_timesteps: 1000
     train_time_video_distribution: waver

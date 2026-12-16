@@ -1,4 +1,4 @@
-"""Cosmos3-Nano on SeedOmni: checkpoint names, the freeze switch, the graph against the
+"""Cosmos3-Nano on SeedOmni: checkpoint names, the optional action module, the graph against the
 monolithic formula, packing, the loss reduction, the CPU preprocessors and the JSONL adapter."""
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, Video
 from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
 from veomni.models.seed_omni.modules.cosmos3.core import (
     MotRope,
     add_time_conditioning,
@@ -59,7 +60,7 @@ from veomni.utils.device import get_device_id, get_device_type, get_torch_device
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
-MODULE_TYPES = ("cosmos3_text_encoder", "cosmos3_vae", "cosmos3_mot", "cosmos3_flow_connector")
+MODULE_TYPES = ("cosmos3_text_encoder", "cosmos3_vae", "cosmos3_mot", "cosmos3_flow_connector", "cosmos3_action")
 
 # The released checkpoint's per-layer and network-level keys, minus the dropped vision / audio ones.
 LAYER_KEY_SUFFIXES = frozenset(
@@ -102,6 +103,10 @@ TOP_LEVEL_KEYS = frozenset(
         "time_embedder.linear_1.bias",
         "time_embedder.linear_2.weight",
         "time_embedder.linear_2.bias",
+    }
+)
+ACTION_KEYS = frozenset(
+    {
         "action_modality_embed",
         "action_proj_in.fc.weight",
         "action_proj_in.bias.weight",
@@ -128,7 +133,9 @@ TINY_MOT = {
 LATENT_CHANNELS = 2  # patch_latent_dim = 2 * 2 * 2
 
 
-def _modules(attn_implementation: str = "eager", **mot_overrides):
+def _modules(
+    attn_implementation: str = "eager", *, with_action: bool = False, **mot_overrides: object
+) -> dict[str, torch.nn.Module]:
     torch.manual_seed(0)
     registry = OMNI_MODEL_REGISTRY
     ops = {**EAGER_OPS, "attn_implementation": attn_implementation}
@@ -139,11 +146,14 @@ def _modules(attn_implementation: str = "eager", **mot_overrides):
     connector = registry["cosmos3_flow_connector"]()(
         Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=4 * LATENT_CHANNELS, loss_scale=1.0)
     )
-    for module in (text_encoder, mot, connector):
+    modules = {"cosmos3_text_encoder": text_encoder, "cosmos3_mot": mot, "cosmos3_flow_connector": connector}
+    if with_action:
+        modules["cosmos3_action"] = registry["cosmos3_action"]()(Cosmos3ActionConfig(hidden_size=64))
+    for module in modules.values():
         module.eval()
     # The module builds its chat template from the tokenizer in the setter.
     text_encoder.tokenizer = SimpleNamespace()
-    return {"cosmos3_text_encoder": text_encoder, "cosmos3_mot": mot, "cosmos3_flow_connector": connector}
+    return modules
 
 
 def _samples() -> list[dict]:
@@ -264,10 +274,13 @@ def test_every_module_is_registered():
             assert model_type in registry.valid_keys(), (registry, model_type)
 
 
-def test_parameter_names_are_the_checkpoint_keys_of_their_own_module():
+@pytest.mark.parametrize("with_action", [False, True])
+def test_parameter_names_are_the_checkpoint_keys_of_their_own_module(with_action: bool) -> None:
     """Union equality with the release, and every name routes back to the module that holds it."""
-    modules = _modules()
+    modules = _modules(with_action=with_action)
     expected = set(TOP_LEVEL_KEYS)
+    if with_action:
+        expected |= ACTION_KEYS
     for index in range(TINY_MOT["num_hidden_layers"]):
         expected |= {f"layers.{index}.{suffix}" for suffix in LAYER_KEY_SUFFIXES}
     names = set()
@@ -282,39 +295,27 @@ def test_dropped_and_unknown_checkpoint_keys():
     assert COSMOS3_HF_LAYOUT.route("blocks.0.attn.qkv.weight") is None
     assert COSMOS3_HF_LAYOUT.route("audio_proj_in.weight") is None
     assert COSMOS3_HF_LAYOUT.route("action_pos_embed") is None
-    for key in (
-        "action_modality_embed",
-        "action_proj_in.fc.weight",
-        "action_proj_in.bias.weight",
-        "action_proj_out.fc.weight",
-        "action_proj_out.bias.weight",
-    ):
-        assert COSMOS3_HF_LAYOUT.route(key) == ("cosmos3_flow_connector", key)
+    for key in ACTION_KEYS:
+        assert COSMOS3_HF_LAYOUT.route(key) == ("cosmos3_action", key)
     with pytest.raises(ValueError, match="no route"):
         COSMOS3_HF_LAYOUT.route("visual.patch_embed.proj.weight")
 
 
 def test_action_projection_matches_the_release_layout():
-    connector = _modules()["cosmos3_flow_connector"]
-    hidden = connector.config.hidden_size
-    domains = connector.config.num_embodiment_domains
-    action_dim = connector.config.action_dim
-    assert tuple(connector.action_modality_embed.shape) == (hidden,)
-    assert tuple(connector.action_proj_in.fc.weight.shape) == (domains, hidden * action_dim)
-    assert tuple(connector.action_proj_in.bias.weight.shape) == (domains, hidden)
-    assert tuple(connector.action_proj_out.fc.weight.shape) == (domains, action_dim * hidden)
-    assert tuple(connector.action_proj_out.bias.weight.shape) == (domains, action_dim)
-    assert torch.isfinite(connector.action_modality_embed).all()
-    connector.freeze_model()
-    assert not connector.action_modality_embed.requires_grad
-    assert not connector.action_proj_in.fc.weight.requires_grad
-    assert not connector.action_proj_out.bias.weight.requires_grad
-    assert connector.proj_in.weight.requires_grad
-    connector.config.freeze_action = False
-    connector.freeze_model()
-    assert connector.action_modality_embed.requires_grad
-    assert connector.action_proj_in.fc.weight.requires_grad
-    assert connector.proj_in.weight.requires_grad
+    defaults = Cosmos3ActionConfig()
+    assert (defaults.hidden_size, defaults.action_dim, defaults.num_embodiment_domains) == (4096, 64, 32)
+    action = _modules(with_action=True)["cosmos3_action"]
+    assert set(dict(action.named_parameters())) == ACTION_KEYS
+    assert all(parameter.requires_grad for parameter in action.parameters())
+    hidden = action.config.hidden_size
+    domains = action.config.num_embodiment_domains
+    action_dim = action.config.action_dim
+    assert tuple(action.action_modality_embed.shape) == (hidden,)
+    assert tuple(action.action_proj_in.fc.weight.shape) == (domains, hidden * action_dim)
+    assert tuple(action.action_proj_in.bias.weight.shape) == (domains, hidden)
+    assert tuple(action.action_proj_out.fc.weight.shape) == (domains, action_dim * hidden)
+    assert tuple(action.action_proj_out.bias.weight.shape) == (domains, action_dim)
+    assert torch.isfinite(action.action_modality_embed).all()
 
 
 def test_freezing_the_reasoner_keeps_only_the_generation_tower_trainable():
@@ -329,10 +330,7 @@ def test_freezing_the_reasoner_keeps_only_the_generation_tower_trainable():
     assert mot.norm_moe_gen.weight.requires_grad
     assert not mot.layers[0].self_attn.to_q.weight.requires_grad
     assert not any(p.requires_grad for p in modules["cosmos3_text_encoder"].parameters())
-    connector = modules["cosmos3_flow_connector"]
-    for name, parameter in connector.named_parameters():
-        action = name == "action_modality_embed" or name.startswith("action_proj_")
-        assert parameter.requires_grad is not action, name
+    assert all(parameter.requires_grad for parameter in modules["cosmos3_flow_connector"].parameters())
 
 
 def test_joint_training_releases_every_parameter_that_reaches_the_loss():
@@ -1005,17 +1003,24 @@ def test_inverse_dynamics_sample_keeps_the_video_clean_and_noises_the_action():
     assert torch.count_nonzero(action_noisy[0][:, 10:]) == 0
 
 
+def _assert_nonzero_gradients(module: torch.nn.Module) -> None:
+    for name, parameter in module.named_parameters():
+        gradient = parameter.grad
+        assert gradient is not None and torch.isfinite(gradient).all(), name
+        assert torch.count_nonzero(gradient) > 0, name
+
+
 def test_policy_losses_are_finite_and_the_action_projection_learns():
-    modules = _modules()
+    modules = _modules(with_action=True)
     connector = modules["cosmos3_flow_connector"]
+    action_module = modules["cosmos3_action"]
     mot = modules["cosmos3_mot"]
-    connector.config.freeze_action = False
-    connector.freeze_model()
     mot.freeze_model()
     connector.train()
+    action_module.train()
     mot.train()
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.zeros(16, connector.config.action_dim)
+    action = torch.zeros(16, action_module.config.action_dim)
     action[:, :10] = torch.randn(16, 10)
     conversation = [
         [
@@ -1039,79 +1044,77 @@ def test_policy_losses_are_finite_and_the_action_projection_learns():
             ),
         ]
     ]
-    embedded = connector.embed_policy(**connector.embed_policy_pre(conversation_list=conversation))
-    posted = connector.embed_policy_post(**embedded)
-    clip = conversation[0][1]
-    assert tuple(posted["video_mask"][0].shape) == (5, 1, 1)
-    assert float(posted["video_mask"][0][0]) == 1.0
-    assert int(clip.value.shape[0]) == 5 * 2 * 2
-    packed = mot.forward_pre(conversation_list=conversation)
+    batch = {"conversation_list": conversation}
+    embedded = connector.embed_policy(**connector.embed_policy_pre(**batch))
+    batch.update(connector.embed_policy_post(**embedded))
+    _, clip, action_item = batch["conversation_list"][0]
+    assert tuple(batch["video_mask"][0].shape) == (5, 1, 1)
+    assert float(batch["video_mask"][0][0]) == 1.0
+    assert clip.value.shape == (5 * 2 * 2, connector.config.hidden_size)
+    assert action_item.value.shape == action.shape
+    assert torch.count_nonzero(action_item.value[:, :10] - action[:, :10]) > 0
+    assert torch.count_nonzero(action_item.value[:, 10:]) == 0
+    assert len(batch["time_embeddings"]) == 1
+    action_hidden = action_module.embed(**action_module.embed_pre(**batch))
+    batch.update(action_module.embed_post(**action_hidden))
+    assert action_item.value.shape == (16, action_module.config.hidden_size)
+    packed = mot.forward_pre(**batch)
     assert packed["action_lengths"] == [16]
     assert packed["action_start_frame_offset"] == [1]
     assert int(packed["hidden_gen"].shape[0]) == 5 * 2 * 2 + 16
-    mot.forward_post(**mot(**packed))
-    assert conversation[0][1].meta[GEN_LENGTH_KEY] == 5 * 2 * 2
-    assert conversation[0][2].meta[GEN_LENGTH_KEY] == 16
-    decoded = connector.decode_policy(
-        **connector.decode_policy_pre(
-            conversation_list=conversation,
-            video_target=posted["video_target"],
-            video_mask=posted["video_mask"],
-            action_target=posted["action_target"],
-            action_mask=posted["action_mask"],
-        )
-    )
-    assert torch.isfinite(decoded["video_loss"])
-    assert torch.isfinite(decoded["action_loss"])
-    assert torch.isfinite(decoded["_loss"])
-    decoded["_loss"].backward()
-    for name in ("action_proj_in.fc.weight", "action_proj_out.fc.weight", "action_modality_embed"):
-        gradient = dict(connector.named_parameters())[name].grad
-        assert gradient is not None and torch.isfinite(gradient).all(), name
-        assert torch.count_nonzero(gradient) > 0, name
+    batch.update(mot.forward_post(**mot(**packed)))
+    assert clip.meta[GEN_LENGTH_KEY] == 5 * 2 * 2
+    assert action_item.meta[GEN_LENGTH_KEY] == 16
+    video = connector.decode_policy(**connector.decode_policy_pre(**batch))
+    assert set(video) == {"video_loss", "_loss"}
+    torch.testing.assert_close(video["_loss"], video["video_loss"])
+    batch.update(connector.post_forward("decode_policy", **video))
+    video_loss = batch.pop("_loss")
+    decoded = action_module.decode(**action_module.decode_pre(**batch))
+    assert set(decoded) == {"action_loss", "_loss"}
+    torch.testing.assert_close(decoded["_loss"], decoded["action_loss"])
+    batch.update(action_module.post_forward("decode", **decoded))
+    assert torch.isfinite(batch["video_loss"])
+    assert torch.isfinite(batch["action_loss"])
+    loss = video_loss + batch.pop("_loss")
+    assert torch.isfinite(loss)
+    loss.backward()
+    _assert_nonzero_gradients(action_module)
 
 
-def test_video_forward_does_not_read_the_action_projection():
-    """A t2v step leaves the action parameters without a gradient even when they are trainable."""
+def test_video_forward_has_no_action_parameters():
     modules = _modules()
+    assert "cosmos3_action" not in modules
+    for module in modules.values():
+        assert not any(name.startswith("action_") for name, _ in module.named_parameters())
     connector = modules["cosmos3_flow_connector"]
     mot = modules["cosmos3_mot"]
     text = modules["cosmos3_text_encoder"]
-    connector.config.freeze_action = False
-    connector.freeze_model()
     connector.train()
     mot.train()
     conversation = _conversation(_samples())
     for sample, items in zip(_samples(), conversation):
         items[0].value = text.embed_tokens(sample["ids"])
-    embedded = connector.embed_latent(**connector.embed_latent_pre(conversation_list=conversation))
-    posted = connector.embed_latent_post(**embedded)
-    packed = mot.forward_pre(conversation_list=conversation)
+    batch = {"conversation_list": conversation}
+    embedded = connector.embed_latent(**connector.embed_latent_pre(**batch))
+    batch.update(connector.embed_latent_post(**embedded))
+    packed = mot.forward_pre(**batch)
     assert "action_lengths" not in packed
-    mot.forward_post(**mot(**packed))
-    loss = connector.decode_velocity(
-        **connector.decode_velocity_pre(
-            conversation_list=conversation,
-            training_target=posted["training_target"],
-            condition_mask=posted["condition_mask"],
-        )
-    )["_loss"]
+    batch.update(mot.forward_post(**mot(**packed)))
+    loss = connector.decode_velocity(**connector.decode_velocity_pre(**batch))["_loss"]
     loss.backward()
-    for name, parameter in connector.named_parameters():
-        if name == "action_modality_embed" or name.startswith("action_proj_"):
-            assert parameter.grad is None, name
+    assert connector.proj_out.weight.grad is not None
 
 
 def test_online_wam_graph_trains_the_action():
     """The shared action DAG, with the recipe's video loss dropped, still trains the action."""
     import yaml
 
-    modules = _modules()
+    modules = _modules(with_action=True)
     connector = modules["cosmos3_flow_connector"]
+    action_module = modules["cosmos3_action"]
     mot = modules["cosmos3_mot"]
     connector.config.loss_scale = 0
-    connector.config.freeze_action = False
-    connector.freeze_model()
     mot.freeze_model()
     modules["cosmos3_vae"] = Cosmos3Vae(
         Cosmos3VaeConfig(
@@ -1128,7 +1131,7 @@ def test_online_wam_graph_trains_the_action():
         )
     ).eval()
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.zeros(16, connector.config.action_dim)
+    action = torch.zeros(16, action_module.config.action_dim)
     action[:, :10] = torch.randn(16, 10)
     conversation = [
         [
@@ -1172,23 +1175,20 @@ def test_online_wam_graph_trains_the_action():
     assert batch["video_loss"].detach().item() == 0.0
     assert torch.isfinite(batch["action_loss"])
     assert torch.isfinite(out["loss"])
+    torch.testing.assert_close(out["loss"], batch["action_loss"])
     out["loss"].backward()
-    for name in ("action_proj_in.fc.weight", "action_proj_out.fc.weight", "action_modality_embed"):
-        gradient = dict(connector.named_parameters())[name].grad
-        assert gradient is not None and torch.isfinite(gradient).all(), name
-        assert torch.count_nonzero(gradient) > 0, name
+    _assert_nonzero_gradients(action_module)
 
 
 def test_online_forward_dynamics_graph_trains_the_video():
     """The shared action DAG trains the later video frames and leaves the action loss at 0."""
     import yaml
 
-    modules = _modules()
+    modules = _modules(with_action=True)
     connector = modules["cosmos3_flow_connector"]
+    action_module = modules["cosmos3_action"]
     mot = modules["cosmos3_mot"]
     connector.config.loss_scale = 10
-    connector.config.freeze_action = False
-    connector.freeze_model()
     mot.freeze_model()
     modules["cosmos3_vae"] = Cosmos3Vae(
         Cosmos3VaeConfig(
@@ -1205,7 +1205,7 @@ def test_online_forward_dynamics_graph_trains_the_video():
         )
     ).eval()
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.zeros(16, connector.config.action_dim)
+    action = torch.zeros(16, action_module.config.action_dim)
     action[:, :10] = torch.randn(16, 10)
     conversation = [
         [
@@ -1250,22 +1250,24 @@ def test_online_forward_dynamics_graph_trains_the_video():
     assert torch.isfinite(batch["video_loss"])
     assert batch["video_loss"].detach().item() != 0.0
     assert torch.isfinite(out["loss"])
+    torch.testing.assert_close(out["loss"], batch["video_loss"])
     out["loss"].backward()
     video_gradient = dict(connector.named_parameters())["proj_out.weight"].grad
     assert video_gradient is not None and torch.isfinite(video_gradient).all()
     assert torch.count_nonzero(video_gradient) > 0
+    for name, parameter in action_module.action_proj_out.named_parameters():
+        assert parameter.grad is not None and torch.count_nonzero(parameter.grad) == 0, name
 
 
 def test_online_inverse_dynamics_graph_trains_the_action():
     """The shared action DAG trains the action and leaves the fully conditioned video at loss 0."""
     import yaml
 
-    modules = _modules()
+    modules = _modules(with_action=True)
     connector = modules["cosmos3_flow_connector"]
+    action_module = modules["cosmos3_action"]
     mot = modules["cosmos3_mot"]
     connector.config.loss_scale = 0
-    connector.config.freeze_action = False
-    connector.freeze_model()
     mot.freeze_model()
     modules["cosmos3_vae"] = Cosmos3Vae(
         Cosmos3VaeConfig(
@@ -1282,7 +1284,7 @@ def test_online_inverse_dynamics_graph_trains_the_action():
         )
     ).eval()
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.zeros(16, connector.config.action_dim)
+    action = torch.zeros(16, action_module.config.action_dim)
     action[:, :10] = torch.randn(16, 10)
     conversation = [
         [
@@ -1327,11 +1329,11 @@ def test_online_inverse_dynamics_graph_trains_the_action():
     assert torch.isfinite(batch["action_loss"])
     assert batch["action_loss"].detach().item() != 0.0
     assert torch.isfinite(out["loss"])
+    torch.testing.assert_close(out["loss"], batch["action_loss"])
     out["loss"].backward()
-    for name in ("action_proj_in.fc.weight", "action_proj_out.fc.weight", "action_modality_embed"):
-        gradient = dict(connector.named_parameters())[name].grad
-        assert gradient is not None and torch.isfinite(gradient).all(), name
-        assert torch.count_nonzero(gradient) > 0, name
+    _assert_nonzero_gradients(action_module)
+    # All video rows are clean, so only the action path can train the shared time embedder.
+    _assert_nonzero_gradients(connector.time_embedder)
     video_gradient = dict(connector.named_parameters())["proj_out.weight"].grad
     assert video_gradient is None or torch.count_nonzero(video_gradient) == 0
 
@@ -1340,12 +1342,11 @@ def test_joint_batch_counts_each_drawn_mode():
     """loss_scale 0 drops wam video, and a forward-dynamics sample in the same batch still trains video."""
     import yaml
 
-    modules = _modules()
+    modules = _modules(with_action=True)
     connector = modules["cosmos3_flow_connector"]
+    action_module = modules["cosmos3_action"]
     mot = modules["cosmos3_mot"]
     connector.config.loss_scale = 0
-    connector.config.freeze_action = False
-    connector.freeze_model()
     mot.freeze_model()
     assert connector._policy_video_loss_scale(WAM_ACTION_MODE) == 0.0
     assert connector._policy_video_loss_scale(FORWARD_DYNAMICS_ACTION_MODE) == 10.0
@@ -1370,7 +1371,7 @@ def test_joint_batch_counts_each_drawn_mode():
 
     def _sample(mode: str) -> list[ConversationItem]:
         latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-        action = torch.zeros(16, connector.config.action_dim)
+        action = torch.zeros(16, action_module.config.action_dim)
         action[:, :10] = torch.randn(16, 10)
         return [
             ConversationItem(type="text", value=torch.randint(0, 128, (4,)), role="user"),
@@ -1413,9 +1414,13 @@ def test_joint_batch_counts_each_drawn_mode():
     assert torch.isfinite(batch["video_loss"]) and batch["video_loss"].detach().item() != 0.0
     assert torch.isfinite(batch["action_loss"]) and batch["action_loss"].detach().item() != 0.0
     assert torch.isfinite(out["loss"])
+    assert set(out["losses"]) == {"cosmos3_flow_connector.decode_policy", "cosmos3_action.decode"}
+    torch.testing.assert_close(out["losses"]["cosmos3_flow_connector.decode_policy"], batch["video_loss"])
+    torch.testing.assert_close(out["losses"]["cosmos3_action.decode"], batch["action_loss"])
+    torch.testing.assert_close(out["loss"], batch["video_loss"] + batch["action_loss"])
     out["loss"].backward()
     video_gradient = dict(connector.named_parameters())["proj_out.weight"].grad
-    action_gradient = dict(connector.named_parameters())["action_proj_out.fc.weight"].grad
+    action_gradient = action_module.action_proj_out.fc.weight.grad
     assert video_gradient is not None and torch.count_nonzero(video_gradient) > 0
     assert action_gradient is not None and torch.count_nonzero(action_gradient) > 0
 
@@ -1442,14 +1447,15 @@ def test_action_recipes_share_one_graph():
     assert droid["cosmos3_vae"]["model_config"]["sample_fps"] == 15
 
 
-def test_recipe_modules_choose_whether_the_action_projection_trains():
+def test_only_action_recipes_include_the_action_module():
     import yaml
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
-    t2v = yaml.safe_load((root / "t2v/modules_t2v.yaml").read_text())
+    for name in ("modules_t2v.yaml", "modules_offline_embedding_t2v.yaml"):
+        t2v = yaml.safe_load((root / "t2v" / name).read_text())
+        assert "cosmos3_action" not in t2v
     action = yaml.safe_load((root / "action/modules_droid.yaml").read_text())
-    assert t2v["cosmos3_flow_connector"]["model_config"]["freeze_action"] is True
-    assert action["cosmos3_flow_connector"]["model_config"]["freeze_action"] is False
+    assert "cosmos3_action" in action
 
 
 @pytest.mark.parametrize(

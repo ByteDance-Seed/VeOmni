@@ -1,4 +1,4 @@
-# Eager load for one forward-dynamics request. The VAE keeps a 61-frame, 30 fps clip
+# Eager load for one forward-dynamics request. The VAE keeps a 61-frame, 15 fps clip
 # (one observation frame plus 60 action steps, aligned to 4k+1).
 cosmos3_text_encoder:
   model_path: cosmos3_text_encoder
@@ -15,7 +15,7 @@ cosmos3_vae:
     fsdp_config:
       fsdp_mode: eager
   model_config:
-    sample_fps: 30
+    sample_fps: 15
     min_frames: 5
     max_frames: 61
     frame_factor: 4
@@ -29,6 +29,13 @@ cosmos3_mot:
       fsdp_mode: eager
 cosmos3_flow_connector:
   model_path: cosmos3_flow_connector
+  accelerator:
+    gradient_checkpointing:
+      enable: false
+    fsdp_config:
+      fsdp_mode: eager
+cosmos3_action:
+  model_path: cosmos3_action
   accelerator:
     gradient_checkpointing:
       enable: false

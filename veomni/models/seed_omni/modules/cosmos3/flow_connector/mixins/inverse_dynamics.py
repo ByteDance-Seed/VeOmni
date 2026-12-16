@@ -17,7 +17,7 @@ from veomni.data.seed_omni.utils.action_meta import (
 
 from .....graphs.generation_graph import FSM_SIGNAL_KEY
 from .....utils.conversation import ConversationItem
-from ...core import build_latent_grid, patch_row_count
+from ...core import build_latent_grid
 from ...item_meta import LATENT_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS
 from .common import (
@@ -29,7 +29,6 @@ from .common import (
     _video_fps,
     _wam_items,
     _WamState,
-    combine_cfg,
 )
 
 
@@ -97,38 +96,19 @@ class InverseDynamicsInferenceMixin:
         negative_hidden: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """The clean clip plus the current action ``x_t`` -> one packed conditional / negative MoT query.
-
-        Every video row is conditioning, so none carries a timestep embedding.
-        Video rows then action rows are packed twice, once per prompt.
-        """
+        """Prepare the video and the matching action inputs for this denoise step."""
         del kwargs
         if self._inverse_dynamics_state is None:
             self._inverse_dynamics_state = self._begin_inverse_dynamics(
                 conversation_list, negative_hidden, generation_kwargs or {}
             )
-        state = self._inverse_dynamics_state
-        timestep = state.video_scheduler.timesteps[state.step_index]
-        video_hidden, action_hidden = self._wam_rows(state, timestep)
-        hidden_gen = torch.cat([video_hidden, action_hidden, video_hidden, action_hidden], dim=0)
-        prompt = state.prompt.to(device=hidden_gen.device, dtype=hidden_gen.dtype)
-        negative = state.negative.to(device=hidden_gen.device, dtype=hidden_gen.dtype)
-        return {
-            "conversation_list": conversation_list,
-            "hidden_und": torch.cat([prompt, negative], dim=0),
-            "hidden_gen": hidden_gen,
-            "und_lengths": [int(prompt.shape[0]), int(negative.shape[0])],
-            "latent_grids": [state.grid, state.grid],
-            "fps": [state.fps, state.fps],
-            "action_lengths": [int(state.action.shape[0]), int(state.action.shape[0])],
-            "action_fps": [state.action_fps, state.action_fps],
-            "action_start_frame_offset": 1,
-        }
+        return self._prepare_policy_query(self._inverse_dynamics_state, conversation_list)
 
     @torch.no_grad()
     def advance_inverse_dynamics(
         self,
-        hidden_gen: torch.Tensor | None = None,
+        video_branches: tuple[torch.Tensor, torch.Tensor],
+        action_velocities: tuple[torch.Tensor, torch.Tensor],
         conversation_list: list[Any] | None = None,
         generation_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -141,32 +121,9 @@ class InverseDynamicsInferenceMixin:
         """
         del generation_kwargs, kwargs
         state = self._inverse_dynamics_state
-        if state is None or hidden_gen is None:
-            raise ValueError(
-                "cosmos3_flow_connector.advance_inverse_dynamics needs prepare_inverse_dynamics_query "
-                "earlier in the step."
-            )
-        hidden_gen = hidden_gen.to(device=self.proj_out.weight.device, dtype=self.proj_out.weight.dtype)
-        video_rows = patch_row_count(tuple(state.latents.shape), self.patch_size)
-        action_rows = int(state.action.shape[0])
-        branch = video_rows + action_rows
-        if int(hidden_gen.shape[0]) != branch * 2:
-            raise ValueError(
-                f"inverse dynamics denoise expected {branch * 2} rows "
-                f"({video_rows} video + {action_rows} action, twice), got {tuple(hidden_gen.shape)}."
-            )
-        positive_video, positive_action = self._wam_velocity(hidden_gen[:branch], state, video_rows)
-        negative_video, negative_action = self._wam_velocity(hidden_gen[branch:], state, video_rows)
-        video_velocity = combine_cfg(positive_video, negative_video, state.guidance_scale)
-        action_velocity = combine_cfg(positive_action, negative_action, state.guidance_scale)
-        video_velocity = video_velocity * (1.0 - state.video_mask)
-        action_velocity = action_velocity * (1.0 - state.action_mask)
-        action_velocity[:, state.raw_dim :] = 0
-        timestep = state.video_scheduler.timesteps[state.step_index]
-        state.latents = state.video_scheduler.step(video_velocity, timestep, state.latents).prev_sample
-        state.action = state.action_scheduler.step(action_velocity, timestep, state.action).prev_sample
-        self._pin_wam(state)
-        state.step_index += 1
+        if state is None:
+            raise ValueError("advance_inverse_dynamics needs prepare_inverse_dynamics_query earlier in the step.")
+        self._advance_policy(state, video_branches, action_velocities)
         outputs: dict[str, Any] = {"conversation_list": conversation_list}
         if state.step_index >= int(state.video_scheduler.timesteps.shape[0]):
             outputs["generated_action"] = state.action[:, : state.raw_dim].contiguous()

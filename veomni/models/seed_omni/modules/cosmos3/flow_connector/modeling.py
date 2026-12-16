@@ -1,4 +1,4 @@
-"""Cosmos3 flow connector: everything trainable outside the MoT blocks.
+"""Cosmos3 flow connector: video projections, shared sampling and time conditioning.
 
 ``embed_latent`` draws sigma, the noise and the T2V / I2V / V2V clean-prefix mask
 from one CPU generator, builds ``x_t``, patchifies it and adds the timestep
@@ -102,31 +102,6 @@ def _condition_masks(
     return video, action
 
 
-class _Weight(nn.Module):
-    """A parameter the checkpoint stores as ``*.weight``.
-
-    Init has to happen on this module. The parent projection has no parameters of
-    its own, and the loader skips ``_init_weights`` for a module like that.
-    """
-
-    def __init__(self, *shape: int, zero: bool = False, fan_in: int | None = None):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(*shape))
-        self.zero = zero
-        self.fan_in = fan_in
-
-
-class _ActionProjection(nn.Module):
-    """One linear per embodiment. The checkpoint stores ``fc.weight`` and ``bias.weight``."""
-
-    def __init__(self, num_domains: int, in_features: int, out_features: int):
-        super().__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-        self.fc = _Weight(num_domains, out_features * in_features, fan_in=in_features)
-        self.bias = _Weight(num_domains, out_features, zero=True)
-
-
 class TrainingMixin(TrainingModuleMixin):
     config: Cosmos3FlowConnectorConfig
 
@@ -191,7 +166,6 @@ class TrainingMixin(TrainingModuleMixin):
         return {
             "latents": [item.value.to(self.device) for item in clips],
             "actions": [item.value.to(self.device) for item in actions],
-            "domain_ids": [int(item.meta[DOMAIN_ID_KEY]) for item in actions],
             "raw_action_dims": [int(item.meta[RAW_ACTION_DIM_KEY]) for item in actions],
             "action_modes": [_training_action_mode(item, index) for index, item in enumerate(actions)],
         }
@@ -200,7 +174,9 @@ class TrainingMixin(TrainingModuleMixin):
     def embed_policy_post(
         self,
         video_hidden: list[torch.Tensor],
-        action_hidden: list[torch.Tensor],
+        noisy_actions: list[torch.Tensor],
+        time_embeddings: list[torch.Tensor],
+        action_modes: list[str],
         latent_shapes: list[tuple[int, int, int, int]],
         video_target: list[torch.Tensor],
         video_mask: list[torch.Tensor],
@@ -208,20 +184,17 @@ class TrainingMixin(TrainingModuleMixin):
         action_mask: list[torch.Tensor],
     ) -> Dict[str, Any]:
         clips, actions = self._policy_clips, self._policy_actions
-        if not len(clips) == len(actions) == len(video_hidden) == len(action_hidden):
-            raise ValueError(
-                f"embed_policy returned {len(video_hidden)} video row(s) and {len(action_hidden)} action row(s) "
-                f"for {len(clips)} sample(s)."
-            )
-        for clip, rows, shape in zip(clips, video_hidden, latent_shapes):
+        for clip, rows, shape in zip(clips, video_hidden, latent_shapes, strict=True):
             clip.value = rows
             clip.meta[LATENT_SHAPE_KEY] = shape
-        for action, rows in zip(actions, action_hidden):
-            action.value = rows
+        for action, tokens in zip(actions, noisy_actions, strict=True):
+            action.value = tokens
         conversation = self._conversation_carrier
         self._conversation_carrier, self._policy_clips, self._policy_actions = None, [], []
         return {
             "conversation_list": conversation,
+            "time_embeddings": time_embeddings,
+            "action_modes": action_modes,
             "video_target": video_target,
             "video_mask": video_mask,
             "action_target": action_target,
@@ -252,38 +225,20 @@ class TrainingMixin(TrainingModuleMixin):
         self,
         conversation_list: Optional[list[list[ConversationItem]]] = None,
         video_target: Optional[list[torch.Tensor]] = None,
+        action_modes: Optional[list[str]] = None,
         video_mask: Optional[list[torch.Tensor]] = None,
-        action_target: Optional[list[torch.Tensor]] = None,
-        action_mask: Optional[list[torch.Tensor]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         del kwargs
-        if video_target is None or video_mask is None or action_target is None or action_mask is None:
+        if video_target is None or video_mask is None or action_modes is None:
             raise ValueError("cosmos3_flow_connector.decode_policy needs embed_policy to run earlier in the graph.")
-        clips, actions = [], []
-        for index, sample in enumerate(conversation_list or []):
-            videos = [item for item in sample if item.type == "video" and not item.is_dummy]
-            rows = [item for item in sample if item.type == "action" and not item.is_dummy]
-            if len(videos) != 1 or len(rows) != 1:
-                raise ValueError(
-                    f"policy sample {index} has {len(videos)} clip(s) and {len(rows)} action(s); expected one of each."
-                )
-            clip, action = videos[0], rows[0]
-            if DOMAIN_ID_KEY not in action.meta or RAW_ACTION_DIM_KEY not in action.meta:
-                raise ValueError(f"policy sample {index} action is missing its domain id or raw dim.")
-            clips.append(clip)
-            actions.append(action)
+        clips = [item for item in iter_desired_items(conversation_list or [], types=["video"]) if not item.is_dummy]
         return {
             "video_hidden": [item.value for item in clips],
-            "action_hidden": [item.value for item in actions],
             "latent_shapes": [item.meta[LATENT_SHAPE_KEY] for item in clips],
             "video_target": video_target,
             "video_mask": video_mask,
-            "action_target": action_target,
-            "action_mask": action_mask,
-            "domain_ids": [int(item.meta[DOMAIN_ID_KEY]) for item in actions],
-            "raw_action_dims": [int(item.meta[RAW_ACTION_DIM_KEY]) for item in actions],
-            "action_modes": [_training_action_mode(action, index) for index, action in enumerate(actions)],
+            "action_modes": action_modes,
         }
 
     def __init__(self, *args, **kwargs) -> None:
@@ -304,7 +259,7 @@ class Cosmos3FlowConnector(
     DenoiseMixin,
     PretrainedOmniModule,
 ):
-    """Projections, the shared action loss, and one inference mixin per mode.
+    """Video projections, joint diffusion, and one inference mixin per mode.
 
     The mode mixins sit before ``PretrainedOmniModule`` so
     ``reset_global_inference_state`` clears each denoise slot and then reaches
@@ -323,9 +278,6 @@ class Cosmos3FlowConnector(
         self.time_embedder = TimestepEmbedder(config.hidden_size)
         self.proj_in = nn.Linear(config.patch_latent_dim, config.hidden_size)
         self.proj_out = nn.Linear(config.hidden_size, config.patch_latent_dim)
-        self.action_proj_in = _ActionProjection(config.num_embodiment_domains, config.action_dim, config.hidden_size)
-        self.action_proj_out = _ActionProjection(config.num_embodiment_domains, config.hidden_size, config.action_dim)
-        self.action_modality_embed = nn.Parameter(torch.empty(config.hidden_size))
         self.train_time_sampler = TrainTimeSampler(config.train_time_video_distribution)
         # Built on first use, inside this module's ParallelState, so it can be seeded per dp rank.
         self._generator: Optional[torch.Generator] = None
@@ -345,26 +297,6 @@ class Cosmos3FlowConnector(
             std = 1.0 / math.sqrt(module.in_features)
             nn.init.trunc_normal_(module.weight, std=std, a=-3 * std, b=3 * std)
             nn.init.zeros_(module.bias)
-        elif isinstance(module, _Weight):
-            if module.zero:
-                nn.init.zeros_(module.weight)
-            else:
-                std = 1.0 / math.sqrt(int(module.fan_in))
-                nn.init.trunc_normal_(module.weight, std=std, a=-3 * std, b=3 * std)
-        elif module is self:
-            std = 1.0 / math.sqrt(self.config.hidden_size)
-            nn.init.trunc_normal_(self.action_modality_embed, std=std, a=-3 * std, b=3 * std)
-
-    def freeze_model(self) -> None:
-        """Freeze the action projection when ``config.freeze_action`` is set.
-
-        A video step never reads these parameters. Leaving them trainable gives
-        DDP a parameter with no gradient. The action recipe turns the switch off.
-        """
-        trainable = not self.config.freeze_action
-        for name, parameter in self.named_parameters():
-            if name == "action_modality_embed" or name.startswith("action_proj_"):
-                parameter.requires_grad_(trainable)
 
     @property
     def patch_size(self) -> tuple[int, int]:
@@ -435,25 +367,28 @@ class Cosmos3FlowConnector(
         ]
         return {"_loss": torch.stack(losses).mean()}
 
+    def _embed_policy_video(
+        self, latent: torch.Tensor, mask: torch.Tensor, timestep: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One timestep vector per sample, shared with the action rows without detaching it."""
+        rows = patchify_latent(latent, self.patch_size)
+        hidden = self.proj_in(rows.to(self.proj_in.weight))
+        time = timestep.to(device=hidden.device, dtype=torch.float32).reshape(1)
+        embedding = self.time_embedder(time * self.config.timestep_scale)
+        weight = self._noisy_row_weight(mask, tuple(latent.shape), hidden.device)
+        return hidden + embedding.to(hidden.dtype) * weight.to(hidden.dtype), embedding
+
     def embed_policy(
         self,
         latents: list[torch.Tensor],
         actions: list[torch.Tensor],
-        domain_ids: list[int],
         raw_action_dims: list[int],
         action_modes: list[str],
         *,
         num_history_actions: int = 0,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """Noise one sample from its ``action_mode``.
-
-        ``wam`` keeps latent frame 0 and the action history. ``forward_dynamics``
-        keeps latent frame 0 and every action step. Video rows go through
-        ``proj_in``. Action rows go through ``action_proj_in`` plus
-        ``action_modality_embed``. Both get the same per-sample sigma. The padded
-        action tail stays 0. This does not draw the T2V / I2V / V2V prefix.
-        """
+        """Sample both modalities together, then hand the same timestep embedding to the action module."""
         del kwargs
         self._refuse_lora()
         history = int(num_history_actions)
@@ -462,31 +397,16 @@ class Cosmos3FlowConnector(
         noisy, video_targets, video_masks, action_noisy, action_targets, action_masks, timesteps = self.sample_policy(
             latents, actions, raw_action_dims, action_modes, num_history_actions=history
         )
-        video_rows = [patchify_latent(latent, self.patch_size) for latent in noisy]
-        video_hidden = [self.proj_in(rows.to(self.proj_in.weight.dtype)) for rows in video_rows]
-        video_hidden = [
-            add_time_conditioning(
-                rows,
-                sigma,
-                self.time_embedder,
-                self.config.timestep_scale,
-                row_weight=self._noisy_row_weight(mask, tuple(latent.shape), rows.device),
-            )
-            for rows, sigma, mask, latent in zip(video_hidden, timesteps, video_masks, noisy)
-        ]
-        action_hidden = []
-        for tokens, sigma, mask, domain_id in zip(action_noisy, timesteps, action_masks, domain_ids):
-            projected = self._project_action(self.action_proj_in, tokens, domain_id)
-            projected = projected + self.action_modality_embed.to(dtype=projected.dtype).view(1, -1)
-            weight = (1.0 - mask.to(device=projected.device, dtype=torch.float32)).reshape(-1, 1)
-            action_hidden.append(
-                add_time_conditioning(
-                    projected, sigma, self.time_embedder, self.config.timestep_scale, row_weight=weight
-                )
-            )
+        video_hidden, time_embeddings = [], []
+        for latent, mask, timestep in zip(noisy, video_masks, timesteps, strict=True):
+            hidden, embedding = self._embed_policy_video(latent, mask, timestep)
+            video_hidden.append(hidden)
+            time_embeddings.append(embedding)
         return {
             "video_hidden": video_hidden,
-            "action_hidden": action_hidden,
+            "noisy_actions": action_noisy,
+            "time_embeddings": time_embeddings,
+            "action_modes": action_modes,
             "latent_shapes": [tuple(latent.shape) for latent in noisy],
             "video_target": video_targets,
             "video_mask": video_masks,
@@ -497,40 +417,13 @@ class Cosmos3FlowConnector(
     def decode_policy(
         self,
         video_hidden: list[torch.Tensor],
-        action_hidden: list[torch.Tensor],
         latent_shapes: list[tuple[int, int, int, int]],
         video_target: list[torch.Tensor],
         video_mask: list[torch.Tensor],
-        action_target: list[torch.Tensor],
-        action_mask: list[torch.Tensor],
-        domain_ids: list[int],
-        raw_action_dims: list[int],
         action_modes: list[str],
-        **kwargs: Any,
     ) -> Dict[str, torch.Tensor]:
-        """Video velocity through ``proj_out`` plus action velocity through ``action_proj_out``.
-
-        ``wam`` uses ``config.loss_scale``, so a recipe can drop that video term.
-        ``forward_dynamics`` keeps the video term when that scale is 0, at the
-        connector default of 10; a non-zero scale is used as written.
-        ``inverse_dynamics`` covers every latent frame, so its video term is 0
-        at either scale. The action term stays at scale 1
-        and drops the padded tail (``raw_action_dim:``), which the noise left at 0.
-        ``_loss`` is the sum of the two means.
-        """
-        del kwargs
-        if not (
-            len(video_hidden)
-            == len(action_hidden)
-            == len(latent_shapes)
-            == len(video_target)
-            == len(video_mask)
-            == len(action_target)
-            == len(action_mask)
-            == len(domain_ids)
-            == len(raw_action_dims)
-            == len(action_modes)
-        ):
+        """Reduce the masked video term. OmniModel adds the action node's loss."""
+        if not len(video_hidden) == len(latent_shapes) == len(video_target) == len(video_mask) == len(action_modes):
             raise ValueError("decode_policy received mismatched per-sample lists.")
         video_predictions = [
             unpatchify_latent(self.proj_out(rows), shape, self.patch_size)
@@ -545,25 +438,8 @@ class Cosmos3FlowConnector(
             )
             for prediction, target, mask, mode in zip(video_predictions, video_target, video_mask, action_modes)
         ]
-        action_losses = []
-        for hidden, target, mask, domain_id, raw_dim in zip(
-            action_hidden, action_target, action_mask, domain_ids, raw_action_dims
-        ):
-            prediction = self._project_action(self.action_proj_out, hidden, domain_id)
-            width = int(raw_dim)
-            if width < 1 or width > int(prediction.shape[-1]):
-                raise ValueError(f"raw_action_dim must be in 1..{int(prediction.shape[-1])}, got {raw_dim}.")
-            action_losses.append(
-                flow_matching_loss(
-                    prediction[:, :width].float().unsqueeze(0),
-                    target[:, :width].float().unsqueeze(0),
-                    condition_mask=[mask.to(device=prediction.device, dtype=torch.float32)],
-                    loss_scale=1.0,
-                )
-            )
         video_loss = torch.stack(video_losses).mean()
-        action_loss = torch.stack(action_losses).mean()
-        return {"_loss": video_loss + action_loss, "video_loss": video_loss, "action_loss": action_loss}
+        return {"_loss": video_loss, "video_loss": video_loss}
 
     def _policy_video_loss_scale(self, mode: str) -> float:
         """Video multiplier for one sample.
@@ -653,16 +529,6 @@ class Cosmos3FlowConnector(
             action_masks.append(action_mask)
             timesteps.append((sigma * self.config.num_train_timesteps).to(torch.float32))
         return noisy, video_targets, video_masks, action_noisy, action_targets, action_masks, timesteps
-
-    def _project_action(self, projection: _ActionProjection, tokens: torch.Tensor, domain_id: int) -> torch.Tensor:
-        """One embodiment row of ``fc`` / ``bias``, applied as ``tokens @ weight``."""
-        index = int(domain_id)
-        domains = int(projection.fc.weight.shape[0])
-        if index < 0 or index >= domains:
-            raise ValueError(f"domain id {domain_id} is outside 0..{domains - 1}.")
-        weight = projection.fc.weight[index].view(projection.in_features, projection.out_features)
-        bias = projection.bias.weight[index]
-        return tokens.to(dtype=weight.dtype) @ weight + bias.to(dtype=weight.dtype)
 
     def _refuse_lora(self) -> None:
         adapted = [name for name, module in self.named_modules() if is_lora_linear(module)]

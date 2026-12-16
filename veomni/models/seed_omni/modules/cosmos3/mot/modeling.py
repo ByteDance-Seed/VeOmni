@@ -217,6 +217,37 @@ class Cosmos3Mot(TrainingMixin, BaseMixin, PretrainedOmniModule):
         last_layer = f"layers.{len(self.layers) - 1}."
         return name.startswith(last_layer) and name[len(last_layer) :].startswith(LAST_LAYER_REASONER_ONLY_KEYS)
 
+    @torch.no_grad()
+    def forward_policy(
+        self,
+        policy_prompt: torch.Tensor,
+        negative_hidden: torch.Tensor,
+        video_hidden: torch.Tensor,
+        action_hidden: list[torch.Tensor],
+        latent_grid: tuple[int, int, int],
+        video_fps: float,
+        action_fps: float,
+        action_start_frame_offset: int,
+        **kwargs: Any,
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        """Pack one policy request for CFG, then return each modality's positive and negative rows."""
+        (action,) = action_hidden
+        placement = self.norm_moe_gen.weight
+        video = video_hidden.to(placement)
+        action = action.to(placement)
+        hidden = self.forward(
+            hidden_und=torch.cat([policy_prompt.to(placement), negative_hidden.to(placement)]),
+            hidden_gen=torch.cat([video, action, video, action]),
+            und_lengths=[policy_prompt.shape[0], negative_hidden.shape[0]],
+            latent_grids=[latent_grid, latent_grid],
+            fps=[video_fps, video_fps],
+            action_lengths=[action.shape[0], action.shape[0]],
+            action_fps=[action_fps, action_fps],
+            action_start_frame_offset=action_start_frame_offset,
+        )["hidden_gen"]
+        pos_video, pos_action, neg_video, neg_action = hidden.split([video.shape[0], action.shape[0]] * 2)
+        return {"video_branches": (pos_video, neg_video), "action_branches": (pos_action, neg_action)}
+
     def forward(
         self,
         hidden_und: torch.Tensor,

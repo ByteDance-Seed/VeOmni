@@ -38,7 +38,6 @@ cosmos3_flow_connector:
     gradient_checkpointing:
       enable: false
   model_config:
-    freeze_action: false
     # Official DROID policy and forward dynamics both scale the vision loss by 10.
     loss_scale: 10
     num_train_timesteps: 1000
@@ -53,3 +52,8 @@ cosmos3_flow_connector:
       1: 0.2
       2: 0.1
     seed: 42
+cosmos3_action:
+  model_path: cosmos3_action
+  accelerator:
+    gradient_checkpointing:
+      enable: false
