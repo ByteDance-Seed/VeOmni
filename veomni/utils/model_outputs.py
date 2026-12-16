@@ -39,9 +39,17 @@ from transformers.modeling_outputs import (
     CausalLMOutputWithPast,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
-    MultimodalCausalLMOutputWithPast,
-    MultimodalMoeCausalLMOutputWithPast,
 )
+
+
+try:
+    from transformers.modeling_outputs import (
+        MultimodalCausalLMOutputWithPast,
+        MultimodalMoeCausalLMOutputWithPast,
+    )
+except ImportError:
+    MultimodalCausalLMOutputWithPast = CausalLMOutputWithPast
+    MultimodalMoeCausalLMOutputWithPast = MoeCausalLMOutputWithPast
 
 
 @dataclass
