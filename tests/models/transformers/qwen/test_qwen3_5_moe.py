@@ -387,6 +387,16 @@ def test_qwen3_5_moe_dynamic_cache_prefill_and_continuation():
     assert out_one.logits.shape == (1, 1, config.vocab_size) and torch.isfinite(out_one.logits).all()
     assert out_two.logits.shape == (1, 2, config.vocab_size) and torch.isfinite(out_two.logits).all()
 
+    # Left-padded single sequence with zeroed padding position_ids is valid with cache.
+    with torch.no_grad():
+        padded_out = model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 4)),
+            attention_mask=torch.tensor([[0, 0, 1, 1]]),
+            position_ids=torch.tensor([[0, 0, 0, 1]]),
+            use_cache=True,
+        )
+    assert torch.isfinite(padded_out.logits).all()
+
     with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
         model(
             input_ids=torch.randint(3, config.vocab_size, (1, 4)),

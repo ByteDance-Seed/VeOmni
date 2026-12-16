@@ -1063,16 +1063,23 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
             "and to remove the full Flash Attention CPU-GPU sync."
         )
         raw_linear_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
-        if cache is not None:
+        if cache is not None and self.block_type == "linear_attention":
             if raw_linear_cu_seq_lens_q is not None and raw_linear_cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
                 raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
-            if (
-                position_ids is not None
-                and position_ids.shape[-1] > 1
-                and position_ids.device.type == "cpu"
-                and bool((position_ids[..., 1:] == 0).any())
-            ):
-                raise ValueError("Packed multi-segment `position_ids` is not supported with linear-attention cache.")
+            if position_ids is not None and position_ids.shape[-1] > 1 and position_ids.device.type == "cpu":
+                restarts = position_ids[..., 1:] == 0
+                if (
+                    isinstance(attention_mask, torch.Tensor)
+                    and attention_mask.ndim == 2
+                    and attention_mask.shape == position_ids.shape[-2:]
+                ):
+                    valid = attention_mask.to(device=position_ids.device) != 0
+                    seen_valid_before = valid.cumsum(dim=-1)[..., :-1] > 0
+                    restarts = restarts & valid[..., 1:] & seen_valid_before
+                if bool(restarts.any()):
+                    raise ValueError(
+                        "Packed multi-segment `position_ids` is not supported with linear-attention cache."
+                    )
             linear_attn_cu_seq_lens_q = None
         else:
             linear_attn_cu_seq_lens_q = raw_linear_cu_seq_lens_q
