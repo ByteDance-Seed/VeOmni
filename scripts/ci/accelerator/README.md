@@ -7,7 +7,7 @@ launch configuration of each collected case.
 
 ```sh
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --include-conditional
-uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e --include-conditional --only moe-ep-balance-e2e
+uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e --include-conditional=moe-ep-balance-e2e
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
@@ -208,10 +208,11 @@ failures and are not complete CI coverage measurements.
 `--only` selects comma-separated manifest entries. `--pytest-arg` passes an
 argument through collection and execution. GPU unit CI selects the conditional
 Qwen3.5 GDN test on relevant changes. For GPU and NPU E2E, `run_e2e.sh` checks
-the paths changed since the workflow's base SHA. MoE, Qwen3.5, training,
-dependency and test infrastructure changes include the EP4 and EP2 checkpointed
-comparisons. An unavailable base also runs both. Use `--include-conditional`
-to run those comparisons locally.
+the paths changed since the workflow's base SHA. Changes to the MoE/EP paths,
+Qwen3.5-MoE, router monitoring and their tests add the EP4 and EP2 checkpointed
+comparisons. An unavailable base also selects this group. Use
+`--include-conditional=NAME` to add one group to the default selections or
+`--include-conditional` to add all conditional groups.
 
 ## Small integration fixtures
 
