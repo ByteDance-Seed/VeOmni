@@ -156,6 +156,12 @@ The common EP combine uses the registered `moe_unpermute/standard` op:
 token count. The Triton implementation fuses weighting with FP32 scatter
 accumulation and computes both token and router-weight gradients without
 expanded intermediate tensors. This optimization also applies to BF16 GEMMs.
+Ascend `fused_npu` EP callers explicitly pass `token_permute_impl="torch_npu"`
+into `dispatch_to_ep_class` to run the paired `moe_token_permute/standard` and
+`moe_token_unpermute/standard` (`torch_npu`) ops on `[N, top_k]` routing tensors
+with `bincount` preprocessing on the same shared EP pipeline, while `eager` rows
+keep the default `token_permute_impl="eager"` (delegating to `moe_utils` /
+`moe_unpermute`) and stay pure PyTorch even on NPU hosts.
 
 ## Registering an op
 
