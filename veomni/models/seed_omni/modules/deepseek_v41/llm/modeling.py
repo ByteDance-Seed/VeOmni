@@ -1918,6 +1918,7 @@ class TrainingMixin(TrainingModuleMixin):
         if sample_seqlens and offset == inputs_embeds.shape[1]:
             self.metric_meter_set_seqlens("forward", sample_seqlens)
             position_ids._sequence_slices = tuple(seq_slices)
+            position_ids._unit_stride_slices = True
             resolved_seqlens = sample_seqlens
         else:
             (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
