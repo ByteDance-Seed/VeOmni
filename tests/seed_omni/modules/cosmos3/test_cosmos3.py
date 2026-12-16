@@ -1425,7 +1425,6 @@ def test_action_recipes_share_one_graph():
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
     expected = {
-        "libero_lerobot_v3_wam.yaml": ("cosmos3_libero_lerobot_v3", "wam", "modules_libero_lerobot_v3.yaml"),
         "droid_wam.yaml": ("cosmos3_droid", "wam", "modules_droid.yaml"),
         "droid_forward_dynamics.yaml": ("cosmos3_droid", "forward_dynamics", "modules_droid.yaml"),
     }
@@ -1437,13 +1436,9 @@ def test_action_recipes_share_one_graph():
         assert recipe["model"]["model_config"]["modules"].endswith(modules_name)
         graphs.add(recipe["model"]["model_config"]["train_graph"])
     assert graphs == {"configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"}
-    libero = yaml.safe_load((root / "modules_libero_lerobot_v3.yaml").read_text())
     droid = yaml.safe_load((root / "modules_droid.yaml").read_text())
-    assert libero["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 0
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
-    assert libero["cosmos3_flow_connector"]["model_config"]["resolution"] == "256"
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
-    assert libero["cosmos3_vae"]["model_config"]["sample_fps"] == 20
     assert droid["cosmos3_vae"]["model_config"]["sample_fps"] == 15
 
 
@@ -1452,7 +1447,7 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
     t2v = yaml.safe_load((root / "t2v/modules_t2v.yaml").read_text())
-    action = yaml.safe_load((root / "action/modules_libero_lerobot_v3.yaml").read_text())
+    action = yaml.safe_load((root / "action/modules_droid.yaml").read_text())
     assert t2v["cosmos3_flow_connector"]["model_config"]["freeze_action"] is True
     assert action["cosmos3_flow_connector"]["model_config"]["freeze_action"] is False
 
@@ -1461,7 +1456,6 @@ def test_recipe_modules_choose_whether_the_action_projection_trains():
     "name",
     [
         "t2v/modules_t2v.yaml",
-        "action/modules_libero_lerobot_v3.yaml",
         "action/modules_droid.yaml",
         "t2v/modules_offline_embedding_t2v.yaml",
     ],

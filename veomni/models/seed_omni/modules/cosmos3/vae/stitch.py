@@ -1,8 +1,8 @@
 """Stitch Cosmos3 camera items into one clip.
 
 Each video item already says where it sits: ``_stitch_row``, ``_stitch_col``,
-and either ``_stitch_size`` or ``_stitch_scale``. This is the LIBERO pair and
-the DROID concat, written by those preprocessors. It is not a layout language.
+and either ``_stitch_size`` or ``_stitch_scale``. The DROID preprocessor writes
+that place on each camera. It is not a layout language.
 """
 
 from __future__ import annotations

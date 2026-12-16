@@ -34,6 +34,7 @@ from veomni.data.seed_omni.utils.action_meta import (
     STITCH_ROW_KEY,
     STITCH_SCALE_KEY,
     WAM_ACTION_MODE,
+    configured_action_mode,
 )
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
@@ -207,3 +208,8 @@ def test_concat_puts_the_wrist_above_the_exterior_row():
     assert torch.all(frames[:, :, 4:, 2:] == 3)
     assert CAMERA_KEY not in items[1].meta
     assert items[2].meta[DOMAIN_ID_KEY] == 8
+
+
+def test_a_source_entry_in_modes_overrides_the_shared_mode():
+    assert configured_action_mode("cosmos3_droid", "wam", {"cosmos3_droid": "forward_dynamics"}) == "forward_dynamics"
+    assert configured_action_mode("cosmos3_t2v", "wam", {"cosmos3_droid": "forward_dynamics"}) == "wam"

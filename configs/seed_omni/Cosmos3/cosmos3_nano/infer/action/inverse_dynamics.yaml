@@ -34,10 +34,9 @@ model:
         reduce_dtype: bfloat16
 
 data:
-  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
-  datasets_type: mapping
-  data_type: seedomni
-  source_name: cosmos3_libero_lerobot_v3
+  # parse_omni_args always builds OmniDataArguments, whose train_path has no
+  # default. generate() reads infer.videos and infer.prompt and does not open it.
+  train_path: ""
 
 train:
   training_task: online_training

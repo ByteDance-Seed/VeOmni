@@ -1,4 +1,4 @@
-# Cosmos3-Nano wam inference. The clip is one LIBERO window: 17 frames, third-person
+# Cosmos3-Nano wam inference. The clip is one 17-frame window: third-person
 # on the left and wrist on the right. Latent frame 0 conditions the denoise.
 #
 #   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/wam.yaml \
@@ -34,10 +34,9 @@ model:
         reduce_dtype: bfloat16
 
 data:
-  train_path: /mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni
-  datasets_type: mapping
-  data_type: seedomni
-  source_name: cosmos3_libero_lerobot_v3
+  # parse_omni_args always builds OmniDataArguments, whose train_path has no
+  # default. generate() reads infer.videos and infer.prompt and does not open it.
+  train_path: ""
 
 train:
   training_task: online_training

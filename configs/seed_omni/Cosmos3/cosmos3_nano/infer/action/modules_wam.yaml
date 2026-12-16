@@ -1,4 +1,4 @@
-# Eager load for one wam request. The VAE keeps a 17-frame, 20 fps LIBERO window.
+# Eager load for one wam request. The VAE keeps a 17-frame, 20 fps window.
 cosmos3_text_encoder:
   model_path: cosmos3_text_encoder
   accelerator:

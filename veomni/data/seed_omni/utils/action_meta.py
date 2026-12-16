@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
+from typing import Any
 
 
 DOMAIN_ID_KEY = "domain_id"
@@ -34,6 +36,13 @@ INVERSE_DYNAMICS_ACTION_MODE = "inverse_dynamics"
 ACTION_MODES = (WAM_ACTION_MODE, FORWARD_DYNAMICS_ACTION_MODE, INVERSE_DYNAMICS_ACTION_MODE)
 JOINT_ACTION_MODE = "joint"
 DEFAULT_ACTION_MODE = WAM_ACTION_MODE
+
+
+def configured_action_mode(source: str, mode: str | None, modes: Mapping[str, Any] | None) -> str | None:
+    """Pick ``mode`` for one source. A ``modes`` entry for that source wins."""
+    if isinstance(modes, Mapping) and source in modes:
+        return modes[source]
+    return mode
 
 
 def resolve_action_mode(mode: str | None, *, seed: int, identity: tuple[str, ...]) -> str:

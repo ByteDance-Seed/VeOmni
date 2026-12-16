@@ -85,7 +85,7 @@ from typing import Any, List
 from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
-from .preprocess.cosmos3_libero_lerobot_v3 import configured_action_mode
+from .utils.action_meta import configured_action_mode
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 

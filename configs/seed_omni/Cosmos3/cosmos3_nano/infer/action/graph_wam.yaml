@@ -4,7 +4,7 @@
 # (there is no reasoner KV cache). The flow connector packs the conditional
 # prompt and the negative prompt as two samples, combines the velocities, and
 # steps the same UniPC schedule as text-to-video. The last step raises
-# wam_complete. LIBERO history is 0, so the action starts from noise; columns
+# wam_complete. History is 0, so the action starts from noise; columns
 # past raw_action_dim stay 0. action_start_frame_offset stays 1.
 initial: condition_encode
 

@@ -1,6 +1,6 @@
 # Cosmos3-Nano (SeedOmni)
 
-VeOmni SFT for **Cosmos3-Nano**, starting from the released mid-trained checkpoint. Text-to-video trains the generation tower with the action projection frozen. Action SFT is three separate recipes on LIBERO LeRobot v3 and DROID. Pre-training, the mid-training action mixture, and RL are outside this checkout.
+VeOmni SFT for **Cosmos3-Nano**, starting from the released mid-trained checkpoint. Text-to-video trains the generation tower with the action projection frozen. Action SFT is the DROID policy and DROID forward-dynamics recipes. Pre-training, the mid-training action mixture, and RL are outside this checkout.
 
 This is an independent implementation written from the released checkpoint layout. Cosmos3-Nano is released under OpenMDW-1.1. Check its terms before redistributing the weights.
 
@@ -24,12 +24,10 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/t2v/online_t2v.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
 | `train/t2v/offline_embedding_t2v.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/t2v/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
-| `train/action/libero_lerobot_v3_wam.yaml` | LIBERO LeRobot v3 policy SFT. `mode` is `wam`. |
 | `train/action/droid_wam.yaml` | DROID policy SFT. `mode` is `wam`. 32 joint steps plus the first-frame joint state, `success/` only. |
 | `train/action/droid_forward_dynamics.yaml` | DROID forward-dynamics SFT. `mode` is `forward_dynamics`. |
 | `train/t2v/modules_t2v.yaml` | T2V modules. `freeze_action: true` keeps the action projection out of the video update. |
-| `train/action/modules_libero_lerobot_v3.yaml` | LIBERO action modules. `sample_fps: 20`, `resolution: "256"`. `freeze_action: false`. `loss_scale: 0` drops a wam video term. A forward-dynamics sample still counts later video frames at 10. |
-| `train/action/modules_droid.yaml` | DROID action modules. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
+| `train/action/modules_droid.yaml` | DROID action modules. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. `freeze_action: false`. |
 | `train/t2v/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
 | `train/t2v/graph_online_t2v.yaml` | T2V online DAG. |
 | `train/action/graph_online_action.yaml` | Action online DAG: encode, `embed_policy`, the MoT, `decode_policy`. |
@@ -77,7 +75,7 @@ checks cannot detect corrupted tensor values.
 By default only the generation tower trains: the MoT parameters whose names
 contain `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` (the recipe's
 `keys_to_select`), plus the flow connector. The t2v recipe sets
-`freeze_action: true`, so the action projection stays out of that update. The action recipes set `freeze_action: false` in `train/action/modules_libero_lerobot_v3.yaml` and `train/action/modules_droid.yaml`, so the action projection trains. The text encoder and the VAE train nothing.
+`freeze_action: true`, so the action projection stays out of that update. `train/action/modules_droid.yaml` sets `freeze_action: false`, so the action projection trains. The text encoder and the VAE train nothing.
 
 `train_joint_reasoner: true` releases the reasoner too. Set it on both
 `cosmos3_mot` (the reasoner blocks) and `cosmos3_text_encoder` (`embed_tokens`)
@@ -113,9 +111,7 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`train/action/libero_lerobot_v3_wam.yaml` sets `data.source_name: cosmos3_libero_lerobot_v3` and `data.train_path` to `/mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni`. One episode becomes the task text, one camera clip per view, and a `[16, 64]` action. The VAE preprocessor stitches third-person on the left and wrist on the right into one 17-frame clip. A relative mp4 path is joined to `data.train_path`. `mm_configs.mode` is `wam`. The local tree includes `libero_90`. The official `libero_10`-only run and the equal mix of four suites are subsets of that tree, and this checkout does not split them into separate configs.
-
-`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta. Each episode contributes every stride-1 window that fits the chunk.
+`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta. Each episode contributes every stride-1 window that fits the chunk. The VAE preprocessor stitches the wrist on top of the two exterior views. A relative mp4 path is joined to `data.train_path`.
 
 Where each step of the data pipeline happens:
 
@@ -165,13 +161,11 @@ Each recipe loads `pretrained_models/Cosmos3-Nano`. A finished run is not the ch
 | Order | Config | Dataset | What it trains |
 | --- | --- | --- | --- |
 | 1 | `train/t2v/online_t2v.yaml`, or the two-stage pair below | JSONL clips. The recipe ships `dataset/cosmos3-demo/video_dataset_file.jsonl`, with clips under `dataset/cosmos3-demo`. | Text-to-video. `freeze_action: true`. Optional, and not required before the action recipes. |
-| 2 | `train/action/libero_lerobot_v3_wam.yaml` | `/mnt/hdfs/veomni/datasets/LIBERO_LeRobot_v3/seedomni` | LIBERO policy. `mode: wam`. 20 fps, resolution 256. Checkpoint `outputs/cosmos3_nano_libero_lerobot_v3_wam`. |
-| 3 | `train/action/droid_wam.yaml` | `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni` | DROID policy. `mode: wam`. 15 fps, resolution 480. Checkpoint `outputs/cosmos3_nano_droid_wam`. |
-| 4 | `train/action/droid_forward_dynamics.yaml` | The same `DROID_mini` shards | DROID forward dynamics. `mode: forward_dynamics`. Checkpoint `outputs/cosmos3_nano_droid_forward_dynamics`. |
+| 2 | `train/action/droid_wam.yaml` | `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni` | DROID policy. `mode: wam`. 15 fps, resolution 480. Checkpoint `outputs/cosmos3_nano_droid_wam`. |
+| 3 | `train/action/droid_forward_dynamics.yaml` | The same `DROID_mini` shards | DROID forward dynamics. `mode: forward_dynamics`. Checkpoint `outputs/cosmos3_nano_droid_forward_dynamics`. |
 
 ```bash
 bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/online_t2v.yaml
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/libero_lerobot_v3_wam.yaml
 bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_wam.yaml
 bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
 ```
@@ -292,7 +286,7 @@ pytest tests/seed_omni/modules/cosmos3/ -q
 
 ## 6. What is not supported
 
-- **Image-to-video, video-to-video, and audio** on the text-to-video launcher. Training can mask a clean latent prefix. `infer/t2v/t2v.yaml` does not. Action inference has its own launchers, and each sets `infer_type`. `infer/action/wam.yaml` keeps latent frame 0 clean and denoises the later video frames and the action together. `infer/action/forward_dynamics.yaml` keeps latent frame 0 and the whole action clean. `infer/action/inverse_dynamics.yaml` keeps every latent frame clean and denoises only the action. Those three launchers still point `data.train_path` at the LIBERO shards.
+- **Image-to-video, video-to-video, and audio** on the text-to-video launcher. Training can mask a clean latent prefix. `infer/t2v/t2v.yaml` does not. Action inference has its own launchers, and each sets `infer_type`. `infer/action/wam.yaml` keeps latent frame 0 clean and denoises the later video frames and the action together. `infer/action/forward_dynamics.yaml` keeps latent frame 0 and the whole action clean. `infer/action/inverse_dynamics.yaml` keeps every latent frame clean and denoises only the action. Those three launchers leave `data.train_path` empty. The argument builder still requires the field, and the request itself comes from `infer.videos` and `infer.prompt`.
 - **Inverse-dynamics SFT, the mid-training `joint` mixture, RoboCasa, and RL.**
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every
