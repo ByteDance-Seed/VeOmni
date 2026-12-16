@@ -1,16 +1,18 @@
-# Cosmos3-Nano DROID forward-dynamics SFT. mode is forward_dynamics.
-# 16-step end-effector delta, 17 video frames, success/ and failure/.
-# Every stride-1 start in the episode is a sample. DROID_mini is still a subset.
-# Relative mp4 paths join data.train_path.
+# Cosmos3-Nano DROID SFT. WAM uses 32 joint steps from success/ only.
+# Forward dynamics uses 16 end-effector steps from both splits.
+# Keep their checkpoints and run names separate:
 #
 #   bash train.sh tasks/omni/train_omni.py \
-#     configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
+#     configs/seed_omni/Cosmos3/cosmos3_nano/train/droid.yaml \
+#     --data.mm_configs.mode forward_dynamics \
+#     --train.checkpoint.output_dir outputs/cosmos3_nano_droid_forward_dynamics \
+#     --train.wandb.name cosmos3_nano_droid_forward_dynamics
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/modules_droid.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/modules_droid.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
@@ -51,7 +53,7 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: /mnt/hdfs/veomni/datasets/DROID_mini/seedomni
+  train_path: dataset/DROID_mini/seedomni
   train_size: 1000000000000
   # The DROID builder indexes episode windows before the mapping sampler shards them.
   datasets_type: cosmos3_droid
@@ -66,11 +68,9 @@ data:
     num_workers: 1
     drop_last: true
   mm_configs:
-    # The preprocessor already cut the 17-frame window. fps null keeps every
-    # frame. A set fps would subsample them and the 16 action steps would no
-    # longer line up.
+    # Keep all 33 WAM or 17 dynamics frames aligned with their action rows.
     fps: null
-    mode: forward_dynamics
+    mode: wam
     action_mode_seed: 42
 
 train:
@@ -83,11 +83,11 @@ train:
   num_train_epochs: 1
   seed: 42
   checkpoint:
-    output_dir: outputs/cosmos3_nano_droid_forward_dynamics
+    output_dir: outputs/cosmos3_nano_droid_wam
     save_steps: 250
     save_epochs: 0
     save_hf_weights: false
   wandb:
     enable: false
     project: VeOmni_omni
-    name: cosmos3_nano_droid_forward_dynamics
+    name: cosmos3_nano_droid_wam

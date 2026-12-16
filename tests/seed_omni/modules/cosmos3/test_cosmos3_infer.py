@@ -49,7 +49,7 @@ from .test_cosmos3 import _accelerator_device, _modules
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
-_GRAPH = "configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/graph_t2v.yaml"
+_GRAPH = "configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml"
 _TINY_MOT = {
     "hidden_size": 64,
     "num_hidden_layers": 2,
@@ -376,9 +376,7 @@ def test_wam_graph_emits_the_clip_and_the_action():
         "cosmos3_action": Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)),
         "cosmos3_vae": vae,
     }
-    graph = yaml.safe_load(
-        open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_wam.yaml", encoding="utf-8")
-    )
+    graph = yaml.safe_load(open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_wam.yaml", encoding="utf-8"))
     model = OmniModel(
         OmniConfig(
             _module_entries={name: {"model_path": name} for name in modules},
@@ -562,7 +560,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
         "cosmos3_vae": vae,
     }
     graph = yaml.safe_load(
-        open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_forward_dynamics.yaml", encoding="utf-8")
+        open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_forward_dynamics.yaml", encoding="utf-8")
     )
     model = OmniModel(
         OmniConfig(
@@ -704,7 +702,7 @@ def test_inverse_dynamics_graph_emits_only_the_action():
         "cosmos3_vae": vae,
     }
     graph = yaml.safe_load(
-        open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/action/graph_inverse_dynamics.yaml", encoding="utf-8")
+        open("configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_inverse_dynamics.yaml", encoding="utf-8")
     )
     model = OmniModel(
         OmniConfig(

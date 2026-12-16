@@ -1157,7 +1157,7 @@ def test_online_wam_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1231,7 +1231,7 @@ def test_online_forward_dynamics_graph_trains_the_video():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1310,7 +1310,7 @@ def test_online_inverse_dynamics_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1396,7 +1396,7 @@ def test_joint_batch_counts_each_drawn_mode():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1425,24 +1425,35 @@ def test_joint_batch_counts_each_drawn_mode():
     assert action_gradient is not None and torch.count_nonzero(action_gradient) > 0
 
 
-def test_action_recipes_share_one_graph():
-    import yaml
+@pytest.mark.parametrize("mode", ["wam", "forward_dynamics"])
+def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
 
-    root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/action"
-    expected = {
-        "droid_wam.yaml": ("cosmos3_droid", "wam", "modules_droid.yaml"),
-        "droid_forward_dynamics.yaml": ("cosmos3_droid", "forward_dynamics", "modules_droid.yaml"),
-    }
-    graphs = set()
-    for name, (source, mode, modules_name) in expected.items():
-        recipe = yaml.safe_load((root / name).read_text())
-        assert recipe["data"]["datasets_type"] == "cosmos3_droid"
-        assert recipe["data"]["source_name"] == source
-        assert recipe["data"]["mm_configs"]["mode"] == mode
-        assert recipe["model"]["model_config"]["modules"].endswith(modules_name)
-        graphs.add(recipe["model"]["model_config"]["train_graph"])
-    assert graphs == {"configs/seed_omni/Cosmos3/cosmos3_nano/train/action/graph_online_action.yaml"}
-    droid = yaml.safe_load((root / "modules_droid.yaml").read_text())
+    from veomni.arguments.omni_arguments_types import OmniArguments
+    from veomni.arguments.omni_parser import parse_omni_args
+
+    root = Path("configs/seed_omni/Cosmos3/cosmos3_nano/train")
+    monkeypatch.chdir(Path(__file__).parents[4])
+    argv = ["train_omni.py", str(root / "droid.yaml")]
+    if mode == "forward_dynamics":
+        argv += [
+            "--data.mm_configs.mode",
+            mode,
+            "--train.checkpoint.output_dir",
+            f"outputs/cosmos3_nano_droid_{mode}",
+            "--train.wandb.name",
+            f"cosmos3_nano_droid_{mode}",
+        ]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
+    assert args.data.datasets_type == args.data.source_name == "cosmos3_droid"
+    assert args.data.mm_configs["mode"] == mode
+    assert args.data.mm_configs["fps"] is None
+    assert not Path(args.data.train_path).is_absolute()
+    assert args.train.checkpoint.output_dir == f"outputs/cosmos3_nano_droid_{mode}"
+    assert args.train.wandb.name == f"cosmos3_nano_droid_{mode}"
+    assert args.model.launcher_config("train_graph") == str(root / "graph_online_action.yaml")
+    droid = args.model.launcher_config("modules")
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
     assert droid["cosmos3_vae"]["model_config"]["sample_fps"] == 15
@@ -1453,18 +1464,18 @@ def test_only_action_recipes_include_the_action_module():
 
     root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
     for name in ("modules_t2v.yaml", "modules_offline_embedding_t2v.yaml"):
-        t2v = yaml.safe_load((root / "t2v" / name).read_text())
+        t2v = yaml.safe_load((root / name).read_text())
         assert "cosmos3_action" not in t2v
-    action = yaml.safe_load((root / "action/modules_droid.yaml").read_text())
+    action = yaml.safe_load((root / "modules_droid.yaml").read_text())
     assert "cosmos3_action" in action
 
 
 @pytest.mark.parametrize(
     "name",
     [
-        "t2v/modules_t2v.yaml",
-        "action/modules_droid.yaml",
-        "t2v/modules_offline_embedding_t2v.yaml",
+        "modules_t2v.yaml",
+        "modules_droid.yaml",
+        "modules_offline_embedding_t2v.yaml",
     ],
 )
 def test_only_the_mot_recomputes(name):

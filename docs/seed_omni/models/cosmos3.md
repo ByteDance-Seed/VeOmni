@@ -24,30 +24,25 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 
 | File | Role |
 |------|------|
-| `train/t2v/online_t2v.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
-| `train/t2v/offline_embedding_t2v.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
-| `train/t2v/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
-| `train/action/droid_wam.yaml` | DROID policy SFT. `mode` is `wam`. 32 joint steps plus the first-frame joint state, `success/` only. |
-| `train/action/droid_forward_dynamics.yaml` | DROID forward-dynamics SFT. `mode` is `forward_dynamics`. |
-| `train/t2v/modules_t2v.yaml` | Four T2V modules, omitting `cosmos3_action`. |
-| `train/action/modules_droid.yaml` | All five modules for DROID. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
-| `train/t2v/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
-| `train/t2v/graph_online_t2v.yaml` | T2V online DAG. |
-| `train/action/graph_online_action.yaml` | Action online DAG with separate video and action losses after the MoT. |
-| `train/t2v/graph_offline_training_t2v.yaml` | T2V stage 2 DAG. |
-| `train/t2v/graph_offline_embedding_t2v.yaml` | T2V cache DAG. |
-| `infer/t2v/graph_t2v.yaml` | Text-to-video generation FSM. |
-| `infer/action/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
-| `infer/action/graph_forward_dynamics.yaml` | Forward-dynamics FSM. Latent frame 0 and the whole action stay clean. Only later video frames are denoised. |
-| `infer/action/graph_inverse_dynamics.yaml` | Inverse-dynamics FSM. Every latent frame stays clean. Only the action is denoised. |
-| `infer/t2v/modules_t2v.yaml` | Eager loading for the four T2V modules with gradient checkpointing disabled. |
-| `infer/action/modules_wam.yaml` | Eager loading for all five modules with gradient checkpointing disabled. The VAE keeps a 17-frame, 15 fps window. |
-| `infer/action/modules_forward_dynamics.yaml` | Same eager load. The VAE keeps a 61-frame, 15 fps clip. |
-| `infer/action/modules_inverse_dynamics.yaml` | Same eager load. The VAE keeps a 17-frame, 15 fps clip. |
-| `infer/t2v/t2v.yaml` | Single-process eager launcher for text-to-video. |
-| `infer/action/wam.yaml` | Single-process eager launcher for the wam FSM. |
-| `infer/action/forward_dynamics.yaml` | Single-process eager launcher for the forward-dynamics FSM. |
-| `infer/action/inverse_dynamics.yaml` | Single-process eager launcher for the inverse-dynamics FSM. |
+| `train/online_t2v.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
+| `train/offline_embedding_t2v.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
+| `train/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
+| `train/droid.yaml` | DROID SFT. Select `wam` (default) or `forward_dynamics` with `--data.mm_configs.mode`. |
+| `train/modules_t2v.yaml` | Four T2V modules, omitting `cosmos3_action`. |
+| `train/modules_droid.yaml` | All five modules for DROID. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
+| `train/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
+| `train/graph_online_t2v.yaml` | T2V online DAG. |
+| `train/graph_online_action.yaml` | Action online DAG with separate video and action losses after the MoT. |
+| `train/graph_offline_training_t2v.yaml` | T2V stage 2 DAG. |
+| `train/graph_offline_embedding_t2v.yaml` | T2V cache DAG. |
+| `infer/graph_t2v.yaml` | Text-to-video generation FSM. |
+| `infer/graph_wam.yaml` | WAM generation FSM. Latent frame 0 stays clean. Video and action share one UniPC schedule. |
+| `infer/graph_forward_dynamics.yaml` | Forward-dynamics FSM. Latent frame 0 and the whole action stay clean. Only later video frames are denoised. |
+| `infer/graph_inverse_dynamics.yaml` | Inverse-dynamics FSM. Every latent frame stays clean. Only the action is denoised. |
+| `infer/modules_t2v.yaml` | Eager loading for the four T2V modules with gradient checkpointing disabled. |
+| `infer/modules_action.yaml` | Five modules. The VAE samples at 15 fps, capped at 17 frames by default or 61 in the forward-dynamics example. |
+| `infer/t2v.yaml` | Single-process eager launcher for text-to-video. |
+| `infer/action.yaml` | Shared launcher for WAM, forward dynamics and inverse dynamics. See [Action inference](#6-action-inference) for the overrides. |
 
 ---
 
@@ -77,11 +72,11 @@ checks cannot detect corrupted tensor values.
 
 ## 2. Trainable modules
 
-By default the SFT recipes train the flow connector and the generation tower in the MoT (parameters matching `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` in `keys_to_select`). The DROID recipes also train `cosmos3_action`. The text encoder and VAE stay frozen.
+By default the SFT recipes train the flow connector and the generation tower in the MoT (parameters matching `moe_gen`, `add_*_proj`, `to_add_out` or `norm_added_*` in `keys_to_select`). The DROID recipe also trains `cosmos3_action`. The text encoder and VAE stay frozen.
 
 `train_joint_reasoner: true` releases the reasoner too. Set it on both
 `cosmos3_mot` (the reasoner blocks) and `cosmos3_text_encoder` (`embed_tokens`)
-in `t2v/modules_t2v.yaml`. `lm_head` stays frozen either way: there is no
+in `modules_t2v.yaml`. `lm_head` stays frozen either way: there is no
 autoregressive loss. So do the reasoner parameters that never reach the loss,
 because only the generation tower's output is decoded: the reasoner's final
 `norm`, and in the last block `to_q`, `norm_q`, `to_out`,
@@ -113,11 +108,11 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` use `data.datasets_type: cosmos3_droid` to index every valid stride-1 window in the episode parquet shards. The builder returns a map-style dataset, so the distributed sampler shuffles and resumes by window. For older recipes, change `datasets_type` from `mapping` to `cosmos3_droid`. The shards do not need reconversion. Plain `mapping`, iterable and multisource loaders do not expand episodes.
+`train/droid.yaml` uses `data.datasets_type: cosmos3_droid` to index every valid stride-1 window in the episode parquet shards. The builder returns a map-style dataset, so the distributed sampler shuffles and resumes by window. For older recipes, change `datasets_type` from `mapping` to `cosmos3_droid`. The shards do not need reconversion. Plain `mapping`, iterable and multisource loaders do not expand episodes.
 
 `data.source_name: cosmos3_droid` selects the window preprocessor. Both indexing and preprocessing use `data.mm_configs.mode`, overridden by `data.mm_configs.modes.cosmos3_droid` when present. `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta.
 
-Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The preprocessor reads the full 640×360 schema and resolves relative mp4 paths against `data.train_path`. The VAE preprocessor stitches the wrist on top of the two exterior views.
+Both modes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The preprocessor reads the full 640×360 schema and resolves relative mp4 paths against `data.train_path`. The VAE preprocessor stitches the wrist on top of the two exterior views.
 
 Where each step of the data pipeline happens:
 
@@ -162,42 +157,38 @@ preprocessor.
 
 ## 4. Training
 
-Each recipe loads `pretrained_models/Cosmos3-Nano`. A finished run is not the checkpoint for the next recipe. The order below is the order to run them in this checkout, not a chain of weights.
-
-| Order | Config | Dataset | What it trains |
-| --- | --- | --- | --- |
-| 1 | `train/t2v/online_t2v.yaml`, or the two-stage pair below | JSONL clips. The recipe ships `dataset/cosmos3-demo/video_dataset_file.jsonl`, with clips under `dataset/cosmos3-demo`. | Text-to-video. Optional, and not required before the action recipes. |
-| 2 | `train/action/droid_wam.yaml` | `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni` | DROID policy. `mode: wam`. 15 fps, resolution 480. Checkpoint `outputs/cosmos3_nano_droid_wam`. |
-| 3 | `train/action/droid_forward_dynamics.yaml` | The same `DROID_mini` shards | DROID forward dynamics. `mode: forward_dynamics`. Checkpoint `outputs/cosmos3_nano_droid_forward_dynamics`. |
+Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. Place the DROID shards under `dataset/DROID_mini/seedomni` or pass `--data.train_path /path/to/seedomni`. When switching from WAM to forward dynamics, change the checkpoint directory and run name along with the mode to keep the two runs separate.
 
 ```bash
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/online_t2v.yaml
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_wam.yaml
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/action/droid_forward_dynamics.yaml
+cfg=configs/seed_omni/Cosmos3/cosmos3_nano/train
+bash train.sh tasks/omni/train_omni.py "$cfg/online_t2v.yaml"
+bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml"
+bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml" \
+  --data.mm_configs.mode forward_dynamics \
+  --train.checkpoint.output_dir outputs/cosmos3_nano_droid_forward_dynamics \
+  --train.wandb.name cosmos3_nano_droid_forward_dynamics
 ```
 
-`droid_wam.yaml` follows the DROID policy window: `success/` only, 32 joint steps, the first-frame joint state prepended, and vision `loss_scale` 10. `droid_forward_dynamics.yaml` follows the forward-dynamics window: both splits and a 16-step chunk. Both still train on `DROID_mini` rather than the full release.
-
-In both DROID recipes, `cosmos3_text_encoder.encode` feeds the MoT directly. The VAE latents pass through `cosmos3_flow_connector.embed_policy` and `cosmos3_action.embed` before reaching the MoT. Its output feeds two terminal nodes: `cosmos3_flow_connector.decode_policy` computes the video loss and `cosmos3_action.decode` computes the action loss.
+In both DROID modes, `cosmos3_text_encoder.encode` feeds the MoT directly. The VAE latents pass through `cosmos3_flow_connector.embed_policy` and `cosmos3_action.embed` before reaching the MoT. Its output feeds two terminal nodes: `cosmos3_flow_connector.decode_policy` computes the video loss and `cosmos3_action.decode` computes the action loss.
 
 There is no inverse-dynamics SFT config, no RoboCasa config, and no `joint` SFT config. `joint` is the mid-training draw that picks one of the three modes per sample. RL is not part of this reproduction.
 
-For text-to-video, point `data.train_path` at your JSONL and `mm_configs.data_dir` at the clip root in `t2v/online_t2v.yaml` and `t2v/offline_embedding_t2v.yaml`. The recipes ship `dataset/cosmos3-demo/`.
+For text-to-video, point `data.train_path` at your JSONL and `mm_configs.data_dir` at the clip root in `online_t2v.yaml` and `offline_embedding_t2v.yaml`. The recipes ship `dataset/cosmos3-demo/`.
 
 Two-stage training runs the VAE once instead of every step:
 
 ```bash
 # Stage 1: builds the VAE only and writes prompt text + latent per sample.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_embedding_t2v.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_embedding_t2v.yaml
 # Stage 2: the VAE stays on meta; prompts are tokenized as the cache is read.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/offline_training_t2v.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/offline_training_t2v.yaml
 ```
 
 The cache holds each sample's prompt after CFG dropout. Whether a row is dropped
 depends only on `cfg_dropout_seed`, its clip path and its prompt, so stage 1
 drops the same prompts an online run with the same seed would, and so does a
 resumed run. The same rows are dropped in every epoch; the recipes train one. The VAE frame settings decide what is in the cache,
-which is why `t2v/modules_offline_embedding_t2v.yaml` repeats them. A cache written
+which is why `modules_offline_embedding_t2v.yaml` repeats them. A cache written
 before the kept-frame rate change stores the old rate, and stage 2 feeds that
 cached rate to the mRoPE as it is: it never recomputes the rate from the clip.
 Re-embed such a cache into a new directory (the writer refuses to overwrite
@@ -228,7 +219,7 @@ and tokenizer. The launcher uses BF16 weights and FlashAttention 2 on one GPU.
 Override `model.model_path` to select your local checkpoint:
 
 ```bash
-python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/t2v.yaml \
+python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
   --model.model_path pretrained_models/Cosmos3-Nano \
   --infer.prompt '<json caption>'
 ```
@@ -239,7 +230,7 @@ The default clip is 17 frames at 256x448, with 35 denoising steps, guidance 6,
 (PyTorch 2.11, Diffusers 0.37):
 
 ```bash
-python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v/t2v.yaml \
+python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/t2v.yaml \
   --model.model_path pretrained_models/Cosmos3-Nano \
   --infer.prompt '<json caption>' \
   --infer.output_dir outputs/cosmos3_nano_t2v_480 \
@@ -292,9 +283,39 @@ devices; the latter case requires an accelerator:
 pytest tests/seed_omni/modules/cosmos3/ -q
 ```
 
-## 6. What is not supported
+## 6. Action inference
 
-- **Image-to-video, video-to-video, and audio** on the text-to-video launcher. Training can mask a clean latent prefix. `infer/t2v/t2v.yaml` does not. Action inference has its own launchers, and each sets `infer_type`. `infer/action/wam.yaml` keeps latent frame 0 clean and denoises the later video frames and the action together. `infer/action/forward_dynamics.yaml` keeps latent frame 0 and the whole action clean. `infer/action/inverse_dynamics.yaml` keeps every latent frame clean and denoises only the action. Those three launchers leave `data.train_path` empty. The argument builder still requires the field, and the request itself comes from `infer.videos` and `infer.prompt`.
+`infer/action.yaml` defaults to WAM. `--model.model_config.infer_type` selects the graph only. The commands below also set the sampling parameters and embodiment for each example. Match `domain_id` and `raw_action_dim` to your data. The forward-dynamics JSON must contain one action vector per row.
+
+```bash
+cfg=configs/seed_omni/Cosmos3/cosmos3_nano/infer/action.yaml
+
+# WAM: predict video and actions from the first observation.
+python tasks/omni/infer_omni.py "$cfg" \
+  --infer.prompt '<task>' --infer.videos /path/to/window.mp4
+
+# Forward dynamics: condition on the first observation and the supplied actions.
+python tasks/omni/infer_omni.py "$cfg" \
+  --infer.prompt '<task>' --infer.videos /path/to/clip.mp4 \
+  --model.model_config.infer_type forward_dynamics \
+  --model.model_config.modules.cosmos3_vae.model_config.max_frames 61 \
+  --infer.generation_kwargs.action_path /path/to/action.json \
+  --infer.generation_kwargs.domain_id 2 --infer.generation_kwargs.raw_action_dim 9 \
+  --infer.generation_kwargs.num_inference_steps 30 --infer.generation_kwargs.guidance_scale 1.0
+
+# Inverse dynamics: predict actions from the observed clip.
+python tasks/omni/infer_omni.py "$cfg" \
+  --infer.prompt '<task>' --infer.videos /path/to/clip.mp4 \
+  --model.model_config.infer_type inverse_dynamics \
+  --infer.generation_kwargs.domain_id 7 \
+  --infer.generation_kwargs.num_inference_steps 30 --infer.generation_kwargs.guidance_scale 1.0
+```
+
+The inferencer writes to `outputs/cosmos3_nano_action/<infer_type>/` by default. The VAE frame limit is a cap, not a target length. At 15 fps, a shorter clip can produce fewer frames. Do not set `infer.mm_configs.max_frames` to enforce the cap, as that would subsample during decoding.
+
+## 7. What is not supported
+
+- **Image-to-video, video-to-video, and audio** on the text-to-video launcher. Training can mask a clean latent prefix. `infer/t2v.yaml` does not.
 - **Inverse-dynamics SFT, the mid-training `joint` mixture, RoboCasa, and RL.**
 - **Reasoner text generation and the vision encoder.** `lm_head` is still unused.
 - **Sequence parallelism.** The joint attention spans a whole sample, so every

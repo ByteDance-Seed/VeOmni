@@ -1,6 +1,7 @@
 """CPU tests against a miniature release tree, independent of the layout's key map."""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -227,46 +228,47 @@ def test_missing_tensor_rejected_before_training(tmp_path: Path, module: str, ke
 
 
 @pytest.mark.parametrize(
-    "task,modules,graph,expected",
+    "recipe,scenario,expected",
     [
-        ("online_training", "t2v/modules_t2v.yaml", "t2v/graph_online_t2v.yaml", {TEXT, MOT, VAE, FLOW}),
-        ("offline_embedding", "t2v/modules_offline_embedding_t2v.yaml", "t2v/graph_offline_embedding_t2v.yaml", {VAE}),
-        ("offline_training", "t2v/modules_t2v.yaml", "t2v/graph_offline_training_t2v.yaml", {TEXT, MOT, VAE, FLOW}),
-        (
-            "online_training",
-            "action/modules_droid.yaml",
-            "action/graph_online_action.yaml",
-            {TEXT, MOT, VAE, FLOW, ACTION},
-        ),
+        ("train/online_t2v.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("train/offline_embedding_t2v.yaml", None, {VAE}),
+        ("train/offline_training_t2v.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("train/droid.yaml", None, {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("infer/t2v.yaml", "t2v", {TEXT, MOT, VAE, FLOW}),
+        ("infer/action.yaml", "wam", {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("infer/action.yaml", "forward_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("infer/action.yaml", "inverse_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
     ],
 )
 def test_recipe_resolves_direct_checkpoint(
-    task: str, modules: str, graph: str, expected: set[str], tmp_path: Path
+    recipe: str, scenario: str | None, expected: set[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from veomni.arguments.omni_arguments_types import (
-        OmniArguments,
-        OmniDataArguments,
-        OmniModelRuntimeArguments,
-        build_omni_model_runtime_args,
-    )
+    from veomni.arguments.omni_arguments_types import OmniArguments, build_omni_model_runtime_args
+    from veomni.arguments.omni_parser import parse_omni_args
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     root = tmp_path / "release"
     _release(root)
-    recipe_dir = Path(__file__).resolve().parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
-    args = OmniArguments(
-        model=OmniModelRuntimeArguments(
-            model_path=str(root),
-            model_config={
-                "modules": str(recipe_dir / modules),
-                "train_graph": str(recipe_dir / graph),
-            },
-        ),
-        data=OmniDataArguments(train_path=""),
-    )
-    args.train.training_task = task
-    runtime = build_omni_model_runtime_args(args)
+    argv = ["omni", f"configs/seed_omni/Cosmos3/cosmos3_nano/{recipe}", "--model.model_path", str(root)]
+    if scenario in ("forward_dynamics", "inverse_dynamics"):
+        argv += ["--model.model_config.infer_type", scenario]
+    if scenario == "forward_dynamics":
+        argv += ["--model.model_config.modules.cosmos3_vae.model_config.max_frames", "61"]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
+    runtime = build_omni_model_runtime_args(args, for_inference=scenario is not None)
     assert read_hf_source(runtime.seed_omni_model_path).model_type == "cosmos3_omni"
     assert set(runtime.modules) == expected
+    if scenario is not None:
+        assert runtime.infer_type == scenario
+        assert args.data.train_path == ""
+        for module in runtime.modules.values():
+            assert module.accelerator.fsdp_config.fsdp_mode == "eager"
+            assert not module.accelerator.gradient_checkpointing.enable
+        if ACTION in expected:
+            vae = runtime.modules[VAE].model_config
+            assert vae["sample_fps"] == runtime.generation_kwargs["action_fps"] == 15
+            assert vae["max_frames"] == (61 if scenario == "forward_dynamics" else 17)
 
 
 def test_cosmos3_detection_is_registered_not_hardcoded():

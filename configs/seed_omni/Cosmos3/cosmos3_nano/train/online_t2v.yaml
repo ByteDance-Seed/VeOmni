@@ -2,15 +2,15 @@
 # Wan2.2 VAE encodes inside the step.
 #
 # Download Cosmos3-Nano first; no offline checkpoint conversion is needed.
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/online_t2v.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/train/online_t2v.yaml
 #
-# Joint training of both towers: see t2v/modules_t2v.yaml.
+# Joint training of both towers: see modules_t2v.yaml.
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/modules_t2v.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/t2v/graph_online_t2v.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/train/modules_t2v.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_t2v.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
