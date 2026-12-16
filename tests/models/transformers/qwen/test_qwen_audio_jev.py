@@ -33,6 +33,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm as HFQwen3RMSN
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding as HFQwen3RotaryEmbedding
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel as HFQwen3_5TextModel
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config
 from tests.models.tiny_configs import (
     tiny_qwen_audio_jev_audio_config as _tiny_audio_config,
@@ -50,6 +51,9 @@ from veomni.models.transformers.qwen_audio_jev.modeling_qwen_audio_jev import (
     collate_audio_jev_metadata,
     qwen_audio_jev_decision_loss,
 )
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _pin_hf_gdn(monkeypatch) -> None:
@@ -699,6 +703,69 @@ def test_collate_audio_jev_metadata_validates_and_removes_raw_fields():
             {"pixel_values": 1, "pixel_values_videos": 0},
             window_size=64,
             frames_per_token=4,
+        )
+
+
+def test_qwen_audio_jev_init_weights_initializes_qwen3_5_modules():
+    from veomni.distributed.torch_parallelize import _reset_hf_initialized_flag, to_empty_preserving_spec_info
+
+    torch.manual_seed(6)
+    config = _tiny_config(layer_types=["linear_attention", "full_attention"])
+    config._set_ops_implementation(eager_ops_config())
+    model = QwenAudioJevForAudioDecision(config)
+    language_model = model.language_model
+    gdn = language_model.layers[0].linear_attn
+    norm = language_model.layers[0].input_layernorm
+
+    with torch.no_grad():
+        gdn.dt_bias.zero_()
+        gdn.A_log.fill_(99.0)
+        norm.weight.fill_(1.0)
+    to_empty_preserving_spec_info(model, "cpu")
+    _reset_hf_initialized_flag(model)
+    model.init_weights()
+
+    assert torch.equal(gdn.dt_bias, torch.ones_like(gdn.dt_bias))
+    assert bool((gdn.A_log >= torch.log(torch.tensor(0.01))).all())
+    assert bool((gdn.A_log <= torch.log(torch.tensor(16.0))).all())
+    assert torch.equal(norm.weight, torch.zeros_like(norm.weight))
+    full_norm = language_model.layers[1].input_layernorm
+    assert torch.equal(full_norm.weight, torch.zeros_like(full_norm.weight))
+
+
+def test_qwen_audio_jev_collate_hook_rejects_candidates_beyond_head_width():
+    input_ids = torch.tensor([[1, 2, AUDIO_INPUT_INDEX, 5]])
+    common = {
+        "input_ids": input_ids,
+        "audio_features": torch.randn(4, 8),
+        "audio_feature_lengths": torch.tensor([4]),
+        "audio_spans": torch.tensor([[2, 1]]),
+        "audio_num_attachments": torch.tensor([1]),
+        "audio_sample_length": torch.tensor([4]),
+        "choice_labels": torch.tensor([IGNORE_INDEX]),
+        "choice_counts": torch.tensor([0]),
+        "score_labels": torch.tensor([IGNORE_INDEX]),
+        "score_counts": torch.tensor([0]),
+    }
+    choice_batch = dict(common, choice_labels=torch.tensor([1]), choice_counts=torch.tensor([9]))
+    with pytest.raises(ValueError, match="Choice questions need 2-8 options"):
+        collate_audio_jev_metadata(
+            choice_batch,
+            {"pixel_values": 0, "pixel_values_videos": 0},
+            window_size=64,
+            frames_per_token=4,
+            max_choice_options=8,
+            max_score_levels=4,
+        )
+    score_batch = dict(common, score_labels=torch.tensor([1.0]), score_counts=torch.tensor([5]))
+    with pytest.raises(ValueError, match="Score questions need 2-4 levels"):
+        collate_audio_jev_metadata(
+            score_batch,
+            {"pixel_values": 0, "pixel_values_videos": 0},
+            window_size=64,
+            frames_per_token=4,
+            max_choice_options=8,
+            max_score_levels=4,
         )
 
 
