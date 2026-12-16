@@ -706,6 +706,36 @@ def test_collate_audio_jev_metadata_validates_and_removes_raw_fields():
         )
 
 
+def test_qwen_audio_jev_single_request_varlen_kwargs_handle_mixed_linear_backends():
+    from types import SimpleNamespace
+
+    from veomni.models.transformers.qwen_audio_jev.modeling_qwen_audio_jev import _single_request_varlen_kwargs
+
+    def gdn(conv_impl: str, delta_impl: str):
+        return SimpleNamespace(
+            veomni_causal_conv1d=SimpleNamespace(impl=conv_impl),
+            veomni_chunk_gated_delta_rule=SimpleNamespace(impl=delta_impl),
+        )
+
+    keyword_only = _single_request_varlen_kwargs([], 12, torch.device("cpu"))
+    assert keyword_only["cu_seq_lens_q"].tolist() == [0, 12]
+    assert keyword_only["cu_seq_lens_k"].tolist() == [0, 12]
+    assert keyword_only["max_length_q"] == 12
+    assert keyword_only["max_length_k"] == 12
+    assert keyword_only["linear_attn_cu_seq_lens_q"].tolist() == [0, 12]
+
+    for conv_impl, delta_impl in (("eager", "eager"), ("eager", "fla"), ("fla", "eager")):
+        mixed = _single_request_varlen_kwargs([gdn(conv_impl, delta_impl)], 9, torch.device("cpu"))
+        assert mixed["cu_seq_lens_q"].tolist() == [0, 9]
+        assert mixed["cu_seq_lens_k"].tolist() == [0, 9]
+        assert mixed["max_length_q"] == 9
+        assert mixed["max_length_k"] == 9
+        assert mixed["linear_attn_cu_seq_lens_q"].numel() == 0
+
+    kernel_backed = _single_request_varlen_kwargs([gdn("fla", "fla")], 9, torch.device("cpu"))
+    assert kernel_backed["linear_attn_cu_seq_lens_q"].tolist() == [0, 9]
+
+
 def test_qwen_audio_jev_init_weights_initializes_qwen3_5_modules():
     from veomni.distributed.torch_parallelize import _reset_hf_initialized_flag, to_empty_preserving_spec_info
 

@@ -122,7 +122,10 @@ run the upstream inference SDK on it, copy `modeling_jev.py`, `configuration_jev
 ## Verification
 
 - `tests/models/transformers/qwen/test_qwen_audio_jev.py` covers registry/config loading, forward/loss/gradient
-  parity against a Transformers-module reference, packed micro-batch parity (including per-head loss means), padded
-  audio batch parity, the collate hook, and save/reload round-trip.
+  parity against a Transformers-module reference, packed micro-batch parity (including per-head means), padded audio
+  batch parity, head-width validation, initialization, the collate hook, and save/reload round-trip.
+- `tests/models/transformers/qwen/test_qwen_audio_jev_accelerator.py` runs the tiny model on the accelerator with
+  host-default backend ops: packed collator forward/backward, unpacked single-request fallback parity, and a mixed
+  linear-attention selection (kernel causal conv with eager delta rule).
 - `tests/data/test_qwen_audio_jev_data.py` checks the exact upstream prompt layout, Choice/Noul/Score targets,
   paired-audio spans, validation errors, and packed metadata construction.
