@@ -144,27 +144,7 @@ def _check_dispatch(rank, state, backend, memory, controller_type):
         all_tokens = torch.arange(32, dtype=torch.float32).reshape(16, 2).mul_(0.01).requires_grad_()
         all_gate = torch.arange(32, dtype=torch.float32).reshape(4, 4, 2).mul_(0.01).requires_grad_()
         all_down = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2).mul_(0.01).requires_grad_()
-        # Both senders contribute multiple chunks to the replica rank.
-        all_ids = torch.tensor(
-            [
-                [0, 1],
-                [0, 2],
-                [0, 1],
-                [0, 1],
-                [1, 0],
-                [0, 3],
-                [1, 0],
-                [0, 1],
-                [0, 1],
-                [3, 0],
-                [0, 1],
-                [1, 0],
-                [0, 1],
-                [0, 2],
-                [0, 1],
-                [0, 1],
-            ]
-        )
+        all_ids = torch.tensor([[0, 1], [0, 2], [1, 0], [0, 1]] * 4)
         all_routing = torch.linspace(0.25, 0.75, all_ids.numel()).reshape_as(all_ids).requires_grad_()
         token_slice = slice(8 * rank, 8 * (rank + 1))
         expert_slice = slice(2 * rank, 2 * (rank + 1))

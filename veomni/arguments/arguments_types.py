@@ -1201,8 +1201,12 @@ class MoEEPBalanceConfig:
                 raise ValueError("train.moe_ep_load_balance.optimize_memory requires load balancing enabled.")
             return
 
+        from torch import version
+
         from ..utils.import_utils import is_torch_mlu_available
 
+        if version.hip is not None:
+            raise ValueError("train.moe_ep_load_balance.enabled is unsupported on ROCm.")
         if is_torch_mlu_available():
             raise ValueError("train.moe_ep_load_balance.enabled is unsupported on Cambricon MLU.")
         replicas = self.max_replicas_per_rank

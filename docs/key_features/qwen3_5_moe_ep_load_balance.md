@@ -15,12 +15,12 @@ train:
 ```
 
 Use full-SFT Qwen3.5-MoE with FSDP2, EP>1, ep_outside=false and
-resolved dp_replicate_size=1. Select fused_triton on CUDA or fused_npu on
-Ascend. CPU/activation offload, LoRA and checkpoint resume are rejected.
-The GPU extra pins FLA 0.5.1. On Hopper with the locked Triton 3.6 stack, this uses
-FLA's TileLang GDN backward to avoid the known Triton gradient error
-([FLA #640](https://github.com/fla-org/flash-linear-attention/issues/640)).
-The GPU extra includes TileLang; use the locked dependencies for both OFF and ON.
+resolved dp_replicate_size=1. Select `fused_triton` on NVIDIA CUDA or
+`fused_npu` on Ascend. Enabling this feature on ROCm is unsupported.
+Ordinary MoE training with balancing disabled is unaffected.
+CPU/activation offload, LoRA and checkpoint resume are rejected.
+Use the same dependencies for OFF and ON. On Hopper, verify GDN backward
+reproducibility before comparing gradients (see [FLA #640](https://github.com/fla-org/flash-linear-attention/issues/640)).
 Use YAML booleans for `enabled` and `optimize_memory`.
 Gradient checkpointing and checkpoint saving remain allowed. Replica slots
 must not exceed the original expert rows per EP rank. See the

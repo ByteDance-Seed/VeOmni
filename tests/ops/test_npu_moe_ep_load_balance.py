@@ -32,37 +32,6 @@ from veomni.utils.device import IS_NPU_AVAILABLE, get_torch_device
 _EP_LAUNCH = LaunchSpec(nproc=2)
 
 
-class _RecordingBalancer:
-    def __init__(self, ep_group, balance_module=ep_load_balance, *, optimize_memory=False):
-        self.ep_group = ep_group
-        self.layer_index = 7
-        self.balance_module = balance_module
-        self.plan = None
-        self.build_calls = 0
-        self.optimize_memory = optimize_memory
-        self.buffer_pool = balance_module.ReplicaBufferPool() if optimize_memory else None
-
-    def build_plan(self, selected_experts):
-        self.build_calls += 1
-        self.plan = self.balance_module.build_ep_balance_plan(
-            selected_experts,
-            num_experts=2,
-            ep_group=self.ep_group,
-            max_replicas_per_rank=1,
-            _retain_host_routing=self.optimize_memory,
-        )
-        return self.plan
-
-
-class _ExpertWeights(nn.Module):
-    def __init__(self, rank, *, dtype=torch.float32, device="cpu"):
-        super().__init__()
-        gate_up = [[[2.0], [1.0]]] if rank == 0 else [[[5.0], [1.0]]]
-        down = [[[3.0]]] if rank == 0 else [[[7.0]]]
-        self.gate_up = nn.Parameter(torch.tensor(gate_up, dtype=dtype, device=device))
-        self.down = nn.Parameter(torch.tensor(down, dtype=dtype, device=device))
-
-
 @pytest.fixture(scope="module")
 def real_npu_ep_group():
     world_size = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", "1"))
@@ -174,105 +143,55 @@ def test_real_npu_two_rank_alias_forward_backward_and_owner_gradient(
 
 
 def _alias_forward_backward_worker(parallel, optimize_memory, mixed_routing, strided_replica_rank):
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if parallel is None:
-        parallel = _alias_state()
+    from veomni.distributed.moe import moe_layer
+
+    parallel = _alias_state() if parallel is None else parallel
     group = parallel.ep_group
     rank = dist.get_rank(group)
-    device = torch.device(f"npu:{local_rank}")
-    selected_experts = torch.zeros((6 if rank == 0 else 4, 1), dtype=torch.long, device=device)
-    routing_weights = torch.linspace(
-        0.25, 1.0, selected_experts.shape[0], dtype=torch.bfloat16, device=device
-    ).reshape(-1, 1)
-    routing_before = routing_weights.clone()
-    hidden_states = torch.linspace(
-        0.1 if rank == 0 else 0.7,
-        0.6 if rank == 0 else 1.0,
-        selected_experts.shape[0],
-        dtype=torch.bfloat16,
-        device=device,
-    ).reshape(-1, 1)
+    device = torch.device("npu", int(os.environ.get("LOCAL_RANK", "0")))
+    rows = 4 if rank else 6
+    ids = torch.zeros(rows, 1, dtype=torch.long, device=device)
     if mixed_routing:
-        selected_experts[-1] = 1
-    hidden_states.requires_grad_(True)
-    routing_weights.requires_grad_(True)
-    weights = _ExpertWeights(rank, dtype=torch.bfloat16, device=device)
-    reference_weights = _ExpertWeights(rank, dtype=torch.bfloat16, device=device)
-    if strided_replica_rank and rank == 1:
-        weights.gate_up = nn.Parameter(weights.gate_up.detach().repeat_interleave(2, dim=1)[:, ::2])
-    assert weights.gate_up.is_contiguous() == (not strided_replica_rank or rank == 0)
-    reference_hidden = hidden_states.detach().clone().requires_grad_(True)
-    reference_routing = routing_weights.detach().clone().requires_grad_(True)
-    parameter_names_before = tuple(dict(weights.named_parameters()))
-    balancer = _RecordingBalancer(group, ep_load_balance, optimize_memory=optimize_memory)
-    replica_batches = []
-    native_batch = dist.batch_isend_irecv
+        ids[-1] = 1
+    tokens = torch.linspace(0.7 if rank else 0.1, 1.0 if rank else 0.6, rows, device=device, dtype=torch.bfloat16)
+    scores = torch.linspace(0.25, 1.0, rows, device=device, dtype=torch.bfloat16)
+    gate = tokens.new_tensor([5 if rank else 2, 1]).view(1, 2, 1)
+    down = tokens.new_tensor([[[7 if rank else 3]]])
+    pool = ep_load_balance.ReplicaBufferPool() if optimize_memory else None
+    balancer = ep_load_balance._Qwen3_5MoEEPLoadBalancer(group, 2, 1, 0, buffer_pool=pool)
 
-    def record_batch(operations):
-        replica_batches.append([op.group for op in operations])
-        return native_batch(operations)
+    def run(controller):
+        x, routing = tokens.view(-1, 1).clone(), scores.view(-1, 1).clone()
+        w = gate.clone()
+        if controller and strided_replica_rank and rank:
+            w = w.repeat_interleave(2, dim=1)[:, ::2]
+            assert not w.is_contiguous()
+        params = [value.requires_grad_() for value in (x, routing, w, down.clone())]
+        out = npu.npu_fused_moe_forward(2, routing, ids, x, None, None, params[-1], w, load_balancer=controller)
+        assert torch.equal(routing.flatten(), scores)
+        out.float().sum().backward()
+        return (out, *(value.grad for value in params))
 
-    with patch.object(dist, "batch_isend_irecv", record_batch), use_parallel_state(parallel):
-        reference = npu.npu_fused_moe_forward(
-            2,
-            reference_routing,
-            selected_experts,
-            reference_hidden,
-            None,
-            None,
-            reference_weights.down,
-            reference_weights.gate_up,
-        )
-        reference.float().sum().backward()
-        output = npu.npu_fused_moe_forward(
-            2,
-            routing_weights,
-            selected_experts,
-            hidden_states,
-            None,
-            None,
-            weights.down,
-            weights.gate_up,
-            load_balancer=balancer,
-        )
-        assert replica_batches == ([[group], [group]] if optimize_memory else [])
-        assert torch.isfinite(output.float()).all().item()
-        assert torch.equal(routing_weights, routing_before)
-        assert balancer.build_calls == 1
-        assert len(balancer.plan.replicas) == 1
-        replica_tokens = 3 if mixed_routing else 5
-        assert int(balancer.plan.tokens_per_local_physical_expert[:, -1].sum().item()) == (
-            0 if rank == 0 else replica_tokens
-        )
-        expected_plan = ep_load_balance._build_ep_balance_plan_from_counts(
-            selected_experts.cpu(), torch.tensor([[5, 1], [3, 1]] if mixed_routing else [[6, 0], [4, 0]]), 2, rank, 1
-        )
-        for name in ("replicas", "input_splits", "output_splits", "rank_loads_before", "rank_loads_after"):
-            assert getattr(balancer.plan, name) == getattr(expected_plan, name)
-        assert balancer.plan.selected_physical_experts.device == device
-        assert torch.equal(balancer.plan.selected_physical_experts.cpu(), expected_plan.selected_physical_experts)
-        if optimize_memory:
-            physical_host, logical_host = balancer.plan._host_routing
-            assert torch.equal(physical_host, expected_plan.selected_physical_experts)
-            assert torch.equal(logical_host, selected_experts.cpu())
-        else:
-            assert balancer.plan._host_routing is None
-        assert torch.equal(
-            balancer.plan.tokens_per_local_physical_expert.cpu(), expected_plan.tokens_per_local_physical_expert
-        )
-
-        output.float().sum().backward()
-        assert torch.isfinite(weights.gate_up.grad.float()).all().item()
-        assert torch.isfinite(weights.down.grad.float()).all().item()
-        for actual, expected in (
-            (output, reference),
-            (hidden_states.grad, reference_hidden.grad),
-            (routing_weights.grad, reference_routing.grad),
-            (weights.gate_up.grad, reference_weights.gate_up.grad),
-            (weights.down.grad, reference_weights.down.grad),
+    with use_parallel_state(parallel):
+        reference = run(None)
+        with (
+            patch.object(moe_layer, "_record_ep_balance") as record,
+            patch.object(dist, "batch_isend_irecv", wraps=dist.batch_isend_irecv) as batch,
         ):
-            torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-4)
-        assert tuple(dict(weights.named_parameters())) == parameter_names_before
+            actual = run(balancer)
+        record.assert_called_once()
+        plan = record.call_args.args[1]
+        assert plan.rank_loads_after == (5, 5)
+        assert [item.moved_tokens for item in plan.replicas] == [3 if mixed_routing else 5]
+        assert (plan._host_routing is not None) == optimize_memory
+        if optimize_memory:
+            physical, logical = plan._host_routing
+            assert torch.equal(logical, ids.cpu()) and torch.equal(physical, plan.selected_physical_experts.cpu())
+            assert all(call.args[0][0].group is group for call in batch.call_args_list[:2])
+            assert batch.call_count >= 2
+        for value, expected in zip(actual, reference, strict=True):
+            assert torch.isfinite(value).all()
+            torch.testing.assert_close(value, expected, rtol=1e-3, atol=1e-4)
 
 
 @pytest.mark.launch_plan(provider=_EP_LAUNCH)

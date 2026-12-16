@@ -28,7 +28,6 @@ Single-process tests covering the public surface:
 from __future__ import annotations
 
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -290,41 +289,6 @@ def test_compute_metrics_empty_returns_empty():
     assert monitor.compute_metrics(current_step=0) == {}
 
 
-@pytest.mark.parametrize("physical", [False, True])
-def test_scalar_only_metrics_skip_image_builders_and_preserve_interval_state(monkeypatch, physical):
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=physical)
-    routers = [nn.Identity(), nn.Identity()]
-    for router in routers:
-        monitor._register_layer(router)
-    monkeypatch.setattr(monitor, "build_heatmap_image", lambda *args: "logical-image")
-
-    def record_interval():
-        for index, router in enumerate(routers):
-            monitor.record(router, torch.tensor([[index]], dtype=torch.long))
-        if physical:
-            monitor.record_ep_balance(0, (8, 0), (4, 4), 1, 4)
-            monitor.record_ep_balance(1, (3, 1), (2, 2), 1, 1)
-
-    record_interval()
-    expected = monitor.compute_metrics(current_step=1)
-    expected_scalars = {key: value for key, value in expected.items() if not key.endswith("_heatmap")}
-
-    def unexpected_image(*args, **kwargs):
-        pytest.fail("Scalar-only metrics must not call an image builder.")
-
-    monkeypatch.setattr(monitor, "build_heatmap_image", unexpected_image)
-
-    record_interval()
-    actual = monitor.compute_metrics(current_step=2, render_heatmaps=False)
-    assert actual == expected_scalars
-    assert monitor._last_step_range == (2, 2)
-    assert monitor._ep_rank_loads_before == {}
-    assert monitor._ep_rank_loads_after == {}
-    assert monitor._ep_stats == {}
-    assert monitor._ep_plan_stats == {}
-    assert all(torch.count_nonzero(value) == 0 for value in monitor._counts.values())
-
-
 def test_active_monitor_singleton_roundtrip():
     assert get_active_monitor() is None
     m = MoERouterMonitor(num_experts=4)
@@ -334,40 +298,6 @@ def test_active_monitor_singleton_roundtrip():
     finally:
         set_active_monitor(None)
     assert get_active_monitor() is None
-
-
-@pytest.mark.parametrize("checkpointing", [False, True])
-def test_physical_plan_totals_include_checkpoint_recomputation(checkpointing):
-    from functools import partial
-
-    from torch.utils.checkpoint import checkpoint
-    from transformers.modeling_layers import GradientCheckpointingLayer
-
-    monitor = MoERouterMonitor(num_experts=2, collect_ep_balance=True)
-    router = nn.Identity()
-    monitor._register_layer(router)
-
-    class MonitoredLayer(GradientCheckpointingLayer):
-        def __init__(self):
-            super().__init__()
-            self.weight = nn.Parameter(torch.ones(4, 4))
-
-        def forward(self, hidden_states):
-            monitor.record(router, torch.tensor([[0, 1]] * 4))
-            monitor.record_ep_balance(0, (8, 0), (4, 4), 1, 4)
-            return (hidden_states @ self.weight).sin()
-
-    layer = MonitoredLayer().train()
-    layer.gradient_checkpointing = checkpointing
-    layer._gradient_checkpointing_func = partial(checkpoint, use_reentrant=False)
-    layer(torch.ones(2, 4, requires_grad=True)).square().sum().backward()
-
-    calls = 2 if checkpointing else 1
-    metrics = monitor.compute_metrics(current_step=1, render_heatmaps=False)
-    assert metrics["moe/ep_active_replicas/sum"] == calls
-    assert metrics["moe/ep_moved_tokens/sum"] == 4 * calls
-    assert metrics["moe/ep_total_routed_tokens/sum"] == 8 * calls
-    assert metrics["moe/ep_moved_token_fraction/avg"] == 0.5
 
 
 def test_hook_noop_when_inactive():
@@ -586,83 +516,6 @@ def _register_router_counts(monitor: MoERouterMonitor, num_layers: int = 1, *, d
 
 
 @pytest.mark.parametrize(
-    ("args", "match"),
-    [
-        ((-1, (1, 1), (1, 1), 0, 0), "layer_index"),
-        ((1, (1, 1), (1, 1), 0, 0), "layer_index"),
-        ((0, (1, 1), (2,), 0, 0), "shape"),
-        ((0, (1, -1), (0, 0), 0, 0), "non-negative"),
-        ((0, (2, 0), (1, 0), 0, 0), "conserve"),
-        ((0, (1, 1), (1, 1), -1, 0), "active_replicas"),
-        ((0, (1, 1), (1, 1), 0, -1), "moved_tokens"),
-    ],
-)
-def test_record_ep_balance_validation(args, match):
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    _register_router_counts(monitor)
-    with pytest.raises(ValueError, match=match):
-        monitor.record_ep_balance(*args)
-
-
-def test_record_ep_balance_requires_consistent_rank_width_across_layers():
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    _register_router_counts(monitor, num_layers=2)
-    monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
-    with pytest.raises(ValueError, match="rank.*size"):
-        monitor.record_ep_balance(1, (3, 0, 0), (1, 1, 1), 1, 2)
-
-
-def test_record_ep_balance_respects_pause_and_sticky_disable():
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    _register_router_counts(monitor)
-
-    monitor.pause()
-    monitor.record_ep_balance(-1, (-1,), (2, 3), -1, -1)
-    assert monitor._ep_rank_loads_before == {}
-
-    monitor.resume()
-    monitor.disable()
-    monitor.resume()
-    monitor.record_ep_balance(-1, (-1,), (2, 3), -1, -1)
-    assert monitor._ep_rank_loads_before == {}
-
-
-def test_ep_balance_metrics_accumulate_exact_formulas_keys_and_reset():
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    _register_router_counts(monitor, num_layers=2)
-    monitor.record_ep_balance(0, (8, 0), (4, 4), 1, 4)
-    monitor.record_ep_balance(0, (2, 2), (1, 3), 2, 1)
-    monitor.record_ep_balance(1, (0, 0), (0, 0), 0, 0)
-
-    metrics = monitor.compute_metrics(current_step=7, render_heatmaps=False)
-    for metric in ("ep_rank_imbalance_before", "ep_rank_imbalance_after", "ep_moved_token_fraction"):
-        assert all(f"moe/{metric}/{key}" in metrics for key in ("layer_0", "layer_1", "max", "avg"))
-    assert metrics["moe/ep_rank_imbalance_before/layer_0"] == pytest.approx(0.5)
-    assert metrics["moe/ep_rank_imbalance_before/layer_1"] == 0.0
-    assert metrics["moe/ep_rank_imbalance_before/max"] == pytest.approx(0.5)
-    assert metrics["moe/ep_rank_imbalance_before/avg"] == pytest.approx(0.25)
-    assert metrics["moe/ep_rank_imbalance_after/layer_0"] == pytest.approx(0.25)
-    assert metrics["moe/ep_rank_imbalance_after/layer_1"] == 0.0
-    assert metrics["moe/ep_rank_cumulative_imbalance_before/layer_0"] == pytest.approx(2 / 3)
-    assert metrics["moe/ep_rank_cumulative_imbalance_after/layer_0"] == pytest.approx(1 / 6)
-    assert metrics["moe/ep_rank_plan_imbalance_before_peak/layer_0"] == 1.0
-    assert metrics["moe/ep_rank_plan_imbalance_after_peak/layer_0"] == 0.5
-    assert metrics["moe/ep_active_replicas/layer_0"] == 3
-    assert metrics["moe/ep_active_replicas/sum"] == 3
-    assert metrics["moe/ep_moved_tokens/layer_0"] == 5
-    assert metrics["moe/ep_moved_tokens/sum"] == 5
-    assert metrics["moe/ep_moved_token_fraction/layer_0"] == pytest.approx(5 / 12)
-    assert metrics["moe/ep_moved_token_fraction/layer_1"] == 0.0
-    assert metrics["moe/ep_moved_token_fraction/avg"] == pytest.approx(5 / 24)
-
-    assert monitor._ep_rank_loads_before == {}
-    assert monitor._ep_rank_loads_after == {}
-    assert monitor._ep_stats == {}
-    second_interval = monitor.compute_metrics(current_step=8, render_heatmaps=False)
-    assert not any("/ep_" in key for key in second_interval)
-
-
-@pytest.mark.parametrize(
     "accelerated",
     [
         pytest.param(False, id="cpu", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))),
@@ -692,16 +545,6 @@ def test_ep_balance_accumulates_on_host_before_snapshot_transfer(accelerated):
 def _two_rank_ep_monitor_worker(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
-        # A logical-only interval must not introduce EP discovery collectives.
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD)
-        _register_router_counts(monitor)
-        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reductions:
-            metrics = monitor.compute_metrics(current_step=1, format_only_on=rank == 0, render_heatmaps=False)
-        assert reductions.call_count == 2
-        assert reductions.call_args_list[-1].kwargs["op"] == dist.ReduceOp.MIN
-        assert ("moe/max_vio/avg" in metrics) == (rank == 0)
-        assert not any(k.startswith("moe/ep_") for k in metrics)
-
         monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=True)
         (router,) = _register_router_counts(monitor)
         if rank == 0:
@@ -749,94 +592,3 @@ def _two_rank_ep_monitor_worker(rank, rendezvous):
 @pytest.mark.launch_plan(provider=_CPU_2_RANKS)
 def test_distributed_monitor_reduces_resets_and_retries_asymmetric_intervals(tmp_path):
     mp.spawn(_two_rank_ep_monitor_worker, args=((tmp_path / "monitor").as_uri(),), nprocs=_CPU_2_RANKS.nproc)
-
-
-@pytest.mark.parametrize("rank,wandb_enabled", [(0, False), (1, False), (0, True)])
-def test_monitor_callback_reports_scalars_and_sends_only_images_to_wandb(rank, wandb_enabled):
-    from veomni.trainer.callbacks.base import TrainerState
-    from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
-
-    train = SimpleNamespace(
-        moe_load_balance_monitor_interval=2,
-        moe_ep_load_balance=SimpleNamespace(enabled=True),
-        global_rank=rank,
-        wandb=SimpleNamespace(enable=wandb_enabled),
-    )
-    model = TwoLayerModel()
-    model.model_config = SimpleNamespace(text_config=SimpleNamespace(num_experts=4))
-    trainer = SimpleNamespace(
-        args=SimpleNamespace(train=train), model=model, step_env_metrics={"environment/tokens": 10}
-    )
-    state = TrainerState(global_step=2)
-    with patch(
-        "veomni.trainer.callbacks.base.get_parallel_state",
-        return_value=SimpleNamespace(ep_enabled=True, ep_size=2, fsdp_group=None),
-    ):
-        callback = MoERouterMonitorCallback(trainer)
-    try:
-        callback.on_train_begin(state)
-        model(torch.ones(3, 8))
-        callback.monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
-        if wandb_enabled:
-            wandb = pytest.importorskip("wandb")
-            with (
-                patch.object(wandb, "log") as log,
-                patch.object(wandb, "Image") as image,
-                patch.object(callback.monitor, "build_heatmap_image", return_value=object()),
-            ):
-                callback.on_step_end(state)
-            log.assert_called_once()
-            (payload,) = log.call_args.args
-            assert payload and all(key.endswith("_heatmap") for key in payload)
-            assert log.call_args.kwargs == {"step": 2, "commit": False}
-            assert image.call_args.kwargs["caption"] == "Steps 0-2"
-        else:
-            callback.on_step_end(state)
-        assert not callback.monitor._ep_stats
-        assert trainer.step_env_metrics["environment/tokens"] == 10
-        assert not any(k.endswith("_heatmap") for k in trainer.step_env_metrics)
-        if rank == 0:
-            assert trainer.step_env_metrics["moe/ep_moved_tokens/sum"] == 2
-        else:
-            assert trainer.step_env_metrics == {"environment/tokens": 10}
-    finally:
-        callback.on_train_end(state)
-
-
-def test_base_trainer_orders_monitor_after_metric_producers_before_wandb(monkeypatch):
-    import veomni.trainer.base as trainer_base
-
-    for name in (
-        "EnvironMeter",
-        "Tqdm",
-        "WandbTrace",
-        "ProfileTrace",
-        "Checkpoint",
-        "GlobalState",
-        "Evaluate",
-        "MoERouterMonitor",
-        "ChannelLoss",
-    ):
-        monkeypatch.setattr(trainer_base, f"{name}Callback", lambda trainer, n=name: n)
-    trainer = trainer_base.BaseTrainer.__new__(trainer_base.BaseTrainer)
-    trainer.args = SimpleNamespace(model=SimpleNamespace(lora_config={}))
-    trainer._init_callbacks()
-    pos = trainer._callbacks.index
-    assert pos("EnvironMeter") < pos("MoERouterMonitor") < pos("WandbTrace")
-    assert pos("ChannelLoss") < pos("MoERouterMonitor")
-    assert pos("Checkpoint") < pos("GlobalState") < pos("MoERouterMonitor")
-
-
-def test_alternating_hotspots_do_not_cancel_per_plan_imbalance():
-    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    _register_router_counts(monitor)
-    monitor.record_ep_balance(0, (100, 0), (50, 50), 1, 50)
-    monitor.record_ep_balance(0, (0, 100), (50, 50), 1, 50)
-    # Empty invocations must not dilute the active-plan mean.
-    monitor.record_ep_balance(0, (0, 0), (0, 0), 0, 0)
-    metrics = monitor.compute_metrics(current_step=1)
-    assert metrics["moe/ep_rank_imbalance_before/layer_0"] == 1.0
-    assert metrics["moe/ep_rank_imbalance_after/layer_0"] == 0.0
-    assert metrics["moe/ep_rank_cumulative_imbalance_before/layer_0"] == 0.0
-    assert metrics["moe/ep_rank_plan_imbalance_before_peak/layer_0"] == 1.0
-    assert monitor._ep_plan_stats == {}

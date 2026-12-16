@@ -664,6 +664,8 @@ def group_gemm_fused_moe_forward(
         )
     routing_weights = routing_weights.to(dtype=hidden_states.dtype)
     if load_balancer is not None:
+        if torch.version.hip is not None:
+            raise ValueError("EP load balancing with fused_triton requires NVIDIA CUDA.")
         if swiglu_alpha is not None:
             raise ValueError("Qwen3.5 EP load balancing requires standard SwiGLU.")
         from .....distributed.moe.moe_layer import dispatch_to_ep_with_replicas

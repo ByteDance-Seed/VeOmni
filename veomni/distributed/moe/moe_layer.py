@@ -251,8 +251,9 @@ def dispatch_to_ep_with_replicas(
     gate_transfer = down_transfer = None
     if plan.replicas:
         pool = load_balancer.buffer_pool if memory else None
-        gate_transfer = ExpertReplicaTransfer.start(gate, plan, group, pool=pool)
-        down_transfer = ExpertReplicaTransfer.start(down, plan, group, pool=pool)
+        rank = dist.get_rank(group)
+        gate_transfer = ExpertReplicaTransfer._start_validated(gate, plan, group, rank, pool)
+        down_transfer = ExpertReplicaTransfer._start_validated(down, plan, group, rank, pool)
 
     physical_ids = plan.selected_physical_experts
     counts = plan.tokens_per_local_physical_expert

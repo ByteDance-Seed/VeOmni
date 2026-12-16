@@ -56,7 +56,6 @@ def _validate_ep_balance_dispatch(
 ) -> EPBalancePlan:
     """Validate shared balanced-EP metadata before any replica transfer."""
     runtime_balancer = isinstance(load_balancer, _Qwen3_5MoEEPLoadBalancer)
-    planner_owned_routes = type(load_balancer) is _Qwen3_5MoEEPLoadBalancer
     input_error = None
     try:
         _validate_merged_expert_weights(gate_up_proj, down_proj)
@@ -73,13 +72,23 @@ def _validate_ep_balance_dispatch(
         raise ValueError("load_balancer.ep_group must be the active expert-parallel process group.")
 
     if runtime_balancer:
-        if input_error is None:
-            expected_rows = load_balancer.num_experts // ep_group.size()
-            if gate_up_proj.shape[0] != expected_rows:
-                input_error = ValueError(f"EP load balancing requires {expected_rows} EP-local expert rows.")
+        if input_error is None and num_experts != load_balancer.num_experts:
+            input_error = ValueError("The load balancer and layer must have the same logical expert count.")
+        if input_error is None and gate_up_proj.shape[0] != num_experts // ep_group.size():
+            input_error = ValueError(
+                f"EP load balancing requires {num_experts // ep_group.size()} EP-local expert rows."
+            )
         plan = load_balancer.build_plan(selected_experts, _input_error=input_error)
+        if input_error is not None:
+            raise input_error
+        # The built-in planner already checked the histogram, splits and alias
+        # allocation on the host. Subclasses can replace the resulting routes.
+        if type(load_balancer) is _Qwen3_5MoEEPLoadBalancer:
+            return plan
     else:
         plan = load_balancer.build_plan(selected_experts)
+
+    # Validate externally supplied plans against their actual routes before P2P.
     if not isinstance(plan, EPBalancePlan):
         raise TypeError("load_balancer.build_plan must return an EPBalancePlan.")
     if plan.ep_size <= 1 or num_experts <= 0 or num_experts % plan.ep_size != 0:
@@ -97,13 +106,7 @@ def _validate_ep_balance_dispatch(
 
     physical_slots_per_rank = plan.num_local_experts + (plan.max_replicas_per_rank if plan.replicas else 0)
     physical_num_experts = plan.ep_size * physical_slots_per_rank if plan.replicas else num_experts
-    physical_ids = plan.selected_physical_experts.reshape(-1)
-    npu_memory = physical_ids.device.type == "npu" and getattr(load_balancer, "optimize_memory", False)
-    if planner_owned_routes and plan._host_routing is not None:
-        physical_ids = plan._host_routing[0].reshape(-1)
-    elif physical_ids.is_cuda or npu_memory:
-        # Validate the same routing metadata on the host after a single transfer.
-        physical_ids = physical_ids.cpu()
+    physical_ids = plan.selected_physical_experts.reshape(-1).cpu()
     if physical_ids.numel() and (
         int(physical_ids.min().item()) < 0 or int(physical_ids.max().item()) >= physical_num_experts
     ):
@@ -149,20 +152,15 @@ def _validate_ep_balance_dispatch(
     if len(plan.rank_loads_before) != plan.ep_size or len(plan.rank_loads_after) != plan.ep_size:
         raise ValueError("The balance plan rank-load telemetry must contain one entry per EP rank.")
 
-    # Validate both local weights before starting either P2P stream. In
-    # particular, a malformed down projection must not be discovered after a
-    # gate/up send has already been issued.
+    # The merged weight check established identical expert-row counts and layout.
     _validate_executor_plan(gate_up_proj, plan, ep_group)
-    _validate_executor_plan(down_proj, plan, ep_group)
     if plan._host_routing is not None:
-        if not planner_owned_routes and plan.selected_physical_experts.device.type == "npu":
-            # Refresh custom metadata from actual routes while preserving NPU alias batching.
-            return replace(
-                plan,
-                _host_routing=(physical_ids.reshape_as(selected_experts).cpu(), selected_experts.cpu()),
-            )
-        if plan.selected_physical_experts.is_cuda or not planner_owned_routes:
-            return replace(plan, _host_routing=None)
+        routes = (
+            (physical_ids.view_as(selected_experts), selected_experts.cpu())
+            if selected_experts.device.type == "npu"
+            else None
+        )
+        return replace(plan, _host_routing=routes)
     return plan
 
 

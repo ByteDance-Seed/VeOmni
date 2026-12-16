@@ -60,3 +60,18 @@ def test_cuda_seeded_weight_gradient_preserves_original_order_and_masks_tails(m,
     group_gemm_weight_grad(a[:tile], b[:tile], c, torch.tensor([tile], device=device), count, False)
     group_gemm_weight_grad(a[tile:], b[tile:], c, torch.tensor([suffix], device=device), count, True)
     torch.testing.assert_close(c[0], expected, rtol=0, atol=0)
+
+
+def test_seeded_tiles_extend_the_fp32_prefix_in_order():
+    from veomni.ops.kernels.moe_experts.shared.group_gemm import group_gemm_weight_grad, weight_grad_tile_size
+
+    tile = weight_grad_tile_size()
+    a = torch.zeros(3 * tile, 1, dtype=torch.bfloat16, device=get_device_type())
+    a[0], a[tile], a[2 * tile] = float(2**60), -float(2**60), 1.0
+    b = torch.ones_like(a)
+    c = torch.empty(1, 1, 1, dtype=torch.float32, device=a.device)
+    for start, end in ((0, tile), (tile, 3 * tile)):
+        counts = torch.tensor([end - start], device=a.device)
+        group_gemm_weight_grad(a[start:end], b[start:end], c, counts, len(a), accumulate=start > 0)
+    # Summing the suffix before adding the prefix would round away the unit.
+    assert c.item() == 1.0

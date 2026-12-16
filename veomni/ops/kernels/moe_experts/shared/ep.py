@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 
+from .....utils.device import is_nvidia_cuda_device
 from ....activation import apply_activation
 from . import swiglu
 from .activation import activation_backward, is_silu
@@ -451,8 +452,8 @@ class BalancedEPMergedFc1GroupGemm(torch.autograd.Function):
         ctx.replica_transfers = transfers
         ctx.max_tokens_per_expert = int(plan.tokens_per_local_physical_expert.sum(dim=0).max())
         try:
-            _validate_replica_weight(gate, replica_gate, plan, group)
-            _validate_replica_weight(down, replica_down, plan, group)
+            _validate_replica_weight(gate, replica_gate, plan)
+            _validate_replica_weight(down, replica_down, plan)
             if transfers is None:
                 return EPMergedFc1GroupGemm.forward(
                     ctx,
@@ -487,7 +488,7 @@ class BalancedEPMergedFc1GroupGemm(torch.autograd.Function):
 
         plan, group = ctx.replica_plan, ctx.replica_group
         need_weights = ctx.needs_input_grad[2:4]
-        ordered = grad_output.is_cuda
+        ordered = is_nvidia_cuda_device(grad_output.device)
         weight_grad = None
         if ordered and any(need_weights):
             from .group_gemm import group_gemm_weight_grad

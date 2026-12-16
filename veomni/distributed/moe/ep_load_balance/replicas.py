@@ -54,7 +54,7 @@ class EPBalancePlan:
     replicas: tuple[ExpertReplica, ...]
     rank_loads_before: tuple[int, ...]
     rank_loads_after: tuple[int, ...]
-    # CPU routes for dispatch validation and the NPU Memory alias path.
+    # CPU routes for the NPU Memory alias path.
     _host_routing: tuple[torch.Tensor, torch.Tensor] | None = field(default=None, repr=False, compare=False)
 
 
@@ -136,6 +136,11 @@ class ExpertReplicaTransfer:
     ) -> "ExpertReplicaTransfer":
         """Launch all plan-required weight sends and receives without waiting."""
         ep_rank = _validate_executor_plan(local_weight, plan, ep_group)
+        return cls._start_validated(local_weight, plan, ep_group, ep_rank, pool)
+
+    @classmethod
+    def _start_validated(cls, local_weight, plan, ep_group, ep_rank, pool):
+        """Transfer one projection after the caller has validated weights and plan."""
         shape = (plan.max_replicas_per_rank, *local_weight.shape[1:])
         lease = pool.acquire(local_weight, shape) if pool is not None else None
         replica_weight = lease.tensor if lease is not None else local_weight.new_zeros(shape)
@@ -195,9 +200,7 @@ def _validate_replica_weight(
     local_weight: torch.Tensor,
     replica_weight: torch.Tensor,
     plan: EPBalancePlan,
-    ep_group: dist.ProcessGroup,
 ) -> None:
-    _validate_executor_plan(local_weight, plan, ep_group)
     if not isinstance(replica_weight, torch.Tensor):
         raise TypeError("replica_weight must be a torch.Tensor.")
     if isinstance(replica_weight, nn.Parameter):
@@ -280,7 +283,8 @@ def cat_local_and_replica_weights(
     ep_group: dist.ProcessGroup,
 ) -> torch.Tensor:
     """Expose original expert rows followed by fixed temporary replica slots."""
-    _validate_replica_weight(local_weight, replica_weight, plan, ep_group)
+    _validate_executor_plan(local_weight, plan, ep_group)
+    _validate_replica_weight(local_weight, replica_weight, plan)
     if not plan.replicas:
         return local_weight
     return _CatLocalAndReplicaWeights.apply(local_weight, replica_weight, plan, ep_group)
@@ -797,8 +801,7 @@ def build_ep_balance_plan(
         physical = plan.selected_physical_experts
         host_routing = (
             (physical, planning_selected)
-            if _retain_host_routing
-            and (selected_experts.is_cuda or (selected_experts.device.type == "npu" and plan.replicas))
+            if _retain_host_routing and selected_experts.device.type == "npu" and plan.replicas
             else None
         )
         plan = replace(
@@ -826,8 +829,7 @@ class _Qwen3_5MoEEPLoadBalancer:
             ep_group=self.ep_group,
             max_replicas_per_rank=self.max_replicas_per_rank,
             _input_error=_input_error,
-            _retain_host_routing=self.optimize_memory
-            or (isinstance(selected_experts, torch.Tensor) and selected_experts.is_cuda),
+            _retain_host_routing=self.optimize_memory,
         )
 
 
