@@ -215,8 +215,7 @@ class TextTrainer:
                     use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
                 )
 
-                for step in range(self.base.start_step, args.train_steps):
-                    self.base.state.curr_step = step
+                for _ in range(self.base.start_step, args.train_steps):
                     try:
                         self.train_step(self.base.data_iterator)
                     except StopIteration:

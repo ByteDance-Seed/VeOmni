@@ -485,6 +485,10 @@ class OmniModelRuntime:
         runtimes the norm is 0.0. Also records :attr:`last_grad_clipped` and
         :attr:`last_module_grad_norms` with zero extra device syncs.
         """
+        if not self.module_runtimes:
+            self.last_module_grad_norms = {}
+            self.last_grad_clipped = False
+            return 0.0
         optimizer = self.omni_model_runtime_args.optimizer
         scope = getattr(optimizer, "grad_clip_scope", None) or "per_module"
         total, self.last_module_grad_norms, self.last_grad_clipped = _omni_model_clip_grad_norm_with_details(

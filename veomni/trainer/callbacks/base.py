@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 class TrainerState:
     global_step: int = 0
     epoch: int = 0
-    curr_step: int = 0
     step_timing: Dict[str, float] = field(default_factory=dict)
     phase: str = "init"
 

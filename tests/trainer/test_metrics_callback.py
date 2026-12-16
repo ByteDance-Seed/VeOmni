@@ -261,7 +261,6 @@ def test_metrics_log_callback_end_to_end_lifecycle(tmp_path, monkeypatch):
         trainer.state = TrainerState(
             global_step=step,
             epoch=0,
-            curr_step=step - 1,
             step_timing={
                 "data_wait_s": 0.02,
                 "fwd_bwd_s": st_s - 0.07,
@@ -398,7 +397,7 @@ def test_write_crash_snapshot_zero_collectives_and_reraises(tmp_path, monkeypatc
     trainer.args.train.global_rank = 2
     trainer.args.train.local_rank = 2
     trainer.args.train.world_size = 8
-    trainer.state = TrainerState(global_step=17, epoch=1, curr_step=5, phase="fwd_bwd")
+    trainer.state = TrainerState(global_step=17, epoch=1, phase="fwd_bwd")
     trainer._active_micro_batch = {
         "input_ids": torch.zeros((1, 512), dtype=torch.long),
         "labels": torch.zeros((1, 512), dtype=torch.long),

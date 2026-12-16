@@ -749,8 +749,7 @@ class OmniTrainer:
                 step_fn = (
                     self.offline_cache_step if args.train.training_task == "offline_embedding" else self.train_step
                 )
-                for step in range(self.start_step, args.train_steps):
-                    self.state.curr_step = step
+                for _ in range(self.start_step, args.train_steps):
                     try:
                         step_fn(self.data_iterator)
                     except StopIteration:
