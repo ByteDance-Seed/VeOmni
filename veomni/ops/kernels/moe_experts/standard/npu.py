@@ -271,6 +271,7 @@ def npu_ep_fused_moe_forward(
             load_balancer,
             swiglu_limit,
             "silu",
+            token_permute_impl="torch_npu",
         )
     fc1_weight = _fc1_weight(fc1_1_weight, fc1_2_weight, fc1_1_2_weight).transpose(1, 2)
     return dispatch_to_ep_class(

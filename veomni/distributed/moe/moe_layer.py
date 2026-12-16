@@ -273,8 +273,12 @@ def dispatch_to_ep_with_replicas(
     load_balancer: Any,
     swiglu_limit: float | None,
     activation: str,
+    *,
+    token_permute_impl: str | None = None,
 ) -> torch.Tensor:
     """Run a physical alias plan with a backend-owned expert computation."""
+    from ...ops import VeomniOp
+
     plan = _validate_ep_balance_dispatch(num_experts, selected_experts, gate, down, load_balancer)
     _record_ep_balance(load_balancer, plan)
     group = load_balancer.ep_group
@@ -290,7 +294,13 @@ def dispatch_to_ep_with_replicas(
     counts = plan.tokens_per_local_physical_expert
     tokens = hidden_states.reshape(-1, hidden_states.shape[-1])
     output_shape = tokens.shape
-    if plan.replicas:
+    if token_permute_impl is not None:
+        # Use the same reduction order as ordinary EP. Only the destination
+        # expert changes, so the mapping still addresses the original top-k slots.
+        tokens, mapping, routing_map = VeomniOp("moe_token_permute", "standard", token_permute_impl)(
+            tokens, physical_ids, num_experts=counts.numel()
+        )
+    elif plan.replicas:
         routing = plan._host_routing if memory and plan._host_routing is not None else (physical_ids, selected_experts)
         tokens, mapping = alias_permute(tokens, *routing)
     else:
@@ -315,9 +325,16 @@ def dispatch_to_ep_with_replicas(
     else:
         expert_output = chunk.apply(expert_output, inverse=True)
     returned = all_to_all(group, expert_output, plan.input_splits, plan.output_splits)
+    if token_permute_impl is not None:
+        return VeomniOp("moe_token_unpermute", "standard", token_permute_impl)(
+            returned,
+            mapping,
+            routing_weights,
+            selected_experts=physical_ids,
+            routing_map=routing_map,
+            num_experts=counts.numel(),
+        )
     if plan.replicas:
-        from ...ops import VeomniOp
-
         return VeomniOp("moe_unpermute", "alias")(returned, routing_weights, *mapping)
     return compact_unpermute(returned, routing_weights, output_shape, mapping)
 
