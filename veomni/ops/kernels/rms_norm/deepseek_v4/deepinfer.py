@@ -72,6 +72,7 @@ def wrapper(
         and x.dtype == torch.bfloat16
         and d % 128 == 0
         and d <= 8192
+        and torch.version.hip is None
         and get_gpu_compute_capability(x.device) >= 89
     ):
         x_in = x if can_strided_row else x.contiguous()

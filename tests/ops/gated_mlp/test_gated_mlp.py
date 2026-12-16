@@ -1585,30 +1585,9 @@ def test_gated_mlp_deepinfer_and_non_deepinfer_fail_fast_contracts():
 
 
 @_cpu
-def test_gated_mlp_deepinfer_inference_mode_does_not_poison_paired_cache(monkeypatch):
-    """``get_cat_weight_and_scale`` + ``get_sm100_packed_sfb`` stay version-tracked under ``inference_mode``."""
-    import contextlib
-    import sys
-    from types import SimpleNamespace
-
-    from torch import nn
-
+def test_gated_mlp_deepinfer_inference_mode_does_not_poison_paired_cache():
+    """``get_cat_weight_and_scale`` stays version-tracked under ``inference_mode``."""
     from veomni.ops.kernels.linear.shared import deepinfer as linear_deepinfer
-
-    transform_calls = 0
-
-    def _fake_transform_sf(sf, *, mn, k, recipe, is_sfa):
-        nonlocal transform_calls
-        transform_calls += 1
-        return sf.contiguous()
-
-    fake_deep_gemm = SimpleNamespace(transform_sf_into_required_layout=_fake_transform_sf)
-    monkeypatch.setitem(sys.modules, "deep_gemm", fake_deep_gemm)
-    monkeypatch.setattr(
-        linear_deepinfer,
-        "get_torch_device",
-        lambda: SimpleNamespace(device=lambda _dev: contextlib.nullcontext()),
-    )
 
     def _quant_linear(in_f: int, out_f: int) -> nn.Linear:
         proj = nn.Linear(in_f, out_f, bias=False)
@@ -1625,25 +1604,57 @@ def test_gated_mlp_deepinfer_inference_mode_does_not_poison_paired_cache(monkeyp
         w_cat, s_cat = linear_deepinfer.get_cat_weight_and_scale(gate, up)
         assert not w_cat.is_inference()
         assert not s_cat.is_inference()
-        sfb1 = linear_deepinfer.get_sm100_packed_sfb(w_cat, s_cat)
-        assert not sfb1.is_inference()
 
-    # Subsequent no_grad call reuses both caches cleanly.
+    # Subsequent no_grad call reuses the cached tensors cleanly.
     with torch.no_grad():
         w_cat2, s_cat2 = linear_deepinfer.get_cat_weight_and_scale(gate, up)
         assert w_cat2 is w_cat and s_cat2 is s_cat
-        sfb2 = linear_deepinfer.get_sm100_packed_sfb(w_cat2, s_cat2)
-        assert sfb2 is sfb1
-    assert transform_calls == 1
 
-    # Direct inference-tensor weights/scales also work without raising version-counter errors.
+    # Direct inference-tensor weights/scales also stay version-tracked without raising.
     with torch.inference_mode():
-        inf_w = torch.zeros(32, 64, dtype=torch.float8_e4m3fn)
-        inf_s = torch.ones(1, 2, dtype=torch.float8_e8m0fnu)
+        gate_inf = nn.Linear(64, 32, bias=False)
+        up_inf = nn.Linear(64, 32, bias=False)
+        gate_inf.weight = nn.Parameter(torch.zeros(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+        up_inf.weight = nn.Parameter(torch.zeros(32, 64, dtype=torch.float8_e4m3fn), requires_grad=False)
+        gate_inf.weight_scale = nn.Parameter(torch.ones(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+        up_inf.weight_scale = nn.Parameter(torch.ones(1, 2, dtype=torch.float8_e8m0fnu), requires_grad=False)
+        assert gate_inf.weight.is_inference() and gate_inf.weight_scale.is_inference()
+        w_inf, s_inf = linear_deepinfer.get_cat_weight_and_scale(gate_inf, up_inf)
+        assert not w_inf.is_inference()
+        assert not s_inf.is_inference()
+
+
+def test_gated_mlp_deepinfer_sm100_packed_sfb_inference_mode():
+    """Real SM100 ``get_sm100_packed_sfb`` stays version-tracked under ``inference_mode``."""
+    from veomni.ops.kernels.linear.shared import deepinfer as linear_deepinfer
+    from veomni.utils.device import get_device_type, get_gpu_compute_capability
+
+    if (
+        not IS_CUDA_AVAILABLE
+        or torch.version.hip is not None
+        or get_gpu_compute_capability() != 100
+        or not is_package_available("deep_gemm")
+    ):
+        pytest.skip("SM100 CUDA + deep_gemm required")
+
+    device = torch.device(get_device_type())
+    w = torch.zeros(128, 128, dtype=torch.float8_e4m3fn, device=device)
+    s = torch.ones(4, 4, dtype=torch.float8_e8m0fnu, device=device)
+
+    with torch.inference_mode():
+        sfb1 = linear_deepinfer.get_sm100_packed_sfb(w, s)
+        assert not sfb1.is_inference()
+
+    with torch.no_grad():
+        sfb2 = linear_deepinfer.get_sm100_packed_sfb(w, s)
+        assert sfb2 is sfb1
+
+    with torch.inference_mode():
+        inf_w = torch.zeros(128, 128, dtype=torch.float8_e4m3fn, device=device)
+        inf_s = torch.ones(4, 4, dtype=torch.float8_e8m0fnu, device=device)
         assert inf_s.is_inference()
         sfb_inf = linear_deepinfer.get_sm100_packed_sfb(inf_w, inf_s)
         assert not sfb_inf.is_inference()
-    assert transform_calls == 2
 
 
 def test_gated_mlp_plain_linear_subclass_preserves_non_eager_projection_op():

@@ -83,35 +83,68 @@ def wrapper(
 
     rs = range_starts.to(device=query.device, dtype=torch.int32).contiguous()
     re = range_ends.to(device=query.device, dtype=torch.int32).contiguous()
-    scores = torch.empty((batch, seq_len, num_keys), dtype=torch.float32, device=query.device)
-    if batch * seq_len > 0:
-        block_n = 64
-        grid = (batch * seq_len, triton.cdiv(num_keys, block_n))
-        with get_torch_device().device(query.device):
-            _triton_indexer_score_kernel[grid](
-                query.contiguous(),
-                index_k.contiguous(),
-                weights.contiguous(),
-                scores,
-                rs,
-                re,
-                seq_len,
-                num_keys,
-                H=n_heads,
-                D=head_dim,
-                BLOCK_N=block_n,
-                num_warps=4,
-            )
+    k_c = index_k.contiguous()
+    q_chunk_size = eager.INDEXER_QUERY_CHUNK
+    block_n = 64
 
-    _, _, topk_idxs, emitted = select_topk_from_scores(
-        scores,
-        rs,
-        re,
-        topk,
-        candidate_block_size=candidate_block_size,
-        candidate_topk_blocks=candidate_topk_blocks,
-        is_candidate_source=is_candidate_source,
-        candidates=candidates,
-        inplace_mask=True,
-    )
+    def _run_chunk(
+        q_c: Tensor,
+        w_c: Tensor,
+        rs_c: Tensor,
+        re_c: Tensor,
+        cand_c: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        chunk_len = q_c.shape[1]
+        scores = torch.empty((batch, chunk_len, num_keys), dtype=torch.float32, device=query.device)
+        if batch * chunk_len > 0:
+            grid = (batch * chunk_len, triton.cdiv(num_keys, block_n))
+            with get_torch_device().device(query.device):
+                _triton_indexer_score_kernel[grid](
+                    q_c.contiguous(),
+                    k_c,
+                    w_c.contiguous(),
+                    scores,
+                    rs_c.contiguous(),
+                    re_c.contiguous(),
+                    chunk_len,
+                    num_keys,
+                    H=n_heads,
+                    D=head_dim,
+                    BLOCK_N=block_n,
+                    num_warps=4,
+                )
+        _, _, chunk_topk, chunk_emitted = select_topk_from_scores(
+            scores,
+            rs_c,
+            re_c,
+            topk,
+            candidate_block_size=candidate_block_size,
+            candidate_topk_blocks=candidate_topk_blocks,
+            is_candidate_source=is_candidate_source,
+            candidates=cand_c,
+            inplace_mask=True,
+        )
+        return chunk_topk, chunk_emitted
+
+    if seq_len <= q_chunk_size:
+        topk_idxs, emitted = _run_chunk(query, weights, rs, re, candidates)
+        return topk_idxs, None, emitted
+
+    topk_chunks: list[Tensor] = []
+    emitted_chunks: list[Tensor] = []
+    for begin in range(0, seq_len, q_chunk_size):
+        end = min(begin + q_chunk_size, seq_len)
+        cand_c = None if candidates is None else candidates[:, begin:end]
+        chunk_topk, chunk_emitted = _run_chunk(
+            query[:, begin:end],
+            weights[:, begin:end],
+            rs[begin:end],
+            re[begin:end],
+            cand_c,
+        )
+        topk_chunks.append(chunk_topk)
+        if chunk_emitted is not None:
+            emitted_chunks.append(chunk_emitted)
+    topk_idxs = torch.cat(topk_chunks, dim=1)
+    emitted = torch.cat(emitted_chunks, dim=1) if emitted_chunks else None
     return topk_idxs, None, emitted

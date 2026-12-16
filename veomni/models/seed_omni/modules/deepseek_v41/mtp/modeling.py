@@ -823,8 +823,7 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 "dspark_step": None,
                 "dspark_hiddens": None,
                 "dspark_start_id": None,
-                "dspark_markov_embed_weight": None,
-                "dspark_markov_head_weight": None,
+                "dspark_markov_logits": None,
                 "dspark_accepted_ids": None,
             }
 
@@ -875,16 +874,21 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 self._dspark_ready = True
                 spec_hiddens = self._run_spec(tail, start_pos=position + accepted - 1)
 
-        markov = None if spec_hiddens is None else self.model.mtp[-1].markov_head
         return {
             "conversation_list": conversation_list,
             "dspark_step": None,
             "dspark_hiddens": spec_hiddens,
             "dspark_start_id": None if spec_hiddens is None else dspark_start_id,
-            "dspark_markov_embed_weight": None if markov is None else markov.embed.weight,
-            "dspark_markov_head_weight": None if markov is None else markov.head.weight,
+            "dspark_markov_logits": None if spec_hiddens is None else self._markov_logits,
             "dspark_accepted_ids": dspark_accepted_ids,
         }
+
+    def _markov_logits(self, token_id: int) -> torch.Tensor:
+        """Compute Markov residual logits through ``markov_head`` so FSDP2 hooks unshard its weights."""
+        markov = self.model.mtp[-1].markov_head
+        token = torch.tensor([token_id], dtype=torch.long, device=self.device)
+        logits, _ = markov(token)
+        return logits
 
     def _run_spec(self, tail: ConversationItem, *, start_pos: int) -> torch.Tensor | None:
         if (

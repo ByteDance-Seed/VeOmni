@@ -90,7 +90,7 @@ def _gemm_family_impls(config) -> dict[str, list[str | None]]:
     return {field: OpsSelection.from_config_value(ops_impl.get(field)).all_impls() for field in _GEMM_FIELDS}
 
 
-def validate_deepinfer_gemm_ops(config) -> None:
+def validate_deepinfer_gemm_ops(config, *, require_executable: bool = False) -> None:
     """Reject partial/mixed ``deepinfer`` GEMM selections or ``deepinfer`` without quantized storage.
 
     :func:`quantized_storage_dtype` selects a single module-wide storage format for
@@ -100,6 +100,12 @@ def validate_deepinfer_gemm_ops(config) -> None:
     defaults) requires BF16 parameters, mixing ``"deepinfer"`` with unset or
     non-``"deepinfer"`` GEMM ops cannot run and must fail before model allocation
     or checkpoint loading.
+
+    When ``require_executable=True`` (used by ``validate_build_prerequisites``
+    before building a runnable model), leaving all three GEMM ops unset on a
+    config with ``weight_quantization`` is also rejected: conversion-only callers
+    preserve quantized storage for all-unset configs, whereas executable models
+    would bind BF16 default GEMM ops against FP8/FP4 weights.
     """
     model_type = getattr(config, "model_type", None)
     if model_type not in ("deepseek_v41_llm", "deepseek_v41_mtp"):
@@ -108,6 +114,17 @@ def validate_deepinfer_gemm_ops(config) -> None:
     family_impls = _gemm_family_impls(config)
     has_deepinfer = any("deepinfer" in impls for impls in family_impls.values())
     if not has_deepinfer:
+        if (
+            require_executable
+            and getattr(config, "weight_quantization", None)
+            and all(impl is None for impls in family_impls.values() for impl in impls)
+        ):
+            raise ValueError(
+                f"{model_type} has weight_quantization set (retaining pre-quantized FP8/FP4 storage), "
+                f"but all GEMM ops ({', '.join(_GEMM_FIELDS)}) are unset and would resolve to BF16 "
+                "defaults that reject quantized weights. Set all three to 'deepinfer' for quantized "
+                "inference, or set explicit BF16 GEMM ops (e.g. 'eager') to dequantize at load."
+            )
         return
 
     non_deepinfer = {

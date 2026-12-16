@@ -313,7 +313,7 @@ class DeepseekV41LlmConfig(OmniModuleConfig):
             )
         from ..checkpoint_tensor_converter import validate_deepinfer_gemm_ops
 
-        validate_deepinfer_gemm_ops(self)
+        validate_deepinfer_gemm_ops(self, require_executable=True)
 
     def validate_layer_schedule(self) -> None:
         """Refuse a schedule whose pieces disagree with each other.

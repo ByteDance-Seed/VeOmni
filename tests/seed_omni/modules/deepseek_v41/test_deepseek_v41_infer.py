@@ -776,7 +776,7 @@ class TestDecodeCacheAndGenerate:
             assert mtp._dspark_last_seeded_pos == 5
 
             # Subsequent ordinary AR step at position 7 -> calls _run_spec(start_pos=6), which IS uncached.
-            mtp.generate(
+            step_out = mtp.generate(
                 conv,
                 dspark_step={
                     "draft_hiddens": [torch.randn(1, 1, cfg.hidden_size)],
@@ -789,6 +789,105 @@ class TestDecodeCacheAndGenerate:
             )
             assert mtp._dspark_caches[0].window_len == 7
             assert mtp._dspark_last_seeded_pos == 6
+            # MTP exposes an FSDP2-safe Markov callable rather than raw embed/head parameters.
+            assert "dspark_markov_embed_weight" not in step_out
+            assert "dspark_markov_head_weight" not in step_out
+            assert callable(step_out["dspark_markov_logits"])
+
+            markov_calls = 0
+
+            def _record_markov(_mod, _inp, _out):
+                nonlocal markov_calls
+                markov_calls += 1
+
+            hook = mtp.model.mtp[-1].markov_head.register_forward_hook(_record_markov)
+            try:
+                from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (
+                    DeepseekV41TextEncoderConfig,
+                )
+                from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import DeepseekV41TextEncoder
+
+                te_cfg = DeepseekV41TextEncoderConfig(
+                    vocab_size=cfg.vocab_size,
+                    hidden_size=cfg.hidden_size,
+                    eos_token_id=0,
+                    dspark_block_size=mtp_cfg.dspark_block_size,
+                )
+                te = DeepseekV41TextEncoder(te_cfg).eval()
+                te.draft(
+                    conv,
+                    generation_kwargs={"max_new_tokens": 8, "do_sample": False},
+                    dspark_hiddens=step_out["dspark_hiddens"],
+                    dspark_start_id=step_out["dspark_start_id"],
+                    dspark_markov_logits=step_out["dspark_markov_logits"],
+                )
+            finally:
+                hook.remove()
+            assert markov_calls > 0
+
+    def test_infer_base_yaml_uses_sdpa_and_isolates_packed_vision_images(self):
+        from pathlib import Path
+
+        import yaml
+
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import (
+            DeepseekV41VisionEncoderConfig,
+        )
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionEncoder
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.processing import (
+            _OMNI_TOKEN_TYPES,
+            _OMNI_VIT_GRID,
+            IMAGE,
+            IMAGE_END,
+            IMAGE_NEW_LINE,
+            IMAGE_START,
+        )
+
+        repo_root = Path(__file__).resolve().parents[4]
+        base_cfg = yaml.safe_load(
+            (repo_root / "configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/base.yaml").read_text()
+        )
+        attn_impl = base_cfg["model"]["ops_implementation"]["attn_implementation"]
+        assert attn_impl == "sdpa"
+
+        torch.manual_seed(13)
+        vis_cfg = DeepseekV41VisionEncoderConfig(
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            intermediate_size=64,
+            patch_size=4,
+            downsample_ratio=2,
+            out_hidden_size=16,
+            ops_implementation={
+                "attn_implementation": attn_impl,
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+        vis = DeepseekV41VisionEncoder(vis_cfg).eval()
+        assert vis.vision.blocks[0].attn.veomni_attn.impl == "veomni_sdpa"
+
+        def _make_image_item(patches: torch.Tensor) -> ConversationItem:
+            # 2x2 patch grid -> downsample_ratio=2 -> 1x1 LLM token + delimiters.
+            token_types = torch.tensor([IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END], dtype=torch.long)
+            return ConversationItem(
+                type="image",
+                value=patches,
+                role="user",
+                meta={_OMNI_VIT_GRID: [2, 2], _OMNI_TOKEN_TYPES: token_types},
+            )
+
+        img1 = torch.randn(4, 3, 4, 4)
+        img2_a = torch.randn(4, 3, 4, 4)
+        img2_b = torch.randn(4, 3, 4, 4) * 5.0 + 3.0
+
+        with torch.no_grad():
+            conv_a = [_make_image_item(img1), _make_image_item(img2_a)]
+            conv_b = [_make_image_item(img1), _make_image_item(img2_b)]
+            vis.generate(conv_a)
+            vis.generate(conv_b)
+            torch.testing.assert_close(conv_a[0].value, conv_b[0].value, atol=1e-6, rtol=1e-6)
 
 
 class TestDeepInferStoragePolicy:
@@ -814,11 +913,13 @@ class TestDeepInferStoragePolicy:
         assert _llm_uses_bf16_gemm_ops(cfg_eager)
         assert quantized_storage_dtype(cfg_eager) is None
 
-        # Unset GEMM ops with weight_quantization keeps quantized storage (checkpoint conversion/loading).
+        # Unset GEMM ops with weight_quantization keeps quantized storage for conversion-only
+        # callers, but executable builds reject it up front because default GEMM ops expect BF16.
         cfg_unset = _tiny_llm_config(weight_quantization=quant_scheme, ops_implementation={})
-        cfg_unset.validate_build_prerequisites()
         assert not _llm_uses_bf16_gemm_ops(cfg_unset)
         assert quantized_storage_dtype(cfg_unset) == torch.float8_e4m3fn
+        with pytest.raises(ValueError, match="all GEMM ops"):
+            cfg_unset.validate_build_prerequisites()
 
     @pytest.mark.parametrize(
         "ops_implementation",
@@ -1473,3 +1574,65 @@ class TestGenerateCallsForwardAndDeepInferOps:
                 q_ref, s_ref = act_quant_ue8m0(y_fused.view(-1, 128))
                 assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
                 assert torch.equal(s_fused.view(torch.uint8), s_ref.view(torch.uint8))
+
+        # 7. dsa_indexer/deepseek_v41 chunked prefill (> INDEXER_QUERY_CHUNK) matches eager
+        from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as idx_eager
+
+        seq_chunked = idx_eager.INDEXER_QUERY_CHUNK + 44
+        num_keys = 128
+        q_big = torch.randn(1, seq_chunked, 16, 64, device=device, dtype=torch.bfloat16)
+        k_big = torch.randn(1, num_keys, 64, device=device, dtype=torch.bfloat16)
+        w_big = torch.randn(1, seq_chunked, 16, device=device, dtype=torch.bfloat16)
+        rs_big = torch.zeros(seq_chunked, device=device, dtype=torch.int32)
+        re_big = torch.linspace(16, num_keys, seq_chunked, device=device).to(torch.int32)
+        op_idx_e = VeomniOp("dsa_indexer", "deepseek_v41", "eager")
+        op_idx_d = VeomniOp("dsa_indexer", "deepseek_v41", "deepinfer")
+        with torch.inference_mode():
+            idx_e, _, emit_e = op_idx_e(
+                q_big,
+                k_big,
+                w_big,
+                rs_big,
+                re_big,
+                16,
+                candidate_block_size=16,
+                candidate_topk_blocks=4,
+                is_candidate_source=True,
+            )
+            idx_d, _, emit_d = op_idx_d(
+                q_big,
+                k_big,
+                w_big,
+                rs_big,
+                re_big,
+                16,
+                candidate_block_size=16,
+                candidate_topk_blocks=4,
+                is_candidate_source=True,
+            )
+            assert torch.equal(idx_d, idx_e)
+            assert emit_e is not None and emit_d is not None and torch.equal(emit_d, emit_e)
+
+            idx_ce, _, _ = op_idx_e(
+                q_big,
+                k_big,
+                w_big,
+                rs_big,
+                re_big,
+                16,
+                candidate_block_size=16,
+                candidate_topk_blocks=4,
+                candidates=emit_e,
+            )
+            idx_cd, _, _ = op_idx_d(
+                q_big,
+                k_big,
+                w_big,
+                rs_big,
+                re_big,
+                16,
+                candidate_block_size=16,
+                candidate_topk_blocks=4,
+                candidates=emit_d,
+            )
+            assert torch.equal(idx_cd, idx_ce)

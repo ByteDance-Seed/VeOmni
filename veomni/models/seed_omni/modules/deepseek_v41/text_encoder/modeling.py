@@ -22,7 +22,7 @@ It also owns the shared embedding and LM head used by the DSpark draft stages
 backbone's ``embed`` / ``head`` rather than carrying its own.
 """
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -497,8 +497,7 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         generation_kwargs: Optional[Dict[str, Any]] = None,
         dspark_hiddens: Optional[torch.Tensor] = None,
         dspark_start_id: Optional[torch.Tensor] = None,
-        dspark_markov_embed_weight: Optional[torch.Tensor] = None,
-        dspark_markov_head_weight: Optional[torch.Tensor] = None,
+        dspark_markov_logits: Optional[Callable[[int], torch.Tensor]] = None,
         dspark_accepted_ids: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
@@ -523,8 +522,7 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         if (
             dspark_hiddens is None
             or dspark_start_id is None
-            or dspark_markov_embed_weight is None
-            or dspark_markov_head_weight is None
+            or dspark_markov_logits is None
             or self.config.dspark_block_size <= 0
         ):
             return outputs
@@ -536,9 +534,8 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         drafts: List[int] = []
         base_logits = self._project(hidden).squeeze(0)
         for index in range(hidden.shape[1]):
-            token = torch.tensor([token_id], dtype=torch.long, device=self.device)
-            markov_embed = F.embedding(token, dspark_markov_embed_weight)
-            logits = base_logits[index : index + 1] + F.linear(markov_embed, dspark_markov_head_weight)
+            markov_logits = dspark_markov_logits(token_id).to(base_logits.device)
+            logits = base_logits[index : index + 1] + markov_logits
             token_id = self._sample_from_logits(logits, **sampling)
             drafts.append(token_id)
             if token_id == self.config.eos_token_id:
