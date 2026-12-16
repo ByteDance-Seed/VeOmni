@@ -30,6 +30,7 @@ from ...linear.shared.deepinfer import (
     validate_optional_bias,
 )
 from ...linear.standard.deepinfer import SUPPORTED_DTYPES, _validate_recipe, paired_wrapper
+from . import eager as _eager
 
 
 def wrapper(
@@ -40,16 +41,20 @@ def wrapper(
     dtype: str = "fp8",
     block_size: int | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "fp32",
 ) -> Tensor:
     """Run a pre-quantized FP8 gated MLP with optional activation clamping.
 
     Fuses gate+up into one FP8 GEMM and fuses clamped SwiGLU + FP8 activation
     quantization into one Triton launch when ``intermediate`` is a multiple of
-    128 and ``activation`` is SiLU. Refuses BF16/unquantized projections,
-    wrapped projections, DTensors, and autograd inputs.
+    128 and ``activation`` is SiLU (with ``clamp_dtype="fp32"`` when clamped).
+    Refuses BF16/unquantized projections, wrapped projections, DTensors, and
+    autograd inputs.
     """
     op_label = "gated_mlp/standard/deepinfer"
     _validate_recipe(dtype, block_size, op_label)
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
 
     gate_proj = getattr(mlp, "gate_proj", None)
     up_proj = getattr(mlp, "up_proj", None)
@@ -84,6 +89,7 @@ def wrapper(
         and gate_bias is None
         and up_bias is None
         and activation in ("silu", "swish")
+        and (swiglu_limit is None or clamp_dtype == "fp32")
         and IS_CUDA_AVAILABLE
         and has_triton()
         and x.is_cuda
@@ -96,9 +102,7 @@ def wrapper(
         return out if down_bias is None else out + down_bias
 
     gate, up = paired_wrapper(gate_proj, up_proj, x, dtype=dtype, block_size=block_size)
-    if swiglu_limit is not None:
-        gate = gate.float().clamp(max=swiglu_limit)
-        up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+    gate, up = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     if supports(activation):
         hidden_act = apply_activation(gate, activation) * up
     else:
