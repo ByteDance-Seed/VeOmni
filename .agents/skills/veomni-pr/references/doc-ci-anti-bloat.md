@@ -2,8 +2,11 @@
 
 Reference rubric for `/veomni-pr` pre-PR reviews and automated PR reviewers. Audit **what the diff actually tests, schedules, configures, and documents** — never judge test or doc quality by line-count ratios alone.
 
-## 1. Unit-Test Substance & Hardware Guards
+## 1. Test Necessity, Unit-Test Substance & Hardware Guards
 
+- **Test necessity first (default: do NOT add new tests unless justified)**:
+  - Do **not** add new test files or unit tests for straightforward config/argument wiring, thin wrappers, logging/telemetry plumbing, routine refactors, docs, or small bugfixes already covered by existing tests/CI. In `### Test`, simply state `No new unit test needed (<reason>)` and list the existing checks run.
+  - Only add or extend tests when protecting a **non-obvious invariant or high-blast-radius failure mode** (distributed FSDP2/SP/EP/CP collectives & sharding, custom kernel numerical accuracy, checkpoint save/resume compatibility, or a subtle regression bug existing CI would miss). Even then, prefer adding **one concise `@pytest.mark.parametrize` case to an existing test file** over creating a new file.
 - **Exercise real runtime entrypoints, not static dict/AST shells**:
   - Changes to `configs/` presets or `veomni/arguments/` must be validated through `veomni/arguments/parser.py` (`parse_args`, `_instantiate_recursive` on `VeOmniArguments` / `ModelArguments` / `TrainingArguments`) or `veomni/arguments/omni_parser.py` (`parse_omni_args`, `OmniArguments` `__post_init__`), not bare `yaml.safe_load()` key assertions that miss startup validation crashes.
   - Do not `monkeypatch` or `MagicMock` away the kernel, attention path, model block, or checkpoint routine under test while claiming numerical or integration coverage.
@@ -20,10 +23,10 @@ Reference rubric for `/veomni-pr` pre-PR reviews and automated PR reviewers. Aud
 ## 2. CI Cost, Suite Scheduling & Test Anti-Bloat
 
 - **Accelerator lease discipline (`scripts/ci/accelerator/README.md`)**:
-  - Every unmarked test under `tests/` reserves **one accelerator card** by default. Mark CPU-only config, argument, registry, collator, or mocked tests with `pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))` (`scripts/ci/accelerator/launch_plan.py`).
+  - Every unmarked test under `tests/` reserves **one accelerator card** by default. Mark tests that do **not** use an accelerator (pure-CPU config, argument, registry, collator, or CPU-only mocked tests — never tests that allocate CUDA/NPU tensors) with `pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))` (`scripts/ci/accelerator/launch_plan.py`).
   - Multi-card `LaunchSpec(nproc=..., device="accelerator")` carries a 60-second scheduler weight and reserves exclusive cards. Reuse `tests/toy_config/` fixtures and extend existing distributed tests before adding new multi-card files.
   - **Prevent test-file fragmentation & redundant process launches**: do not split a single feature across many small sibling files in the same `tests/<subdir>/` directory (e.g., 4+ new files for one feature) or repeatedly call `mp.spawn` / launch separate distributed process groups across micro-tests. Consolidate related unit tests into cohesive module files, reuse process groups where possible, and collapse defensive `pytest.raises` / parameter-validation functions into a single `@pytest.mark.parametrize` table.
-  - **Suite manifest gating (`scripts/ci/accelerator/suites/{gpu,npu}.json`)**: register new test files outside collected directories in `gpu.json`/`npu.json`, and keep opt-in / default-disabled features **`"conditional": true`** (path-triggered) rather than adding `"conditional": false` unconditional multi-card E2E runs or duplicate baseline matrix combinations. Never add per-file `pytest` steps or mutate `.venv` (`uv pip install`) inside `.github/workflows/`.
+  - **Suite manifest gating (`scripts/ci/accelerator/suites/{gpu,npu}.json`)**: register new test files outside collected directories in `gpu.json`/`npu.json`, and keep opt-in / default-disabled features **`"conditional": true`** paired with both a workflow path trigger and a selection flag (`--include-conditional`, since the runner excludes conditional suites by default) rather than adding `"conditional": false` unconditional multi-card E2E runs or duplicate baseline matrix combinations. Never add per-file `pytest` steps or ad-hoc `.venv` mutations (`uv pip install`) inside `.github/workflows/` (except documented NPU workflow steps installing `triton-ascend` after `uv sync` while it remains outside `uv.lock`).
 - **Bot / CodeRabbit triage discipline**:
   - Treat automated bot review comments critically. Do **not** clone 80-line model or distributed test functions per minor edge case to satisfy bot suggestions.
   - Fold valid boundary inputs into an existing `@pytest.mark.parametrize` table, and push back on speculative checks impossible in VeOmni's synchronous single-threaded per-rank runtime.
