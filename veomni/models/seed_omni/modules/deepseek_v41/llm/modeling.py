@@ -1928,38 +1928,50 @@ class DeepseekV41SparseMoeBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, seq_len, hidden_dim = hidden_states.shape
         logits, weights, indices = self.gate(hidden_states, image_mask)
-        if IS_CUDA_AVAILABLE and hidden_states.is_cuda:
+        use_side_stream = (
+            IS_CUDA_AVAILABLE
+            and hidden_states.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.experts.veomni_moe.impl == "deepgemm"
+            and get_parallel_state().ep_enabled
+        )
+        if use_side_stream:
             side_stream = _get_shared_expert_stream(hidden_states.device)
             torch_device = get_torch_device()
             main_stream = torch_device.current_stream(hidden_states.device)
             fork_evt = torch_device.Event()
             fork_evt.record(main_stream)
+            ran_on_side_stream = False
 
             def _run_shared_on_side_stream() -> torch.Tensor:
+                nonlocal ran_on_side_stream
+                ran_on_side_stream = True
                 side_stream.wait_event(fork_evt)
                 with get_torch_device().stream(side_stream):
                     hidden_states.record_stream(side_stream)
-                    h_in = hidden_states.view_as(hidden_states)
-                    if torch.is_grad_enabled() and h_in.requires_grad:
-                        h_in.register_hook(
-                            lambda _g, _ms=main_stream, _ss=side_stream: (_ms.wait_stream(_ss), None)[1]
-                        )
-                    return self.shared_experts(h_in)
+                    for param in self.shared_experts.parameters():
+                        param.data.record_stream(side_stream)
+                    return self.shared_experts(hidden_states)
 
             indices._shared_experts_fn = _run_shared_on_side_stream
-            routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
-            shared_out = getattr(indices, "_shared_experts_out", None)
+            try:
+                routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
+                shared_out = getattr(indices, "_shared_experts_out", None)
+            finally:
+                if ran_on_side_stream:
+                    main_stream.wait_stream(side_stream)
+                if hasattr(indices, "_shared_experts_fn"):
+                    delattr(indices, "_shared_experts_fn")
+                if hasattr(indices, "_shared_experts_out"):
+                    delattr(indices, "_shared_experts_out")
             if shared_out is not None:
-                main_stream.wait_stream(side_stream)
                 shared_out.record_stream(main_stream)
             else:
                 shared_out = self.shared_experts(hidden_states)
         else:
-            indices._shared_experts_fn = lambda: self.shared_experts(hidden_states)
             routed = self.experts(hidden_states.reshape(-1, hidden_dim), indices, weights)
-            shared_out = getattr(indices, "_shared_experts_out", None)
-            if shared_out is None:
-                shared_out = self.shared_experts(hidden_states)
+            shared_out = self.shared_experts(hidden_states)
         return routed.view(batch, seq_len, hidden_dim) + shared_out, logits.detach()
 
 
@@ -3194,7 +3206,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                 inputs_embeds,
                 ngram_embeds,
                 spec_ids,
-                kwargs.get("dspark_lm_head_weight"),
+                kwargs.get("dspark_sample_hiddens"),
                 kwargs.get("dspark_sampling") or {},
                 remaining_budget=remaining_budget,
                 return_draft_hiddens=should_emit_draft,
@@ -3234,7 +3246,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         inputs_embeds: torch.Tensor,
         ngram_embeds: list[torch.Tensor] | None,
         spec_ids: torch.Tensor | None,
-        lm_head_weight: torch.Tensor | None,
+        sample_hiddens: Callable[[torch.Tensor, dict[str, Any]], list[int]] | None,
         sampling: dict[str, Any],
         *,
         remaining_budget: int | None = None,
@@ -3244,7 +3256,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         batch, n_tokens = inputs_embeds.shape[:2]
         position = self._next_position
         spec = [] if spec_ids is None else [int(token) for token in spec_ids.reshape(-1).tolist()]
-        max_verify = min(n_tokens, len(spec) + 1) if (spec and lm_head_weight is not None) else 1
+        max_verify = min(n_tokens, len(spec) + 1) if (spec and sample_hiddens is not None) else 1
         if remaining_budget is not None:
             max_verify = min(max_verify, max(1, int(remaining_budget)))
 
@@ -3285,7 +3297,8 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         all_hiddens = fwd_out["hidden_states"]
         finalize_accepted = fwd_out["finalize_accepted"]
         draft_hiddens = fwd_out.get("draft_hiddens") if return_draft_hiddens else None
-        sampled_list = self._sample_hidden_batch(all_hiddens[:, : max_verify - 1], lm_head_weight, sampling)
+        assert sample_hiddens is not None
+        sampled_list = sample_hiddens(all_hiddens[:, : max_verify - 1], sampling)
         accepted = 1
         rejected_sample: int | None = None
         for index, sampled in enumerate(sampled_list):
@@ -3319,54 +3332,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         if ngram_embeds is None:
             return None
         return [row[:, index : index + 1] for row in ngram_embeds]
-
-    def _sample_hidden_batch(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        sampling: dict[str, Any],
-    ) -> list[int]:
-        """Sample ``[B, K, hidden]`` in one batched LM-head projection and one collective broadcast."""
-        if "_sample_hidden" in self.__dict__:
-            return [
-                self._sample_hidden(hidden_states[:, idx : idx + 1], lm_head_weight, sampling)
-                for idx in range(hidden_states.shape[1])
-            ]
-        rows = hidden_states.reshape(-1, hidden_states.shape[-1])
-        logits = F.linear(rows, lm_head_weight)
-        do_sample = bool(sampling.get("do_sample", True))
-        if not do_sample:
-            tokens = logits.argmax(dim=-1).to(torch.long)
-        else:
-            temperature = float(sampling.get("temperature", 1.0))
-            if temperature != 1.0:
-                logits = logits / max(temperature, 1e-6)
-            top_p = float(sampling.get("top_p", 1.0))
-            if top_p < 1.0:
-                logits = self._top_p_filter(logits, top_p)
-            probs = F.softmax(logits, dim=-1)
-            tokens = torch.multinomial(probs, num_samples=1).squeeze(-1).to(torch.long)
-        if dist.is_available() and dist.is_initialized():
-            dist.broadcast(tokens, src=0)
-        return [int(t) for t in tokens.tolist()]
-
-    def _sample_hidden(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        sampling: dict[str, Any],
-    ) -> int:
-        last = hidden_states[:, -1:, :] if hidden_states.dim() == 3 else hidden_states[-1:].unsqueeze(0)
-        return self._sample_hidden_batch(last, lm_head_weight, sampling)[0]
-
-    @staticmethod
-    def _top_p_filter(logits: torch.Tensor, top_p: float) -> torch.Tensor:
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-        sorted_probs = torch.softmax(sorted_logits, dim=-1)
-        cumulative = torch.cumsum(sorted_probs, dim=-1)
-        sorted_indices_to_remove = cumulative - sorted_probs > top_p
-        sorted_logits[sorted_indices_to_remove] = float("-inf")
-        return logits.scatter(1, sorted_indices, sorted_logits)
 
     def _this_step_inputs(
         self,

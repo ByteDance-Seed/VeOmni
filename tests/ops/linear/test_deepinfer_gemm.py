@@ -44,13 +44,17 @@ import torch
 from veomni.ops.kernels.linear.shared.deepinfer import fp4_gemm, fp8_gemm
 from veomni.ops.qat import act_quant, fp4_act_quant, fp8_weight_quant
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type, get_gpu_compute_capability
+from veomni.utils.import_utils import is_package_available
 
 
 DEVICE = get_device_type()
 
 requires_sm90 = pytest.mark.skipif(
-    not IS_CUDA_AVAILABLE or torch.version.hip is not None or get_gpu_compute_capability() < 90,
-    reason="DeepSeek-V4 quantized GEMMs are TileLang kernels needing an SM90 or later NVIDIA GPU",
+    not IS_CUDA_AVAILABLE
+    or torch.version.hip is not None
+    or get_gpu_compute_capability() < 90
+    or not is_package_available("tilelang"),
+    reason="DeepSeek-V4 quantized GEMMs are TileLang kernels needing tilelang on an SM90+ NVIDIA GPU",
 )
 
 #: The released checkpoint's scale format. E8M0 has no mantissa, so it is only

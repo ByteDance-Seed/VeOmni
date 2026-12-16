@@ -483,9 +483,7 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         else:
             tail.meta.pop("dspark_spec_ids", None)
         self._stash_dspark_block(tail, output_token_id)
-        outputs["dspark_lm_head_weight"] = (
-            self.embed_tokens.weight if self.config.tie_word_embeddings else self.lm_head.weight
-        )
+        outputs["dspark_sample_hiddens"] = self._sample_hidden_batch
         outputs["dspark_sampling"] = sampling
 
         if output_token_id == self.config.eos_token_id or remaining == 0:
@@ -576,6 +574,47 @@ class DeepseekV41TextEncoder(TextEncoderMixin, TrainingMixin, TextEncoder):
         agreed = torch.tensor([token_id], dtype=torch.long, device=device)
         dist.broadcast(agreed, src=0)
         return int(agreed.item())
+
+    def _sample_token(
+        self,
+        hidden_states: torch.Tensor,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        do_sample: bool = True,
+        **kwargs,
+    ) -> int:
+        token_id = super()._sample_token(
+            hidden_states,
+            temperature=temperature,
+            top_p=top_p,
+            do_sample=do_sample,
+            **kwargs,
+        )
+        return self._agree_on_token(token_id, self.device)
+
+    def _sample_hidden_batch(
+        self,
+        hidden_states: torch.Tensor,
+        sampling: Dict[str, Any],
+    ) -> List[int]:
+        """Project ``[B, K, hidden]`` through ``self._project`` (FSDP2-safe) and sample with cross-rank broadcast."""
+        rows = hidden_states.to(self.device).reshape(-1, hidden_states.shape[-1])
+        logits = self._project(rows)
+        do_sample = bool(sampling.get("do_sample", True))
+        if not do_sample:
+            tokens = logits.argmax(dim=-1).to(torch.long)
+        else:
+            temperature = float(sampling.get("temperature", 1.0))
+            if temperature != 1.0:
+                logits = logits / max(temperature, 1e-6)
+            top_p = float(sampling.get("top_p", 1.0))
+            if top_p < 1.0:
+                logits = self._top_p_filter(logits, top_p)
+            probs = F.softmax(logits, dim=-1)
+            tokens = torch.multinomial(probs, num_samples=1).squeeze(-1).to(torch.long)
+        if dist.is_available() and dist.is_initialized():
+            dist.broadcast(tokens, src=0)
+        return [int(t) for t in tokens.tolist()]
 
     def _sample_from_logits(
         self,

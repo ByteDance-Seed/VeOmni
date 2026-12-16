@@ -3063,8 +3063,8 @@ def test_moe_experts_deepinfer_small_batch_over_16_per_expert_triton():
     if not has_triton():
         pytest.skip("Triton required for grouped FP4 MoE kernel")
     device = torch.device(get_device_type())
-    if get_gpu_compute_capability(device) < 89:
-        pytest.skip("Triton fp8e4nv grouped FP4 kernel requires SM89+")
+    if torch.version.hip is not None or get_gpu_compute_capability(device) < 90:
+        pytest.skip("Triton fp8e4nv grouped FP4 kernel requires NVIDIA SM90+")
 
     torch.manual_seed(0)
     hidden, intermediate, experts = 64, 64, 2

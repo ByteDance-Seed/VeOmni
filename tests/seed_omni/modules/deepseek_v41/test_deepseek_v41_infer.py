@@ -22,6 +22,7 @@ import pytest
 import torch
 import yaml
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.graphs.generation_graph import FSM_SIGNAL_KEY, GenerationGraph
 from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import (
     _llm_uses_bf16_gemm_ops,
@@ -46,6 +47,8 @@ from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import (
 from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 INFER_CONFIG_DIR = REPO_ROOT / "configs/seed_omni/DeepSeek/deepseek_v41_flash/infer"
@@ -122,6 +125,30 @@ def _tiny_ngram_config(**overrides) -> DeepseekV41NgramConfig:
     return DeepseekV41NgramConfig(**defaults)
 
 
+def _two_rank_sampling_worker(rank: int, init_file: str, results) -> None:
+    import torch.distributed as dist
+
+    from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import DeepseekV41TextEncoderConfig
+    from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import DeepseekV41TextEncoder
+
+    dist.init_process_group(backend="gloo", init_method=init_file, rank=rank, world_size=2)
+    try:
+        # Identical weights and inputs, deliberately divergent per-rank RNG seeds.
+        torch.manual_seed(0)
+        cfg = DeepseekV41TextEncoderConfig(vocab_size=32, hidden_size=16, eos_token_id=2, dspark_block_size=2)
+        te = DeepseekV41TextEncoder(cfg).eval()
+        hidden = torch.zeros(1, 1, 16)
+        batch_hidden = torch.zeros(1, 4, 16)
+
+        torch.manual_seed(100 + rank * 997)
+        with torch.no_grad():
+            tokens = [te._sample_token(hidden, temperature=1.0, top_p=1.0, do_sample=True) for _ in range(8)]
+            batch_tokens = te._sample_hidden_batch(batch_hidden, {"temperature": 1.0, "top_p": 1.0, "do_sample": True})
+        results[rank] = {"tokens": tokens, "batch_tokens": batch_tokens}
+    finally:
+        dist.destroy_process_group()
+
+
 class TestInferGraphAndConfigs:
     def test_graph_infer_yaml_loads_and_orders_nodes(self):
         spec = yaml.safe_load((INFER_CONFIG_DIR / "graph_infer.yaml").read_text())
@@ -149,6 +176,7 @@ class TestInferGraphAndConfigs:
         base = yaml.safe_load((INFER_CONFIG_DIR / "base.yaml").read_text())
         assert base["model"]["model_config"]["infer_type"] == "vision_understanding"
         mods = yaml.safe_load((INFER_CONFIG_DIR / overlay).read_text())
+        assert "attn_implementation" not in mods["deepseek_v41_vision"].get("ops_implementation", {})
         for key in ("deepseek_v41_llm", "deepseek_v41_mtp"):
             assert mods[key]["ops_implementation"]["linear_implementation"] == "deepinfer"
             assert mods[key]["ops_implementation"]["gated_mlp_implementation"] == "deepinfer"
@@ -291,6 +319,7 @@ class TestDecodeCacheAndGenerate:
             assert llm._decode_cache is None
             assert llm._next_position == 0
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for fused Triton decode and MTP spec path")
     def test_cuda_decode_block_and_mtp_spec_match_prefill(self):
         torch.manual_seed(3)
@@ -356,6 +385,7 @@ class TestDecodeCacheAndGenerate:
                 for c, base_end in zip(dspark_caches, base_window_ends):
                     assert c._window_end == base_end + step_idx + 1
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton sparse-MQA decode rollback test")
     def test_cuda_decode_block_triton_sparse_mqa_head_dim_64(self, monkeypatch):
         from veomni.ops.kernels.linear.shared.deepinfer import has_triton
@@ -504,6 +534,7 @@ class TestDecodeCacheAndGenerate:
             assert (idxs_vis == 2).sum().item() == 2
             assert (idxs_vis == -1).sum().item() == 6
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton indexer kernel")
     def test_decode_topk_triton_masks_excluded_candidates_to_minus_one(self, monkeypatch):
         from veomni.models.seed_omni.modules.deepseek_v41.llm.modeling import CompressionPlan, SharedAttentionState
@@ -677,6 +708,21 @@ class TestDecodeCacheAndGenerate:
         assert "dspark_spec_ids" not in conv3[-1].meta
         assert gen_out3[FSM_SIGNAL_KEY] == SIGNAL_TEXT_DONE
         assert len(gen_out3["generated"]["meta"]["token_ids"]) == 2048
+        assert "dspark_lm_head_weight" not in gen_out3
+        assert callable(gen_out3["dspark_sample_hiddens"])
+
+    def test_text_encoder_sampled_decode_broadcasts_across_two_ranks(self, tmp_path):
+        """Ordinary `_sample_token` and `_sample_hidden_batch` agree across ranks despite distinct RNG seeds."""
+        import torch.multiprocessing as mp
+
+        init_file = (tmp_path / "dist_init").as_uri()
+        results = mp.get_context("spawn").Manager().list([None, None])
+        mp.spawn(_two_rank_sampling_worker, args=(init_file, results), nprocs=2, join=True)
+        rank0, rank1 = results[0], results[1]
+        assert rank0 is not None and rank1 is not None
+        assert rank0["tokens"] == rank1["tokens"]
+        assert rank0["batch_tokens"] == rank1["batch_tokens"]
+        assert len(set(rank0["tokens"])) > 1  # non-degenerate sampling actually exercised multinomial
 
     def test_mtp_draft_miss_does_not_duplicate_last_verified_kv(self):
         torch.manual_seed(7)
@@ -971,7 +1017,28 @@ class TestGenerateCallsForwardAndDeepInferOps:
             assert ngram_calls == 2
             llm.generate(conv, ngram_embeds=ng_step["ngram_embeds"])
             assert llm_calls == 2
-            # Multi-token speculative verify block
+            # Multi-token speculative verify block (projects via text encoder's _project, not raw weights)
+            from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (
+                DeepseekV41TextEncoderConfig,
+            )
+            from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import DeepseekV41TextEncoder
+
+            te = DeepseekV41TextEncoder(
+                DeepseekV41TextEncoderConfig(
+                    vocab_size=32,
+                    hidden_size=llm_cfg.hidden_size,
+                    tie_word_embeddings=True,
+                )
+            ).eval()
+            project_calls = 0
+            orig_project = te._project
+
+            def _spy_project(h):
+                nonlocal project_calls
+                project_calls += 1
+                return orig_project(h)
+
+            monkeypatch.setattr(te, "_project", _spy_project)
             conv[-1].value = torch.randn(1, 3, llm_cfg.hidden_size)
             conv[-1].meta["input_ids"] = torch.tensor([[6, 7, 8]])
             conv[-1].meta["dspark_spec_ids"] = torch.tensor([7, 8])
@@ -979,10 +1046,11 @@ class TestGenerateCallsForwardAndDeepInferOps:
             llm.generate(
                 conv,
                 ngram_embeds=ng_spec["ngram_embeds"],
-                dspark_lm_head_weight=torch.randn(32, llm_cfg.hidden_size),
+                dspark_sample_hiddens=te._sample_hidden_batch,
                 dspark_sampling={"do_sample": False},
             )
             assert llm_calls == 3
+            assert project_calls == 1
 
         # 4. MTP (speculative forward)
         mtp_kwargs = llm_cfg.to_dict()
@@ -1036,6 +1104,7 @@ class TestGenerateCallsForwardAndDeepInferOps:
             )
         assert mtp_calls == 1
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for deepinfer op parity and autograd guard tests")
     def test_new_deepinfer_ops_match_eager_and_reject_requires_grad(self):
         from veomni.ops import VeomniOp
@@ -1224,6 +1293,7 @@ class TestGenerateCallsForwardAndDeepInferOps:
         cache._ensure_window_room(69, torch.empty((1, 69, cfg.head_dim)))
         assert cache._window_buf.shape[1] >= 69
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for deepinfer op edge-case tests")
     def test_deepinfer_ops_edge_cases_cuda(self):
         from veomni.ops import VeomniOp
@@ -1392,7 +1462,7 @@ class TestGenerateCallsForwardAndDeepInferOps:
         # 6. rms_norm/deepseek_v4 fused FP8 quant matches standalone quantize_act_fp8_1x32 bit-for-bit
         from veomni.utils.device import get_gpu_compute_capability
 
-        if get_gpu_compute_capability(device) >= 89:
+        if torch.version.hip is None and get_gpu_compute_capability(device) >= 89:
             with torch.inference_mode():
                 x_bf16 = torch.randn(2, 128, device=device, dtype=torch.bfloat16)
                 w_bf16 = torch.randn(128, device=device, dtype=torch.bfloat16)
