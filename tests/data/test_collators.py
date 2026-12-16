@@ -284,4 +284,35 @@ def test_attention_mask_is_all_ones_only_reports_checked_masks(attention_mask, e
     assert batch["attention_mask_is_all_ones"] is expected
 
 
+def test_seqlens_post_collator_preserves_unpadded_final_one_token_sequence():
+    """Without a tail_padding_length key there is no padding to strip."""
+    from veomni.data.data_collator import MainCollator, PostCollator, SeqlensComputePostCollator
+
+    samples = [
+        {
+            "input_ids": torch.tensor([10, 11]),
+            "attention_mask": torch.ones(2, dtype=torch.long),
+            "labels": torch.tensor([IGNORE_INDEX, 11]),
+        },
+        {
+            "input_ids": torch.tensor([12]),
+            "attention_mask": torch.ones(1, dtype=torch.long),
+            "labels": torch.tensor([IGNORE_INDEX]),
+        },
+    ]
+    batch = MainCollator()(samples)
+    assert batch["cu_seq_lens_q"].tolist() == [0, 2, 3]
+    assert "tail_padding_length" not in batch
+
+    assert SeqlensComputePostCollator()(batch) == [2, 1]
+
+    from veomni.utils.helper import _compute_seqlens
+
+    assert _compute_seqlens(batch) == [2, 1]
+
+    outputs = types.SimpleNamespace(logits=torch.arange(3).unsqueeze(-1))
+    packed = PostCollator()(outputs, batch)
+    assert [tuple(chunk.shape) for chunk in packed.logits] == [(2, 1), (1, 1)]
+
+
 # TODO: add omni data ci test
