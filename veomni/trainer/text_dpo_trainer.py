@@ -35,6 +35,7 @@ from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
 from ..utils.dist_utils import all_reduce
+from ..utils.seqlen_pos_transform_utils import valid_seqlens_from_cu_seqlens
 from .base import BaseTrainer, VeOmniIter
 
 
@@ -332,6 +333,21 @@ class TextDPOTrainer:
 
         return losses, chosen_rewards, rejected_rewards
 
+    @staticmethod
+    def _compute_seqlens(micro_batch: Dict[str, Any]) -> List[int]:
+        """Exact packed segment lengths for DPO log-prob splitting and label alignment.
+
+        A collator only sets ``tail_padding_length`` when it padded the tail, so an
+        absent key means zero padding. Passing ``None`` would trigger the legacy
+        trailing-1 heuristic, dropping a real 1-token segment (e.g. a one-token
+        rejected answer) and misaligning the chosen/rejected pairs.
+        """
+        tail_padding_length = micro_batch.get("tail_padding_length")
+        return valid_seqlens_from_cu_seqlens(
+            micro_batch["cu_seq_lens_q"],
+            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else 0,
+        ).tolist()
+
     def _dpo_labels_list(self, micro_batch: Dict[str, Any]) -> List[torch.Tensor]:
         """Per-segment label targets aligned to the model's per-token log-probs.
 
@@ -339,14 +355,14 @@ class TextDPOTrainer:
         against the global shift) and SP-off (per-segment causal shift with
         IGNORE_INDEX trailing pad) — see helper docstring.
         """
-        seq_lens = self.post_forward.compute_seqlens_func(micro_batch)
+        seq_lens = self._compute_seqlens(micro_batch)
         sp_enabled = get_parallel_state().sp_enabled
         if sp_enabled:
             all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=get_parallel_state().sp_group)
-            all_labels = all_labels.view(-1)[: sum(seq_lens)]
+            all_labels = all_labels.view(-1)
         else:
             all_labels = micro_batch["labels"].view(-1)
-        return _build_dpo_labels_list(all_labels, seq_lens, sp_enabled)
+        return _build_dpo_labels_list(all_labels[: sum(seq_lens)], seq_lens, sp_enabled)
 
     def supervised_pair_mask(self, micro_batch: Dict[str, Any]) -> torch.Tensor:
         """Whether each packed pair keeps at least one supervised token on both sides.
@@ -389,13 +405,12 @@ class TextDPOTrainer:
         # Caller must enter this model's ``use_parallel_state`` so forward and
         # SP gathers resolve the correct groups.
         log_probs_packed = outputs.fused_linear_aux.log_probs.squeeze(0)  # [packed_L]
-        seq_lens = self.post_forward.compute_seqlens_func(micro_batch)
+        seq_lens = self._compute_seqlens(micro_batch)
         sp_enabled = get_parallel_state().sp_enabled
         if sp_enabled:
             sp_group = get_parallel_state().sp_group
             log_probs_packed = gather_outputs(log_probs_packed, gather_dim=0, group=sp_group)
-        if sp_enabled or "tail_padding_length" in micro_batch:
-            log_probs_packed = log_probs_packed[: sum(seq_lens)]
+        log_probs_packed = log_probs_packed[: sum(seq_lens)]
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
 
         # Build per-segment label targets aligned to the kernel's per-token

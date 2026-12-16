@@ -741,9 +741,9 @@ def test_dpo_forward_backward_scopes_channel_loss_to_policy_model(monkeypatch):
         return torch.tensor([0.3], requires_grad=True), torch.tensor([0.1], requires_grad=True)
 
     trainer.concatenated_forward = concatenated_forward
-    trainer.post_forward = SimpleNamespace(compute_seqlens_func=lambda micro_batch: [2, 2])
     micro_batch = {
         "labels": torch.tensor([[1, 2, 3, 4]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4]),
         "position_ids": torch.tensor([[0, 1, 0, 1]]),
         "ds_idx": torch.tensor([3]),
         "source_name": ["train/a"],
@@ -816,11 +816,11 @@ def test_dpo_channel_loss_emits_policy_totals(monkeypatch):
     base.on_step_begin = lambda micro_batches=None, **kwargs: BaseTrainer.on_step_begin(
         base, micro_batches=micro_batches, **kwargs
     )
-    trainer.post_forward = SimpleNamespace(compute_seqlens_func=lambda micro_batch: [2, 2, 2, 2])
     trainer.sp_enabled = False
     micro_batch = {
         "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]]),
         "labels": torch.tensor([[1, 2, IGNORE_INDEX, 4, IGNORE_INDEX, 6, IGNORE_INDEX, 7]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8]),
         "position_ids": torch.tensor([[0, 1, 0, 1, 0, 1, 0, 1]]),
         "ds_idx": torch.tensor([3, 4]),
         "source_name": ["train/a", "train/b"],

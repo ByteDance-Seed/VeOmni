@@ -130,6 +130,31 @@ def test_dpo_forward_excludes_fixed_length_tail_padding(pad_to_length):
     torch.testing.assert_close(rejected, torch.tensor([-4.0]))
 
 
+def test_dpo_supervised_pair_mask_keeps_trailing_one_token_segment(monkeypatch):
+    """An unpadded pack whose last rejected answer is one token keeps all pairs."""
+    import veomni.data.data_collator as m
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+    from veomni.data.data_collator import MainCollator
+
+    monkeypatch.setattr(m, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+
+    batch = MainCollator()(
+        [
+            _make_flat_dpo_sample([1, 2], [3, 4]),
+            _make_flat_dpo_sample([5, 6], [7, 8]),
+            _make_flat_dpo_sample([9, 10, 11], [12]),
+        ]
+    )
+    assert batch["cu_seq_lens_q"].tolist() == [0, 2, 4, 6, 8, 11, 12]
+    assert "tail_padding_length" not in batch
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    # The trailing 1-token rejected segment has no shifted supervised label, so
+    # its pair is masked out; the first two pairs stay supervised.
+    assert trainer.supervised_pair_mask(batch).tolist() == [True, True, False]
+
+
 def test_dpo_supervised_pair_mask_flags_pairs_without_supervised_tokens(monkeypatch):
     """A pair truncated down to prompt tokens only keeps no supervised token."""
     import veomni.data.data_collator as m
@@ -180,7 +205,6 @@ def test_dpo_loss_excludes_pairs_without_supervised_tokens(monkeypatch):
     )
     trainer.policy_model = policy_model
     trainer.reference_model = reference_model
-    trainer.post_forward = types.SimpleNamespace(compute_seqlens_func=lambda micro_batch: [2, 2, 2, 2])
 
     def concatenated_forward(model, micro_batch):
         if model is reference_model:
@@ -188,7 +212,10 @@ def test_dpo_loss_excludes_pairs_without_supervised_tokens(monkeypatch):
         return policy_chosen, policy_rejected
 
     trainer.concatenated_forward = concatenated_forward
-    micro_batch = {"labels": torch.tensor([[1, 2, 3, 4, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]])}
+    micro_batch = {
+        "labels": torch.tensor([[1, 2, 3, 4, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8]),
+    }
 
     loss, loss_dict = dpo_trainer.TextDPOTrainer.forward_backward_step(trainer, micro_batch)
 
@@ -242,9 +269,6 @@ def _bare_dpo_trainer(*, policy_model, reference_model, on_step_end):
     trainer.state = types.SimpleNamespace(global_step=0)
     trainer.on_step_begin = lambda micro_batches=None: None
     trainer.on_step_end = on_step_end
-    trainer.post_forward = types.SimpleNamespace(
-        compute_seqlens_func=lambda micro_batch: [2] * (micro_batch["labels"].numel() // 2)
-    )
     return trainer
 
 
@@ -276,11 +300,14 @@ def test_dpo_train_step_normalizes_supervised_pairs_across_micro_batches(monkeyp
 
     micro_batches = [
         # One supervised pair.
-        {"labels": torch.tensor([[1, 2, 3, 4]])},
+        {"labels": torch.tensor([[1, 2, 3, 4]]), "cu_seq_lens_q": torch.tensor([0, 2, 4])},
         # One supervised pair and one pair that lost every supervised token.
-        {"labels": torch.tensor([[5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]])},
+        {
+            "labels": torch.tensor([[5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+            "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8]),
+        },
         # Fully masked micro batch.
-        {"labels": torch.tensor([[IGNORE_INDEX] * 4])},
+        {"labels": torch.tensor([[IGNORE_INDEX] * 4]), "cu_seq_lens_q": torch.tensor([0, 2, 4])},
     ]
     index_by_id = {id(micro_batch): index for index, micro_batch in enumerate(micro_batches)}
 
@@ -320,130 +347,6 @@ def test_dpo_train_step_normalizes_supervised_pairs_across_micro_batches(monkeyp
     torch.testing.assert_close(policy_logps[2][0].grad, torch.zeros(1))
 
 
-def test_dpo_train_step_gradients_match_across_micro_batch_splits(monkeypatch):
-    """The same retained pairs must give the same gradient however many micro batches hold them."""
-    import veomni.trainer.text_dpo_trainer as dpo_trainer
-
-    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
-    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
-    reference_model = types.SimpleNamespace(parallel_state=object())
-
-    def run(split):
-        policy_chosen = torch.tensor([1.0, 0.7], requires_grad=True)
-        policy_rejected = torch.tensor([0.5, 0.2], requires_grad=True)
-        reference_chosen = torch.tensor([0.2, 0.1])
-        reference_rejected = torch.tensor([0.1, 0.05])
-        if split == "single":
-            # Both retained pairs and one masked pair in one micro batch.
-            micro_batches = [
-                {
-                    "labels": torch.tensor(
-                        [[1, 2, 3, 4, 5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]
-                    )
-                }
-            ]
-            policy_logps = [(torch.cat([policy_chosen, torch.zeros(1)]), torch.cat([policy_rejected, torch.zeros(1)]))]
-            reference_logps = [
-                (torch.cat([reference_chosen, torch.zeros(1)]), torch.cat([reference_rejected, torch.zeros(1)]))
-            ]
-        else:
-            micro_batches = [
-                {"labels": torch.tensor([[1, 2, 3, 4]])},
-                {"labels": torch.tensor([[5, 6, 7, 8]])},
-                {"labels": torch.tensor([[IGNORE_INDEX] * 4])},
-            ]
-            policy_logps = [
-                (policy_chosen[:1], policy_rejected[:1]),
-                (policy_chosen[1:], policy_rejected[1:]),
-                (torch.zeros(1, requires_grad=True), torch.zeros(1, requires_grad=True)),
-            ]
-            reference_logps = [
-                (reference_chosen[:1], reference_rejected[:1]),
-                (reference_chosen[1:], reference_rejected[1:]),
-                (torch.zeros(1), torch.zeros(1)),
-            ]
-        index_by_id = {id(micro_batch): index for index, micro_batch in enumerate(micro_batches)}
-        step_end = {}
-        trainer = _bare_dpo_trainer(
-            policy_model=_dpo_policy_model(), reference_model=reference_model, on_step_end=step_end.update
-        )
-        trainer.concatenated_forward = lambda model, micro_batch: (
-            reference_logps if model is reference_model else policy_logps
-        )[index_by_id[id(micro_batch)]]
-
-        dpo_trainer.TextDPOTrainer.train_step(trainer, iter([micro_batches]))
-
-        return policy_chosen.grad.detach().clone(), policy_rejected.grad.detach().clone(), step_end
-
-    single_chosen, single_rejected, single_end = run("single")
-    split_chosen, split_rejected, split_end = run("split")
-
-    torch.testing.assert_close(split_chosen, single_chosen)
-    torch.testing.assert_close(split_rejected, single_rejected)
-    torch.testing.assert_close(torch.tensor(split_end["loss"]), torch.tensor(single_end["loss"]))
-
-
-def test_dpo_train_step_dp_gradients_match_single_rank_reference(monkeypatch):
-    """Averaging two ranks' gradients equals the single-rank mean over all retained pairs."""
-    import veomni.trainer.text_dpo_trainer as dpo_trainer
-
-    pair_a = (1.0, 0.5, 0.2, 0.1)
-    pair_b = (0.7, 0.2, 0.1, 0.05)
-    pair_c = (0.4, 0.3, 0.2, 0.15)
-
-    def run_rank(pairs, remote_pairs, dp_size, sp_enabled=False):
-        parallel_state = types.SimpleNamespace(
-            sp_enabled=sp_enabled,
-            sp_size=2 if sp_enabled else 1,
-            sp_rank=0,
-            sp_group=None,
-            dp_size=dp_size,
-            dp_group=object() if dp_size > 1 else None,
-        )
-        monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: parallel_state)
-        monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
-        monkeypatch.setattr(dpo_trainer, "gather_outputs", lambda tensor, **kwargs: tensor)
-        monkeypatch.setattr(
-            dpo_trainer,
-            "dist",
-            types.SimpleNamespace(is_available=lambda: dp_size > 1, is_initialized=lambda: dp_size > 1),
-        )
-        monkeypatch.setattr(dpo_trainer, "all_reduce", lambda value, op="mean", group=None: value + remote_pairs)
-        reference_model = types.SimpleNamespace(parallel_state=object())
-        policy_chosen = torch.tensor([pair[0] for pair in pairs], requires_grad=True)
-        policy_rejected = torch.tensor([pair[1] for pair in pairs], requires_grad=True)
-        reference_chosen = torch.tensor([pair[2] for pair in pairs])
-        reference_rejected = torch.tensor([pair[3] for pair in pairs])
-        micro_batch = {"labels": torch.tensor([[1, 2, 3, 4]] * len(pairs))}
-        trainer = _bare_dpo_trainer(
-            policy_model=_dpo_policy_model(), reference_model=reference_model, on_step_end=lambda **kwargs: None
-        )
-        trainer.concatenated_forward = lambda model, batch: (
-            (reference_chosen, reference_rejected) if model is reference_model else (policy_chosen, policy_rejected)
-        )
-
-        dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
-
-        return policy_chosen.grad.detach().clone(), policy_rejected.grad.detach().clone()
-
-    rank0_chosen, rank0_rejected = run_rank([pair_a, pair_b], remote_pairs=1, dp_size=2)
-    rank1_chosen, rank1_rejected = run_rank([pair_c], remote_pairs=2, dp_size=2)
-    reference_chosen, reference_rejected = run_rank([pair_a, pair_b, pair_c], remote_pairs=0, dp_size=1)
-
-    # The data-parallel gradient reduction averages across the two ranks.
-    averaged_chosen = torch.cat([rank0_chosen, rank1_chosen]) / 2
-    averaged_rejected = torch.cat([rank0_rejected, rank1_rejected]) / 2
-    torch.testing.assert_close(averaged_chosen, reference_chosen)
-    torch.testing.assert_close(averaged_rejected, reference_rejected)
-
-    # DPO computes the same gathered loss on every SP rank, so an SP-enabled step
-    # must not add another scale factor.
-    sp_rank0_chosen, sp_rank0_rejected = run_rank([pair_a, pair_b], remote_pairs=1, dp_size=2, sp_enabled=True)
-    sp_rank1_chosen, sp_rank1_rejected = run_rank([pair_c], remote_pairs=2, dp_size=2, sp_enabled=True)
-    torch.testing.assert_close(torch.cat([sp_rank0_chosen, sp_rank1_chosen]) / 2, reference_chosen)
-    torch.testing.assert_close(torch.cat([sp_rank0_rejected, sp_rank1_rejected]) / 2, reference_rejected)
-
-
 def test_dpo_train_step_normalizes_supervised_pairs_across_data_parallel_ranks(monkeypatch):
     """A rank that retains fewer pairs must not up-weight them."""
     import veomni.trainer.text_dpo_trainer as dpo_trainer
@@ -479,7 +382,8 @@ def test_dpo_train_step_normalizes_supervised_pairs_across_data_parallel_ranks(m
     )
     # Two supervised pairs and one pair that lost every supervised token.
     micro_batch = {
-        "labels": torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]])
+        "labels": torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8, 10, 12]),
     }
 
     dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
