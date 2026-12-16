@@ -127,6 +127,13 @@ seed_omni/models/llada2_uni.md
 seed_omni/models/diffusion_gemma.md
 ```
 
+```{toctree}
+:maxdepth: 1
+:caption: Design Notes
+
+design/selective_expert_cpu_offload.md
+```
+
 ---
 
 ## Citation

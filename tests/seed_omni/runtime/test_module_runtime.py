@@ -28,7 +28,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import noop_context_fn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.arguments import GradientCheckpointingConfig
+from veomni.arguments import GradientCheckpointingConfig, MixedPrecisionConfig
 from veomni.distributed import parallel_state
 from veomni.distributed.parallel_state import ParallelState, use_parallel_state
 from veomni.models.model_runtime import VeOmniModelRuntime
@@ -51,7 +51,12 @@ def _fsdp(
     ``_build_parallelized_model`` from reaching for the compiler.
     """
     return SimpleNamespace(
-        fsdp_config=SimpleNamespace(fsdp_scope=scope, fsdp_mode=mode, reshard_after_forward=True),
+        fsdp_config=SimpleNamespace(
+            fsdp_scope=scope,
+            fsdp_mode=mode,
+            reshard_after_forward=True,
+            mixed_precision=MixedPrecisionConfig(enable=False),
+        ),
         torch_compile=SimpleNamespace(
             enable=compile_enable, backend="inductor", mode=None, fullgraph=True, dynamic=compile_dynamic
         ),
@@ -181,7 +186,7 @@ def test_build_model_uses_the_config_the_omni_config_loaded(monkeypatch):
         accelerator=SimpleNamespace(
             init_device="meta",
             fsdp_config=SimpleNamespace(
-                fsdp_mode="fsdp2", fsdp_scope="module", mixed_precision=SimpleNamespace(enable=False)
+                fsdp_mode="fsdp2", fsdp_scope="module", mixed_precision=MixedPrecisionConfig(enable=False)
             ),
         ),
     )
@@ -313,7 +318,7 @@ def _offline_cache_runtime(training_task):
         accelerator=SimpleNamespace(
             init_device="cpu",
             fsdp_config=SimpleNamespace(
-                fsdp_mode="fsdp2", fsdp_scope="module", mixed_precision=SimpleNamespace(enable=False)
+                fsdp_mode="fsdp2", fsdp_scope="module", mixed_precision=MixedPrecisionConfig(enable=False)
             ),
         ),
     )
@@ -688,7 +693,7 @@ def test_distributed_inference_prepares_precision_and_lora_before_loading_weight
     monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
     monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
-    accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
+    accelerator.fsdp_config.mixed_precision = MixedPrecisionConfig(enable=True)
     accelerator.fsdp_config.low_precision_all_gather = ["fp8", "mxfp8"]
 
     OmniModuleRuntime(
@@ -771,7 +776,11 @@ def test_an_eager_inference_module_forwards_without_a_parallel_state(monkeypatch
     enter; its scope is a no-op rather than a registry lookup that would fail."""
     model = _RecordAmbientState()
     monkeypatch.setattr(OmniModuleRuntime, "_init_eager_inference", lambda self: setattr(self, "model", model))
-    args = SimpleNamespace(accelerator=SimpleNamespace(fsdp_config=SimpleNamespace(fsdp_mode="eager")))
+    args = SimpleNamespace(
+        accelerator=SimpleNamespace(
+            fsdp_config=SimpleNamespace(fsdp_mode="eager", mixed_precision=MixedPrecisionConfig(enable=False))
+        )
+    )
 
     runtime = OmniModuleRuntime(
         args, "vision_encoder", module_config=SimpleNamespace(), global_accelerator=_fsdp("module"), for_inference=True
