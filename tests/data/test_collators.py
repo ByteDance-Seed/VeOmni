@@ -37,6 +37,21 @@ def features_two_samples():
     return [f1, f2]
 
 
+def test_make_micro_batch_collator_splits_partial_final_batch():
+    import veomni.data.data_collator as m
+
+    collator = m.MakeMicroBatchCollator(num_micro_batch=2, internal_data_collator=m.NoopDataCollator())
+
+    full_batch = [({"input_ids": torch.tensor([i])},) for i in range(4)]
+    assert [len(micro_batch) for micro_batch in collator(full_batch)] == [2, 2]
+
+    partial_batch = [({"input_ids": torch.tensor([i])},) for i in range(3)]
+    assert [len(micro_batch) for micro_batch in collator(partial_batch)] == [2, 1]
+
+    undersized_batch = [({"input_ids": torch.tensor([0])},)]
+    assert [len(micro_batch) for micro_batch in collator(undersized_batch)] == [1]
+
+
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
     import veomni.data.data_collator as m
 

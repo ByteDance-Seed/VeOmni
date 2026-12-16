@@ -41,9 +41,11 @@ from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
 )
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
     DeepseekV4CheckpointTensorConverter,
+    _decode_fp8_tensor,
     _dequantize_scaled_weight,
     _extract_quant_config,
     _get_fp4_e2m1_table,
+    _get_fp8_decode_table,
     convert_deepseek_v4_checkpoint_key,
     create_deepseek_v4_checkpoint_tensor_converter,
     validate_deepseek_v4_export_quant_support,
@@ -75,6 +77,7 @@ from veomni.models.transformers.qwen3_vl_moe.checkpoint_tensor_converter import 
     create_qwen3_vl_moe_checkpoint_tensor_converter,
 )
 from veomni.ops import OpsSelection, SiteOverride
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 # ---------------------------------------------------------------------------
@@ -1354,6 +1357,52 @@ class TestDeepseekV4ConverterConvert:
             assert first is second
         finally:
             _get_fp4_e2m1_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    @pytest.mark.parametrize(
+        "fp8_dtype",
+        [
+            dtype
+            for dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e8m0fnu", None))
+            if dtype is not None
+        ],
+    )
+    def test_fp8_lookup_table_matches_native_cast_and_reuses_cache(self, fp8_dtype):
+        _get_fp8_decode_table.cache_clear()
+        try:
+            raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(fp8_dtype)
+            # Populate the cache inside inference_mode first to verify the cached
+            # table is never tagged as an inference tensor in later training steps.
+            with torch.inference_mode():
+                first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert not first.is_inference()
+            # Exercise both contiguous inputs and strided non-contiguous slices.
+            for sample in (raw, raw[:, ::2]):
+                decoded = _decode_fp8_tensor(sample)
+                expected = sample.float()
+                assert not decoded.is_inference()
+                assert decoded.shape == expected.shape
+                assert torch.equal(decoded.view(torch.int32), expected.view(torch.int32))
+            second = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert first is second
+            # Downstream training autograd can save the decoded tensor for backward.
+            scale = torch.ones((16, 16), requires_grad=True)
+            (_decode_fp8_tensor(raw).nan_to_num(0.0) * scale).sum().backward()
+            assert scale.grad is not None
+        finally:
+            _get_fp8_decode_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU FP8/UE8M0 dequant integration test requires Ascend NPU")
+    def test_dequantizes_scaled_fp8_weight_on_npu(self):
+        weight_cpu = _to_fp8(torch.arange(16, dtype=torch.float32).reshape(4, 4))
+        scale_cpu = torch.tensor([[1.0, 2.0], [4.0, 8.0]], dtype=torch.float32).to(torch.float8_e8m0fnu)
+        expected = _dequantize_scaled_weight(weight_cpu, scale_cpu)
+
+        weight_npu = weight_cpu.view(torch.uint8).to("npu").view(weight_cpu.dtype)
+        scale_npu = scale_cpu.view(torch.uint8).to("npu").view(scale_cpu.dtype)
+        actual = _dequantize_scaled_weight(weight_npu, scale_npu).cpu()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dequantizes_conventional_int8_weight_without_unpacking(self):

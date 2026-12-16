@@ -851,7 +851,7 @@ class FSDPConfig:
             "help": (
                 "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
                 "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
-                "Accepts one or more of 'fp8' (DeepGEMM routed experts), 'mxfp8' (dense torchao MXFP8 "
+                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
                 "projections), 'auto' (all supported low-precision ops bound on the model), or 'none' "
                 "to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed precision, "
                 "no CPU offload, and no torch.compile."

@@ -21,9 +21,21 @@ without importing the exchange helpers.
 from __future__ import annotations
 
 # Imported by value. Tests that simulate an NPU host patch this module's name,
-# not ``veomni.utils.device.IS_NPU_AVAILABLE``. The NPU allow-list below is
-# deepseek_v4 only; ``CONTEXT_PARALLEL_MODEL_TYPES`` also admits qwen4_exp on GPU.
+# not ``veomni.utils.device.IS_NPU_AVAILABLE``. ``CONTEXT_PARALLEL_MODEL_TYPES``
+# also admits qwen4_exp on GPU.
 from veomni.utils.device import IS_NPU_AVAILABLE
+
+
+# SeedOmni DeepSeek-V4.1 modules manage their own CP shard/gather and per-module
+# ``ops_implementation`` (rather than a single ``config.ops_config`` tree).
+_NPU_CP_SEED_OMNI_MODEL_TYPES = frozenset(
+    {
+        "deepseek_v41_llm",
+        "deepseek_v41_mtp",
+        "deepseek_v41_ngram",
+        "deepseek_v41_text_encoder",
+    }
+)
 
 
 # ``eager`` and ``cann`` both serve CP's local-query/global-KV layout. The CANN
@@ -37,16 +49,20 @@ _NPU_CP_DSA_IMPLEMENTATIONS = {
 def check_cp_platform_support(config: object) -> None:
     """Refuse context-parallel setups this release cannot run.
 
-    Ascend implements context parallelism for DeepSeek-V4 only, and there only
-    ``eager`` and ``cann`` DSA selections. GPU runs are not filtered here.
+    Ascend implements context parallelism for DeepSeek-V4 (with ``eager`` or
+    ``cann`` DSA selections) and the SeedOmni DeepSeek-V4.1 modules. GPU runs
+    are not filtered here.
     """
     if not IS_NPU_AVAILABLE:
         return
 
     model_type = getattr(config, "model_type", None)
+    if model_type in _NPU_CP_SEED_OMNI_MODEL_TYPES:
+        return
     if model_type != "deepseek_v4":
         raise NotImplementedError(
-            "Context parallelism is GPU-only in this release except for deepseek_v4; set cp_size=1 on Ascend/NPU runs."
+            "Context parallelism is GPU-only in this release except for deepseek_v4 and deepseek_v41; "
+            "set cp_size=1 on Ascend/NPU runs."
         )
 
     # Fail closed: a missing tree cannot be judged, so it is not admitted.
