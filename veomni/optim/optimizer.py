@@ -22,6 +22,7 @@ import torch.nn as nn
 from torch.distributed._tensor import DTensor, Shard
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    _get_fqns,
     get_optimizer_state_dict,
     set_optimizer_state_dict,
 )
@@ -322,18 +323,34 @@ class MultiOptimizer(Optimizer, Stateful):
     ) -> Dict[str, Any]:
         """Return a flattened optimizer state dict without materializing state.
 
-        Unlike ``state_dict()``, this skips sub-optimizers whose ``.state`` is
-        still empty.  PyTorch's ``get_optimizer_state_dict`` would otherwise
-        call ``_init_optim_state`` and synthesize default state for every
-        parameter owned by that sub-optimizer (e.g. an unused MoE expert on
-        this rank), bloating the checkpoint.
+        Unlike ``state_dict()``, this skips the moments of sub-optimizers whose
+        ``.state`` is still empty.  PyTorch's ``get_optimizer_state_dict`` would
+        otherwise call ``_init_optim_state`` and synthesize default state for
+        every parameter owned by that sub-optimizer (e.g. an unused MoE expert
+        on this rank), bloating the checkpoint.  Their param-group metadata is
+        still emitted so a resumed run restores the scheduled learning rate
+        before their first gradient arrives.
         """
         merged: Dict[str, Any] = {}
+        param_fqns: Optional[Dict[torch.nn.Parameter, List[str]]] = None
         for name in self.key_names:
             opt = self.optimizers_dict.get(name)
             if not opt.state:
-                continue
-            sd = get_optimizer_state_dict(self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True))
+                if param_fqns is None:
+                    param_fqns = {
+                        param: sorted(_get_fqns(self.model, fqn)) for fqn, param in self.model.named_parameters()
+                    }
+                sd: Dict[str, Any] = {}
+                for param_group in opt.param_groups:
+                    group_fields = {k: v for k, v in param_group.items() if k != "params"}
+                    for param in param_group["params"]:
+                        for fqn in param_fqns[param]:
+                            for key, value in group_fields.items():
+                                sd[f"param_groups.{fqn}.{key}"] = value
+            else:
+                sd = get_optimizer_state_dict(
+                    self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True)
+                )
             overlap = set(merged.keys()) & set(sd.keys())
             if overlap:
                 raise KeyError(
