@@ -1066,7 +1066,7 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
         if cache is not None and self.block_type == "linear_attention":
             if raw_linear_cu_seq_lens_q is not None and raw_linear_cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
                 raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
-            if position_ids is not None and position_ids.shape[-1] > 1 and position_ids.device.type == "cpu":
+            if position_ids is not None and position_ids.shape[-1] > 1 and not torch.compiler.is_compiling():
                 restarts = position_ids[..., 1:] == 0
                 if (
                     isinstance(attention_mask, torch.Tensor)

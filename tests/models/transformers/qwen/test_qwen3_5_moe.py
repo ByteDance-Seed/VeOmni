@@ -404,3 +404,15 @@ def test_qwen3_5_moe_dynamic_cache_prefill_and_continuation():
             cu_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
             use_cache=True,
         )
+
+    # Also reject packed position_ids without cu_seq_lens_q on accelerator (or CPU fallback).
+    from veomni.utils.device import get_device_type
+
+    dev = torch.device(get_device_type())
+    dev_model = model.to(dev)
+    with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+        dev_model(
+            input_ids=torch.randint(3, config.vocab_size, (1, 4), device=dev),
+            position_ids=torch.tensor([[0, 1, 0, 1]], device=dev),
+            use_cache=True,
+        )
