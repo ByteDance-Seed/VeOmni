@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 
+from veomni.data import build_data_transform, build_dataset
+from veomni.data.dataset import MappingDataset
 from veomni.data.seed_omni.preprocess import conv_preprocess
 from veomni.data.seed_omni.preprocess.cosmos3_droid import (
     _ACTION_DIM,
@@ -36,6 +42,7 @@ from veomni.data.seed_omni.utils.action_meta import (
     WAM_ACTION_MODE,
     configured_action_mode,
 )
+from veomni.data.seed_omni.utils.media import MEDIA_FETCHERS
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
 
@@ -188,6 +195,64 @@ def test_windows_cover_every_start_and_policy_skips_failure():
     assert policy[3]["window_start"] == 3
     dynamics = index_droid_windows(_Rows(), "forward_dynamics")
     assert len(dynamics) == (40 - _DYNAMICS_CHUNK) + (20 - _DYNAMICS_CHUNK) + (40 - _DYNAMICS_CHUNK)
+
+
+@pytest.mark.parametrize(
+    ("mode", "override", "count", "steps", "width"),
+    [
+        ("wam", "forward_dynamics", 2 * (40 - 16), 16, 10),
+        ("forward_dynamics", "wam", 40 - 32, 33, 8),
+        ("inverse_dynamics", None, 2 * (40 - 16), 16, 8),
+    ],
+)
+def test_registered_builder_and_transform_use_the_same_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    override: str | None,
+    count: int,
+    steps: int,
+    width: int,
+) -> None:
+    root = tmp_path / "seedomni"
+    root.mkdir()
+    rows = [json.dumps(_payload(split=split)) for split in ("success", "failure")]
+    pq.write_table(pa.table({"conversations": rows, "source_name": ["cosmos3_droid"] * 2}), root / "data.parquet")
+    config = {"mode": mode, "modes": {"cosmos3_droid": override} if override else {}}
+    transform = build_data_transform("seedomni", **config)
+
+    def fetch_views(refs: list[dict[str, Any]], **kwargs: Any) -> list[tuple[VideoInputs, dict]]:
+        assert Path(refs[0]["path"]).is_relative_to(tmp_path)
+        frames = 33 if (override or mode) == "wam" else 17
+        assert refs[0]["start"] == pytest.approx((40 - frames) / 15)
+        assert refs[0]["end"] == pytest.approx(40 / 15)
+        return [(_frames(1, 1), {}) for _ in refs]
+
+    monkeypatch.setitem(MEDIA_FETCHERS, "video", fetch_views)
+    dataset = build_dataset("cosmos3_droid", train_path=str(root), transform=transform, mm_configs=config, seed=17)
+    assert isinstance(dataset, MappingDataset)
+    assert len(dataset) == count and dataset.seed == 17
+    action = dataset[-1][0]["conversation_list"][-1]
+    assert action.meta[ACTION_MODE_KEY] == (override or mode)
+    assert action.meta[RAW_ACTION_DIM_KEY] == width
+    assert action.value.shape == (steps, 64)
+
+    episodes = build_dataset("mapping", train_path=str(root), source_name="cosmos3_droid", mm_configs=config)
+    assert len(episodes) == 2
+    with pytest.raises(ValueError, match="datasets_type=cosmos3_droid"):
+        transform(episodes[0])
+
+
+def test_droid_preprocessor_resolves_mode_without_a_dataset_builder() -> None:
+    turns, _ = conv_preprocess(
+        "cosmos3_droid",
+        _payload(split="failure"),
+        {"window_start": 1},
+        train_path="/data/DROID_mini/seedomni",
+        mode="wam",
+        modes={"cosmos3_droid": "forward_dynamics"},
+    )
+    assert turns[-1][1][2][ACTION_MODE_KEY] == "forward_dynamics"
 
 
 def test_concat_puts_the_wrist_above_the_exterior_row():

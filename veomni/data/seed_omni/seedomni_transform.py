@@ -66,10 +66,8 @@ item while the backbone reads the timeline after that. It also means a rate
 reads the same whether the sound came in as its own item or inside a clip: both
 spell it ``meta["audio_metadata"].sampling_rate``.
 
-Registered as ``data_type: seedomni`` and ``data_type: seedomni_cached`` in
-``veomni/data/data_transform.py``. A camera item may carry its Cosmos3 stitch
-place. The VAE preprocessor reads that and concatenates the cameras.
-``seedomni_cached`` reads a conversation that was already materialized::
+Registered as ``data_type: seedomni`` in
+``veomni/data/data_transform.py``::
 
     args:
       data:
@@ -85,7 +83,6 @@ from typing import Any, List
 from ...models.seed_omni.utils.conversation import ConversationItem
 from ..data_transform import DATA_TRANSFORM_REGISTRY
 from .preprocess import conv_preprocess
-from .utils.action_meta import configured_action_mode
 from .utils.media import MEDIA_FETCHERS, fetch_media
 
 
@@ -184,29 +181,6 @@ def _build_conversation_list(
     return out
 
 
-def _load_seedomni_conversation(example: dict[str, Any], **kwargs) -> list[ConversationItem]:
-    """Run the source preprocessor and pair its turns with decoded media."""
-    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
-    if source is None:
-        raise KeyError(
-            "seedomni transform: sample is missing 'source_name' (and no fallback "
-            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
-            "the right dataset preprocessor."
-        )
-
-    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
-    if isinstance(conversations, (bytes, bytearray)):
-        conversations = json.loads(conversations.decode("utf-8"))
-
-    call_kwargs = dict(kwargs)
-    mode = configured_action_mode(source, call_kwargs.get("mode"), call_kwargs.get("modes"))
-    if mode is not None:
-        call_kwargs["mode"] = mode
-    constructed, media_refs = conv_preprocess(source, conversations, example, **call_kwargs)
-    media = fetch_media(media_refs, f"seedomni transform: preprocessor for source {source!r}", kwargs)
-    return _build_conversation_list(constructed, media)
-
-
 @DATA_TRANSFORM_REGISTRY.register("seedomni")
 def process_seedomni_example(
     example: dict[str, Any],
@@ -256,7 +230,23 @@ def process_seedomni_example(
     """
     # Non-destructive read — datasets often share dict references and a
     # subsequent ``__getitem__`` would otherwise see the key gone.
-    conversation_list = _load_seedomni_conversation(example, **kwargs)
+    source = kwargs.get("source_name") or example.get("source") or example.get("source_name")
+    if source is None:
+        raise KeyError(
+            "process_seedomni_example: sample is missing 'source_name' (and no fallback "
+            "was passed via kwargs); without it ``conv_preprocess`` cannot dispatch to "
+            "the right dataset preprocessor."
+        )
+
+    conversations = example["conversations"] if ("conversations" in example and example["conversations"]) else example
+    if isinstance(conversations, (bytes, bytearray)):
+        conversations = json.loads(conversations.decode("utf-8"))
+
+    constructed, media_refs = conv_preprocess(source, conversations, example, **kwargs)
+
+    media = fetch_media(media_refs, f"process_seedomni_example: preprocessor for source {source!r}", kwargs)
+
+    conversation_list = _build_conversation_list(constructed, media)
     if processor is not None:
         return [processor.preprocess(conversation_list)]
     return [{"conversation_list": conversation_list}]

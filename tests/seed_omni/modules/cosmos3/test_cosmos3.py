@@ -1436,6 +1436,7 @@ def test_action_recipes_share_one_graph():
     graphs = set()
     for name, (source, mode, modules_name) in expected.items():
         recipe = yaml.safe_load((root / name).read_text())
+        assert recipe["data"]["datasets_type"] == "cosmos3_droid"
         assert recipe["data"]["source_name"] == source
         assert recipe["data"]["mm_configs"]["mode"] == mode
         assert recipe["model"]["model_config"]["modules"].endswith(modules_name)

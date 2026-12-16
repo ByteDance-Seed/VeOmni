@@ -13,14 +13,17 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from functools import partial
+from typing import Any, Literal
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.spatial.transform import Rotation
 
+from ....utils import logging
+from ...dataset import DATASET_REGISTRY, MappingDataset, build_mapping_dataset
 from ..utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
@@ -34,10 +37,13 @@ from ..utils.action_meta import (
     STITCH_ROW_KEY,
     STITCH_SCALE_KEY,
     WAM_ACTION_MODE,
+    configured_action_mode,
     resolve_action_mode,
 )
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY
 
+
+logger = logging.get_logger(__name__)
 
 _POLICY_CHUNK = 32
 _DYNAMICS_CHUNK = 16
@@ -110,10 +116,41 @@ def index_droid_windows(dataset: Any, mode: str | None) -> _DroidWindows:
     return _DroidWindows(dataset, windows)
 
 
+@DATASET_REGISTRY.register(COSMOS3_DROID_SOURCE)
+def build_cosmos3_droid_dataset(
+    train_path: str,
+    transform: Callable | None = None,
+    namespace: Literal["train", "test"] = "train",
+    seed: int = 42,
+    source_name: str | None = None,
+    mm_configs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> MappingDataset:
+    """Index raw episodes before the sampler shuffles or shards the windows."""
+    if source_name not in (None, COSMOS3_DROID_SOURCE):
+        raise ValueError(f"Expected source_name={COSMOS3_DROID_SOURCE!r}, got {source_name!r}.")
+    config = mm_configs or {}
+    mode = configured_action_mode(COSMOS3_DROID_SOURCE, config.get("mode"), config.get("modes")) or DEFAULT_ACTION_MODE
+    episodes = build_mapping_dataset(train_path, namespace=namespace, seed=seed)
+    windows = index_droid_windows(episodes, mode)
+    logger.info_rank0(f"DROID windows: {len(windows)} from mode {mode!r}")
+    if transform is not None:
+        # Bind the indexed mode even if the supplied transform already has a modes override.
+        transform = partial(transform, source_name=COSMOS3_DROID_SOURCE, train_path=train_path, mode=mode, modes=None)
+    return MappingDataset(windows, transform=transform, seed=seed)
+
+
 @SEED_OMNI_PREPROCESSOR_REGISTRY.register(COSMOS3_DROID_SOURCE)
 def cosmos3_droid_preprocess(
-    conversations, example, train_path="", window_start=0, mode=DEFAULT_ACTION_MODE, action_mode_seed=0, **kwargs
-):
+    conversations: Any,
+    example: Mapping[str, Any],
+    train_path: str = "",
+    window_start: int | None = None,
+    mode: str | None = DEFAULT_ACTION_MODE,
+    modes: Mapping[str, Any] | None = None,
+    action_mode_seed: int = 0,
+    **kwargs: Any,
+) -> tuple[list, dict[str, list]]:
     """One DROID window.
 
     ``wam`` uses the raw 8-D joint command ``[joint_position(7), gripper]`` for
@@ -130,7 +167,7 @@ def cosmos3_droid_preprocess(
     payload = _payload(conversations)
     start = _resolve_window_start(example, window_start)
     resolved = resolve_action_mode(
-        mode,
+        configured_action_mode(COSMOS3_DROID_SOURCE, mode, modes),
         seed=int(action_mode_seed),
         identity=(str(payload["split"]), str(payload["episode_index"]), str(start)),
     )
@@ -285,16 +322,15 @@ def _require_span(matrix: torch.Tensor, start: int, count: int, key: str) -> Non
         raise ValueError(f"{key} needs {start + count} frames, the episode has {int(matrix.shape[0])}.")
 
 
-def _resolve_window_start(example: Any, window_start: int) -> int:
-    if isinstance(example, Mapping) and example.get("window_start") is not None:
-        return _window_start(example["window_start"])
-    return _window_start(window_start)
-
-
-def _window_start(window_start: int) -> int:
-    start = int(window_start)
+def _resolve_window_start(example: Mapping[str, Any], window_start: int | None) -> int:
+    start = example.get("window_start", window_start)
+    if start is None:
+        if "conversations" in example:
+            raise ValueError("DROID episode rows need data.datasets_type=cosmos3_droid to index every window.")
+        return 0
+    start = int(start)
     if start < 0:
-        raise ValueError(f"DROID window_start must be >= 0, got {window_start}.")
+        raise ValueError(f"DROID window_start must be >= 0, got {start}.")
     return start
 
 

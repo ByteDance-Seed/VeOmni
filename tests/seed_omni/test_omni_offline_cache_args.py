@@ -56,9 +56,9 @@ def test_omni_training_args_rejects_unknown_training_task(training_task) -> None
 
 
 def test_data_args_accepts_cached_seedomni() -> None:
-    cached = OmniDataArguments(data_type="seedomni_cached", train_path="/tmp/cache")
+    args = OmniDataArguments(data_type="seedomni_cached", train_path="/tmp/cache")
 
-    assert cached.data_type == "seedomni_cached"
+    assert args.data_type == "seedomni_cached"
 
 
 def test_an_offline_embedding_run_reads_each_sample_once() -> None:
@@ -84,5 +84,5 @@ def test_only_offline_training_reads_the_cache(training_task, data_type, ok) -> 
     if ok:
         _validate_training_task_data(train, data)
     else:
-        with pytest.raises(ValueError, match="data.data_type"):
+        with pytest.raises(ValueError, match="needs `data.data_type="):
             _validate_training_task_data(train, data)

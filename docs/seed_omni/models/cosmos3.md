@@ -113,7 +113,11 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` set `data.source_name: cosmos3_droid` and `data.train_path` to `/mnt/hdfs/veomni/datasets/DROID_mini/seedomni`. `DROID_mini` is a local subset of Cosmos3-DROID. The preprocessor reads it with the full 640×360 schema. Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta. Each episode contributes every stride-1 window that fits the chunk. The VAE preprocessor stitches the wrist on top of the two exterior views. A relative mp4 path is joined to `data.train_path`.
+`train/action/droid_wam.yaml` and `train/action/droid_forward_dynamics.yaml` use `data.datasets_type: cosmos3_droid` to index every valid stride-1 window in the episode parquet shards. The builder returns a map-style dataset, so the distributed sampler shuffles and resumes by window. For older recipes, change `datasets_type` from `mapping` to `cosmos3_droid`. The shards do not need reconversion. Plain `mapping`, iterable and multisource loaders do not expand episodes.
+
+`data.source_name: cosmos3_droid` selects the window preprocessor. Both indexing and preprocessing use `data.mm_configs.mode`, overridden by `data.mm_configs.modes.cosmos3_droid` when present. `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta.
+
+Both recipes use `modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The preprocessor reads the full 640×360 schema and resolves relative mp4 paths against `data.train_path`. The VAE preprocessor stitches the wrist on top of the two exterior views.
 
 Where each step of the data pipeline happens:
 

@@ -53,9 +53,8 @@ model:
 data:
   train_path: /mnt/hdfs/veomni/datasets/DROID_mini/seedomni
   train_size: 1000000000000
-  # mapping, not iterable: its sampler cursor resumes exactly. A plain iterable dataset sharded
-  # over more than one dp rank saves no cursor, so a resumed run would restart the stream.
-  datasets_type: mapping
+  # The DROID builder indexes episode windows before the mapping sampler shards them.
+  datasets_type: cosmos3_droid
   data_type: seedomni
   source_name: cosmos3_droid
   # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
