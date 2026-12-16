@@ -628,8 +628,7 @@ def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
     ops = make_eager_ops_config()
     composite = build_config(str(tmp_path), ops_implementation=ops)
     assert composite.model_type == "gemma4"
-    with pytest.raises(RuntimeError, match="gemma4 is not registered"):
-        get_model_class(composite)
+    assert get_model_class(composite).__name__ == "Gemma4ForConditionalGeneration"
     config = build_config(str(tmp_path), text_only=True, num_hidden_layers=3, ops_implementation=ops)
     assert config.model_type == "gemma4_text"
     assert config.num_hidden_layers == len(config.layer_types) == 3

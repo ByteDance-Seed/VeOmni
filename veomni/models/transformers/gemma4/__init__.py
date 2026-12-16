@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma 4 text modeling that calls local ``VeomniOp`` handles.
-
-The composite config supports explicit text extraction. Only gemma4_text
-has a modeling entry; the vision/audio towers are not implemented here.
-"""
+"""Lazy Gemma 4 image/video and text-only model registration."""
 
 from veomni.models.registry import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY
 
@@ -43,3 +39,10 @@ def register_gemma4_text_modeling(architecture: str | None):
     if "Model" in architecture:
         return Gemma4TextModel
     return Gemma4ForCausalLM
+
+
+@MODELING_REGISTRY.register("gemma4")
+def register_gemma4_modeling(architecture: str | None):
+    from .modeling_gemma4 import Gemma4ForConditionalGeneration, Gemma4Model
+
+    return Gemma4Model if architecture == "Gemma4Model" else Gemma4ForConditionalGeneration

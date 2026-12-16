@@ -69,6 +69,14 @@ SYNC_FORWARD_CASES = (
         dtype="bfloat16",
     ),
     ForwardCase(
+        "glm5_next-eager",
+        _toy("glm5_next_toy"),
+        "Glm5NextForConditionalGeneration",
+        "vlm_full",
+        attn_implementation="eager",
+        dtype="bfloat16",
+    ),
+    ForwardCase(
         "qwen3_vl_moe-fa2-fused",
         _toy("qwen3vlmoe_toy"),
         "Qwen3VLMoeForConditionalGeneration",
@@ -118,7 +126,7 @@ SYNC_FORWARD_CASES = (
         attn_implementation="flash_attention_2",
         dtype="bfloat16",
     ),
-    # Gemma 4 is text-only and per-layer heterogeneous (sliding head_dim 16 vs
+    # This Gemma 4 case is text-only and per-layer heterogeneous (sliding head_dim 16 vs
     # full 32 in this fixture), which is exactly what the toy config encodes.
     # Eager only: the full layer's head_dim exceeds the FlashAttention-2 CUDA
     # cap, and a fa2 case would be device-dependent.

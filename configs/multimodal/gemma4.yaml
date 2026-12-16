@@ -1,0 +1,50 @@
+model:
+  model_path: google/gemma-4-26B-A4B
+  # Gemma 4's transform renders turn markers and expands media through the processor.
+  chat_template: null
+  ops_implementation:
+    attn_implementation: eager
+    rms_norm_implementation: eager
+    cross_entropy_loss_implementation: eager
+    moe_implementation: eager
+    gated_mlp_implementation: eager
+    rotary_pos_emb_implementation: eager
+    linear_implementation: eager
+  accelerator:
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+    ulysses_size: 1
+    ep_size: 1
+  optimizer:
+    lr: 1.0e-5
+    lr_decay_style: cosine
+
+data:
+  # JSONL with messages, ordered images/videos, and typed user content.
+  train_path: /path/to/gemma4_sft.jsonl
+  data_type: conversation
+  max_seq_len: 4096
+  train_size: 80000000
+  mm_configs:
+    use_audio_in_video: false
+    max_frames: 8
+    fps: 2.0
+
+train:
+  freeze_vit: false
+  micro_batch_size: 1
+  global_batch_size: 8
+  max_steps: 100
+  wandb:
+    enable: false
+  checkpoint:
+    output_dir: gemma4_vlm_sft
+    save_steps: 0
+    save_epochs: 0
+    save_hf_weights: false

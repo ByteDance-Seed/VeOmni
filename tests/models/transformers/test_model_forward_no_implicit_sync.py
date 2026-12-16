@@ -324,6 +324,19 @@ _ALLOWED_SYNCS: dict[str, dict[tuple[str, str], str]] = {
     # MiniMax's collator hook supplies image/video grid lists, so the patched
     # 3D RoPE path does not call ``grid_thw.tolist()`` on the accelerator.
     "minimax_m3_vl-fa2-fused": {},
+    # glm5_next-eager: multimodal metadata is wired (vision cu_seqlens fast
+    # path). Residual sync is the shared eager MoE expert loop forced by this
+    # case's ops config; production fused MoE bypasses it (same as DSV4 packed).
+    "glm5_next-eager": {
+        (
+            "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
+            "merged_experts_act_fn_forward",
+        ): (
+            "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate "
+            "hit experts. This case forces eager MoE; production fused MoE bypasses "
+            "the loop."
+        ),
+    },
 }
 
 # Cases that are *declared* in CASES but skipped at runtime because they
@@ -350,6 +363,7 @@ _MM_METADATA_WIRED_CASES: set[str] = {
     "qwen2_5_vl-fa2",
     "qwen2_5_omni-fa2",
     "minimax_m3_vl-fa2-fused",
+    "glm5_next-eager",
 }
 
 
@@ -1161,3 +1175,44 @@ def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source,
         loss.backward()
 
     _assert_no_minimax_h3_step_syncs(model, step, "image", "sdpa")
+
+
+def test_gemma4_vlm_precomputed_forward_no_sync():
+    """Exercise both visual modalities with device-side Triton GELU experts."""
+    if not IS_CUDA_AVAILABLE:
+        pytest.skip("CUDA required.")
+    from tests.models.tiny_configs import tiny_gemma4_config
+    from tests.models.transformers.test_gemma4_vlm import _feature, _sample
+    from veomni.data import MainCollator
+    from veomni.models import build_foundation_model
+    from veomni.utils.import_utils import is_fused_moe_available
+
+    if not is_fused_moe_available():
+        pytest.skip("fused_triton MoE requires Triton + CUDA SM70+.")
+    model = build_foundation_model(
+        config_path=tiny_gemma4_config(),
+        weights_path=None,
+        torch_dtype="bfloat16",
+        init_device=get_device_type(),
+        ops_implementation=make_eager_ops_config(moe_implementation="fused_triton"),
+    ).eval()
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    packed = collate([_feature(_sample("both"))])
+    packed.pop("labels")
+    packed = _to_device_recursive(packed, get_device_type())
+    with torch.no_grad():
+        warm = model(**packed, use_cache=False)
+        synchronize()
+        api = get_torch_device()
+        old = api.get_sync_debug_mode()
+        try:
+            api.set_sync_debug_mode("error")
+            out = model(**packed, use_cache=False)
+        finally:
+            api.set_sync_debug_mode(old)
+        torch.testing.assert_close(out.logits, warm.logits, rtol=0, atol=0)
+        packed.pop("multimodal_metadata")
+        direct = model(**packed, use_cache=False)
+        torch.testing.assert_close(out.logits, direct.logits, rtol=0, atol=0)

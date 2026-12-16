@@ -148,11 +148,22 @@ class OmniInferencer:
         else:
             config = self.omni_model_runtime.to_hf_config()
             config.load_checkpoint_sidecars(self.checkpoint_root)
+            torch_dtype = self.args.model.launcher_config("torch_dtype", "auto")
+            if torch_dtype is None:
+                torch_dtype = "auto"
+            if isinstance(torch_dtype, str) and torch_dtype != "auto":
+                resolved_dtype = getattr(torch, torch_dtype, None)
+                if not isinstance(resolved_dtype, torch.dtype):
+                    raise ValueError(f"Unsupported torch_dtype={torch_dtype!r} in model_config.")
+                torch_dtype = resolved_dtype
+            device_map = self.args.model.launcher_config("device_map", "auto")
+            if device_map is None:
+                device_map = "auto"
             self.model = OmniModel.from_pretrained(
                 self.checkpoint_root,
                 config=config,
-                torch_dtype="auto",
-                device_map="auto",
+                torch_dtype=torch_dtype,
+                device_map=device_map,
             ).eval()
             logger.info_rank0(
                 f"OmniInferencer: eager load of {len(self.module_names)} module(s) ({self.module_names}) "

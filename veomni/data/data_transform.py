@@ -437,6 +437,7 @@ def _process_sample_qwen_vl_base(
 @DATA_TRANSFORM_REGISTRY.register("qwen3_5")
 @DATA_TRANSFORM_REGISTRY.register("qwen3_5_moe")
 @DATA_TRANSFORM_REGISTRY.register("qwen4_exp")
+@DATA_TRANSFORM_REGISTRY.register("glm5_next")
 def process_sample_qwen_vl(
     sample: Dict[str, Any],
     processor: "ProcessorMixin",
@@ -498,6 +499,101 @@ def process_sample_minimax_m3_vl(
     tokenized_example.update(image_inputs)
     tokenized_example.update(video_inputs)
     return [tokenized_example]
+
+
+@DATA_TRANSFORM_REGISTRY.register("gemma4")
+def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192, **kwargs):
+    """Expand image and timestamped video tokens before constructing Gemma 4 SFT labels."""
+    from .multimodal import conv_preprocess
+
+    turns = sample.get("conversations", sample.get("messages"))
+    if not turns:
+        raise ValueError("Gemma 4 requires a non-empty conversation.")
+    loss_masks = None
+    if isinstance(turns[0], dict) and "role" in turns[0]:
+        loss_masks = [turn.get("loss_mask") for turn in turns]
+        converted = []
+        for message in turns:
+            parts = message["content"]
+            if isinstance(parts, str):
+                parts = [{"type": "text", "text": parts}]
+            converted.append([message["role"], *((part["type"], part.get("text")) for part in parts)])
+        turns = converted
+    elif isinstance(turns[0], dict):
+        source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
+        turns = conv_preprocess(source, turns, **kwargs)
+
+    images, videos, metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
+    if metadata is not None:
+        videos["video_metadata"] = metadata
+    tokenizer = processor.tokenizer
+    ids = [tokenizer.bos_token_id]
+    targets = [IGNORE_INDEX]
+    seen = {"image": 0, "video": 0}
+    for turn_idx, (role, *parts) in enumerate(turns):
+        if role not in ("user", "assistant", "system"):
+            raise ValueError(f"Unsupported Gemma 4 role: {role}")
+        speaker = "model" if role == "assistant" else role
+        prefix = tokenizer.encode(f"{tokenizer.sot_token}{speaker}\n", add_special_tokens=False)
+        ids.extend(prefix)
+        targets.extend([IGNORE_INDEX] * len(prefix))
+        content = []
+        for kind, value in parts:
+            if kind == "text":
+                content.append(value)
+            elif kind in seen and role == "user":
+                index = seen[kind]
+                if index >= len(sample.get(kind + "s") or []):
+                    raise ValueError(f"Missing Gemma 4 {kind} input.")
+                if kind == "image":
+                    content.append(processor.replace_image_token(images, index))
+                else:
+                    content.append(processor.replace_video_token(videos, index))
+                seen[kind] += 1
+            else:
+                raise ValueError(f"Unsupported Gemma 4 {role} content: {kind}")
+        tokens = tokenizer.encode("".join(content) + tokenizer.eot_token, add_special_tokens=False)
+        ids.extend(tokens)
+        supervise = role == "assistant"
+        if loss_masks is not None and loss_masks[turn_idx] is not None:
+            supervise = supervise and loss_masks[turn_idx] == 1
+        targets.extend(tokens if supervise else [IGNORE_INDEX] * len(tokens))
+        newline = tokenizer.encode("\n", add_special_tokens=False)
+        ids.extend(newline)
+        targets.extend([IGNORE_INDEX] * len(newline))
+
+    if any(n != len(sample.get(k + "s") or []) for k, n in seen.items()):
+        raise ValueError("Gemma 4 media counts do not match the conversation.")
+    if len(ids) > max_seq_len:
+        raise ValueError("Gemma 4 conversation exceeds max_seq_len; truncation may split a visual block.")
+    input_ids = torch.tensor(ids)
+    labels = torch.tensor(targets)
+    image_mask = input_ids == processor.image_token_id
+    video_mask = input_ids == processor.video_token_id
+    input_ids[image_mask] = IMAGE_INPUT_INDEX
+    input_ids[video_mask] = VIDEO_INPUT_INDEX
+    labels[image_mask | video_mask] = IGNORE_INDEX
+    if not (labels != IGNORE_INDEX).any():
+        raise ValueError("Gemma 4 SFT needs a supervised turn.")
+    batch = dict(
+        input_ids=input_ids,
+        labels=labels,
+        attention_mask=torch.ones_like(input_ids),
+        position_ids=position_id_func(input_ids=input_ids[None])["position_ids"][0],
+        image_mask=image_mask,
+        video_mask=video_mask,
+        mm_token_type_ids=image_mask.long() + 2 * video_mask.long(),
+    )
+    for media, key, positions in (
+        (images, "pixel_values", "image_position_ids"),
+        (videos, "pixel_values_videos", "video_position_ids"),
+    ):
+        if key in media:
+            batch[key] = media[key]
+            batch[positions] = media[positions]
+    if videos:
+        batch["num_frames_per_video"] = torch.as_tensor(videos["num_frames_per_video"])
+    return [batch]
 
 
 @DATA_TRANSFORM_REGISTRY.register("gemma3")

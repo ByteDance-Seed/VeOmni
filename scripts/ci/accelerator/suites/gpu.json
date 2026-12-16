@@ -444,6 +444,16 @@
     ]
   },
   {
+    "name": "global-loss-reduction-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/utils/test_global_loss_reduction.py"
+    ]
+  },
+  {
     "name": "42-unit",
     "suite": "unit",
     "conditional": false,

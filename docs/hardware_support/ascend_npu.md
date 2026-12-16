@@ -77,10 +77,13 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 - **Cross-entropy**: `chunk_loss`
 - **MoE experts**: `fused_npu`
 - **HyperParallel (optional)**: set `model.accelerator.fsdp_config.fsdp_mode: hyper_fsdp2` and/or `model.optimizer.type: hyper_muon`.
+- **GLM-5.3-Flash (`glm5_next`)**: prototype eager KDA/DSA + mHC via VeomniOp (`eager`/`cann`, where `cann` requires `cann_ops_transformer`); EP via routed experts; Ulysses SP (KDA head-shard + DSA hybrid); CP refused (`cp_size=1`); packing/`dyn_bsz` multi-sample unsupported; Switch-style LB refused; DSA/KDA NPU fused ops not wired yet. Configs: `configs/text/glm5_next.yaml`, `configs/multimodal/glm5_next/glm5_next.yaml`.
 
 ### Gemma 4 (26B-A4B)
 
-Gemma 4 needs three deviations from the defaults above; `configs/text/gemma4.yaml` already sets them.
+#### Text-only training
+
+Use [the text recipe](../../configs/text/gemma4.yaml) for the language tower. It sets the following three options.
 
 - **`rms_norm_implementation: eager`** — the fused `rms_norm/deepseek_v4` row resolves to
   `torch_npu` and rejects the dtype pair FSDP2 mixed precision hands it: the norm contract
@@ -98,7 +101,7 @@ Gemma 4 needs three deviations from the defaults above; `configs/text/gemma4.yam
   faster choice; the two are not numerically interchangeable (measured loss/grad_norm drift
   1e-3 .. 2e-2), so switch between them only together with a fresh parity baseline.
 
-Parallelism on this checkpoint:
+Text-only parallelism:
 
 | Feature | Status on Ascend |
 |---|---|
@@ -118,6 +121,36 @@ once per nonempty layer. Sharded experts reuse the host offsets from all-to-all 
 FSDP2 can cast routing weights to BF16 at the sharded expert boundary. EP combine also
 accumulates weighted contributions in FP32, while the local loop rounds each contribution
 to the hidden dtype before adding it.
+
+#### Image and video SFT
+
+Use [the multimodal recipe](../../configs/multimodal/gemma4.yaml) with a local Gemma 4
+26B-A4B model and its processor. The vision path requires `ulysses_size: 1`. Use eager
+attention for bidirectional visual blocks on sliding layers. The text-only FlashAttention
+and SP2 results above do not apply here. Keep eager RMSNorm and cross entropy. This
+recipe does not support audio or per-layer embeddings.
+
+```bash
+bash train.sh tasks/train_vlm.py configs/multimodal/gemma4.yaml \
+    --model.model_path /path/to/gemma-4-26B-A4B \
+    --data.train_path /path/to/gemma4_sft.jsonl
+```
+
+Provide one conversation per JSONL record. Place images and videos in their respective
+arrays in placeholder order. For example, a record with one image and one video looks like this:
+
+```json
+{"messages":[{"role":"user","content":[{"type":"image"},{"type":"video"},{"type":"text","text":"What changed?"}]},{"role":"assistant","content":"The light turned green."}],"images":["frame.jpg"],"videos":["clip.mp4"]}
+```
+
+The Gemma 4 transform expands visual placeholders through the processor. Only assistant
+turns contribute to loss. Set `loss_mask` to 0 to exclude an assistant turn. A sample
+exceeding `max_seq_len` is rejected to avoid splitting a visual block. Set
+`train.freeze_vit` to freeze the vision encoder while training the projection.
+
+The image and video paths have been checked against HF using a tiny model. The
+two-rank EP1 and EP2 training checks used synthetic images and text. These checks
+do not establish full-checkpoint accuracy or BF16 equivalence across EP sizes.
 
 ## Typical Launch & Profiling
 

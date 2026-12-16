@@ -15,7 +15,7 @@
 # Upstream-Module: transformers.models.gemma4.modeling_gemma4
 # Base-Transformers-Version: 5.24.1
 
-"""Gemma 4 text modeling that calls local ``VeomniOp`` handles.
+"""Gemma 4 text and image/video modeling that calls local ``VeomniOp`` handles.
 
 Differences from the Gemma 3 port that this file encodes, each with the row it
 binds instead of the Gemma 3 one:
@@ -46,9 +46,8 @@ binds instead of the Gemma 3 one:
   checkpoint and must survive ``load_state_dict``.
 
 Not implemented here (explicitly rejected rather than silently approximated):
-Per-Layer Embeddings (``hidden_size_per_layer_input != 0``) and the
-multimodal towers. The 26B-A4B checkpoint config sets the PLE width to 0 and
-this file targets the text model; a config that asks for PLE raises.
+Per-Layer Embeddings (``hidden_size_per_layer_input != 0``) and audio.
+The 26B-A4B checkpoint uses a vision tower and no audio or PLE.
 
 Also not ported: Hugging Face's ``_maybe_slice_kv_shared_inputs`` drops the
 unselected prompt positions for ``logits_to_keep`` once the stack reaches the
@@ -64,19 +63,20 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
 from transformers.masking_utils import create_masks_for_generate
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
-from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig, Gemma4VisionConfig
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
-from transformers.utils.generic import maybe_autocast
+from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from veomni.distributed.parallel_state import get_parallel_state
@@ -94,6 +94,8 @@ from veomni.models.utils.mask_utils import create_causal_mask, create_sliding_wi
 from veomni.ops import VeomniOp
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import FusedLinearAuxOutput, FusedLinearAuxOutputMixin
+
+from .configuration_gemma4 import Gemma4Config
 
 
 # ======================================================================
@@ -675,7 +677,9 @@ class Gemma4PreTrainedModel(PreTrainedModel):
     def activation_checkpointing_enable(self, activation_checkpointing_kwargs=None, every_n_layers=1, offload=False):
         # Reentrant checkpointing runs the KV producer under no_grad. Its
         # side-channel dictionary cannot carry gradients back from reuse layers.
-        if self.config.num_kv_shared_layers and (activation_checkpointing_kwargs or {}).get("use_reentrant", False):
+        if getattr(self.config.get_text_config(), "num_kv_shared_layers", 0) and (
+            activation_checkpointing_kwargs or {}
+        ).get("use_reentrant", False):
             raise ValueError("Gemma4 shared KV requires non-reentrant activation checkpointing.")
         return super().activation_checkpointing_enable(activation_checkpointing_kwargs, every_n_layers, offload)
 
@@ -697,11 +701,20 @@ class Gemma4PreTrainedModel(PreTrainedModel):
             init.ones_(module.scale)
             init.ones_(module.per_expert_scale)
         elif isinstance(module, Gemma4TextExperts):
-            std = self.config.initializer_range
+            std = self.config.get_text_config().initializer_range
             init.normal_(module.gate_up_proj, mean=0.0, std=std)
             init.normal_(module.down_proj, mean=0.0, std=std)
         elif isinstance(module, Gemma4TextDecoderLayer):
             init.ones_(module.layer_scalar)
+        elif isinstance(module, Gemma4VisionPatchEmbedder):
+            init.ones_(module.position_embedding_table)
+        elif isinstance(module, Gemma4ClippableLinear) and module.use_clipped_linears:
+            for prefix in ("input", "output"):
+                init.constant_(getattr(module, prefix + "_min"), -float("inf"))
+                init.constant_(getattr(module, prefix + "_max"), float("inf"))
+        elif isinstance(module, Gemma4VisionModel) and module.config.standardize:
+            init.zeros_(module.std_bias)
+            init.ones_(module.std_scale)
 
 
 # ======================================================================
@@ -1049,8 +1062,886 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
         return _get_parallel_plan(text_module_prefix="model")
 
 
+# Vision encoder and projector adapted from Transformers 5.24.1.
+class Gemma4ClippableLinear(nn.Module):
+    def __init__(
+        self,
+        config: Gemma4VisionConfig,
+        in_features: int,
+        out_features: int,
+    ) -> None:
+        super().__init__()
+        self.use_clipped_linears = config.use_clipped_linears
+        self.linear = nn.Linear(in_features, out_features, bias=False)
+
+        if self.use_clipped_linears:
+            self.input_min = nn.Buffer(torch.tensor(-float("inf")))
+            self.input_max = nn.Buffer(torch.tensor(float("inf")))
+            self.output_min = nn.Buffer(torch.tensor(-float("inf")))
+            self.output_max = nn.Buffer(torch.tensor(float("inf")))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.use_clipped_linears:
+            hidden_states = torch.clamp(hidden_states, self.input_min, self.input_max)
+
+        hidden_states = self.linear(hidden_states)
+
+        if self.use_clipped_linears:
+            hidden_states = torch.clamp(hidden_states, self.output_min, self.output_max)
+
+        return hidden_states
+
+
+class Gemma4VisionPatchEmbedder(nn.Module):
+    def __init__(self, config: Gemma4VisionConfig):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.patch_size = config.patch_size
+        self.position_embedding_size = config.position_embedding_size
+
+        self.input_proj = nn.Linear(3 * self.patch_size**2, self.hidden_size, bias=False)
+        self.position_embedding_table = nn.Parameter(torch.ones(2, self.position_embedding_size, self.hidden_size))
+
+    def _position_embeddings(self, pixel_position_ids: torch.Tensor, padding_positions: torch.Tensor) -> torch.Tensor:
+        """Compute 2-D patch position embeddings via embedding lookup.
+
+        ``pixel_position_ids`` has shape ``(batch, num_patches, 2)`` where the
+        last dimension holds (x, y) indices into ``position_embedding_table``
+        (shape ``(2, position_embedding_size, hidden_size)``).  The result is the
+        sum of the x- and y-embeddings for each patch.
+        """
+        # Clamp only the lower bound: negative values encode padding and must be
+        # mapped to a valid index before lookup (padding embeddings are zeroed
+        # out unconditionally below).  Valid positions are always in-range by
+        # construction, so no upper-bound clamping is needed.
+        clamped_positions = pixel_position_ids.clamp(min=0)
+        # position_embedding_table: (2, position_embedding_size, hidden_size)
+        # clamped_positions[..., 0]: (batch, num_patches) — x indices
+        # clamped_positions[..., 1]: (batch, num_patches) — y indices
+        x_emb = F.embedding(clamped_positions[..., 0], self.position_embedding_table[0])
+        y_emb = F.embedding(clamped_positions[..., 1], self.position_embedding_table[1])
+        position_embeddings = x_emb + y_emb
+        position_embeddings = torch.where(padding_positions.unsqueeze(-1), 0.0, position_embeddings)
+        return position_embeddings
+
+    def forward(
+        self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor, padding_positions: torch.Tensor
+    ) -> torch.Tensor:
+        # Gemma4 applies no normalization and instead scales in model code
+        pixel_values = 2 * (pixel_values - 0.5)
+        if (target_dtype := self.input_proj.weight.dtype).is_floating_point:
+            pixel_values = pixel_values.to(target_dtype)
+        hidden_states = self.input_proj(pixel_values)
+        position_embeddings = self._position_embeddings(pixel_position_ids, padding_positions)
+        return hidden_states + position_embeddings
+
+
+class Gemma4VisionPooler(nn.Module):
+    """Spatial pooling and ``sqrt(hidden_size)`` scaling for vision encodings.
+
+    The scaling expands the activation magnitude, which can exceed the float16 range, so it is
+    computed in float32 and the pooled features are returned in float32. The caller
+    (``Gemma4VisionModel.forward``) standardizes them and casts back to the working dtype.
+    """
+
+    def __init__(self, config: Gemma4VisionConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.root_hidden_size = self.hidden_size**0.5
+
+    def _avg_pool_by_positions(
+        self, hidden_states: torch.Tensor, pixel_position_ids: torch.Tensor, length: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        2D spatial pooling according to patch positions.
+        Pools the input tokens by averaging patches within a `k^2` grid, where `k` is determined by the ratio between
+        input and output lengths
+        """
+        input_seq_len = hidden_states.shape[1]
+        k = int((input_seq_len // length) ** 0.5)
+        k_squared = k**2
+        if k_squared * length != input_seq_len:
+            raise ValueError(
+                f"Cannot pool {hidden_states.shape} to {length}: {k=}^2 times {length=} must be {input_seq_len}."
+            )
+
+        # Clamp padding positions (which are -1) to 0 so they don't break one_hot.
+        # Padding patches have zero hidden states so they contribute nothing to the average.
+        clamped_positions = pixel_position_ids.clamp(min=0)
+        max_x = clamped_positions[..., 0].max(dim=-1, keepdim=True)[0] + 1
+        kernel_idxs = torch.div(clamped_positions, k, rounding_mode="floor")
+        kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
+        weights = F.one_hot(kernel_idxs.long(), length).float() / k_squared
+        output = weights.transpose(1, 2) @ hidden_states.float()
+        mask = torch.logical_not((weights == 0).all(dim=1))
+        return output.to(hidden_states.dtype), mask
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pixel_position_ids: torch.Tensor,
+        padding_positions: torch.Tensor,
+        output_length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if output_length > hidden_states.shape[1]:
+            raise ValueError(
+                f"Cannot output more soft tokens (requested {output_length}) than there are patches"
+                f" ({hidden_states.shape[1]}). Change the value of `num_soft_tokens` when processing."
+            )
+
+        hidden_states = hidden_states.masked_fill(padding_positions.unsqueeze(-1), 0.0)
+
+        if hidden_states.shape[1] == output_length:
+            padding_positions = ~padding_positions
+        else:
+            hidden_states, padding_positions = self._avg_pool_by_positions(
+                hidden_states, pixel_position_ids, output_length
+            )
+
+        # Scale in float32 and return float32: the sqrt(hidden_size) scaling can push the
+        # activations past the float16 range (max 65504), so the magnitude is kept in float32
+        # until the caller standardizes it.
+        hidden_states = hidden_states.float() * self.root_hidden_size
+        return hidden_states, padding_positions
+
+
+class Gemma4VisionMLP(nn.Module):
+    def __init__(self, config: Gemma4VisionConfig):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.gate_proj = Gemma4ClippableLinear(config, self.hidden_size, self.intermediate_size)
+        self.up_proj = Gemma4ClippableLinear(config, self.hidden_size, self.intermediate_size)
+        self.down_proj = Gemma4ClippableLinear(config, self.intermediate_size, self.hidden_size)
+        self.act_fn = ACT2FN[config.hidden_activation]
+
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
+
+
+class Gemma4VisionRotaryEmbedding(nn.Module):
+    """
+    Simple axial 2D rope with same freqs used for H and W grids. The freqs are
+    pre-computed using `head-dim//4` which is later used to concat H and W positions.
+    The final angles rotate over the whole head dim, no partial rotation involved.
+    """
+
+    def __init__(self, config: Gemma4VisionConfig, device=None):
+        super().__init__()
+        self.config = config
+
+        self.rope_type = self.config.rope_parameters["rope_type"]
+        rope_init_fn: Callable = self.compute_axial_rope_parameters
+        if self.rope_type != "axial":
+            raise ValueError(f"{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}")
+        inv_freq, self.attention_scaling = rope_init_fn(self.config)
+
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
+        self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+
+    @staticmethod
+    def compute_axial_rope_parameters(config: Gemma4VisionConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.rope_parameters["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        spatial_dim = dim // 2
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
+        return inv_freq.to(device), attention_factor
+
+    def forward(self, x, position_ids):
+        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        cos = freqs.cos() * self.attention_scaling
+        sin = freqs.sin() * self.attention_scaling
+
+        cos = self.recomposition_frequencies(cos)
+        sin = self.recomposition_frequencies(sin)
+        return cos.to(x.dtype), sin.to(x.dtype)
+
+    # Ignore copy
+    def recomposition_frequencies(self, freq):
+        """
+        Recompose the frequencies into the final spatial layout used per each grid.
+        """
+        # in contrast to other 2D rope modules, interleave grids as H-H-W-W
+        freq_h, freq_w = freq[:, :, 0], freq[:, :, 1]
+        return torch.cat([freq_h, freq_h, freq_w, freq_w], dim=-1)
+
+
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1):
+    """Applies Rotary Position Embedding to the query and key tensors.
+
+    Args:
+        x (`torch.Tensor`): The tensor to embed.
+        cos (`torch.Tensor`): The cosine part of the rotary embedding.
+        sin (`torch.Tensor`): The sine part of the rotary embedding.
+        unsqueeze_dim (`int`, *optional*, defaults to 1):
+            The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
+            sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
+            that cos[position_ids] and sin[position_ids] have the shape [batch_size, seq_len, head_dim]. Then, if q and
+            k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
+            cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
+            the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
+    Returns:
+        `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
+    """
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    return (x * cos) + (rotate_half(x) * sin)
+
+
+def apply_multidimensional_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+    unsqueeze_dim: int = 2,
+) -> torch.Tensor:
+    """Applies multidimensional RoPE to inputs.
+
+    Args:
+        x (`torch.Tensor`): The tensor to embed.
+        cos (`torch.Tensor`): The cosine part of the rotary embedding.
+        sin (`torch.Tensor`): The sine part of the rotary embedding.
+        position_ids (`torch.Tensor`, *optional*):
+            If position_ids.ndim + 2 == x.ndim, then this function passes through to `apply_rotary_pos_emb()`.
+            Otherwise, position_ids is used to split the inputs, x, into multiple pieces, where each piece is fed to
+            `apply_rotary_pos_emb()`, and then concatenated back together.
+        unsqueeze_dim (`int`, *optional*, defaults to 1):
+            The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
+            sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
+            that cos[position_ids] and sin[position_ids] have the shape [batch_size, seq_len, head_dim]. Then, if q and
+            k have the shape [batch_size, heads, seq_len, head_dim], then setting unsqueeze_dim=1 makes
+            cos[position_ids] and sin[position_ids] broadcastable to the shapes of q and k. Similarly, if q and k have
+            the shape [batch_size, seq_len, heads, head_dim], then set unsqueeze_dim=2.
+
+    Returns:
+      Tensor of shape [B, L, N, H] with RoPE applied.
+    """
+    ndim = position_ids.shape[-1]
+    num_input_channels = x.shape[-1]
+    num_rotated_channels_per_dim = 2 * (num_input_channels // (2 * ndim))
+
+    if num_rotated_channels_per_dim <= 0:
+        raise ValueError(
+            "Invalid configuration: num_rotated_channels_per_dim must be > 0, got"
+            f" {num_rotated_channels_per_dim} (num_input_channels={num_input_channels},"
+            f" ndim={ndim})"
+        )
+
+    # Correctly split the input tensor into ndim parts
+    split_sizes = [num_rotated_channels_per_dim] * ndim
+    x_parts = torch.split(x, split_sizes, dim=-1)
+    cos_parts = torch.split(cos, split_sizes, dim=-1)
+    sin_parts = torch.split(sin, split_sizes, dim=-1)
+    y_parts = [
+        apply_rotary_pos_emb(
+            x=x_parts[k],
+            cos=cos_parts[k],
+            sin=sin_parts[k],
+            unsqueeze_dim=unsqueeze_dim,
+        )
+        for k in range(ndim)
+    ]
+    return torch.cat(y_parts, dim=-1)
+
+
+class Gemma4VisionAttention(nn.Module):
+    """Multi-headed attention from 'Attention Is All You Need' paper"""
+
+    def __init__(self, config: Gemma4VisionConfig, layer_idx: int):
+        super().__init__()
+        self.layer_type = config.layer_types[layer_idx] if hasattr(config, "layer_types") else None
+        self.config = config
+        self.layer_idx = layer_idx
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+        self.scaling = 1.0
+        self.attention_dropout = self.config.attention_dropout
+        self.is_causal = False
+        self.veomni_attn = VeomniOp("attention", "standard", config.ops_config.attn_implementation)
+        self.q_proj = Gemma4ClippableLinear(config, config.hidden_size, config.num_attention_heads * self.head_dim)
+        self.k_proj = Gemma4ClippableLinear(config, config.hidden_size, config.num_key_value_heads * self.head_dim)
+        self.v_proj = Gemma4ClippableLinear(config, config.hidden_size, config.num_key_value_heads * self.head_dim)
+        self.o_proj = Gemma4ClippableLinear(config, config.num_attention_heads * self.head_dim, config.hidden_size)
+
+        self.q_norm = Gemma4RMSNorm(dim=config.head_dim, eps=config.rms_norm_eps, config=config)
+        self.k_norm = Gemma4RMSNorm(dim=config.head_dim, eps=config.rms_norm_eps, config=config)
+        self.v_norm = Gemma4RMSNorm(self.head_dim, eps=config.rms_norm_eps, config=config, with_scale=False)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: torch.Tensor = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor] | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        cos, sin = position_embeddings
+
+        query_states = self.q_proj(hidden_states).view(hidden_shape)
+        query_states = self.q_norm(query_states)
+        query_states = apply_multidimensional_rope(query_states, cos, sin, position_ids)
+        query_states = query_states.transpose(1, 2)
+
+        key_states = self.k_proj(hidden_states).view(hidden_shape)
+        key_states = self.k_norm(key_states)
+        key_states = apply_multidimensional_rope(key_states, cos, sin, position_ids)
+        key_states = key_states.transpose(1, 2)
+
+        value_states = self.v_proj(hidden_states).view(hidden_shape)
+        value_states = self.v_norm(value_states)
+        value_states = value_states.transpose(1, 2)
+
+        attn_output, attn_weights = self.veomni_attn(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+
+class Gemma4VisionEncoderLayer(GradientCheckpointingLayer):
+    def __init__(self, config: Gemma4VisionConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.layer_idx = layer_idx
+        self.self_attn = Gemma4VisionAttention(config=config, layer_idx=layer_idx)
+        self.mlp = Gemma4VisionMLP(config)
+        self.input_layernorm = Gemma4RMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.post_attention_layernorm = Gemma4RMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.pre_feedforward_layernorm = Gemma4RMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+        self.post_feedforward_layernorm = Gemma4RMSNorm(self.hidden_size, eps=config.rms_norm_eps, config=config)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: torch.Tensor = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        residual = hidden_states
+
+        hidden_states = self.input_layernorm(hidden_states)
+
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+        return hidden_states
+
+
+class Gemma4VisionEncoder(nn.Module):
+    def __init__(self, config: Gemma4VisionConfig):
+        super().__init__()
+        self.config = config
+        self.num_layers = config.num_hidden_layers
+        self.rotary_emb = Gemma4VisionRotaryEmbedding(config)
+        self.layers = nn.ModuleList(
+            [Gemma4VisionEncoderLayer(config=config, layer_idx=i) for i in range(self.num_layers)]
+        )
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        pixel_position_ids: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPast:
+        r"""
+        pixel_position_ids (torch.Tensor):
+            Patch positions as (x, y) coordinates in the image as [batch, num_patches, 2].
+        """
+        attention_mask = attention_mask[:, None, None, :]
+
+        # embed positions
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, pixel_position_ids)
+
+        # decoder layers
+        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=attention_mask,
+                position_embeddings=position_embeddings,
+                position_ids=pixel_position_ids,
+                **kwargs,
+            )
+
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states)
+
+
+class Gemma4VisionModel(Gemma4PreTrainedModel):
+    """The Gemma 4 Vision Encoder."""
+
+    config: Gemma4VisionConfig
+    _no_split_modules = ["Gemma4VisionEncoderLayer"]
+    _can_record_outputs = {
+        "hidden_states": Gemma4VisionEncoderLayer,
+        "attentions": Gemma4VisionAttention,
+    }
+
+    def __init__(self, config: Gemma4VisionConfig):
+        super().__init__(config)
+        self.patch_embedder = Gemma4VisionPatchEmbedder(config)
+        self.encoder = Gemma4VisionEncoder(config)
+        self.pooler = Gemma4VisionPooler(config)
+
+        if self.config.standardize:
+            self.std_bias = nn.Buffer(torch.empty(self.config.hidden_size))
+            self.std_scale = nn.Buffer(torch.empty(self.config.hidden_size))
+
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring(custom_intro="Encodes image pixels to soft tokens from patches.")
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        pixel_position_ids: torch.LongTensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPast:
+        r"""
+        pixel_values (`torch.Tensor` or `list[torch.Tensor]`):
+            Padded patch vectors of shape (images, patches, 3 * patch_size ** 2).
+        pixel_position_ids (`torch.LongTensor` of shape `(batch_size, max_patches, 2)`):
+            The patch positions as (x, y) coordinates in the image. Padding patches are indicated by (-1, -1).
+        """
+        pooling_kernel_size = self.config.pooling_kernel_size
+        output_length = pixel_values.shape[-2] // (pooling_kernel_size * pooling_kernel_size)
+
+        padding_positions = (pixel_position_ids == -1).all(dim=-1)
+        pool_indices = kwargs.pop("pool_indices", None)
+        inputs_embeds = self.patch_embedder(pixel_values, pixel_position_ids, padding_positions)
+        output = self.encoder(
+            inputs_embeds=inputs_embeds,
+            attention_mask=~padding_positions,  # encoder expects True=valid, padding_positions is True=padding
+            pixel_position_ids=pixel_position_ids,
+            **kwargs,
+        )
+
+        hidden_states, pooler_mask = self.pooler(
+            hidden_states=output.last_hidden_state,
+            pixel_position_ids=pixel_position_ids,
+            padding_positions=padding_positions,
+            output_length=output_length,
+        )
+
+        # Strip padding tokens. pooler_mask is True = valid, False = padding.
+        if pool_indices is None:
+            hidden_states = hidden_states[pooler_mask]
+        else:
+            hidden_states = hidden_states.flatten(0, 1).index_select(0, pool_indices)
+
+        # The pooler returns float32-scaled features. Standardize in float32 (the std_bias
+        # subtraction cancels large values) and cast back to the working dtype.
+        if self.config.standardize:
+            hidden_states = (hidden_states - self.std_bias.float()) * self.std_scale.float()
+        hidden_states = hidden_states.to(inputs_embeds.dtype)
+
+        return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
+
+
+class Gemma4MultimodalEmbedder(nn.Module):
+    """Embeds token ids or soft tokens for multimodal content into language model space."""
+
+    def __init__(
+        self,
+        multimodal_config: Gemma4VisionConfig,
+        text_config: Gemma4TextConfig,
+    ):
+        super().__init__()
+
+        self.multimodal_hidden_size = getattr(multimodal_config, "output_proj_dims", multimodal_config.hidden_size)
+        self.eps = multimodal_config.rms_norm_eps
+        self.text_hidden_size = text_config.hidden_size
+        self.embedding_projection = nn.Linear(self.multimodal_hidden_size, self.text_hidden_size, bias=False)
+        self.embedding_pre_projection_norm = Gemma4RMSNorm(self.multimodal_hidden_size, eps=self.eps, with_scale=False)
+
+    def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        """Embeds token ids or soft tokens for multimodal content into language model space.
+        Args:
+            inputs_embeds: A torch.Tensor containing the soft tokens to embed.
+        Returns:
+            A torch.Tensor of embeddings with shape `[batch_size, seq_len, self.config.text_config.hidden_size]`.
+        """
+        embs_normed = self.embedding_pre_projection_norm(inputs_embeds)
+        return self.embedding_projection(embs_normed)
+
+
+def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
+    """Validate media spans and precompute compact pooling and insertion indices on CPU."""
+    metadata = {}
+    area = kernel_size**2
+    for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+        mask = batch.get(kind + "_mask")
+        locations = mask.flatten().nonzero().flatten() if mask is not None else torch.empty(0, dtype=torch.long)
+        if key not in batch:
+            if locations.numel():
+                raise ValueError(f"Missing {kind} pixels for placeholder tokens.")
+            continue
+        positions = batch[kind + "_position_ids"]
+        if positions.shape[:-1] != batch[key].shape[:-1] or positions.shape[1] % area:
+            raise ValueError(f"Invalid {kind} patch layout.")
+        counts = (positions != -1).all(-1).sum(-1)
+        if (counts % area).any() or (counts == 0).any():
+            raise ValueError(f"Incomplete {kind} pooling block.")
+        lengths = counts // area
+        if kind == "video" and batch["num_frames_per_video"].sum() != len(lengths):
+            raise ValueError("Video frame counts do not match the patch batch.")
+        width = positions.shape[1] // area
+        indices = (torch.arange(width)[None, :] < lengths[:, None]).flatten().nonzero().flatten()
+        if indices.numel() != locations.numel():
+            raise ValueError(f"{kind} features and tokens do not match.")
+        metadata[kind] = {"indices": indices, "locations": locations}
+    batch["multimodal_metadata"] = metadata
+
+
+def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
+    """Allow forward edges within one visual block only on local layers."""
+    masks = create_gemma4_masks(
+        config,
+        embeds,
+        mask,
+        cache,
+        positions,
+        kwargs.get("cu_seq_lens_q"),
+        config.ops_config.attn_implementation,
+        kwargs.get("packed_sequence_slices"),
+    )
+    if types is None or config.use_bidirectional_attention != "vision":
+        return masks
+    visual = (types == 1) | (types == 2)
+    if mask is not None:
+        visual = visual & mask.bool()
+    starts = ~visual
+    if (cu := kwargs.get("cu_seq_lens_q")) is not None:
+        # cu can describe either one layout shared by every row or the flattened batch.
+        boundaries = torch.zeros_like(visual).flatten().index_fill_(0, cu[:-1].long(), True).view_as(visual)
+        if visual.shape[0] > 1:
+            boundaries = torch.where(cu[-1:] == visual.shape[1], boundaries[:1], boundaries)
+        starts = starts | boundaries
+    blocks = starts.int().cumsum(-1)
+    same = (blocks[:, :, None] == blocks[:, None, :]) & visual[:, :, None] & visual[:, None, :]
+    # The causal sliding mask already contains all eligible backward edges.
+    extra = same.triu(1)[:, None]
+    local = masks["sliding_attention"]
+    masks["sliding_attention"] = local.masked_fill(extra, True if local.dtype == torch.bool else 0.0)
+    return masks
+
+
+class Gemma4Model(Gemma4PreTrainedModel):
+    """Gemma 4 vision-language backbone with the native composite checkpoint layout."""
+
+    config: Gemma4Config
+    _no_split_modules = ["Gemma4VisionEncoderLayer", "Gemma4TextDecoderLayer"]
+
+    def __init__(self, config):
+        super().__init__(config)
+        if config.audio_config is not None:
+            raise NotImplementedError("Gemma 4 audio is not supported by the 26B-A4B vision recipe.")
+        if config.vision_config is None:
+            raise ValueError("Gemma 4 requires vision_config or explicit text_only=True.")
+        for tower in (config.vision_config, config.text_config):
+            if tower.ops_config.attn_implementation.removeprefix("veomni_") not in ("eager", "sdpa"):
+                raise ValueError("Gemma 4 vision blocks require eager or SDPA attention for bidirectional masks.")
+        self.vision_tower = Gemma4VisionModel(config.vision_config)
+        self.language_model = Gemma4TextModel(config.text_config)
+        self.embed_vision = Gemma4MultimodalEmbedder(config.vision_config, config.text_config)
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.language_model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.language_model.embed_tokens = value
+
+    def get_parallel_plan(self):
+        from .parallel_plan import get_parallel_plan
+
+        return get_parallel_plan(text_module_prefix="language_model")
+
+    def _insert(self, embeds, kind, pixels, positions, mask, metadata):
+        # FSDP peers must execute the same number of tower calls, even on text-only ranks.
+        if pixels is None:
+            if metadata is None and mask is not None and mask.device.type == "cpu" and mask.any():
+                raise ValueError(f"Missing {kind} pixels for placeholder tokens.")
+            if get_parallel_state().fsdp_enabled:
+                cfg = self.config.vision_config
+                axis = torch.arange(cfg.pooling_kernel_size, device=embeds.device)
+                grid = torch.cartesian_prod(axis, axis).flip(-1).unsqueeze(0)
+                dummy = embeds.new_zeros(1, grid.shape[1], 3 * cfg.patch_size**2)
+                features = self.vision_tower(dummy, grid, pool_indices=axis[:1]).last_hidden_state
+                embeds = embeds + self.embed_vision(features).sum() * 0.0
+            return embeds
+        if positions is None:
+            raise ValueError(f"Missing {kind}_position_ids.")
+        if metadata is None:
+            indices, locations = None, mask.flatten().nonzero().flatten()
+        else:
+            indices, locations = metadata[kind]["indices"], metadata[kind]["locations"]
+        hidden = self.vision_tower(pixels, positions, pool_indices=indices).last_hidden_state
+        features = self.embed_vision(hidden).to(embeds.dtype)
+        if locations.numel() != features.shape[0]:
+            raise ValueError(f"{kind} features and tokens do not match.")
+        return embeds.flatten(0, 1).index_copy(0, locations, features).view_as(embeds)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        input_ids=None,
+        pixel_values=None,
+        pixel_values_videos=None,
+        image_position_ids=None,
+        video_position_ids=None,
+        num_frames_per_video=None,
+        mm_token_type_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        image_mask=None,
+        video_mask=None,
+        multimodal_metadata=None,
+        **kwargs,
+    ):
+        if get_parallel_state().sp_enabled:
+            raise NotImplementedError("Gemma 4 vision training requires ulysses_size=1.")
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds.")
+        if kwargs.get("mm_encoder_outputs") is not None:
+            raise NotImplementedError("Precomputed Gemma 4 encoder outputs are not supported.")
+        if kwargs.get("input_features") is not None:
+            raise NotImplementedError("Audio is not supported.")
+        if pixel_values_videos is not None and num_frames_per_video is None:
+            raise ValueError("Video inputs require num_frames_per_video.")
+        if input_ids is not None:
+            if image_mask is None:
+                image_mask = input_ids == self.config.image_token_id
+            if video_mask is None:
+                video_mask = input_ids == self.config.video_token_id
+            tokens = input_ids.masked_fill(image_mask | video_mask, self.config.text_config.pad_token_id)
+            inputs_embeds = self.get_input_embeddings()(tokens)
+        elif (pixel_values is not None and image_mask is None) or (
+            pixel_values_videos is not None and video_mask is None
+        ):
+            raise ValueError("Media with inputs_embeds requires explicit placeholder masks.")
+        embeds = self._insert(
+            inputs_embeds, "image", pixel_values, image_position_ids, image_mask, multimodal_metadata
+        )
+        embeds = self._insert(
+            embeds, "video", pixel_values_videos, video_position_ids, video_mask, multimodal_metadata
+        )
+        if mm_token_type_ids is None and (pixel_values is not None or pixel_values_videos is not None):
+            mm_token_type_ids = torch.zeros(embeds.shape[:2], device=embeds.device, dtype=torch.long)
+            if image_mask is not None:
+                mm_token_type_ids.masked_fill_(image_mask, 1)
+            if video_mask is not None:
+                mm_token_type_ids.masked_fill_(video_mask, 2)
+        if position_ids is None:
+            offset = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(embeds.shape[1], device=embeds.device)[None] + offset
+        if (
+            not isinstance(attention_mask, dict)
+            and mm_token_type_ids is not None
+            and mm_token_type_ids.shape[-1] == embeds.shape[1]
+        ):
+            attention_mask = _vision_masks(
+                self.config.text_config, embeds, attention_mask, cache, position_ids, mm_token_type_ids, kwargs
+            )
+        return self.language_model(
+            inputs_embeds=embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+
+class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
+    """Image/video conditional generation and assistant-only SFT for Gemma 4."""
+
+    config: Gemma4Config
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+    _no_split_modules = Gemma4Model._no_split_modules
+    accepts_loss_kwargs = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.model = Gemma4Model(config)
+        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.veomni_ce = VeomniOp(
+            "cross_entropy_loss", "standard", config.ops_config.cross_entropy_loss_implementation
+        )
+        if self.veomni_ce.impl in ("chunk_loss", "liger_kernel"):
+            raise ValueError("Gemma 4 multimodal training requires eager cross entropy for softcapped logits.")
+        self.loss_function = partial(ForCausalLMLoss, op=self.veomni_ce)
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.model.get_input_embeddings()
+
+    def set_input_embeddings(self, value):
+        self.model.set_input_embeddings(value)
+
+    def get_position_id_func(self):
+        return get_gemma4_position_ids
+
+    def get_extra_collate_infos(self):
+        return {
+            "mm_token_type_ids": (-1, False, 0, 1),
+            **dict.fromkeys(
+                (
+                    "pixel_values",
+                    "image_position_ids",
+                    "pixel_values_videos",
+                    "video_position_ids",
+                    "num_frames_per_video",
+                ),
+                (0, False, None, None),
+            ),
+        }
+
+    def get_metadata_collate_func(self):
+        return partial(collate_gemma4_metadata, kernel_size=self.config.vision_config.pooling_kernel_size)
+
+    def get_parallel_plan(self):
+        from .parallel_plan import get_parallel_plan
+
+        return get_parallel_plan(text_module_prefix="model.language_model")
+
+    @can_return_tuple
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        pixel_values_videos=None,
+        image_position_ids=None,
+        video_position_ids=None,
+        num_frames_per_video=None,
+        mm_token_type_ids=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        **kwargs,
+    ):
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_position_ids=image_position_ids,
+            video_position_ids=video_position_ids,
+            num_frames_per_video=num_frames_per_video,
+            mm_token_type_ids=mm_token_type_ids,
+            **kwargs,
+        )
+        hidden = outputs.last_hidden_state
+        if labels is None:
+            keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            hidden = hidden[:, keep, :]
+        logits = self.lm_head(hidden)
+        cap = self.config.text_config.final_logit_softcapping
+        if cap is not None:
+            logits = torch.tanh(logits / cap) * cap
+        loss = None
+        if labels is not None:
+            loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs)
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+    def prepare_inputs_for_generation(self, input_ids, use_cache=True, is_first_iteration=False, **kwargs):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
+        )
+        if use_cache and not is_first_iteration:
+            for key in (
+                "pixel_values",
+                "pixel_values_videos",
+                "image_position_ids",
+                "video_position_ids",
+                "num_frames_per_video",
+                "mm_token_type_ids",
+                "image_mask",
+                "video_mask",
+                "multimodal_metadata",
+            ):
+                inputs.pop(key, None)
+        elif not use_cache:
+            for key in ("mm_token_type_ids", "image_mask", "video_mask"):
+                if (values := inputs.get(key)) is not None and values.shape[-1] < input_ids.shape[-1]:
+                    inputs[key] = F.pad(values, (0, input_ids.shape[-1] - values.shape[-1]))
+        return inputs
+
+
 __all__ = [
+    "Gemma4ForCausalLM",
+    "Gemma4ForConditionalGeneration",
+    "Gemma4Model",
     "Gemma4PreTrainedModel",
     "Gemma4TextModel",
-    "Gemma4ForCausalLM",
+    "Gemma4VisionModel",
 ]

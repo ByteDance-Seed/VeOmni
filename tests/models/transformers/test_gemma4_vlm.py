@@ -1,0 +1,236 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Gemma 4 image/video training, packed attention and checkpoint layout tests."""
+
+import pytest
+import torch
+from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
+
+from tests.models.tiny_configs import tiny_gemma4_config
+from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.data import MainCollator
+from veomni.models import get_model_class
+
+
+def _model():
+    cfg = tiny_gemma4_config()
+    cfg._set_ops_implementation(make_eager_ops_config())
+    return get_model_class(cfg)(cfg)
+
+
+def _sample(kind):
+    ids = [2, 5]
+    batch = {}
+    grid = torch.tensor([[x, y] for y in range(2) for x in range(4)])
+    if kind in ("image", "both"):
+        ids.extend([123, 120, 120, 124])
+        batch.update(
+            pixel_values=torch.rand(1, 12, 12), image_position_ids=torch.cat([grid, torch.full((4, 2), -1)])[None]
+        )
+    if kind in ("video", "both"):
+        ids.extend([123, 121, 121, 124, 7, 123, 121, 121, 124])
+        batch.update(
+            pixel_values_videos=torch.rand(2, 8, 12),
+            video_position_ids=grid.repeat(2, 1, 1),
+            num_frames_per_video=torch.tensor([2]),
+        )
+    ids.extend([9, 10, 11])
+    ids = torch.tensor([ids])
+    types = (ids == 120).long() + 2 * (ids == 121)
+    return dict(input_ids=ids, mm_token_type_ids=types, attention_mask=torch.ones_like(ids), **batch)
+
+
+@pytest.mark.parametrize("kind", ["text", "image", "video", "both"])
+def test_gemma4_vlm_parity(kind):
+    torch.manual_seed(74)
+    cfg = HFConfig.from_dict(tiny_gemma4_config().to_dict())
+    cfg._attn_implementation = "eager"
+    hf = Reference(cfg).train()
+    ours = _model().train()
+    ours.load_state_dict(hf.state_dict(), strict=True)
+    assert ours.lm_head.weight is ours.model.language_model.embed_tokens.weight
+    assert "model.language_model.layers.*.experts.down_proj" in ours.get_parallel_plan().extra_parallel_plan["ep"]
+    inputs = _sample(kind)
+    labels = inputs["input_ids"].clone()
+    labels[:, :-3] = -100
+    ref = hf(**inputs, labels=labels, use_cache=False)
+    out = ours(**inputs, labels=labels, use_cache=False)
+    torch.testing.assert_close(out.logits, ref.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    torch.testing.assert_close(out.loss, ref.loss, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    out.loss.backward()
+    ref.loss.backward()
+    expected = dict(hf.named_parameters())
+    for name, weight in ours.named_parameters():
+        torch.testing.assert_close(
+            weight.grad,
+            expected[name].grad,
+            atol=EAGER_GRAD_ATOL,
+            rtol=EAGER_GRAD_RTOL,
+            msg=lambda msg, name=name: f"{name}: {msg}",
+        )
+
+
+def _feature(batch):
+    ids = batch["input_ids"]
+    return {
+        **batch,
+        "input_ids": ids[0],
+        "attention_mask": batch["attention_mask"][0],
+        "mm_token_type_ids": batch["mm_token_type_ids"][0],
+        "image_mask": ids[0] == 120,
+        "video_mask": ids[0] == 121,
+        "labels": ids[0].clone(),
+        "position_ids": torch.arange(ids.shape[-1]),
+    }
+
+
+@pytest.mark.parametrize("boundaries", [[0, 2, 4, 8], [0, 2, 4]])
+def test_gemma4_visual_mask_packed_rows(boundaries):
+    from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
+
+    config = _model().config.text_config
+    embeds = torch.zeros(2, 4, config.hidden_size)
+    types = torch.ones(2, 4, dtype=torch.long)
+    # A visual span touches a sample boundary. Only row 0 splits at 2 in the flat layout.
+    positions = torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3] if boundaries[-1] == 8 else [0, 1, 0, 1]])
+    masks = _vision_masks(config, embeds, None, None, positions, types, {"cu_seq_lens_q": torch.tensor(boundaries)})
+    local = masks["sliding_attention"][:, 0]
+    assert local[:, 0, 1].eq(0).all()
+    assert local[0, :2, 2:].lt(0).all()
+    if boundaries[-1] == 8:
+        assert local[1, :2, 2:].eq(0).all()
+    else:
+        assert local[1, :2, 2:].lt(0).all()
+    assert masks["full_attention"][:, 0, 0, 1].lt(0).all()
+
+
+def test_gemma4_vlm_sharded_eval_missing_media(monkeypatch):
+    from types import SimpleNamespace
+
+    from veomni.models.transformers.gemma4 import modeling_gemma4
+
+    model = _model().eval()
+    data = _sample("text")
+    with torch.no_grad():
+        reference = model(**data, use_cache=False)
+        monkeypatch.setattr(
+            modeling_gemma4, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=True, sp_enabled=False)
+        )
+        calls = []
+        handle = model.model.vision_tower.register_forward_hook(lambda *args: calls.append(1))
+        try:
+            out = model(**data, use_cache=False)
+        finally:
+            handle.remove()
+    assert len(calls) == 2
+    torch.testing.assert_close(out.logits, reference.logits, atol=0, rtol=0)
+
+
+def test_gemma4_vlm_packing():
+    torch.manual_seed(81)
+    model = _model().eval()
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    items = [_sample(k) for k in ("image", "text", "video", "image")]
+    packed = collate([_feature(item) for item in items])
+    expected = torch.cat([model(**item, use_cache=False).logits for item in items], dim=1)
+    packed["pixel_values"].requires_grad_()
+    out = model(**packed, use_cache=False)
+    torch.testing.assert_close(out.logits, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    out.logits[0, -1].sum().backward()
+    assert packed["pixel_values"].grad[0].count_nonzero() == 0
+    assert packed["pixel_values"].grad[1].count_nonzero() > 0
+    bad = _feature(items[0])
+    bad["image_mask"].zero_()
+    with pytest.raises(ValueError, match="features and tokens"):
+        collate([bad])
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_gemma4_vlm_generation(use_cache):
+    torch.manual_seed(82)
+    model = _model().eval()
+    data = _sample("image")
+    with torch.no_grad():
+        gen = model.generate(**data, max_new_tokens=2, do_sample=False, eos_token_id=None, use_cache=use_cache)
+        for _ in range(2):
+            last = model(**data, use_cache=False).logits[:, -1].argmax(-1, keepdim=True)
+            data["input_ids"] = torch.cat([data["input_ids"], last], dim=1)
+            data["mm_token_type_ids"] = torch.nn.functional.pad(data["mm_token_type_ids"], (0, 1))
+            data["attention_mask"] = torch.ones_like(data["input_ids"])
+        torch.testing.assert_close(gen, data["input_ids"])
+
+
+def test_gemma4_vlm_frozen_tower_and_metadata():
+    torch.manual_seed(11)
+    model = _model().train()
+    model.model.vision_tower.requires_grad_(False)
+    model.activation_checkpointing_enable({"use_reentrant": False})
+    data = _sample("both")
+    ids = data["input_ids"]
+    batch = _feature(data)
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    packed = collate([batch])
+    assert isinstance(packed["multimodal_metadata"]["image"], dict)
+    fast = model(**packed, use_cache=False)
+    packed.pop("multimodal_metadata")
+    direct = model(**packed, use_cache=False)
+    torch.testing.assert_close(fast.logits, direct.logits, atol=0, rtol=0)
+    fast.loss.backward()
+    assert all(p.grad is None for p in model.model.vision_tower.parameters())
+    assert model.model.embed_vision.embedding_projection.weight.grad.count_nonzero() > 0
+    assert ids.shape[1] == fast.logits.shape[1]
+
+
+def test_gemma4_transform(monkeypatch):
+    from types import SimpleNamespace
+
+    from veomni.data import build_data_transform, data_transform
+
+    class Tokenizer:
+        bos_token_id, sot_token, eot_token = 2, "<turn>", "!"
+
+        def encode(self, text, **kwargs):
+            return [ord(c) for c in text]
+
+    values = _sample("image")
+    media = {k: values[k] for k in ("pixel_values", "image_position_ids")}
+    monkeypatch.setattr(data_transform, "_prepare_vlm_media_inputs", lambda *a, **kw: (media, {}, None))
+    processor = SimpleNamespace(
+        tokenizer=Tokenizer(), image_token_id=120, video_token_id=121, replace_image_token=lambda inputs, i: "xx"
+    )
+    model = _model()
+    fn = build_data_transform("gemma4", processor=processor, position_id_func=model.get_position_id_func())
+    messages = [
+        {"role": "system", "content": "instruction", "loss_mask": 1},
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "color?"}]},
+        {"role": "assistant", "content": "skip", "loss_mask": 0},
+        {"role": "user", "content": "again", "loss_mask": 1},
+        {"role": "assistant", "content": "red"},
+    ]
+    sample = {"messages": messages, "images": ["one"]}
+    feature = fn(sample)[0]
+    assert feature["image_mask"].sum() == 2
+    labels = feature["labels"]
+    assert labels[labels != -100].tolist() == [ord(c) for c in "red!"]
+    with pytest.raises(ValueError, match="max_seq_len"):
+        fn(sample, max_seq_len=3)
+    with pytest.raises(ValueError, match="Missing"):
+        fn(dict(messages=messages, images=[]))
