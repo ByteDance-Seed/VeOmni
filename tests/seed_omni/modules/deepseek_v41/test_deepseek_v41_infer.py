@@ -711,6 +711,7 @@ class TestDecodeCacheAndGenerate:
         assert "dspark_lm_head_weight" not in gen_out3
         assert callable(gen_out3["dspark_sample_hiddens"])
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
     def test_text_encoder_sampled_decode_broadcasts_across_two_ranks(self, tmp_path):
         """Ordinary `_sample_token` and `_sample_hidden_batch` agree across ranks despite distinct RNG seeds."""
         import torch.multiprocessing as mp
