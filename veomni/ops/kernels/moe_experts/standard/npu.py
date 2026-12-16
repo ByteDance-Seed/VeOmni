@@ -227,6 +227,7 @@ def npu_ep_fused_moe_forward(
         fc2_weight.transpose(1, 2),
         swiglu_limit,
         swiglu_alpha,
+        token_permute_impl="torch_npu",
     )
 
 

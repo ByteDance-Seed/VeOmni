@@ -59,6 +59,10 @@ _XPU = ("xpu", ())
 _BUILTIN_ENTRIES = (
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
+    ("moe_token_permute", "standard", "eager", "any", _ANY, ()),
+    ("moe_token_permute", "standard", "torch_npu", "npu", _NPU, ()),
+    ("moe_token_unpermute", "standard", "eager", "any", _ANY, ()),
+    ("moe_token_unpermute", "standard", "torch_npu", "npu", _NPU, ()),
     ("dllm_hole_attention", "standard", "eager", "any", _ANY, ()),
     ("dllm_hole_attention", "standard", "triton", "cuda", _GPU_NVIDIA, ("triton",)),
     ("wide_varlen_attention", "standard", "eager", "any", _ANY, ()),
