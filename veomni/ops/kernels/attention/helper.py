@@ -184,6 +184,14 @@ def extract_packed_varlen_cu_seqlens(
     return cleaned, (cu_q, cu_k)
 
 
+def _cu_seqlens_segment_lengths(cu_seqlens: torch.Tensor) -> list[int]:
+    """Return packed segment lengths, reusing precomputed host metadata when attached."""
+    cached = getattr(cu_seqlens, "_segment_lengths", None)
+    if cached is not None:
+        return list(cached)
+    return (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+
+
 def packed_split_attention_forward(
     forward_fn: Callable,
     module: torch.nn.Module,
@@ -221,8 +229,8 @@ def packed_split_attention_forward(
         cu_seqlens_q = shared
         cu_seqlens_k = shared
 
-    lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
-    lengths_k = lengths_q if cu_seqlens_k is cu_seqlens_q else (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
+    lengths_q = _cu_seqlens_segment_lengths(cu_seqlens_q)
+    lengths_k = lengths_q if cu_seqlens_k is cu_seqlens_q else _cu_seqlens_segment_lengths(cu_seqlens_k)
     if any(length <= 0 for length in lengths_q) or any(length <= 0 for length in lengths_k):
         raise ValueError("Packed varlen cu_seqlens segment lengths must be positive.")
     if sum(lengths_q) != query.shape[2]:

@@ -310,9 +310,13 @@ def build_deepseek_v41_vit_metadata(
             cu.append(cu[-1] + pad)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
+    segment_lengths = tuple(b - a for a, b in zip(cu, cu[1:]))
+    cu_tensor = torch.tensor(cu, dtype=torch.int32, device=device)
+    cu_tensor._segment_lengths = segment_lengths
+    cu_tensor._host_cu = tuple(cu)
     return {
-        "cu_seqlens": torch.tensor(cu, dtype=torch.int32, device=device),
-        "max_seqlen": max((b - a for a, b in zip(cu, cu[1:])), default=0),
+        "cu_seqlens": cu_tensor,
+        "max_seqlen": max(segment_lengths, default=0),
         "cos": cos,
         "sin": sin,
     }
@@ -561,7 +565,10 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
             )
         if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             features = gather_outputs(features, gather_dim=0, group=get_parallel_state().sp_group)
-        cu = vit_metadata["cu_seqlens"].tolist()
+        cu_tensor = vit_metadata["cu_seqlens"]
+        cu = getattr(cu_tensor, "_host_cu", None)
+        if cu is None:
+            cu = cu_tensor.tolist()
         ratio = self.config.downsample_ratio
         spans = []
         for index, (n_h, n_w) in enumerate(grids):

@@ -136,16 +136,37 @@ class DeepseekV41DSparkBlock(GradientCheckpointingLayer):
     def forward(
         self,
         hidden_streams: torch.Tensor,
-        pre_mix: torch.Tensor,
-        position_ids: torch.Tensor,
-        rotary_emb: DeepseekV41RotaryEmbedding,
-        main: list[torch.Tensor] | torch.Tensor,
+        pre_mix: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        rotary_emb: DeepseekV41RotaryEmbedding | None = None,
+        main: list[torch.Tensor] | torch.Tensor | None = None,
         shard: SequenceShard | None = None,
         input_ids: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
         factored_markov: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """One teacher-forced packed stage: the only way training enters a stage."""
+        *,
+        _infer_op: str | None = None,
+        cache: DeepseekV41AttentionCache | None = None,
+        seed_main: bool = True,
+    ):
+        """Enter a DSpark stage through ``__call__`` so FSDP2 unshard/reshard hooks wrap all weight reads."""
+        if _infer_op is not None:
+            if _infer_op == "project_main":
+                return self.project_main(main)
+            if _infer_op == "seed_window":
+                self.seed_window(hidden_streams, position_ids, rotary_emb, cache)
+                return hidden_streams
+            if _infer_op == "draft":
+                hidden_streams, pre_mix = self.forward_draft(
+                    hidden_streams, pre_mix, position_ids, rotary_emb, cache, main, seed_main=seed_main
+                )
+                draft = self.collapse_draft(hidden_streams, pre_mix) if hasattr(self, "norm") else None
+                return hidden_streams, pre_mix, draft
+            if _infer_op == "markov_logits":
+                logits, _ = self.markov_head(hidden_streams)
+                return logits
+            raise ValueError(f"Unknown DSpark inference op: {_infer_op!r}")
+
         require_fp32_pre_mix(pre_mix)
         main_x = self.project_main(main) if self.stage_id == 0 else main
         hidden_streams, pre_mix = self.forward_draft_packed(
@@ -395,7 +416,7 @@ class DeepseekV41MtpBackbone(nn.Module):
     def project_main(self, draft_hiddens: list[torch.Tensor]) -> torch.Tensor:
         if not self.mtp:
             raise RuntimeError("project_main was called but this module has no DSpark stages")
-        return self.mtp[0].project_main(draft_hiddens)
+        return self.mtp[0](draft_hiddens[0], main=draft_hiddens, _infer_op="project_main")
 
     def seed_windows(
         self,
@@ -413,9 +434,9 @@ class DeepseekV41MtpBackbone(nn.Module):
             )
         if len(caches) != len(self.mtp):
             raise ValueError(f"DSpark cache has {len(caches)} slots but there are {len(self.mtp)} stages")
-        main_x = self.mtp[0].project_main(draft_hiddens)
+        main_x = self.project_main(draft_hiddens)
         for stage, cache in zip(self.mtp, caches):
-            stage.seed_window(main_x, position_ids, self.rotary_emb, cache)
+            stage(main_x, position_ids=position_ids, rotary_emb=self.rotary_emb, _infer_op="seed_window", cache=cache)
         return main_x
 
     def forward_train(
@@ -477,11 +498,21 @@ class DeepseekV41MtpBackbone(nn.Module):
         position_ids = torch.full((batch, 1), position, dtype=torch.long, device=draft_embeds.device)
         hidden_streams = expand_to_streams(draft_embeds, self.config.hc_mult)
         pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
+        draft: torch.Tensor | None = None
         for stage, cache in zip(self.mtp, caches):
-            hidden_streams, pre_mix = stage.forward_draft(
-                hidden_streams, pre_mix, position_ids, self.rotary_emb, cache, main_x, seed_main=seed_main
+            hidden_streams, pre_mix, draft = stage(
+                hidden_streams,
+                pre_mix,
+                position_ids,
+                self.rotary_emb,
+                main_x,
+                _infer_op="draft",
+                cache=cache,
+                seed_main=seed_main,
             )
-        return self.mtp[-1].collapse_draft(hidden_streams, pre_mix)
+        if draft is None:
+            raise RuntimeError("the last DSpark stage must own the draft norm")
+        return draft
 
 
 class TrainingMixin(TrainingModuleMixin):
@@ -852,7 +883,13 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                             dtype=torch.long,
                         )
                         for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
-                            stage.seed_window(self._dspark_main, prev_pos, self.model.rotary_emb, dspark_cache)
+                            stage(
+                                self._dspark_main,
+                                position_ids=prev_pos,
+                                rotary_emb=self.model.rotary_emb,
+                                _infer_op="seed_window",
+                                cache=dspark_cache,
+                            )
                         self._dspark_last_seeded_pos = position - 1
                     if accepted > 1:
                         pos_prefix = (
@@ -861,11 +898,12 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
                         main_prefix = self.model.project_main([h[:, : accepted - 1] for h in draft_hiddens]).detach()
                         for stage, dspark_cache in zip(self.model.mtp, self._dspark_caches):
                             for idx in range(accepted - 1):
-                                stage.seed_window(
+                                stage(
                                     main_prefix[:, idx : idx + 1],
-                                    pos_prefix[:, idx : idx + 1],
-                                    self.model.rotary_emb,
-                                    dspark_cache,
+                                    position_ids=pos_prefix[:, idx : idx + 1],
+                                    rotary_emb=self.model.rotary_emb,
+                                    _infer_op="seed_window",
+                                    cache=dspark_cache,
                                 )
                         self._dspark_last_seeded_pos = position + accepted - 2
                     self._dspark_main = self.model.project_main(
@@ -884,11 +922,9 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         }
 
     def _markov_logits(self, token_id: int) -> torch.Tensor:
-        """Compute Markov residual logits through ``markov_head`` so FSDP2 hooks unshard its weights."""
-        markov = self.model.mtp[-1].markov_head
+        """Compute Markov residual logits through the owning ``DeepseekV41DSparkBlock`` FSDP2 unit."""
         token = torch.tensor([token_id], dtype=torch.long, device=self.device)
-        logits, _ = markov(token)
-        return logits
+        return self.model.mtp[-1](token, _infer_op="markov_logits")
 
     def _run_spec(self, tail: ConversationItem, *, start_pos: int) -> torch.Tensor | None:
         if (

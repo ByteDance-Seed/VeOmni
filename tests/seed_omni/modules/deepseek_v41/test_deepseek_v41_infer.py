@@ -794,12 +794,18 @@ class TestDecodeCacheAndGenerate:
             assert "dspark_markov_head_weight" not in step_out
             assert callable(step_out["dspark_markov_logits"])
 
+            stage_calls = 0
             markov_calls = 0
+
+            def _record_stage(_mod, _inp, _out):
+                nonlocal stage_calls
+                stage_calls += 1
 
             def _record_markov(_mod, _inp, _out):
                 nonlocal markov_calls
                 markov_calls += 1
 
+            stage_hook = mtp.model.mtp[-1].register_forward_hook(_record_stage)
             hook = mtp.model.mtp[-1].markov_head.register_forward_hook(_record_markov)
             try:
                 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (
@@ -821,9 +827,21 @@ class TestDecodeCacheAndGenerate:
                     dspark_start_id=step_out["dspark_start_id"],
                     dspark_markov_logits=step_out["dspark_markov_logits"],
                 )
+                assert stage_calls == markov_calls and markov_calls > 0
+
+                # Also verify project_main, seed_windows, and forward_spec enter DeepseekV41DSparkBlock.__call__.
+                before_ops = stage_calls
+                fresh_caches = [DeepseekV41AttentionCache(sliding_window=cfg.sliding_window)]
+                main_x = mtp.model.seed_windows(prefill_h, prefill_pos, fresh_caches)
+                assert stage_calls >= before_ops + 2  # project_main + seed_window
+                before_spec = stage_calls
+                mtp.model.forward_spec(
+                    conv[-1].meta["dspark_embeds"], position=3, caches=fresh_caches, main_x=main_x[:, -1:]
+                )
+                assert stage_calls == before_spec + 1
             finally:
+                stage_hook.remove()
                 hook.remove()
-            assert markov_calls > 0
 
     def test_infer_base_yaml_uses_sdpa_and_isolates_packed_vision_images(self):
         from pathlib import Path
@@ -888,6 +906,17 @@ class TestDecodeCacheAndGenerate:
             vis.generate(conv_a)
             vis.generate(conv_b)
             torch.testing.assert_close(conv_a[0].value, conv_b[0].value, atol=1e-6, rtol=1e-6)
+
+        # Verify vision metadata attaches host segment lengths so packed SDPA avoids per-block .tolist() syncs.
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import build_deepseek_v41_vit_metadata
+        from veomni.ops.kernels.attention.helper import _cu_seqlens_segment_lengths
+
+        meta = build_deepseek_v41_vit_metadata(
+            [[2, 2], [2, 3]], vis_cfg.rope_dim, vis_cfg.rope_theta, torch.device("cpu")
+        )
+        assert meta["cu_seqlens"]._segment_lengths == (4, 6)
+        assert meta["cu_seqlens"]._host_cu == (0, 4, 10)
+        assert _cu_seqlens_segment_lengths(meta["cu_seqlens"]) == [4, 6]
 
 
 class TestDeepInferStoragePolicy:
