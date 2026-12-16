@@ -374,7 +374,13 @@ def test_qwen_audio_jev_packed_collation_builds_metadata(monkeypatch, audio_env)
     collator = MainCollator(
         data_collate_info=QwenAudioJevForAudioDecision.get_extra_collate_infos(None),
         metadata_collate_func=QwenAudioJevForAudioDecision.get_metadata_collate_func(
-            SimpleNamespace(config=SimpleNamespace(audio_config={"window_size": 64, "adaptor_downsample_rate": 2}))
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    audio_config={"window_size": 64, "adaptor_downsample_rate": 2},
+                    max_choice_options=8,
+                    max_score_levels=4,
+                )
+            )
         ),
     )
     batch = collator([first, second])
