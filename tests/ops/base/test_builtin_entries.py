@@ -267,6 +267,7 @@ _BUILTIN_ENTRIES = (
     ("situ_and_mul", "kimi_k3", "triton", "npu", _NPU, ("triton",)),
     ("rope", "deepseek_v4", "eager", "any", _ANY, ()),
     ("rope", "deepseek_v4", "triton", "cuda", _GPU, ("triton",)),
+    ("rope", "deepseek_v4", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("rope", "wan", "eager", "any", _ANY, ()),
     ("rope", "wan", "triton", "cuda", _GPU, ("triton",)),
     ("rope", "wan", "torch_npu", "npu", _NPU, ()),
