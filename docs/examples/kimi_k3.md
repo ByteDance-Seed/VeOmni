@@ -183,12 +183,13 @@ FA2 attention (through the sequence-parallel adapter), eager RMSNorm /
 cross-entropy, the vendored eager `chunk_kda_naive` reference (portable
 and autograd-friendly — the same math the NPU eager row and the AscendC
 parity tests run), and the SituGLU eager expert
-loop (expert-parallel aware; fused GPU MoE rows may follow). The `fla`
-row stays available as an optional selection for compatible
-flash-linear-attention builds (version-asserted: the row feature-detects
-the KDA gating parameters on the installed build and raises
-`NotImplementedError` naming what is missing instead of silently dropping
-them). Launch it exactly like the NPU recipe:
+loop with expert parallelism. The GPU extra pins
+`flash-linear-attention==0.5.1`, which supports the optional K3 `fla` row.
+To use it with the default GPU installation, add
+`--model.ops_implementation.chunk_kda_implementation fla` to the command
+below. Leave the recipe on `eager` to reproduce the parity protocol.
+
+Launch it exactly like the NPU recipe:
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/kimi_k3/kimi_k3_vl.yaml \
@@ -218,20 +219,13 @@ batching and lr schedule:
 --train.checkpoint.load_path <...>/checkpoints/global_step_10
 ```
 
-The protocol pins the GPU side to the shared eager reference
-(`--model.ops_implementation.chunk_kda_implementation eager` — the
-vendored `chunk_kda_naive`, the same code the NPU eager stack executes),
-anchoring both machines to one reference implementation. The dispatch is
-test-pinned, so an installed fused library cannot silently contaminate
-it: the version-asserted `fla` row requires the K3 gating parameters as
-named parameters and refuses `flash-linear-attention 0.4.1` (which
-carries them only through `**kwargs`, i.e. not at all) with a
-`NotImplementedError` naming what is missing. The GPU recipe pins `eager`
-to match this protocol; selecting the `fla` row instead requires a
-flash-linear-attention build that exposes those K3 gating parameters as
-named `chunk_kda` arguments (anything newer than the locked 0.4.1 that
-added `lower_bound` / `safe_gate` / `transpose_state_layout` /
-`state_v_first` / `use_beta_sigmoid_in_kernel`).
+The GPU and NPU eager baselines use `chunk_kda_implementation: eager`
+and execute the vendored `chunk_kda_naive` reference. Installing FLA
+does not change this selection. When explicitly selected, the `fla` row
+checks for named `lower_bound`, `safe_gate`, `use_beta_sigmoid_in_kernel`
+and state-layout arguments. The pinned 0.5.1 build exposes
+`state_v_first`, which the adapter maps from `transpose_state_layout`.
+Incompatible builds raise `NotImplementedError` before the kernel runs.
 
 Per-step loss deviation over the 200 steps (absolute, at the trainer's
 2-decimal print precision):
