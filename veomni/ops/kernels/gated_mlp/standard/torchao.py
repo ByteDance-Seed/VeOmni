@@ -16,7 +16,9 @@
 
 ``dtype`` selects the low-precision format for all three projections
 (``gate_proj``, ``up_proj``, ``down_proj``), while clamping and
-``act_fn(gate) * up`` stay in the model dtype:
+``act_fn(gate) * up`` stay in the model dtype by default
+(``clamp_dtype='input'``; pass ``clamp_dtype='fp32'`` to widen an active clamp
+to FP32):
 
 * ``"fp8"``: torchao dynamic float8 GEMMs (``tensorwise``, ``rowwise``, or
   ``rowwise_with_gw_hp`` via ``recipe``). Defaults to ``emulated=False`` (native
@@ -73,12 +75,17 @@ def wrapper(
     recipe: str | None = None,
     emulated: bool | None = None,
     activation: str = "silu",
+    clamp_dtype: _eager.ClampDtype = "input",
 ) -> Tensor:
     """Run a gated MLP with torchao low-precision projections and the optional clamp.
 
     ``mlp`` is the model's MLP block; ``render`` reads the plain projection
     weights and refuses wrapped projections rather than silently running at full
     precision. ``dtype`` picks ``"fp8"``, ``"mxfp8"``, ``"nvfp4"``, or ``"mxfp4"``.
+
+    An active clamp defaults to the model dtype (``clamp_dtype='input'``); pass
+    ``clamp_dtype='fp32'`` to widen the clamp to FP32 before casting back to
+    ``x.dtype``.
     """
     from .._module import render
 
@@ -86,6 +93,8 @@ def wrapper(
         raise ValueError(
             f"gated_mlp_implementation='torchao' cannot run with dtype={dtype!r}; supported dtypes: {SUPPORTED_DTYPES}."
         )
+    if clamp_dtype not in _eager.CLAMP_DTYPES:
+        raise ValueError(f"clamp_dtype must be one of {_eager.CLAMP_DTYPES}, got {clamp_dtype!r}.")
     use_emulated = _resolve_emulated(dtype, emulated)
 
     if dtype != "fp8" and recipe is not None:
@@ -112,10 +121,10 @@ def wrapper(
         gate_w, gate_b, up_w, up_b, down_w, down_b = render(mlp, impl="torchao", activation=activation).weights
         gate = project(x, gate_w, _eager.optional_bias(gate_b))
         up = project(x, up_w, _eager.optional_bias(up_b))
-        gate_c, up_c = _eager.clamp_gate_up(gate, up, swiglu_limit)
+        gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
         hidden = apply_activation(gate_c, activation) * up_c
-        if dtype == "fp8" and hidden.dtype != x.dtype:
-            hidden = hidden.to(dtype=x.dtype)
+        if hidden.dtype != gate.dtype:
+            hidden = hidden.to(dtype=gate.dtype)
         return project(hidden, down_w, _eager.optional_bias(down_b))
 
     if not use_emulated:
@@ -131,7 +140,7 @@ def wrapper(
     gate = F.linear(x_q, quantize(gate_w, block_size), _eager.optional_bias(gate_b))
     up = F.linear(x_q, quantize(up_w, block_size), _eager.optional_bias(up_b))
 
-    gate_c, up_c = _eager.clamp_gate_up(gate, up, swiglu_limit)
+    gate_c, up_c = _eager.apply_gate_up_clamp(gate, up, swiglu_limit, clamp_dtype)
     hidden = apply_activation(gate_c, activation) * up_c
     if hidden.dtype != x.dtype:
         hidden = hidden.to(dtype=x.dtype)

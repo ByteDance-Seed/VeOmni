@@ -856,7 +856,7 @@ class FSDPConfig:
             "help": (
                 "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
                 "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
-                "Accepts one or more of 'fp8' (DeepGEMM routed experts), 'mxfp8' (dense torchao MXFP8 "
+                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
                 "projections), 'auto' (all supported low-precision ops bound on the model), or 'none' "
                 "to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed precision, "
                 "no CPU offload, and no torch.compile."
@@ -1974,6 +1974,24 @@ class OpsImplementationConfig:
             "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
+    dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "dLLM hole attention over packed canvases with a shared clean encoder prefix "
+            "(DiffusionGemma `attn_dg_prefix=True`). 'eager' uses PyTorch SDPA with an explicit "
+            "boolean hole mask (portable across CPU/GPU/NPU/MLU). 'triton' uses the fused GPU "
+            "Triton kernel that reads the shared prefix KV cache in place (requires CUDA + triton)."
+        },
+    )
+    wide_varlen_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Packed varlen causal attention for wide head dimensions exceeding FlashAttention's "
+            "limit (DiffusionGemma full-attention encoder layers with head_dim=512). 'eager' uses "
+            "PyTorch SDPA with a block-diagonal causal mask (portable across CPU/GPU/NPU/MLU). "
+            "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
+        },
+    )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
@@ -2196,6 +2214,11 @@ class OpsImplementationConfig:
                         seen.append(candidate)
                 return seen
             return [value]
+
+        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+            value = getattr(self, field_name)
+            if value not in ("eager", "triton"):
+                raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):

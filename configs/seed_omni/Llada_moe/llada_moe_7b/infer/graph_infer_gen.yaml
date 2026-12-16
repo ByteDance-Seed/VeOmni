@@ -1,0 +1,11 @@
+# LLaDA-MoE-7B-A1B generation FSM: low-confidence remasking across `llada_text_encoder` and `llada_moe_llm`.
+initial: diffuse
+
+states:
+  diffuse:
+    body:
+      - { from: llada_text_encoder, to: llada_moe_llm }
+      - { from: llada_moe_llm,      to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
+      - { condition: { type: default }, next_state: diffuse }

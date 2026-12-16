@@ -32,12 +32,36 @@ from veomni.models.loss_utils.chunk_logprobs import (
     chunk_logprobs_function,
 )
 from veomni.ops import OP_REGISTRY, VeomniOp, resolve_op
-from veomni.ops.kernels.loss.token_logprobs.chunked import resolve_token_logprobs_op
+from veomni.ops.kernels.loss.token_logprobs.chunked import (
+    chunk_linear_logprobs,
+    chunk_linear_topk_distill,
+    resolve_token_logprobs_op,
+)
 from veomni.ops.kernels.loss.token_logprobs.standard import eager as tlp_eager
 from veomni.ops.kernels.loss.token_logprobs.standard import flash_attn as tlp_flash_attn
 from veomni.ops.kernels.loss.token_logprobs.standard import torch_npu as tlp_torch_npu
 from veomni.utils.constants import IGNORE_INDEX
 from veomni.utils.device import IS_NPU_AVAILABLE
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("distill", [False, True])
+def test_ignore_index_outside_vocab(distill):
+    """A padding sentinel just past the vocabulary must not be gathered or scattered."""
+    hidden = torch.tensor([[1.0, -0.5], [0.2, 0.4], [0.1, 0.7]], requires_grad=True)
+    weight = torch.eye(2, requires_grad=True)
+
+    def run(ignore_index):
+        labels = torch.tensor([0, ignore_index, 1])
+        kwargs = dict(ignore_index=ignore_index, chunk_size=2, token_logprobs_fn=tlp_eager.wrapper)
+        if distill:
+            ids = torch.tensor([[0], [1], [1]])
+            outputs = chunk_linear_topk_distill(hidden, weight, labels, ids, torch.zeros(3, 1), **kwargs)
+        else:
+            outputs = chunk_linear_logprobs(hidden, weight, labels, **kwargs)
+        return outputs, torch.autograd.grad(outputs[0].sum(), (hidden, weight))
+
+    torch.testing.assert_close(run(weight.size(0)), run(IGNORE_INDEX))
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

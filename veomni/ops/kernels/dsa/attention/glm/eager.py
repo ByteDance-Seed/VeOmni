@@ -47,8 +47,9 @@ def wrapper(
 
     ``q_pe`` / ``q_nope_absorbed`` are ``[B, S, H, D]``. ``k_pe`` and
     ``kv_cache`` are MQA ``[B, S_kv, 1, D]``.
-    ``attention_mask`` is the official additive causal / padding mask,
-    broadcastable to ``[B, 1, S, T]``.
+    ``attention_mask`` is a boolean visibility mask (``True`` means visible)
+    or an additive mask, broadcastable to ``[B, 1, S, T]``. Fully blocked
+    queries have zero attention weights and outputs.
     """
     del use_cache
     query = torch.cat((q_nope_absorbed, q_pe), dim=-1)
@@ -62,19 +63,23 @@ def wrapper(
     # scatter_add so -1 sentinels (clamped to 0) cannot overwrite a real keep.
     keep = torch.zeros(batch, q_len, kv_len, dtype=torch.int32, device=query.device)
     keep.scatter_add_(-1, safe, valid.to(keep.dtype))
-    keep = keep > 0
-    index_mask = torch.where(
-        keep.unsqueeze(1),
-        torch.zeros((), device=query.device, dtype=query.dtype),
-        torch.full((), float("-inf"), device=query.device, dtype=query.dtype),
-    )
+    keep = keep.unsqueeze(1) > 0
     query_h = query.transpose(1, 2)
     key_h = key.unsqueeze(1).expand(-1, heads, -1, -1)
     value_h = value.unsqueeze(1).expand(-1, heads, -1, -1)
-    attn_weights = torch.matmul(query_h, key_h.transpose(2, 3)) * scale + index_mask
+    attn_weights = torch.matmul(query_h, key_h.transpose(2, 3)) * scale
     if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask[..., :kv_len]
+        attention_mask = attention_mask[..., :kv_len]
+        if attention_mask.dtype == torch.bool:
+            keep = keep & attention_mask
+        else:
+            attn_weights = attn_weights + attention_mask
+            if attention_mask.dtype.is_floating_point:
+                keep = keep & (attention_mask > torch.finfo(attention_mask.dtype).min)
+    fully_blocked = ~keep.any(dim=-1, keepdim=True)
+    attn_weights = attn_weights.masked_fill(~keep, float("-inf")).masked_fill(fully_blocked, 0)
     attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(value_h.dtype)
+    attn_weights = attn_weights.masked_fill(fully_blocked, 0)
     if training and attention_dropout > 0.0:
         attn_weights = F.dropout(attn_weights, p=attention_dropout, training=True)
     out = torch.matmul(attn_weights, value_h).transpose(1, 2).contiguous()
