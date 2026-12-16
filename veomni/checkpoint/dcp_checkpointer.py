@@ -898,7 +898,7 @@ class DistributedCheckpointer(CheckpointerBase):
             #
             # The manifest is not ours either way; ``GlobalStateCallback`` clears
             # the one it writes.
-            cls._remove_dcp_markers(checkpoint_dir, module)
+            cls._remove_dcp_markers(checkpoint_dir, module, drop_optimizer_dir=state.get("optimizer") is None)
 
         cls._create_checkpoint_dir(write_root)
 
@@ -948,7 +948,7 @@ class DistributedCheckpointer(CheckpointerBase):
         logger.info_rank0(f"Saved checkpoint to {model_root}")
 
     @classmethod
-    def _remove_dcp_markers(cls, checkpoint_dir: str, module: str) -> None:
+    def _remove_dcp_markers(cls, checkpoint_dir: str, module: str, *, drop_optimizer_dir: bool = False) -> None:
         """Delete the ``.metadata`` files vouching for what this save overwrites.
 
         The unstaged path's invalidation, run before the first byte lands. A
@@ -958,6 +958,11 @@ class DistributedCheckpointer(CheckpointerBase):
         This module's ``ckpt/`` and ``optimizer/``: DCP's own marker, which is
         why the checkpointer drops them rather than the callback -- this class
         is the one that puts them back.
+
+        When this save writes no optimizer (``drop_optimizer_dir``), an
+        ``optimizer/`` directory left by an earlier optimizer save is removed
+        as well: ``dcp_markers`` requires a marker in every existing optimizer
+        directory, and this save will never write one there.
 
         Only this module's. A sibling module is not being rewritten and its
         markers still hold. The step's ``checkpoint_manifest.json`` is not ours
@@ -973,6 +978,10 @@ class DistributedCheckpointer(CheckpointerBase):
                 for marker in dcp_markers(checkpoint_dir, [module]):
                     if os.path.exists(marker):
                         os.remove(marker)
+                if drop_optimizer_dir:
+                    optimizer = optimizer_dir(checkpoint_dir, module)
+                    if os.path.isdir(optimizer):
+                        shutil.rmtree(optimizer)
             except Exception as e:  # noqa: BLE001 - raised once every rank has agreed
                 error = e
         raise_if_any_rank_failed(error, f"removing the old DCP markers under {checkpoint_dir}")
