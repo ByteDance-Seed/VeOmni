@@ -97,7 +97,6 @@ register_op(
     wrapper=token_permute.permute_torch_npu,
     description="torch_npu fused MoE token permutation grouped by selected expert indices",
     requirement=NpuKernelRequirement(),
-    default=True,
 )
 register_op(
     "moe_token_unpermute",
@@ -113,7 +112,6 @@ register_op(
     wrapper=token_permute.unpermute_torch_npu,
     description="torch_npu fused weighted MoE token unpermutation from row_ids_map",
     requirement=NpuKernelRequirement(),
-    default=True,
 )
 
 
