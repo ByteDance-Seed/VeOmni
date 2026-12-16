@@ -778,6 +778,7 @@ class SharedAttentionState:
     main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
     compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
     decode_plan: CompressionPlan | None = None
+    capture_slices: tuple[tuple[int, int], ...] | None = None
 
 
 class DeepseekV41AttentionCache:
@@ -1075,14 +1076,16 @@ def trailing_partial_group(
     hidden_states: torch.Tensor,
     position_ids: torch.Tensor,
     ratio: int,
+    sequence_slices: Sequence[tuple[int, int]] | None = None,
 ) -> torch.Tensor | None:
     if ratio <= 1:
         return None
-    pending = None
-    for start, end in sequence_slices_from_positions(position_ids):
-        remainder = (end - start) % ratio
-        pending = hidden_states[:, end - remainder : end] if remainder else None
-    return pending
+    slices = sequence_slices_from_positions(position_ids) if sequence_slices is None else sequence_slices
+    if not slices:
+        return None
+    start, end = slices[-1]
+    remainder = (end - start) % ratio
+    return hidden_states[:, end - remainder : end] if remainder else None
 
 
 def build_compression_plans(
@@ -1599,8 +1602,12 @@ class DeepseekV41Attention(nn.Module):
                     raise ValueError(
                         f"capture_seq_len={capture_seq_len} is outside the forward's sequence length {seq_len}"
                     )
-                prefix_ids = position_ids if valid == seq_len else position_ids[:, :valid]
-                last_start, last_end = sequence_slices_from_positions(prefix_ids)[-1]
+                if shared.capture_slices is not None:
+                    slices = shared.capture_slices
+                else:
+                    prefix_ids = position_ids if valid == seq_len else position_ids[:, :valid]
+                    slices = sequence_slices_from_positions(prefix_ids)
+                last_start, last_end = slices[-1]
                 width = min(self.sliding_window, last_end - last_start)
                 capture.window = kv[:, last_end - width : last_end].detach().clone()
 
@@ -1758,14 +1765,20 @@ class DeepseekV41Attention(nn.Module):
             if capture is not None:
                 valid = hidden_states.shape[1] if capture_seq_len is None else capture_seq_len
                 prefix_ids = position_ids if valid == hidden_states.shape[1] else position_ids[:, :valid]
-                slices = sequence_slices_from_positions(prefix_ids)
+                slices = (
+                    shared.capture_slices
+                    if shared.capture_slices is not None
+                    else sequence_slices_from_positions(prefix_ids)
+                )
                 prev_groups = sum((end - start) // self.compress_ratio for start, end in slices[:-1])
                 last_groups = (slices[-1][1] - slices[-1][0]) // self.compress_ratio
                 group_end = prev_groups + last_groups
                 capture.compress_kv = shared.compress_kv[:, prev_groups:group_end].detach().clone()
                 if self.indexer is not None and shared.index_k is not None:
                     capture.index_k = shared.index_k[:, prev_groups:group_end].detach().clone()
-                pending = trailing_partial_group(hidden_states[:, :valid], prefix_ids, self.compress_ratio)
+                pending = trailing_partial_group(
+                    hidden_states[:, :valid], prefix_ids, self.compress_ratio, sequence_slices=slices
+                )
                 capture.pending = None if pending is None else pending.detach().clone()
 
         if shared.compress_kv is None:
@@ -2086,9 +2099,20 @@ class DeepseekV41Backbone(nn.Module):
         shared = SharedAttentionState()
         if decode_cache is None:
             row_position_ids = position_ids if shard is None else shard.position_ids
-            plans = build_compression_plans(
-                self.config, row_position_ids, sequence_slices_from_positions(row_position_ids)
-            )
+            seq_slices = sequence_slices_from_positions(row_position_ids)
+            plans = build_compression_plans(self.config, row_position_ids, seq_slices)
+            if capture is not None:
+                seq_len = int(inputs_embeds.shape[1])
+                valid = seq_len if capture_seq_len is None else capture_seq_len
+                if valid < 1 or valid > seq_len:
+                    raise ValueError(
+                        f"capture_seq_len={capture_seq_len} is outside the forward's sequence length {seq_len}"
+                    )
+                shared.capture_slices = (
+                    seq_slices
+                    if valid == seq_len
+                    else tuple((start, min(end, valid)) for start, end in seq_slices if start < valid)
+                )
             if len(self.layers) > 0:
                 first_attn = self.layers[0].self_attn
                 if shard is None:
@@ -3050,6 +3074,7 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         image_mask = build_packed_image_mask([conversation_list], self.device)
 
         orig_len = int(inputs_embeds.shape[1])
+        position_ids._sequence_slices = ((0, orig_len),)
         decode_cache = DeepseekV41DecodeCache.empty(self.config)
         should_emit_draft = self._should_emit_draft
         # Full-prompt prefill keeps every retained query's full causal sliding window so
