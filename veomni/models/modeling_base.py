@@ -36,5 +36,6 @@ class VeOmniPreTrainedModel(PreTrainedModel):
         # is installed, downloading Hub kernels on every ``from_pretrained`` call
         # and bypassing VeOmni's own ``VeomniOp`` dispatch. Default it off unless
         # the caller explicitly opts in.
-        kwargs.setdefault("use_kernels", False)
+        if kwargs.get("use_kernels") is None:
+            kwargs["use_kernels"] = False
         return super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)

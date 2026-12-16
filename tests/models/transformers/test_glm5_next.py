@@ -108,19 +108,42 @@ def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     assert model.get_ignore_modules_in_mixed_precision() == (type(sparse.gate),)
 
 
-def test_glm5_next_text_eager_matches_hf(monkeypatch):
+def _extract_hub_kernel_torch_impl(fn):
+    """Extract the pure-PyTorch fallback from ``@use_kernel_func_from_hub_with_fallback``."""
+    if fn is None:
+        return None
+    if hasattr(fn, "__wrapped__"):
+        return inspect.unwrap(fn)
+    fwd = getattr(fn, "forward", None)
+    if callable(fwd):
+        captured = inspect.getclosurevars(fwd).nonlocals.get("func")
+        if captured is not None and hasattr(captured, "__wrapped__"):
+            return inspect.unwrap(captured)
+    return fn
+
+
+def _unwrap_glm5_next_cpu_kernels(monkeypatch):
     import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
 
     import veomni.models.transformers.glm5_next.modeling_glm5_next as veomni_glm5_next
 
-    # Under transformers>=5.24.1, @use_kernel_func_from_hub_with_fallback dispatches
-    # KDA/conv1d to fla/causal_conv1d GPU kernels when installed, which reject CPU
-    # tensors; unwrap both HF and VeOmni to compare pure-PyTorch eager parity on CPU.
     for mod in (hf_glm5_next, veomni_glm5_next):
-        for fn_name in ("chunk_kimi_delta_attention", "causal_conv1d_fn"):
+        for fn_name in (
+            "chunk_kimi_delta_attention",
+            "recurrent_kimi_delta_attention",
+            "causal_conv1d_fn",
+            "causal_conv1d_update",
+        ):
             fn = getattr(mod, fn_name, None)
             if fn is not None:
-                monkeypatch.setattr(mod, fn_name, inspect.unwrap(fn))
+                monkeypatch.setattr(mod, fn_name, _extract_hub_kernel_torch_impl(fn))
+
+
+def test_glm5_next_text_eager_matches_hf(monkeypatch):
+    # Under transformers>=5.27.0, @use_kernel_func_from_hub_with_fallback wraps
+    # KDA/conv1d in a kernels Func; unwrap both HF and VeOmni to compare pure-PyTorch
+    # eager parity on CPU.
+    _unwrap_glm5_next_cpu_kernels(monkeypatch)
     torch.manual_seed(0)
     config = _tiny_config()
     hf = HFGlm5NextTextModel(config)
@@ -749,7 +772,7 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
             self.seen_mask = attention_mask
             return SimpleNamespace(
                 last_hidden_state=inputs_embeds,
-                past_key_values=None,
+                cache=None,
                 hidden_states=None,
                 attentions=None,
             )
@@ -811,23 +834,6 @@ def test_glm5_next_vlm_sp_slices_dict_attention_mask(monkeypatch):
     assert fake_model.language_model.seen_mask["linear_attention"].shape == (1, 4)
 
 
-def _unwrap_glm5_next_cpu_kernels(monkeypatch):
-    import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
-
-    import veomni.models.transformers.glm5_next.modeling_glm5_next as veomni_glm5_next
-
-    for mod in (hf_glm5_next, veomni_glm5_next):
-        for fn_name in (
-            "chunk_kimi_delta_attention",
-            "recurrent_kimi_delta_attention",
-            "causal_conv1d_fn",
-            "causal_conv1d_update",
-        ):
-            fn = getattr(mod, fn_name, None)
-            if fn is not None:
-                monkeypatch.setattr(mod, fn_name, inspect.unwrap(fn))
-
-
 def test_glm5_next_cached_decode_matches_hf(monkeypatch):
     """DynamicCache and StaticCache prefill, decode, and reset match HF 5.27.0."""
     import warnings
@@ -864,9 +870,7 @@ def test_glm5_next_cached_decode_matches_hf(monkeypatch):
 
                 with torch.no_grad():
                     out_hf = hf(input_ids=input_ids, attention_mask=attn_mask, cache=hf_cache, use_cache=True)
-                    out_ours = ours(
-                        input_ids=input_ids, attention_mask=attn_mask, past_key_values=our_cache, use_cache=True
-                    )
+                    out_ours = ours(input_ids=input_ids, attention_mask=attn_mask, cache=our_cache, use_cache=True)
                     torch.testing.assert_close(
                         out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
                     )
@@ -876,9 +880,7 @@ def test_glm5_next_cached_decode_matches_hf(monkeypatch):
                         nxt = torch.randint(0, config.vocab_size, (2, 1))
                         attn_mask = torch.cat([attn_mask, torch.ones((2, 1), dtype=attn_mask.dtype)], dim=1)
                         out_hf = hf(input_ids=nxt, attention_mask=attn_mask, cache=hf_cache, use_cache=True)
-                        out_ours = ours(
-                            input_ids=nxt, attention_mask=attn_mask, past_key_values=our_cache, use_cache=True
-                        )
+                        out_ours = ours(input_ids=nxt, attention_mask=attn_mask, cache=our_cache, use_cache=True)
                         torch.testing.assert_close(
                             out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
                         )
@@ -891,14 +893,14 @@ def test_glm5_next_cached_decode_matches_hf(monkeypatch):
                     m2 = torch.ones_like(ids2)
                     with torch.no_grad():
                         out_hf = hf(input_ids=ids2, attention_mask=m2, cache=hf_cache, use_cache=True)
-                        out_ours = ours(input_ids=ids2, attention_mask=m2, past_key_values=our_cache, use_cache=True)
+                        out_ours = ours(input_ids=ids2, attention_mask=m2, cache=our_cache, use_cache=True)
                         torch.testing.assert_close(
                             out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
                         )
                         nxt = torch.randint(0, config.vocab_size, (2, 1))
                         m2 = torch.cat([m2, torch.ones((2, 1), dtype=m2.dtype)], dim=1)
                         out_hf = hf(input_ids=nxt, attention_mask=m2, cache=hf_cache, use_cache=True)
-                        out_ours = ours(input_ids=nxt, attention_mask=m2, past_key_values=our_cache, use_cache=True)
+                        out_ours = ours(input_ids=nxt, attention_mask=m2, cache=our_cache, use_cache=True)
                         torch.testing.assert_close(
                             out_ours.last_hidden_state, out_hf.last_hidden_state, atol=1e-5, rtol=1e-5
                         )

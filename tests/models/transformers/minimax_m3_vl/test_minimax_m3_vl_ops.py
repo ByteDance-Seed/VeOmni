@@ -646,7 +646,7 @@ def test_minimax_m3_vl_placeholder_mask_fallback_gathers_input_ids_under_sp(monk
 
         def forward(self, inputs_embeds, **kwargs):
             seen["inputs_embeds"] = inputs_embeds
-            return SimpleNamespace(last_hidden_state=inputs_embeds, past_key_values=None)
+            return SimpleNamespace(last_hidden_state=inputs_embeds, cache=None)
 
     model.language_model = _LanguageModelStub()
     with torch.no_grad():
@@ -702,7 +702,7 @@ def test_minimax_m3_vl_sp_drops_vision_padding_features(modality, with_metadata,
 
         def forward(self, inputs_embeds, **kwargs):
             seen["inputs_embeds"] = inputs_embeds
-            return SimpleNamespace(last_hidden_state=inputs_embeds, past_key_values=None)
+            return SimpleNamespace(last_hidden_state=inputs_embeds, cache=None)
 
     model.language_model = _LanguageModelStub()
     grid_thw = torch.tensor([[1, 2, 2]])

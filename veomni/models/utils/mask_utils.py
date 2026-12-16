@@ -35,6 +35,7 @@ from transformers.masking_utils import (
 from transformers.masking_utils import (
     create_sliding_window_causal_mask as _hf_create_sliding_window_causal_mask,
 )
+from transformers.utils.deprecation import deprecate_kwarg
 
 from veomni.ops.kernels.attention.ulysses import effective_sequence_lengths
 from veomni.ops.mask import (
@@ -277,11 +278,12 @@ def _build_packed_mask_kwargs(
     return packed_kwargs
 
 
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def create_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
     attention_mask: Tensor | BlockMask | MagiAttentionMask | None,
-    past_key_values: Cache | None,
+    cache: Cache | None = None,
     position_ids: Tensor | None = None,
     or_mask_function: Callable | None = None,
     and_mask_function: Callable | None = None,
@@ -298,7 +300,7 @@ def create_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+        past_seen = cache.get_seq_length() if cache is not None else 0
         if past_seen > 0:
             raise ValueError("Packed causal attention mask does not support cached sequences.")
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
@@ -340,7 +342,7 @@ def create_causal_mask(
         config=hf_config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=cache,
         position_ids=position_ids,
         or_mask_function=or_mask_function,
         and_mask_function=and_mask_function,
@@ -350,11 +352,12 @@ def create_causal_mask(
     )
 
 
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def create_sliding_window_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
     attention_mask: Tensor | BlockMask | MagiAttentionMask | None,
-    past_key_values: Cache | None,
+    cache: Cache | None = None,
     position_ids: Tensor | None = None,
     or_mask_function: Callable | None = None,
     and_mask_function: Callable | None = None,
@@ -378,7 +381,7 @@ def create_sliding_window_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+        past_seen = cache.get_seq_length() if cache is not None else 0
         if past_seen > 0:
             raise ValueError("Packed sliding-window attention mask does not support cached sequences.")
         resolved_window = _resolve_sliding_window(config, sliding_window)
@@ -433,7 +436,7 @@ def create_sliding_window_causal_mask(
         config=hf_config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=cache,
         position_ids=position_ids,
         or_mask_function=or_mask_function,
         and_mask_function=and_mask_function,
