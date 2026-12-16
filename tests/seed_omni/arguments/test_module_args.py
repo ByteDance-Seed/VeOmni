@@ -647,6 +647,8 @@ def _steps_for(
     drop_last: bool = False,
     accumulation: int = 1,
     max_steps: int | None = None,
+    datasets_type: str = "mapping",
+    is_mapping: bool | None = None,
 ) -> int:
     args = _omni_args()
     args.train.training_task = training_task
@@ -654,9 +656,9 @@ def _steps_for(
     args.train.max_steps = max_steps
     args.train.gradient_accumulation_steps = accumulation
     args.train.dataloader_batch_size = 1
-    args.data.datasets_type = "mapping"
+    args.data.datasets_type = datasets_type
     args.data.dataloader.drop_last = drop_last
-    args.compute_train_steps(dataset_length)
+    args.compute_train_steps(dataset_length, is_mapping=is_mapping)
     return args.train_steps
 
 
@@ -664,6 +666,17 @@ def test_encode_only_mapping_run_reaches_every_row():
     """18 rows on 4 dp ranks: the sampler pads each rank to 5, and all 5 steps run (training would floor to 4)."""
     assert _steps_for("offline_embedding", 18 / 4) == 5
     assert _steps_for("online_training", 18 / 4) == 4
+
+
+def test_registered_mapping_builder_uses_the_same_offline_sampler_rules() -> None:
+    options = {"datasets_type": "custom_windows", "is_mapping": True}
+    assert _steps_for("offline_embedding", 3 / 2, **options) == 2
+    assert _steps_for("online_training", 3 / 2, **options) == 1
+    assert _steps_for("offline_embedding", 3 / 2, is_mapping=False) == 1
+    with pytest.raises(ValueError, match="drop_last=false"):
+        _steps_for("offline_embedding", 3 / 2, drop_last=True, **options)
+    with pytest.raises(ValueError, match="no gradient accumulation"):
+        _steps_for("offline_embedding", 3 / 2, accumulation=2, **options)
 
 
 def test_encode_only_mapping_run_refuses_settings_that_drop_rows():

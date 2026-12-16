@@ -1031,11 +1031,11 @@ def _assert_nonzero_gradients(module: torch.nn.Module) -> None:
         assert torch.count_nonzero(gradient) > 0, name
 
 
-def test_policy_losses_are_finite_and_the_action_projection_learns():
+def test_policy_losses_are_finite_and_the_action_projection_learns(precision_device: torch.device) -> None:
     modules = _modules(with_action=True)
-    connector = modules["cosmos3_flow_connector"]
-    action_module = modules["cosmos3_action"]
-    mot = modules["cosmos3_mot"]
+    connector = modules["cosmos3_flow_connector"].to(precision_device)
+    action_module = modules["cosmos3_action"].to(precision_device)
+    mot = modules["cosmos3_mot"].to(precision_device)
     mot.freeze_model()
     connector.train()
     action_module.train()
@@ -1066,14 +1066,19 @@ def test_policy_losses_are_finite_and_the_action_projection_learns():
         ]
     ]
     batch = {"conversation_list": conversation}
-    embedded = connector.embed_policy(**connector.embed_policy_pre(**batch))
+    inputs = connector.embed_policy_pre(**batch)
+    assert inputs["latents"][0].device == inputs["actions"][0].device == precision_device
+    embedded = connector.embed_policy(**inputs)
     batch.update(connector.embed_policy_post(**embedded))
-    _, clip, action_item = batch["conversation_list"][0]
+    prompt, clip, action_item = batch["conversation_list"][0]
+    # The text encoder normally supplies the prompt on the MoT device.
+    prompt.value = prompt.value.to(precision_device)
+    assert clip.value.device == action_item.value.device == precision_device
     assert tuple(batch["video_mask"][0].shape) == (5, 1, 1)
     assert float(batch["video_mask"][0][0]) == 1.0
     assert clip.value.shape == (5 * 2 * 2, connector.config.hidden_size)
     assert action_item.value.shape == action.shape
-    assert torch.count_nonzero(action_item.value[:, :10] - action[:, :10]) > 0
+    assert torch.count_nonzero(action_item.value[:, :10] - action[:, :10].to(precision_device)) > 0
     assert torch.count_nonzero(action_item.value[:, 10:]) == 0
     assert len(batch["time_embeddings"]) == 1
     action_hidden = action_module.embed(**action_module.embed_pre(**batch))

@@ -1048,7 +1048,7 @@ class OmniArguments:
         """Project ``model`` defaults onto :class:`OmniModuleRuntimeArguments` for per-module merging."""
         return _to_module_global_args(self.model)
 
-    def compute_train_steps(self, dataset_length: Optional[int] = None):
+    def compute_train_steps(self, dataset_length: float | None = None, *, is_mapping: bool | None = None) -> None:
         if self.train.dyn_bsz:
             assert self.data.max_seq_len is not None and self.data.train_size is not None, (
                 "data.max_seq_len and data.train_size are required."
@@ -1056,11 +1056,10 @@ class OmniArguments:
             train_size = int(self.data.train_size * (1 + self.train.bsz_warmup_ratio / 2))
             self._train_steps = math.ceil(train_size / (self.train.global_batch_size * self.data.max_seq_len))
         else:
-            if (
-                dataset_length is not None
-                and self.train.training_task == "offline_embedding"
-                and self.data.datasets_type == "mapping"
-            ):
+            # The trainer knows the built dataset type. Config-only callers may not have built it yet.
+            if is_mapping is None:
+                is_mapping = self.data.datasets_type == "mapping"
+            if dataset_length is not None and self.train.training_task == "offline_embedding" and is_mapping:
                 # Encode-only: every row must reach the cache. The sampler pads each dp rank to
                 # ceil(len / dp_size) rows, so round up and keep the last, shorter batch.
                 if self.train.gradient_accumulation_steps != 1 or self.data.dataloader.drop_last:

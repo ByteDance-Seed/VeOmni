@@ -464,7 +464,17 @@ def test_policy_cfg_matches_separate_prompt_forwards() -> None:
         torch.testing.assert_close(velocities[index], expected, atol=1e-5, rtol=1e-5)
 
 
-def test_wam_step_pins_the_observation_and_clears_the_pad():
+_StepModules = tuple[Cosmos3FlowConnector, Cosmos3Mot, Cosmos3Action]
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param("accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))),
+    ]
+)
+def step_modules(request: pytest.FixtureRequest) -> _StepModules:
+    device = torch.device("cpu") if request.param == "cpu" else _accelerator_device()
     connector = Cosmos3FlowConnector(
         Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
     ).eval()
@@ -478,6 +488,12 @@ def test_wam_step_pins_the_observation_and_clears_the_pad():
             },
         )
     ).eval()
+    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
+    return connector.to(device), mot.to(device), head.to(device)
+
+
+def test_wam_step_pins_the_observation_and_clears_the_pad(step_modules: _StepModules) -> None:
+    connector, mot, head = step_modules
     clean = torch.randn(2, 2, 4, 4)
     action = torch.randn(4, connector.config.action_dim)
     action[0] = torch.arange(connector.config.action_dim, dtype=torch.float32)
@@ -503,15 +519,14 @@ def test_wam_step_pins_the_observation_and_clears_the_pad():
         negative_hidden=prompt,
         generation_kwargs={"num_inference_steps": 2, "num_history_actions": 1, "seed": 0},
     )
-    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
     query.update(head.embed(**query))
     query.update(mot.forward_policy(**query))
     query.update(head.read_velocity(**query))
     connector.advance_wam(**query)
     state = connector._wam_state
     assert state is not None
-    torch.testing.assert_close(state.latents[:, :1], clean[:, :1])
-    torch.testing.assert_close(state.action[:1], action[:1])
+    torch.testing.assert_close(state.latents[:, :1], clean[:, :1].to(connector.device))
+    torch.testing.assert_close(state.action[:1], action[:1].to(connector.device))
     assert torch.count_nonzero(state.action[:, 4:]) == 0
 
 
@@ -614,20 +629,8 @@ def test_forward_dynamics_graph_emits_only_the_clip():
     assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
 
 
-def test_forward_dynamics_step_pins_the_observation_and_the_action():
-    connector = Cosmos3FlowConnector(
-        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
-    ).eval()
-    mot = Cosmos3Mot(
-        Cosmos3MotConfig(
-            **_TINY_MOT,
-            ops_implementation={
-                "attn_implementation": "eager",
-                "rms_norm_implementation": "eager",
-                "rotary_pos_emb_implementation": "eager",
-            },
-        )
-    ).eval()
+def test_forward_dynamics_step_pins_the_observation_and_the_action(step_modules: _StepModules) -> None:
+    connector, mot, head = step_modules
     clean = torch.randn(2, 2, 4, 4)
     action = torch.randn(4, connector.config.action_dim)
     action[:, 4:] = 9
@@ -652,15 +655,14 @@ def test_forward_dynamics_step_pins_the_observation_and_the_action():
         negative_hidden=prompt,
         generation_kwargs={"num_inference_steps": 2, "seed": 0},
     )
-    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
     query.update(head.embed(**query))
     query.update(mot.forward_policy(**query))
     query.update(head.read_velocity(**query))
     connector.advance_forward_dynamics(**query)
     state = connector._forward_dynamics_state
     assert state is not None
-    torch.testing.assert_close(state.latents[:, :1], clean[:, :1])
-    expected = action.clone()
+    torch.testing.assert_close(state.latents[:, :1], clean[:, :1].to(connector.device))
+    expected = action.to(connector.device).clone()
     expected[:, 4:] = 0
     torch.testing.assert_close(state.action, expected)
 
@@ -795,20 +797,8 @@ def test_policy_query_aligns_action_prefix(
     assert torch.all(query["noisy_actions"][0][:clean, :4] == 1)
 
 
-def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():
-    connector = Cosmos3FlowConnector(
-        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
-    ).eval()
-    mot = Cosmos3Mot(
-        Cosmos3MotConfig(
-            **_TINY_MOT,
-            ops_implementation={
-                "attn_implementation": "eager",
-                "rms_norm_implementation": "eager",
-                "rotary_pos_emb_implementation": "eager",
-            },
-        )
-    ).eval()
+def test_inverse_dynamics_step_pins_the_clip_and_the_action_history(step_modules: _StepModules) -> None:
+    connector, mot, head = step_modules
     clean = torch.randn(2, 2, 4, 4)
     action = torch.randn(4, connector.config.action_dim)
     action[:, 4:] = 9
@@ -834,15 +824,14 @@ def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():
         generation_kwargs={"num_inference_steps": 2, "seed": 0, "num_history_actions": 1},
     )
     before = connector._inverse_dynamics_state.action.clone()
-    head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
     query.update(head.embed(**query))
     query.update(mot.forward_policy(**query))
     query.update(head.read_velocity(**query))
     connector.advance_inverse_dynamics(**query)
     state = connector._inverse_dynamics_state
     assert state is not None
-    torch.testing.assert_close(state.latents, clean)
-    expected = action.clone()
+    torch.testing.assert_close(state.latents, clean.to(connector.device))
+    expected = action.to(connector.device).clone()
     expected[:, 4:] = 0
     torch.testing.assert_close(state.action[:1], expected[:1])
     assert torch.count_nonzero(state.action[:, 4:]) == 0
