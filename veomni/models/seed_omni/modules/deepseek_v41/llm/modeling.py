@@ -883,8 +883,9 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
-        seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices)
-        if seq_len > 0:
+        unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
+        seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
+        if seq_len > 0 and seq_slices_tuple is not None:
             range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
 
         plans[ratio] = CompressionPlan(
@@ -1832,6 +1833,7 @@ class TrainingMixin(TrainingModuleMixin):
                 if sample_seqlens and sum(sample_seqlens) == valid_len:
                     self.metric_meter_set_seqlens("forward", sample_seqlens)
                     position_ids._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+                    position_ids._unit_stride_slices = True
                     resolved_seqlens = sample_seqlens
                 else:
                     (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -1842,10 +1844,14 @@ class TrainingMixin(TrainingModuleMixin):
                 ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
                 pad = -valid_len % ps.cp_size
                 if pad:
+                    prev_slices = getattr(position_ids, "_sequence_slices", None)
+                    prev_unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
                     tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
                     position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
-                    if getattr(position_ids, "_sequence_slices", None) is not None:
-                        position_ids._sequence_slices = (*position_ids._sequence_slices, (valid_len, valid_len + pad))
+                    if prev_slices is not None:
+                        position_ids._sequence_slices = (*prev_slices, (valid_len, valid_len + pad))
+                        if prev_unit_stride:
+                            position_ids._unit_stride_slices = True
                 shard = SequenceShard(
                     group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=position_ids, valid_len=valid_len
                 )
@@ -2390,11 +2396,14 @@ def shard_packed_row(
     valid_len = inputs_embeds.shape[1]
     pad = -valid_len % size
     seq_slices = getattr(position_ids, "_sequence_slices", None)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
     if pad:
         tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
         position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
         if seq_slices is not None:
             position_ids._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            if unit_stride:
+                position_ids._unit_stride_slices = True
         inputs_embeds = pad_rows(inputs_embeds)
         image_mask = None if image_mask is None else pad_rows(image_mask)
     shard = SequenceShard(group=group, rank=rank, size=size, position_ids=position_ids, valid_len=valid_len)

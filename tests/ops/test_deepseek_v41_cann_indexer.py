@@ -12,22 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 from unittest.mock import patch
 
 import pytest
 import torch
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import cann as dsv41_cann
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as dsv41_eager
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
 
 
-def _has_real_cann_npu() -> bool:
-    try:
-        import torch_npu  # noqa: F401
-        import cann_ops_transformer.ops  # noqa: F401
-    except Exception:
-        return False
-    return bool(torch.npu.is_available())
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _make_causal_ranges(doc_lengths: list[int], ratio: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -155,10 +152,14 @@ def test_parse_cann_causal_runs_handles_inference_tensors():
     assert runs == [(0, 4096, 0, 1024, 4, 0, True)]
 
 
-@pytest.mark.skipif(not _has_real_cann_npu(), reason="requires Ascend NPU with cann_ops_transformer")
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="requires Ascend NPU with cann_ops_transformer",
+)
 def test_cann_wrapper_real_npu_visibility_padding_and_parity():
     """Real-NPU test: causal visibility, -1 padding, packed rebasing, and FP32 selection parity."""
-    device = torch.device("npu:0")
+    device = torch.device(get_device_type())
     ratio, topk, H, D = 4, 512, 32, 128
     doc_lengths = [2560, 2560]  # 640 + 640 compressed keys; both docs have early rows < topk and late rows >= topk
     rs_cpu, re_cpu = _make_causal_ranges(doc_lengths, ratio)
