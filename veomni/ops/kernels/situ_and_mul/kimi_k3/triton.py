@@ -80,8 +80,9 @@ def _situ_and_mul_fwd_kernel(
     linear_beta: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int32)
-    num_programs = tl.num_programs(0).to(tl.int32)
+    pid = tl.program_id(0).to(tl.int64)
+    num_programs = tl.num_programs(0).to(tl.int64)
+    total_rows = tl.full([], 0, tl.int64) + total_rows
 
     rows_per_prog = (total_rows + num_programs - 1) // num_programs
     row_start = pid * rows_per_prog
@@ -128,8 +129,9 @@ def _situ_and_mul_bwd_kernel(
     linear_beta,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int32)
-    num_programs = tl.num_programs(0).to(tl.int32)
+    pid = tl.program_id(0).to(tl.int64)
+    num_programs = tl.num_programs(0).to(tl.int64)
+    total_rows = tl.full([], 0, tl.int64) + total_rows
 
     rows_per_prog = (total_rows + num_programs - 1) // num_programs
     row_start = pid * rows_per_prog
