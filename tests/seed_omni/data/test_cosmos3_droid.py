@@ -34,6 +34,7 @@ from veomni.data.seed_omni.seedomni_transform import _build_conversation_list
 from veomni.data.seed_omni.utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
+    ACTION_WINDOW_FRAMES_KEY,
     CAMERA_KEY,
     DOMAIN_ID_KEY,
     RAW_ACTION_DIM_KEY,
@@ -242,7 +243,10 @@ def test_registered_builder_and_transform_use_the_same_mode(
     dataset = build_dataset("cosmos3_droid", train_path=str(root), transform=transform, mm_configs=config, seed=17)
     assert isinstance(dataset, MappingDataset)
     assert len(dataset) == count and dataset.seed == 17
-    action = dataset[-1][0]["conversation_list"][-1]
+    sample = dataset[-1][0]["conversation_list"]
+    expected_frames = 33 if (override or mode) == "wam" else 17
+    assert [item.meta[ACTION_WINDOW_FRAMES_KEY] for item in sample if item.type == "video"] == [expected_frames] * 3
+    action = sample[-1]
     assert action.meta[ACTION_MODE_KEY] == (override or mode)
     assert action.meta[RAW_ACTION_DIM_KEY] == width
     assert action.value.shape == (steps, 64)

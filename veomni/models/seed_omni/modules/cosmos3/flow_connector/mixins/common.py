@@ -12,7 +12,7 @@ from diffusers import UniPCMultistepScheduler
 from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY, DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
 
 from .....utils.conversation import ConversationItem
-from ...core import unpatchify_latent
+from ...core import policy_action_alignment, unpatchify_latent
 from ...item_meta import FPS_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS
 
@@ -133,6 +133,7 @@ class _WamState:
     step_index: int
     video_scheduler: Any
     action_scheduler: Any
+    action_start_frame_offset: int = 1
 
     def action_output(self) -> dict[str, Any]:
         return {
@@ -177,16 +178,27 @@ def _wam_items(conversation_list: list[Any] | None) -> tuple[ConversationItem, C
     return videos[0], actions[0] if actions else None
 
 
+def _action_conditioning(action: ConversationItem | None, latent_frames: int, history: int) -> tuple[int, int]:
+    """Clean prefix length and RoPE offset for WAM and inverse dynamics."""
+    if action is None:
+        # Synthetic rows are all predictions, never an observed frame-zero state.
+        if history:
+            raise ValueError("num_history_actions requires an action item.")
+        return 0, 1
+    has_state, offset = policy_action_alignment(latent_frames, action.value.shape[0], num_history_actions=history)
+    return history + int(has_state), offset
+
+
 def _positive_whole(value: Any, name: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or not math.isfinite(value)
         or value <= 0
-        or value != int(value)
+        or not math.isclose(value, round(value), rel_tol=1e-12)
     ):
         raise ValueError(f"{name} must be a positive whole number, got {value!r}.")
-    return float(value)
+    return float(round(value))
 
 
 def _video_fps(video: ConversationItem, generation_kwargs: dict[str, Any]) -> float:
@@ -225,7 +237,7 @@ class DenoiseMixin:
             "latent_grid": state.grid,
             "video_fps": state.fps,
             "action_fps": state.action_fps,
-            "action_start_frame_offset": 1,
+            "action_start_frame_offset": state.action_start_frame_offset,
             # The same embed endpoint handles a training pack and this one inference sample.
             "noisy_actions": [state.action],
             "action_mask": [state.action_mask],

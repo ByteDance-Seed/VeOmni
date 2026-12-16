@@ -14,6 +14,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
+    ACTION_WINDOW_FRAMES_KEY,
     DOMAIN_ID_KEY,
     FORWARD_DYNAMICS_ACTION_MODE,
     INVERSE_DYNAMICS_ACTION_MODE,
@@ -667,6 +668,23 @@ def _clip_item(frames: int, height: int, width: int, stride: int = 1, fps: float
     return ConversationItem(
         type="video", value=SimpleNamespace(video=video), role="assistant", meta={VIDEO_METADATA_KEY: metadata}
     )
+
+
+@pytest.mark.parametrize("frames", [17, 33])
+def test_vae_preserves_fixed_action_windows_only(frames: int) -> None:
+    processor = Cosmos3VaePreprocessor(Cosmos3VaeConfig(sample_fps=15.0, max_frames=117))
+    item = _clip_item(frames, 32, 32, fps=15.0)
+    item.meta[ACTION_WINDOW_FRAMES_KEY] = frames
+    assert processor.select_frames(item)[0].shape[0] == frames
+    processor.max_frames = frames - 12
+    with pytest.raises(ValueError, match="action window"):
+        processor.select_frames(item)
+    processor.max_frames = 117
+    processor.sample_fps = 5.0
+    with pytest.raises(ValueError, match="action window"):
+        processor.select_frames(item)
+    del item.meta[ACTION_WINDOW_FRAMES_KEY]
+    assert processor.select_frames(item)[0].shape[0] < frames
 
 
 def test_vae_preprocessor_stitches_camera_items_before_selecting_frames():

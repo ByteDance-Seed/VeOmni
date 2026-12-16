@@ -18,6 +18,8 @@ DOMAIN_ID_KEY = "domain_id"
 RAW_ACTION_DIM_KEY = "raw_action_dim"
 ACTION_FPS_KEY = "action_fps"
 ACTION_MODE_KEY = "action_mode"
+# Video items paired with a fixed action window must keep these source frames.
+ACTION_WINDOW_FRAMES_KEY = "_action_window_frames"
 
 # Pipeline-owned, like ``_img_tag``. Present only while camera clips are still
 # separate. The Cosmos3 VAE preprocessor that concatenates them removes them.

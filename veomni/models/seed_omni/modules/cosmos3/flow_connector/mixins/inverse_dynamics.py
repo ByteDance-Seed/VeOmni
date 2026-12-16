@@ -23,6 +23,7 @@ from ..configuration import T2V_GENERATION_DEFAULTS
 from .common import (
     _UNIPC_CONFIG,
     SIGNAL_INVERSE_DYNAMICS_COMPLETE,
+    _action_conditioning,
     _positive_whole,
     _prompt_embedding,
     _unipc_scheduler,
@@ -152,6 +153,7 @@ class InverseDynamicsInferenceMixin:
         clean_action, raw_dim, domain_id, action_fps, history = _inverse_dynamics_action(
             action_item, generation_kwargs, self.config.action_dim, _video_fps(video, generation_kwargs)
         )
+        clean_rows, offset = _action_conditioning(action_item, clean_latent.shape[1], history)
         steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
         step_limit = int(self.config.num_train_timesteps)
         if steps < 1 or steps > step_limit:
@@ -170,8 +172,7 @@ class InverseDynamicsInferenceMixin:
         action_noise = torch.randn(clean_action.shape, generator=generator, dtype=torch.float32).to(device)
         action_noise[:, raw_dim:] = 0
         action_mask = torch.zeros((int(clean_action.shape[0]), 1), device=device, dtype=torch.float32)
-        if history:
-            action_mask[:history] = 1.0
+        action_mask[:clean_rows] = 1.0
         action = action_mask * clean_action + (1.0 - action_mask) * action_noise
         action[:, raw_dim:] = 0
         video_scheduler = _unipc_scheduler(
@@ -193,7 +194,8 @@ class InverseDynamicsInferenceMixin:
             video_mask=video_mask,
             action_mask=action_mask,
             clean_frames=clean_latent.shape[1],
-            clean_rows=history,
+            clean_rows=clean_rows,
+            action_start_frame_offset=offset,
             raw_dim=raw_dim,
             domain_id=domain_id,
             action_fps=action_fps,

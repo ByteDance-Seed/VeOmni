@@ -27,6 +27,7 @@ from ...dataset import DATASET_REGISTRY, MappingDataset, build_mapping_dataset
 from ..utils.action_meta import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
+    ACTION_WINDOW_FRAMES_KEY,
     CAMERA_KEY,
     DEFAULT_ACTION_MODE,
     DOMAIN_ID_KEY,
@@ -283,7 +284,13 @@ def _video_refs(
         refs.append(
             (
                 {"path": path, "start": window_start_s, "end": window_start_s + span},
-                {CAMERA_KEY: name, STITCH_ROW_KEY: row, STITCH_COL_KEY: col, STITCH_SCALE_KEY: scale},
+                {
+                    CAMERA_KEY: name,
+                    STITCH_ROW_KEY: row,
+                    STITCH_COL_KEY: col,
+                    STITCH_SCALE_KEY: scale,
+                    ACTION_WINDOW_FRAMES_KEY: frames,
+                },
             )
         )
     return refs

@@ -29,6 +29,7 @@ from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
 from veomni.models.seed_omni.modules.cosmos3.action.modeling import Cosmos3Action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.common import _positive_whole
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.forward_dynamics import _forward_dynamics_action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     Cosmos3FlowConnector,
@@ -747,6 +748,51 @@ def test_inverse_dynamics_graph_emits_only_the_action():
     assert videos == [] and len(actions) == 1
     assert actions[0]["value"].shape == (4, 4)
     assert actions[0]["meta"] == {DOMAIN_ID_KEY: 7, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 5.0}
+
+
+@pytest.mark.parametrize("name", ["fps", "action_fps"])
+def test_action_rates_tolerate_only_roundoff(name: str) -> None:
+    assert _positive_whole(15.000000000000002, name) == 15.0
+    assert _positive_whole(14.999999999999998, name) == 15.0
+    with pytest.raises(ValueError, match="positive whole"):
+        _positive_whole(15.5, name)
+
+
+@pytest.mark.parametrize("mode", ["wam", "inverse_dynamics"])
+@pytest.mark.parametrize(
+    ("rows", "history", "supplied", "clean", "offset"),
+    [(16, 0, True, 0, 1), (17, 1, True, 1, 0), (17, 0, True, 1, 0), (18, 1, True, 2, -1), (17, 0, False, 0, 1)],
+)
+def test_policy_query_aligns_action_prefix(
+    mode: str, rows: int, history: int, supplied: bool, clean: int, offset: int
+) -> None:
+    connector = Cosmos3FlowConnector(
+        Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
+    ).eval()
+    prompt = torch.zeros(2, 64)
+    video = torch.randn(2, 5, 4, 4)  # 17 source frames
+    conversation = [
+        ConversationItem(type="text", value=prompt, role="user"),
+        ConversationItem(type="video", value=video, role="user", meta={LATENT_KEY: True, FPS_KEY: 15.0}),
+    ]
+    if supplied:
+        action = torch.ones(rows, connector.config.action_dim)
+        conversation.append(ConversationItem(type="action", value=action, role="user"))
+    prepare = getattr(connector, f"prepare_{mode}_query")
+    query = prepare(
+        conversation_list=conversation,
+        negative_hidden=prompt,
+        generation_kwargs={
+            "action_steps": rows,
+            "num_history_actions": history,
+            "domain_id": 2,
+            "raw_action_dim": 4,
+            "num_inference_steps": 2,
+        },
+    )
+    assert query["action_start_frame_offset"] == offset
+    assert torch.equal(query["action_mask"][0][:, 0].bool(), torch.arange(rows) < clean)
+    assert torch.all(query["noisy_actions"][0][:clean, :4] == 1)
 
 
 def test_inverse_dynamics_step_pins_the_clip_and_the_action_history():

@@ -24,6 +24,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from veomni.data.seed_omni.utils.action_meta import ACTION_WINDOW_FRAMES_KEY
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
@@ -146,6 +147,12 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             factor=self.frame_factor,
             remainder=self.frame_factor_remainder,
         )
+        expected = item.meta.get(ACTION_WINDOW_FRAMES_KEY)
+        if expected is not None and (pad_count or indices != list(range(expected))):
+            raise ValueError(
+                f"The action window requires {expected} consecutive source frames, but the VAE selected "
+                f"{len(indices)} frames with {pad_count} padding. Check sample_fps, min_frames and max_frames."
+            )
         decoded = {int(source): position for position, source in enumerate(metadata.frames_indices)}
         missing = [index for index in indices if index not in decoded]
         if missing:
