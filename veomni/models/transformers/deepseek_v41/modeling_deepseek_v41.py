@@ -36,9 +36,15 @@ from ....distributed.sequence_parallel import gather_outputs, sp_pad_and_slice
 from ....ops import VeomniOp
 from ...loss_utils import ForCausalLMLoss
 from ...modeling_base import VeOmniPreTrainedModel
+from ...seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import quantized_storage_dtype
 from ...seed_omni.modules.deepseek_v41.llm.modeling import (
     DeepseekV41Backbone,
     init_deepseek_v41_module_weights,
+    shard_packed_row,
+)
+from ...seed_omni.modules.deepseek_v41.ngram.modeling import (
+    DeepseekV41Ngram,
+    DeepseekV41NgramTable,
 )
 from ...seed_omni.modules.deepseek_v41.vision.modeling import (
     DeepseekV41Aligner,
@@ -141,13 +147,25 @@ class DeepseekV41PreTrainedModel(VeOmniPreTrainedModel):
     config_class = DeepseekV41Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["DeepseekV41DecoderLayer", "DeepseekV41VisionBlock"]
+    _no_split_modules = ["DeepseekV41DecoderLayer", "DeepseekV41VisionBlock", "DeepseekV41NgramTable"]
     _skip_keys_device_placement = ["past_key_values"]
     # DeepseekV41DecoderLayer requires FP32 pre_mix across layers; FSDP2 mixed precision
     # must not cast forward inputs to BF16.
     _fsdp_cast_forward_inputs = False
 
+    def get_ignore_modules_in_mixed_precision(self) -> tuple[type[nn.Module], ...] | None:
+        ngram_cfg = getattr(self.config, "ngram_config", None)
+        if (
+            getattr(self.config, "enable_engram", False)
+            and ngram_cfg is not None
+            and (quantized_storage_dtype(ngram_cfg) is not None or getattr(self.config, "freeze_engram", True))
+        ):
+            return (DeepseekV41NgramTable,)
+        return None
+
     def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, DeepseekV41NgramTable) and getattr(module, "is_quantized", False):
+            return
         super()._init_weights(module)
         init_deepseek_v41_module_weights(module, self.config.text_config.initializer_range)
         if isinstance(module, DeepseekV41VisionTower):
@@ -192,6 +210,14 @@ class DeepseekV41Model(DeepseekV41Backbone):
                 self.visual.image_start.requires_grad_(False)
                 self.visual.image_end.requires_grad_(False)
                 self.visual.image_newline.requires_grad_(False)
+
+        self.ngram = (
+            DeepseekV41Ngram(config.ngram_config)
+            if (config.enable_engram and config.ngram_config is not None)
+            else None
+        )
+        if self.ngram is not None and config.freeze_engram:
+            self.ngram.freeze_model()
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -258,13 +284,46 @@ class DeepseekV41Model(DeepseekV41Backbone):
                 dummy_embeds = self.visual.dummy_forward()
                 inputs_embeds = inputs_embeds + dummy_embeds.sum().to(inputs_embeds.dtype) * 0.0
 
+        ps = get_parallel_state() if is_parallel_state_initialized() else None
+        cp_size = ps.cp_size if ps is not None else 1
+        cp_rank = ps.cp_rank if ps is not None else 0
+
+        ngram_embeds = None
+        if self.ngram is not None:
+            if input_ids is None:
+                raise ValueError("`input_ids` must be provided when Engram (`enable_engram=True`) is enabled.")
+            if resolved_image_mask is not None:
+                token_mask = ~resolved_image_mask
+            else:
+                token_mask = input_ids != self.root_config.image_token_id
+            ngram_out = self.ngram(
+                input_ids=input_ids,
+                token_mask=token_mask,
+                position_ids=position_ids,
+                cp_size=cp_size,
+                cp_rank=cp_rank,
+            )
+            ngram_embeds = ngram_out["ngram_embeds"]
+
+        shard = None
+        if cp_size > 1:
+            inputs_embeds, position_ids, ngram_embeds, resolved_image_mask, shard = shard_packed_row(
+                inputs_embeds,
+                position_ids,
+                ngram_embeds,
+                resolved_image_mask,
+                ps.cp_group,
+                cp_rank,
+                cp_size,
+            )
+
         backbone_outputs = super().forward(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
-            ngram_embeds=None,
+            ngram_embeds=ngram_embeds,
             image_mask=resolved_image_mask,
             return_draft_hiddens=False,
-            shard=None,
+            shard=shard,
         )
         return BaseModelOutputWithPast(last_hidden_state=backbone_outputs["hidden_states"])
 
@@ -296,15 +355,31 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     def set_output_embeddings(self, new_embeddings: nn.Linear) -> None:
         self.lm_head = new_embeddings
 
-    def get_parallel_plan(self) -> ParallelPlan:
-        return ParallelPlan(
-            extra_parallel_plan={
-                "ep": {
-                    "model.layers.*.mlp.experts.gate_up_proj": Shard(0),
-                    "model.layers.*.mlp.experts.down_proj": Shard(0),
-                }
-            }
+    def float(self):
+        ngram = self.model.ngram
+        keep_ngram_dtype = ngram is not None and (
+            quantized_storage_dtype(ngram.config) is not None or getattr(self.config, "freeze_engram", True)
         )
+        if not keep_ngram_dtype:
+            return super().float()
+        self.model._modules["ngram"] = None
+        try:
+            return super().float()
+        finally:
+            self.model._modules["ngram"] = ngram
+
+    def get_parallel_plan(self) -> ParallelPlan:
+        extra_plan: dict[str, dict[str, Shard]] = {
+            "ep": {
+                "model.layers.*.mlp.experts.gate_up_proj": Shard(0),
+                "model.layers.*.mlp.experts.down_proj": Shard(0),
+            }
+        }
+        if self.model.ngram is not None:
+            ngram_plan = self.model.ngram.get_parallel_plan().extra_parallel_plan.get("emb", {})
+            if ngram_plan:
+                extra_plan["emb"] = {f"model.ngram.{k}": v for k, v in ngram_plan.items()}
+        return ParallelPlan(extra_parallel_plan=extra_plan)
 
     def forward(
         self,

@@ -44,9 +44,17 @@ def check_cp_platform_support(config: object) -> None:
         return
 
     model_type = getattr(config, "model_type", None)
-    if model_type != "deepseek_v4":
+    if model_type not in (
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_llm",
+        "deepseek_v41_mtp",
+        "deepseek_v41_ngram",
+        "deepseek_v41_text_encoder",
+    ):
         raise NotImplementedError(
-            "Context parallelism is GPU-only in this release except for deepseek_v4; set cp_size=1 on Ascend/NPU runs."
+            "Context parallelism is GPU-only in this release except for deepseek_v4/deepseek_v41; "
+            "set cp_size=1 on Ascend/NPU runs."
         )
 
     # Fail closed: a missing tree cannot be judged, so it is not admitted.

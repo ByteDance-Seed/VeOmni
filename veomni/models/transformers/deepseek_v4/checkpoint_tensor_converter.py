@@ -51,6 +51,7 @@ from transformers.core_model_loading import WeightRenaming, rename_source_key
 
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor, export_weights
 from veomni.utils import logging
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 from .configuration_deepseek_v4 import _effective_moe_qat_dtypes
 
@@ -423,6 +424,16 @@ def _weight_name_from_scale_name(name: str) -> str | None:
     return None
 
 
+def _scale_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint block scales to float32, avoiding unsupported UE8M0 casts on Ascend NPU."""
+    if IS_NPU_AVAILABLE and scale.dtype == torch.float8_e8m0fnu and scale.device.type != "cpu":
+        # OCP MXFP8 UE8M0: 8-bit unsigned exponent with bias 127 (0 -> 2^-127, 255 -> NaN).
+        raw = scale.contiguous().view(torch.uint8).to(torch.int32)
+        bits = torch.where(raw == 0, 0x00400000, torch.where(raw == 255, 0x7FC00000, raw << 23))
+        return bits.view(torch.float32)
+    return scale.float()
+
+
 def _dequantize_scaled_weight(weight: torch.Tensor, scale: torch.Tensor, *, packed_fp4: bool = False) -> torch.Tensor:
     """Apply DeepSeek block scales to an FP8 or packed E2M1 FP4 weight."""
     scale = scale.to(device=weight.device)
@@ -439,24 +450,25 @@ def _dequantize_scaled_weight(weight: torch.Tensor, scale: torch.Tensor, *, pack
     else:
         weight = weight.float()
 
-    if scale.numel() == 1:
-        return weight * scale.float()
-    if weight.ndim != 2 or scale.ndim != 2:
+    scale_f32 = _scale_to_float32(scale)
+    if scale_f32.numel() == 1:
+        return weight * scale_f32
+    if weight.ndim != 2 or scale_f32.ndim != 2:
         raise ValueError(
             "DeepseekV4 quantized checkpoint weight scales must be scalar or 2D block scales; "
             f"got weight shape {tuple(weight.shape)} and scale shape {tuple(scale.shape)}."
         )
-    if weight.shape[0] % scale.shape[0] != 0 or weight.shape[1] % scale.shape[1] != 0:
+    if weight.shape[0] % scale_f32.shape[0] != 0 or weight.shape[1] % scale_f32.shape[1] != 0:
         raise ValueError(
             "DeepseekV4 quantized checkpoint weight shape must be divisible by scale shape; "
             f"got weight shape {tuple(weight.shape)} and scale shape {tuple(scale.shape)}."
         )
 
-    block_rows = weight.shape[0] // scale.shape[0]
-    block_cols = weight.shape[1] // scale.shape[1]
+    block_rows = weight.shape[0] // scale_f32.shape[0]
+    block_cols = weight.shape[1] // scale_f32.shape[1]
     return (
-        weight.view(scale.shape[0], block_rows, scale.shape[1], block_cols)
-        .mul(scale.float().view(scale.shape[0], 1, scale.shape[1], 1))
+        weight.view(scale_f32.shape[0], block_rows, scale_f32.shape[1], block_cols)
+        .mul(scale_f32.view(scale_f32.shape[0], 1, scale_f32.shape[1], 1))
         .reshape(weight.shape)
     )
 
