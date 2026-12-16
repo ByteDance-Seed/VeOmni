@@ -26,6 +26,7 @@ from ...seed_omni.modules.deepseek_v41.llm.configuration import (
     DeepseekV41LlmConfig,
     shrink_layer_schedule,
 )
+from ...seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
 from ...seed_omni.modules.deepseek_v41.vision.configuration import DeepseekV41VisionEncoderConfig
 
 
@@ -115,6 +116,7 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         self,
         text_config: dict[str, Any] | DeepseekV41LlmConfig | None = None,
         vision_config: dict[str, Any] | DeepseekV41VisionEncoderConfig | None = None,
+        ngram_config: dict[str, Any] | DeepseekV41NgramConfig | None = None,
         quantization_config: dict[str, Any] | None = None,
         image_token_id: int = 129264,
         bos_token_id: int | None = 0,
@@ -123,12 +125,15 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         tie_word_embeddings: bool = False,
         enable_vision: bool = True,
         enable_engram: bool = False,
+        freeze_engram: bool = True,
+        engram_quantized: bool = True,
         freeze_vision: bool = False,
         freeze_aligner: bool = False,
         **kwargs: Any,
     ) -> None:
         text_dict = _as_dict(text_config)
         vision_dict = _as_dict(vision_config)
+        ngram_dict = _as_dict(ngram_config) if ngram_config is not None else None
 
         # Pull any top-level text overrides (e.g. from verl model.override_config).
         override_num_layers = kwargs.pop("num_hidden_layers", None)
@@ -140,6 +145,20 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         # Pop model_type from sub-dicts so sub-config classes set their own model_type.
         text_dict.pop("model_type", None)
         vision_dict.pop("model_type", None)
+        if ngram_dict is not None:
+            ngram_dict.pop("model_type", None)
+
+        # Capture the released Engram metadata before shrink_layer_schedule remaps
+        # text_dict["engram_layer_ids"] onto the shrunk layer stack. Hash multipliers
+        # and checkpoint table keys always use the released layer IDs (e.g. [1, 14]).
+        released_engram_layer_ids = list(text_dict.get("engram_layer_ids") or [1, 14])
+        released_engram_num_embeddings = text_dict.get("engram_num_embeddings")
+        released_engram_max_ngram_size = text_dict.get("engram_max_ngram_size", 4)
+        released_engram_n_heads = text_dict.get("engram_n_heads", 8)
+        released_engram_head_dim = text_dict.get("engram_head_dim", 256)
+        released_engram_vocab_size = text_dict.get("engram_vocab_size", 16000000)
+        released_engram_compressed_vocab_size = text_dict.get("engram_compressed_vocab_size", 99092)
+        released_engram_pad_token_id = text_dict.get("engram_pad_token_id", pad_token_id if pad_token_id is not None else 2)
 
         # Optional layer shrinking (e.g. fast smoke tests with num_hidden_layers < 40)
         # using seed_omni's official CED schedule remapper.
@@ -195,8 +214,35 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         self.image_token_id = int(image_token_id)
         self.enable_vision = bool(enable_vision)
         self.enable_engram = bool(enable_engram)
+        self.freeze_engram = bool(freeze_engram)
+        self.engram_quantized = bool(engram_quantized)
         self.freeze_vision = bool(freeze_vision)
         self.freeze_aligner = bool(freeze_aligner)
+
+        if self.enable_engram and self.text_config.engram_layer_ids:
+            if ngram_dict is not None:
+                ngram_dict["freeze"] = self.freeze_engram
+                if not self.engram_quantized:
+                    ngram_dict["weight_quantization"] = None
+                self.ngram_config = DeepseekV41NgramConfig(**ngram_dict)
+            else:
+                ngram_quant = deepcopy(self.quantization_config) if (self.engram_quantized and self.quantization_config) else None
+                self.ngram_config = DeepseekV41NgramConfig(
+                    layer_ids=released_engram_layer_ids,
+                    num_embeddings=list(released_engram_num_embeddings) if released_engram_num_embeddings is not None else None,
+                    max_ngram_size=int(released_engram_max_ngram_size),
+                    n_heads=int(released_engram_n_heads),
+                    head_dim=int(released_engram_head_dim),
+                    vocab_size=int(self.text_config.vocab_size),
+                    hash_vocab_size=int(released_engram_vocab_size),
+                    compressed_vocab_size=int(released_engram_compressed_vocab_size),
+                    pad_token_id=int(released_engram_pad_token_id),
+                    freeze=self.freeze_engram,
+                    weight_quantization=ngram_quant,
+                )
+        else:
+            self.ngram_config = None
+
         self.kept_layer_ids = (
             list(kept_layer_ids) if kept_layer_ids is not None else list(range(self.text_config.num_hidden_layers))
         )
@@ -323,6 +369,23 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
     @rope_theta.setter
     def rope_theta(self, value: float) -> None:
         self.text_config.rope_theta = value
+
+    @classmethod
+    def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any):
+        merged = dict(config_dict)
+        for key in (
+            "num_hidden_layers",
+            "enable_vision",
+            "enable_engram",
+            "freeze_engram",
+            "engram_quantized",
+            "freeze_vision",
+            "freeze_aligner",
+            "kept_layer_ids",
+        ):
+            if key in kwargs:
+                merged[key] = kwargs.pop(key)
+        return super().from_dict(merged, **kwargs)
 
     def validate_build_prerequisites(self) -> None:
         self.text_config.validate_build_prerequisites()
