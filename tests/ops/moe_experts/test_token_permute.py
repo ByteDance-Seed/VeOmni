@@ -31,6 +31,25 @@ from veomni.ops.kernels.moe_experts.shared import token_permute
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
+def _ref_npu_permute(tokens: torch.Tensor, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch behavioral model of ``torch_npu.npu_moe_token_permute`` for CPU tests."""
+    num_tokens, top_k = indices.shape
+    flat_indices = indices.reshape(-1)
+    order = torch.argsort(flat_indices, stable=True)
+    source_tokens = torch.div(order, top_k, rounding_mode="floor")
+    permuted = tokens.index_select(0, source_tokens)
+    row_ids_map = torch.empty(order.numel(), device=order.device, dtype=torch.int32)
+    row_ids_map[order] = torch.arange(order.numel(), device=order.device, dtype=torch.int32)
+    return permuted, row_ids_map
+
+
+def _ref_npu_unpermute(permuted: torch.Tensor, row_ids_map: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+    """Pure-PyTorch behavioral model of ``torch_npu.npu_moe_token_unpermute`` for CPU tests."""
+    num_tokens, top_k = probs.shape
+    gathered = permuted.index_select(0, row_ids_map.to(torch.long)).view(num_tokens, top_k, permuted.shape[1])
+    return (gathered * probs.unsqueeze(-1)).float().sum(dim=1).to(permuted.dtype)
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_token_permute_registration_and_requirement():
     """Both paired ops register ``eager`` and ``torch_npu`` and fail explicitly off NPU."""
@@ -52,7 +71,7 @@ def test_token_permute_registration_and_requirement():
     ],
 )
 def test_token_permute_eager_matches_routing_map_reference(duplicate_slots, token_dtype, weight_dtype):
-    """Paired ``moe_token_{permute,unpermute}`` matches ``routing_map`` permute/unpermute forward and backward."""
+    """``moe_token_{permute,unpermute}(eager)`` reproduces ``moe_utils.{permute,unpermute}`` bit-for-bit."""
     torch.manual_seed(42)
     num_tokens, num_experts, top_k, hidden_dim = 19, 8, 4, 24
     logits = torch.randn(num_tokens, num_experts)
@@ -65,7 +84,7 @@ def test_token_permute_eager_matches_routing_map_reference(duplicate_slots, toke
     expert_scales = torch.randn(num_experts, hidden_dim, dtype=token_dtype)
     grad_out = torch.randn(num_tokens, hidden_dim, dtype=token_dtype)
 
-    # Reference via routing_map permute/unpermute
+    # Direct moe_utils reference
     ref_h = hidden.detach().clone().requires_grad_(True)
     ref_w = probs.detach().clone().requires_grad_(True)
     expert_mask = torch.nn.functional.one_hot(selected, num_classes=num_experts).permute(2, 1, 0)
@@ -78,28 +97,29 @@ def test_token_permute_eager_matches_routing_map_reference(duplicate_slots, toke
     ref_out = unpermute(ref_processed, weights_idx, ref_h.shape, ref_map, routing_map, top_k)
     ref_out.backward(grad_out)
 
-    # Paired moe_token_permute / moe_token_unpermute eager path
+    # Registered moe_token_permute / moe_token_unpermute eager path
     act_h = hidden.detach().clone().requires_grad_(True)
     act_w = probs.detach().clone().requires_grad_(True)
     perm_op = VeomniOp("moe_token_permute", "standard", "eager")
     unperm_op = VeomniOp("moe_token_unpermute", "standard", "eager")
-    act_perm, row_ids_map = perm_op(act_h, selected)
-    act_counts = torch.bincount(selected.reshape(-1), minlength=num_experts)
-    assert act_perm.shape[0] == num_tokens * top_k
-    assert int(act_counts.sum().item()) == act_perm.shape[0]
-    act_expert_ids = torch.repeat_interleave(torch.arange(num_experts), act_counts)
-    act_processed = act_perm * expert_scales[act_expert_ids]
-    act_out = unperm_op(act_processed, row_ids_map, act_w)
+    act_perm, act_map, act_routing_map = perm_op(act_h, selected, num_experts=num_experts)
+    act_processed = act_perm * expert_scales[ref_expert_ids]
+    act_out = unperm_op(
+        act_processed,
+        act_map,
+        act_w,
+        selected_experts=selected,
+        routing_map=act_routing_map,
+        num_experts=num_experts,
+    )
     act_out.backward(grad_out)
 
     assert act_out.dtype == token_dtype
     assert act_h.grad.dtype == token_dtype
     assert act_w.grad.dtype == weight_dtype
-    atol = 1e-5 if token_dtype == torch.float32 else 2e-2
-    rtol = 1e-5 if token_dtype == torch.float32 else 2e-2
-    torch.testing.assert_close(act_out, ref_out, rtol=rtol, atol=atol)
-    torch.testing.assert_close(act_h.grad, ref_h.grad, rtol=rtol, atol=atol)
-    torch.testing.assert_close(act_w.grad, ref_w.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(act_out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(act_h.grad, ref_h.grad, rtol=0, atol=0)
+    torch.testing.assert_close(act_w.grad, ref_w.grad, rtol=0, atol=0)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -111,19 +131,19 @@ def test_token_permute_empty_and_validation():
     x0 = torch.empty(0, 8, dtype=torch.bfloat16, requires_grad=True)
     idx0 = torch.empty(0, 2, dtype=torch.int64)
     w0 = torch.empty(0, 2, dtype=torch.float32, requires_grad=True)
-    p0, map0 = perm_op(x0, idx0)
+    p0, map0, rmap0 = perm_op(x0, idx0, num_experts=4)
     assert p0.shape == (0, 8) and map0.shape == (0,)
-    out0 = unperm_op(p0, map0, w0)
+    out0 = unperm_op(p0, map0, w0, selected_experts=idx0, routing_map=rmap0, num_experts=4)
     assert out0.shape == (0, 8) and out0.dtype == torch.bfloat16 and out0.requires_grad
     out0.sum().backward()
     assert x0.grad is not None and w0.grad is not None
 
     with pytest.raises(ValueError, match="2-D"):
-        perm_op(torch.zeros(4, 8), torch.zeros(4, dtype=torch.long))
+        perm_op(torch.zeros(4, 8), torch.zeros(4, dtype=torch.long), num_experts=4)
     with pytest.raises(ValueError, match="mismatch"):
-        perm_op(torch.zeros(4, 8), torch.zeros(3, 2, dtype=torch.long))
-    with pytest.raises(ValueError, match="mismatch"):
-        unperm_op(torch.zeros(6, 8), torch.zeros(8, dtype=torch.int32), torch.zeros(4, 2))
+        perm_op(torch.zeros(4, 8), torch.zeros(3, 2, dtype=torch.long), num_experts=4)
+    with pytest.raises(ValueError, match="requires"):
+        unperm_op(torch.zeros(6, 8), torch.zeros(6, dtype=torch.int32), torch.zeros(3, 2))
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -134,11 +154,11 @@ def test_torch_npu_wrappers_cast_indices_and_probs(monkeypatch):
 
     def fake_permute(tokens, indices):
         seen["permute_idx_dtype"] = indices.dtype
-        return token_permute.permute_eager(tokens, indices)
+        return _ref_npu_permute(tokens, indices)
 
     def fake_unpermute(permuted_tokens, row_ids_map, probs=None):
         seen["unpermute_probs_dtype"] = probs.dtype
-        return token_permute.unpermute_eager(permuted_tokens, row_ids_map, probs)
+        return _ref_npu_unpermute(permuted_tokens, row_ids_map, probs)
 
     npu_mod.npu_moe_token_permute = fake_permute
     npu_mod.npu_moe_token_unpermute = fake_unpermute
@@ -148,7 +168,8 @@ def test_torch_npu_wrappers_cast_indices_and_probs(monkeypatch):
     idx = torch.randint(0, 4, (5, 2), dtype=torch.int64)
     w = torch.softmax(torch.randn(5, 2), dim=-1).requires_grad_(True)
 
-    p, row_ids_map = token_permute.permute_torch_npu(x, idx)
+    p, row_ids_map, routing_map = token_permute.permute_torch_npu(x, idx)
+    assert routing_map is None
     out = token_permute.unpermute_torch_npu(p, row_ids_map, w)
     out.sum().backward()
 
@@ -159,27 +180,33 @@ def test_torch_npu_wrappers_cast_indices_and_probs(monkeypatch):
     assert w.grad is not None and w.grad.dtype == torch.float32
 
     # Empty inputs skip vendor kernel calls while keeping autograd intact.
-    seen.clear()
     npu_mod.npu_moe_token_permute = lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not run"))
     npu_mod.npu_moe_token_unpermute = lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not run"))
     x0 = torch.empty(0, 6, dtype=torch.bfloat16, requires_grad=True)
     idx0 = torch.empty(0, 2, dtype=torch.int64)
     w0 = torch.empty(0, 2, dtype=torch.float32, requires_grad=True)
-    p0, map0 = token_permute.permute_torch_npu(x0, idx0)
+    p0, map0, rmap0 = token_permute.permute_torch_npu(x0, idx0)
+    assert rmap0 is None
     out0 = token_permute.unpermute_torch_npu(p0, map0, w0)
     out0.sum().backward()
     assert x0.grad is not None and w0.grad is not None
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_dispatch_to_ep_class_token_permute_impl_skips_one_hot_and_matches_default():
-    """``dispatch_to_ep_class(..., token_permute_impl=...)`` uses bincount and matches the default path."""
+def test_dispatch_to_ep_class_torch_npu_skips_one_hot_and_matches_eager(monkeypatch):
+    """``dispatch_to_ep_class(..., token_permute_impl='torch_npu')`` uses bincount and matches default eager."""
     torch.manual_seed(7)
     num_experts, top_k, hidden_dim, num_tokens = 4, 2, 8, 6
     hidden = torch.randn(num_tokens, hidden_dim)
+    # Includes repeated expert slots (hash routing) to verify bincount + unpermute parity.
     selected = torch.tensor([[0, 1], [1, 1], [2, 3], [0, 3], [2, 2], [3, 0]], dtype=torch.long)
     routing = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
     expert_scales = torch.randn(num_experts, hidden_dim)
+
+    npu_mod = types.ModuleType("torch_npu")
+    npu_mod.npu_moe_token_permute = _ref_npu_permute
+    npu_mod.npu_moe_token_unpermute = lambda p, m, probs=None: _ref_npu_unpermute(p, m, probs)
+    monkeypatch.setitem(sys.modules, "torch_npu", npu_mod)
 
     class _SingleRankGroup:
         def size(self):
@@ -198,28 +225,40 @@ def test_dispatch_to_ep_class_token_permute_impl_skips_one_hot_and_matches_defau
         expert_ids = torch.repeat_interleave(torch.arange(num_experts), counts)
         return tokens * scales[expert_ids]
 
+    import veomni.ops as ops_pkg
+
+    real_veomni_op = ops_pkg.VeomniOp
+
+    def stub_veomni_op(op, variant, impl):
+        if op == "moe_token_permute" and impl == "torch_npu":
+            return token_permute.permute_torch_npu
+        if op == "moe_token_unpermute" and impl == "torch_npu":
+            return token_permute.unpermute_torch_npu
+        return real_veomni_op(op, variant, impl)
+
     group = _SingleRankGroup()
     with (
         mock.patch.object(moe_layer, "get_parallel_state", lambda: mock.MagicMock(ep_group=group)),
         mock.patch.object(moe_layer.dist, "get_rank", lambda _g: 0),
         mock.patch.object(moe_layer.dist, "all_gather_into_tensor", fake_all_gather),
         mock.patch.object(moe_layer, "all_to_all", fake_all_to_all),
+        mock.patch.object(ops_pkg, "VeomniOp", stub_veomni_op),
     ):
-        # Default path (token_permute_impl=None) must never call moe_token_permute/unpermute.
+        # Default path (token_permute_impl='eager') must never call torch_npu ops.
         ref_h = hidden.clone().requires_grad_(True)
         ref_w = routing.clone().requires_grad_(True)
         with mock.patch.object(
-            token_permute, "permute_eager", side_effect=AssertionError("default path must not use moe_token_permute")
+            token_permute, "permute_torch_npu", side_effect=AssertionError("default path must not call torch_npu")
         ):
             ref_out = moe_layer.dispatch_to_ep_class(expert_math, num_experts, ref_w, selected, ref_h, expert_scales)
             grad = torch.randn_like(ref_out)
             ref_out.backward(grad)
 
-        # Paired token_permute_impl path must skip F.one_hot and match numerically.
+        # torch_npu path must skip F.one_hot, use bincount, and match numerically.
         act_h = hidden.clone().requires_grad_(True)
         act_w = routing.clone().requires_grad_(True)
         with mock.patch.object(
-            torch.nn.functional, "one_hot", side_effect=AssertionError("token_permute_impl path must skip one_hot")
+            torch.nn.functional, "one_hot", side_effect=AssertionError("torch_npu path must skip one_hot")
         ):
             act_out = moe_layer.dispatch_to_ep_class(
                 expert_math,
@@ -228,7 +267,7 @@ def test_dispatch_to_ep_class_token_permute_impl_skips_one_hot_and_matches_defau
                 selected,
                 act_h,
                 expert_scales,
-                token_permute_impl="eager",
+                token_permute_impl="torch_npu",
             )
             act_out.backward(grad)
 
@@ -293,14 +332,21 @@ def test_token_permute_torch_npu_matches_eager_on_npu():
 
     x_npu = hidden.clone().requires_grad_(True)
     w_npu = probs.clone().requires_grad_(True)
-    p_npu, m_npu = npu_perm(x_npu, selected)
-    out_npu = npu_unperm(p_npu, m_npu, w_npu)
+    p_npu, m_npu, _ = npu_perm(x_npu, selected, num_experts=num_experts)
+    out_npu = npu_unperm(p_npu, m_npu, w_npu, selected_experts=selected, num_experts=num_experts)
     out_npu.backward(grad_out)
 
     x_ref = hidden.clone().requires_grad_(True)
     w_ref = probs.clone().requires_grad_(True)
-    p_ref, m_ref = eager_perm(x_ref, selected)
-    out_ref = eager_unperm(p_ref, m_ref, w_ref)
+    p_ref, m_ref, rmap_ref = eager_perm(x_ref, selected, num_experts=num_experts)
+    out_ref = eager_unperm(
+        p_ref,
+        m_ref,
+        w_ref,
+        selected_experts=selected,
+        routing_map=rmap_ref,
+        num_experts=num_experts,
+    )
     out_ref.backward(grad_out)
 
     torch.testing.assert_close(out_npu, out_ref, rtol=2e-2, atol=2e-2)

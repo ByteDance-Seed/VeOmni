@@ -20,7 +20,7 @@ import torch.distributed as dist
 
 from ..parallel_state import get_parallel_state
 from .comm import all_to_all
-from .moe_utils import generate_weights_idx, permute, sort_chunks_by_idxs, unpermute
+from .moe_utils import sort_chunks_by_idxs
 
 
 def _gather_ep_splits(
@@ -66,16 +66,16 @@ def preprocess(
     selected_experts: Optional[torch.Tensor] = None,
 ) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor]:
     if expert_mask is not None:
-        # ``token_pre_all2all`` folds top-k slots with ``expert_mask.sum(dim=1)`` and
-        # ``permute`` dispatches one row per non-zero ``(expert, token)`` entry while
-        # ``unpermute`` sums repeated slot weights via ``weights_idx``. Count unique
-        # tokens per expert so duplicate top-k/hash slots do not overstate split sizes.
+        # ``moe_token_permute(eager)`` folds top-k slots with ``expert_mask.sum(dim=1)``
+        # and dispatches one row per non-zero ``(expert, token)`` entry while
+        # ``moe_token_unpermute(eager)`` sums repeated slot weights via ``weights_idx``.
+        # Count unique tokens per expert so duplicate top-k/hash slots do not overstate
+        # split sizes.
         num_local_tokens_per_expert = expert_mask.any(dim=1).sum(dim=1)
     elif selected_experts is not None:
-        # Paired ``moe_token_permute`` / ``moe_token_unpermute`` rows dispatch one row
-        # per ``(token, slot)`` entry without deduplicating repeated expert slots, so
-        # ``bincount`` matches the permuted row counts directly and avoids materializing
-        # a 3-D ``one_hot`` tensor.
+        # ``moe_token_permute(torch_npu)`` dispatches one row per ``(token, slot)``
+        # entry without deduplicating repeated expert slots, so ``bincount`` matches
+        # the permuted row counts directly and avoids materializing a 3-D ``one_hot``.
         num_local_tokens_per_expert = torch.bincount(selected_experts.reshape(-1), minlength=num_experts)
     else:
         raise ValueError("preprocess requires either expert_mask or selected_experts.")
@@ -93,31 +93,17 @@ def token_pre_all2all(
     ep_group: Optional[dist.ProcessGroup] = None,
     *,
     selected_experts: Optional[torch.Tensor] = None,
-    token_permute_impl: Optional[str] = None,
+    token_permute_impl: str = "eager",
 ) -> torch.Tensor:
+    from ...ops import VeomniOp
+
     hidden_dim = hidden_states.size(-1)
     hidden_states = hidden_states.reshape(-1, hidden_dim)
     org_hidden_states_shape = hidden_states.shape
 
-    if token_permute_impl is not None:
-        if selected_experts is None:
-            raise ValueError("token_pre_all2all requires selected_experts when token_permute_impl is set.")
-        from ...ops import VeomniOp
-
-        routing_map = None
-        local_permuted_hidden_states, local_input_permutation_mapping = VeomniOp(
-            "moe_token_permute", "standard", token_permute_impl
-        )(hidden_states, selected_experts)
-    else:
-        routing_map = expert_mask.sum(dim=1)
-
-        # ``expert_mask`` is [experts, top_k, tokens], so dim 1 is the routing width.
-        # Passing ``top_k`` validates that the routed entry count stays within
-        # ``[num_tokens, num_tokens * top_k]`` (allowing repeated hash-routing slots)
-        # before entering the EP all-to-all collectives.
-        local_permuted_hidden_states, local_input_permutation_mapping = permute(
-            hidden_states, routing_map, expert_mask.shape[1]
-        )
+    local_permuted_hidden_states, local_input_permutation_mapping, routing_map = VeomniOp(
+        "moe_token_permute", "standard", token_permute_impl
+    )(hidden_states, selected_experts, expert_mask=expert_mask, num_experts=num_experts)
 
     global_permuted_hidden_states = all_to_all(ep_group, local_permuted_hidden_states, output_splits, input_splits)
 
@@ -173,7 +159,7 @@ def dispatch_to_ep_class(
     selected_experts: torch.Tensor,
     hidden_states: torch.Tensor,
     *ep_class_args: Any,
-    token_permute_impl: Optional[str] = None,
+    token_permute_impl: str = "eager",
 ) -> torch.Tensor:
     """Shared EP MoE plumbing: ``preprocess`` + ``token_pre_all2all`` + ``ep_class.apply`` + ``tokens_post_all2all``.
 
@@ -207,52 +193,41 @@ def dispatch_to_ep_class(
             after ``permute_tokens`` and ``cumsum`` — typically the per-rank
             slice of base weights (and, for LoRA variants, LoRA tensors and
             scales).
-        token_permute_impl: optional ``VeomniOp`` implementation name for the
-            paired ``moe_token_permute`` / ``moe_token_unpermute`` ops (for
-            example ``"torch_npu"`` from Ascend ``fused_npu`` callers). When
-            ``None`` (default), uses the generic ``routing_map`` +
-            ``moe_unpermute`` path so ``eager`` rows stay pure PyTorch even on
-            NPU hosts.
+        token_permute_impl: ``VeomniOp`` implementation name for the paired
+            ``moe_token_permute`` / ``moe_token_unpermute`` ops. Defaults to
+            ``"eager"`` (the ``routing_map`` + ``moe_unpermute`` path, keeping
+            ``eager`` rows pure PyTorch even on NPU hosts and using Triton on
+            NVIDIA CUDA). Ascend ``fused_npu`` callers pass ``"torch_npu"``.
 
     Returns:
         ``[B, S, H]`` (or ``[N, H]``) — same shape as ``hidden_states``.
     """
     ep_state = get_parallel_state()
-    if token_permute_impl is None:
-        expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)
-        input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
-            preprocess(expert_mask=expert_mask, num_experts=num_experts, ep_group=ep_state.ep_group)
-        )
-        permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
-            hidden_states=hidden_states,
+    expert_mask = (
+        torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)
+        if token_permute_impl == "eager"
+        else None
+    )
+    input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
+        preprocess(
             expert_mask=expert_mask,
             num_experts=num_experts,
-            input_splits=input_splits,
-            output_splits=output_splits,
-            num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
-            ep_group=ep_state.ep_group,
-        )
-        del expert_mask
-    else:
-        input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
-            preprocess(
-                expert_mask=None,
-                num_experts=num_experts,
-                ep_group=ep_state.ep_group,
-                selected_experts=selected_experts,
-            )
-        )
-        permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
-            hidden_states=hidden_states,
-            expert_mask=None,
-            num_experts=num_experts,
-            input_splits=input_splits,
-            output_splits=output_splits,
-            num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
             ep_group=ep_state.ep_group,
             selected_experts=selected_experts,
-            token_permute_impl=token_permute_impl,
         )
+    )
+    permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
+        hidden_states=hidden_states,
+        expert_mask=expert_mask,
+        num_experts=num_experts,
+        input_splits=input_splits,
+        output_splits=output_splits,
+        num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
+        ep_group=ep_state.ep_group,
+        selected_experts=selected_experts,
+        token_permute_impl=token_permute_impl,
+    )
+    del expert_mask
 
     cpu_cumsum = torch.cumsum(num_global_sum_tokens_per_local_expert, dim=0)
     cumsum = cpu_cumsum.to(permute_tokens.device, non_blocking=True)
@@ -267,7 +242,6 @@ def dispatch_to_ep_class(
     )
     del permute_tokens
 
-    post_kwargs = {"token_permute_impl": token_permute_impl} if token_permute_impl is not None else {}
     return tokens_post_all2all(
         expert_outputs=final_permute_tokens,
         routing_weights=routing_weights,
@@ -280,7 +254,7 @@ def dispatch_to_ep_class(
         local_input_permutation_mapping=local_input_permutation_mapping,
         org_hidden_states_shape=org_hidden_states_shape,
         ep_group=ep_state.ep_group,
-        **post_kwargs,
+        token_permute_impl=token_permute_impl,
     )
 
 
@@ -297,8 +271,11 @@ def tokens_post_all2all(
     org_hidden_states_shape: torch.Size,
     ep_group: Optional[dist.ProcessGroup] = None,
     *,
-    token_permute_impl: Optional[str] = None,
+    token_permute_impl: str = "eager",
 ) -> torch.Tensor:
+    from ...ops import VeomniOp
+
+    del org_hidden_states_shape
     # group tokens together by expert
     num_local_experts = num_experts // ep_group.size()
     unpermute_order = torch.arange(num_experts).reshape(num_local_experts, -1).T.ravel().tolist()
@@ -310,25 +287,11 @@ def tokens_post_all2all(
 
     unpermute_outputs = all_to_all(ep_group, expert_outputs, input_splits, output_splits)
 
-    if token_permute_impl is not None:
-        from ...ops import VeomniOp
-
-        return VeomniOp("moe_token_unpermute", "standard", token_permute_impl)(
-            unpermute_outputs,
-            local_input_permutation_mapping,
-            routing_weights,
-        )
-
-    # [tokens, experts]
-    weights_idx = generate_weights_idx(routing_weights, selected_experts, num_experts)
-
-    unpermute_outputs = unpermute(
+    return VeomniOp("moe_token_unpermute", "standard", token_permute_impl)(
         unpermute_outputs,
-        weights_idx,
-        org_hidden_states_shape,
         local_input_permutation_mapping,
-        routing_map,
-        selected_experts.shape[-1],
+        routing_weights,
+        selected_experts=selected_experts,
+        routing_map=routing_map,
+        num_experts=num_experts,
     )
-
-    return unpermute_outputs
