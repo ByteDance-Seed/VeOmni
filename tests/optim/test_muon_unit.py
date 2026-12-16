@@ -1777,3 +1777,59 @@ def test_state_offload_does_not_make_a_save_run_a_step(monkeypatch):
     # Exported checkpoint carries only standard Muon keys.
     for state in opt.state_dict()["state"].values():
         assert set(state.keys()) == {"momentum_buffer"}
+
+
+def _muon_local_3d_uneven_worker(rank: int, world: int, rendezvous: str) -> None:
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    from veomni.optim.muon import _KIND_MOE_LOCAL_3D
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world, timeout=timedelta(seconds=60)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world,))
+        global_shape = (1, 6, 4)
+        global_stride = (24, 4, 1)
+        local = torch.randn(1 if rank == 0 else 0, 6, 4)
+        update = DTensor.from_local(
+            local,
+            mesh,
+            [Shard(0)],
+            run_check=False,
+            shape=torch.Size(global_shape),
+            stride=torch.Size(global_stride),
+        )
+
+        ortho = DistributedMuon._compute_ortho(
+            update,
+            _KIND_MOE_LOCAL_3D,
+            ns_coefficients=DEFAULT_NS_COEFFICIENTS,
+            ns_steps=DEFAULT_NS_STEPS,
+            eps=1e-7,
+            ns_implementation="std",
+        )
+
+        assert tuple(ortho.shape) == global_shape
+        assert tuple(ortho.stride()) == global_stride
+        assert ortho._local_tensor.shape == update._local_tensor.shape
+        # The update must apply cleanly to the sharded parameter on every rank.
+        param = update.clone()
+        param.add_(ortho, alpha=-0.1)
+        assert tuple(param.shape) == global_shape
+    finally:
+        dist.destroy_process_group()
+
+
+def test_moe_local_3d_ortho_preserves_dtensor_global_shape():
+    """An uneven/empty Shard(0) shard keeps the global shape and stride of the 3D DTensor."""
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    rendezvous = Path(tempfile.mkdtemp()) / "rdzv"
+    mp.spawn(_muon_local_3d_uneven_worker, args=(2, str(rendezvous)), nprocs=2, join=True)

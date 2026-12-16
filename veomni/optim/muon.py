@@ -751,7 +751,7 @@ def _chunked_newton_schulz(
     """
     sizes = _expert_ns_chunk_sizes(local.shape[0], max_experts)
     if not sizes:
-        return ns(local)
+        return local
     if len(sizes) == 1:
         return ns(local)
     out = torch.empty_like(local)
@@ -1473,6 +1473,8 @@ class DistributedMuon(HostStateMixin, Optimizer):
                 local_ortho,
                 device_mesh=update.device_mesh,
                 placements=update.placements,
+                shape=update.shape,
+                stride=update.stride(),
                 run_check=False,
             )
 
