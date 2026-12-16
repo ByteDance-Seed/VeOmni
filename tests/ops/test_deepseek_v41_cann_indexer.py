@@ -146,6 +146,15 @@ def test_parse_cann_causal_runs_uses_host_precomputed_metadata():
     ]
 
 
+def test_parse_cann_causal_runs_handles_inference_tensors():
+    """Inference-mode tensors do not track _version and must bypass the versioned cache cleanly."""
+    with torch.inference_mode():
+        rs, re = _make_causal_ranges([4096], ratio=4)
+        assert rs.is_inference() and re.is_inference()
+        runs = dsv41_cann.parse_cann_causal_runs(rs, re, topk=512)
+    assert runs == [(0, 4096, 0, 1024, 4, 0, True)]
+
+
 @pytest.mark.skipif(not _has_real_cann_npu(), reason="requires Ascend NPU with cann_ops_transformer")
 def test_cann_wrapper_real_npu_visibility_padding_and_parity():
     """Real-NPU test: causal visibility, -1 padding, packed rebasing, and FP32 selection parity."""

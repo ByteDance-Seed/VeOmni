@@ -130,16 +130,18 @@ def parse_cann_causal_runs(
             runs.append((q0, q1, k0, vis_end, ratio if use_cann else 0, residual if use_cann else 0, use_cann))
         return runs
 
-    sig = (id(range_starts), range_starts._version, id(range_ends), range_ends._version, topk)
-    if _RUN_CACHE["sig"] == sig:
+    can_cache = not (range_starts.is_inference() or range_ends.is_inference())
+    sig = (id(range_starts), range_starts._version, id(range_ends), range_ends._version, topk) if can_cache else None
+    if can_cache and _RUN_CACHE["sig"] == sig:
         return _RUN_CACHE["runs"]
 
     if seq_len == 1:
         stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
         runs = [(0, 1, int(stacked[0, 0]), int(stacked[1, 0]), 0, 0, False)]
-        _RUN_CACHE["sig"] = sig
-        _RUN_CACHE["runs"] = runs
-        _RUN_CACHE["refs"] = (range_starts, range_ends)
+        if can_cache:
+            _RUN_CACHE["sig"] = sig
+            _RUN_CACHE["runs"] = runs
+            _RUN_CACHE["refs"] = (range_starts, range_ends)
         return runs
 
     stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
@@ -184,9 +186,10 @@ def parse_cann_causal_runs(
 
         runs.append((q0, q1, k0, vis_end, ratio, residual, True))
 
-    _RUN_CACHE["sig"] = sig
-    _RUN_CACHE["runs"] = runs
-    _RUN_CACHE["refs"] = (range_starts, range_ends)
+    if can_cache:
+        _RUN_CACHE["sig"] = sig
+        _RUN_CACHE["runs"] = runs
+        _RUN_CACHE["refs"] = (range_starts, range_ends)
     return runs
 
 
