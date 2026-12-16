@@ -222,7 +222,17 @@ def test_triton_row_offsets_above_int32():
     # Tiling ``base`` gives 8388737 real rows: row 8388608 sits at
     # 8388608 * 256 = 2^31 while the row stride itself stays int32. Only the
     # first and the last tile of the gradient are checked.
-    base = torch.randn(rows, experts, device="cuda", dtype=torch.bfloat16)
+    #
+    # Every row has the same unambiguous top eight, seven fixed experts and one
+    # that rotates over the rest, with logits far above the other 248: eager
+    # (``torch.topk``) and the fused kernel (lowest tied index) select the same
+    # experts in every row. With bf16 samples a tie at the eighth place would be
+    # repeated by every tile and become an expert-count discrepancy. The counts
+    # are far from uniform, so the reference gradient is nonzero.
+    base = (torch.rand(rows, experts, device="cuda") * 2 - 1).to(torch.bfloat16)
+    base[:, : top_k - 1] = torch.arange(top_k - 1, device="cuda", dtype=torch.bfloat16) * 0.25 + 3.0
+    rotating = top_k - 1 + torch.arange(rows, device="cuda") % (experts - top_k + 1)
+    base[torch.arange(rows, device="cuda"), rotating] = 2.5
     base_ref = base.float().requires_grad_(True)
     loss_ref = eager(base_ref, _empty_mask("cuda"), top_k=top_k)
     loss_ref.backward()
@@ -235,8 +245,8 @@ def test_triton_row_offsets_above_int32():
     # and scales each row's gradient by 1 / tiles.
     assert torch.allclose(loss, loss_ref, atol=LB_FUSED_ATOL, rtol=LB_FUSED_RTOL)
     # The fused backward returns the activation dtype, so ``logits.grad`` is bf16
-    # against an fp32 reference. The reference is normalized by total_weight**2
-    # and is O(1e-5) here, so LB_FUSED_GRAD_ATOL would exceed most entries.
+    # against an fp32 reference: its rounding is up to 0.4% per entry, beyond
+    # LB_FUSED_GRAD_RTOL. These are torch.testing's bf16 defaults.
     for tile in (logits.grad[:rows], logits.grad[-rows:]):
         assert torch.allclose(tile.float() * tiles, base_ref.grad, atol=1e-7, rtol=1.6e-2)
 
