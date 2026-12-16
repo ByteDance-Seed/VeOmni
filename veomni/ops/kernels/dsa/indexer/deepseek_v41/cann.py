@@ -98,6 +98,9 @@ def _contiguous_4d(x: Tensor) -> Tensor:
     return out
 
 
+_RUN_CACHE: dict[str, object] = {"sig": None, "runs": None, "refs": None}
+
+
 def parse_cann_causal_runs(
     range_starts: Tensor,
     range_ends: Tensor,
@@ -106,24 +109,47 @@ def parse_cann_causal_runs(
     """Split ``(range_starts, range_ends)`` into contiguous runs and check CANN eligibility.
 
     Returns a list of ``(q0, q1, k0, vis_end, ratio, residual, use_cann)`` tuples
-    partitioning ``[0, seq_len)``. A run has ``use_cann=True`` if and only if
-    CANN ``mask_mode=3`` with ``(k_len = vis_end - k0, ratio, residual)`` reproduces
-    ``range_ends[q0:q1]`` identically at every query position.
+    partitioning ``[0, seq_len)``. When ``range_starts`` carries host-precomputed
+    ``_cann_causal_runs`` metadata (from ``CompressionPlan``), eligibility is
+    resolved purely on CPU with zero device-to-host copies. Otherwise, the ranges
+    are copied once in a coalesced transfer and cached across layers sharing the
+    same tensors.
     """
-    rs = range_starts.detach().to(device="cpu", dtype=torch.int64)
-    re = range_ends.detach().to(device="cpu", dtype=torch.int64)
-    seq_len = int(rs.shape[0])
+    seq_len = int(range_starts.shape[0])
     if seq_len == 0:
         return []
 
+    precomputed = getattr(range_starts, "_cann_causal_runs", None)
+    if precomputed is not None and sum(q1 - q0 for q0, q1, *_ in precomputed) == seq_len:
+        runs: list[tuple[int, int, int, int, int, int, bool]] = []
+        for q0, q1, k0, vis_end, ratio, residual in precomputed:
+            q_len = q1 - q0
+            k_len = vis_end - k0
+            kv_len = k_len * ratio + residual
+            use_cann = q_len > _MIN_CANN_QUERY_LEN and k_len >= topk and ratio > 0 and kv_len >= q_len
+            runs.append((q0, q1, k0, vis_end, ratio if use_cann else 0, residual if use_cann else 0, use_cann))
+        return runs
+
+    sig = (id(range_starts), range_starts._version, id(range_ends), range_ends._version, topk)
+    if _RUN_CACHE["sig"] == sig:
+        return _RUN_CACHE["runs"]
+
     if seq_len == 1:
-        return [(0, 1, int(rs[0]), int(re[0]), 0, 0, False)]
+        stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
+        runs = [(0, 1, int(stacked[0, 0]), int(stacked[1, 0]), 0, 0, False)]
+        _RUN_CACHE["sig"] = sig
+        _RUN_CACHE["runs"] = runs
+        _RUN_CACHE["refs"] = (range_starts, range_ends)
+        return runs
+
+    stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
+    rs, re = stacked[0], stacked[1]
 
     diffs_re = re[1:] - re[:-1]
     split_mask = (rs[1:] != rs[:-1]) | (diffs_re < 0) | (diffs_re > 1)
     boundaries = [0, *(split_mask.nonzero(as_tuple=True)[0] + 1).tolist(), seq_len]
 
-    runs: list[tuple[int, int, int, int, int, int, bool]] = []
+    runs = []
     for q0, q1 in zip(boundaries[:-1], boundaries[1:]):
         q_len = q1 - q0
         k0 = int(rs[q0])
@@ -158,6 +184,9 @@ def parse_cann_causal_runs(
 
         runs.append((q0, q1, k0, vis_end, ratio, residual, True))
 
+    _RUN_CACHE["sig"] = sig
+    _RUN_CACHE["runs"] = runs
+    _RUN_CACHE["refs"] = (range_starts, range_ends)
     return runs
 
 

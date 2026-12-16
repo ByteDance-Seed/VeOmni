@@ -14,10 +14,20 @@
 
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import cann as dsv41_cann
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as dsv41_eager
+
+
+def _has_real_cann_npu() -> bool:
+    try:
+        import torch_npu  # noqa: F401
+        import cann_ops_transformer.ops  # noqa: F401
+    except Exception:
+        return False
+    return bool(torch.npu.is_available())
 
 
 def _make_causal_ranges(doc_lengths: list[int], ratio: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -116,4 +126,82 @@ def test_cann_wrapper_dispatches_under_grad_enabled_and_preserves_fp32_weights()
     assert seen_calls[0][5] == ratio
     assert idx.shape == (1, S, topk) and idx.dtype == torch.int32
     assert sc is None and em is None
+
+
+def test_parse_cann_causal_runs_uses_host_precomputed_metadata():
+    """Precomputed host metadata from CompressionPlan resolves runs without device copies."""
+    ratio, topk = 4, 512
+    rs, re = _make_causal_ranges([4096, 4096], ratio)
+    rs._cann_causal_runs = (
+        (0, 4096, 0, 1024, 4, 0),
+        (4096, 8192, 1024, 2048, 4, 0),
+    )
+
+    with patch.object(torch, "stack", side_effect=AssertionError("should not copy ranges when precomputed")):
+        runs = dsv41_cann.parse_cann_causal_runs(rs, re, topk=topk)
+
+    assert runs == [
+        (0, 4096, 0, 1024, 4, 0, True),
+        (4096, 8192, 1024, 2048, 4, 0, True),
+    ]
+
+
+@pytest.mark.skipif(not _has_real_cann_npu(), reason="requires Ascend NPU with cann_ops_transformer")
+def test_cann_wrapper_real_npu_visibility_padding_and_parity():
+    """Real-NPU test: causal visibility, -1 padding, packed rebasing, and FP32 selection parity."""
+    device = torch.device("npu:0")
+    ratio, topk, H, D = 4, 512, 32, 128
+    doc_lengths = [2560, 2560]  # 640 + 640 compressed keys; both docs have early rows < topk and late rows >= topk
+    rs_cpu, re_cpu = _make_causal_ranges(doc_lengths, ratio)
+    rs = rs_cpu.to(device)
+    re = re_cpu.to(device)
+    S, C = int(rs.shape[0]), sum(length // ratio for length in doc_lengths)
+
+    torch.manual_seed(123)
+    q = torch.randn(1, S, H, D, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, C, D, device=device, dtype=torch.bfloat16)
+    w = torch.randn(1, S, H, device=device, dtype=torch.float32) * 0.1
+
+    with torch.enable_grad():
+        idx, sc, em = dsv41_cann.wrapper(q, k, w, rs, re, topk, return_scores=False)
+
+    assert idx.shape == (1, S, topk)
+    assert idx.dtype == torch.int32
+    assert sc is None and em is None
+
+    idx_2d = idx[0]
+    vis_counts = re - rs
+
+    # 1. Early causal rows (fewer than topk visible keys) must pad invalid slots with -1
+    early_rows = (vis_counts < topk).nonzero(as_tuple=True)[0]
+    assert early_rows.numel() > 0
+    for row in (int(early_rows[0]), int(early_rows[len(early_rows) // 2]), int(early_rows[-1])):
+        row_idx = idx_2d[row]
+        valid_slots = row_idx[row_idx >= 0]
+        pad_slots = row_idx[row_idx < 0]
+        assert pad_slots.numel() == topk - int(vis_counts[row])
+        assert bool((pad_slots == -1).all())
+        if valid_slots.numel() > 0:
+            assert int(valid_slots.min()) >= int(rs[row])
+            assert int(valid_slots.max()) < int(re[row])
+
+    # 2. Full causal rows (>= topk visible keys) must stay strictly within [rs[row], re[row]) (tests packed rebasing)
+    full_rows = (vis_counts >= topk).nonzero(as_tuple=True)[0]
+    assert full_rows.numel() > 0
+    full_idx = idx_2d[full_rows]
+    assert bool((full_idx >= rs[full_rows].unsqueeze(1)).all())
+    assert bool((full_idx < re[full_rows].unsqueeze(1)).all())
+
+    # 3. Selection parity against exact FP32 reference across both packed documents
+    sample_rows = torch.tensor([doc_lengths[0] - 8, doc_lengths[0] - 1, S - 8, S - 1], device=device)
+    lo = rs[sample_rows].unsqueeze(1)
+    hi = re[sample_rows].unsqueeze(1)
+    pos = torch.arange(C, device=device).unsqueeze(0)
+    valid = (pos >= lo) & (pos < hi)
+    per_head = torch.einsum("bmhd,bcd->bmhc", q[:, sample_rows].float(), k.float()).relu()
+    ref_scores = (per_head * w[:, sample_rows].float().unsqueeze(-1)).sum(dim=2).masked_fill(~valid.unsqueeze(0), -1e30)
+    ref_idx = ref_scores[0].topk(topk, dim=-1).indices
+
+    assert torch.equal(idx_2d[sample_rows].sort(dim=-1).values, ref_idx.to(torch.int32).sort(dim=-1).values)
+
 

@@ -741,6 +741,32 @@ def indexer_kl_terms(index_score: torch.Tensor, target: torch.Tensor) -> tuple[t
     return contributions.sum(-1), uniform_kl.detach()
 
 
+def _host_cann_causal_runs(
+    sequence_slices: Sequence[tuple[int, int]],
+    ratio: int,
+    query_start: int,
+    query_end: int,
+) -> tuple[tuple[int, int, int, int, int, int], ...]:
+    """Precompute host-side ``(q0, q1, k0, vis_end, ratio, residual)`` runs with zero D2H sync."""
+    runs: list[tuple[int, int, int, int, int, int]] = []
+    k_offset = 0
+    for begin, end in sequence_slices:
+        length = end - begin
+        groups = length // ratio
+        ov_start = max(begin, query_start)
+        ov_end = min(end, query_end)
+        if ov_start < ov_end:
+            q0 = ov_start - query_start
+            q1 = ov_end - query_start
+            pos_last = ov_end - 1 - begin
+            vis_groups = min((pos_last + 1) // ratio, groups)
+            vis_end = k_offset + vis_groups
+            residual = (pos_last + 1) % ratio
+            runs.append((q0, q1, k_offset, vis_end, ratio, residual))
+        k_offset += groups
+    return tuple(runs)
+
+
 @dataclass
 class CompressionPlan:
     """Which tokens form each compression group, and which groups a query sees."""
@@ -750,6 +776,7 @@ class CompressionPlan:
     window_positions: torch.Tensor
     range_starts: torch.Tensor
     range_ends: torch.Tensor
+    sequence_slices: tuple[tuple[int, int], ...] | None = None
 
     @property
     def compressed_len(self) -> int:
@@ -760,12 +787,16 @@ class CompressionPlan:
         return (groups >= self.range_starts.unsqueeze(-1)) & (groups < self.range_ends.unsqueeze(-1))
 
     def narrow_queries(self, start: int, end: int) -> CompressionPlan:
+        rs = self.range_starts[start:end]
+        if self.sequence_slices is not None:
+            rs._cann_causal_runs = _host_cann_causal_runs(self.sequence_slices, self.ratio, start, end)
         return CompressionPlan(
             ratio=self.ratio,
             window_indices=self.window_indices,
             window_positions=self.window_positions,
-            range_starts=self.range_starts[start:end],
+            range_starts=rs,
             range_ends=self.range_ends[start:end],
+            sequence_slices=self.sequence_slices,
         )
 
 
@@ -852,12 +883,17 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
+        seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices)
+        if seq_len > 0:
+            range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
+
         plans[ratio] = CompressionPlan(
             ratio=ratio,
             window_indices=window_indices,
             window_positions=positions[window_starts] if window_starts.numel() else window_starts,
             range_starts=range_starts,
             range_ends=range_ends,
+            sequence_slices=seq_slices_tuple,
         )
     return plans
 
