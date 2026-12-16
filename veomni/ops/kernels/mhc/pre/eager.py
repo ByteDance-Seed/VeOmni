@@ -42,18 +42,19 @@ def wrapper(
     are the module parameters.
     """
     hc = hc_mult
-    flat = unweighted_rms(hidden_streams.flatten(start_dim=2).float(), norm_eps)
-    pre_w, post_w, comb_w = F.linear(flat, fn.float()).split([hc, hc, hc * hc], dim=-1)
-    pre_b, post_b, comb_b = base.split([hc, hc, hc * hc])
-    pre_scale, post_scale, comb_scale = scale.unbind(0)
-    pre = torch.sigmoid(pre_w * pre_scale + pre_b) + hc_eps
-    post = POST_MULTIPLIER * torch.sigmoid(post_w * post_scale + post_b)
-    comb_logits = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.view(hc, hc)
-    comb = torch.softmax(comb_logits, dim=-1) + hc_eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
-    for _ in range(sinkhorn_iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
+    with torch.amp.autocast(device_type=hidden_streams.device.type, enabled=False):
+        flat = unweighted_rms(hidden_streams.flatten(start_dim=2).float(), norm_eps)
+        pre_w, post_w, comb_w = F.linear(flat, fn.float()).split([hc, hc, hc * hc], dim=-1)
+        pre_b, post_b, comb_b = base.float().split([hc, hc, hc * hc])
+        pre_scale, post_scale, comb_scale = scale.float().unbind(0)
+        pre = torch.sigmoid(pre_w * pre_scale + pre_b) + hc_eps
+        post = POST_MULTIPLIER * torch.sigmoid(post_w * post_scale + post_b)
+        comb_logits = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.view(hc, hc)
+        comb = torch.softmax(comb_logits, dim=-1) + hc_eps
         comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
+        for _ in range(sinkhorn_iters - 1):
+            comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
+            comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
     if not collapse:
         return pre, post, comb
     collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
