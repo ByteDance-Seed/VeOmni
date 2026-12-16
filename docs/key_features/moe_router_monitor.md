@@ -87,13 +87,15 @@ communication scope.
 ### Monitor integration and counting scope
 
 `MoERouterMonitorCallback` creates the monitor when the interval is positive and
-the model configuration exposes `num_experts`. At training start it attaches
+the model exposes a positive `num_experts` in the top-level configuration or
+in `text_config`. At training start it attaches
 supported routers and registers their order; if none are recognized, it warns and
 disables monitoring. Most supported routers expose selected indices through a
 hook. DeepSeek-V3 and VeOmni's Qwen3.5-MoE record the final selections in
 their MoE blocks, so Qwen3.5-MoE counts the experts selected after router
 replay. The upstream Hugging Face Qwen3.5 router still uses the hook.
-Detached `torch.bincount` operations accumulate counts on-device.
+CUDA tensors use fixed-size `scatter_add_` to avoid a host readback for the
+histogram size. Other devices accumulate counts with `torch.bincount`.
 
 The unit being counted is an observed expert selection, not a deduplicated
 supervised token. Gradient-checkpoint recomputation may also pass through the

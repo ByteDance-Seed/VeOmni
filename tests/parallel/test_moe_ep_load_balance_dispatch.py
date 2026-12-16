@@ -58,13 +58,16 @@ def test_custom_balancer_validates_actual_routes_and_discards_host_copy(monkeypa
     assert validated._host_routing is None
     assert plan._host_routing is not None
 
-    for wrong_ids in (torch.full_like(selected, 99), torch.zeros_like(selected)):
+    # Swapping the last token's two destinations preserves even the per-expert histogram.
+    swapped = original.selected_physical_experts.clone()
+    swapped[-1] = swapped[-1].flip(0)
+    for wrong_ids in (torch.full_like(selected, 99), torch.zeros_like(selected), swapped):
         plan = replace(
             original,
             selected_physical_experts=wrong_ids,
             _host_routing=(original.selected_physical_experts, selected),
         )
-        with pytest.raises(ValueError, match="physical expert IDs|splits"):
+        with pytest.raises(ValueError, match="physical expert IDs|splits|logical expert"):
             _validate_ep_balance_dispatch(4, selected, gate, down, balancer)
 
 

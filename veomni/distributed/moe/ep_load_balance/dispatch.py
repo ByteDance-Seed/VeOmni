@@ -154,12 +154,19 @@ def _validate_ep_balance_dispatch(
 
     # The merged weight check established identical expert-row counts and layout.
     _validate_executor_plan(gate_up_proj, plan, ep_group)
+    # Counts cannot detect a permutation of two routes with different gate weights.
+    logical = selected_experts.cpu()
+    decoded = physical_ids
+    if plan.replicas:
+        owners = torch.full((plan.ep_size, physical_slots_per_rank), -1, dtype=torch.long, device="cpu")
+        owners[:, : plan.num_local_experts] = torch.arange(num_experts, device="cpu").view(plan.ep_size, -1)
+        for replica in plan.replicas:
+            owners[replica.target_rank, plan.num_local_experts + replica.target_slot] = replica.source_expert
+        decoded = owners.flatten()[physical_ids]
+    if (decoded < 0).any() or not torch.equal(decoded.view_as(logical), logical):
+        raise ValueError("Each physical route must preserve its selected logical expert.")
     if plan._host_routing is not None:
-        routes = (
-            (physical_ids.view_as(selected_experts), selected_experts.cpu())
-            if selected_experts.device.type == "npu"
-            else None
-        )
+        routes = (physical_ids.view_as(logical), logical) if selected_experts.device.type == "npu" else None
         return replace(plan, _host_routing=routes)
     return plan
 
