@@ -1035,13 +1035,17 @@ class Glm5NextTextLinearAttention(nn.Module):
         ).transpose(1, 2)
 
         # Acts for normal prefill but also for multi-token prefill continue
+        if cache_params is not None and cache_params.is_recording_past(self.layer_idx):
+            raise NotImplementedError(
+                "Glm5NextTextLinearAttention does not support cache past-recording / assisted decoding rollback yet."
+            )
         use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
         if use_precomputed_states:
             conv_state = cache_params.layers[self.layer_idx].conv_states[0]
             recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0]
 
         # Single token decode path
-        if use_precomputed_states and seq_len == 1 and not cache_params.is_recording_past(self.layer_idx):
+        if use_precomputed_states and seq_len == 1:
             cache_params.increase_count(self.layer_idx, 0)
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
