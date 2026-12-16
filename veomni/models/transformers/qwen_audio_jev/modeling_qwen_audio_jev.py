@@ -169,6 +169,31 @@ def _validate_jev_head_widths(
             )
 
 
+def _single_request_varlen_kwargs(
+    linear_attn_modules: list[nn.Module], sequence_length: int, device: torch.device
+) -> dict[str, Any]:
+    """Varlen kwargs for one unpacked request (a single segment over the whole row).
+
+    Full attention always receives the complete quartet. The Qwen3.5 linear-attention
+    consumers only need an empty table for their eager reference implementations;
+    other backends (FLA/Triton/Ascend) take the real single-segment boundaries.
+    """
+    cu_seq_lens_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=device)
+    eager_linear_attention = any(
+        module.veomni_causal_conv1d.impl == "eager" or module.veomni_chunk_gated_delta_rule.impl == "eager"
+        for module in linear_attn_modules
+    )
+    return {
+        "cu_seq_lens_q": cu_seq_lens_q,
+        "cu_seq_lens_k": cu_seq_lens_q,
+        "max_length_q": sequence_length,
+        "max_length_k": sequence_length,
+        "linear_attn_cu_seq_lens_q": (
+            torch.empty(0, dtype=torch.int32, device=device) if eager_linear_attention else cu_seq_lens_q
+        ),
+    }
+
+
 def collate_audio_jev_metadata(
     batch: dict[str, Any],
     sp_pad: dict[str, int],
@@ -601,22 +626,8 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             if kwargs.get(key) is not None
         }
         if "cu_seq_lens_q" not in text_kwargs:
-            # Single unpacked request: one segment over the whole row. Full
-            # attention needs the complete varlen quartet; only the eager
-            # causal-conv reference requires an empty linear-attention table.
-            sequence_length = input_ids.shape[-1]
             gdn_layers = [layer.linear_attn for layer in self.language_model.layers if hasattr(layer, "linear_attn")]
-            cu_seq_lens_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=input_ids.device)
-            text_kwargs.update(
-                cu_seq_lens_q=cu_seq_lens_q,
-                cu_seq_lens_k=cu_seq_lens_q,
-                max_length_q=sequence_length,
-                max_length_k=sequence_length,
-            )
-            if gdn_layers and gdn_layers[0].veomni_causal_conv1d.impl == "eager":
-                text_kwargs["linear_attn_cu_seq_lens_q"] = torch.empty(0, dtype=torch.int32, device=input_ids.device)
-            else:
-                text_kwargs["linear_attn_cu_seq_lens_q"] = cu_seq_lens_q
+            text_kwargs.update(_single_request_varlen_kwargs(gdn_layers, input_ids.shape[-1], input_ids.device))
         hidden = self.language_model(
             inputs_embeds=embeds,
             attention_mask=attention_mask,
