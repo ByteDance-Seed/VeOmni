@@ -1030,6 +1030,10 @@ def _validate_linear_attention_cache_inputs(
         raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
     if position_ids is not None and position_ids.shape[-1] > 1:
         restarts = position_ids[..., 1:] == 0
+        if position_ids.ndim == 3:
+            # 3-row (T, H, W) multimodal positions: only a reset of all three coordinates to 0
+            # marks a document boundary; spatial/temporal zeros within an image/video patch grid do not.
+            restarts = restarts.all(dim=0)
         if (
             isinstance(attention_mask, torch.Tensor)
             and attention_mask.ndim == 2
@@ -1880,7 +1884,7 @@ class Qwen3_5TextModel(Qwen3_5PreTrainedModel):
             _validate_linear_attention_cache_inputs(
                 hidden_states=hidden_states,
                 attention_mask=causal_mask_mapping.get("linear_attention"),
-                position_ids=text_position_ids,
+                position_ids=text_position_ids if text_position_ids is not None else position_ids,
                 cu_seq_lens_q=kwargs.get("linear_attn_cu_seq_lens_q", kwargs.get("cu_seq_lens_q", None)),
             )
             kwargs["_linear_cache_positions_validated"] = True

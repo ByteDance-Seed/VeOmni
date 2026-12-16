@@ -445,3 +445,34 @@ def test_qwen3_5_dynamic_cache_prefill_and_continuation():
             )
     finally:
         torch.compiler.reset()
+
+
+def test_qwen3_5_vlm_three_row_position_ids_cache_guard():
+    """All-linear VLM rejects packed 3-row positions with cache while allowing spatial/padding zeros."""
+    torch.manual_seed(0)
+    vl_config = _tiny_vl_config(layer_types=["linear_attention", "linear_attention"])
+    vlm = _build_vlm(vl_config).eval()
+    ids = torch.randint(3, vl_config.text_config.vocab_size, (1, 4))
+
+    # Collated (B, 3, S) packed multi-segment positions must raise even without cu_seq_lens_q.
+    packed_3d = torch.tensor([[[0, 1, 0, 1], [0, 1, 0, 1], [0, 1, 0, 1]]])
+    with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+        vlm(input_ids=ids, position_ids=packed_3d, use_cache=True)
+
+    # Ordinary 2x2 image patch coordinates starting at start_position=0 have zeros in individual
+    # axes (T/H/W) after token 0, which must NOT be treated as a document restart.
+    spatial_zero_3d = torch.tensor([[[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]]])
+    with torch.no_grad():
+        out = vlm(input_ids=ids, position_ids=spatial_zero_3d, use_cache=True)
+    assert torch.isfinite(out.logits).all()
+
+    # Left-padded 3-row single sequence with masked leading zeros is valid with cache.
+    left_pad_3d = torch.tensor([[[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]])
+    with torch.no_grad():
+        padded_out = vlm(
+            input_ids=ids,
+            attention_mask=torch.tensor([[0, 0, 1, 1]]),
+            position_ids=left_pad_3d,
+            use_cache=True,
+        )
+    assert torch.isfinite(padded_out.logits).all()
