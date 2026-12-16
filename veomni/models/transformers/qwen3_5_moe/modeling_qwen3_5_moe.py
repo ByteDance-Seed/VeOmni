@@ -1195,6 +1195,28 @@ class Qwen3_5MoeRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
+def _validate_linear_attention_cache_inputs(
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cu_seq_lens_q: torch.Tensor | None,
+) -> None:
+    if cu_seq_lens_q is not None and cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
+        raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
+    if position_ids is not None and position_ids.shape[-1] > 1:
+        restarts = position_ids[..., 1:] == 0
+        if (
+            isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and attention_mask.shape == position_ids.shape[-2:]
+        ):
+            valid = attention_mask.to(device=position_ids.device) != 0
+            seen_valid_before = valid.cumsum(dim=-1)[..., :-1] > 0
+            restarts = restarts & valid[..., 1:] & seen_valid_before
+        if bool(restarts.any()):
+            raise ValueError("Packed multi-segment `position_ids` is not supported with linear-attention cache.")
+
+
 # ======================================================================
 # [MODIFIED CLASS] Qwen3_5MoeDecoderLayer
 # Methods patched: __init__, forward
@@ -1238,23 +1260,15 @@ class Qwen3_5MoeDecoderLayer(GradientCheckpointingLayer):
             "and to remove the full Flash Attention CPU-GPU sync."
         )
         raw_linear_cu_seq_lens_q = kwargs.pop("linear_attn_cu_seq_lens_q", cu_seq_lens_q)
+        linear_cache_positions_validated = kwargs.pop("_linear_cache_positions_validated", False)
         if cache is not None and self.block_type == "linear_attention":
-            if raw_linear_cu_seq_lens_q is not None and raw_linear_cu_seq_lens_q.numel() - 1 > hidden_states.shape[0]:
-                raise ValueError("Packed multi-segment `cu_seq_lens_q` is not supported with linear-attention cache.")
-            if position_ids is not None and position_ids.shape[-1] > 1 and not torch.compiler.is_compiling():
-                restarts = position_ids[..., 1:] == 0
-                if (
-                    isinstance(attention_mask, torch.Tensor)
-                    and attention_mask.ndim == 2
-                    and attention_mask.shape == position_ids.shape[-2:]
-                ):
-                    valid = attention_mask.to(device=position_ids.device) != 0
-                    seen_valid_before = valid.cumsum(dim=-1)[..., :-1] > 0
-                    restarts = restarts & valid[..., 1:] & seen_valid_before
-                if bool(restarts.any()):
-                    raise ValueError(
-                        "Packed multi-segment `position_ids` is not supported with linear-attention cache."
-                    )
+            if not linear_cache_positions_validated:
+                _validate_linear_attention_cache_inputs(
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cu_seq_lens_q=raw_linear_cu_seq_lens_q,
+                )
             linear_attn_cu_seq_lens_q = None
         else:
             linear_attn_cu_seq_lens_q = raw_linear_cu_seq_lens_q
@@ -2073,6 +2087,15 @@ class Qwen3_5MoeTextModel(Qwen3_5MoePreTrainedModel):
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        if cache is not None and "linear_attention" in self.config.layer_types:
+            _validate_linear_attention_cache_inputs(
+                hidden_states=hidden_states,
+                attention_mask=causal_mask_mapping.get("linear_attention"),
+                position_ids=text_position_ids,
+                cu_seq_lens_q=kwargs.get("linear_attn_cu_seq_lens_q", kwargs.get("cu_seq_lens_q", None)),
+            )
+            kwargs["_linear_cache_positions_validated"] = True
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(

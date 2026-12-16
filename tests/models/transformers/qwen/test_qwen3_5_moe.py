@@ -405,14 +405,35 @@ def test_qwen3_5_moe_dynamic_cache_prefill_and_continuation():
             use_cache=True,
         )
 
-    # Also reject packed position_ids without cu_seq_lens_q on accelerator (or CPU fallback).
+    # Also reject packed position_ids without cu_seq_lens_q on accelerator (or CPU fallback),
+    # both eagerly and under torch.compile (whole model and compiled decoder layer).
     from veomni.utils.device import get_device_type
 
     dev = torch.device(get_device_type())
     dev_model = model.to(dev)
+    packed_ids = torch.randint(3, config.vocab_size, (1, 4), device=dev)
+    packed_pos = torch.tensor([[0, 1, 0, 1]], device=dev)
     with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
-        dev_model(
-            input_ids=torch.randint(3, config.vocab_size, (1, 4), device=dev),
-            position_ids=torch.tensor([[0, 1, 0, 1]], device=dev),
-            use_cache=True,
-        )
+        dev_model(input_ids=packed_ids, position_ids=packed_pos, use_cache=True)
+
+    torch.compiler.reset()
+    try:
+        compiled_model = torch.compile(dev_model, backend="eager")
+        with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+            compiled_model(input_ids=packed_ids, position_ids=packed_pos, use_cache=True)
+
+        # Compiled decoder block rejects direct packed cached calls as well.
+        from transformers.cache_utils import DynamicCache
+
+        compiled_layer = torch.compile(dev_model.model.layers[0], backend="eager")
+        hidden = torch.randn(1, 4, config.hidden_size, device=dev)
+        pos_emb = dev_model.model.rotary_emb(hidden, packed_pos[None, ...].expand(3, 1, 4))
+        with pytest.raises(ValueError, match="Packed multi-segment"), torch.no_grad():
+            compiled_layer(
+                hidden,
+                position_embeddings=pos_emb,
+                position_ids=packed_pos,
+                cache=DynamicCache(config=config),
+            )
+    finally:
+        torch.compiler.reset()
