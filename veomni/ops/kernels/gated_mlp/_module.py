@@ -85,12 +85,15 @@ def _is_plain_linear(proj: nn.Module) -> bool:
     """Whether *proj* is a plain ``nn.Linear`` or an opt-in BF16 delegating subclass."""
     if type(proj) is nn.Linear:
         return not isinstance(proj.weight, DTensor)
-    return (
+    if not (
         isinstance(proj, nn.Linear)
         and bool(type(proj).__dict__.get("_veomni_plain_linear", False))
         and not getattr(proj, "is_quantized", False)
         and not isinstance(proj.weight, DTensor)
-    )
+    ):
+        return False
+    veomni_linear = getattr(proj, "veomni_linear", None)
+    return veomni_linear is None or getattr(veomni_linear, "impl", None) == "eager"
 
 
 def plain_projections(mlp: nn.Module) -> bool:

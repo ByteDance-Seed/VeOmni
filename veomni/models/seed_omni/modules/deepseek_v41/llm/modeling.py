@@ -1599,8 +1599,10 @@ class DeepseekV41Attention(nn.Module):
                     raise ValueError(
                         f"capture_seq_len={capture_seq_len} is outside the forward's sequence length {seq_len}"
                     )
-                width = min(self.sliding_window, valid)
-                capture.window = kv[:, valid - width : valid].detach().clone()
+                prefix_ids = position_ids if valid == seq_len else position_ids[:, :valid]
+                last_start, last_end = sequence_slices_from_positions(prefix_ids)[-1]
+                width = min(self.sliding_window, last_end - last_start)
+                capture.window = kv[:, last_end - width : last_end].detach().clone()
 
             if shard is None:
                 if shared.window_indices is not None and shared.window_indices.shape[1] == seq_len:
@@ -1755,13 +1757,14 @@ class DeepseekV41Attention(nn.Module):
             shared.compress_ratio = self.compress_ratio
             if capture is not None:
                 valid = hidden_states.shape[1] if capture_seq_len is None else capture_seq_len
-                prefix_ids = position_ids[:, :valid]
-                n_groups = sum(
-                    (end - start) // self.compress_ratio for start, end in sequence_slices_from_positions(prefix_ids)
-                )
-                capture.compress_kv = shared.compress_kv[:, :n_groups].detach().clone()
+                prefix_ids = position_ids if valid == hidden_states.shape[1] else position_ids[:, :valid]
+                slices = sequence_slices_from_positions(prefix_ids)
+                prev_groups = sum((end - start) // self.compress_ratio for start, end in slices[:-1])
+                last_groups = (slices[-1][1] - slices[-1][0]) // self.compress_ratio
+                group_end = prev_groups + last_groups
+                capture.compress_kv = shared.compress_kv[:, prev_groups:group_end].detach().clone()
                 if self.indexer is not None and shared.index_k is not None:
-                    capture.index_k = shared.index_k[:, :n_groups].detach().clone()
+                    capture.index_k = shared.index_k[:, prev_groups:group_end].detach().clone()
                 pending = trailing_partial_group(hidden_states[:, :valid], prefix_ids, self.compress_ratio)
                 capture.pending = None if pending is None else pending.detach().clone()
 

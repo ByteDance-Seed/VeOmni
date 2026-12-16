@@ -237,6 +237,35 @@ class TestDecodeCacheAndGenerate:
             finalize2(2)
             torch.testing.assert_close(tail_h, full_out[:, 8:10], atol=1e-4, rtol=1e-4)
 
+    def test_packed_capture_isolates_final_sample_boundaries(self):
+        """Capturing a packed prefill retains only the final sample's window and compressed KV."""
+        torch.manual_seed(11)
+        cfg = _tiny_llm_config(sliding_window=4)
+        backbone = DeepseekV41Llm(cfg).eval().model
+        engram_dim = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads * cfg.engram_head_dim
+
+        # Packed sample A (len 6: pos 0..5) + sample B (len 3: pos 0..2).
+        pos_full = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1, 2]], dtype=torch.long)
+        hidden = torch.randn(1, 9, cfg.hidden_size)
+        ngram = [torch.randn(1, 9, 1, engram_dim)]
+
+        with torch.no_grad():
+            full_out = backbone(hidden, pos_full, ngram_embeds=ngram)["hidden_states"]
+
+            cache = DeepseekV41DecodeCache.empty(cfg)
+            backbone(hidden[:, :8], pos_full[:, :8], ngram_embeds=[ngram[0][:, :8]], capture=cache.layers)
+            # Sample B had only 2 tokens [0, 1] captured, so every layer's window holds 2 rows (not A4/A5).
+            assert all(layer_cache.window_len == 2 for layer_cache in cache.layers)
+            # Layer 1 (compress_ratio=2) retains only sample B's 1 compressed group (not sample A's 3).
+            assert cache.layers[1].compress_kv is not None and cache.layers[1].compress_kv.shape[1] == 1
+            assert cache.layers[1].index_k is not None and cache.layers[1].index_k.shape[1] == 1
+            # Layer 3 (compress_ratio=1) retains only sample B's 2 compressed rows (not sample A's 6).
+            assert cache.layers[3].compress_kv is not None and cache.layers[3].compress_kv.shape[1] == 2
+            assert cache.layers[3].index_k is not None and cache.layers[3].index_k.shape[1] == 2
+
+            step_h = decode_backbone_step(backbone, hidden[:, 8:9], 2, cache, ngram_embeds=[ngram[0][:, 8:9]])
+            torch.testing.assert_close(step_h, full_out[:, 8:9], atol=1e-4, rtol=1e-4)
+
     def test_llm_generate_prefill_and_step_reset_state(self):
         torch.manual_seed(2)
         cfg = _tiny_llm_config()
