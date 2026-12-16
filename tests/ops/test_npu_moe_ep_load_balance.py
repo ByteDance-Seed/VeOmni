@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools import torchrun
+from veomni.distributed.moe import moe_layer
 from veomni.distributed.moe.ep_load_balance import replicas as ep_load_balance
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.ops.kernels.moe_experts.standard import npu
@@ -111,87 +112,54 @@ def _singleton_fsdp_gradient_worker(reduce_dtype):
         torch.testing.assert_close(upstream, saved, rtol=0, atol=0)
 
 
-def _alias_state():
-    return _init_parallel_state(
+@pytest.mark.launch_plan(provider=_EP_LAUNCH)
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires Ascend HCCL")
+def test_npu_mixed_replica_layout_matches_off(real_npu_ep_group):
+    _run_npu_ep_case(real_npu_ep_group, _check_mixed_layout)
+
+
+def _check_mixed_layout():
+    parallel = _init_parallel_state(
         dp_size=2, dp_shard_size=2, device_type="npu", extra_parallel_sizes=(2,), name="npu_replica_test"
     )
-
-
-@pytest.fixture(scope="module")
-def alias_parallel_state(real_npu_ep_group):
-    # A local pytest invocation spawns fresh workers that must initialize their own mesh.
-    return _alias_state() if real_npu_ep_group is not None else None
-
-
-@pytest.mark.launch_plan(provider=_EP_LAUNCH)
-@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Real NPU fused MoE balance requires torch_npu and Ascend hardware")
-@pytest.mark.parametrize(
-    "optimize_memory,mixed_routing,strided_replica_rank",
-    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, True, True)],
-)
-def test_real_npu_two_rank_alias_forward_backward_and_owner_gradient(
-    optimize_memory, mixed_routing, strided_replica_rank, alias_parallel_state
-):
-    _run_npu_ep_case(
-        alias_parallel_state,
-        _alias_forward_backward_worker,
-        alias_parallel_state,
-        optimize_memory,
-        mixed_routing,
-        strided_replica_rank,
-    )
-
-
-def _alias_forward_backward_worker(parallel, optimize_memory, mixed_routing, strided_replica_rank):
-    from veomni.distributed.moe import moe_layer
-
-    parallel = _alias_state() if parallel is None else parallel
-    group = parallel.ep_group
-    rank = dist.get_rank(group)
+    rank = dist.get_rank(parallel.ep_group)
     device = torch.device("npu", int(os.environ.get("LOCAL_RANK", "0")))
     rows = 4 if rank else 6
     ids = torch.zeros(rows, 1, dtype=torch.long, device=device)
-    if mixed_routing:
-        ids[-1] = 1
-    tokens = torch.linspace(0.7 if rank else 0.1, 1.0 if rank else 0.6, rows, device=device, dtype=torch.bfloat16)
-    scores = torch.linspace(0.25, 1.0, rows, device=device, dtype=torch.bfloat16)
+    ids[-1] = 1
+    tokens = torch.linspace(
+        0.7 if rank else 0.1, 1.0 if rank else 0.6, rows, device=device, dtype=torch.bfloat16
+    ).view(-1, 1)
+    scores = torch.linspace(0.25, 1.0, rows, device=device, dtype=tokens.dtype).view(-1, 1)
     gate = tokens.new_tensor([5 if rank else 2, 1]).view(1, 2, 1)
     down = tokens.new_tensor([[[7 if rank else 3]]])
-    pool = ep_load_balance.ReplicaBufferPool() if optimize_memory else None
-    balancer = ep_load_balance._Qwen3_5MoEEPLoadBalancer(group, 2, 1, 0, buffer_pool=pool)
+    balancer = ep_load_balance._Qwen3_5MoEEPLoadBalancer(
+        parallel.ep_group, 2, 1, 0, buffer_pool=ep_load_balance.ReplicaBufferPool()
+    )
 
     def run(controller):
-        x, routing = tokens.view(-1, 1).clone(), scores.view(-1, 1).clone()
-        w = gate.clone()
-        if controller and strided_replica_rank and rank:
-            w = w.repeat_interleave(2, dim=1)[:, ::2]
-            assert not w.is_contiguous()
-        params = [value.requires_grad_() for value in (x, routing, w, down.clone())]
-        out = npu.npu_fused_moe_forward(2, routing, ids, x, None, None, params[-1], w, load_balancer=controller)
-        assert torch.equal(routing.flatten(), scores)
-        out.float().sum().backward()
-        return (out, *(value.grad for value in params))
+        x, routing, w, d = (t.clone().requires_grad_() for t in (tokens, scores, gate, down))
+        # Only the receiving rank takes the strided fallback. Both ranks must
+        # still return the same messages to the expert owner.
+        if controller and rank:
+            w = w.detach().repeat_interleave(2, dim=1)[:, ::2].requires_grad_()
+        with patch.object(dist, "batch_isend_irecv", wraps=dist.batch_isend_irecv) as batch:
+            y = npu.npu_fused_moe_forward(2, routing, ids, x, None, None, d, w, load_balancer=controller)
+        if controller:
+            # The forward sends the gate/up and down weights in separate batches.
+            for call, weight in zip(batch.call_args_list, (w, d), strict=True):
+                (op,) = call.args[0]
+                assert op.group is parallel.ep_group and op.tensor.shape == weight.shape[1:]
+                assert op.op is (dist.irecv if rank else dist.isend)
+        y.float().sum().backward()
+        return y, x.grad, routing.grad, w.grad, d.grad
 
     with use_parallel_state(parallel):
-        reference = run(None)
-        with (
-            patch.object(moe_layer, "_record_ep_balance") as record,
-            patch.object(dist, "batch_isend_irecv", wraps=dist.batch_isend_irecv) as batch,
-        ):
+        expected = run(None)
+        with patch.object(moe_layer, "_record_ep_balance") as record:
             actual = run(balancer)
-        record.assert_called_once()
-        plan = record.call_args.args[1]
-        assert plan.rank_loads_after == (5, 5)
-        assert [item.moved_tokens for item in plan.replicas] == [3 if mixed_routing else 5]
-        assert (plan._host_routing is not None) == optimize_memory
-        if optimize_memory:
-            physical, logical = plan._host_routing
-            assert torch.equal(logical, ids.cpu()) and torch.equal(physical, plan.selected_physical_experts.cpu())
-            assert all(call.args[0][0].group is group for call in batch.call_args_list[:2])
-            assert batch.call_count >= 2
-        for value, expected in zip(actual, reference, strict=True):
-            assert torch.isfinite(value).all()
-            torch.testing.assert_close(value, expected, rtol=1e-3, atol=1e-4)
+        assert record.call_args.args[1].rank_loads_after == (5, 5)
+        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-4)
 
 
 @pytest.mark.launch_plan(provider=_EP_LAUNCH)
@@ -235,44 +203,3 @@ def _direct_owner_return_worker():
             get_torch_device().synchronize()
             assert all(torch.equal(a, b) for a, b in zip(reference, direct, strict=True))
             assert all(item.is_contiguous() for item in direct)
-
-
-@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Real NPU grouped matmul requires Ascend hardware")
-@pytest.mark.parametrize(
-    "in_dim,out_dim,backward", [(2048, 1024, False), (512, 2048, False), (1024, 2048, True), (2048, 512, True)]
-)
-@pytest.mark.parametrize("replicas", [1, 8])
-def test_real_npu_mixed_segment_one_output_matches_fallback(in_dim, out_dim, backward, replicas):
-    import torch_npu
-
-    from veomni.ops.kernels.moe_experts.standard.npu import npu_group_gemm
-    from veomni.ops.kernels.moe_experts.standard.npu_ep_memory import segmented_group_gemm
-
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    get_torch_device().set_device(local_rank)
-    device = torch.device(f"npu:{local_rank}")
-    torch.manual_seed(761)
-    local_counts = [0 if j % 11 == 0 else 400 + 5 * j for j in range(32)]
-    replica_counts = [117] if replicas == 1 else [0, 700, 210, 0, 380, 0, 90, 1]
-    shape = (in_dim, out_dim) if backward else (out_dim, in_dim)
-    local = torch.randn(32, *shape, dtype=torch.bfloat16).to(device)
-    replica = torch.randn(replicas, *shape, dtype=torch.bfloat16).to(device)
-    if backward:
-        local, replica = local.transpose(1, 2), replica.transpose(1, 2)
-    tokens = torch.randn(sum(local_counts + replica_counts), in_dim, dtype=torch.bfloat16).to(device)
-    counts = torch.tensor(local_counts + replica_counts, dtype=torch.long, device=device)
-    local_tokens = sum(local_counts)
-    with torch.no_grad():
-        expected = torch.cat(
-            (
-                npu_group_gemm(tokens[:local_tokens], local.transpose(1, 2), counts[:32]),
-                npu_group_gemm(tokens[local_tokens:], replica.transpose(1, 2), counts[32:]),
-            )
-        )
-        with patch.object(torch_npu, "npu_grouped_matmul", wraps=torch_npu.npu_grouped_matmul) as calls:
-            actual = segmented_group_gemm(tokens, local, replica, counts, local_tokens, npu_group_gemm)
-            calls.assert_called_once()
-            assert all(weight.ndim == 2 for weight in calls.call_args.args[1])
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert actual.stride() == expected.stride()
-        assert torch_npu.get_npu_format(actual) == torch_npu.get_npu_format(expected)

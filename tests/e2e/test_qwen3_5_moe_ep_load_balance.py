@@ -166,6 +166,11 @@ def _require_accelerators():
     for name in packages:
         if importlib.util.find_spec(name) is None:
             _prerequisite_unavailable(f"Missing required package {name}")
+    if IS_NPU_AVAILABLE:
+        from veomni.ops.kernels.moe_experts.standard.npu import _is_triton_ascend_available
+
+        if not _is_triton_ascend_available():
+            _prerequisite_unavailable("Ascend EP training requires the Triton-Ascend backend")
 
 
 def _materialize_checkpoint(config_path: Path, output_path: Path) -> None:

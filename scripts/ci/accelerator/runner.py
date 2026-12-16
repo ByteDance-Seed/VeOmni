@@ -85,12 +85,12 @@ def main():
     manifest_name = {"npu": "npu.json", "xpu": "xpu.json"}.get(caps.backend, "gpu.json")
     manifest_path = Path(__file__).parent / "suites" / manifest_name
     manifest = json.loads(manifest_path.read_text())
-    selected = [
-        row
-        for row in manifest
-        if row["suite"] == args.suite
-        and (not row.get("conditional") or args.include_conditional in ("*", row["name"]))
-    ]
+    suite = [row for row in manifest if row["suite"] == args.suite]
+    if args.include_conditional not in (None, "*") and not any(
+        row.get("conditional") and row["name"] == args.include_conditional for row in suite
+    ):
+        parser.error(f"Unknown conditional group {args.include_conditional!r} for {caps.backend} {args.suite}")
+    selected = [row for row in suite if not row.get("conditional") or args.include_conditional in ("*", row["name"])]
     if args.only:
         selected = [row for row in selected if row["name"] in args.only.split(",")]
     if not selected:

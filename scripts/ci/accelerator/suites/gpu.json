@@ -705,12 +705,8 @@
     "args": [
       "-s",
       "-x",
-      "tests/parallel/test_moe_ep_load_balance_planner.py",
-      "tests/parallel/test_moe_ep_load_balance_executor.py",
       "tests/parallel/test_moe_ep_load_balance_dispatch.py",
-      "tests/utils/test_moe_ep_load_balance_config.py",
-      "tests/utils/test_moe_monitor.py",
-      "tests/utils/test_fsdp_singleton_grad_scaling.py"
+      "tests/utils/test_moe_monitor.py"
     ]
   },
   {

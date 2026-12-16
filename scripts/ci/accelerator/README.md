@@ -208,11 +208,13 @@ failures and are not complete CI coverage measurements.
 `--only` selects comma-separated manifest entries. `--pytest-arg` passes an
 argument through collection and execution. GPU unit CI selects the conditional
 Qwen3.5 GDN test on relevant changes. For GPU and NPU E2E, `run_e2e.sh` checks
-the paths changed since the workflow's base SHA. Changes to the MoE/EP paths,
-Qwen3.5-MoE, router monitoring and their tests add the EP4 and EP2 checkpointed
-comparisons. An unavailable base also selects this group. Use
+the paths changed since the workflow's base SHA. The EP4 and checkpointed EP2
+comparisons cover MoE/EP, Qwen3.5-MoE, the balance configuration and model setup,
+the metrics callback, the test trainer, the runner and the active backend's
+manifest. An unavailable base also selects this group. Use
 `--include-conditional=NAME` to add one group to the default selections or
-`--include-conditional` to add all conditional groups.
+`--include-conditional` to add all conditional groups. A name must match a
+conditional entry in the selected backend and suite.
 
 ## Small integration fixtures
 

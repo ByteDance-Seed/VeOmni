@@ -21,6 +21,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from ....utils.device import get_device_type
 from ...parallel_state import get_parallel_state
 from .replicas import EPBalancePlan, _Qwen3_5MoEEPLoadBalancer, _validate_executor_plan
 
@@ -55,48 +56,86 @@ def _validate_ep_balance_dispatch(
     load_balancer: Any,
 ) -> EPBalancePlan:
     """Validate shared balanced-EP metadata before any replica transfer."""
-    runtime_balancer = isinstance(load_balancer, _Qwen3_5MoEEPLoadBalancer)
-    input_error = None
+    ep_group = get_parallel_state().ep_group
+    if ep_group is None:
+        raise ValueError("EP load balancing requires an active expert-parallel process group.")
+
+    # Only the built-in planner validates the full histogram during construction.
+    if type(load_balancer) is _Qwen3_5MoEEPLoadBalancer:
+        return _build_plan(num_experts, selected_experts, gate_up_proj, down_proj, load_balancer, ep_group)
+
+    # Use the layer dimensions even for malformed plans. At most one replica
+    # per original slot bounds both count matrices and the ordered edge list.
+    size = ep_group.size()
+    widths = (2, 2 * num_experts, 2 * num_experts, 3 * num_experts)
+    report = torch.full((sum(widths),), -1, device="cpu", dtype=torch.long)
+    layout, sends, receives, replicas = report.split(widths)
+    error = None
     try:
-        _validate_merged_expert_weights(gate_up_proj, down_proj)
-    except ValueError as exc:
-        if not runtime_balancer:
-            raise
-        input_error = exc
+        plan = _build_plan(num_experts, selected_experts, gate_up_proj, down_proj, load_balancer, ep_group)
+        plan, counts, local_counts = _validate_custom_plan(num_experts, selected_experts, gate_up_proj, plan, ep_group)
+        slots = counts.shape[1]
+        sends.view(size, -1)[:, :slots] = counts
+        receives.view(size, -1)[:, :slots] = local_counts
+        if plan.replicas:
+            edges = [(r.source_expert, r.alias_expert, r.moved_tokens) for r in plan.replicas]
+            replicas.view(-1, 3)[: len(edges)] = torch.tensor(edges, dtype=torch.long, device="cpu")
+        layout[1] = int(plan._host_routing is not None)
+        layout[0] = slots
+    except Exception as exc:
+        # Preserve the local diagnostic, but let every peer reach the same decision.
+        error = exc
+
+    # A failed local validation cannot supply the device for the group vote.
+    if dist.get_backend(ep_group) != "gloo":
+        report = report.to(get_device_type())
+    gathered = report.new_empty(size * report.numel())
+    dist.all_gather_into_tensor(gathered, report, group=ep_group)
+    layouts, sent, received, edges = gathered.cpu().view(size, -1).split(widths, dim=1)
+    if error is not None:
+        raise error
+    if (layouts[:, 0] < 0).any():
+        raise ValueError("Another EP rank rejected its custom balance plan.")
+    if not torch.equal(layouts, layouts[:1].expand_as(layouts)) or not torch.equal(edges, edges[:1].expand_as(edges)):
+        raise ValueError("EP ranks disagree on the custom replica layout, order or moved_tokens.")
+    # Compare [sender, receiver, slot] including the local diagonal.
+    if not torch.equal(sent.view(size, size, -1), received.view(size, size, -1).transpose(0, 1)):
+        raise ValueError("Custom plan receive counts do not match the sender's physical expert routes.")
+    return plan
+
+
+def _build_plan(num_experts, selected_experts, gate_up_proj, down_proj, load_balancer, ep_group):
+    if getattr(load_balancer, "ep_group", None) is not ep_group:
+        raise ValueError("load_balancer.ep_group must be the active expert-parallel process group.")
     if not callable(getattr(load_balancer, "build_plan", None)):
         raise TypeError("load_balancer must expose build_plan(selected_experts).")
 
-    ep_state = get_parallel_state()
-    ep_group = getattr(load_balancer, "ep_group", None)
-    if ep_group is None or ep_group is not ep_state.ep_group:
-        raise ValueError("load_balancer.ep_group must be the active expert-parallel process group.")
-
-    if runtime_balancer:
-        if input_error is None and num_experts != load_balancer.num_experts:
+    # A planner may gather routes itself. Let every rank enter that call even
+    # when only one rank has malformed weights.
+    input_error = None
+    try:
+        _validate_merged_expert_weights(gate_up_proj, down_proj)
+        if gate_up_proj.shape[0] != num_experts // ep_group.size():
+            raise ValueError(f"EP load balancing requires {num_experts // ep_group.size()} EP-local expert rows.")
+    except ValueError as exc:
+        input_error = exc
+    if isinstance(load_balancer, _Qwen3_5MoEEPLoadBalancer):
+        if num_experts != load_balancer.num_experts:
             input_error = ValueError("The load balancer and layer must have the same logical expert count.")
-        if input_error is None and gate_up_proj.shape[0] != num_experts // ep_group.size():
-            input_error = ValueError(
-                f"EP load balancing requires {num_experts // ep_group.size()} EP-local expert rows."
-            )
         plan = load_balancer.build_plan(selected_experts, _input_error=input_error)
-        if input_error is not None:
-            raise input_error
-        # The built-in planner already checked the histogram, splits and alias
-        # allocation on the host. Subclasses can replace the resulting routes.
-        if type(load_balancer) is _Qwen3_5MoEEPLoadBalancer:
-            return plan
     else:
         plan = load_balancer.build_plan(selected_experts)
+    if input_error is not None:
+        raise input_error
+    return plan
 
-    # Validate externally supplied plans against their actual routes before P2P.
+
+def _validate_custom_plan(num_experts, selected_experts, gate_up_proj, plan, ep_group):
     if not isinstance(plan, EPBalancePlan):
         raise TypeError("load_balancer.build_plan must return an EPBalancePlan.")
-    if plan.ep_size <= 1 or num_experts <= 0 or num_experts % plan.ep_size != 0:
-        raise ValueError("The balance plan EP size must be greater than one and divide num_experts.")
     if plan.num_experts != num_experts:
         raise ValueError(f"The balance plan has {plan.num_experts} logical experts, expected {num_experts}.")
-    if plan.num_local_experts != num_experts // plan.ep_size:
-        raise ValueError("The balance plan local expert count is inconsistent with its logical expert count.")
+    rank = _validate_executor_plan(gate_up_proj, plan, ep_group)
     if tuple(plan.selected_physical_experts.shape) != tuple(selected_experts.shape):
         raise ValueError("The balance plan physical expert IDs must preserve selected_experts shape.")
     if plan.selected_physical_experts.device != selected_experts.device:
@@ -112,7 +151,7 @@ def _validate_ep_balance_dispatch(
     ):
         raise ValueError(f"The balance plan physical expert IDs must be in [0, {physical_num_experts}).")
 
-    physical_counts = plan.tokens_per_local_physical_expert
+    physical_counts = plan.tokens_per_local_physical_expert.cpu()
     expected_counts_shape = (plan.ep_size, physical_slots_per_rank)
     if tuple(physical_counts.shape) != expected_counts_shape:
         raise ValueError(
@@ -135,25 +174,15 @@ def _validate_ep_balance_dispatch(
         raise ValueError("The balance plan input and output splits must each contain one entry per EP rank.")
     if any(not isinstance(split, int) or split < 0 for split in (*plan.input_splits, *plan.output_splits)):
         raise ValueError("The balance plan input and output splits must contain non-negative integers.")
-    if sum(plan.input_splits) != selected_experts.numel():
-        raise ValueError("The balance plan input splits do not conserve local routing occurrences.")
-    if sum(plan.output_splits) != int(physical_counts.sum().item()):
-        raise ValueError("The balance plan output splits do not match its local physical count matrix.")
-    expected_input_splits = tuple(
-        int(value)
-        for value in torch.bincount(physical_ids, minlength=physical_num_experts)
-        .reshape(plan.ep_size, physical_slots_per_rank)
-        .sum(dim=1)
-        .tolist()
-    )
-    expected_output_splits = tuple(int(value) for value in physical_counts.sum(dim=1).tolist())
-    if plan.input_splits != expected_input_splits or plan.output_splits != expected_output_splits:
+    sent = torch.bincount(physical_ids, minlength=physical_num_experts).view(expected_counts_shape)
+    if plan.input_splits != tuple(sent.sum(1).tolist()) or plan.output_splits != tuple(
+        physical_counts.sum(1).tolist()
+    ):
         raise ValueError("The balance plan input or output splits do not match its physical routing metadata.")
-    if len(plan.rank_loads_before) != plan.ep_size or len(plan.rank_loads_after) != plan.ep_size:
-        raise ValueError("The balance plan rank-load telemetry must contain one entry per EP rank.")
+    before, after = plan.rank_loads_before, plan.rank_loads_after
+    if len(before) != plan.ep_size or len(after) != plan.ep_size or sum(before) != sum(after):
+        raise ValueError("The balance plan rank-load telemetry must conserve routed tokens across EP ranks.")
 
-    # The merged weight check established identical expert-row counts and layout.
-    _validate_executor_plan(gate_up_proj, plan, ep_group)
     # Counts cannot detect a permutation of two routes with different gate weights.
     logical = selected_experts.cpu()
     decoded = physical_ids
@@ -161,14 +190,19 @@ def _validate_ep_balance_dispatch(
         owners = torch.full((plan.ep_size, physical_slots_per_rank), -1, dtype=torch.long, device="cpu")
         owners[:, : plan.num_local_experts] = torch.arange(num_experts, device="cpu").view(plan.ep_size, -1)
         for replica in plan.replicas:
-            owners[replica.target_rank, plan.num_local_experts + replica.target_slot] = replica.source_expert
+            slot = plan.num_local_experts + replica.target_slot
+            if type(replica.moved_tokens) is not int or replica.moved_tokens <= 0:
+                raise ValueError("Replica moved_tokens must be a positive integer.")
+            if rank == replica.target_rank and replica.moved_tokens != int(physical_counts[:, slot].sum()):
+                raise ValueError("Replica moved_tokens does not match its target slot's receive count.")
+            owners[replica.target_rank, slot] = replica.source_expert
         decoded = owners.flatten()[physical_ids]
     if (decoded < 0).any() or not torch.equal(decoded.view_as(logical), logical):
         raise ValueError("Each physical route must preserve its selected logical expert.")
     if plan._host_routing is not None:
         routes = (physical_ids.view_as(logical), logical) if selected_experts.device.type == "npu" else None
-        return replace(plan, _host_routing=routes)
-    return plan
+        plan = replace(plan, _host_routing=routes)
+    return plan, sent, physical_counts
 
 
 def _record_ep_balance(load_balancer: Any, plan: EPBalancePlan) -> None:

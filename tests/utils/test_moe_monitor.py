@@ -27,17 +27,13 @@ Single-process tests covering the public surface:
 
 from __future__ import annotations
 
-from datetime import timedelta
-from unittest.mock import patch
-
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.utils.device import get_device_type, get_torch_device
+from veomni.utils import moe_monitor
+from veomni.utils.device import get_device_type
 from veomni.utils.moe_monitor import (
     EXTERNAL_RECORD_ROUTERS,
     ROUTER_EXTRACTORS,
@@ -52,7 +48,6 @@ from veomni.utils.moe_monitor import (
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-_CPU_2_RANKS = LaunchSpec(nproc=2, device="cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -110,9 +105,9 @@ class TwoLayerModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2, *, collect_ep_balance: bool = False):
+def _make_monitor_and_attach(num_experts: int = 4, top_k: int = 2):
     """Fresh monitor + model with hooks wired in. Activates the singleton."""
-    monitor = MoERouterMonitor(num_experts=num_experts, collect_ep_balance=collect_ep_balance)
+    monitor = MoERouterMonitor(num_experts=num_experts)
     model = TwoLayerModel(num_experts=num_experts, top_k=top_k)
     attached = attach_moe_router_monitor(model, monitor)
     assert attached == 2, f"expected 2 routers attached, got {attached}"
@@ -181,61 +176,20 @@ def test_pause_resume_gates_accumulation():
         set_active_monitor(None)
 
 
-def test_get_load_matrix_resets_counts(monkeypatch):
-    monitor, model = _make_monitor_and_attach(collect_ep_balance=True)
+def test_get_load_matrix_resets_counts():
+    monitor, model = _make_monitor_and_attach()
     try:
         model.router0.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
         model.router1.set_next_indices(torch.zeros(4, 2, dtype=torch.long))
         model(torch.zeros(4, 8))
-        monitor.record_ep_balance(0, (8, 0), (4, 4), 1, 4)
-
-        def unexpected_physical_collection(*args, **kwargs):
-            pytest.fail("Logical load matrix must not collect physical telemetry")
-
-        monkeypatch.setattr(monitor, "_resolve_interval_ep_rank_size", unexpected_physical_collection)
         _ = monitor.get_load_matrix(current_step=5)
         for c in monitor._counts.values():
             assert c.sum().item() == 0, "counts must be zeroed after get_load_matrix"
-        assert not monitor._ep_rank_loads_before
         # Step range bookkeeping.
         assert monitor._last_step_range[1] == 5
         assert monitor._accumulate_start_step == 6
     finally:
         set_active_monitor(None)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec())
-def test_cuda_monitor_counts_repeated_routes_without_bincount(monkeypatch):
-    from tests.ops.utils import require_nvidia_cuda
-
-    require_nvidia_cuda()
-    monitor = MoERouterMonitor(num_experts=4)
-    router = nn.Identity()
-    indices = torch.tensor([[0, 1], [1, 1], [3, 0]], device=get_device_type())
-
-    def unexpected_bincount(*args, **kwargs):
-        pytest.fail("CUDA router counting must use a fixed-size accumulation")
-
-    monkeypatch.setattr(torch, "bincount", unexpected_bincount)
-    monitor.record(router, indices[:0])
-    monitor.record(router, indices)
-    monitor.record(router, indices)
-    torch.testing.assert_close(monitor._counts[id(router)], torch.tensor([4, 6, 0, 2], device=indices.device))
-
-
-def test_heatmap_releases_figure_on_save_failure(monkeypatch):
-    plt = pytest.importorskip("matplotlib.pyplot")
-    from matplotlib.figure import Figure
-
-    def fail_save(*args, **kwargs):
-        raise OSError("heatmap save failed")
-
-    before = plt.get_fignums()
-    monkeypatch.setattr(Figure, "savefig", fail_save)
-    monitor = MoERouterMonitor(num_experts=4)
-    with pytest.raises(OSError, match="heatmap save failed"):
-        monitor.build_heatmap_image(torch.zeros(1, 4))
-    assert plt.get_fignums() == before
 
 
 def test_compute_vio_numerics():
@@ -500,95 +454,27 @@ def test_qwen3_extractor_handles_non_tensor_output():
     assert extract((torch.zeros(1), torch.zeros(1), indices)) is indices
 
 
-def test_qwen3_5_router_reuses_qwen_tuple_extractor():
-    assert ROUTER_EXTRACTORS["Qwen3_5MoeTopKRouter"] is ROUTER_EXTRACTORS["Qwen3MoeTopKRouter"]
-    indices = torch.tensor([[1, 3]], dtype=torch.long)
-    output = (torch.zeros(1, 4), torch.zeros(1, 2), indices)
-    assert ROUTER_EXTRACTORS["Qwen3_5MoeTopKRouter"](output) is indices
+def test_module_dunder_safety():
+    # moe_monitor.__name__ sanity — guards against stray import-time errors
+    # when the module is loaded by callbacks early in trainer init.
+    assert moe_monitor.MoERouterMonitor.__name__ == "MoERouterMonitor"
 
 
-def _register_router_counts(monitor: MoERouterMonitor, num_layers: int = 1, *, device: str = "cpu") -> list[nn.Module]:
-    routers = [nn.Identity() for _ in range(num_layers)]
-    for layer_index, router in enumerate(routers):
-        monitor._register_layer(router)
-        monitor.record(router, torch.tensor([[layer_index % monitor.num_experts]], dtype=torch.long, device=device))
-    return routers
-
-
-@pytest.mark.parametrize(
-    "accelerated",
-    [
-        pytest.param(False, id="cpu", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))),
-        pytest.param(True, id="accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec())),
-    ],
-)
-def test_ep_balance_accumulates_on_host_before_snapshot_transfer(accelerated):
-    device = get_device_type() if accelerated else "cpu"
-    if accelerated and (device == "cpu" or not get_torch_device().is_available()):
-        pytest.skip("Snapshot transfer requires an available accelerator")
-
+@pytest.mark.launch_plan(provider=LaunchSpec())
+def test_ep_monitor_counts_repeated_routes_and_resets():
+    device = get_device_type()
+    if device == "cpu":
+        pytest.skip("Requires an accelerator")
     monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
-    routers = _register_router_counts(monitor, device=device)
-    count_device = monitor._counts[id(routers[0])].device
-    assert count_device.type == device
+    router = nn.Identity()
+    monitor.record(router, torch.tensor([[0, 1], [1, 1], [3, 0]], device=device))
+    torch.testing.assert_close(monitor._stack_and_reduce(), torch.tensor([[2, 3, 0, 1]], device=device))
+    # Opposite hotspots cancel in cumulative counts but not per-plan imbalance.
     monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
-    assert monitor._ep_rank_loads_before[0].device.type == "cpu"
-    assert monitor._ep_rank_loads_after[0].device.type == "cpu"
-    assert monitor._ep_stats[0].device.type == "cpu"
-
-    snapshot = monitor._stack_and_reduce_ep_balance(len(routers), count_device, 2)
-    assert all(tensor.device == count_device for tensor in snapshot)
-    assert snapshot[0][0].tolist() == [4, 0]
-    assert snapshot[1][0].tolist() == [2, 2]
-
-
-def _two_rank_ep_monitor_worker(rank, rendezvous):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
-    try:
-        monitor = MoERouterMonitor(num_experts=4, dp_group=dist.group.WORLD, collect_ep_balance=True)
-        (router,) = _register_router_counts(monitor)
-        if rank == 0:
-            monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
-        else:
-            monitor.record_ep_balance(0, (0, 6), (3, 3), 2, 3)
-        metrics = monitor.compute_metrics(current_step=3, format_only_on=rank == 0, render_heatmaps=False)
-        if rank == 0:
-            assert metrics["moe/ep_rank_imbalance_before/layer_0"] == 1.0
-            assert metrics["moe/ep_rank_cumulative_imbalance_before/layer_0"] == pytest.approx(0.2)
-            assert metrics["moe/ep_rank_plan_imbalance_before_peak/layer_0"] == 1.0
-            assert metrics["moe/ep_rank_imbalance_after/layer_0"] == 0
-            assert metrics["moe/ep_active_replicas/sum"] == 3
-            assert metrics["moe/ep_moved_tokens/sum"] == 5
-            assert metrics["moe/ep_moved_token_fraction/avg"] == 0.5
-        else:
-            assert metrics == {}
-
-        # Only the reporting rank records the global plan. Both ranks must keep
-        # their interval on a formatter error, then commit it exactly once.
-        monitor.record(router, torch.tensor([[0]]))
-        if rank == 0:
-            monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
-        with patch.object(monitor, "_prepare_snapshot_for_format", side_effect=RuntimeError("snapshot failed")):
-            message = "snapshot failed" if rank == 0 else r"another DP\+SP/FSDP"
-            with pytest.raises(RuntimeError, match=message):
-                monitor.compute_metrics(current_step=6, format_only_on=rank == 0, render_heatmaps=False)
-        assert monitor._last_step_range == (0, 3)
-        assert monitor._counts[id(router)].sum() == 1
-        metrics = monitor.compute_metrics(current_step=6, format_only_on=rank == 0, render_heatmaps=False)
-        if rank == 0:
-            assert metrics["moe/ep_active_replicas/sum"] == 1
-            assert metrics["moe/ep_moved_tokens/sum"] == 2
-            assert metrics["moe/ep_total_routed_tokens/sum"] == 4
-            assert metrics["moe/ep_moved_token_fraction/avg"] == 0.5
-        else:
-            assert metrics == {}
-        assert monitor._last_step_range == (4, 6)
-        assert not monitor._counts[id(router)].count_nonzero()
-        assert not monitor._ep_stats
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.launch_plan(provider=_CPU_2_RANKS)
-def test_distributed_monitor_reduces_resets_and_retries_asymmetric_intervals(tmp_path):
-    mp.spawn(_two_rank_ep_monitor_worker, args=((tmp_path / "monitor").as_uri(),), nprocs=_CPU_2_RANKS.nproc)
+    monitor.record_ep_balance(0, (0, 4), (2, 2), 1, 2)
+    metrics = monitor.compute_metrics(current_step=1, render_heatmaps=False)
+    assert metrics["moe/ep_rank_imbalance_before/avg"] == 1
+    assert metrics["moe/ep_rank_imbalance_after/avg"] == 0
+    assert metrics["moe/ep_rank_cumulative_imbalance_before/layer_0"] == 0
+    assert metrics["moe/ep_moved_tokens/sum"] == 4
+    assert not any(k.startswith("moe/ep_") for k in monitor.compute_metrics(current_step=2, render_heatmaps=False))

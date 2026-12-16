@@ -7,7 +7,6 @@ lives on ``GlobalStateCallback``.
 """
 
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -99,24 +98,21 @@ def test_due_checkpoint_and_cursor_are_saved_before_moe_logging(monkeypatch):
 
     trainer = _make_mock_trainer()
     trainer.args.train.checkpoint.save_hf_weights = False
-    trainer.args.train.wandb = SimpleNamespace(enable=True)
     trainer.args.train.moe_load_balance_monitor_interval = 0
-    trainer.step_env_metrics = {}
-    for name in ("EnvironMeterCallback", "TqdmCallback", "ChannelLossCallback", "ProfileTraceCallback"):
+    for name in (
+        "EnvironMeterCallback",
+        "TqdmCallback",
+        "ChannelLossCallback",
+        "ProfileTraceCallback",
+        "WandbTraceCallback",
+    ):
         monkeypatch.setattr(f"veomni.trainer.base.{name}", MagicMock())
     base = object.__new__(BaseTrainer)
     base._init_callbacks(trainer)
     base.state.global_step = 5
-    trainer.args.train.moe_load_balance_monitor_interval = 1
-    base.moe_monitor_callback.monitor = SimpleNamespace(
-        compute_metrics=lambda **_: {"moe/expert_load_heatmap": object()}, _last_step_range=(0, 5)
-    )
+    monkeypatch.setattr(base.moe_monitor_callback, "on_step_end", MagicMock(side_effect=RuntimeError("image failed")))
     save_cursor = MagicMock()
     monkeypatch.setattr(base.global_state_callback, "save_global_state", save_cursor)
-    monkeypatch.setitem(
-        sys.modules, "wandb", SimpleNamespace(Image=MagicMock(side_effect=RuntimeError("image failed")))
-    )
-
     with pytest.raises(RuntimeError, match="image failed"):
         base.on_step_end()
 

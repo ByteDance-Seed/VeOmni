@@ -18,7 +18,7 @@ Use full-SFT Qwen3.5-MoE with FSDP2, EP>1, ep_outside=false and
 resolved dp_replicate_size=1. Select `fused_triton` on NVIDIA CUDA or
 `fused_npu` on Ascend. Enabling this feature on ROCm is unsupported.
 Ordinary MoE training with balancing disabled is unaffected.
-CPU/activation offload, LoRA and checkpoint resume are rejected.
+FSDP CPU offload, activation offload, LoRA and checkpoint resume are rejected.
 Use the same dependencies for OFF and ON. On Hopper, verify GDN backward
 reproducibility before comparing gradients (see [FLA #640](https://github.com/fla-org/flash-linear-attention/issues/640)).
 Use YAML booleans for `enabled` and `optimize_memory`.
@@ -34,6 +34,11 @@ Use the same checkpoint, data order, optimizer and accelerator configuration.
 
 - The planner gathers actual token histograms, chooses deterministic temporary
   replicas and assigns concrete occurrences without changing router weights.
+- Custom planners must run matching collectives on all EP ranks. After they
+  return, one EP metadata exchange checks each sender's counts per physical
+  expert, the ordered replicas and their transfer sizes. All ranks reject
+  inconsistent plans before moving weights or tokens. The built-in planner
+  uses its original histogram exchange alone.
 - Qwen3.5 expert modules declare replica support. The job configuration prepares
   an EP setup action that attaches the controllers after EP and FSDP2 wrapping.
   Each expert module passes its controller to its selected fused implementation.
