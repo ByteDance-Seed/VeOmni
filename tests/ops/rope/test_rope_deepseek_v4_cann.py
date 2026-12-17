@@ -16,8 +16,8 @@ import importlib.util
 
 import pytest
 import torch
-from scripts.ci.accelerator.launch_plan import LaunchSpec
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.rope.deepseek_v4 import cann as dsv4_rope_cann
 from veomni.ops.kernels.rope.deepseek_v4 import eager as dsv4_rope_eager
