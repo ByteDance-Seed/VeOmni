@@ -515,17 +515,6 @@ class DeepseekV41Mtp(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         checkpoint_kwargs["use_reentrant"] = False
         super().gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs, **kwargs)
 
-    @property
-    def device(self) -> torch.device:
-        # Under FSDP2 CPUOffloadPolicy, parameters live on CPU while buffers (rotary inv_freq)
-        # and forward compute live on the accelerator device.
-        param_device = super().device
-        if param_device.type == "cpu":
-            inv_freq = getattr(self.model.rotary_emb, "main_inv_freq", None)
-            if inv_freq is not None and inv_freq.device.type not in ("cpu", "meta"):
-                return inv_freq.device
-        return param_device
-
     def freeze_model(self) -> None:
         if self.config.freeze:
             self.model.mtp.requires_grad_(False)

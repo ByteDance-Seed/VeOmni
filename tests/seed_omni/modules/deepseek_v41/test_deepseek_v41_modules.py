@@ -839,7 +839,7 @@ class TestReviewRegressions:
         for layer in llm.model.layers:
             assert layer.self_attn.attn_sink.dtype == torch.bfloat16
 
-    def test_llm_and_mtp_device_prefers_rotary_buffer_on_cpu_offload_and_preserves_meta(self):
+    def test_llm_and_mtp_inherit_base_fsdp_cpu_offload_device_resolution(self):
         from veomni.models.checkpoint.weights import init_empty_weights
 
         mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
@@ -859,18 +859,11 @@ class TestReviewRegressions:
 
         for cls, cfg in ((DeepseekV41Llm, tiny_llm_config()), (DeepseekV41Mtp, mtp_cfg)):
             mod = cls(cfg)
-            assert mod.device == mod.model.rotary_emb.main_inv_freq.device
+            assert mod.device == torch.device("cpu")
 
-            # Simulate FSDP2 CPUOffloadPolicy: parameters live on CPU while rotary buffers live on the accelerator.
-            fake_buf = type("_Buf", (), {"device": fake_dev})()
-            orig_buf = mod.model.rotary_emb._buffers["main_inv_freq"]
-            mod.model.rotary_emb._buffers["main_inv_freq"] = fake_buf
-            try:
-                assert mod.device == fake_dev
-            finally:
-                mod.model.rotary_emb._buffers["main_inv_freq"] = orig_buf
+            mod._fsdp_cpu_offload_device = fake_dev
+            assert mod.device == fake_dev
 
-            # VeOmni's init_empty_weights() keeps non-persistent buffers on CPU while parameters are on meta.
             with init_empty_weights():
                 empty_mod = cls(cfg)
             assert empty_mod.device.type == "meta"

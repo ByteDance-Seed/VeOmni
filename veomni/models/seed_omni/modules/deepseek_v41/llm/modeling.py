@@ -2337,17 +2337,6 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
             "deepseek_v41_llm holds no token embedding; set it on deepseek_v41_text_encoder instead."
         )
 
-    @property
-    def device(self) -> torch.device:
-        # Under FSDP2 CPUOffloadPolicy, parameters live on CPU while buffers (rotary inv_freq)
-        # and forward compute live on the accelerator device.
-        param_device = super().device
-        if param_device.type == "cpu":
-            inv_freq = getattr(self.model.rotary_emb, "main_inv_freq", None)
-            if inv_freq is not None and inv_freq.device.type not in ("cpu", "meta"):
-                return inv_freq.device
-        return param_device
-
     def freeze_model(self) -> None:
         trainable = self._trainable_backbone_layer_ids()
         if trainable is None:
