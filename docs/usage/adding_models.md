@@ -17,6 +17,7 @@ VeOmni supports HuggingFace-derived models (Dense LLMs, MoE, VLMs, Omni) under `
 ## 2. ExtraParallel, Multimodal Metadata & Checkpoints
 
 - **ExtraParallel (MoE / Sharded Embedding)**: add `parallel_plan.py` returning a `ParallelPlan` from `get_parallel_plan()` only when sharding experts or vocab embeddings (FSDP2 wrapping is generic).
+- **Checkpoint converter validation**: checkpoint tensor converters may implement optional `can_handle_tensor(name, tensor)` for content/dtype-based transforms and `validate_full_tensor(name, tensor)` to validate whole checkpoint tensors. Whole-tensor loaders (`load_model_weights`, `rank0_load_and_broadcast_weights`) call `validate_full_tensor` before conversion and ExtraParallel slicing; per-rank streamed loaders (`load_model_weights_ep_sharded`) validate their local slices separately and do not call this hook.
 - **VLM / Omni metadata**: implement `get_metadata_collate_func()` (and `get_extra_collate_infos()` if audio/extra tensors exist) so ViT `cu_seqlens` and grid lists are precomputed on CPU dataloader workers with zero GPU->CPU syncs. Always keep a runtime fallback.
 
 ## 3. Verification Checklist

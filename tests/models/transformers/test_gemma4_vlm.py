@@ -129,6 +129,31 @@ def test_gemma4_visual_mask_packed_rows(boundaries):
     assert masks["full_attention"][:, 0, 0, 1].lt(0).all()
 
 
+def test_gemma4_shared_packed_layout_with_2d_mask():
+    from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
+
+    config = _model().config.text_config
+    embeds = torch.zeros(2, 4, config.hidden_size)
+    types = torch.ones(2, 4, dtype=torch.long)
+    positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]])
+    attention_mask = torch.ones(2, 4, dtype=torch.long)
+    masks = _vision_masks(
+        config, embeds, attention_mask, None, positions, types, {"cu_seq_lens_q": torch.tensor([0, 2, 4])}
+    )
+    for key in ("sliding_attention", "full_attention"):
+        assert masks[key][:, 0, 2, 0].lt(0).all()
+    unpacked = _vision_masks(
+        config,
+        embeds,
+        attention_mask,
+        None,
+        torch.arange(4).repeat(2, 1),
+        torch.zeros(2, 4, dtype=torch.long),
+        {"cu_seq_lens_q": torch.tensor([0, 4, 8])},
+    )
+    assert unpacked["full_attention"][:, 0, 2, 0].eq(0).all()
+
+
 def test_gemma4_vlm_sharded_eval_missing_media(monkeypatch):
     from types import SimpleNamespace
 
@@ -262,12 +287,19 @@ def test_gemma4_visual_prefill_after_cached_prefix():
     full = model(**data, use_cache=False)
     split = 2
     prefix, rest = ids[:, :split], ids[:, split:]
-    for attention_mask in (None, torch.ones_like(ids)):
+    prefix_types = torch.zeros_like(prefix)
+    current_types = data["mm_token_type_ids"][:, split:]
+    full_types = torch.cat([prefix_types, current_types], dim=1)
+    for attention_mask, mm_token_type_ids in (
+        (None, current_types),
+        (torch.ones_like(ids), current_types),
+        (None, full_types),
+    ):
         cache = DynamicCache(config=model.config)
         model(input_ids=prefix, cache=cache, use_cache=True)
         kwargs = dict(
             input_ids=rest,
-            mm_token_type_ids=data["mm_token_type_ids"][:, split:],
+            mm_token_type_ids=mm_token_type_ids,
             pixel_values=data["pixel_values"],
             image_position_ids=data["image_position_ids"],
             cache=cache,
@@ -277,6 +309,17 @@ def test_gemma4_visual_prefill_after_cached_prefix():
             kwargs["attention_mask"] = attention_mask
         cached = model(**kwargs)
         torch.testing.assert_close(cached.logits, full.logits[:, split:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+    cache = DynamicCache(config=model.config)
+    model(input_ids=prefix, cache=cache, use_cache=True)
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        model(
+            input_ids=rest,
+            mm_token_type_ids=torch.zeros(1, 3, dtype=torch.long, device=get_device_type()),
+            pixel_values=data["pixel_values"],
+            image_position_ids=data["image_position_ids"],
+            cache=cache,
+            use_cache=True,
+        )
 
 
 @torch.no_grad()
@@ -358,6 +401,58 @@ def test_gemma4_direct_inference_misaligned_spans(kind):
         )
     with pytest.raises(ValueError, match="per image or frame"):
         model(input_ids=ids, use_cache=False, **kwargs)
+
+
+def test_gemma4_video_frame_counts_validated():
+    device = get_device_type()
+    model = _model().eval().to(device)
+    video_id = model.config.video_token_id
+    ids = torch.tensor([[2, 123, video_id, video_id, 124, 7, 8, 9]], device=device)
+    grid = torch.tensor([[x, y] for y in range(2) for x in range(4)], device=device)
+    positions = grid[None]
+    pixels = torch.rand(1, 8, 12, device=device)
+    ok = dict(
+        input_ids=ids,
+        pixel_values_videos=pixels,
+        video_position_ids=positions,
+        num_frames_per_video=torch.tensor([1], device=device),
+    )
+    out = model(**ok, use_cache=False)
+    assert torch.isfinite(out.logits).all()
+    bad = dict(ok, num_frames_per_video=torch.tensor([1, 1], device=device))
+    with pytest.raises(ValueError, match="Video frame counts"):
+        model(**bad, use_cache=False)
+    with pytest.raises(ValueError, match="Video frame counts"):
+        model._expand_inputs_for_generation(expand_size=2, **bad)
+
+
+def test_gemma4_vlm_router_logits_captured():
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("text"))
+    out = model(**data, output_router_logits=True, use_cache=False)
+    assert out.router_logits is not None
+    assert len(out.router_logits) > 0
+    assert model(**data, use_cache=False).router_logits is None
+
+
+@pytest.mark.parametrize("softcap", [30.0, None])
+def test_gemma4_vlm_return_log_probs(softcap):
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "final_logit_softcapping": softcap}
+    config = VGemma4Config.from_dict(payload)
+    config._set_ops_implementation(make_eager_ops_config())
+    model = get_model_class(config)(config).eval().to(get_device_type())
+    data = _on_device(_sample("text"))
+    labels = data["input_ids"].clone()
+    out = model(**data, labels=labels, return_log_probs=True, use_cache=False)
+    assert out.fused_linear_aux is not None
+    assert out.fused_linear_aux.log_probs.shape == labels.shape
+    assert torch.isfinite(out.fused_linear_aux.log_probs).all()
+    plain = model(**data, labels=labels, use_cache=False)
+    assert plain.fused_linear_aux is None
+    assert plain.logits is not None
 
 
 def test_gemma4_visual_attention_without_sliding_layers():

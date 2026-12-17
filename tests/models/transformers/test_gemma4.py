@@ -693,6 +693,28 @@ def test_gemma4_duplicate_sharded_expert_keys_rejected(tmp_path):
         load_model_weights(model, str(tmp_path), init_device="cpu")
 
 
+def test_gemma4_local_configs_declare_hf_config_classes():
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFGemma4Config
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as HFGemma4TextConfig
+
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig as VGemma4TextConfig
+
+    assert VGemma4Config.__dict__.get("_hf_config_class") is HFGemma4Config
+    assert VGemma4TextConfig.__dict__.get("_hf_config_class") is HFGemma4TextConfig
+
+
+def test_gemma4_router_logits_captured():
+    device = get_device_type()
+    model = _build_ours(_tiny_config()).eval().to(device)
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
+    out = model(ids, output_router_logits=True, use_cache=False)
+    assert out.router_logits is not None
+    assert len(out.router_logits) == sum(layer.enable_moe_block for layer in model.model.layers)
+    assert out.router_logits[0].shape == (4, model.config.num_experts)
+    assert model(ids, use_cache=False).router_logits is None
+
+
 def test_gemma4_composite_without_vision_still_requires_text_weights():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
 

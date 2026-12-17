@@ -77,7 +77,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
-from transformers.utils.output_capturing import capture_outputs
+from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.checkpoint.convert import ConvertedCheckpointTensor
@@ -165,6 +165,12 @@ def create_gemma4_masks(
         if starts[1:] != ends[:-1]:
             raise ValueError("packed_sequence_slices must be contiguous")
         cu_seq_lens_q = torch.tensor((starts[0], *ends), device="cpu", dtype=cu_seq_lens_q.dtype, pin_memory=True)
+
+    batch_size, seq_length = inputs_embeds.shape[0], inputs_embeds.shape[1]
+    if batch_size > 1 and cu_seq_lens_q.numel() > 2 and int(cu_seq_lens_q[-1].item()) == seq_length:
+        # Shared per-row packed boundaries: flatten them so 2D-mask paths keep sample isolation.
+        lengths = (cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]).repeat(batch_size)
+        cu_seq_lens_q = torch.cat([cu_seq_lens_q.new_zeros(1), lengths.cumsum(0)])
 
     packed_mask_kwargs = {
         **mask_kwargs,
@@ -726,7 +732,11 @@ class Gemma4PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Gemma4TextModel(Gemma4PreTrainedModel):
-    _can_record_outputs = {"hidden_states": Gemma4TextDecoderLayer, "attentions": Gemma4TextAttention}
+    _can_record_outputs = {
+        "router_logits": OutputRecorder(Gemma4TextRouter, index=0),
+        "hidden_states": Gemma4TextDecoderLayer,
+        "attentions": Gemma4TextAttention,
+    }
     config: Gemma4TextConfig
 
     def __init__(self, config: Gemma4TextConfig):
@@ -1063,6 +1073,7 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
         )
 
     def get_position_id_func(self):
@@ -1824,8 +1835,15 @@ class Gemma4Model(Gemma4PreTrainedModel):
             raise NotImplementedError("Precomputed Gemma 4 encoder outputs are not supported.")
         if kwargs.get("input_features") is not None:
             raise NotImplementedError("Audio is not supported.")
-        if pixel_values_videos is not None and num_frames_per_video is None:
-            raise ValueError("Video inputs require num_frames_per_video.")
+        if pixel_values_videos is not None:
+            if num_frames_per_video is None:
+                raise ValueError("Video inputs require num_frames_per_video.")
+            if num_frames_per_video.ndim != 1 or (num_frames_per_video < 0).any():
+                raise ValueError("num_frames_per_video must be a 1D non-negative tensor.")
+            if video_position_ids is None:
+                raise ValueError("Missing video_position_ids.")
+            if int(num_frames_per_video.sum().item()) != pixel_values_videos.shape[0]:
+                raise ValueError("Video frame counts do not match the patch batch.")
         if input_ids is not None:
             if image_mask is None:
                 image_mask = input_ids == self.config.image_token_id
@@ -1852,11 +1870,14 @@ class Gemma4Model(Gemma4PreTrainedModel):
         if position_ids is None:
             offset = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(embeds.shape[1], device=embeds.device)[None] + offset
-        if (
-            not isinstance(attention_mask, dict)
-            and mm_token_type_ids is not None
-            and mm_token_type_ids.shape[-1] == embeds.shape[1]
-        ):
+        if not isinstance(attention_mask, dict) and mm_token_type_ids is not None:
+            current_length = embeds.shape[1]
+            if mm_token_type_ids.shape[-1] != current_length:
+                past_seen = cache.get_seq_length() if cache is not None else 0
+                if mm_token_type_ids.shape[-1] == past_seen + current_length:
+                    mm_token_type_ids = mm_token_type_ids[:, past_seen : past_seen + current_length]
+                else:
+                    raise ValueError("Gemma 4 mm_token_type_ids length does not match the input sequence.")
             attention_mask = _vision_masks(
                 self.config.text_config, embeds, attention_mask, cache, position_ids, mm_token_type_ids, kwargs
             )
@@ -1965,19 +1986,45 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         if labels is None:
             keep = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
             hidden = hidden[:, keep, :]
-        logits = self.lm_head(hidden)
         cap = self.config.text_config.final_logit_softcapping
-        if cap is not None:
-            logits = torch.tanh(logits / cap) * cap
         loss = None
+        logits = None
+        fused_linear_aux = None
         if labels is not None:
-            loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs)
-        return CausalLMOutputWithPast(
+            if cap is not None:
+                logits = self.lm_head(hidden)
+                logits = torch.tanh(logits / cap) * cap
+                if kwargs.get("return_log_probs", False):
+                    fused_linear_aux = Gemma4ForCausalLM._softcap_log_probs(logits, labels, **kwargs)
+                    logits = None
+                else:
+                    loss, _, _ = self.loss_function(
+                        logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs
+                    )
+            elif kwargs.get("return_log_probs", False):
+                loss, logits, fused_linear_aux = self.loss_function(
+                    logits=None,
+                    labels=labels,
+                    vocab_size=self.config.text_config.vocab_size,
+                    hidden_states=hidden,
+                    weights=self.lm_head.weight,
+                    **kwargs,
+                )
+            else:
+                logits = self.lm_head(hidden)
+                loss, _, _ = self.loss_function(logits=logits, labels=labels, vocab_size=logits.shape[-1], **kwargs)
+        else:
+            logits = self.lm_head(hidden)
+            if cap is not None:
+                logits = torch.tanh(logits / cap) * cap
+        return Gemma4CausalLMOutputWithLogProbs(
             loss=loss,
             logits=logits,
+            fused_linear_aux=fused_linear_aux,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
         )
 
     def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
@@ -2010,6 +2057,8 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     counts = model_kwargs.pop("num_frames_per_video", None)
                     if counts is None:
                         raise ValueError("Video inputs require num_frames_per_video.")
+                    if counts.ndim != 1 or (counts < 0).any() or counts.sum() != owners.numel():
+                        raise ValueError("Video frame counts do not match the patch batch.")
                     video_owners = owners.index_select(0, counts.cumsum(0) - counts)
                     video_order = video_owners.repeat(expand_size).argsort(stable=True) % counts.shape[0]
                     media["num_frames_per_video"] = counts.index_select(0, video_order)

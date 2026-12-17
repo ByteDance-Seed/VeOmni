@@ -74,6 +74,8 @@ def derive_layer_types(num_hidden_layers: int) -> list[str]:
 class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
     """Select the text schema before HF builds the composite config and its towers."""
 
+    _hf_config_class = _Gemma4Config
+
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any):
         text = config_dict.get("text_config")
@@ -103,6 +105,8 @@ class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
 
 class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
     """Gemma 4 text config whose per-depth state follows a depth override."""
+
+    _hf_config_class = _Gemma4TextConfig
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any) -> "Gemma4TextConfig":

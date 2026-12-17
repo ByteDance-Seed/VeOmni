@@ -1401,6 +1401,7 @@ def tiny_gemma4_config(architecture: str = "Gemma4ForConditionalGeneration") -> 
     text.use_bidirectional_attention = "vision"
     return Gemma4Config(
         architectures=[architecture],
+        attn_implementation="eager",
         text_config=text.to_dict(),
         audio_config=None,
         vision_config=dict(
