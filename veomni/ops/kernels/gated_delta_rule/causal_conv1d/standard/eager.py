@@ -31,6 +31,7 @@ def wrapper(
     activation: str | None = "silu",
     seq_idx: Tensor | None = None,
     backend: str | None = None,
+    packed_seq_lens: tuple[int, ...] | None = None,
 ) -> Tensor:
     """Dense causal depthwise conv1d. Empty or omitted *bias* is unused.
 
@@ -38,7 +39,7 @@ def wrapper(
     (``seq_idx`` / ``backend`` ignored). Nonempty *cu_seqlens* is
     unsupported on eager.
     """
-    del seq_idx, backend
+    del seq_idx, backend, packed_seq_lens
     if optional_tensor(cu_seqlens) is not None:
         raise ValueError("causal_conv1d eager does not support cu_seqlens")
 

@@ -30,9 +30,10 @@ def wrapper(
     activation: str | None = "silu",
     seq_idx: Tensor | None = None,
     backend: str | None = None,
+    packed_seq_lens: tuple[int, ...] | None = None,
 ) -> Tensor:
     """FLA Triton causal conv1d. Returns ``y`` only. Lazy-imports ``fla``."""
-    del seq_idx
+    del seq_idx, packed_seq_lens
     from fla.modules.convolution import causal_conv1d
 
     cu_opt = optional_tensor(cu_seqlens)

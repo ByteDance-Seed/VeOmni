@@ -121,6 +121,28 @@ def _qwen4_exp_validate_packed_seq_lens(
     return lengths
 
 
+def _qwen4_exp_packed_seq_lens(
+    cu_seq_lens_q: torch.Tensor,
+    packed_sequence_slices: tuple[tuple[int, int], ...] | None,
+    batch_size: int,
+    sequence_length: int,
+) -> tuple[int, ...]:
+    """Prefer the collator's host boundaries over reading accelerator values."""
+    if packed_sequence_slices is None:
+        lengths = cu_seq_lens_q.diff().tolist()
+    else:
+        if len(packed_sequence_slices) + 1 != cu_seq_lens_q.numel():
+            raise ValueError("Qwen4-Exp packed slices must match the number of segments in cu_seq_lens_q.")
+        lengths = []
+        offset = 0
+        for start, end in packed_sequence_slices:
+            if start != offset:
+                raise ValueError("Qwen4-Exp packed slices must be contiguous and begin at zero.")
+            lengths.append(end - start)
+            offset = end
+    return _qwen4_exp_validate_packed_seq_lens(lengths, batch_size, sequence_length)
+
+
 def _qwen4_exp_sequence_parallel_state(parallel_state):
     """Resolve the active sequence-parallel group/rank/size across Ulysses and CP."""
     ulysses_enabled = bool(getattr(parallel_state, "ulysses_enabled", False))
@@ -711,6 +733,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
+        head_first = False
         if sp_enabled:
             if self.num_k_heads % sp_size != 0 or self.num_v_heads % sp_size != 0:
                 raise ValueError(
@@ -785,6 +808,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 self.conv1d.bias,
                 cu_seq_lens_q,
                 activation=self.activation,
+                packed_seq_lens=packed_seq_lens,
                 seq_idx=None,
                 backend="triton",
             )
@@ -815,14 +839,22 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         dim=1,
                     )
                 else:
+                    # AscendC already emits the contiguous head layout that FLA consumes.
+                    head_first = (
+                        self.veomni_causal_conv1d.impl == "ascendc"
+                        and self.veomni_chunk_gated_delta_rule.impl == "fla_npu"
+                        and self.head_k_dim == self.head_v_dim == 128
+                    )
                     mixed_qkv = self.veomni_causal_conv1d(
                         mixed_qkv,
                         conv_weight,
                         self.conv1d.bias,
                         cu_seq_lens_q,
                         activation=self.activation,
+                        packed_seq_lens=packed_seq_lens,
                         seq_idx=None,
                         backend="triton",
+                        **({"head_first": True} if head_first else {}),
                     )
             elif use_precomputed_states and seq_len == 1 and not cache.layers[self.layer_idx].record_past:
                 cache.increase_count(self.layer_idx, 0)
@@ -852,10 +884,14 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 if cache is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
-        query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
-        query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
+        if head_first:
+            split = mixed_qkv.split((local_num_k_heads, local_num_k_heads, local_num_v_heads), dim=1)
+            query, key, value = (tensor.transpose(1, 2) for tensor in split)
+        else:
+            query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
+            query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
+            key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
+            value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
         beta = b.sigmoid()
 
         if sp_enabled:
@@ -2220,8 +2256,8 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
         if cu_seq_lens_q is not None and packed_seq_lens is None:
             sequence_length = inputs_embeds.shape[1] * sp_size if sp_enabled else inputs_embeds.shape[1]
-            packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
-                cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
+            packed_seq_lens = _qwen4_exp_packed_seq_lens(
+                cu_seq_lens_q, kwargs.get("packed_sequence_slices"), inputs_embeds.shape[0], sequence_length
             )
         cache_active = bool(use_cache or cache is not None)
         cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
@@ -3617,6 +3653,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         # --- Patch.5 ---
 
         cu_seq_lens_q = lm_kwargs.get("cu_seq_lens_q")
+        packed_sequence_slices = kwargs.get("packed_sequence_slices") if cu_seq_lens_q is not None else None
         if cu_seq_lens_q is None:
             if sp_enabled:
                 raise ValueError("Qwen4-Exp Ulysses/CP requires precomputed cu_seq_lens_q from the data collator.")
@@ -3624,12 +3661,10 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             lm_kwargs["cu_seq_lens_q"] = cu_seq_lens_q
         global_sequence_length = inputs_embeds.shape[1] * sp_size
         # --- Patch.7: Export host-side packed lengths once per forward. ---
-        # Every GDN/QSA/PLE layer needs the same segment boundaries. The trainer
-        # moves cu_seq_lens_q onto the device, so deriving lengths per layer would
-        # sync GPU->CPU once per layer; derive them here once and thread the list
-        # through lm_kwargs for all layers to reuse.
-        packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
-            cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], global_sequence_length
+        # The collator exports host slices alongside cu_seq_lens_q. Reuse them
+        # across GDN/QSA/PLE without synchronizing the accelerator.
+        packed_seq_lens = _qwen4_exp_packed_seq_lens(
+            cu_seq_lens_q, packed_sequence_slices, inputs_embeds.shape[0], global_sequence_length
         )
         lm_kwargs["packed_seq_lens"] = packed_seq_lens
         # --- Patch.7 ---

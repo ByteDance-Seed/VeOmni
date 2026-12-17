@@ -87,6 +87,17 @@ Known limitations:
   semantics are validated without materializing the 95 GiB table. A real
   multi-node load-and-train smoke run remains the final deployment gate.
 
+## Packed causal convolution on Ascend
+
+With `model.ops_implementation.causal_conv1d_implementation: triton`, GatedDeltaNet
+automatically reuses the collator's host slices to build chunk indices. The
+existing device `cu_seq_lens_q` stays in place. No extra flag is required.
+Forward, backward and checkpoint recomputation reuse the indices. A 16-entry
+cache distinguishes devices, index dtypes, segment lengths and chunk sizes.
+Direct model calls without host slices can still derive lengths from
+`cu_seq_lens_q`. The Triton operator keeps its original index builder for
+device-only calls without host lengths.
+
 ## Compact QSA indexing on Ascend
 
 The indexer uses INT8 for NPU visibility gathers (the resulting mask is still

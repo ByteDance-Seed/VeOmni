@@ -36,6 +36,7 @@ from ...platform import (
     NvidiaGpuPlatform,
 )
 from ...registry import register_op
+from .causal_conv1d.standard import ascendc as conv_ascendc
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
 from .causal_conv1d.standard import triton as conv_triton
@@ -47,6 +48,13 @@ from .chunk_gated_delta_rule.standard import triton as chunk_triton
 from .rms_norm_gated.standard import eager as rms_eager
 from .rms_norm_gated.standard import fla as rms_fla
 from .rms_norm_gated.standard import torch_npu as rms_torch_npu
+
+
+def _rms_triton(x, gate, weight, bias=None, *, eps=1e-6, activation="silu"):
+    # Load the Triton JIT kernels only when the Ascend row is selected.
+    from .rms_norm_gated.standard.triton import wrapper
+
+    return wrapper(x, gate, weight, bias, eps=eps, activation=activation)
 
 
 _GPU = GpuKernelRequirement()
@@ -109,6 +117,16 @@ register_op(
 )
 
 register_op(
+    "rms_norm_gated",
+    "standard",
+    "triton",
+    description="Ascend Triton fused RMSNorm, affine scale, and SiLU/sigmoid gate",
+    wrapper=_rms_triton,
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
+)
+
+register_op(
     "causal_conv1d",
     "standard",
     "eager",
@@ -144,6 +162,17 @@ register_op(
     wrapper=conv_fla.wrapper,
     requirement=NpuKernelRequirement(),
     requires=("fla",),
+)
+
+register_op(
+    "causal_conv1d",
+    "standard",
+    "ascendc",
+    conv_ascendc.forward,
+    conv_ascendc.backward,
+    description="AscendC causal convolution with fixed and packed sequences",
+    requirement=NpuKernelRequirement(),
+    requires=("fla_npu",),
 )
 
 register_op(

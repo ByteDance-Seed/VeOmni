@@ -283,6 +283,8 @@ def production_method(name, class_name=None, extra_namespace=None):
         "local_packed_boundary_indices": packed_ple.local_packed_boundary_indices,
         "correct_packed_ple_convolution": packed_ple.correct_packed_ple_convolution,
     }
+    if class_name == "Qwen4ExpTextModel" and name == "forward":
+        namespace["_qwen4_exp_packed_seq_lens"] = production_method("_qwen4_exp_packed_seq_lens")
     namespace.update(extra_namespace or {})
     exec("from __future__ import annotations\n" + source, namespace)
     return namespace[name]

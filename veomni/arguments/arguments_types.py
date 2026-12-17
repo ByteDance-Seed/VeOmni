@@ -1915,7 +1915,8 @@ class OpsImplementationConfig:
             "'fla' (default) uses fla.modules.FusedRMSNormGated (requires flash-linear-attention, GPU, MLU, or NPU). "
             "'eager' uses the HuggingFace Qwen3_5RMSNormGated. "
             "'torch_npu' uses npu_rms_norm, fuses a SiLU gate with npu_swiglu (Qwen3.5), "
-            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type)."
+            "and keeps the eager gate multiply for sigmoid (Qwen4-Exp's output_gate_type). "
+            "'triton' opts into fused forward/backward on Ascend (requires triton-ascend)."
         },
     )
     causal_conv1d_implementation: str = field(
@@ -1926,6 +1927,7 @@ class OpsImplementationConfig:
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "
             "'triton' uses the vendored Triton-Ascend kernel (requires triton-ascend, NPU). "
+            "'ascendc' uses fla_npu convolution with 128-wide heads on NPU. "
             "Only affects varlen (dyn_bsz) training; a non-eager value on hardware without a "
             "matching backend raises when the model resolves its kernel."
         },
