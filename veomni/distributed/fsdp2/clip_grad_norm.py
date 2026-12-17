@@ -114,7 +114,7 @@ def _cpu_offload_fsdp2_clip_grad_norm(
     total_norm = _finalize_total_norm(total_norm_or_pth_sum, norm_type)
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
 
-    _clip_grads_with_finite_safe_norm_(params, max_norm, total_norm, foreach=foreach)
+    torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach=foreach)
 
     return total_norm
 

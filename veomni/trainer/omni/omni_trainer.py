@@ -512,6 +512,7 @@ class OmniTrainer:
             getattr(callback, f"on_{stage}")(self.state, **kwargs)
 
     def on_train_begin(self):
+        self._train_start_perf = time.perf_counter()
         self._run_callbacks("train_begin")
 
     def on_train_end(self):
@@ -527,6 +528,11 @@ class OmniTrainer:
         self._run_callbacks("step_begin", micro_batches=micro_batches, **kwargs)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None):
+        startup = getattr(self.state, "startup_timing", None)
+        if startup is not None and getattr(startup, "first_step_warmup_s", None) is None:
+            start_perf = getattr(self, "_train_start_perf", None)
+            if start_perf is not None and hasattr(startup, "record_first_step_done"):
+                startup.record_first_step_done(start_perf)
         self._run_callbacks("step_end", loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
 
     def preforward(self, micro_batch: Dict[str, Any]) -> Dict[str, Any]:

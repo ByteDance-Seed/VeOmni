@@ -705,3 +705,52 @@ def test_meter_batches_mixed_scalar_inputs(monkeypatch):
         "training/grad_norm": 6.0,
         "training/indexer_kl": 0.5,
     }
+
+
+def test_cpu_offload_overflow_norm_zeros_grads_and_zero_threshold_marks_clipped():
+    import math
+
+    from veomni.distributed.clip_grad_norm import _omni_model_clip_grad_norm_with_details
+
+    # CPU-offload path: overflowed FP32 norm (1e30 -> inf) scales grads to 0 via clip_grads_with_norm_.
+    p = nn.Parameter(torch.zeros(2))
+    p.grad = torch.tensor([1e30, -1e30], dtype=torch.float32)
+    model = nn.Module()
+    model.p = p
+    with (
+        mock.patch.object(cgn_mod, "get_parallel_state", return_value=_StubParallelState()),
+        mock.patch.object(cgn_mod, "get_device_type", return_value="cpu"),
+    ):
+        total = cgn_mod._cpu_offload_fsdp2_clip_grad_norm(model, max_norm=1.0, norm_type=2.0, foreach=False)
+    assert math.isinf(float(total))
+    assert torch.equal(p.grad, torch.zeros_like(p.grad))
+
+    # Per-module zero-threshold clipping scales positive finite norms to 0 and reports clipped=True.
+    rt = SimpleNamespace(
+        args=SimpleNamespace(optimizer=SimpleNamespace(max_grad_norm=0.0)),
+        clip_grad_norm=lambda _max: 2.5,
+    )
+    _, module_norms, clipped = _omni_model_clip_grad_norm_with_details({"llm": rt}, max_grad_norm=1.0)
+    assert module_norms == {"llm": 2.5}
+    assert clipped is True
+
+
+def test_trainers_record_first_step_done_on_startup_timer():
+    from veomni.trainer.omni.omni_trainer import OmniTrainer
+
+    for cls in (BaseTrainer, OmniTrainer):
+        trainer = object.__new__(cls)
+        timer = begin_startup_timer()
+        trainer.state = TrainerState(global_step=1)
+        trainer.state.startup_timing = timer
+        trainer._callbacks = []
+        trainer.on_train_begin()
+        trainer.on_step_end(loss=1.0, loss_dict={}, grad_norm=0.5)
+        first = timer.first_step_warmup_s
+        total = timer.total_time_to_first_step_s
+        assert first is not None and first >= 0.0
+        assert total is not None and total >= first
+        # Subsequent steps must not overwrite the recorded first-step timings.
+        trainer.on_step_end(loss=1.0, loss_dict={}, grad_norm=0.5)
+        assert timer.first_step_warmup_s == first
+        assert timer.total_time_to_first_step_s == total

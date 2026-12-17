@@ -696,6 +696,7 @@ class BaseTrainer(Stateful, ABC):
         self.model.save_model_assets()
 
     def on_train_begin(self):
+        self._train_start_perf = time.perf_counter()
         for callback in self._callbacks:
             callback.on_train_begin(self.state)
 
@@ -716,6 +717,11 @@ class BaseTrainer(Stateful, ABC):
             callback.on_step_begin(self.state, micro_batches=micro_batches, **kwargs)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None, aux_metrics=None):
+        startup = getattr(self.state, "startup_timing", None)
+        if startup is not None and getattr(startup, "first_step_warmup_s", None) is None:
+            start_perf = getattr(self, "_train_start_perf", None)
+            if start_perf is not None and hasattr(startup, "record_first_step_done"):
+                startup.record_first_step_done(start_perf)
         for callback in self._callbacks:
             callback.on_step_end(
                 self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm, aux_metrics=aux_metrics

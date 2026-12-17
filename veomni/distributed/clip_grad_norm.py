@@ -238,7 +238,7 @@ def _omni_model_clip_grad_norm_with_details(
             rt_max = rt.args.optimizer.max_grad_norm
             norm = float(rt.clip_grad_norm(rt_max))
             module_norms[name] = norm
-            if rt_max is not None and rt_max > 0 and math.isfinite(norm) and norm > float(rt_max):
+            if rt_max is not None and rt_max >= 0 and math.isfinite(norm) and norm > float(rt_max):
                 any_clipped = True
         return math.sqrt(sum(g * g for g in module_norms.values())), module_norms, any_clipped
 
