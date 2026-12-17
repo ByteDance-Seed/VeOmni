@@ -1266,6 +1266,9 @@ class Qwen4ExpTextAttention(nn.Module):
         # --- Patch.3 ---
         # The compact selection already encodes causality and packed-sample
         # boundaries, so the QSA op takes it instead of a dense mask.
+        qsa_kwargs = {}
+        if not sp_enabled and cache is None and getattr(self.veomni_qsa_attn, "impl", None) == "torch_npu":
+            qsa_kwargs["packed_seq_lens"] = kwargs.get("packed_seq_lens")
         attn_output, attn_weights = self.veomni_qsa_attn(
             query_states,
             key_states,
@@ -1274,6 +1277,7 @@ class Qwen4ExpTextAttention(nn.Module):
             scaling=self.scaling,
             dropout=0.0 if not self.training else self.attention_dropout,
             attention_mask=attention_mask,
+            **qsa_kwargs,
         )
         # --- Patch.3 ---
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()

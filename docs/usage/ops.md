@@ -30,6 +30,27 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 >
 > **DeepSeek-V4 / V4.1 CANN RoPE (`rotary_pos_emb_implementation: cann`)**: Requires the optional `cann_ops_transformer` package, which is not covered by default CI. Explicit selection requires Ascend 910C (A3) and fails at resolution on other devices, including 910B and 950PR/DT. Select `eager` on those devices. Inputs and both tables must share a device. On 910C this dispatches to `cann_ops_transformer.ops.inplace_partial_rotary_mul` for non-empty 4-D `bfloat16`/`float16` NPU inputs with 3-D non-trainable `cos`/`sin` (`cos.shape == sin.shape`, batch size `1` or matching `x.shape[0]`, `cos.shape[1] == x.shape[seq_dim]`), `unsqueeze_dim in (-3, -2, 1, 2)`, even `head_dim <= 1024`, and `0 < 2 * cos.shape[-1] <= head_dim`; other inputs fall back to `eager`. For the CANN fast path, fixed tables use FP16, BF16 or FP32. The decoder shares half-width FP32 cosine, sine and negated sine across layers per rotary schedule and forward pass. Only kernel calls expand the coefficients. V4 and V4.1 keep the shared tables in FP32 during training and evaluation across all RoPE backends, including during FSDP2 input casting and checkpoint recomputation. Direct callers must keep table values and dtypes identical across checkpoint passes, including on eager fallback. Only the CANN fast path restores first-pass precision in backward if FSDP2 casts the tables. This cannot correct downstream operations recomputed with different inputs.
 
+## Qwen4-Exp QSA mask on Ascend
+
+To fuse mask index preparation in the `torch_npu` attention backend, replace
+the scalar `qsa_attention_implementation: torch_npu` with the mapping below.
+
+```yaml
+model:
+  ops_implementation:
+    qsa_attention_implementation:
+      name: torch_npu
+      kwargs:
+        use_triton_mask: true
+```
+
+An explicit YAML boolean takes precedence over `VEOMNI_QSA_TRITON_MASK`.
+Set it to `false` to force the native mask. With the scalar form or the
+option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
+The default is off. Enabling it requires Triton-Ascend. Indices with
+noncontiguous rows use the native path. The backward pass reuses the forward
+choice. This setting works independently of `qsa_indexer_implementation`.
+
 ## DeepSeek-V4 Lightning Indexer Training
 
 Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.

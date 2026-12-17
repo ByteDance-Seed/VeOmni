@@ -652,3 +652,60 @@ def test_torch_npu_native_int8_mask_and_fused_gqa_backward():
     assert torch.count_nonzero(actual[:, :, 0]).item() == 0
     assert torch.count_nonzero(actual[:, :, 128:]).item() == 0
     assert torch.count_nonzero(actual_grads[0][:, :, 128:]).item() == 0
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_equal_length_packed_qsa_matches_segmented_gqa(monkeypatch):
+    from veomni.ops.kernels.qsa_attention.standard import torch_npu as backend
+
+    monkeypatch.setattr(backend, "_forward", _npu_reference_forward)
+    monkeypatch.setattr(backend, "_backward", _npu_reference_backward)
+    torch.manual_seed(135)
+    query = torch.randn(1, 4, 12, 8, dtype=torch.double, requires_grad=True)
+    key = torch.randn(1, 2, 12, 8, dtype=torch.double, requires_grad=True)
+    value = torch.randn_like(key, requires_grad=True)
+    indices = torch.tensor([[[0, -1], [1, 1], [0, 2], [-1, -1]]] * 3)
+    offsets = torch.arange(3)[:, None, None] * 4
+    indices = torch.where(indices < 0, -1, indices + offsets).reshape(1, 12, 2)
+    inputs = (query, key, value)
+    grad = torch.randn(1, 12, 4, 8, dtype=torch.double)
+    expected = backend._CompactFusedAttention.apply(*inputs, indices, 0.31, 4).transpose(1, 2)
+    actual = backend._equal_length_attention(*inputs, indices, 4, 0.31, False)
+    torch.testing.assert_close(actual, expected)
+    for a, b in zip(
+        torch.autograd.grad(actual, inputs, grad), torch.autograd.grad(expected, inputs, grad), strict=True
+    ):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+    indices[0, 4, 0] = 3
+    with pytest.raises(ValueError, match="crosses"):
+        backend._equal_length_attention(*inputs, indices, 4, 0.31, False)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_npu_equal_length_packed_qsa_with_triton_mask():
+    """Compare three packed GQA samples against a single FP32 masked reference."""
+    _require_npu()
+    from veomni.ops.kernels.qsa_attention.standard import torch_npu as backend
+
+    torch.manual_seed(713)
+    ids = torch.randint(128, (3, 128, 32)) + torch.arange(3)[:, None, None] * 128
+    ids[:, 0] = -1
+    ids[:, 1, 1:] = -1
+    ids = ids.view(1, 384, 32)
+    blocked = torch.ones((1, 384, 385), dtype=torch.bool)
+    blocked.scatter_(-1, torch.where(ids >= 0, ids, 384), False)
+    shapes = [(1, 4, 384, 64), (1, 2, 384, 64), (1, 2, 384, 64)]
+    batch = [torch.randn(shape, dtype=torch.bfloat16) for shape in shapes]
+    cpu = [x.float().requires_grad_() for x in batch]
+    device = [x.to("npu").requires_grad_() for x in batch]
+    ref, _, _ = _npu_reference_forward(*cpu, blocked[:, None, :, :384], 0.125)
+    ref = ref.transpose(1, 2)
+    actual, _ = backend.wrapper(
+        *device, ids.to("npu"), scaling=0.125, use_triton_mask=True, packed_seq_lens=(128, 128, 128)
+    )
+    grad = torch.randn_like(ref, dtype=torch.bfloat16)
+    torch.testing.assert_close(actual.float().cpu(), ref, rtol=0.03, atol=0.02)
+    actual_grads = torch.autograd.grad(actual, device, grad.to("npu"))
+    expected_grads = torch.autograd.grad(ref, cpu, grad.float())
+    for candidate, expected in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(candidate.float().cpu(), expected, rtol=0.03, atol=0.02)
