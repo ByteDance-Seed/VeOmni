@@ -54,7 +54,7 @@ from ...utils.hf_layout import (
     read_source_weight_files,
     source_tensor_specs,
 )
-from .checkpoint_tensor_converter import QUANT_BLOCK_SIZE, quant_fp4_blockwise, quant_fp8_blockwise
+from .checkpoint_tensor_converter import quant_fp4_blockwise, quant_fp8_blockwise
 from .llm.configuration import RELEASED_NUM_HIDDEN_LAYERS
 
 
@@ -328,16 +328,21 @@ def _local_experts(tensor: torch.Tensor, slab_index: int) -> tuple[torch.Tensor 
     return local, chunk_idx * chunk
 
 
-def _split_experts(prefix: str, fused: str, experts: torch.Tensor, start: int, block: int) -> dict[str, torch.Tensor]:
-    """``[E_local, out, in]`` -> the release's per-expert tensors, requantized to fp4 in ``block`` columns."""
+def _split_experts(
+    prefix: str, fused: str, experts: torch.Tensor, start: int, block: int | None
+) -> dict[str, torch.Tensor]:
+    """``[E_local, out, in]`` -> per-expert release tensors (packed FP4 when ``block`` is set, else BF16)."""
     out: dict[str, torch.Tensor] = {}
     halves = ("w1", "w3") if fused == "gate_up_proj" else ("w2",)
     for local in range(experts.shape[0]):
         parts = experts[local].chunk(len(halves), dim=0)
         for proj, weight in zip(halves, parts, strict=True):
-            packed, scale = quant_fp4_blockwise(weight, block)
-            out[f"{prefix}.{start + local}.{proj}.weight"] = packed.cpu()
-            out[f"{prefix}.{start + local}.{proj}.scale"] = scale.cpu()
+            if block is None:
+                out[f"{prefix}.{start + local}.{proj}.weight"] = weight.contiguous().cpu()
+            else:
+                packed, scale = quant_fp4_blockwise(weight, block)
+                out[f"{prefix}.{start + local}.{proj}.weight"] = packed.cpu()
+                out[f"{prefix}.{start + local}.{proj}.scale"] = scale.cpu()
     return out
 
 
@@ -361,7 +366,7 @@ def export_llm_state(
     state: dict[str, torch.Tensor],
     *,
     fp8_blocks: Mapping[str, tuple[int, int]],
-    fp4_block: int,
+    fp4_block: int | None,
 ) -> dict[str, torch.Tensor]:
     """The release-format tensors of ``state``.
 
@@ -418,6 +423,61 @@ def export_llm_state(
     return out
 
 
+_EXPERT_PROJ_TO_W = {
+    "gate_proj": "w1",
+    "up_proj": "w3",
+    "down_proj": "w2",
+}
+
+
+def export_llm_weights(
+    model: torch.nn.Module,
+    *,
+    fp8_blocks: Mapping[str, tuple[int, int]],
+    fp4_block: int | None,
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Lockstep GPU streaming export of ``deepseek_v41_llm`` in release format.
+
+    Reuses :func:`veomni.models.checkpoint.convert.export_weights` for FSDP2
+    unsharding, EP broadcast, and fused-expert splitting, then renames expert
+    projections to ``w1``/``w2``/``w3`` and applies FP8/FP4 blockwise
+    quantization matching the source release checkpoint.
+    """
+    from ....checkpoint.convert import export_weights as _export_weights
+
+    for key, tensor in _export_weights(model):
+        if ".mlp.experts." in key:
+            parts = key.split(".")
+            if len(parts) >= 2 and parts[-1] == "weight":
+                proj = parts[-2]
+                if proj.endswith("_scale") and proj[:-6] in _EXPERT_PROJ_TO_W:
+                    parts[-2] = _EXPERT_PROJ_TO_W[proj[:-6]]
+                    parts[-1] = "scale"
+                    # Clone out of ``export_weights``'s reused EP broadcast buffer.
+                    yield ".".join(parts), tensor.contiguous().clone()
+                    continue
+                if proj in _EXPERT_PROJ_TO_W:
+                    parts[-2] = _EXPERT_PROJ_TO_W[proj]
+                    out_key = ".".join(parts)
+                    if tensor.dtype == torch.int8 or fp4_block is None:
+                        yield out_key, tensor.contiguous().clone()
+                    else:
+                        packed, w_scale = quant_fp4_blockwise(tensor.contiguous(), fp4_block)
+                        yield out_key, packed
+                        yield released_scale_name(out_key), w_scale
+                    continue
+            yield key, tensor.clone()
+            continue
+
+        if key.endswith("_scale") or key not in fp8_blocks or tensor.dtype == torch.float8_e4m3fn:
+            yield key, tensor
+            continue
+
+        weight, weight_scale = quant_fp8_blockwise(tensor, fp8_blocks[key])
+        yield key, weight
+        yield module_scale_name(key), weight_scale
+
+
 def refuse_ngram_export(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """The n-gram tables are frozen by design; a trained copy has no release-format export yet."""
     raise NotImplementedError(
@@ -470,7 +530,7 @@ def _token_map(source_path: str, config) -> dict[str, Any]:
     return {"token_map": build_ngram_token_map(source_path, config)}
 
 
-def _release_blocks(source_path: str, layout: OmniHFLayout) -> tuple[dict[str, tuple[int, int]], int]:
+def _release_blocks(source_path: str, layout: OmniHFLayout) -> tuple[dict[str, tuple[int, int]], int | None]:
     """The llm's quantization blocks as the release's scales have them, from its headers only.
 
     Returns each fp8 dense weight's ``(rows, cols)`` block under its module key,
@@ -493,7 +553,7 @@ def _release_blocks(source_path: str, layout: OmniHFLayout) -> tuple[dict[str, t
             fp8_blocks[routed[1]] = (shape[0] // scale_shape[0], shape[1] // scale_shape[1])
     if len(fp4_blocks) > 1:
         raise ValueError(f"{source_path}: experts mix fp4 column blocks {sorted(fp4_blocks)}.")
-    return fp8_blocks, fp4_blocks.pop() if fp4_blocks else QUANT_BLOCK_SIZE
+    return fp8_blocks, fp4_blocks.pop() if fp4_blocks else None
 
 
 def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
@@ -504,12 +564,16 @@ def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
     num_stages = text_config.get("num_nextn_predict_layers", 0) or 0
 
     @functools.cache
-    def release_blocks() -> tuple[dict[str, tuple[int, int]], int]:
+    def release_blocks() -> tuple[dict[str, tuple[int, int]], int | None]:
         return _release_blocks(source_path, layout)
 
     def llm_export(model, state):
         fp8_blocks, fp4_block = release_blocks()
         return export_llm_state(model, state, fp8_blocks=fp8_blocks, fp4_block=fp4_block)
+
+    def llm_export_weights(model):
+        fp8_blocks, fp4_block = release_blocks()
+        return export_llm_weights(model, fp8_blocks=fp8_blocks, fp4_block=fp4_block)
 
     layout = OmniHFLayout(
         modules={
@@ -533,11 +597,13 @@ def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
                 key_prefixes=prefixes[LLM],
                 build_config=_module_config(LLM),
                 export_state=llm_export,
+                export_weights=llm_export_weights,
             ),
             MTP: OmniHFModuleLayout(
                 key_prefixes=prefixes[MTP],
                 build_config=_module_config(MTP),
                 export_state=llm_export,
+                export_weights=llm_export_weights,
             ),
         },
         tied_source_keys=tied_mtp_names(num_stages),
@@ -568,6 +634,7 @@ __all__ = [
     "engram_connection_names",
     "expert_prefixes",
     "export_llm_state",
+    "export_llm_weights",
     "llm_attention_names",
     "llm_dense_names",
     "llm_layer_names",

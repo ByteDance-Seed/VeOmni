@@ -49,7 +49,13 @@ from ......utils.device import is_nvidia_cuda_device
 from .....checkpoint.convert import ConvertedCheckpointTensor
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_post_forward,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len
 from ...module_modeling_base import PretrainedOmniModule
@@ -609,6 +615,43 @@ class TrainingMixin(TrainingModuleMixin):
             "conversation_list": conversation,
             "ngram_embeds": outputs["ngram_embeds"],
         }
+
+    @packed_pre_forward("forward")
+    def packed_forward_pre(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
+
+        del kwargs
+        ids = input_ids.to(self.device, non_blocking=True)
+        pos = position_ids.to(self.device, non_blocking=True)
+        if ids.dim() == 1:
+            ids = ids.unsqueeze(0)
+        if pos.dim() == 1:
+            pos = pos.unsqueeze(0)
+        if image_mask is not None:
+            mask = ~image_mask.to(self.device, dtype=torch.bool, non_blocking=True)
+            if mask.dim() == 1:
+                mask = mask.unsqueeze(0)
+        else:
+            mask = torch.ones_like(ids, dtype=torch.bool)
+
+        self.metric_meter_set_seqlens("forward", [int(ids.numel())])
+        out: dict[str, Any] = {"input_ids": ids, "token_mask": mask, "position_ids": pos}
+        if is_parallel_state_initialized():
+            ps = get_parallel_state()
+            if ps.cp_size > 1:
+                out["cp_rank"] = ps.cp_rank
+                out["cp_size"] = ps.cp_size
+        return out
+
+    @packed_post_forward("forward")
+    def packed_forward_post(self, **outputs: Any) -> dict[str, Any]:
+        return {"ngram_embeds": outputs["ngram_embeds"]}
 
 
 class MeterMixin(MetricMeterMixin):

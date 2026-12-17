@@ -380,9 +380,10 @@ class BagelSiglipNavitPreprocessor(ModulePreprocessorBase):
         *,
         inference: bool = False,
         generation_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> None:
         """Patchify SigLIP context images in place and append per-sample dummy anchors in training."""
-        del generation_kwargs
+        del generation_kwargs, kwargs
 
         image_items: list[ConversationItem] = []
         for sample in conversation_list:

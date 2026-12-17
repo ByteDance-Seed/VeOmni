@@ -205,17 +205,20 @@ class OmniTrainer:
         self.args = args
         self.device = self._setup(args)
         self.model = self._build_model_runtime()
-        # The collator and dataset builders read the orchestrator's ParallelState.
-        with use_parallel_state("base"):
-            self._build_data_transform()
-            self._build_dataset()
-            self._build_collate_fn()
-            self._build_dataloader()
+        self._build_data_pipeline()
         # The dataset fixes train_steps, which the schedule needs.
         self._build_lr_scheduler()
         self._build_training_context()
         self._build_offline_cache_writer()
         self._init_callbacks()
+
+    def _build_data_pipeline(self) -> None:
+        """Build transform, dataset, collator, and dataloader under the orchestrator's ParallelState."""
+        with use_parallel_state("base"):
+            self._build_data_transform()
+            self._build_dataset()
+            self._build_collate_fn()
+            self._build_dataloader()
 
     @staticmethod
     def _setup(args: OmniArguments, *, save_launch_args: bool = True) -> torch.device:
@@ -277,6 +280,7 @@ class OmniTrainer:
         only it may build no optimizer.
         """
         model = build_omni_model_runtime(build_omni_model_runtime_args(self.args), train_args=self.args.train)
+        model.validate_hook_prefix(self.args.train.hook_prefix)
         if model.optimizer is None and self.args.train.training_task != "offline_embedding":
             raise ValueError("OmniTrainer has nothing to train: every module is frozen.")
         return model
@@ -291,7 +295,11 @@ class OmniTrainer:
 
     def _build_data_transform(self) -> None:
         args: OmniArguments = self.args
-        processor = OmniProcessor.from_config(self.model.config, checkpoint_root=args.model.resolved_model_path)
+        processor = OmniProcessor.from_config(
+            self.model.config,
+            checkpoint_root=args.model.resolved_model_path,
+            hook_prefix=args.train.hook_prefix,
+        )
         # FSDP-anchor dummy tensors are only exercised by the training (inference=False)
         # branch. The model runtime is already built, so every module's own
         # resolved `OmniModuleRuntime.model_config` is sitting in memory — hand that
@@ -510,7 +518,7 @@ class OmniTrainer:
     ):
         """One gradient-accumulation micro-batch over the training DAG.
 
-        ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "conversation_list"}``.
+        ``OmniModelRuntime.forward`` returns ``{"loss", "losses", "loss_tokens", "hidden_states", "conversation_list"}``.
         Backward scaling under ``sample_mean`` / ``token_mean`` is delegated to
         :func:`~veomni.utils.loss_utils.scale_omni_micro_batch_loss`.
         """
@@ -518,7 +526,7 @@ class OmniTrainer:
 
         # Forward: spill activations to CPU (if enabled) + batch-invariant ops.
         with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-            result: Dict[str, Any] = self.model.forward(micro_batch)
+            result: Dict[str, Any] = self.model.forward(micro_batch, hook_prefix=self.args.train.hook_prefix)
 
         total_loss: torch.Tensor = result["loss"]
         loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
