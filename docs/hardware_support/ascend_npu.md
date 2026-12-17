@@ -140,12 +140,12 @@ Provide one conversation per JSONL record. Place images and videos in their resp
 arrays in placeholder order. For example, a record with one image and one video looks like this:
 
 ```json
-{"messages":[{"role":"user","content":[{"type":"image"},{"type":"video"},{"type":"text","text":"What changed?"}]},{"role":"assistant","content":"The light turned green."}],"images":["frame.jpg"],"videos":["clip.mp4"]}
+{"messages":[{"role":"user","content":[{"type":"image"},{"type":"video"},{"type":"text","text":"What changed?"}]},{"role":"assistant","content":[{"type":"text","text":"The light turned green."}]}],"images":["frame.jpg"],"videos":["clip.mp4"]}
 ```
 
 The Gemma 4 transform expands visual placeholders through the processor. Only assistant
 turns contribute to loss. Set `loss_mask` to 0 to exclude an assistant turn. A sample
-exceeding `max_seq_len` is rejected to avoid splitting a visual block. Set
+exceeding `max_seq_len` is skipped to avoid splitting a visual block. Set
 `train.freeze_vit` to freeze the vision encoder while training the projection.
 
 The image and video paths have been checked against HF using a tiny model. The

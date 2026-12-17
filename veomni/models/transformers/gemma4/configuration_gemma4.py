@@ -76,6 +76,10 @@ class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any):
+        text = config_dict.get("text_config")
+        if isinstance(text, dict) and "is_causal" in text:
+            # is_causal is derived from use_bidirectional_attention in __post_init__; drop the stale value.
+            config_dict = {**config_dict, "text_config": {k: v for k, v in text.items() if k != "is_causal"}}
         if kwargs.pop("text_only", False) is not True:
             return super().from_dict(config_dict, **kwargs)
 

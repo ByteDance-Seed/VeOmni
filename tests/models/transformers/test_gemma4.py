@@ -53,6 +53,7 @@ from veomni.models.checkpoint.convert import (
     resolve_fqn_to_index_mapping_for_save,
 )
 from veomni.models.checkpoint.weights import load_model_weights
+from veomni.utils.device import get_device_type
 
 
 def _build_ours(config: Gemma4TextConfig, ops: SimpleNamespace | None = None):
@@ -79,12 +80,13 @@ def _shared_kv_config() -> Gemma4TextConfig:
 def test_gemma4_eager_matches_hf():
     torch.manual_seed(0)
     config = _tiny_config(final_logit_softcapping=None)
-    hf = HFGemma4ForCausalLM(config)
-    ours = _build_ours(config)
+    device = get_device_type()
+    hf = HFGemma4ForCausalLM(config).to(device)
+    ours = _build_ours(config).to(device)
     assert ours.model.layers[0].input_layernorm.veomni_rms_norm.variant == "deepseek_v4"
     ours.load_state_dict(hf.state_dict())
 
-    input_ids = torch.randint(3, config.vocab_size, (2, 8))
+    input_ids = torch.randint(3, config.vocab_size, (2, 8), device=device)
     assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
 
 
@@ -92,15 +94,17 @@ def test_gemma4_eager_matches_hf_softcap():
     """Softcap-on labeled path keeps logits. The helper sees `logits=`, not fused hidden+weight."""
     torch.manual_seed(1)
     config = _tiny_config(final_logit_softcapping=30.0)
-    hf = HFGemma4ForCausalLM(config)
-    ours = _build_ours(config)
+    device = get_device_type()
+    hf = HFGemma4ForCausalLM(config).to(device)
+    ours = _build_ours(config).to(device)
     ours.load_state_dict(hf.state_dict())
 
     _assert_softcap_parity(hf, ours)
 
 
 def _assert_softcap_parity(hf, ours):
-    input_ids = torch.randint(3, hf.config.vocab_size, (2, 8))
+    device = next(hf.parameters()).device
+    input_ids = torch.randint(3, hf.config.vocab_size, (2, 8), device=device)
     hf_logits = hf(input_ids=input_ids, use_cache=False).logits
     ours_logits = ours(input_ids=input_ids, use_cache=False).logits
     torch.testing.assert_close(ours_logits, hf_logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
@@ -167,8 +171,9 @@ def test_gemma4_proportional_rope_matches_hf():
     )
     from veomni.ops import VeomniOp
 
-    hf_rope = HFGemma4TextRotaryEmbedding(config)
-    ours_rope = Gemma4TextRotaryEmbedding(config)
+    device = get_device_type()
+    hf_rope = HFGemma4TextRotaryEmbedding(config).to(device)
+    ours_rope = Gemma4TextRotaryEmbedding(config).to(device)
     for layer_type in sorted(set(config.layer_types)):
         hf_inv = getattr(hf_rope, f"{layer_type}_inv_freq")
         our_inv = getattr(ours_rope, f"{layer_type}_inv_freq")
@@ -176,13 +181,13 @@ def test_gemma4_proportional_rope_matches_hf():
         assert our_inv.numel() == config.per_layer_config[layer_type].head_dim // 2
 
     rope_full = VeomniOp("rope", "full", "eager")
-    position_ids = torch.arange(0, 7).unsqueeze(0)
+    position_ids = torch.arange(0, 7, device=device).unsqueeze(0)
     for layer_type in sorted(set(config.layer_types)):
         head_dim = config.per_layer_config[layer_type].head_dim
         # HF rotates `[batch, seq, heads, head]`, the rope rows `[batch, heads, seq, head]`
-        q = torch.randn(2, 7, 3, head_dim)
-        k = torch.randn(2, 7, 3, head_dim)
-        cos, sin = ours_rope(torch.zeros(2, 7, 1), position_ids, layer_type)
+        q = torch.randn(2, 7, 3, head_dim, device=device)
+        k = torch.randn(2, 7, 3, head_dim, device=device)
+        cos, sin = ours_rope(torch.zeros(2, 7, 1, device=device), position_ids, layer_type)
 
         q_hf = hf_apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2).transpose(1, 2)
         k_hf = hf_apply_rotary_pos_emb(k, cos, sin, unsqueeze_dim=2).transpose(1, 2)
@@ -210,11 +215,12 @@ def test_gemma4_sliding_window_cached_decode_matches_hf():
     assert config.sliding_window == 8
     assert config.layer_types == ["sliding_attention"] * 5 + ["full_attention"]
 
-    hf = HFGemma4ForCausalLM(config).eval()
-    ours = _build_ours(config).eval()
+    device = get_device_type()
+    hf = HFGemma4ForCausalLM(config).eval().to(device)
+    ours = _build_ours(config).eval().to(device)
     ours.load_state_dict(hf.state_dict())
 
-    input_ids = torch.randint(3, config.vocab_size, (2, 10))
+    input_ids = torch.randint(3, config.vocab_size, (2, 10), device=device)
     prefill_ids = input_ids[:, :9]
     decode_ids = input_ids[:, 9:]
 
@@ -245,8 +251,9 @@ def test_gemma4_shared_kv_store_and_reuse_matches_hf():
         "reuse",
     ]
 
-    hf = HFGemma4ForCausalLM(config)
-    ours = _build_ours(config)
+    device = get_device_type()
+    hf = HFGemma4ForCausalLM(config).to(device)
+    ours = _build_ours(config).to(device)
     ours.load_state_dict(hf.state_dict())
 
     reuse_layer = ours.model.layers[-1]
@@ -255,7 +262,7 @@ def test_gemma4_shared_kv_store_and_reuse_matches_hf():
     assert not hasattr(reuse_layer.self_attn, "v_proj")
     assert ours.model.layers[5].self_attn.store_full_length_kv
 
-    input_ids = torch.randint(3, config.vocab_size, (2, 12))
+    input_ids = torch.randint(3, config.vocab_size, (2, 12), device=device)
     labels = input_ids.clone()
     # HF upstream bug: with shared KV and no PLE, `_maybe_slice_kv_shared_inputs` still slices
     # `per_layer_inputs` (None) because `logits_to_keep=0` counts as optimizable. Asking for
@@ -415,9 +422,10 @@ def test_gemma4_generation_and_optional_outputs():
     torch.manual_seed(3)
     cfg = _tiny_config()
     cfg.use_cache = True
-    model = _build_ours(cfg).eval()
+    device = get_device_type()
+    model = _build_ours(cfg).eval().to(device)
     assert get_model_class(cfg) is type(model)
-    ids = torch.tensor([[3, 4, 5, 6]])
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
     with torch.no_grad():
         out = model(ids, output_attentions=True, output_hidden_states=True)
         assert out.past_key_values.get_seq_length() == ids.shape[1]
@@ -436,11 +444,12 @@ def test_gemma4_generation_and_optional_outputs():
 
 def test_gemma4_packed_samples_are_isolated():
     torch.manual_seed(3)
-    model = _build_ours(_tiny_config()).eval()
-    ids = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]])
+    device = get_device_type()
+    model = _build_ours(_tiny_config()).eval().to(device)
+    ids = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]], device=device)
     embeds = model.get_input_embeddings()(ids).detach().requires_grad_()
-    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
-    result = model(inputs_embeds=embeds, cu_seq_lens_q=cu, position_ids=torch.arange(4).repeat(1, 2))
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    result = model(inputs_embeds=embeds, cu_seq_lens_q=cu, position_ids=torch.arange(4, device=device).repeat(1, 2))
     assert result.past_key_values is None
     with torch.no_grad():
         standalone = model(ids[:, 4:], use_cache=False).logits
@@ -487,8 +496,9 @@ def test_gemma4_config_reload_recomputes_derived_fields():
 
 def test_gemma4_shared_kv_checkpointing():
     torch.manual_seed(2)
-    model = _build_ours(_shared_kv_config()).train()
-    ids = torch.tensor([[3, 4, 5, 6]])
+    device = get_device_type()
+    model = _build_ours(_shared_kv_config()).train().to(device)
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
     producers = [layer.self_attn.k_proj.weight for layer in model.model.layers if layer.self_attn.store_full_length_kv]
     assert len(producers) == 2
     model(ids, labels=ids, use_cache=False).loss.backward()
@@ -522,10 +532,11 @@ def test_gemma4_text_model_parallel_plan():
 @pytest.mark.parametrize("pre_shifted", [False, True])
 def test_gemma4_softcap_token_log_probs(pre_shifted):
     torch.manual_seed(5)
-    model = _build_ours(_tiny_config(final_logit_softcapping=0.1))
-    ids = torch.tensor([[3, 4, 5, 6]])
-    labels = torch.tensor([[3, -100, 5, 6]])
-    targets = labels if pre_shifted else torch.tensor([[-100, 5, 6, -100]])
+    device = get_device_type()
+    model = _build_ours(_tiny_config(final_logit_softcapping=0.1)).to(device)
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
+    labels = torch.tensor([[3, -100, 5, 6]], device=device)
+    targets = labels if pre_shifted else torch.tensor([[-100, 5, 6, -100]], device=device)
     kwargs = {"shift_labels": labels} if pre_shifted else {}
     output = model(ids, labels=labels, use_cache=False, return_log_probs=True, temperature=0.7, **kwargs)
     logits = model(ids, use_cache=False).logits.float() / 0.7
@@ -543,12 +554,13 @@ def test_gemma4_softcap_token_log_probs(pre_shifted):
 def test_gemma4_dynamic_rope_updates_and_resets():
     config = _tiny_config()
     config.rope_parameters["sliding_attention"] = {"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 2.0}
-    rope = _build_ours(config).model.rotary_emb
+    device = get_device_type()
+    rope = _build_ours(config).model.rotary_emb.to(device)
     original = rope.sliding_attention_inv_freq.clone()
-    x = torch.zeros(1, 1, config.hidden_size)
-    rope(x, torch.tensor([[128]]), layer_type="sliding_attention")
+    x = torch.zeros(1, 1, config.hidden_size, device=device)
+    rope(x, torch.tensor([[128]], device=device), layer_type="sliding_attention")
     assert not torch.equal(rope.sliding_attention_inv_freq, original)
-    rope(x, torch.tensor([[0]]), layer_type="sliding_attention")
+    rope(x, torch.tensor([[0]], device=device), layer_type="sliding_attention")
     torch.testing.assert_close(rope.sliding_attention_inv_freq, original)
 
 
@@ -651,6 +663,18 @@ def test_gemma4_invalid_text_tensor(tmp_path, key, error):
     _write_gemma4_input(tmp_path, hf, overrides={key: tensor})
     with pytest.raises(ValueError, match=error):
         _load_text_model(tmp_path, None)
+
+
+def test_gemma4_invalid_sharded_expert_tensor(tmp_path):
+    hf = HFGemma4ForCausalLM(_tiny_config())
+    key = "model.layers.0.experts.down_proj"
+    full = hf.state_dict()[key]
+    bad = torch.ones(full.shape[0], full.shape[1], 1)
+    _write_gemma4_input(tmp_path, hf, composite=False, overrides={key: bad})
+    model = _build_ours(_tiny_config())
+    model._fqn2spec_info = {key: SimpleNamespace(placement=SimpleNamespace(is_shard=lambda: True))}
+    with pytest.raises(ValueError, match="shape mismatch"):
+        load_model_weights(model, str(tmp_path), init_device="cpu")
 
 
 def test_gemma4_composite_without_vision_still_requires_text_weights():

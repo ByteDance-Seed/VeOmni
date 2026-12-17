@@ -875,6 +875,15 @@ class _Gemma4TextCheckpoint:
         spec = getattr(self.model, "_fqn2spec_info", {}).get(name)
         return name in self.model._text_shapes and (spec is None or not spec.placement.is_shard())
 
+    def validate_full_tensor(self, name: str, tensor: torch.Tensor) -> None:
+        # Whole-tensor loaders validate before ExtraParallel slicing can broadcast
+        # a mismatched trailing dimension into the local parameter.
+        if name.startswith(_VISION_PREFIXES) or name not in self.model._text_shapes:
+            return
+        expected = self.model._text_shapes[name]
+        if tensor.shape != expected:
+            raise ValueError(f"Gemma4 shape mismatch for {name}: expected {expected}, got {tensor.shape}")
+
     def convert(self, name: str, tensor: torch.Tensor) -> ConvertedCheckpointTensor | None:
         if name.startswith(_VISION_PREFIXES):
             return None
@@ -1690,8 +1699,10 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     # The causal sliding mask already contains all eligible backward edges.
     extra = same.triu(1)[:, None]
     local = masks["sliding_attention"]
-    # Cached prefixes shift current keys right; static caches can have unused columns beyond the prompt.
-    left = past
+    # Cached prefixes shift current keys right; local layers only keep the sliding window origin.
+    sliding_window = getattr(config, "sliding_window", None)
+    origin = max(past - sliding_window + 1, 0) if sliding_window is not None else 0
+    left = past - origin
     right = local.shape[-1] - left - extra.shape[-1]
     if left < 0 or right < 0:
         raise ValueError("Gemma 4 visual mask does not fit the attention key length.")
@@ -1898,6 +1909,8 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
         video_position_ids=None,
         num_frames_per_video=None,
         mm_token_type_ids=None,
+        image_mask=None,
+        video_mask=None,
         labels=None,
         use_cache=None,
         logits_to_keep=0,
@@ -1916,6 +1929,8 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             video_position_ids=video_position_ids,
             num_frames_per_video=num_frames_per_video,
             mm_token_type_ids=mm_token_type_ids,
+            image_mask=image_mask,
+            video_mask=video_mask,
             **kwargs,
         )
         hidden = outputs.last_hidden_state

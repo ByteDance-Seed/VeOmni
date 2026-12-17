@@ -521,7 +521,17 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
         turns = converted
     elif isinstance(turns[0], dict):
         source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
+        raw_turns = list(turns)
         turns = conv_preprocess(source, turns, **kwargs)
+        if source in ("sharegpt4v_sft", "sharegpt4v_captioner_sft") and any(
+            turn.get("loss_mask") is not None for turn in raw_turns
+        ):
+            # sharegpt4v_sft_preprocess drops a leading non-human turn; keep masks aligned.
+            if raw_turns and raw_turns[0].get("from") != "human":
+                raw_turns = raw_turns[1:]
+            if len(raw_turns) != len(turns):
+                raise ValueError("Gemma 4 loss_mask alignment requires one output turn per source turn.")
+            loss_masks = [turn.get("loss_mask") for turn in raw_turns]
 
     images, videos, metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
     if metadata is not None:

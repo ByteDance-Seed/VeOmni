@@ -263,7 +263,7 @@ def test_gemma4_visual_prefill_after_cached_prefix():
     split = 2
     prefix, rest = ids[:, :split], ids[:, split:]
     for attention_mask in (None, torch.ones_like(ids)):
-        cache = DynamicCache()
+        cache = DynamicCache(config=model.config)
         model(input_ids=prefix, cache=cache, use_cache=True)
         kwargs = dict(
             input_ids=rest,
@@ -277,6 +277,58 @@ def test_gemma4_visual_prefill_after_cached_prefix():
             kwargs["attention_mask"] = attention_mask
         cached = model(**kwargs)
         torch.testing.assert_close(cached.logits, full.logits[:, split:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+@torch.no_grad()
+def test_gemma4_visual_prefill_after_sliding_window_cache():
+    torch.manual_seed(82)
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
+    prefix = torch.tensor([[2, 5, 6, 7, 8, 9, 10, 11, 12, 13]], device=get_device_type())
+    ids = torch.cat([prefix, data["input_ids"]], dim=1)
+    types = torch.cat([torch.zeros_like(prefix), data["mm_token_type_ids"]], dim=1)
+    mask = torch.ones_like(ids)
+    full = model(
+        input_ids=ids,
+        attention_mask=mask,
+        mm_token_type_ids=types,
+        pixel_values=data["pixel_values"],
+        image_position_ids=data["image_position_ids"],
+        use_cache=False,
+    )
+    cache = DynamicCache(config=model.config)
+    model(input_ids=prefix, cache=cache, use_cache=True)
+    current = {key: value for key, value in data.items() if key != "attention_mask"}
+    cached = model(**current, attention_mask=mask, cache=cache, use_cache=True)
+    torch.testing.assert_close(cached.logits, full.logits[:, prefix.shape[1] :], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+@torch.no_grad()
+def test_gemma4_generate_accepts_explicit_masks():
+    torch.manual_seed(82)
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
+    explicit = dict(data)
+    explicit["image_mask"] = data["input_ids"] == model.config.image_token_id
+    explicit["video_mask"] = data["input_ids"] == model.config.video_token_id
+    args = dict(max_new_tokens=2, do_sample=False, eos_token_id=None)
+    expected = model.generate(**data, **args)
+    actual = model.generate(**explicit, **args)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_gemma4_composite_config_drops_stale_is_causal():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {
+        **payload["text_config"],
+        "use_bidirectional_attention": None,
+        "is_causal": False,
+    }
+    config = VGemma4Config.from_dict(payload)
+    assert config.text_config.use_bidirectional_attention is None
+    assert getattr(config.text_config, "is_causal", True) is True
 
 
 def test_gemma4_media_beam_order():
@@ -334,6 +386,17 @@ def test_gemma4_transform(monkeypatch):
     assert fn(sample, max_seq_len=3) == []
     with pytest.raises(ValueError, match="Missing"):
         fn(dict(messages=messages, images=[]))
+
+    indexed = [
+        {"from": "system", "value": "instruction"},
+        {"from": "human", "value": "<image> color?"},
+        {"from": "gpt", "value": "skip", "loss_mask": 0},
+        {"from": "human", "value": "again"},
+        {"from": "gpt", "value": "red"},
+    ]
+    indexed_feature = fn({"conversations": indexed, "images": ["one"]}, source_name="sharegpt4v_sft")[0]
+    indexed_labels = indexed_feature["labels"]
+    assert indexed_labels[indexed_labels != -100].tolist() == [ord(c) for c in "red!"]
 
 
 def test_gemma4_vlm_composite_checkpoint_load(tmp_path):

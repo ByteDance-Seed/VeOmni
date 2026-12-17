@@ -512,6 +512,7 @@ def load_model_weights(
     ):
         for name, tensor in state_dict_iterator:
             name = _convert_weight_key(name, model)
+            _validate_full_tensor_shape(converter, name, tensor)
             converted = maybe_convert_checkpoint_tensor(name, tensor, converter)
             if converted is None:
                 continue
@@ -604,6 +605,15 @@ def _companion_row_transform(
         return converter.convert_rows(name, rows, companion_rows)
 
     return row_transform
+
+
+def _validate_full_tensor_shape(
+    converter: Optional["CheckpointTensorConverter"], name: str, tensor: "torch.Tensor"
+) -> None:
+    """Run a converter's optional whole-tensor validation before dispatch."""
+    validate = getattr(converter, "validate_full_tensor", None)
+    if callable(validate):
+        validate(name, tensor)
 
 
 def _refuse_unconverted_tensor(converter: Optional["CheckpointTensorConverter"], name: str, tensor: "torch.Tensor"):
@@ -1712,6 +1722,7 @@ def rank0_load_and_broadcast_weights(
                     try:
                         key, tensor = next(iterator)  # type: ignore[arg-type]
                         key = _convert_weight_key(key, model)
+                        _validate_full_tensor_shape(converter, key, tensor)
                         converted = maybe_convert_checkpoint_tensor(key, tensor, converter)
                         if converted is None:
                             continue
