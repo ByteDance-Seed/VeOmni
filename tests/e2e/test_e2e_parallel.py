@@ -238,6 +238,16 @@ text_test_cases = [
         None,  # max_ep_size
     ),
     pytest.param(
+        "glm5_next",
+        "./tests/toy_config/glm5_next_toy",
+        True,  # is_moe
+        _DEFAULT_RTOL,
+        _DEFAULT_ATOL,
+        2,  # max_sp_size: eager KDA head-shard + DSA hybrid Ulysses path
+        None,  # max_ep_size
+        # dyn_bsz=False is forced in prepare_exec_cmd for glm5_next
+    ),
+    pytest.param(
         "gpt_oss",
         "./tests/toy_config/gpt_oss_toy",
         True,  # is_moe

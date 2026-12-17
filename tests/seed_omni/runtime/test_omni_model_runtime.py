@@ -455,7 +455,7 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
                 offload=False,
                 offload_pin_memory=False,
                 max_load_broadcast_size=20.0,
-                expert_weight_fp8_all_gather=True,
+                low_precision_all_gather=["fp8", "mxfp8"],
                 expert_fsdp_shard_dim=0,
             ),
             torch_compile=SimpleNamespace(
@@ -477,7 +477,7 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     captured = {}
 
     def fake_parallelize(model, **kwargs):
-        captured["expert_weight_fp8_all_gather"] = kwargs["expert_weight_fp8_all_gather"]
+        captured["low_precision_all_gather"] = kwargs["low_precision_all_gather"]
         captured["expert_fsdp_shard_dim"] = kwargs["expert_fsdp_shard_dim"]
         captured["weights_path"] = kwargs["weights_path"]
         captured["children"] = list(dict(model.named_children()))
@@ -503,7 +503,7 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
 
     runtime._parallelize_composed_model()
 
-    assert captured["expert_weight_fp8_all_gather"] is True
+    assert captured["low_precision_all_gather"] == ["fp8", "mxfp8"]
     assert captured["expert_fsdp_shard_dim"] == 0
     assert list(captured["weights_path"]) == ["module_b"]
     assert "module_a" not in captured["children"]
@@ -519,6 +519,14 @@ def test_composed_wrap_leaves_cache_reader_modules_on_meta(monkeypatch):
     # being reintroduced in this caller — the per-module helper test cannot.
     assert captured["compile_config"] is not None
     assert captured["compile_config"].enable is False
+
+    # Composed inference must disable low_precision_all_gather without mutating the config.
+    captured.clear()
+    llm.build_after_omni_model_wrap.reset_mock()
+    runtime._parallelize_composed_model(for_inference=True)
+    assert captured["low_precision_all_gather"] == []
+    assert runtime.omni_model_runtime_args.accelerator.fsdp_config.low_precision_all_gather == ["fp8", "mxfp8"]
+    llm.build_after_omni_model_wrap.assert_not_called()
 
 
 def _exporting_runtime(checkpoint):
@@ -595,7 +603,7 @@ def test_composed_wrap_for_inference_disables_mixed_precision(monkeypatch):
                     offload=False,
                     offload_pin_memory=False,
                     max_load_broadcast_size=20.0,
-                    expert_weight_fp8_all_gather=False,
+                    low_precision_all_gather=["mxfp8"],
                     expert_fsdp_shard_dim=None,
                 ),
                 gradient_checkpointing=SimpleNamespace(enable_reentrant=False, early_stop=False),

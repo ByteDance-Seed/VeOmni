@@ -34,7 +34,7 @@ from .gpt_oss import eager as gpt_oss_eager
 from .gpt_oss import quack as gpt_oss_quack
 from .kimi_k3 import eager as kimi_k3_eager
 from .kimi_k3 import fused_npu as kimi_k3_fused_npu
-from .shared import unpermute
+from .shared import token_permute, unpermute
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import mlu as standard_mlu
@@ -82,6 +82,37 @@ register_op(
     description="Deterministic fused weighted token combine with FP32 accumulation",
     requirement=GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS,)),
     requires=("triton",),
+)
+
+register_op(
+    "moe_token_permute",
+    "standard",
+    "eager",
+    wrapper=token_permute.permute_eager,
+    description="PyTorch MoE token permutation grouped by selected expert indices",
+)
+register_op(
+    "moe_token_permute",
+    "standard",
+    "torch_npu",
+    wrapper=token_permute.permute_torch_npu,
+    description="torch_npu fused MoE token permutation grouped by selected expert indices",
+    requirement=NpuKernelRequirement(),
+)
+register_op(
+    "moe_token_unpermute",
+    "standard",
+    "eager",
+    wrapper=token_permute.unpermute_eager,
+    description="PyTorch weighted MoE token unpermutation with FP32 accumulation from row_ids_map",
+)
+register_op(
+    "moe_token_unpermute",
+    "standard",
+    "torch_npu",
+    wrapper=token_permute.unpermute_torch_npu,
+    description="torch_npu fused weighted MoE token unpermutation from row_ids_map",
+    requirement=NpuKernelRequirement(),
 )
 
 
@@ -156,6 +187,7 @@ register_op(
         platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=90), NvidiaGpuPlatform(min_cc=100, max_cc=100)),
     ),
     requires=("deep_gemm", "triton"),
+    all_gather=standard_deepgemm.all_gather_spec,
 )
 
 register_op(

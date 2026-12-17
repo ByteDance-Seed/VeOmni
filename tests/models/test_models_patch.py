@@ -502,6 +502,7 @@ TEST_CASES = [
     pytest.param("seed_oss_toy", False, _DEFAULT_RTOL, _DEFAULT_ATOL, id="seed_oss"),
     pytest.param("deepseek_v3_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="deepseek_v3"),
     pytest.param("glm_moe_dsa_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="glm_moe_dsa"),
+    pytest.param("glm5_next_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="glm5_next"),
     pytest.param("deepseek_v4_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="deepseek_v4"),
     pytest.param("minimax_m3_vl_toy", True, _DEFAULT_RTOL, _DEFAULT_ATOL, id="minimax_m3_vl"),
 ]
@@ -539,6 +540,16 @@ def _case_modes(case_id: str, is_moe: bool) -> tuple[list[ModelMode], list[Model
         # ``sdpa`` support; flash attention would discard it and raises. Compare HF
         # eager against VeOmni's eager expert loop and its fused MoE path, the one
         # expert parallelism runs on.
+        hf_modes = [ModelMode("hf", "eager")]
+        veomni_modes = [
+            ModelMode("veomni", "eager"),
+            ModelMode("veomni", "eager", moe_implementation=_FUSED_MOE_IMPL),
+        ]
+
+    if case_id == "glm5_next":
+        # Hybrid KDA/DSA keeps HF attention interfaces with a dense top-k mask;
+        # only eager/sdpa honor that path. Compare HF eager against VeOmni eager
+        # and the fused MoE row used under EP.
         hf_modes = [ModelMode("hf", "eager")]
         veomni_modes = [
             ModelMode("veomni", "eager"),
@@ -593,13 +604,16 @@ def test_models_patch_fwd_bwd(
             fsdp_config=FSDPConfig(fsdp_mode="ddp", mixed_precision=MixedPrecisionConfig(enable=False)),
         ),
     )
+    train_kwargs: dict[str, Any] = {
+        "checkpoint": CheckpointConfig(output_dir=str(tmp_path / "test_models_patch")),
+        "enable_full_determinism": True,
+    }
+    if case_id == "glm5_next":
+        train_kwargs["dyn_bsz"] = False
     trainer_config = VeOmniArguments(
         model=model_config,
         data=DataArguments(train_path=""),
-        train=TrainingArguments(
-            checkpoint=CheckpointConfig(output_dir=str(tmp_path / "test_models_patch")),
-            enable_full_determinism=True,
-        ),
+        train=TrainingArguments(**train_kwargs),
     )
     trainer = TrainerTest(hf_modes[0], trainer_config)
 
@@ -612,7 +626,8 @@ def test_models_patch_fwd_bwd(
     # so two packed samples would compare different attention semantics; keep them to
     # one sequence. MiniMax per-sample isolation is covered by
     # ``test_minimax_m3_vl_packed_attention_matches_separate_samples``.
-    num_samples = 1 if case_id in ("deepseek_v4", "minimax_m3_vl") else 2
+    # glm5_next rejects packed multi-sample rows at runtime (KDA/DSA).
+    num_samples = 1 if case_id in ("deepseek_v4", "minimax_m3_vl", "glm5_next") else 2
     features = prepare_data(case_id, max_seq_len=1024, model_config=built_config, num_samples=num_samples)
 
     results: dict[ModelMode, dict[str, Any]] = {}

@@ -142,6 +142,8 @@ def test_add_flash_attention_kwargs_coalesces_fa_and_linear_cu_seqlens():
     assert torch.equal(batch["cu_seq_lens_q"], expected)
     assert torch.equal(batch["cu_seq_lens_k"], expected)
     assert torch.equal(batch["linear_attn_cu_seq_lens_q"], expected)
+    assert batch["packed_sequence_slices"] == ((0, 4), (4, 7), (7, 10))
+    assert batch["packed_sequence_slices_k"] == batch["packed_sequence_slices"]
     assert int(batch["tail_padding_length"]) == tail_padding_length
     assert max_q == 4 and max_k == 4
     assert torch.equal(

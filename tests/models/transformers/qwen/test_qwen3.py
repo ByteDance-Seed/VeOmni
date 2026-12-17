@@ -250,7 +250,12 @@ def test_qwen3_packed_dense_matches_independent_samples(impl):
         if p_sep.grad is None:
             assert p_packed.grad is None, name
             continue
-        torch.testing.assert_close(p_packed.grad, p_sep.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL, msg=name)
+        # The SDPA split and dense kernels accumulate gradients in a different
+        # order; 1e-4 stays far below any cross-sample leakage while keeping
+        # this an end-to-end check of the default packed path.
+        grad_atol = EAGER_GRAD_ATOL if impl == "eager" else 1e-4
+        grad_rtol = EAGER_GRAD_RTOL if impl == "eager" else 1e-4
+        torch.testing.assert_close(p_packed.grad, p_sep.grad, atol=grad_atol, rtol=grad_rtol, msg=name)
 
 
 def test_qwen3_packed_veomni_sdpa_with_ulysses_matches_non_sp(monkeypatch):

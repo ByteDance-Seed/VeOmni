@@ -122,9 +122,9 @@ long-video production training recipe.
 Activate the chosen VeOmni accelerator environment and its device runtime first.
 Set `MODEL_ROOT`, `PREPARED_DATA`, `RUN_DIR`, and `NPROC_PER_NODE` for that
 environment. Start with a topology that has enough memory for the full 8.33B model,
-its optimizer, frozen encoders and video activations; the default one-process
-command is not a promise that it fits one card. Dense attention is expensive at
-this resolution. Device availability and memory must be checked before launch.
+its optimizer, frozen encoders and video activations; a one-rank run is not a
+promise that it fits one card. Dense attention is expensive at this resolution.
+Device availability and memory must be checked before launch.
 
 ```bash
 torchrun --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
@@ -134,6 +134,17 @@ torchrun --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
   --data.train_path "$PREPARED_DATA" \
   --train.global_batch_size "${NPROC_PER_NODE:-1}" \
   --train.checkpoint.output_dir "$RUN_DIR"
+```
+
+> **Note.** `configs/dit/hunyuanvideo15_t2v.yaml` sets `fsdp_mode: fsdp2` with `init_device: meta`,
+> which need more than one rank. With the default `NPROC_PER_NODE` of 1 the job has one rank and
+> stops before training starts. A one-rank run repeats the same command, adding the settings from
+> [Single-rank runs](../usage/arguments.md#single-rank-runs):
+
+```bash
+  --model.accelerator.init_device cuda \
+  --model.accelerator.fsdp_config.fsdp_mode ddp \
+  --model.accelerator.fsdp_config.mixed_precision.enable false
 ```
 
 The example keeps sample order with `data.dataloader.shuffle: false`, runs four

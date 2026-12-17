@@ -706,6 +706,56 @@ def validate_low_precision_reduce_scatter_comm(
     return True
 
 
+SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES = ("auto", "fp8", "mxfp8")
+
+
+def normalize_low_precision_all_gather(value) -> tuple[str, ...]:
+    """Validate and normalize ``low_precision_all_gather`` into canonical mode names.
+
+    Returns ``()`` when disabled (standard ``mixed_precision.param_dtype`` all-gather).
+    Accepts ``None``, ``"none"``/``["none"]``, a single mode string (e.g. ``"mxfp8"``), or
+    a sequence of mode strings (e.g. ``["fp8", "mxfp8"]``). Rejects booleans and unknown modes.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, bool):
+        raise ValueError(
+            "low_precision_all_gather must be a mode name or list of mode names "
+            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), not a boolean."
+        )
+    if isinstance(value, str):
+        raw_items = [value]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        raise ValueError(
+            "low_precision_all_gather must be a mode name or list of mode names "
+            f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty), got {type(value).__name__}."
+        )
+    if not raw_items:
+        return ()
+    modes: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise ValueError(f"low_precision_all_gather entries must be strings, got {type(item).__name__}.")
+        mode = item.strip().lower()
+        if mode == "none":
+            if len(raw_items) > 1:
+                raise ValueError("low_precision_all_gather cannot combine 'none' with other modes.")
+            return ()
+        if mode not in SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES:
+            raise ValueError(
+                f"Unsupported low_precision_all_gather mode {item!r}; expected one of "
+                f"{SUPPORTED_LOW_PRECISION_ALL_GATHER_MODES} (or 'none'/empty to use "
+                "mixed_precision.param_dtype such as bfloat16)."
+            )
+        if mode not in modes:
+            modes.append(mode)
+    if "auto" in modes:
+        return ("auto",)
+    return tuple(sorted(modes))
+
+
 def validate_expert_fsdp_shard_dim(dim, *, fsdp_mode="fsdp2"):
     """Validate an explicit expert FSDP placement independently of its optimizer."""
     if dim is not None and (type(dim) is not int or dim not in (0, 1) or fsdp_mode not in ("fsdp2", "hyper_fsdp2")):
@@ -795,10 +845,17 @@ class FSDPConfig:
             "help": "Override EP expert FSDP sharding: 0 keeps whole experts, 1 splits hidden dimensions. Null preserves existing placement/Muon policy. Dim 0 requires evenly divisible local expert stacks."
         },
     )
-    expert_weight_fp8_all_gather: bool = field(
-        default=False,
+    low_precision_all_gather: List[str] = field(
+        default_factory=list,
         metadata={
-            "help": "Use FP8 payloads plus block scales for FSDP2 all-gather of DeepGEMM routed expert weights. Does not change EP token communication, gradient reduction or other parameters. Ignored without matching experts; requires BF16 mixed precision, block-aligned shards and no parameter CPU offload."
+            "help": (
+                "Opt-in quantized FSDP2 parameter all-gather transports applied on top of "
+                "mixed_precision.param_dtype (empty uses native mixed precision such as BF16). "
+                "Accepts one or more of 'fp8' (DeepGEMM experts or tensorwise torchao), 'mxfp8' (dense torchao MXFP8 "
+                "projections), 'auto' (all supported low-precision ops bound on the model), or 'none' "
+                "to disable. Ignored without matching ops; requires native FSDP2, BF16 mixed precision, "
+                "no CPU offload, and no torch.compile."
+            )
         },
     )
     low_precision_reduce_scatter_comm: bool = field(
@@ -852,8 +909,7 @@ class FSDPConfig:
             )
         if self.fsdp_scope not in ("module", "model"):
             raise ValueError(f"Unsupported fsdp_scope={self.fsdp_scope!r}; expected 'module' or 'model'.")
-        if not isinstance(self.expert_weight_fp8_all_gather, bool):
-            raise ValueError("expert_weight_fp8_all_gather must be a boolean.")
+        self.low_precision_all_gather = list(normalize_low_precision_all_gather(self.low_precision_all_gather))
         validate_expert_fsdp_shard_dim(self.expert_fsdp_shard_dim, fsdp_mode=self.fsdp_mode)
         validate_low_precision_reduce_scatter_comm(
             self.low_precision_reduce_scatter_comm,
@@ -1093,7 +1149,15 @@ class AcceleratorConfig:
 
     def _validate_init_device(self):
         if self.fsdp_config.fsdp_mode in ("fsdp2", "hyper_fsdp2"):
-            assert self.init_device == "meta", "Please use model.accelerator.init_device: meta for FSDP2 training"
+            # FSDP2 is applied only with more than one rank. On a single rank no
+            # ``init_device`` satisfies this rule and the parallelize step, so the
+            # message names the configuration that does start.
+            assert self.init_device == "meta", (
+                "Please use model.accelerator.init_device: meta for FSDP2 training. "
+                "FSDP2 is applied only with more than one rank; on a single rank use "
+                "fsdp_config.fsdp_mode: ddp with an accelerator init_device and "
+                "fsdp_config.mixed_precision.enable: false."
+            )
         else:
             # DDP wraps with ``device_ids=[local_rank]``, which torch refuses for a
             # CPU-resident module, and only rank0 would hold weights anyway. Fail
@@ -1797,6 +1861,24 @@ class OpsImplementationConfig:
             "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
+    dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "dLLM hole attention over packed canvases with a shared clean encoder prefix "
+            "(DiffusionGemma `attn_dg_prefix=True`). 'eager' uses PyTorch SDPA with an explicit "
+            "boolean hole mask (portable across CPU/GPU/NPU/MLU). 'triton' uses the fused GPU "
+            "Triton kernel that reads the shared prefix KV cache in place (requires CUDA + triton)."
+        },
+    )
+    wide_varlen_attention_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={
+            "help": "Packed varlen causal attention for wide head dimensions exceeding FlashAttention's "
+            "limit (DiffusionGemma full-attention encoder layers with head_dim=512). 'eager' uses "
+            "PyTorch SDPA with a block-diagonal causal mask (portable across CPU/GPU/NPU/MLU). "
+            "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
+        },
+    )
     mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
@@ -2019,6 +2101,11 @@ class OpsImplementationConfig:
                         seen.append(candidate)
                 return seen
             return [value]
+
+        for field_name in ("dllm_hole_attention_implementation", "wide_varlen_attention_implementation"):
+            value = getattr(self, field_name)
+            if value not in ("eager", "triton"):
+                raise ValueError(f"{field_name}={value!r} is invalid; expected one of ['eager', 'triton'].")
 
         for field_name, npu_ok in _NPU_ALLOWED.items():
             for value in impls_for(field_name):
