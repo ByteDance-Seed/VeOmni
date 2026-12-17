@@ -659,3 +659,176 @@ def npu_sparse_flash_mla(
         layout,
     )
     return output.unsqueeze(0) if use_tnd else output
+
+
+_LN2 = 0.6931471805599453
+
+
+def _left_pack_explicit_topk(topk_idxs: torch.Tensor, kv_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Left-pack valid ``topk_idxs`` entries without host synchronization.
+
+    CANN ``sparse_flash_mla`` with ``ori_mask_mode=0`` reads ``ori_sparse_indices[..., :ori_topk_length]``
+    directly without bounds-checking ``-1`` sentinels inside the active prefix.
+    """
+    batch, seq_len, width = topk_idxs.shape
+    valid = (topk_idxs >= 0) & (topk_idxs < kv_len)
+    ori_topk_length = valid.sum(dim=-1, dtype=torch.int32).unsqueeze(-1).contiguous()
+    pos = valid.to(torch.int64).cumsum(dim=-1) - 1
+    dst_pos = torch.where(valid, pos, width)
+    scratch = topk_idxs.new_zeros((batch, seq_len, width + 1), dtype=torch.int32)
+    scratch.scatter_(-1, dst_pos, topk_idxs.to(torch.int32))
+    packed = scratch[:, :, :width].unsqueeze(2).contiguous()
+    return packed, ori_topk_length
+
+
+class _ExplicitTopkSparseFlashMlaFn(torch.autograd.Function):
+    """Autograd bridge for CANN ``sparse_flash_mla`` over explicit ``ori_sparse_indices``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        ori_kv: torch.Tensor,
+        ori_sparse_indices: torch.Tensor,
+        ori_topk_length: torch.Tensor,
+        sinks: torch.Tensor,
+        softmax_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run CANN ``sparse_flash_mla`` with explicit left-packed ``ori_sparse_indices``."""
+        ops = _custom_ops()
+        batch, seq_len, num_heads_q, head_dim = q.shape
+        kv_len = ori_kv.shape[1]
+        num_heads_kv = ori_kv.shape[2]
+        ori_topk = ori_sparse_indices.shape[-1]
+
+        metadata = ops.sparse_flash_mla_metadata(
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            ori_topk_length=ori_topk_length,
+            batch_size=batch,
+            max_seqlen_q=seq_len,
+            max_seqlen_ori_kv=kv_len,
+            max_seqlen_cmp_kv=0,
+            ori_topk=ori_topk,
+            cmp_topk=0,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q="BSND",
+            layout_kv="BSND",
+            has_ori_kv=True,
+            has_cmp_kv=False,
+        )
+        out, softmax_lse = ops.sparse_flash_mla(
+            q,
+            ori_kv=ori_kv,
+            ori_sparse_indices=ori_sparse_indices,
+            ori_topk_length=ori_topk_length,
+            sinks=sinks,
+            metadata=metadata,
+            softmax_scale=softmax_scale,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q="BSND",
+            layout_kv="BSND",
+            return_softmax_lse=True,
+        )
+        ctx.save_for_backward(q, out, softmax_lse, ori_kv, ori_sparse_indices, ori_topk_length, sinks)
+        ctx.softmax_scale = softmax_scale
+        ctx.ori_topk = ori_topk
+        # Base-2 LSE detached (matches ``dense_sparse_attn`` contract for indexer KL loss).
+        lse_base2 = (softmax_lse.squeeze(1) / _LN2).detach()
+        return out, lse_base2
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor, grad_lse: torch.Tensor):
+        """Compute ``(dq, dori_kv, dsinks)`` via CANN ``sparse_flash_mla_grad``."""
+        del grad_lse
+        ops = _custom_ops()
+        q, out, softmax_lse, ori_kv, ori_sparse_indices, ori_topk_length, sinks = ctx.saved_tensors
+        batch, seq_len, num_heads_q, head_dim = q.shape
+        kv_len = ori_kv.shape[1]
+        num_heads_kv = ori_kv.shape[2]
+
+        grad_metadata = ops.sparse_flash_mla_grad_metadata(
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            ori_topk_length=ori_topk_length,
+            batch_size=batch,
+            max_seqlen_q=seq_len,
+            max_seqlen_ori_kv=kv_len,
+            max_seqlen_cmp_kv=0,
+            ori_topk=ctx.ori_topk,
+            cmp_topk=0,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q="BSND",
+            layout_kv="BSND",
+            has_ori_kv=True,
+            has_cmp_kv=False,
+        )
+        dq, dori_kv, _dcmp_kv, dsinks, _ori_l1, _cmp_l1 = ops.sparse_flash_mla_grad(
+            q,
+            grad_out.contiguous(),
+            out,
+            softmax_lse,
+            ori_kv=ori_kv,
+            ori_sparse_indices=ori_sparse_indices,
+            ori_topk_length=ori_topk_length,
+            sinks=sinks,
+            metadata=grad_metadata,
+            softmax_scale=ctx.softmax_scale,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q="BSND",
+            layout_kv="BSND",
+        )
+        return dq, dori_kv, None, None, dsinks, None
+
+
+def npu_sparse_flash_mla_explicit_topk(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    sinks: torch.Tensor,
+    *,
+    softmax_scale: Optional[float] = None,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run CANN ``sparse_flash_mla`` over explicit ``topk_idxs[B, S, K]`` into ``kv[B, S_kv, D]``."""
+    if _custom_ops() is None:
+        raise ImportError("cann_ops_transformer is required for NPU sparse FlashMLA.")
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+
+    orig_dtype = q.dtype
+    q_in = q.to(torch.bfloat16).contiguous()
+    ori_kv_in = kv.to(torch.bfloat16).unsqueeze(2).contiguous()
+    packed_indices, ori_topk_length = _left_pack_explicit_topk(topk_idxs, kv.shape[1])
+    sinks_in = sinks.to(torch.float32).contiguous()
+
+    out, lse_base2 = _ExplicitTopkSparseFlashMlaFn.apply(
+        q_in,
+        ori_kv_in,
+        packed_indices,
+        ori_topk_length,
+        sinks_in,
+        float(softmax_scale),
+    )
+    out = out.to(orig_dtype)
+    if return_lse:
+        return out, lse_base2
+    return out

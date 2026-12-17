@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""mHC head TileKernels adapter (SM90+)."""
+"""mHC head TileKernels adapter (SM90+ and Ascend NPU)."""
 
 from __future__ import annotations
 
+import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ....registry import VeomniOp
+from .._tile_kernels_bridge import tile_kernels_collapse, tile_kernels_head_compute_mix
 from ..helper import TOKEN_ALIGN, pad_token_axis, require_tilelang_input, trim_token_axis
 
 
@@ -32,6 +35,16 @@ def wrapper(
     hc_eps: float,
 ) -> Tensor:
     """TileKernels final collapse. Lazy-imports ``tile_kernels``."""
+    if hidden_streams.device.type == "npu":
+        require_tilelang_input(hidden_streams, hc_mult)
+        with torch.amp.autocast(device_type=hidden_streams.device.type, enabled=False):
+            flat = VeomniOp("rms_norm", "unweighted", "torch_npu")(
+                hidden_streams.flatten(2).float(), eps=norm_eps
+            )
+            mixes = F.linear(flat, fn.float())
+            pre = tile_kernels_head_compute_mix(mixes, scale, base, hc_eps)
+        return tile_kernels_collapse(hidden_streams, pre)
+
     from tile_kernels.modeling.mhc.ops import mhc_head_compute_mix, mhc_pre_apply_mix, mhc_pre_norm_fn
 
     require_tilelang_input(hidden_streams, hc_mult)
