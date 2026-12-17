@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,9 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from scripts.seed_omni.data.convert_cosmos3_droid import _write_shards
+from scripts.seed_omni.data.convert_cosmos3_droid import main as convert_droid
 from veomni.data import build_data_transform, build_dataset
 from veomni.data.dataset import MappingDataset
 from veomni.data.seed_omni.preprocess import conv_preprocess
@@ -47,6 +50,9 @@ from veomni.data.seed_omni.utils.action_meta import (
 from veomni.data.seed_omni.utils.media import MEDIA_FETCHERS
 from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_conversion_refuses_empty_input_before_creating_output(tmp_path: Path) -> None:
@@ -96,6 +102,51 @@ def _payload(frames: int = 40, split: str = "success") -> dict:
             ],
         },
     }
+
+
+@pytest.mark.parametrize("custom_output", [False, True])
+def test_conversion_resolves_videos_from_shard_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_output: bool
+) -> None:
+    local = tmp_path / "DROID"
+    root = local / "success"
+    payload = _payload()
+    vectors = {**payload["action"], **payload["state"]}
+    frames = len(vectors["action.joint_position"])
+    features = {key: {"dtype": "float32"} for key in vectors}
+    episode = {
+        "episode_index": [3],
+        "tasks": [payload["task"]],
+        "length": [frames],
+        "data/chunk_index": [0],
+        "data/file_index": [0],
+    }
+    for key in payload["video_keys"]:
+        features[key] = {"dtype": "video"}
+        episode[f"videos/{key}/chunk_index"] = [0]
+        episode[f"videos/{key}/file_index"] = [0]
+        episode[f"videos/{key}/from_timestamp"] = [0.0]
+        episode[f"videos/{key}/to_timestamp"] = [frames / payload["fps"]]
+        video = root / "videos" / key / "chunk-000" / "file-000.mp4"
+        video.parent.mkdir(parents=True)
+        video.touch()
+    (root / "meta/episodes").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps({"features": features, "fps": payload["fps"]}), encoding="utf-8")
+    pq.write_table(pa.table(episode), root / "meta/episodes/episodes.parquet")
+    (root / "data/chunk-000").mkdir(parents=True)
+    pq.write_table(pa.table({"episode_index": [3] * frames, **vectors}), root / "data/chunk-000/file-000.parquet")
+
+    output = tmp_path / "scratch/shards" if custom_output else local / "seedomni"
+    argv = ["convert_cosmos3_droid.py", "--local_dir", str(local)]
+    if custom_output:
+        argv.extend(["--output_dir", str(output)])
+    monkeypatch.setattr(sys, "argv", argv)
+    convert_droid()
+    row = pq.read_table(output / "shard-00000.parquet").to_pylist()[0]
+    assert row["videos"] == json.loads(row["conversations"])["videos"]
+    assert all(not Path(path).is_absolute() for path in row["videos"])
+    _, media = conv_preprocess(row["source_name"], row["conversations"], {}, train_path=str(output))
+    assert {Path(ref["path"]) for ref in media["video"]} == set(root.rglob("*.mp4"))
 
 
 def test_joint_action_prepends_state_flips_the_gripper_and_pads():

@@ -19,7 +19,7 @@ from veomni.data.seed_omni.utils.action_meta import (
 
 from .....graphs.generation_graph import FSM_SIGNAL_KEY
 from .....utils.conversation import ConversationItem
-from ...core import build_latent_grid
+from ...core import build_latent_grid, policy_action_alignment
 from ...item_meta import LATENT_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS
 from .common import (
@@ -172,6 +172,11 @@ class ForwardDynamicsInferenceMixin:
         clean_action, raw_dim, domain_id, action_fps = _forward_dynamics_action(
             action_item, generation_kwargs, self.config.action_dim, fps
         )
+        _, offset = policy_action_alignment(
+            clean_latent.shape[1],
+            clean_action.shape[0],
+            num_history_actions=int(generation_kwargs.get("num_history_actions", 0)),
+        )
         steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
         step_limit = int(self.config.num_train_timesteps)
         if steps < 1 or steps > step_limit:
@@ -212,6 +217,7 @@ class ForwardDynamicsInferenceMixin:
             action_mask=action_mask,
             clean_frames=1,
             clean_rows=clean_action.shape[0],
+            action_start_frame_offset=offset,
             raw_dim=raw_dim,
             domain_id=domain_id,
             action_fps=action_fps,

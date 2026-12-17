@@ -134,7 +134,7 @@ class _WamState:
     step_index: int
     video_scheduler: Any
     action_scheduler: Any
-    action_start_frame_offset: int = 1
+    action_start_frame_offset: int
     output_fps: int | None = None
 
     def action_output(self) -> dict[str, Any]:

@@ -630,10 +630,13 @@ def test_forward_dynamics_graph_emits_only_the_clip():
     assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 30
 
 
-def test_forward_dynamics_step_pins_the_observation_and_the_action(step_modules: _StepModules) -> None:
+@pytest.mark.parametrize(("rows", "history", "offset"), [(16, 0, 1), (17, 0, 0), (18, 1, -1)])
+def test_forward_dynamics_step_pins_the_observation_and_the_action(
+    step_modules: _StepModules, rows: int, history: int, offset: int
+) -> None:
     connector, mot, head = step_modules
-    clean = torch.randn(2, 2, 4, 4)
-    action = torch.randn(4, connector.config.action_dim)
+    clean = torch.randn(2, 5, 4, 4)  # 17 source frames
+    action = torch.randn(rows, connector.config.action_dim)
     action[:, 4:] = 9
     prompt = torch.zeros(2, 64)
     conversation = [
@@ -654,8 +657,10 @@ def test_forward_dynamics_step_pins_the_observation_and_the_action(step_modules:
     query = connector.prepare_forward_dynamics_query(
         conversation_list=conversation,
         negative_hidden=prompt,
-        generation_kwargs={"num_inference_steps": 2, "seed": 0},
+        generation_kwargs={"num_inference_steps": 2, "seed": 0, "num_history_actions": history},
     )
+    assert query["action_start_frame_offset"] == offset
+    assert torch.all(query["action_mask"][0] == 1)
     query.update(head.embed(**query))
     query.update(mot.forward_policy(**query))
     query.update(head.read_velocity(**query))

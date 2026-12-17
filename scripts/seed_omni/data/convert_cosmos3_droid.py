@@ -6,9 +6,8 @@ other. A directory named ``DROID_mini`` is only a local partial copy; every
 episode whose data parquet is present is written with the full column schema.
 Download the files first. This script does not download.
 
-Mp4 paths are relative to ``<local_dir>/seedomni`` even when ``--output_dir``
-writes the shards somewhere else, so the rows store
-``../success/videos/.../file.mp4``.
+Mp4 paths are relative to the shard directory. With the default output
+``<local_dir>/seedomni``, the rows store ``../success/videos/.../file.mp4``.
 
 ::
 
@@ -138,16 +137,6 @@ def _video_path(root: Path, video: _VideoRef) -> Path:
     return root / "videos" / video.key / f"chunk-{video.chunk:03d}" / f"file-{video.file:03d}.mp4"
 
 
-def _relative_video_path(root: Path, video: _VideoRef) -> str:
-    """Path of one mp4 relative to ``<local_dir>/seedomni``.
-
-    ``root`` is one split directory. The shard directory is its parent's
-    ``seedomni``, including when the parquet files are written elsewhere.
-    """
-    relative = os.path.relpath(_video_path(root, video), root.parent / "seedomni")
-    return Path(relative).as_posix()
-
-
 def _scalar_int(value: Any) -> int:
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         if len(value) != 1:
@@ -227,7 +216,8 @@ def present_episodes(root: Path, episodes: Sequence[_EpisodeRef]) -> list[_Episo
     return present
 
 
-def rows_for_split(root: Path, split_name: str) -> list[dict[str, Any]]:
+def rows_for_split(root: Path, *, output_dir: Path) -> list[dict[str, Any]]:
+    relative_root = Path(os.path.relpath(root, output_dir))
     info = _read_info(root)
     video_keys = _video_keys(info)
     action_keys = _vector_keys(info, "action")
@@ -256,14 +246,16 @@ def rows_for_split(root: Path, split_name: str) -> list[dict[str, Any]]:
                     f"metadata says {episode.length}."
                 )
             rows.append(
-                _row(root, split_name, info, episode, video_keys, action_keys, state_keys, stored, frame_indexes)
+                _row(
+                    relative_root, root.name, info, episode, video_keys, action_keys, state_keys, stored, frame_indexes
+                )
             )
         del table, stored
     return rows
 
 
 def _row(
-    root: Path,
+    relative_root: Path,
     split_name: str,
     info: Mapping[str, Any],
     episode: _EpisodeRef,
@@ -279,7 +271,7 @@ def _row(
         "episode_index": episode.episode_index,
         "split": split_name,
         "video_keys": list(video_keys),
-        "videos": [_relative_video_path(root, video) for video in episode.videos],
+        "videos": [_video_path(relative_root, video).as_posix() for video in episode.videos],
         "video_from_timestamps": [video.start for video in episode.videos],
         "video_to_timestamps": [video.end for video in episode.videos],
         "action": {key: [_vector(stored[key][index]) for index in frame_indexes] for key in action_keys},
@@ -295,15 +287,15 @@ def main() -> None:
     args = parser.parse_args()
 
     local_dir = Path(args.local_dir)
+    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni"
     roots = [local_dir / split for split in _SPLITS if (local_dir / split / "meta" / "info.json").is_file()]
     if not roots:
         raise SystemExit(f"No success/ or failure/ dataset under {local_dir}.")
     rows: list[dict[str, Any]] = []
     for root in roots:
-        split_rows = rows_for_split(root, root.name)
+        split_rows = rows_for_split(root, output_dir=output_dir)
         print(f"{root.name}: {len(split_rows)} episodes", flush=True)
         rows.extend(split_rows)
-    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni"
     written = _write_shards(rows, output_dir, args.num_shards)
     print(f"wrote {len(written)} shards under {output_dir}", flush=True)
 
