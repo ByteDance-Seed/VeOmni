@@ -173,7 +173,9 @@ def parse_cann_causal_runs(
             runs.append((q0, q1, k0, vis_end, 0, 0, False))
             continue
 
-        expected_re = k0 + (torch.arange(kv_len - q_len + 1, kv_len + 1, dtype=torch.int64) // ratio)
+        expected_re = k0 + (
+            torch.arange(kv_len - q_len + 1, kv_len + 1, dtype=torch.int64, device=re_seg.device) // ratio
+        )
         if not torch.equal(expected_re, re_seg):
             runs.append((q0, q1, k0, vis_end, 0, 0, False))
             continue
@@ -223,8 +225,8 @@ def wrapper(
             query,
             index_k,
             weights,
-            range_starts,
-            range_ends,
+            range_starts.to(device=query.device),
+            range_ends.to(device=query.device),
             topk,
             return_scores=return_scores,
             candidate_block_size=candidate_block_size,
@@ -239,8 +241,8 @@ def wrapper(
             query,
             index_k,
             weights,
-            range_starts,
-            range_ends,
+            range_starts.to(device=query.device),
+            range_ends.to(device=query.device),
             topk,
             return_scores=False,
             candidate_block_size=candidate_block_size,
@@ -259,8 +261,8 @@ def wrapper(
                 query[:, q0:q1],
                 index_k,
                 weights[:, q0:q1],
-                range_starts[q0:q1],
-                range_ends[q0:q1],
+                range_starts[q0:q1].to(device=query.device),
+                range_ends[q0:q1].to(device=query.device),
                 topk,
                 return_scores=False,
                 candidate_block_size=candidate_block_size,

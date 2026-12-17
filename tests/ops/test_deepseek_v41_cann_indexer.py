@@ -70,7 +70,8 @@ def test_parse_cann_causal_runs_packed_and_zigzag_two_halves():
     # Zigzag-rebalanced shard combining early half (short, < topk) + late half (eligible)
     rs_zz = torch.cat([rs_full[0:512], rs_full[3584:4096]])
     re_zz = torch.cat([re_full[0:512], re_full[3584:4096]])
-    runs_zz = dsv41_cann.parse_cann_causal_runs(rs_zz, re_zz, topk=topk)
+    with torch.device("meta"):  # CPU parsing must not depend on the default device.
+        runs_zz = dsv41_cann.parse_cann_causal_runs(rs_zz, re_zz, topk=topk)
     assert len(runs_zz) == 2
     assert runs_zz[0] == (0, 512, 0, 128, 0, 0, False)  # S_k=128 < topk=512 -> fallback
     assert runs_zz[1] == (512, 1024, 0, 1024, 4, 0, True)  # S_k=1024 >= topk=512 -> CANN
@@ -323,3 +324,30 @@ def test_cann_wrapper_real_npu_visibility_padding_and_parity(ratio, lengths, vie
     ref_idx = ref_scores[0].topk(topk, dim=-1).indices
 
     assert torch.equal(idx_2d[sample_rows].sort(dim=-1).values, ref_idx.to(torch.int32).sort(dim=-1).values)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="requires Ascend NPU with cann_ops_transformer",
+)
+@pytest.mark.parametrize("length,topk,hits", [(1024, 512, 1), (512, 512, 0), (1024, 256, 0)])
+def test_cann_wrapper_cpu_zigzag_ranges_on_npu(length, topk, hits):
+    """CPU bounds must work for mixed runs and both whole-call eager paths."""
+    device = torch.device(get_device_type())
+    rs, re = _make_causal_ranges([4096], 4)
+    rs, re = (torch.cat((r[:512], r[-512:]))[:length] for r in (rs, re))
+    q = torch.zeros(1, length, 2, 128, device=device, dtype=torch.bfloat16)
+    k = torch.zeros(1, 1024, 128, device=device, dtype=torch.bfloat16)
+    # Distinct scores increasing with key index, without BF16 rounding ties.
+    q[:, :, 0, 0] = q[:, :, 1, 1] = 1
+    pos = torch.arange(1024, device=device)
+    k[0, :, 0], k[0, :, 1] = pos // 128, pos % 128
+    w = torch.ones(1, length, 2, device=device, dtype=torch.float32)
+    w[:, :, 0] = 128
+    ops = dsv41_cann._ops()
+    with patch.object(ops, "lightning_indexer", wraps=ops.lightning_indexer) as kernel:
+        idx, _, _ = dsv41_cann.wrapper(q, k, w, rs, re, topk)
+    assert kernel.call_count == hits
+    expected = (re[:, None] - torch.arange(topk, 0, -1)).clamp_min(-1)
+    assert torch.equal(idx[0].cpu().sort(-1).values, expected)
