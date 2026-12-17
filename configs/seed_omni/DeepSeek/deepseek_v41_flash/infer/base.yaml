@@ -18,3 +18,20 @@ model:
 
   accelerator:
     init_device: meta
+
+# `OmniArguments` requires a data block even for a generation-only launch;
+# nothing under it is read on this path.
+data:
+  data_type: seedomni
+  train_path: data/mm_train.jsonl
+  datasets_type: mapping
+  source_name: sharegpt4v_sft
+  max_seq_len: 4096
+  dataloader:
+    type: native
+    num_workers: 0
+
+infer:
+  output_dir: outputs/omni_deepseek_v41_infer
+  generation_kwargs:
+    max_new_tokens: 128

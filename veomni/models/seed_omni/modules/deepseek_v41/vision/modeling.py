@@ -599,9 +599,16 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
     ) -> dict[str, Any]:
         """Encode user images in ``conversation_list`` and scatter visual spans in place."""
         del kwargs
-        if not getattr(self.config, "enable_vision", True):
+        if not conversation_list:
             return {"conversation_list": conversation_list}
-        items = [p for p in conversation_list if p.type == "image" and p.role == "user"]
+        items = [p for p in conversation_list if p.type == "image" and p.role == "user" and not p.is_dummy]
+        if not getattr(self.config, "enable_vision", True):
+            if items:
+                raise ValueError(
+                    "DeepseekV41VisionEncoder received image inputs while enable_vision=False; "
+                    "enable vision or omit images from the request."
+                )
+            return {"conversation_list": conversation_list}
         if not items:
             return {"conversation_list": conversation_list}
         patches, grids, token_types, slots = build_deepseek_v41_vit_batch(items, device=self.device, dtype=self.dtype)

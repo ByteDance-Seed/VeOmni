@@ -171,24 +171,46 @@ class TestInferGraphAndConfigs:
             "deepseek_v41_text_encoder.draft",
         ]
 
-    @pytest.mark.parametrize("overlay", ["modules_infer_eager.yaml", "modules_infer_fsdp.yaml"])
-    def test_infer_yaml_configs_exist_and_parse(self, overlay: str):
-        base = yaml.safe_load((INFER_CONFIG_DIR / "base.yaml").read_text())
-        assert base["model"]["model_config"]["infer_type"] == "vision_understanding"
-        mods = yaml.safe_load((INFER_CONFIG_DIR / overlay).read_text())
-        assert "attn_implementation" not in mods["deepseek_v41_vision"].get("ops_implementation", {})
+    @pytest.mark.parametrize("overlay", [None, "modules_infer_eager.yaml", "modules_infer_fsdp.yaml"])
+    def test_infer_yaml_configs_exist_and_parse(self, monkeypatch, overlay: str | None):
+        import sys
+
+        from veomni.arguments.omni_arguments_types import (
+            OmniArguments,
+            _to_module_global_args,
+            build_omni_module_runtime_args,
+        )
+        from veomni.arguments.omni_parser import parse_omni_args
+
+        repo_root = Path(__file__).resolve().parents[4]
+        monkeypatch.chdir(repo_root)
+        argv = ["infer_omni.py", str(INFER_CONFIG_DIR / "base.yaml")]
+        if overlay is not None:
+            argv.extend(["--model.model_config.modules", str(INFER_CONFIG_DIR / overlay)])
+        monkeypatch.setattr(sys, "argv", argv)
+
+        args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
+        assert args.model.launcher_config("infer_type") == "vision_understanding"
+
+        parsed_mods = build_omni_module_runtime_args(
+            _to_module_global_args(args.model),
+            args.model.model_path,
+            args.model.launcher_config("modules"),
+            for_inference=True,
+        )
+        assert parsed_mods["deepseek_v41_vision"].ops_implementation.attn_implementation == "veomni_sdpa"
         for key in ("deepseek_v41_llm", "deepseek_v41_mtp"):
-            assert mods[key]["ops_implementation"]["linear_implementation"] == "deepinfer"
-            assert mods[key]["ops_implementation"]["gated_mlp_implementation"] == "deepinfer"
-            assert mods[key]["ops_implementation"]["moe_implementation"] == "deepinfer"
-        for mod_name, mod_cfg in mods.items():
-            fsdp_cfg = mod_cfg.get("accelerator", {}).get("fsdp_config", {})
-            if fsdp_cfg.get("extra_parallel_only"):
-                assert not fsdp_cfg.get("offload", False), f"{mod_name}: offload conflicts with extra_parallel_only"
-                assert not mod_cfg.get("model_config", {}).get("cpu_offload", False), (
+            assert parsed_mods[key].ops_implementation.linear_implementation == "deepinfer"
+            assert parsed_mods[key].ops_implementation.gated_mlp_implementation == "deepinfer"
+            assert parsed_mods[key].ops_implementation.moe_implementation == "deepinfer"
+        for mod_name, mod_args in parsed_mods.items():
+            fsdp_cfg = mod_args.accelerator.fsdp_config
+            if fsdp_cfg.extra_parallel_only:
+                assert not fsdp_cfg.offload, f"{mod_name}: offload conflicts with extra_parallel_only"
+                assert not (mod_args.model_config or {}).get("cpu_offload", False), (
                     f"{mod_name}: cpu_offload conflicts with extra_parallel_only"
                 )
-                assert fsdp_cfg.get("mixed_precision", {}).get("enable") is False, (
+                assert fsdp_cfg.mixed_precision.enable is False, (
                     f"{mod_name}: mixed_precision.enable must be False with extra_parallel_only"
                 )
 
@@ -322,6 +344,11 @@ class TestDecodeCacheAndGenerate:
     @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for fused Triton decode and MTP spec path")
     def test_cuda_decode_block_and_mtp_spec_match_prefill(self):
+        from veomni.ops.kernels.linear.shared.deepinfer import has_triton
+
+        if not has_triton():
+            pytest.skip("Triton required for fused_triton MoE decode test")
+
         torch.manual_seed(3)
         device = torch.device(get_device_type())
         dtype = torch.bfloat16
@@ -377,13 +404,21 @@ class TestDecodeCacheAndGenerate:
             base_window_ends = [c._window_end for c in dspark_caches]
 
             spec_in = torch.randn(1, mtp_cfg.dspark_block_size, cfg.hidden_size, device=device, dtype=dtype)
-            dspark_main = h_prefill[:, -1:, :]
-            for step_idx in range(2):
-                spec_out = mtp.model.forward_spec(spec_in, prefill_len - 1 + step_idx, dspark_caches, dspark_main)
-                assert spec_out.shape == spec_in.shape
-                assert torch.isfinite(spec_out).all()
-                for c, base_end in zip(dspark_caches, base_window_ends):
-                    assert c._window_end == base_end + step_idx + 1
+            dspark_main_prefill = h_prefill[:, -1:, :]
+            spec_out_0 = mtp.model.forward_spec(
+                spec_in, prefill_len - 1, dspark_caches, dspark_main_prefill, seed_main=False
+            )
+            assert spec_out_0.shape == spec_in.shape
+            assert torch.isfinite(spec_out_0).all()
+            for c, base_end in zip(dspark_caches, base_window_ends):
+                assert c._window_end == base_end
+
+            dspark_main_next = mtp.model.project_main([blk1[:, :1, :]] * len(mtp.model.mtp))
+            spec_out_1 = mtp.model.forward_spec(spec_in, prefill_len, dspark_caches, dspark_main_next, seed_main=True)
+            assert spec_out_1.shape == spec_in.shape
+            assert torch.isfinite(spec_out_1).all()
+            for c, base_end in zip(dspark_caches, base_window_ends):
+                assert c._window_end == base_end + 1
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
     @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA required for Triton sparse-MQA decode rollback test")
@@ -843,11 +878,16 @@ class TestDecodeCacheAndGenerate:
                 stage_hook.remove()
                 hook.remove()
 
-    def test_infer_base_yaml_uses_sdpa_and_isolates_packed_vision_images(self):
+    def test_infer_base_yaml_uses_sdpa_and_isolates_packed_vision_images(self, monkeypatch):
+        import sys
         from pathlib import Path
 
-        import yaml
-
+        from veomni.arguments.omni_arguments_types import (
+            OmniArguments,
+            _to_module_global_args,
+            build_omni_module_runtime_args,
+        )
+        from veomni.arguments.omni_parser import parse_omni_args
         from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import (
             DeepseekV41VisionEncoderConfig,
         )
@@ -862,11 +902,17 @@ class TestDecodeCacheAndGenerate:
         )
 
         repo_root = Path(__file__).resolve().parents[4]
-        base_cfg = yaml.safe_load(
-            (repo_root / "configs/seed_omni/DeepSeek/deepseek_v41_flash/infer/base.yaml").read_text()
+        monkeypatch.chdir(repo_root)
+        monkeypatch.setattr(sys, "argv", ["infer_omni.py", str(INFER_CONFIG_DIR / "base.yaml")])
+        args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
+        parsed_mods = build_omni_module_runtime_args(
+            _to_module_global_args(args.model),
+            args.model.model_path,
+            args.model.launcher_config("modules"),
+            for_inference=True,
         )
-        attn_impl = base_cfg["model"]["ops_implementation"]["attn_implementation"]
-        assert attn_impl == "sdpa"
+        attn_impl = parsed_mods["deepseek_v41_vision"].ops_implementation.attn_implementation
+        assert attn_impl == "veomni_sdpa"
 
         torch.manual_seed(13)
         vis_cfg = DeepseekV41VisionEncoderConfig(
@@ -901,11 +947,42 @@ class TestDecodeCacheAndGenerate:
         img2_b = torch.randn(4, 3, 4, 4) * 5.0 + 3.0
 
         with torch.no_grad():
+            solo_1 = [_make_image_item(img1)]
+            solo_2a = [_make_image_item(img2_a)]
+            vis.generate(solo_1)
+            vis.generate(solo_2a)
+            assert solo_1[0].value.shape == (4, vis_cfg.out_hidden_size)
+            assert solo_2a[0].value.shape == (4, vis_cfg.out_hidden_size)
+
             conv_a = [_make_image_item(img1), _make_image_item(img2_a)]
             conv_b = [_make_image_item(img1), _make_image_item(img2_b)]
             vis.generate(conv_a)
             vis.generate(conv_b)
+            assert conv_a[0].value.shape == (4, vis_cfg.out_hidden_size)
+            assert conv_a[1].value.shape == (4, vis_cfg.out_hidden_size)
+            torch.testing.assert_close(conv_a[0].value, solo_1[0].value, atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(conv_a[1].value, solo_2a[0].value, atol=1e-6, rtol=1e-6)
             torch.testing.assert_close(conv_a[0].value, conv_b[0].value, atol=1e-6, rtol=1e-6)
+
+            # None carrier is a no-op; disabled vision allows text-only but rejects real images.
+            assert vis.generate(None) == {"conversation_list": None}
+            vis_disabled = DeepseekV41VisionEncoder(
+                DeepseekV41VisionEncoderConfig(
+                    num_hidden_layers=1,
+                    hidden_size=32,
+                    num_attention_heads=4,
+                    intermediate_size=64,
+                    patch_size=4,
+                    downsample_ratio=2,
+                    out_hidden_size=16,
+                    enable_vision=False,
+                    ops_implementation=vis_cfg.ops_implementation,
+                )
+            ).eval()
+            text_only = [ConversationItem(type="text", value="hello", role="user")]
+            assert vis_disabled.generate(text_only) == {"conversation_list": text_only}
+            with pytest.raises(ValueError, match="enable_vision=False"):
+                vis_disabled.generate([_make_image_item(img1)])
 
         # Verify vision metadata attaches host packed slices so packed SDPA avoids per-block .tolist() syncs.
         from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import build_deepseek_v41_vit_metadata
