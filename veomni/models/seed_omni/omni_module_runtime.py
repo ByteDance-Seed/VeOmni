@@ -167,10 +167,10 @@ class OmniModuleRuntime(VeOmniModelRuntime):
     ):
         """Bind the arguments, config and accelerator settings for one module."""
         self.args = args
-        if ":" in parallel_state_prefix or (parallel_state_prefix and ":" in module_name):
+        if ":" in parallel_state_prefix or ":" in module_name:
             raise ValueError(
                 f"parallel_state_prefix ({parallel_state_prefix!r}) and module_name ({module_name!r}) "
-                "must not contain ':' when prefix isolation is enabled."
+                "must not contain ':'."
             )
         self.model_name = module_name
         self._parallel_state_prefix = parallel_state_prefix
