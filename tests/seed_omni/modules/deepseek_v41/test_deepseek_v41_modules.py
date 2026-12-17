@@ -1071,7 +1071,7 @@ class TestReviewRegressions:
         assert not deq_conv.can_handle_tensor("tables.0.weight", torch.zeros(40, 128, dtype=torch.bfloat16))
 
     def test_build_configs_enables_emit_draft_hiddens_when_mtp_present(self):
-        from veomni.models.seed_omni.modules.deepseek_v41.convert_model import _build_configs
+        from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import _build_configs
 
         mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
         mtp_schedule.pop("kept_layer_ids", None)
