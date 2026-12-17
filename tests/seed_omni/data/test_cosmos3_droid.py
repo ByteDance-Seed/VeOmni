@@ -1,4 +1,4 @@
-"""A Cosmos3-DROID episode row becomes one action window per valid start."""
+"""Each offline DROID window is a mapping sample referencing shared camera files."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from scripts.seed_omni.data.convert_cosmos3_droid import _write_shards
+from scripts.seed_omni.data.convert_cosmos3_droid import _window_rows, _write_shards
 from scripts.seed_omni.data.convert_cosmos3_droid import main as convert_droid
 from veomni.data import build_data_transform, build_dataset
 from veomni.data.dataset import MappingDataset
@@ -31,7 +31,6 @@ from veomni.data.seed_omni.preprocess.cosmos3_droid import (
     COSMOS3_DROID_WRIST_CAMERA,
     _ee_action,
     _joint_action,
-    index_droid_windows,
 )
 from veomni.data.seed_omni.seedomni_transform import _build_conversation_list
 from veomni.data.seed_omni.utils.action_meta import (
@@ -62,13 +61,17 @@ def test_conversion_refuses_empty_input_before_creating_output(tmp_path: Path) -
     assert not output.exists()
 
 
-def test_conversion_refuses_to_mix_shard_sets(tmp_path: Path) -> None:
-    rows = [{"videos": [f"{i}.mp4"]} for i in range(2)]
-    paths = _write_shards(rows, tmp_path, 2)
-    before = [Path(path).read_bytes() for path in paths]
+def test_conversion_refuses_to_mix_shard_sets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("scripts.seed_omni.data.convert_cosmos3_droid._BATCH_ROWS", 3)
+    rows = [_episode()]
+    _write_shards(rows, tmp_path, 2)
+    paths = sorted(tmp_path.rglob("*.parquet"))
+    assert len(paths) == 4
+    assert sorted(pq.read_table(tmp_path / "wam")["window_start"].to_pylist()) == list(range(8))
+    before = [path.read_bytes() for path in paths]
     with pytest.raises(FileExistsError, match="already contains parquet"):
         _write_shards(rows, tmp_path, 1)
-    assert [Path(path).read_bytes() for path in paths] == before
+    assert [path.read_bytes() for path in paths] == before
 
 
 def _frames(fill: int, count: int, height: int = 4, width: int = 4) -> VideoInputs:
@@ -76,25 +79,24 @@ def _frames(fill: int, count: int, height: int = 4, width: int = 4) -> VideoInpu
     return VideoInputs(video=frame)
 
 
-def _payload(frames: int = 40, split: str = "success") -> dict:
+def _episode(frames: int = 40, split: str = "success") -> dict[str, Any]:
     return {
+        "source_name": "cosmos3_droid",
         "task": "pour the cup | pour the cup into the bowl",
         "fps": 15.0,
         "episode_index": 3,
         "split": split,
         "video_keys": [COSMOS3_DROID_RIGHT_CAMERA, COSMOS3_DROID_WRIST_CAMERA, COSMOS3_DROID_LEFT_CAMERA],
         "videos": [
-            "../success/videos/observation.image.exterior_image_2_left/chunk-000/file-001.mp4",
-            "../success/videos/observation.image.wrist_image_left/chunk-000/file-000.mp4",
-            "../success/videos/observation.image.exterior_image_1_left/chunk-000/file-002.mp4",
+            f"{split}/videos/observation.image.exterior_image_2_left/chunk-000/file-001.mp4",
+            f"{split}/videos/observation.image.wrist_image_left/chunk-000/file-000.mp4",
+            f"{split}/videos/observation.image.exterior_image_1_left/chunk-000/file-002.mp4",
         ],
         "video_from_timestamps": [0.0, 0.0, 0.0],
         "video_to_timestamps": [frames / 15.0, frames / 15.0, frames / 15.0],
-        "action": {
+        "vectors": {
             "action.joint_position": [[0.1 * index] * 7 for index in range(frames)],
             "action.gripper_position": [[0.25] for _ in range(frames)],
-        },
-        "state": {
             "observation.state.joint_positions": [[10.0 + index] * 7 for index in range(frames)],
             "observation.state.gripper_position": [[0.25] for _ in range(frames)],
             "observation.state.cartesian_position": [
@@ -104,15 +106,24 @@ def _payload(frames: int = 40, split: str = "success") -> dict:
     }
 
 
+def _window(steps: int = _POLICY_CHUNK, start: int = 0, split: str = "success") -> dict[str, Any]:
+    return list(_window_rows(_episode(split=split), steps))[start]
+
+
+def _preprocess(row: dict[str, Any], **kwargs: Any) -> tuple[list, dict[str, list]]:
+    return conv_preprocess("cosmos3_droid", row, row, data_dir="/data/DROID_mini", **kwargs)
+
+
 @pytest.mark.parametrize("custom_output", [False, True])
-def test_conversion_resolves_videos_from_shard_directory(
+def test_conversion_shares_videos_and_stores_window_local_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_output: bool
 ) -> None:
     local = tmp_path / "DROID"
     root = local / "success"
-    payload = _payload()
-    vectors = {**payload["action"], **payload["state"]}
+    payload = _episode()
+    vectors = payload["vectors"]
     frames = len(vectors["action.joint_position"])
+    vectors["action.gripper_position"] = [0.25] * frames
     features = {key: {"dtype": "float32"} for key in vectors}
     episode = {
         "episode_index": [3],
@@ -125,8 +136,8 @@ def test_conversion_resolves_videos_from_shard_directory(
         features[key] = {"dtype": "video"}
         episode[f"videos/{key}/chunk_index"] = [0]
         episode[f"videos/{key}/file_index"] = [0]
-        episode[f"videos/{key}/from_timestamp"] = [0.0]
-        episode[f"videos/{key}/to_timestamp"] = [frames / payload["fps"]]
+        episode[f"videos/{key}/from_timestamp"] = [10.0]
+        episode[f"videos/{key}/to_timestamp"] = [10.0 + frames / payload["fps"]]
         video = root / "videos" / key / "chunk-000" / "file-000.mp4"
         video.parent.mkdir(parents=True)
         video.touch()
@@ -136,21 +147,38 @@ def test_conversion_resolves_videos_from_shard_directory(
     (root / "data/chunk-000").mkdir(parents=True)
     pq.write_table(pa.table({"episode_index": [3] * frames, **vectors}), root / "data/chunk-000/file-000.parquet")
 
-    output = tmp_path / "scratch/shards" if custom_output else local / "seedomni"
+    output = tmp_path / "scratch/shards" if custom_output else local / "seedomni_windows"
     argv = ["convert_cosmos3_droid.py", "--local_dir", str(local)]
     if custom_output:
         argv.extend(["--output_dir", str(output)])
     monkeypatch.setattr(sys, "argv", argv)
     convert_droid()
-    row = pq.read_table(output / "shard-00000.parquet").to_pylist()[0]
-    assert row["videos"] == json.loads(row["conversations"])["videos"]
-    assert all(not Path(path).is_absolute() for path in row["videos"])
-    _, media = conv_preprocess(row["source_name"], row["conversations"], {}, train_path=str(output))
-    assert {Path(ref["path"]) for ref in media["video"]} == set(root.rglob("*.mp4"))
+    assert not list(output.rglob("*.mp4"))
+    for directory, steps in (("wam", 32), ("dynamics", 16)):
+        table = pq.read_table(output / directory)
+        assert table.schema.field("joint_action").type == pa.list_(pa.list_(pa.float32()))
+        rows = table.to_pylist()
+        assert [row["window_start"] for row in rows] == list(range(frames - steps))
+        assert all(row["videos"] == rows[0]["videos"] for row in rows)
+        assert all(not Path(path).is_absolute() for path in rows[0]["videos"])
+        assert rows[0]["joint_action"][1:] == rows[1]["joint_action"][:-1]
+        assert len(rows[0]["joint_action"]) == len(rows[0]["gripper_action"]) == steps
+        last = rows[-1]
+        if directory == "wam":
+            assert last["joint_state"] == [[17.0] * 7] and "cartesian_state" not in last
+        else:
+            assert len(last["cartesian_state"]) == 17 and "joint_state" not in last
+            assert last["cartesian_state"][-1][0] == pytest.approx(0.39)
+        mode = "wam" if directory == "wam" else "forward_dynamics"
+        _, media = conv_preprocess(last["source_name"], last, last, data_dir=str(local), mode=mode)
+        assert {Path(ref["path"]) for ref in media["video"]} == set(root.rglob("*.mp4"))
+        for ref in media["video"]:
+            assert ref["start"] == pytest.approx(10 + (frames - steps - 1) / 15)
+            assert ref["end"] == pytest.approx(10 + frames / 15)
 
 
 def test_joint_action_prepends_state_flips_the_gripper_and_pads():
-    action, raw_dim = _joint_action(_payload(), 0, _POLICY_CHUNK, include_state=True)
+    action, raw_dim = _joint_action(_window(), include_state=True)
     assert raw_dim == _JOINT_RAW_DIM
     assert action.shape == (_POLICY_CHUNK + 1, _ACTION_DIM)
     assert torch.count_nonzero(action[:, _JOINT_RAW_DIM:]) == 0
@@ -161,7 +189,7 @@ def test_joint_action_prepends_state_flips_the_gripper_and_pads():
 
 
 def test_ee_action_is_the_opencv_corrected_frame_delta():
-    action, raw_dim = _ee_action(_payload(), 0, _DYNAMICS_CHUNK)
+    action, raw_dim = _ee_action(_window(_DYNAMICS_CHUNK))
     assert raw_dim == _EE_RAW_DIM
     assert action.shape == (_DYNAMICS_CHUNK, _ACTION_DIM)
     # Identity euler, +1 cm along x each frame. The OpenCV correction rotates that step.
@@ -174,10 +202,8 @@ def test_ee_action_is_the_opencv_corrected_frame_delta():
     torch.testing.assert_close(action[:, 9], torch.full((_DYNAMICS_CHUNK,), 0.75))
 
 
-def test_droid_row_orders_wrist_then_exteriors_and_joins_train_path():
-    payload = _payload()
-    train_path = "/data/DROID_mini/seedomni"
-    constructed, media = conv_preprocess("cosmos3_droid", json.dumps(payload), {}, train_path=train_path)
+def test_droid_row_orders_wrist_then_exteriors_and_joins_data_dir():
+    constructed, media = _preprocess(_window())
     assert constructed[0][1] == ("text", "pour the cup")
     assert [turn[1][2][STITCH_ROW_KEY] for turn in constructed[1:4]] == [0, 1, 1]
     assert [turn[1][2][STITCH_COL_KEY] for turn in constructed[1:4]] == [0, 0, 1]
@@ -206,20 +232,14 @@ def test_droid_row_orders_wrist_then_exteriors_and_joins_train_path():
 
 
 def test_unannotated_task_placeholder_is_an_empty_caption():
-    payload = _payload()
+    payload = _window()
     payload["task"] = "|  |"
-    constructed, _ = conv_preprocess("cosmos3_droid", json.dumps(payload), {}, train_path="/data/DROID_mini/seedomni")
+    constructed, _ = _preprocess(payload)
     assert constructed[0][1][1] == ""
 
 
 def test_forward_dynamics_uses_the_ten_dimensional_delta():
-    constructed, media = conv_preprocess(
-        "cosmos3_droid",
-        _payload(split="failure"),
-        {},
-        train_path="/data/DROID_mini/seedomni",
-        mode="forward_dynamics",
-    )
+    constructed, media = _preprocess(_window(_DYNAMICS_CHUNK, split="failure"), mode="forward_dynamics")
     assert constructed[-1][1][2][ACTION_MODE_KEY] == "forward_dynamics"
     assert constructed[-1][1][2][RAW_ACTION_DIM_KEY] == _EE_RAW_DIM
     assert tuple(constructed[-1][1][1].shape) == (_DYNAMICS_CHUNK, _ACTION_DIM)
@@ -228,42 +248,42 @@ def test_forward_dynamics_uses_the_ten_dimensional_delta():
 
 def test_policy_refuses_a_failure_episode():
     with pytest.raises(ValueError, match="success/"):
-        conv_preprocess("cosmos3_droid", _payload(split="failure"), {}, train_path="/data/DROID_mini/seedomni")
+        _preprocess(_window(split="failure"))
 
 
 def test_a_later_window_starts_at_that_frame():
-    constructed, media = conv_preprocess(
-        "cosmos3_droid",
-        _payload(),
-        {"window_start": 2},
-        train_path="/data/DROID_mini/seedomni",
-    )
+    constructed, media = _preprocess(_window(start=2))
     assert media["video"][0]["start"] == pytest.approx(2 / 15.0)
     action = constructed[-1][1][1]
     torch.testing.assert_close(action[0, :7], torch.full((7,), 12.0))
     torch.testing.assert_close(action[1, :7], torch.full((7,), 0.2))
 
 
-def test_relative_video_paths_require_train_path():
-    with pytest.raises(ValueError, match="data.train_path"):
-        conv_preprocess("cosmos3_droid", _payload(), {})
+def test_relative_video_paths_require_data_dir() -> None:
+    row = _window()
+    with pytest.raises(ValueError, match="data.mm_configs.data_dir"):
+        conv_preprocess("cosmos3_droid", row, row)
 
 
-def test_windows_cover_every_start_and_policy_skips_failure():
-    rows = [_payload(frames=40), _payload(frames=20), _payload(frames=40, split="failure")]
+def test_rejects_episode_rows_and_mismatched_shards() -> None:
+    with pytest.raises(ValueError, match="Reconvert"):
+        _preprocess({"conversations": "{}"})
+    with pytest.raises(ValueError, match="dynamics/"):
+        _preprocess(_window(), mode="forward_dynamics")
+    with pytest.raises(ValueError, match="wam/"):
+        _preprocess(_window(_DYNAMICS_CHUNK))
+    with pytest.raises(ValueError, match="concrete"):
+        _preprocess(_window(), mode="joint")
 
-    class _Rows:
-        def __len__(self) -> int:
-            return len(rows)
 
-        def __getitem__(self, index: int) -> dict:
-            return {"conversations": rows[index]}
-
-    policy = index_droid_windows(_Rows(), "wam")
-    assert len(policy) == 40 - _POLICY_CHUNK
-    assert policy[3]["window_start"] == 3
-    dynamics = index_droid_windows(_Rows(), "forward_dynamics")
-    assert len(dynamics) == (40 - _DYNAMICS_CHUNK) + (20 - _DYNAMICS_CHUNK) + (40 - _DYNAMICS_CHUNK)
+def test_windows_cover_every_start_and_policy_skips_failure(tmp_path: Path) -> None:
+    rows = [_episode(frames=33), _episode(frames=17), _episode(frames=40, split="failure")]
+    _write_shards(rows, tmp_path, 1)
+    policy = pq.read_table(tmp_path / "wam")
+    assert policy["split"].to_pylist() == ["success"]
+    assert policy["window_start"].to_pylist() == [0]
+    dynamics = pq.read_table(tmp_path / "dynamics")
+    assert dynamics["window_start"].to_pylist() == [*range(17), 0, *range(24)]
 
 
 @pytest.mark.parametrize(
@@ -274,7 +294,7 @@ def test_windows_cover_every_start_and_policy_skips_failure():
         ("inverse_dynamics", None, 2 * (40 - 16), 16, 8),
     ],
 )
-def test_registered_builder_and_transform_use_the_same_mode(
+def test_mapping_loads_each_window_as_one_sample(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -283,11 +303,9 @@ def test_registered_builder_and_transform_use_the_same_mode(
     steps: int,
     width: int,
 ) -> None:
-    root = tmp_path / "seedomni"
-    root.mkdir()
-    rows = [json.dumps(_payload(split=split)) for split in ("success", "failure")]
-    pq.write_table(pa.table({"conversations": rows, "source_name": ["cosmos3_droid"] * 2}), root / "data.parquet")
-    config = {"mode": mode, "modes": {"cosmos3_droid": override} if override else {}}
+    _write_shards([_episode(), _episode(split="failure")], tmp_path, 1)
+    root = tmp_path / ("wam" if (override or mode) == "wam" else "dynamics")
+    config = {"mode": mode, "modes": {"cosmos3_droid": override} if override else {}, "data_dir": str(tmp_path)}
     transform = build_data_transform("seedomni", **config)
 
     def fetch_views(refs: list[dict[str, Any]], **kwargs: Any) -> list[tuple[VideoInputs, dict]]:
@@ -298,7 +316,7 @@ def test_registered_builder_and_transform_use_the_same_mode(
         return [(_frames(1, 1), {}) for _ in refs]
 
     monkeypatch.setitem(MEDIA_FETCHERS, "video", fetch_views)
-    dataset = build_dataset("cosmos3_droid", train_path=str(root), transform=transform, mm_configs=config, seed=17)
+    dataset = build_dataset("mapping", train_path=str(root), transform=transform, source_name="cosmos3_droid", seed=17)
     assert isinstance(dataset, MappingDataset)
     assert len(dataset) == count and dataset.seed == 17
     sample = dataset[-1][0]["conversation_list"]
@@ -309,26 +327,9 @@ def test_registered_builder_and_transform_use_the_same_mode(
     assert action.meta[RAW_ACTION_DIM_KEY] == width
     assert action.value.shape == (steps, 64)
 
-    episodes = build_dataset("mapping", train_path=str(root), source_name="cosmos3_droid", mm_configs=config)
-    assert len(episodes) == 2
-    with pytest.raises(ValueError, match="datasets_type=cosmos3_droid"):
-        transform(episodes[0])
-
-
-def test_droid_preprocessor_resolves_mode_without_a_dataset_builder() -> None:
-    turns, _ = conv_preprocess(
-        "cosmos3_droid",
-        _payload(split="failure"),
-        {"window_start": 1},
-        train_path="/data/DROID_mini/seedomni",
-        mode="wam",
-        modes={"cosmos3_droid": "forward_dynamics"},
-    )
-    assert turns[-1][1][2][ACTION_MODE_KEY] == "forward_dynamics"
-
 
 def test_concat_puts_the_wrist_above_the_exterior_row():
-    constructed, _ = conv_preprocess("cosmos3_droid", _payload(), {}, train_path="/data/DROID_mini/seedomni")
+    constructed, _ = _preprocess(_window())
     decoded = {
         "video": [
             (_frames(1, COSMOS3_DROID_POLICY_VIDEO_FRAMES), {}),

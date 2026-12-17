@@ -66,7 +66,6 @@ from ...checkpoint import layout
 from ...data import build_dataloader, build_dataset
 from ...data import seed_omni as _seed_omni_data  # noqa: F401  (registers data_type="seedomni" and its preprocessors)
 from ...data.data_transform import build_data_transform
-from ...data.dataset import MappingDataset
 from ...data.seed_omni.collator import SeedOmniCollator
 from ...distributed.async_offload import reset_async_activation_offload
 from ...distributed.offloading import build_activation_offloading_context
@@ -320,10 +319,9 @@ class OmniTrainer:
             **asdict(args.data),
         )
         dataset_length = None if not hasattr(self.train_dataset, "__len__") else len(self.train_dataset)
-        is_mapping = isinstance(self.train_dataset, MappingDataset)
-        if is_mapping:
+        if args.data.datasets_type == "mapping":
             dataset_length = dataset_length / args.model.accelerator.dp_size
-        args.compute_train_steps(dataset_length, is_mapping=is_mapping)
+        args.compute_train_steps(dataset_length)
         self.train_steps = args.train_steps
 
     def _build_collate_fn(self) -> None:

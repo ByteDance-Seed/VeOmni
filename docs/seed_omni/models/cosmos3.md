@@ -27,7 +27,7 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`.
 | `train/online_t2v.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
 | `train/offline_embedding_t2v.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
 | `train/offline_training_t2v.yaml` | T2V stage 2 of 2: train on that cache. |
-| `train/droid.yaml` | DROID SFT. Select `wam` (default) or `forward_dynamics` with `--data.mm_configs.mode`. |
+| `train/droid.yaml` | DROID SFT. Select `wam` (default) or `forward_dynamics` with `--data.mm_configs.mode` and the corresponding `--data.train_path`. |
 | `train/modules_t2v.yaml` | Four T2V modules, omitting `cosmos3_action`. |
 | `train/modules_droid.yaml` | All five modules for DROID. `sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`. |
 | `train/modules_offline_embedding_t2v.yaml` | The VAE alone, for T2V stage 1. |
@@ -108,11 +108,20 @@ row per clip:
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 
-`train/droid.yaml` uses `data.datasets_type: cosmos3_droid` to index every valid stride-1 window in the episode parquet shards. The builder returns a map-style dataset, so the distributed sampler shuffles and resumes by window. For older recipes, change `datasets_type` from `mapping` to `cosmos3_droid`. The shards do not need reconversion. Plain `mapping`, iterable and multisource loaders do not expand episodes.
+`train/droid.yaml` uses `data.datasets_type: mapping` and `data.source_name: cosmos3_droid`. Convert the original DROID `success/` and `failure/` trees once, even if you already have episode-level shards. The converter writes one Parquet row per valid stride-1 window so the standard sampler shuffles, shards and resumes by window. It never copies or cuts the MP4s.
 
-`data.source_name: cosmos3_droid` selects the window preprocessor. Both indexing and preprocessing use `data.mm_configs.mode`, overridden by `data.mm_configs.modes.cosmos3_droid` when present. `wam` keeps `success/` episodes, builds a 32-step 8-D joint command, and prepends the joint state at the window's first frame, so the clip is 33 frames. `forward_dynamics` keeps both splits and builds the 16-step 10-D end-effector delta.
+```bash
+python scripts/seed_omni/data/convert_cosmos3_droid.py --local_dir dataset/DROID_mini
+```
 
-Both modes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The preprocessor reads the full 640×360 schema and resolves relative mp4 paths against `data.train_path`. The VAE preprocessor stitches the wrist on top of the two exterior views.
+The output defaults to `<local_dir>/seedomni_windows`. Pass `--output_dir` to write to a fresh directory elsewhere. Point `data.train_path` at **one** of its two subdirectories:
+
+- `wam/` contains 33-frame windows from `success/`. The preprocessor prepends the initial joint state to 32 steps of 8-D joint commands.
+- `dynamics/` contains 17-frame windows from both splits. `forward_dynamics` computes 16 steps of 10-D end-effector deltas from the 17 poses and gripper commands. `inverse_dynamics` can read the same rows for 16 steps of joint commands.
+
+Set `data.mm_configs.data_dir` to the original `--local_dir`, not the shard directory. Each row stores relative camera paths, episode timestamps, a frame offset (`window_start`) and the numeric slices for that window. Only video timestamps use the offset at training time. `data.mm_configs.modes.cosmos3_droid`, if present, overrides `data.mm_configs.mode`.
+
+Both recipes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The VAE preprocessor stitches the wrist on top of the two exterior views.
 
 Where each step of the data pipeline happens:
 
@@ -157,13 +166,14 @@ preprocessor.
 
 ## 4. Training
 
-Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. Place the DROID shards under `dataset/DROID_mini/seedomni` or pass `--data.train_path /path/to/seedomni`. When switching from WAM to forward dynamics, change the checkpoint directory and run name along with the mode to keep the two runs separate.
+Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. When switching from WAM to forward dynamics, change the shard directory, mode, checkpoint directory and run name together.
 
 ```bash
 cfg=configs/seed_omni/Cosmos3/cosmos3_nano/train
 bash train.sh tasks/omni/train_omni.py "$cfg/online_t2v.yaml"
 bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml"
 bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml" \
+  --data.train_path dataset/DROID_mini/seedomni_windows/dynamics \
   --data.mm_configs.mode forward_dynamics \
   --train.checkpoint.output_dir outputs/cosmos3_nano_droid_forward_dynamics \
   --train.wandb.name cosmos3_nano_droid_forward_dynamics

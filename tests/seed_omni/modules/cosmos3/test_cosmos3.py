@@ -1471,6 +1471,8 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     argv = ["train_omni.py", str(root / "droid.yaml")]
     if mode == "forward_dynamics":
         argv += [
+            "--data.train_path",
+            "dataset/DROID_mini/seedomni_windows/dynamics",
             "--data.mm_configs.mode",
             mode,
             "--train.checkpoint.output_dir",
@@ -1480,7 +1482,11 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
         ]
     monkeypatch.setattr(sys, "argv", argv)
     args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
-    assert args.data.datasets_type == args.data.source_name == "cosmos3_droid"
+    assert args.data.dataset_name == args.data.datasets_type == "mapping"
+    assert args.data.source_name == "cosmos3_droid"
+    assert args.data.mm_configs["data_dir"] == "dataset/DROID_mini"
+    directory = "wam" if mode == "wam" else "dynamics"
+    assert args.data.train_path == f"dataset/DROID_mini/seedomni_windows/{directory}"
     assert args.data.mm_configs["mode"] == mode
     assert args.data.mm_configs["fps"] is None
     assert not Path(args.data.train_path).is_absolute()

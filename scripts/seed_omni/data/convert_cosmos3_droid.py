@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Convert a local Cosmos3-DROID tree into SeedOmni parquet shards.
+"""Write one SeedOmni mapping row per stride-1 Cosmos3-DROID window.
 
-The tree is the Cosmos3-DROID layout, ``success/`` and ``failure/`` beside each
-other. A directory named ``DROID_mini`` is only a local partial copy; every
-episode whose data parquet is present is written with the full column schema.
-Download the files first. This script does not download.
-
-Mp4 paths are relative to the shard directory. With the default output
-``<local_dir>/seedomni``, the rows store ``../success/videos/.../file.mp4``.
+``wam/`` contains 33-frame success windows. ``dynamics/`` contains 17-frame
+windows from both splits for forward and inverse dynamics. Only numeric
+slices and metadata repeat. MP4 paths are relative to ``--local_dir``
+(``data.mm_configs.data_dir``), independent of the shard destination.
 
 ::
 
@@ -19,9 +16,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,8 +29,15 @@ import pyarrow.parquet as pq
 
 COSMOS3_DROID_SOURCE = "cosmos3_droid"
 _SPLITS = ("success", "failure")
-_MIN_FRAMES = 17
+_WAM_STEPS = 32
+_DYNAMICS_STEPS = 16
 _DEFAULT_NUM_SHARDS = 16
+_BATCH_ROWS = 4096
+_JOINT_ACTION = "action.joint_position"
+_GRIPPER_ACTION = "action.gripper_position"
+_JOINT_STATE = "observation.state.joint_positions"
+_GRIPPER_STATE = "observation.state.gripper_position"
+_CARTESIAN_STATE = "observation.state.cartesian_position"
 _EPISODE_COLUMNS = (
     "episode_index",
     "tasks",
@@ -65,17 +69,6 @@ class _EpisodeRef:
 def _video_keys(info: Mapping[str, Any]) -> tuple[str, ...]:
     features = info.get("features") or {}
     return tuple(name for name, spec in features.items() if isinstance(spec, Mapping) and spec.get("dtype") == "video")
-
-
-def _vector_keys(info: Mapping[str, Any], *prefixes: str) -> tuple[str, ...]:
-    features = info.get("features") or {}
-    chosen = []
-    for name, spec in features.items():
-        if not isinstance(spec, Mapping) or spec.get("dtype") == "video":
-            continue
-        if any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes):
-            chosen.append(name)
-    return tuple(chosen)
 
 
 def _read_info(root: Path) -> dict[str, Any]:
@@ -159,34 +152,88 @@ def _vector(value: Any) -> list[float]:
     raise TypeError(f"Cannot read an action vector from {type(value).__name__}.")
 
 
-def _write_shards(rows: Sequence[Mapping[str, Any]], output_dir: Path, num_shards: int) -> list[str]:
+def _window_rows(episode: Mapping[str, Any], steps: int) -> Iterator[dict[str, Any]]:
+    """Keep the episode offset for the cameras, but store window-local numeric arrays."""
+    vectors = episode["vectors"]
+    metadata = {key: value for key, value in episode.items() if key != "vectors"}
+    for start in range(len(vectors[_JOINT_ACTION]) - steps):
+        end = start + steps
+        row = {
+            **metadata,
+            "window_start": start,
+            "joint_action": vectors[_JOINT_ACTION][start:end],
+            "gripper_action": vectors[_GRIPPER_ACTION][start:end],
+        }
+        if steps == _WAM_STEPS:
+            row["joint_state"] = vectors[_JOINT_STATE][start : start + 1]
+            row["gripper_state"] = vectors[_GRIPPER_STATE][start : start + 1]
+        else:
+            row["cartesian_state"] = vectors[_CARTESIAN_STATE][start : end + 1]
+        yield row
+
+
+def _window_schema(wam: bool) -> pa.Schema:
+    matrix = pa.list_(pa.list_(pa.float32()))
+    fields = {
+        "source_name": pa.string(),
+        "task": pa.string(),
+        "fps": pa.float64(),
+        "episode_index": pa.int64(),
+        "split": pa.string(),
+        "video_keys": pa.list_(pa.string()),
+        "videos": pa.list_(pa.string()),
+        "video_from_timestamps": pa.list_(pa.float64()),
+        "video_to_timestamps": pa.list_(pa.float64()),
+        "window_start": pa.int32(),
+        "joint_action": matrix,
+        "gripper_action": matrix,
+    }
+    if wam:
+        fields.update(joint_state=matrix, gripper_state=matrix)
+    else:
+        fields["cartesian_state"] = matrix
+    return pa.schema(fields)
+
+
+def _write_shards(episodes: Iterable[Mapping[str, Any]], output_dir: Path, num_shards: int) -> None:
     if num_shards < 1:
         raise ValueError(f"num_shards must be positive, got {num_shards}.")
-    if not rows:
-        raise ValueError("No eligible DROID episodes to write. Check the input splits and episode lengths.")
     if any(output_dir.rglob("*.parquet")):
         raise FileExistsError(f"{output_dir} already contains parquet files. Choose a fresh output directory.")
-    buckets: list[list[Mapping[str, Any]]] = [[] for _ in range(num_shards)]
-    for index, row in enumerate(rows):
-        buckets[index % num_shards].append(row)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    written = []
-    for index, bucket in enumerate(buckets):
-        if not bucket:
-            continue
-        path = output_dir / f"shard-{index:05d}.parquet"
-        conversations = [json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in bucket]
-        videos = [row["videos"] for row in bucket]
-        table = pa.table(
-            {
-                "source_name": pa.array([COSMOS3_DROID_SOURCE] * len(bucket), type=pa.string()),
-                "conversations": pa.array(conversations, type=pa.string()),
-                "videos": pa.array(videos, type=pa.list_(pa.string())),
-            }
-        )
-        pq.write_table(table, path)
-        written.append(str(path))
-    return written
+    # Keep adjacent windows together for compression. Never materialize all windows in RAM.
+    counts = {"wam": 0, "dynamics": 0}
+    buffers: dict[str, list[dict[str, Any]]] = {name: [] for name in counts}
+    writers: dict[Path, pq.ParquetWriter] = {}
+    with ExitStack() as stack:
+
+        def flush(name: str) -> None:
+            rows = buffers[name]
+            if not rows:
+                return
+            index = (counts[name] // _BATCH_ROWS) % num_shards
+            path = output_dir / name / f"shard-{index:05d}.parquet"
+            table = pa.Table.from_pylist(rows, schema=_window_schema(name == "wam"))
+            if path not in writers:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                writers[path] = stack.enter_context(pq.ParquetWriter(path, table.schema, compression="zstd"))
+            writers[path].write_table(table)
+            counts[name] += len(rows)
+            rows.clear()
+
+        for episode in episodes:
+            for name, steps in (("wam", _WAM_STEPS), ("dynamics", _DYNAMICS_STEPS)):
+                if name == "wam" and episode["split"] != "success":
+                    continue
+                for row in _window_rows(episode, steps):
+                    buffers[name].append(row)
+                    if len(buffers[name]) == _BATCH_ROWS:
+                        flush(name)
+        for name in counts:
+            flush(name)
+    if not writers:
+        raise ValueError("No eligible DROID episodes to write. Check the input splits and episode lengths.")
+    for name, count in counts.items():
+        print(f"{name}: {count} windows under {output_dir / name}", flush=True)
 
 
 def present_episodes(root: Path, episodes: Sequence[_EpisodeRef]) -> list[_EpisodeRef]:
@@ -199,45 +246,48 @@ def present_episodes(root: Path, episodes: Sequence[_EpisodeRef]) -> list[_Episo
     for episode in episodes:
         grouped[(episode.data_chunk, episode.data_file)].append(episode)
     present = []
+    checked: set[Path] = set()
     for (chunk, file_index), group in sorted(grouped.items()):
         data_path = root / "data" / f"chunk-{chunk:03d}" / f"file-{file_index:03d}.parquet"
         if not data_path.is_file():
             continue
         for episode in group:
-            missing = [path for video in episode.videos if not (path := _video_path(root, video)).is_file()]
+            paths = {_video_path(root, video) for video in episode.videos} - checked
+            missing = [path for path in paths if not path.is_file()]
             if missing:
                 listed = ", ".join(str(path) for path in missing)
                 raise FileNotFoundError(
                     f"Episode {episode.episode_index} is in {data_path.name} but its video is missing: {listed}"
                 )
-            if episode.length < _MIN_FRAMES:
+            checked.update(paths)
+            if episode.length <= _DYNAMICS_STEPS:
                 continue
             present.append(episode)
     return present
 
 
-def rows_for_split(root: Path, *, output_dir: Path) -> list[dict[str, Any]]:
-    relative_root = Path(os.path.relpath(root, output_dir))
+def _episodes_for_split(root: Path) -> Iterator[dict[str, Any]]:
     info = _read_info(root)
     video_keys = _video_keys(info)
-    action_keys = _vector_keys(info, "action")
-    state_keys = _vector_keys(info, "observation.state")
-    if not video_keys or not action_keys or not state_keys:
-        raise ValueError(f"{root} info.json is missing video, action, or observation.state features.")
+    if not video_keys:
+        raise ValueError(f"{root} info.json is missing video features.")
+    keys = [_JOINT_ACTION, _GRIPPER_ACTION, _CARTESIAN_STATE]
+    if root.name == "success":
+        keys.extend([_JOINT_STATE, _GRIPPER_STATE])
     episodes = present_episodes(root, _read_episodes(root, video_keys))
+    print(f"{root.name}: {len(episodes)} episodes", flush=True)
     grouped: dict[tuple[int, int], list[_EpisodeRef]] = defaultdict(list)
     for episode in episodes:
         grouped[(episode.data_chunk, episode.data_file)].append(episode)
-    rows = []
     for (chunk, file_index), group in sorted(grouped.items()):
         data_path = root / "data" / f"chunk-{chunk:03d}" / f"file-{file_index:03d}.parquet"
-        columns = ["episode_index", *action_keys, *state_keys]
+        columns = ["episode_index", *keys]
         table = pq.read_table(data_path, columns=columns)
         ids = [_scalar_int(value) for value in table.column("episode_index").to_pylist()]
         indexes: dict[int, list[int]] = defaultdict(list)
         for index, episode_id in enumerate(ids):
             indexes[episode_id].append(index)
-        stored = {key: table.column(key).to_pylist() for key in (*action_keys, *state_keys)}
+        stored = {key: table.column(key).to_pylist() for key in keys}
         for episode in group:
             frame_indexes = indexes.get(episode.episode_index, [])
             if len(frame_indexes) != episode.length:
@@ -245,59 +295,35 @@ def rows_for_split(root: Path, *, output_dir: Path) -> list[dict[str, Any]]:
                     f"Episode {episode.episode_index} in {data_path} has {len(frame_indexes)} frames, "
                     f"metadata says {episode.length}."
                 )
-            rows.append(
-                _row(
-                    relative_root, root.name, info, episode, video_keys, action_keys, state_keys, stored, frame_indexes
-                )
-            )
+            yield {
+                "source_name": COSMOS3_DROID_SOURCE,
+                "task": episode.task,
+                "fps": float(info["fps"]),
+                "episode_index": episode.episode_index,
+                "split": root.name,
+                "video_keys": list(video_keys),
+                "videos": [_video_path(Path(root.name), video).as_posix() for video in episode.videos],
+                "video_from_timestamps": [video.start for video in episode.videos],
+                "video_to_timestamps": [video.end for video in episode.videos],
+                "vectors": {key: [_vector(stored[key][index]) for index in frame_indexes] for key in keys},
+            }
         del table, stored
-    return rows
-
-
-def _row(
-    relative_root: Path,
-    split_name: str,
-    info: Mapping[str, Any],
-    episode: _EpisodeRef,
-    video_keys: tuple[str, ...],
-    action_keys: tuple[str, ...],
-    state_keys: tuple[str, ...],
-    stored: dict[str, list[Any]],
-    frame_indexes: list[int],
-) -> dict[str, Any]:
-    return {
-        "task": _task_text(episode.task),
-        "fps": float(info["fps"]),
-        "episode_index": episode.episode_index,
-        "split": split_name,
-        "video_keys": list(video_keys),
-        "videos": [_video_path(relative_root, video).as_posix() for video in episode.videos],
-        "video_from_timestamps": [video.start for video in episode.videos],
-        "video_to_timestamps": [video.end for video in episode.videos],
-        "action": {key: [_vector(stored[key][index]) for index in frame_indexes] for key in action_keys},
-        "state": {key: [_vector(stored[key][index]) for index in frame_indexes] for key in state_keys},
-    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--local_dir", required=True, help="DROID root containing success/ and failure/.")
-    parser.add_argument("--output_dir", default=None, help="Shard directory. Defaults to <local_dir>/seedomni.")
+    parser.add_argument("--output_dir", help="Fresh shard directory. Defaults to <local_dir>/seedomni_windows.")
     parser.add_argument("--num_shards", type=int, default=_DEFAULT_NUM_SHARDS)
     args = parser.parse_args()
 
     local_dir = Path(args.local_dir)
-    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni"
+    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni_windows"
     roots = [local_dir / split for split in _SPLITS if (local_dir / split / "meta" / "info.json").is_file()]
     if not roots:
         raise SystemExit(f"No success/ or failure/ dataset under {local_dir}.")
-    rows: list[dict[str, Any]] = []
-    for root in roots:
-        split_rows = rows_for_split(root, output_dir=output_dir)
-        print(f"{root.name}: {len(split_rows)} episodes", flush=True)
-        rows.extend(split_rows)
-    written = _write_shards(rows, output_dir, args.num_shards)
-    print(f"wrote {len(written)} shards under {output_dir}", flush=True)
+    episodes = (episode for root in roots for episode in _episodes_for_split(root))
+    _write_shards(episodes, output_dir, args.num_shards)
 
 
 if __name__ == "__main__":
