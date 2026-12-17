@@ -92,24 +92,31 @@ def check_cp_platform_support(config: object) -> None:
     field_sites = {
         "dsa_indexer_implementation": (
             ("dsa_indexer", "deepseek_v4"),
-            [f"layers.{layer_idx}.indexer" for layer_idx in sparse_layers] or [None],
+            [f"layers.{layer_idx}.indexer" for layer_idx in sparse_layers],
         ),
         "dsa_attention_implementation": (
             ("dsa_attention", "deepseek_v4"),
-            [f"layers.{layer_idx}.attn" for layer_idx in (*all_layers, *mtp_layers)] or [None],
+            [f"layers.{layer_idx}.attn" for layer_idx in (*all_layers, *mtp_layers)],
         ),
     }
     for field, implementations in _NPU_CP_DSA_IMPLEMENTATIONS.items():
         selection = getattr(ops_config, field)
         (op_name, variant), sites = field_sites[field]
-        for site in sites:
-            raw = selection.resolve(site)[0] if isinstance(selection, OpsSelection) else selection
+        if sites:
+            site_impls: list[tuple[str | None, str | None]] = [
+                (site, selection.resolve(site)[0] if isinstance(selection, OpsSelection) else selection)
+                for site in sites
+            ]
+        else:
+            raw_candidates = selection.all_impls() if isinstance(selection, OpsSelection) else [selection]
+            site_impls = [(None, raw) for raw in raw_candidates]
+        for site, raw in site_impls:
             impl = resolve_op(op_name, variant, None).impl if raw is None else raw
             if impl not in implementations:
                 allowed = " or ".join(sorted(implementations))
+                where = f"site {site!r} resolved to {impl!r} from {selection!r}" if site else f"got {selection!r}"
                 raise NotImplementedError(
-                    f"Context parallelism on Ascend/NPU requires {field} to be {allowed}; "
-                    f"site {site!r} resolved to {impl!r} from {selection!r}. "
+                    f"Context parallelism on Ascend/NPU requires {field} to be {allowed}; {where}. "
                     "The CANN implementations serve CP's local-query/global-KV layout; set it in "
                     "configs/text/deepseek_v4_npu.yaml, or set cp_size=1."
                 )
