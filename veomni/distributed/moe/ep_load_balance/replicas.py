@@ -822,16 +822,6 @@ class _Qwen3_5MoEEPLoadBalancer:
     def optimize_memory(self) -> bool:
         return self.buffer_pool is not None
 
-    def build_plan(self, selected_experts: torch.Tensor, *, _input_error: ValueError | None = None) -> EPBalancePlan:
-        return build_ep_balance_plan(
-            selected_experts=selected_experts,
-            num_experts=self.num_experts,
-            ep_group=self.ep_group,
-            max_replicas_per_rank=self.max_replicas_per_rank,
-            _input_error=_input_error,
-            _retain_host_routing=self.optimize_memory,
-        )
-
 
 def attach_ep_load_balancers(model: nn.Module, max_replicas_per_rank: int, *, optimize_memory: bool = False) -> int:
     """Attach a private planner to each expert module that declares replica support."""

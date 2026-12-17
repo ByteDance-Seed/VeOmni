@@ -32,13 +32,9 @@ Use the same checkpoint, data order, optimizer and accelerator configuration.
 
 ## Execution and precision
 
-- The planner gathers actual token histograms, chooses deterministic temporary
-  replicas and assigns concrete occurrences without changing router weights.
-- Custom planners must run matching collectives on all EP ranks. After they
-  return, one EP metadata exchange checks each sender's counts per physical
-  expert, the ordered replicas and their transfer sizes. All ranks reject
-  inconsistent plans before moving weights or tokens. The built-in planner
-  uses its original histogram exchange alone.
+- Dispatch uses only the built-in Qwen3.5-MoE planner. It gathers token
+  histograms once, chooses deterministic temporary replicas and assigns
+  concrete occurrences without changing router weights.
 - Qwen3.5 expert modules declare replica support. The job configuration prepares
   an EP setup action that attaches the controllers after EP and FSDP2 wrapping.
   Each expert module passes its controller to its selected fused implementation.

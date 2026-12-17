@@ -1,6 +1,5 @@
 """Exercise EP route preservation, replica exchange and gradient ownership."""
 
-from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import call, patch
@@ -13,9 +12,6 @@ import torch.multiprocessing as mp
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.moe import comm, ep_load_balance
 from veomni.distributed.moe.ep_load_balance import buffer as ep_buffer
-from veomni.distributed.moe.ep_load_balance.dispatch import _validate_ep_balance_dispatch
-from veomni.distributed.moe.ep_load_balance.replicas import _Qwen3_5MoEEPLoadBalancer
-from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, create_stream, get_device_type, get_torch_device
 
 
@@ -53,43 +49,6 @@ def _check_exchange(group, ids, skewed):
     torch.testing.assert_close(weight.grad, expected.float(), rtol=0, atol=0)
 
 
-def _check_dispatch_guards(group):
-    controller = _Qwen3_5MoEEPLoadBalancer(group, 4, 1, 0)
-    ids = torch.tensor([[0, 1], [0, 2]])
-    gate, down = torch.empty(2, 4, 3), torch.empty(2, 3, 2)
-    # A bad weight on one rank must stop both peers before replica P2P.
-    with pytest.raises(ValueError, match="expert-row count|non-negative"):
-        _validate_ep_balance_dispatch(4, ids, gate, down[:1] if dist.get_rank(group) else down, controller)
-    valid = _validate_ep_balance_dispatch(4, ids, gate, down, controller)
-    assert valid.replicas
-
-    class Subclass(_Qwen3_5MoEEPLoadBalancer):
-        def build_plan(self, selected_experts, *, _input_error=None):
-            return plan
-
-    custom = SimpleNamespace(ep_group=group, build_plan=lambda selected: plan)
-    physical = valid.selected_physical_experts
-    # Preserve peer totals while moving a remote sender's rows to the wrong slot.
-    counts = valid.tokens_per_local_physical_expert.clone()
-    counts[1, :2] = counts[1, :2].flip(0)
-    replica = valid.replicas[0]
-    for balancer in (custom, Subclass(group, 4, 1, 0)):
-        for invalid, reason in (
-            (
-                replace(valid, selected_physical_experts=physical.flip(1), _host_routing=(physical, ids)),
-                "logical expert",
-            ),
-            (replace(valid, tokens_per_local_physical_expert=counts), "receive counts"),
-            (replace(valid, replicas=(replace(replica, moved_tokens=replica.moved_tokens + 1),)), "moved_tokens"),
-        ):
-            # Corrupt rank zero only. The other rank must exit before entering P2P too.
-            plan = invalid if dist.get_rank(group) == 0 else valid
-            with pytest.raises(ValueError, match=f"{reason}|Another EP rank"):
-                _validate_ep_balance_dispatch(4, ids, gate, down, balancer)
-        plan = valid
-        _validate_ep_balance_dispatch(4, ids, gate, down, balancer)
-
-
 def _worker(rank, size, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=size, timeout=timedelta(seconds=45))
     try:
@@ -97,24 +56,22 @@ def _worker(rank, size, rendezvous):
         skewed = torch.tensor([[0, 1], [0, 2], [1, 0], [0, 1]] * 4)
         _check_exchange(dist.group.WORLD, balanced, False)
         _check_exchange(dist.group.WORLD, skewed, True)
-        if size == 4:
-            groups = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
-            _check_exchange(groups[rank % 2], skewed, True)
-        else:
-            state = _init_parallel_state(dp_size=2, dp_shard_size=2, device_type="cpu", extra_parallel_sizes=(2,))
-            with use_parallel_state(state):
-                _check_dispatch_guards(state.ep_group)
+        # Exercise two-rank EP with non-contiguous global ranks in the same spawn.
+        groups = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
+        group = groups[rank % 2]
+        _check_exchange(group, balanced[:2], False)
+        _check_exchange(group, skewed, True)
     finally:
         dist.destroy_process_group()
-        clear_parallel_state()
 
 
-@pytest.mark.parametrize(
-    "world_size",
-    [pytest.param(n, marks=pytest.mark.launch_plan(provider=LaunchSpec(nproc=n, device="cpu"))) for n in (2, 4)],
-)
-def test_replica_exchange_and_gradient_return(tmp_path, world_size):
-    mp.spawn(_worker, args=(world_size, (tmp_path / "executor").as_uri()), nprocs=world_size)
+_GLOO_LAUNCH = LaunchSpec(nproc=4, device="cpu")
+
+
+@pytest.mark.launch_plan(provider=_GLOO_LAUNCH)
+def test_replica_exchange_and_gradient_return(tmp_path):
+    size = _GLOO_LAUNCH.nproc
+    mp.spawn(_worker, args=(size, (tmp_path / "executor").as_uri()), nprocs=size)
 
 
 @pytest.mark.parametrize("coalesces,expected", [(False, [[0, 1, 3], [2, 4]]), (True, [[0, 1, 2, 3, 4]])])
@@ -149,7 +106,11 @@ def test_accelerator_multistream_reuse_and_eviction(capacity):
     streams = [create_stream() for _ in range(2)]
     results = []
     current = api.current_stream()
-    with patch.object(lease.tensor, "record_stream", wraps=lease.tensor.record_stream) as register:
+    events = [ep_buffer.create_event() for _ in streams]
+    with (
+        patch.object(ep_buffer, "create_event", side_effect=events),
+        patch.object(lease.tensor, "record_stream", wraps=lease.tensor.record_stream) as register,
+    ):
         for stream in streams:
             stream.wait_stream(current)
             with api.stream(stream):
@@ -157,8 +118,6 @@ def test_accelerator_multistream_reuse_and_eviction(capacity):
                 lease.record_use()
         assert register.call_args_list == [call(stream) for stream in streams]
     del register  # Release the bound method's reference before testing eviction.
-    events = tuple(lease._events)
-    assert len(events) == 2 and events[0] is not events[1]
     lease.release()
     wait_event = type(current).wait_event
     with patch.object(type(current), "wait_event", autospec=True, side_effect=wait_event) as wait:

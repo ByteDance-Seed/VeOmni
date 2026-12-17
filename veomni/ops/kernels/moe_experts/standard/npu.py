@@ -257,8 +257,8 @@ def npu_ep_fused_moe_forward(
             raise ValueError("Qwen3.5 EP load balancing requires standard SwiGLU.")
         from .....distributed.moe.moe_layer import dispatch_to_ep_with_replicas
 
-        if ep_group is None or ep_group is not load_balancer.ep_group:
-            raise ValueError("NPU EP load balancing requires the entry point and controller to use the same group.")
+        if ep_group is None or ep_group is not get_parallel_state().ep_group:
+            raise ValueError("NPU EP load balancing requires the active expert-parallel process group.")
         gate = fc1_1_2_weight if fc1_1_weight is None and fc1_2_weight is None else None
         return dispatch_to_ep_with_replicas(
             _balanced_experts,
