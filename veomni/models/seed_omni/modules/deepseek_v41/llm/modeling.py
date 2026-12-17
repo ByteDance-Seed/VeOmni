@@ -1166,7 +1166,7 @@ class DeepseekV41Attention(nn.Module):
         self.is_kv_source = layer_idx in config.kv_source_layer_ids
         self.is_index_source = layer_idx in config.index_source_layer_ids
 
-        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads, dtype=torch.float32))
+        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
         quant_dtype = linear_quant_dtype(config)
         linear_impl = resolve_module_op_impl(config, "linear_implementation")
 
@@ -2336,6 +2336,17 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         raise NotImplementedError(
             "deepseek_v41_llm holds no token embedding; set it on deepseek_v41_text_encoder instead."
         )
+
+    @property
+    def device(self) -> torch.device:
+        # Under FSDP2 CPUOffloadPolicy, parameters live on CPU while buffers (rotary inv_freq)
+        # and forward compute live on the accelerator device.
+        param_device = super().device
+        if param_device.type == "cpu":
+            inv_freq = getattr(self.model.rotary_emb, "main_inv_freq", None)
+            if inv_freq is not None and inv_freq.device.type not in ("cpu", "meta"):
+                return inv_freq.device
+        return param_device
 
     def freeze_model(self) -> None:
         trainable = self._trainable_backbone_layer_ids()
