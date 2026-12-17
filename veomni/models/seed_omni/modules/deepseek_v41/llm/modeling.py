@@ -702,16 +702,7 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-class _RotaryTables:
-    """Keep fixed FP32 coefficients outside FSDP2's tuple/dataclass input casts."""
-
-    __slots__ = ("values",)
-
-    def __init__(self, values: tuple[torch.Tensor, torch.Tensor]) -> None:
-        self.values = values
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        return self.values[index]
+_RotaryTables = _generated.DeepseekV4RotaryTables
 
 
 @dataclass
@@ -1245,10 +1236,9 @@ class DeepseekV41Attention(nn.Module):
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
         batch, seq_len, _ = hidden_states.shape
         cached_rope = shared.compress_rope_cos_sin if self.rope_is_compressed else shared.main_rope_cos_sin
-        if cached_rope is not None and cached_rope[0].shape[1] == position_ids.shape[1]:
-            cos, sin = cached_rope
-        else:
-            cos, sin = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        if cached_rope is None or cached_rope[0].shape[1] != position_ids.shape[1]:
+            cached_rope = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        cos, sin = cached_rope
         can_inplace = not torch.is_grad_enabled()
 
         wq_a_out = dispatch_linear(self.veomni_wq_a, self.wq_a, hidden_states)
@@ -1328,8 +1318,9 @@ class DeepseekV41Attention(nn.Module):
             valid_rows = None if shard is None else shard.valid_rows(query.device)
             indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
+        inverse_sin = cached_rope.inverse_sin if isinstance(cached_rope, _RotaryTables) else -sin
         output = apply_interleaved_rope(
-            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
+            output, cos.unsqueeze(-2), inverse_sin.unsqueeze(-2), inplace=can_inplace, op=self.veomni_rope
         )
         grouped = dispatch_linear(self.veomni_wo_a, self.wo_a, output.reshape(batch, seq_len, self.n_groups, -1))
         return dispatch_linear(self.veomni_wo_b, self.wo_b, grouped.flatten(2)), indexer_loss

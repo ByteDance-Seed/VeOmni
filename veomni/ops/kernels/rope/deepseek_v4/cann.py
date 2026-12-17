@@ -68,9 +68,8 @@ class Ascend910CRequirement(NpuKernelRequirement):
             raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
 
 
-def _fixed_table(table: Tensor) -> Tensor:
+def _saveable_table(table: Tensor) -> Tensor:
     # A cached inference tensor cannot be saved by autograd in a later training step.
-    table = table.float()
     return table.clone() if table.is_inference() and not torch.is_inference_mode_enabled() else table
 
 
@@ -83,14 +82,15 @@ def _supports_fixed_tables(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: i
         or cos.ndim != 3
         or sin.ndim != 3
         or cos.shape != sin.shape
+        or cos.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or sin.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or cos.requires_grad
         or sin.requires_grad
     ):
         return False
-    norm_dim = unsqueeze_dim % x.ndim
-    if norm_dim not in (1, 2):
+    if unsqueeze_dim not in (-3, -2, 1, 2):
         return False
-    seq_dim = 2 if norm_dim == 1 else 1
+    seq_dim = 2 if unsqueeze_dim in (-3, 1) else 1
     if cos.shape[1] != x.shape[seq_dim]:
         return False
     if cos.shape[0] not in (1, x.shape[0]):
@@ -118,6 +118,7 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
         raise ValueError(f"RoPE tensors must share a device: x={x.device}, cos={cos.device}, sin={sin.device}")
     if _is_npu_tensor(x) and not _is_910c(x.device.index):
         raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
+    cos, sin = _saveable_table(cos), _saveable_table(sin)
     if not _supports_fixed_tables(x, cos, sin, unsqueeze_dim):
         return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
@@ -129,7 +130,7 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     # Save half-width FP32 tables. FSDP2 can feed a direct caller BF16 on the
     # first pass and FP32 on replay. Keep the first-pass dtypes in non-tensor
     # metadata so backward reproduces the coefficients actually used.
-    cos_saved, sin_saved = _fixed_table(cos), _fixed_table(sin)
+    cos_saved, sin_saved = cos.float(), sin.float()
     cos_r, sin_r = _expand_cos_sin(cos_saved, sin_saved, x.shape[0])
     # Always clone into a fresh contiguous [B, S, H, D] buffer so caller's ``x`` is never mutated.
     if norm_dim == 1:
@@ -150,7 +151,7 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    """Apply the exact orthogonal inverse rotation (``sin -> -sin``) via CANN."""
+    """Apply the transpose of the forward rotation (``sin -> -sin``) via CANN."""
     meta = saved.metadata
     if not isinstance(meta, _Meta):
         return _eager.backward(grad_output, saved)

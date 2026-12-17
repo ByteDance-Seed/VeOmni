@@ -92,19 +92,45 @@ def test_cann_rope_soc_resolution(soc):
         dsv4_rope_cann._is_910c.cache_clear()
 
 
+@pytest.mark.parametrize("dim", [5, 6, -6, -7])
+def test_cann_rope_rejects_out_of_range_dims(dim):
+    x = torch.randn(1, 8, 8, 64, dtype=torch.bfloat16)
+    cos, sin = torch.randn(2, 1, 8, 16)
+    with (
+        patch.object(dsv4_rope_cann, "_ops") as vendor,
+        patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
+        patch.object(dsv4_rope_cann, "_is_910c", return_value=True),
+        pytest.raises(IndexError),
+    ):
+        dsv4_rope_cann.forward(x, cos, sin, unsqueeze_dim=dim)
+    vendor.assert_not_called()
+
+
 def test_cann_rope_compact_tables():
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RotaryTables
+
     x = torch.randn(2, 8, 16, 64, dtype=torch.bfloat16)
-    cos, sin = torch.randn(1, 16, 16), torch.randn(1, 16, 16)
+    cos, sin = torch.randn(2, 1, 16, 16, dtype=x.dtype)
+    tables = DeepseekV4RotaryTables((cos, sin))
     with (
         patch.object(dsv4_rope_cann, "_ops") as vendor,
         patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
         patch.object(dsv4_rope_cann, "_is_910c", return_value=True),
     ):
-        _, saved = dsv4_rope_cann.forward(x, cos, sin)
-        assert len(saved.tensors) == 2
-        assert all(t.shape == (1, 16, 16) and t.dtype == torch.float32 for t in saved.tensors)
-        dsv4_rope_cann.backward(x, saved)
-        fwd, bwd = vendor.return_value.inplace_partial_rotary_mul.call_args_list
+        # Q, KV and the output rotation share three compact buffers across layers.
+        states = [
+            dsv4_rope_cann.forward(x, tables[0], coeff)[1]
+            for _ in range(2)
+            for coeff in (tables[1], tables[1], tables.inverse_sin)
+        ]
+        saved = [t for state in states for t in state.tensors]
+        assert all(t.shape == (1, 16, 16) and t.dtype == torch.float32 for t in saved)
+        assert len({t.untyped_storage().data_ptr() for t in saved}) == 3
+        assert torch.equal(states[0].tensors[1], sin.float())
+        assert torch.equal(states[-1].tensors[1], -sin.float())
+        dsv4_rope_cann.backward(x, states[0])
+        calls = vendor.return_value.inplace_partial_rotary_mul.call_args_list
+        fwd, bwd = calls[0], calls[-1]
         assert fwd.args[1].shape == (2, 16, 1, 32)
         assert torch.equal(fwd.args[1][0, :, 0, ::2], cos[0])
         assert torch.equal(bwd.args[1], fwd.args[1])
@@ -209,13 +235,15 @@ def test_cann_rope_real_npu_checkpoint_parity_with_mixed_table_dtypes(dtype):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.usefixtures("cann_910c")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_inference_cache_and_cancellation_against_original_tables(dtype):
+@pytest.mark.parametrize(
+    "dtype,width", [(torch.bfloat16, 128), (torch.float16, 128), (torch.float32, 128), (torch.float32, 129)]
+)
+def test_inference_cache_and_cancellation_against_original_tables(dtype, width):
     device = torch.device(get_device_type())
     with torch.inference_mode():
         angles = torch.linspace(0.76, 0.81, 64, device=device).view(1, 64, 1).expand(1, 64, 32)
         cos, sin = angles.cos().to(dtype), angles.sin().to(dtype)
-    x = torch.full((1, 2, 64, 128), 4.0, dtype=torch.bfloat16, device=device, requires_grad=True)
+    x = torch.full((1, 2, 64, width), 4.0, dtype=torch.bfloat16, device=device, requires_grad=True)
     ref = x.detach().clone().requires_grad_()
     y = VeomniOp("rope", "deepseek_v4", "cann")(x, cos, sin)
     expected = VeomniOp("rope", "deepseek_v4", "eager")(ref, cos.clone(), sin.clone())
