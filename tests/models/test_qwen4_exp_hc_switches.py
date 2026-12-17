@@ -1,0 +1,68 @@
+"""CPU checks for Qwen4-Exp hyper-connection implementation selection."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import yaml
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.models.transformers.qwen4_exp import modeling_qwen4_exp as modeling
+from veomni.ops import VeomniOp
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.mark.parametrize("implementation", ["eager", "ascendc"])
+def test_qhc_implementation_round_trip(implementation):
+    assert OpsImplementationConfig().qhc_implementation == "eager"
+    original = OpsImplementationConfig(qhc_implementation=implementation)
+    serialized = yaml.safe_load(yaml.safe_dump(original.to_dict()))
+    assert serialized["qhc_implementation"] == implementation
+    assert OpsImplementationConfig(**serialized).qhc_implementation == implementation
+
+
+@pytest.mark.parametrize("value", ["triton", "triton_tuned", False, None, {"name": "ascendc"}])
+def test_qhc_rejects_invalid_implementation(value):
+    with pytest.raises(ValueError, match="qhc_implementation"):
+        OpsImplementationConfig(qhc_implementation=value)
+
+
+def test_qhc_model_instances_keep_independent_dispatch(monkeypatch):
+    """Exercise real model handles and wrapper dispatch with CPU kernel doubles."""
+    from dataclasses import replace
+
+    from veomni.ops import registry
+    from veomni.ops.kernels import qhc
+
+    original_resolve = registry.resolve_op
+    eager_entry = original_resolve("qhc", "standard", "eager")
+
+    def resolve(op, variant, impl=None):
+        if op == "qhc" and impl == "ascendc":
+            return replace(eager_entry, impl=impl, wrapper=qhc.ascendc_wrapper)
+        return original_resolve(op, variant, impl)
+
+    monkeypatch.setattr(registry, "resolve_op", resolve)
+    monkeypatch.setattr(VeomniOp, "_intern", {})
+    calls = []
+
+    def fused(x, wd, wu, *, w_gate, gamma, channels, eps):
+        calls.append(channels)
+        return qhc.eager(x, gamma, wd, wu, w_gate, groups=channels, hidden_size=x.shape[-1] // channels, eps=eps)
+
+    monkeypatch.setattr(qhc, "qhc_ascendc", fused)
+    config = SimpleNamespace(hc_count=2, hidden_size=13, hc_lowrank=5, rms_norm_eps=1e-6)
+    config.ops_config = OpsImplementationConfig(qhc_implementation="ascendc", rms_norm_implementation="eager")
+    fused_layer = modeling.Qwen4ExpTextGatedResidual(config)
+    config.ops_config.qhc_implementation = "eager"
+    eager_layer = modeling.Qwen4ExpTextGatedResidual(config)
+    assert fused_layer.veomni_qhc is not eager_layer.veomni_qhc
+    x = torch.randn(1, 3, 26, requires_grad=True)
+    outputs = (fused_layer(x), eager_layer(x), fused_layer(x))
+    assert calls == [2, 2]
+    loss = sum(result[0].square().sum() + result[2].square().sum() for result in outputs)
+    grads = torch.autograd.grad(loss, (x, *fused_layer.parameters(), *eager_layer.parameters()))
+    assert all(torch.isfinite(grad).all() for grad in grads)

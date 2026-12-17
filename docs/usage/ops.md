@@ -16,12 +16,14 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss` | `liger_kernel` (GPU/MLU), `chunk_loss` (NPU) |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` | `triton` (GPU), `eager` (NPU) |
 | KV / indexer round | `kv_round_implementation` | `none`, `eager`, `triton` | `none` |
+| Qwen4-Exp HC injection | `hc_inject_implementation` | `eager`, `triton` (Ascend) | `eager` |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, [`triton`](gdn_gated_rmsnorm_triton.md) (Ascend) | `fla` (GPU) |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `ascendc` (Ascend) | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
 | DSA (DeepSeek-V4 / GLM-5.3) & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
 | DeepSeek-V4.1 KV compressor | `compressor_implementation` | `eager`, `cann` (Ascend NPU; training needs CANN 9.3.0-beta.2 or newer, the 9.2.1 kernel rejects `grad_enabled=true`; no context parallelism) | `eager` |
+| Qwen4-Exp QHC | `qhc_implementation` | `eager`, `ascendc` | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -38,6 +40,28 @@ no activation. Packed inputs use a single flattened batch. With 128-wide
 heads and `chunk_gated_delta_rule_implementation: fla_npu`, Qwen4-Exp can
 feed the convolution output to GDN in head-first layout. Select
 `rms_norm_gated_implementation: triton` independently for the fused gate.
+
+## Qwen4-Exp gated residual mixing
+
+Select one implementation with `model.ops_implementation.qhc_implementation`.
+The default `eager` keeps the original module calls, including adapters.
+
+For BF16 or FP16 training on Ascend, load the matching CANN environment
+and set `model.ops_implementation.qhc_implementation` to `ascendc`.
+This uses TextGatedResidual and TextGatedResidualGrad for the forward pass
+and first-order gradients. It requires plain bias-free linear projections
+with the same dtype as the input.
+
+The registry looks for `cann_ops_transformer.ops.mhc.text_gated_residual`
+first, then the corresponding `cann_ops_transformer_custom` module. Both
+require matching forward and gradient ACLNN kernels. A toolkit with only
+the older `ops.attention` API cannot run this backend.
+
+Pass the raw normalization weight in the input dtype or FP32. The adapter
+converts it to FP32 and CANN applies the unit offset. The final mixer
+omits the gate projection. Residual injection after each sublayer still
+uses `hc_inject_implementation` independently. Unsupported installations
+raise an error. Select `eager` to run without the CANN kernels.
 
 ## Qwen4-Exp QSA mask on Ascend
 
@@ -59,6 +83,25 @@ option omitted, only `VEOMNI_QSA_TRITON_MASK=1` enables the optimization.
 The default is off. Enabling it requires Triton-Ascend. Indices with
 noncontiguous rows use the native path. The backward pass reuses the forward
 choice. This setting works independently of `qsa_indexer_implementation`.
+
+## Qwen4-Exp residual injection
+
+Set `--model.ops_implementation.hc_inject_implementation triton` to fuse
+broadcast multiplication and residual addition after both attention and MLP.
+This selection is independent of the input mixer. The default `eager` keeps
+the original PyTorch expression.
+
+The Ascend Triton kernel supports first-order gradients. All inputs must
+have the same dtype. The row-wise kernel supports BF16 or FP32 with hidden
+size up to 4096. On Ascend A3, BF16 and FP16 inputs with up to 16 streams
+automatically use the tiled kernel, which also handles wider inputs.
+Unsupported inputs raise an error.
+
+For four streams of width 2560, A3 processes four rows and 512 columns per
+forward tile. The backward kernel processes two rows at a time and writes
+the gate gradients directly. If the hidden dimension spans several backward
+tiles, a separate reduction sums FP32 partials. Both paths round products
+before addition and avoid materializing the expanded update.
 
 ## DeepSeek-V4 Lightning Indexer Training
 

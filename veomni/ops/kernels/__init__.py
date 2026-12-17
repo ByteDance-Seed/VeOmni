@@ -26,6 +26,7 @@ from . import dsa as _dsa  # noqa: F401
 from . import engram as _engram  # noqa: F401
 from . import gated_delta_rule as _gated_delta_rule  # noqa: F401
 from . import gated_mlp as _gated_mlp  # noqa: F401
+from . import hc_inject as _hc_inject  # noqa: F401
 from . import kda as _kda  # noqa: F401
 from . import kv_round as _kv_round  # noqa: F401
 from . import layer_norm as _layer_norm  # noqa: F401
@@ -36,6 +37,7 @@ from . import minimax_sparse_attention as _minimax_sparse_attention  # noqa: F40
 from . import moe_experts as _moe_experts  # noqa: F401
 from . import moe_experts_lora as _moe_experts_lora  # noqa: F401
 from . import moe_router as _moe_router  # noqa: F401
+from . import qhc as _qhc  # noqa: F401
 from . import qsa_attention as _qsa_attention  # noqa: F401
 from . import qsa_indexer as _qsa_indexer  # noqa: F401
 from . import rms_norm as _rms_norm  # noqa: F401

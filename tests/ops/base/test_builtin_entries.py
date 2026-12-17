@@ -29,10 +29,17 @@ from veomni.ops.platform import (
     RocmGpuPlatform,
     XpuKernelRequirement,
 )
+from veomni.utils.import_utils import is_package_available
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
+
+_QHC_BUILTIN = "cann_ops_transformer.ops.mhc.text_gated_residual"
+_QHC_CUSTOM = "cann_ops_transformer_custom.ops.mhc.text_gated_residual"
+_QHC_DEP = (
+    _QHC_CUSTOM if is_package_available(_QHC_CUSTOM) and not is_package_available(_QHC_BUILTIN) else _QHC_BUILTIN
+)
 
 _ANY = None
 _GPU = ("gpu", (("nvidia", None, None), ("rocm", None, None)))
@@ -172,6 +179,8 @@ _BUILTIN_ENTRIES = (
     ("chunk_gated_delta_rule", "standard", "fla_npu", "npu", _NPU, ("fla_npu", "triton")),
     ("load_balancing_loss", "standard", "eager", "any", _ANY, ()),
     ("load_balancing_loss", "standard", "triton", "cuda", _GPU, ("triton",)),
+    ("hc_inject", "standard", "eager", "any", _ANY, ()),
+    ("hc_inject", "standard", "triton", "npu", _NPU, ("triton",)),
     ("chunk_kda", "kimi_k3", "eager", "any", _ANY, ()),
     ("chunk_kda", "kimi_k3", "fla", "cuda", _GPU, ("fla",)),
     ("chunk_kda", "kimi_k3", "ascendc", "npu", _NPU, ("fla_npu", "triton_ascend_kernels")),
@@ -208,6 +217,8 @@ _BUILTIN_ENTRIES = (
     ("engram", "gate", "tilelang", "npu", _NPU, ("tile_kernels",)),
     ("moe_router", "deepseek_v41", "eager", "any", _ANY, ()),
     ("moe_router", "deepseek_v41", "tilelang", "npu", _NPU, ("tile_kernels",)),
+    ("qhc", "standard", "eager", "any", _ANY, ()),
+    ("qhc", "standard", "ascendc", "npu", _NPU, (_QHC_DEP,)),
     ("qsa_attention", "standard", "eager", "any", _ANY, ()),
     ("qsa_attention", "standard", "tilelang", "cuda", _GPU_NVIDIA, ("tilelang",)),
     ("qsa_attention", "standard", "torch_npu", "npu", _NPU, ()),
