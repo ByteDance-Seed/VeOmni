@@ -66,6 +66,8 @@ def require_tilelang_input(x: Tensor, hc_mult: int) -> None:
         raise ValueError(f"TileKernels mHC expects [batch, sequence, hc, hidden], got {tuple(x.shape)}")
     if hc_mult != 4 or x.shape[-2] != 4:
         raise ValueError(f"TileKernels mHC backward currently requires hc_mult=4, got {hc_mult}")
+    if x.device.type == "npu" and x.shape[-1] % 64 != 0:
+        raise ValueError(f"TileKernels mHC on NPU requires hidden dim divisible by 64, got {x.shape[-1]}")
 
 
 def pad_token_axis(x: Tensor, align: int) -> tuple[Tensor, int]:

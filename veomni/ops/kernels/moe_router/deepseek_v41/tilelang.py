@@ -102,6 +102,7 @@ def wrapper(
     if not (
         logits.device.type == get_device_type()
         and logits.ndim == 2
+        and logits.shape[0] > 0
         and logits.shape[-1] >= 128
         and logits.shape[-1] % 64 == 0
         and scoring_func == "sqrtsoftplus"
