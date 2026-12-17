@@ -10,7 +10,7 @@ Reference rubric for `/veomni-pr` pre-PR reviews and automated PR reviewers. Aud
 - **Exercise real runtime entrypoints, not static dict/AST shells**:
   - Changes to `configs/` presets or `veomni/arguments/` must be validated through `veomni/arguments/parser.py` (`parse_args`, `_instantiate_recursive` on `VeOmniArguments` / `ModelArguments` / `TrainingArguments`) or `veomni/arguments/omni_parser.py` (`parse_omni_args`, `OmniArguments` `__post_init__`), not bare `yaml.safe_load()` key assertions that miss startup validation crashes.
   - Do not `monkeypatch` or `MagicMock` away the kernel, attention path, model block, or checkpoint routine under test while claiming numerical or integration coverage.
-  - Delete meta-tests that parse Python ASTs, inspect source strings, test trivial symbol exports, fake modules via `sys.modules` injection, or only test another test helper's `pytest.skip`.
+  - Delete meta-tests that parse test helper ASTs or inspect source strings without validating a production contract (preserve required repo architecture/documentation policy checks such as `tests/ops/base/test_op_documentation.py`), test trivial symbol exports, fake modules via `sys.modules` injection, or only test another test helper's `pytest.skip`.
 - **Assert public contracts, never private framework internals**:
   - Assert observable VeOmni invariants (`ParallelState`, tensor outputs/gradients, `OpEntry` dispatch, exported state dicts, registered hooks).
   - Do not import or assert on private PyTorch / Transformers internals such as `torch.distributed.fsdp._fsdp_state`, `_get_fsdp_state`, `Tensor._make_subclass` fake device overrides, or private module attributes that break across minor upgrades.

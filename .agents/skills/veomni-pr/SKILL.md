@@ -51,7 +51,7 @@ Output: Verdict (`safe` / `needs-attention` / `risky`) + Findings (`file:line`, 
 
 ## Step 3: Draft `.pr-drafts/` & Open / Update PR
 
-1. Read `.github/PULL_REQUEST_TEMPLATE.md` directly (do not reconstruct from memory) and fill every section; under `### Test`, either state `No new unit test needed (<reason>)` when existing checks suffice, or list exact test commands, hardware SKU actually exercised (noting any skipped capability gates), and suite manifest coverage.
+1. Read `.github/PULL_REQUEST_TEMPLATE.md` directly (do not reconstruct from memory) and fill every section; under `### Test`, either state `No new unit test needed (<reason>)` together with the existing checks run when existing checks suffice, or list exact test commands, hardware SKU actually exercised (noting any skipped capability gates), and suite manifest coverage.
 2. Create `.pr-drafts/` (`mkdir -p .pr-drafts`) and write the draft to `.pr-drafts/<pr-number>.md` (existing PR) or `.pr-drafts/<encoded-branch>.md` (new PR, URL-encoding `/` as `%2F` via `${branch//\//%2F}` so `feat/x` and `feat-x` never collide, and checking that no existing draft is overwritten): line 1 = PR title, line 2 = blank, lines 3+ = body.
 3. Push and open/update via `gh`:
    ```bash
