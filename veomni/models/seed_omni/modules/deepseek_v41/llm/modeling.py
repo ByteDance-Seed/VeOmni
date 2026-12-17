@@ -777,6 +777,7 @@ class CompressionPlan:
     range_starts: torch.Tensor
     range_ends: torch.Tensor
     sequence_slices: tuple[tuple[int, int], ...] | None = None
+    query_offset: int = 0
 
     @property
     def compressed_len(self) -> int:
@@ -787,9 +788,14 @@ class CompressionPlan:
         return (groups >= self.range_starts.unsqueeze(-1)) & (groups < self.range_ends.unsqueeze(-1))
 
     def narrow_queries(self, start: int, end: int) -> CompressionPlan:
+        # The range tensors are local to this view, but document boundaries are global.
+        start, end, _ = slice(start, end).indices(self.range_starts.shape[0])
+        offset = self.query_offset + start
         rs = self.range_starts[start:end]
         if self.sequence_slices is not None:
-            rs._cann_causal_runs = _host_cann_causal_runs(self.sequence_slices, self.ratio, start, end)
+            rs._cann_causal_runs = _host_cann_causal_runs(
+                self.sequence_slices, self.ratio, offset, self.query_offset + end
+            )
         return CompressionPlan(
             ratio=self.ratio,
             window_indices=self.window_indices,
@@ -797,6 +803,7 @@ class CompressionPlan:
             range_starts=rs,
             range_ends=self.range_ends[start:end],
             sequence_slices=self.sequence_slices,
+            query_offset=offset,
         )
 
 
@@ -855,6 +862,13 @@ def build_compression_plans(
     positions = position_ids[0]
     slice_begins = torch.tensor([begin for begin, _ in sequence_slices], device=device, dtype=torch.long)
     slice_lengths = torch.tensor([end - begin for begin, end in sequence_slices], device=device, dtype=torch.long)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
+    seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
+    if (
+        seq_slices_tuple is not None
+        and getattr(position_ids, "_sequence_slices", seq_slices_tuple) != seq_slices_tuple
+    ):
+        seq_slices_tuple = None
     plans: dict[int, CompressionPlan] = {}
     for ratio in sorted({r for r in config.compress_ratios if r > 0}):
         group_counts = slice_lengths // ratio
@@ -883,8 +897,6 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
-        unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
-        seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
         if seq_len > 0 and seq_slices_tuple is not None:
             range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
 

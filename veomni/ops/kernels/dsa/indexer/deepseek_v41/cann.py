@@ -17,8 +17,8 @@
 Accelerates dense non-candidate-source ``DeepseekV41Indexer`` layers on Ascend NPU
 using ``cann_ops_transformer.ops.lightning_indexer`` (strict BF16 Q/K + FP32 head
 weights, ``mask_mode=3``). Supports single-document, packed multi-document, CP
-sharded, and Zigzag-rebalanced query layouts using host-precomputed
-``_cann_causal_runs`` metadata from ``CompressionPlan`` (or CPU range tensors)
+sharded query layouts using host-precomputed ``_cann_causal_runs`` metadata
+from ``CompressionPlan``, and Zigzag layouts via CPU range tensors
 without issuing synchronous device-to-host copies in forward.
 
 Falls back cleanly to ``eager.wrapper`` for candidate-source / candidate-consumer
@@ -40,6 +40,7 @@ from . import eager as _eager
 _SEGMENT_CAUSAL_MASK_MODE = 3
 _SUPPORTED_TOPK = (512, 1024, 2048)
 _MIN_CANN_QUERY_LEN = 16
+_MAX_CANN_RATIO = 128
 
 
 def _is_npu_tensor(x: Tensor) -> bool:
@@ -62,9 +63,9 @@ def _causal_metadata(
     ratio: int,
     residual: int,
     device_index: int,
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, Tensor | None]:
     device = torch.device("npu", device_index)
-    cmp_residual = torch.full((1,), residual, dtype=torch.int32, device=device)
+    cmp_residual = None if ratio == 1 else torch.full((1,), residual, dtype=torch.int32, device=device)
     metadata = _ops().lightning_indexer_metadata(
         num_heads,
         1,
@@ -125,7 +126,9 @@ def parse_cann_causal_runs(
             q_len = q1 - q0
             k_len = vis_end - k0
             kv_len = k_len * ratio + residual
-            use_cann = q_len > _MIN_CANN_QUERY_LEN and k_len >= topk and ratio > 0 and kv_len >= q_len
+            use_cann = (
+                q_len > _MIN_CANN_QUERY_LEN and k_len >= topk and 1 <= ratio <= _MAX_CANN_RATIO and kv_len >= q_len
+            )
             runs.append((q0, q1, k0, vis_end, ratio if use_cann else 0, residual if use_cann else 0, use_cann))
         return runs
 
@@ -159,7 +162,7 @@ def parse_cann_causal_runs(
             continue
 
         ratio = int(steps[1] - steps[0])
-        if ratio <= 0:
+        if not 1 <= ratio <= _MAX_CANN_RATIO:
             runs.append((q0, q1, k0, vis_end, 0, 0, False))
             continue
 
@@ -194,7 +197,11 @@ def wrapper(
     is_candidate_source: bool = False,
     candidates: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    """Run DeepSeek-V4.1 dense sparse-attention indexer via Ascend CANN ``lightning_indexer``."""
+    """Run DeepSeek-V4.1 dense sparse-attention indexer via Ascend CANN ``lightning_indexer``.
+
+    CANN requires head_dim=128, 1..64 heads, compression ratio 1..128 and
+    effective topk in (512, 1024, 2048). Selected indices need not be sorted.
+    """
     batch, seq_len, num_heads, head_dim = query.shape
     compressed_len = index_k.shape[1]
     topk = min(topk, compressed_len)
@@ -205,7 +212,8 @@ def wrapper(
         and index_k.dtype == torch.bfloat16
         and batch == 1
         and seq_len > _MIN_CANN_QUERY_LEN
-        and compressed_len >= topk
+        and head_dim == 128
+        and 1 <= num_heads <= 64
         and topk in _SUPPORTED_TOPK
         and not return_scores
         and not is_candidate_source
