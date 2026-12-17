@@ -40,10 +40,25 @@ _NPU_CP_SEED_OMNI_MODEL_TYPES = frozenset(
 
 # ``eager`` and ``cann`` both serve CP's local-query/global-KV layout. The CANN
 # adapters narrow the replicated buffers to the prefix the kernels assume.
-_NPU_CP_DSA_IMPLEMENTATIONS = {
-    "dsa_indexer_implementation": frozenset({"eager", "cann"}),
-    "dsa_attention_implementation": frozenset({"eager", "cann"}),
-}
+_NPU_CP_DSA_ALLOWED = frozenset({"eager", "cann"})
+_NPU_CP_DSA_FIELDS = (
+    ("dsa_indexer_implementation", "dsa_indexer", "indexer"),
+    ("dsa_attention_implementation", "dsa_attention", "attn"),
+)
+
+
+def _dsv4_dsa_sites(config: object, suffix: str) -> list[str]:
+    """Return constructed DeepSeek-V4 DSA op sites, or empty when layer count is unknown."""
+    n_layers = int(getattr(config, "num_hidden_layers", 0) or 0)
+    if n_layers <= 0:
+        return []
+    if suffix == "indexer":
+        layer_types = getattr(config, "layer_types", None) or ()
+        layers = [i for i, t in enumerate(layer_types) if t == "compressed_sparse_attention"] or list(range(n_layers))
+    else:
+        n_mtp = int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        layers = list(range(n_layers + (n_mtp if getattr(config, "dspark_block_size", 0) else 0)))
+    return [f"layers.{i}.{suffix}" for i in layers]
 
 
 def check_cp_platform_support(config: object) -> None:
@@ -74,49 +89,15 @@ def check_cp_platform_support(config: object) -> None:
 
     from veomni.ops.registry import OpsSelection, resolve_op
 
-    num_hidden_layers = int(getattr(config, "num_hidden_layers", 0) or 0)
-    layer_types = getattr(config, "layer_types", None) or ()
-    all_layers = list(range(num_hidden_layers))
-    sparse_layers = [
-        layer_idx for layer_idx, layer_type in enumerate(layer_types) if layer_type == "compressed_sparse_attention"
-    ]
-    if not sparse_layers:
-        sparse_layers = all_layers
-
-    n_mtp = int(getattr(config, "num_nextn_predict_layers", 0) or 0)
-    dspark_block_size = int(getattr(config, "dspark_block_size", 0) or 0)
-    mtp_layers = (
-        list(range(num_hidden_layers, num_hidden_layers + n_mtp)) if (n_mtp > 0 and dspark_block_size > 0) else []
-    )
-
-    field_sites = {
-        "dsa_indexer_implementation": (
-            ("dsa_indexer", "deepseek_v4"),
-            [f"layers.{layer_idx}.indexer" for layer_idx in sparse_layers],
-        ),
-        "dsa_attention_implementation": (
-            ("dsa_attention", "deepseek_v4"),
-            [f"layers.{layer_idx}.attn" for layer_idx in (*all_layers, *mtp_layers)],
-        ),
-    }
-    for field, implementations in _NPU_CP_DSA_IMPLEMENTATIONS.items():
-        selection = getattr(ops_config, field)
-        (op_name, variant), sites = field_sites[field]
-        if sites:
-            site_impls: list[tuple[str | None, str | None]] = [
-                (site, selection.resolve(site)[0] if isinstance(selection, OpsSelection) else selection)
-                for site in sites
-            ]
-        else:
-            raw_candidates = selection.all_impls() if isinstance(selection, OpsSelection) else [selection]
-            site_impls = [(None, raw) for raw in raw_candidates]
-        for site, raw in site_impls:
-            impl = resolve_op(op_name, variant, None).impl if raw is None else raw
-            if impl not in implementations:
-                allowed = " or ".join(sorted(implementations))
-                where = f"site {site!r} resolved to {impl!r} from {selection!r}" if site else f"got {selection!r}"
-                raise NotImplementedError(
-                    f"Context parallelism on Ascend/NPU requires {field} to be {allowed}; {where}. "
-                    "The CANN implementations serve CP's local-query/global-KV layout; set it in "
-                    "configs/text/deepseek_v4_npu.yaml, or set cp_size=1."
-                )
+    for field, op_name, suffix in _NPU_CP_DSA_FIELDS:
+        selection = OpsSelection.from_config_value(getattr(ops_config, field))
+        sites = _dsv4_dsa_sites(config, suffix)
+        raw_impls = [selection.resolve(s)[0] for s in sites] if sites else selection.all_impls()
+        default_impl = resolve_op(op_name, "deepseek_v4", None).impl if None in raw_impls else None
+        if any((default_impl if impl is None else impl) not in _NPU_CP_DSA_ALLOWED for impl in raw_impls):
+            allowed = " or ".join(sorted(_NPU_CP_DSA_ALLOWED))
+            raise NotImplementedError(
+                f"Context parallelism on Ascend/NPU requires {field} to be {allowed}; got {selection!r}. "
+                "The CANN implementations serve CP's local-query/global-KV layout; set it in "
+                "configs/text/deepseek_v4_npu.yaml, or set cp_size=1."
+            )
