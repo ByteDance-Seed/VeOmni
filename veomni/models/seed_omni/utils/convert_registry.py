@@ -226,7 +226,7 @@ def _run_converter(model_path: str, output_dir: str, **kwargs) -> dict[str, Any]
 
     model_type = read_hf_model_type(model_path)
     if model_type not in OMNI_CONVERT_REGISTRY.valid_keys() and has_hf_layout(model_type):
-        return convert_with_hf_layout(model_path, **kwargs)
+        return convert_with_hf_layout(model_path, output_dir=output_dir, **kwargs)
     converter: ConvertFn = OMNI_CONVERT_REGISTRY[model_type]()
     if "output_dir" in inspect.signature(converter).parameters:
         return converter(model_path, output_dir=output_dir, **kwargs)
