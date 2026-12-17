@@ -145,12 +145,12 @@ def _read_safetensors(root: Path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def test_qwen3_vl_registers_a_layout_beside_its_converter():
-    """The family keeps both: the converter for the offline split, the layout for a direct load."""
+def test_qwen3_vl_registers_hf_layout_without_separate_converter():
+    """Both direct loading and offline splitting go straight through ``QWEN3VL_HF_LAYOUT``."""
     from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY
 
     assert has_hf_layout("qwen3_vl")
-    assert "qwen3_vl" in OMNI_CONVERT_REGISTRY.valid_keys()
+    assert "qwen3_vl" not in OMNI_CONVERT_REGISTRY.valid_keys()
 
 
 def test_layout_routes_each_key_to_the_longest_claiming_prefix_and_back():
