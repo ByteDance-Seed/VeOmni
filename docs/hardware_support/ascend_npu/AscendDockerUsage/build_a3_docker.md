@@ -15,13 +15,14 @@ First, pull the Huawei Ascend CANN base image. **Note: This image is for ARM64 a
 You can find the latest official Ascend CANN images at: [Ascend Hub](https://www.hiascend.com/developer/ascendhub/detail/17da20d1c2b6493cb38765adeba85884)
 
 ```bash
-docker pull --platform=arm64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+docker pull --platform=arm64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-a3-ubuntu22.04-py3.12
 ```
 
 ## Step 2: Build the Custom Image
 
 Run the build commands from the VeOmni repository root.
-Build the VeOmni Atlas A3 training products image using the provided Dockerfile. It includes `torch-npu==2.10.0.post2`, `triton-ascend`, and `fla_npu`. The existing `Dockerfile.ascend_9.0.0_a3` remains available for the general-purpose image.
+The A3 Dockerfile installs `torch-npu==2.10.0.post7`, `triton-ascend==3.2.2`
+and `fla_npu` into the container's system Python.
 
 **Note:** The optional `--build-arg http_proxy` and `--build-arg https_proxy` flags use the values exported in your shell.
 
@@ -34,7 +35,7 @@ docker build \
   --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a3-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_a3 \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a3 \
   .
 ```
 
@@ -42,16 +43,17 @@ Without proxy (simplified):
 ```bash
 docker build \
   -t ascend-a3-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_a3 \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a3 \
   .
 ```
 
 ### Image Components
 The built image includes:
 - Ubuntu 22.04 with Python 3.12
-- Ascend CANN 9.1.0 runtime
+- Ascend CANN 9.2.1 runtime
 - VeOmni framework with NPU support
-- torch-npu 2.10.0.post2, triton-ascend, and the legacy fla_npu build
+- PyTorch 2.10.0 and torch-npu 2.10.0.post7
+- Triton 3.5.0, Triton Ascend 3.2.2 and `fla_npu` built for `ascend910_93`
 - TorchCodec for efficient video processing
 - All necessary development tools and dependencies
 
@@ -153,8 +155,8 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml
 
 ### Qwen3.5 GDN Training Example
 
-The CANN 9.1.0 image above bundles an older `fla_npu` build. Use the
-`triton` backend for `causal_conv1d` and `chunk_gated_delta_rule` in this example.
+The CANN 9.2.1 image includes the AscendC GDN kernels. Use `fla_npu` for
+`chunk_gated_delta_rule` and `triton` for `causal_conv1d`.
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
@@ -165,7 +167,7 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
     --data.source_name sharegpt4v_sft \
     --model.ops_implementation.rms_norm_gated_implementation torch_npu \
     --model.ops_implementation.causal_conv1d_implementation triton \
-    --model.ops_implementation.chunk_gated_delta_rule_implementation triton \
+    --model.ops_implementation.chunk_gated_delta_rule_implementation fla_npu \
     --train.checkpoint.output_dir /app/outputs/qwen3-5 \
     --train.max_steps 20
 ```

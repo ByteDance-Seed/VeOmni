@@ -1,6 +1,6 @@
 # VeOmni on Ascend NPU
 
-VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs using PyTorch 2.10.0, `torch-npu==2.10.0`, and CANN 9.x.
+VeOmni supports training and inference on **Atlas A2**, **Atlas A3**, and **Ascend 950PR/950DT** NPUs with PyTorch 2.10.0 and CANN 9.x.
 
 ```{toctree}
 :maxdepth: 1
@@ -14,7 +14,7 @@ Profiling <ascend_npu/profiling_analysis.md>
 
 ## Installation
 
-For CANN setup and installation with `uv` or `pip`, follow the
+Host installations use `torch-npu==2.10.0`. For CANN setup and installation with `uv` or `pip`, follow the
 [x86 guide](../get_started/installation/install_ascend_x86.md) or the
 [ARM guide](../get_started/installation/install_ascend_arm.md).
 
@@ -34,7 +34,8 @@ For video or audio decoding on ARM, follow the
 
 ### Docker Images & Container Runtime
 
-See the [Ascend Docker overview](ascend_npu/AscendDockerUsage/overview.md) for published images and the A2, A3 and A5 build guides.
+The A2, A3 and A5 examples use CANN 9.2.1 and `torch-npu==2.10.0.post7`.
+See the [Ascend Docker overview](ascend_npu/AscendDockerUsage/overview.md) for published images and build guides.
 
 Standalone Dockerfiles live under `docker/ascend/` (named by CANN version, `torch-npu` version, SoC `910b`/`a3`/`a5`, and arch `.x86`/`.arm`). Build from repo root:
 
@@ -88,7 +89,9 @@ HF-derived models share a single `modeling_<m>.py` across GPU and NPU via `Veomn
 ## Typical Launch & Profiling
 
 See the [Qwen3-VL training example](../examples/qwen3_vl.md) for dataset
-preparation and the 8B and 30B launch commands.
+preparation and the 8B launch command. For
+[Qwen3-VL-30B on Ascend NPU](../examples/qwen3_vl.md#qwen3-vl-30b-on-ascend-npu),
+override the MoE backend with `--model.ops_implementation.moe_implementation fused_npu`.
 
 For performance analysis, see [profiling with MindStudio Insight](ascend_npu/profiling_analysis.md).
 For numerical differences, start with the [precision troubleshooting guide](ascend_npu/precision_analysis.md).

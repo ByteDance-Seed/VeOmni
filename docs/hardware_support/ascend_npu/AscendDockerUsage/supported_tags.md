@@ -7,7 +7,7 @@ releases.
 ## Tag Naming Schemes
 
 - Release tags such as `veomni-9.2.1-910b-ubuntu22.04-py3.12-v0.1.15` and `veomni-9.2.1-a3-ubuntu22.04-py3.12-v0.1.14` include the base image tag and VeOmni release.
-- Product-based tags use `<veomni_version>-cann<CANN>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni`.
+- Product-based tags use `<veomni_version>-cann<cann>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni`.
 - Older tags use `veomni-<cann>-<chip_series>-<os>-py<python>[-torch<torch>][-<suffix>]`.
 
 ## CANN 9.2.1
@@ -21,6 +21,12 @@ releases.
 | `v0.1.12-cann9.2.1-torch_npu2.10.0.post7-a5-ubuntu22.04-py3.12-veomni` | [Dockerfile] [Ascend 950PR&950DT products](https://github.com/ByteDance-Seed/VeOmni/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_a5) | veomni / torch-npu / triton-ascend / fla_npu |
 
 ## CANN 9.1.0
+
+These A2 and A3 images are alternatives for hosts that require CANN 9.1.0.
+For a local build, use the corresponding `torch-npu==2.10.0.post2` Dockerfile below.
+On the 9.1.0 A2 x86 image, run `source /app/.venv/bin/activate` before training.
+For Qwen3.5, select `triton` for both `causal_conv1d` and
+`chunk_gated_delta_rule` because the bundled `fla_npu` predates the required GDN API.
 
 ### Product-based tags
 

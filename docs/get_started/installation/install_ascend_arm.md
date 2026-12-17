@@ -32,14 +32,6 @@ source .venv/bin/activate
 `npu_aarch64` installs the Ascend and multimodal dependency superset except
 `torchcodec`, which has no compatible aarch64 wheel.
 
-> **Note**: For video/audio processing, you also need to install FFmpeg separately:
-> ```bash
-> # Ubuntu/Debian/openEuler
-> sudo apt-get install ffmpeg
-> # or
-> sudo yum install ffmpeg
-> ```
-
 ### Pip
 
 ```bash
@@ -58,6 +50,27 @@ source "$CANN_path/ascend-toolkit/set_env.sh"
 ```
 
 ### Video/Audio Processing Dependencies (Optional)
+
+Before building TorchCodec, install FFmpeg, its development headers and
+`pkg-config` with administrator privileges. Choose the command for your OS.
+
+**Ubuntu or Debian**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ffmpeg pkg-config libavcodec-dev libavformat-dev \
+    libavutil-dev libswscale-dev libavdevice-dev libavfilter-dev
+```
+
+**openEuler or RHEL** (with a repository that provides FFmpeg)
+
+```bash
+sudo yum install -y ffmpeg ffmpeg-devel pkgconfig
+```
+
+The helper script runs the package manager without `sudo` if it cannot find
+the development libraries. As your regular user, verify that
+`pkg-config --exists libavdevice libavfilter` succeeds before continuing.
 
 The build script uses `pip`. If you created the environment with `uv`, run
 `uv pip install pip` in the active VeOmni environment before building TorchCodec.

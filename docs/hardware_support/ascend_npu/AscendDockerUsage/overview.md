@@ -33,18 +33,17 @@ The VeOmni Ascend images build on Huawei's [CANN (Compute Architecture for Neura
 The product-based tags in the examples below follow this pattern:
 
 ```
-<veomni_version>-cann<CANN>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni
+<veomni_version>-cann<cann>-torch_npu<torch_npu>-<chip_series>-<os>-py<python>-veomni
 ```
 
 | Field | Example Values | Description |
 |---|---|---|
-| `veomni-version` | `v0.1.12` | VeOmni release tag |
+| `veomni_version` | `v0.1.12` | VeOmni release tag |
 | `cann` | `9.2.1` | CANN version |
 | `torch_npu` | `2.10.0.post7` | torch-npu version |
-| `chip-series` | `910b`, `a3`, `a5` | Target Ascend chip series |
+| `chip_series` | `910b`, `a3`, `a5` | Target Ascend chip series |
 | `os` | `ubuntu22.04` | Base operating system |
-| `python` | `py3.12` | Python version |
-| `veomni` | `-veomni` | Marks the image as built by VeOmni |
+| `python` | `3.12` | Python version |
 
 > Check [Quay](https://quay.io/repository/ascend/veomni?tab=tags) for available tags. Pin an image digest for reproducible builds.
 
@@ -110,11 +109,15 @@ docker run --runtime=runc -it \
 
 ## How to Build Locally
 
-Starting from a CANN base image, build locally with the in-repo Dockerfiles. For build commands, proxy configuration, and per-platform details, see:
+The build guides use the same CANN 9.2.1 and `torch-npu==2.10.0.post7`
+versions as the quick start. Choose the guide for your hardware.
 
-- [Atlas A2](build_a2_docker.md) (CANN 9.1.0, x86 and ARM64)
-- [Atlas A3](build_a3_docker.md)
-- [Ascend 950PR/950DT (A5)](build_a5_docker.md)
+- [Atlas A2](build_a2_docker.md) (x86 and ARM64)
+- [Atlas A3](build_a3_docker.md) (ARM64)
+- [Ascend 950PR/950DT (A5)](build_a5_docker.md) (ARM64)
+
+For A2 or A3 deployments that require an older runtime, see the
+[CANN 9.1.0 alternatives](supported_tags.md#cann-910).
 
 ---
 

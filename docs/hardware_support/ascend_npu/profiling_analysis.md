@@ -41,8 +41,13 @@ train:
         trace_dir: ./profiling
 ```
 
-The example records step 5. Run through step 6 to finish the trace.
+In a fresh run, this example records step 5. Run through step 6 to finish the trace.
 Set `rank0_only: false` to compare ranks over the same steps.
+
+After a checkpoint resume, the profiler counts steps from the start of the
+resumed run, but the trainer stops profiling at global step `end_step`.
+For example, resuming from step 3 with these settings stops profiling at
+global step 6, before the recording window opens.
 
 ## Profiling Analysis Tool - MindStudio Insight
 

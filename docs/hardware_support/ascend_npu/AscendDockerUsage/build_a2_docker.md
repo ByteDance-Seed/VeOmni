@@ -3,9 +3,7 @@
 ## Overview
 This guide provides step-by-step instructions for building and using the Atlas A2 training products Docker image for VeOmni framework. The image is based on Huawei's Ascend CANN platform and includes all necessary dependencies for running multi-modal models on Atlas A2 training products accelerators.
 
-**Note**: Atlas A2 training products supports both x86 and ARM64 architectures, with different environment management approaches for each:
-- **x86 Architecture**: Uses `uv` for dependency management, requires virtual environment activation
-- **ARM64 Architecture**: Uses `pip` for dependency management, no virtual environment required
+The CANN 9.2.1 images for x86 and ARM64 both install VeOmni into the container's system Python.
 
 ## Prerequisites
 - Docker installed on your system
@@ -20,27 +18,22 @@ You can find the latest official Ascend CANN images at: [Ascend Hub](https://www
 
 ```bash
 # for arm
-docker pull --platform=arm64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+docker pull --platform=arm64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-910b-ubuntu22.04-py3.12
 
 # for x86
-docker pull --platform=amd64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+docker pull --platform=amd64 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-910b-ubuntu22.04-py3.12
 ```
 
 ## Step 2: Build the Custom Image
 
 Run the build commands from the VeOmni repository root.
 
-Build the VeOmni Atlas A2 training products image using
-`Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86` for x86 or
-`Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm` for ARM64. These Dockerfiles include
-`torch-npu==2.10.0.post2`, `triton-ascend`, and `fla_npu`.
-
-The existing `Dockerfile.ascend_9.0.0_a2.x86` and `Dockerfile.ascend_9.0.0_a2.arm` remain available for
-general-purpose images.
+Choose the `.x86` or `.arm` Dockerfile for your host. Both build the A2 image
+with `torch-npu==2.10.0.post7`, `triton-ascend==3.2.2` and `fla_npu`.
 
 **Note:** The optional `--build-arg http_proxy` and `--build-arg https_proxy` flags use the values exported in your shell.
 
-The x86 Dockerfile also accepts `APT_SOURCE` and `PIP_INDEX` build arguments. The ARM64 Dockerfile accepts `PIP_INDEX`.
+Both Dockerfiles accept `APT_SOURCE` and `PIP_INDEX` build arguments. For ARM64, use an Ubuntu Ports mirror for `APT_SOURCE`.
 
 ### For x86 Architecture
 
@@ -51,7 +44,7 @@ docker build \
   --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a2-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86 \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.x86 \
   .
 ```
 
@@ -64,7 +57,7 @@ docker build \
   --build-arg https_proxy \
   --build-arg no_proxy=localhost,127.0.0.1 \
   -t ascend-a2-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.arm \
   .
 ```
 
@@ -74,7 +67,7 @@ For x86:
 ```bash
 docker build \
   -t ascend-a2-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86 \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.x86 \
   .
 ```
 
@@ -82,16 +75,17 @@ For ARM64:
 ```bash
 docker build \
   -t ascend-a2-env:v1 \
-  -f docker/ascend/Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm \
+  -f docker/ascend/Dockerfile.ascend_9.2.1_torch_npu2.10.0.post7_910b.arm \
   .
 ```
 
 ### Image Components
 The built image includes:
 - Ubuntu 22.04 with Python 3.12
-- Ascend CANN 9.1.0 runtime
+- Ascend CANN 9.2.1 runtime
 - VeOmni framework with NPU support
-- torch-npu 2.10.0.post2, triton-ascend, and the legacy fla_npu build
+- PyTorch 2.10.0 and torch-npu 2.10.0.post7
+- Triton Ascend 3.2.2 and `fla_npu` built for `ascend910b`
 - TorchCodec for efficient video processing
 - All necessary development tools and dependencies
 
@@ -173,18 +167,9 @@ The examples use the mounts in the advanced command. Keep the input checkpoints
 and data read-only and mount a writable host directory at `/app/outputs`.
 Use paths inside the container for the images referenced in the dataset.
 
-### Environment Activation (x86 Architecture Only)
-
-For x86 architecture, you need to activate the virtual environment created by `uv` before running training commands:
-
-```bash
-# Activate the virtual environment (x86 only)
-source /app/.venv/bin/activate
-```
-
 ### General Qwen3-VL Smoke Test
 
-After starting the container with appropriate mounts (and activating the environment for x86), you can run training commands. Here's an example for Qwen3-VL training using generic paths:
+Run the following command from `/app` with the container's default Python on both x86 and ARM64.
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml \
@@ -202,8 +187,8 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_vl/qwen3_vl_dense.yaml
 
 ### Qwen3.5 GDN Training Example
 
-The CANN 9.1.0 image above bundles an older `fla_npu` build. Use the
-`triton` backend for `causal_conv1d` and `chunk_gated_delta_rule` in this example.
+The CANN 9.2.1 image includes the AscendC GDN kernels. Use `fla_npu` for
+`chunk_gated_delta_rule` and `triton` for `causal_conv1d`.
 
 ```bash
 bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
@@ -214,7 +199,7 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_5/qwen3_5_vl.yaml \
     --data.source_name sharegpt4v_sft \
     --model.ops_implementation.rms_norm_gated_implementation torch_npu \
     --model.ops_implementation.causal_conv1d_implementation triton \
-    --model.ops_implementation.chunk_gated_delta_rule_implementation triton \
+    --model.ops_implementation.chunk_gated_delta_rule_implementation fla_npu \
     --train.checkpoint.output_dir /app/outputs/qwen3-5 \
     --train.max_steps 20
 ```
@@ -235,10 +220,9 @@ docker stop ascend-a2-container && docker rm ascend-a2-container
 
 | Feature | x86 Architecture | ARM64 Architecture |
 |---------|-----------------|--------------------|
-| Dependency Manager | uv | pip |
-| Virtual Environment | Required | Not Required |
-| Activation Command | `source /app/.venv/bin/activate` | N/A |
-| Installation Command | `uv sync --system-certs --python 3.12 --locked --extra npu` | `pip install -e .[npu_aarch64]` |
+| VeOmni extra | `npu` | `npu_aarch64` |
+| Base Triton version | 3.2.0 | 3.5.0 |
+| TorchCodec 0.10.0 | Prebuilt wheel | Built from source |
 
 ### Device Access
 Expose only the NPUs allocated to your job, along with the management devices shown in the launch command.
@@ -254,19 +238,9 @@ Update the proxy settings in both the build and run commands to match your envir
 
 ### Dockerfile Details
 
-#### x86 Dockerfile (Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.x86)
-1. Sets up the Ubuntu 22.04 base with Ascend CANN
-2. Configures system dependencies and development tools
-3. Installs and configures `uv` for dependency management
-4. Uses `uv` to install VeOmni framework with NPU support
-5. Sets up the virtual environment
-
-#### ARM64 Dockerfile (Dockerfile.ascend_9.1.0_torch_npu2.10.0.post2_910b.arm)
-1. Sets up the Ubuntu 22.04 base with Ascend CANN
-2. Configures system dependencies and development tools
-3. Uses `pip` to install VeOmni framework with NPU support
-4. Clones and builds TorchCodec for video processing
-5. Sets up the working environment
+Both Dockerfiles use a temporary `uv` environment to populate the dependency
+cache during the build. They install the runtime packages into system Python
+and record the resolved versions in `/app/a2-image-requirements.txt`.
 
 ## Troubleshooting
 
@@ -284,7 +258,3 @@ Update the proxy settings in both the build and run commands to match your envir
 - Check network connectivity for pulling dependencies
 - Ensure sufficient disk space is available
 - Review the full build log for specific error messages
-
-### Environment Activation Issues (x86 Only)
-- If you encounter "command not found" errors, ensure you've activated the virtual environment with `source /app/.venv/bin/activate`
-- Verify the virtual environment directory exists at `/app/.venv/`

@@ -38,11 +38,14 @@ list the available CANN and `torch-npu` combinations for each product.
 
 ## Version Compatibility
 
-Treat the PyTorch, `torch-npu`, CANN and `triton-ascend` versions as one
-compatibility set. See [the project dependencies](../../../pyproject.toml)
-for PyTorch and `torch-npu`, the [image tags](AscendDockerUsage/supported_tags.md)
-for CANN, and the [Qwen3.5 NPU guide](../../examples/qwen3_5.md#start-training-on-npu)
-for `triton-ascend`. Validate other combinations on the target hardware.
+For host installations, the [project dependencies](../../../pyproject.toml)
+pin PyTorch 2.10.0 and `torch-npu==2.10.0`. Choose a compatible CANN release
+and follow the [Qwen3.5 NPU guide](../../examples/qwen3_5.md#start-training-on-npu)
+if your model needs additional kernels.
+
+The [CANN 9.2.1 Docker images](AscendDockerUsage/supported_tags.md#cann-921)
+use `torch-npu==2.10.0.post7` with `triton-ascend==3.2.2` on A2 and A3
+and `triton-ascend==3.6.0` on A5.
 
 ## Supported Models
 
@@ -53,7 +56,7 @@ for `triton-ascend`. Validate other combinations on the target hardware.
 | [Qwen3.5](../../examples/qwen3_5.md) | 9B | ✅ | ✅ | | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../../examples/qwen3_5.md#start-training-on-npu) |
 | | 35B-A3B | ✅ | ✅ | ✅ | ✅ | Requires explicit [GatedDeltaNet NPU kernels](../../examples/qwen3_5.md#start-training-on-npu) |
 | [Qwen3-VL](../../examples/qwen3_vl.md) | 8B | ✅ | ✅ | | ✅ | |
-| | 30B | ✅ | ✅ | ✅ | ✅ | |
+| | 30B | ✅ | ✅ | ✅ | ✅ | [Select the `fused_npu` MoE backend](../../examples/qwen3_vl.md#qwen3-vl-30b-on-ascend-npu) |
 | [MiniMax M3 VL](../../examples/minimax_m3_vl.md) | Checkpoint-dependent | ✅ | ✅ | ✅ | ✅ | Dense language layers use varlen FlashAttention; sparse layers use the eager indexer and default to the `torch_npu` attention implementation |
 | [Wan2.1](../../examples/wan2.1.md) | 1.3B | ✅ | ✅ | | ✅ | Prototype |
 | [Qwen3-Omni](../../examples/qwen3_omni_moe.md) | 30B | ✅ | ✅ | | ✅ | Prototype |
