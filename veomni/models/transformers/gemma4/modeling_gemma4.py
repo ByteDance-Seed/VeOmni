@@ -171,7 +171,7 @@ def create_gemma4_masks(
     if batch_size > 1 and cu_seq_lens_q.numel() > 2:
         if packed_sequence_slices:
             shared_layout = len(packed_sequence_slices) > 1 and packed_sequence_slices[-1][1] == seq_length
-        elif cu_seq_lens_q.device.type == "cpu":
+        else:
             shared_layout = int(cu_seq_lens_q[-1].item()) == seq_length
     if shared_layout:
         # Shared per-row packed boundaries: flatten them so 2D-mask paths keep sample isolation.

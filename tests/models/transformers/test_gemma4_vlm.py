@@ -133,32 +133,34 @@ def test_gemma4_shared_packed_layout_with_2d_mask():
     from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
 
     config = _model().config.text_config
-    embeds = torch.zeros(2, 4, config.hidden_size)
-    types = torch.ones(2, 4, dtype=torch.long)
-    positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]])
-    attention_mask = torch.ones(2, 4, dtype=torch.long)
-    for extra in ({}, {"packed_sequence_slices": ((0, 2), (2, 4))}):
-        masks = _vision_masks(
+    devices = ["cpu"] if get_device_type() == "cpu" else ["cpu", get_device_type()]
+    for device in devices:
+        embeds = torch.zeros(2, 4, config.hidden_size, device=device)
+        types = torch.ones(2, 4, dtype=torch.long, device=device)
+        positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]], device=device)
+        attention_mask = torch.ones(2, 4, dtype=torch.long, device=device)
+        for extra in ({}, {"packed_sequence_slices": ((0, 2), (2, 4))}):
+            masks = _vision_masks(
+                config,
+                embeds,
+                attention_mask,
+                None,
+                positions,
+                types,
+                {"cu_seq_lens_q": torch.tensor([0, 2, 4], device=device), **extra},
+            )
+            for key in ("sliding_attention", "full_attention"):
+                assert masks[key][:, 0, 2, 0].lt(0).all()
+        unpacked = _vision_masks(
             config,
             embeds,
             attention_mask,
             None,
-            positions,
-            types,
-            {"cu_seq_lens_q": torch.tensor([0, 2, 4]), **extra},
+            torch.arange(4, device=device).repeat(2, 1),
+            torch.zeros(2, 4, dtype=torch.long, device=device),
+            {"cu_seq_lens_q": torch.tensor([0, 4, 8], device=device)},
         )
-        for key in ("sliding_attention", "full_attention"):
-            assert masks[key][:, 0, 2, 0].lt(0).all()
-    unpacked = _vision_masks(
-        config,
-        embeds,
-        attention_mask,
-        None,
-        torch.arange(4).repeat(2, 1),
-        torch.zeros(2, 4, dtype=torch.long),
-        {"cu_seq_lens_q": torch.tensor([0, 4, 8])},
-    )
-    assert unpacked["full_attention"][:, 0, 2, 0].eq(0).all()
+        assert unpacked["full_attention"][:, 0, 2, 0].eq(0).all()
 
 
 def test_gemma4_vlm_sharded_eval_missing_media(monkeypatch):
