@@ -114,7 +114,7 @@ Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
 python scripts/seed_omni/data/convert_cosmos3_droid.py --local_dir dataset/DROID_mini
 ```
 
-The output defaults to `<local_dir>/seedomni_windows`. Pass `--output_dir` to write to a fresh directory elsewhere. Point `data.train_path` at **one** of its two subdirectories:
+The output defaults to `<local_dir>/seedomni`. If it already contains episode-level shards, move them aside or pass `--output_dir` to write to a fresh directory. Point `data.train_path` at **one** of the two output subdirectories:
 
 - `wam/` contains 33-frame windows from `success/`. The preprocessor prepends the initial joint state to 32 steps of 8-D joint commands.
 - `dynamics/` contains 17-frame windows from both splits. `forward_dynamics` computes 16 steps of 10-D end-effector deltas from the 17 poses and gripper commands. `inverse_dynamics` can read the same rows for 16 steps of joint commands.
@@ -166,14 +166,16 @@ preprocessor.
 
 ## 4. Training
 
-Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. When switching from WAM to forward dynamics, change the shard directory, mode, checkpoint directory and run name together.
+Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. The DROID recipe defaults to `/mnt/hdfs/veomni/datasets/DROID_mini`. The examples below override both paths for the local conversion in section 3. When switching from WAM to forward dynamics, change the shard directory, mode, checkpoint directory and run name together.
 
 ```bash
 cfg=configs/seed_omni/Cosmos3/cosmos3_nano/train
 bash train.sh tasks/omni/train_omni.py "$cfg/online_t2v.yaml"
-bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml"
+droid=dataset/DROID_mini
 bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml" \
-  --data.train_path dataset/DROID_mini/seedomni_windows/dynamics \
+  --data.train_path "$droid/seedomni/wam" --data.mm_configs.data_dir "$droid"
+bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml" \
+  --data.train_path "$droid/seedomni/dynamics" --data.mm_configs.data_dir "$droid" \
   --data.mm_configs.mode forward_dynamics \
   --train.checkpoint.output_dir outputs/cosmos3_nano_droid_forward_dynamics \
   --train.wandb.name cosmos3_nano_droid_forward_dynamics

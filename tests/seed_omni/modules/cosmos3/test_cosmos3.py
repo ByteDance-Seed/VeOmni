@@ -1468,11 +1468,12 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
 
     root = Path("configs/seed_omni/Cosmos3/cosmos3_nano/train")
     monkeypatch.chdir(Path(__file__).parents[4])
+    data_dir = Path("/mnt/hdfs/veomni/datasets/DROID_mini")
     argv = ["train_omni.py", str(root / "droid.yaml")]
     if mode == "forward_dynamics":
         argv += [
             "--data.train_path",
-            "dataset/DROID_mini/seedomni_windows/dynamics",
+            str(data_dir / "seedomni/dynamics"),
             "--data.mm_configs.mode",
             mode,
             "--train.checkpoint.output_dir",
@@ -1484,12 +1485,11 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
     assert args.data.dataset_name == args.data.datasets_type == "mapping"
     assert args.data.source_name == "cosmos3_droid"
-    assert args.data.mm_configs["data_dir"] == "dataset/DROID_mini"
+    assert Path(args.data.mm_configs["data_dir"]) == data_dir
     directory = "wam" if mode == "wam" else "dynamics"
-    assert args.data.train_path == f"dataset/DROID_mini/seedomni_windows/{directory}"
+    assert Path(args.data.train_path) == data_dir / "seedomni" / directory
     assert args.data.mm_configs["mode"] == mode
     assert args.data.mm_configs["fps"] is None
-    assert not Path(args.data.train_path).is_absolute()
     assert args.train.checkpoint.output_dir == f"outputs/cosmos3_nano_droid_{mode}"
     assert args.train.wandb.name == f"cosmos3_nano_droid_{mode}"
     assert args.model.launcher_config("train_graph") == str(root / "graph_online_action.yaml")

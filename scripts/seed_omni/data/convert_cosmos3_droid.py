@@ -313,12 +313,12 @@ def _episodes_for_split(root: Path) -> Iterator[dict[str, Any]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--local_dir", required=True, help="DROID root containing success/ and failure/.")
-    parser.add_argument("--output_dir", help="Fresh shard directory. Defaults to <local_dir>/seedomni_windows.")
+    parser.add_argument("--output_dir", help="Fresh shard directory. Defaults to <local_dir>/seedomni.")
     parser.add_argument("--num_shards", type=int, default=_DEFAULT_NUM_SHARDS)
     args = parser.parse_args()
 
     local_dir = Path(args.local_dir)
-    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni_windows"
+    output_dir = Path(args.output_dir) if args.output_dir else local_dir / "seedomni"
     roots = [local_dir / split for split in _SPLITS if (local_dir / split / "meta" / "info.json").is_file()]
     if not roots:
         raise SystemExit(f"No success/ or failure/ dataset under {local_dir}.")

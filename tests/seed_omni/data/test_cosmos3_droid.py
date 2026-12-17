@@ -147,7 +147,7 @@ def test_conversion_shares_videos_and_stores_window_local_numbers(
     (root / "data/chunk-000").mkdir(parents=True)
     pq.write_table(pa.table({"episode_index": [3] * frames, **vectors}), root / "data/chunk-000/file-000.parquet")
 
-    output = tmp_path / "scratch/shards" if custom_output else local / "seedomni_windows"
+    output = tmp_path / "scratch/shards" if custom_output else local / "seedomni"
     argv = ["convert_cosmos3_droid.py", "--local_dir", str(local)]
     if custom_output:
         argv.extend(["--output_dir", str(output)])

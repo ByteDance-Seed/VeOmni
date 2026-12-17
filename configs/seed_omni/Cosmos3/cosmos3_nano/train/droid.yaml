@@ -4,7 +4,7 @@
 #
 #   bash train.sh tasks/omni/train_omni.py \
 #     configs/seed_omni/Cosmos3/cosmos3_nano/train/droid.yaml \
-#     --data.train_path dataset/DROID_mini/seedomni_windows/dynamics \
+#     --data.train_path /mnt/hdfs/veomni/datasets/DROID_mini/seedomni/dynamics \
 #     --data.mm_configs.mode forward_dynamics \
 #     --train.checkpoint.output_dir outputs/cosmos3_nano_droid_forward_dynamics \
 #     --train.wandb.name cosmos3_nano_droid_forward_dynamics
@@ -54,7 +54,7 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: dataset/DROID_mini/seedomni_windows/wam
+  train_path: /mnt/hdfs/veomni/datasets/DROID_mini/seedomni/wam
   train_size: 1000000000000
   # One parquet row per stride-1 window. All windows reference the original MP4s.
   datasets_type: mapping
@@ -69,7 +69,7 @@ data:
     num_workers: 1
     drop_last: true
   mm_configs:
-    data_dir: dataset/DROID_mini
+    data_dir: /mnt/hdfs/veomni/datasets/DROID_mini
     # Keep all 33 WAM or 17 dynamics frames aligned with their action rows.
     fps: null
     mode: wam
