@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
 
@@ -24,6 +25,7 @@ from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RT
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.data import MainCollator
 from veomni.models import get_model_class
+from veomni.models.checkpoint.weights import load_model_weights
 
 
 def _model():
@@ -234,3 +236,23 @@ def test_gemma4_transform(monkeypatch):
         fn(sample, max_seq_len=3)
     with pytest.raises(ValueError, match="Missing"):
         fn(dict(messages=messages, images=[]))
+
+
+def test_gemma4_vlm_composite_checkpoint_load(tmp_path):
+    """Load a composite checkpoint with tied lm_head omitted, as in the HF index."""
+    torch.manual_seed(74)
+    cfg = HFConfig.from_dict(tiny_gemma4_config().to_dict())
+    cfg._attn_implementation = "eager"
+    hf = Reference(cfg)
+    state = {key: value.detach().clone() for key, value in hf.state_dict().items()}
+    state.pop("lm_head.weight")
+    hf.config.save_pretrained(tmp_path)
+    save_file(state, tmp_path / "model.safetensors")
+    ours = _model()
+    load_model_weights(ours, str(tmp_path), init_device="cpu")
+    loaded = ours.state_dict()
+    assert set(state) <= set(loaded)
+    for key, value in state.items():
+        torch.testing.assert_close(loaded[key], value, atol=0, rtol=0)
+    assert ours.lm_head.weight is ours.model.language_model.embed_tokens.weight
+    torch.testing.assert_close(ours.lm_head.weight, state["model.language_model.embed_tokens.weight"], atol=0, rtol=0)

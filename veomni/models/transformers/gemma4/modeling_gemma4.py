@@ -1521,7 +1521,7 @@ class Gemma4VisionModel(Gemma4PreTrainedModel):
     """The Gemma 4 Vision Encoder."""
 
     config: Gemma4VisionConfig
-    _no_split_modules = ["Gemma4VisionEncoderLayer"]
+    _no_split_modules = ["Gemma4VisionEncoderLayer", "Gemma4VisionPatchEmbedder"]
     _can_record_outputs = {
         "hidden_states": Gemma4VisionEncoderLayer,
         "attentions": Gemma4VisionAttention,
@@ -1681,7 +1681,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
     """Gemma 4 vision-language backbone with the native composite checkpoint layout."""
 
     config: Gemma4Config
-    _no_split_modules = ["Gemma4VisionEncoderLayer", "Gemma4TextDecoderLayer"]
+    _no_split_modules = ["Gemma4VisionEncoderLayer", "Gemma4VisionPatchEmbedder", "Gemma4TextDecoderLayer"]
 
     def __init__(self, config):
         super().__init__(config)
