@@ -875,6 +875,15 @@ def load_module_from_hf_source(
     return model
 
 
+def _resolve_local_model_path(model_path: str) -> str:
+    """Return ``model_path`` when it is a local directory, else fetch a Hub snapshot."""
+    if os.path.isdir(model_path):
+        return model_path
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(model_path)
+
+
 def convert_with_hf_layout(
     model_path: str,
     *,
@@ -887,19 +896,21 @@ def convert_with_hf_layout(
     """Offline split through the family's :class:`OmniHFLayout` — the same key map the runtime load uses.
 
     Returns the kwargs :func:`~veomni.models.seed_omni.utils.convert_registry.convert_checkpoint`
-    writes out. When ``output_dir`` is supplied and the layout overrides
-    :meth:`OmniHFLayout.convert_to_split`, that streaming path handles the
-    module subfolders directly. Otherwise modules load on CPU in the
-    checkpoint's own ``dtype``. ``attn_implementation`` is forwarded to every
-    module build, so an explicit selection is recorded in the exported config;
-    unset keeps the config default, and a backend this host cannot run fails at
-    build time.
+    writes out. Accepts either a local directory or a Hugging Face Hub repo ID
+    (resolved to a local snapshot before layout lookup). When ``output_dir`` is
+    supplied and the layout overrides :meth:`OmniHFLayout.convert_to_split`,
+    that streaming path handles the module subfolders directly. Otherwise
+    modules load on CPU in the checkpoint's own ``dtype``.
+    ``attn_implementation`` is forwarded to every module build, so an explicit
+    selection is recorded in the exported config; unset keeps the config
+    default, and a backend this host cannot run fails at build time.
     """
     from ..modules import OMNI_MODEL_REGISTRY
     from .convert_registry import attach_module_assets
 
-    model_type = _read_root_model_type(model_path)
-    source = HFSource.from_path(model_path, model_type)
+    local_path = _resolve_local_model_path(model_path)
+    model_type = _read_root_model_type(local_path)
+    source = HFSource.from_path(local_path, model_type)
     layout = source.layout
     if output_dir is not None:
         split_kwargs = dict(kwargs)
