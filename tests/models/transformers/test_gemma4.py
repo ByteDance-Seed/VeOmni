@@ -677,6 +677,22 @@ def test_gemma4_invalid_sharded_expert_tensor(tmp_path):
         load_model_weights(model, str(tmp_path), init_device="cpu")
 
 
+def test_gemma4_duplicate_sharded_expert_keys_rejected(tmp_path):
+    hf = HFGemma4ForCausalLM(_tiny_config())
+    key = "model.layers.0.experts.down_proj"
+    tensor = hf.state_dict()[key]
+    _write_gemma4_input(
+        tmp_path,
+        hf,
+        composite=False,
+        overrides={"model.language_model.layers.0.experts.down_proj": tensor.clone()},
+    )
+    model = _build_ours(_tiny_config())
+    model._fqn2spec_info = {key: SimpleNamespace(placement=SimpleNamespace(is_shard=lambda: True))}
+    with pytest.raises(ValueError, match="Duplicate checkpoint key"):
+        load_model_weights(model, str(tmp_path), init_device="cpu")
+
+
 def test_gemma4_composite_without_vision_still_requires_text_weights():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
 

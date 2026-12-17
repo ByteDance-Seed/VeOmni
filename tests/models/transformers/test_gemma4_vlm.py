@@ -22,7 +22,7 @@ from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
 
-from tests.models.tiny_configs import tiny_gemma4_config
+from tests.models.tiny_configs import tiny_gemma4_config, tiny_gemma4_text_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.data import MainCollator
@@ -317,18 +317,76 @@ def test_gemma4_generate_accepts_explicit_masks():
     torch.testing.assert_close(actual, expected)
 
 
-def test_gemma4_composite_config_drops_stale_is_causal():
+def test_gemma4_composite_config_nested_overrides():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "use_bidirectional_attention": "all"}
+    saved = VGemma4Config.from_dict(payload).to_dict()
+    causal = VGemma4Config.from_dict(saved, text_config={"use_bidirectional_attention": None})
+    assert causal.text_config.use_bidirectional_attention is None
+    assert getattr(causal.text_config, "is_causal", True) is True
+
+    payload["text_config"] = tiny_gemma4_text_config(layer_types=derive_layer_types(30)).to_dict()
+    small = VGemma4Config.from_dict(payload, text_config={"num_hidden_layers": 6})
+    assert small.text_config.num_hidden_layers == 6
+    assert small.text_config.layer_types == derive_layer_types(6)
+    assert small.text_config.per_layer_config[5].head_dim == 32
+    explicit = VGemma4Config.from_dict(payload, text_config={"num_hidden_layers": 6, "per_layer_config": {}})
+    assert explicit.text_config.layer_types == derive_layer_types(6)
+    assert [explicit.text_config.per_layer_config[i].head_dim for i in range(6)] == [16] * 6
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_gemma4_direct_inference_misaligned_spans(kind):
+    device = get_device_type()
+    model = _model().eval().to(device)
+    token_id = getattr(model.config, kind + "_token_id")
+    ids = torch.tensor([[2, token_id, token_id, 5, token_id, 6, 7, 8]], device=device)
+    positions = torch.full((2, 8, 2), -1, device=device)
+    positions[0, :4] = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]], device=device)
+    positions[1, :] = torch.tensor([[x, y] for y in range(2) for x in range(4)], device=device)
+    pixels = torch.rand(2, 8, 12, device=device)
+    if kind == "image":
+        kwargs = dict(pixel_values=pixels, image_position_ids=positions)
+    else:
+        kwargs = dict(
+            pixel_values_videos=pixels,
+            video_position_ids=positions,
+            num_frames_per_video=torch.tensor([2], device=device),
+        )
+    with pytest.raises(ValueError, match="per image or frame"):
+        model(input_ids=ids, use_cache=False, **kwargs)
+
+
+def test_gemma4_visual_attention_without_sliding_layers():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
 
     payload = tiny_gemma4_config().to_dict()
-    payload["text_config"] = {
-        **payload["text_config"],
-        "use_bidirectional_attention": None,
-        "is_causal": False,
-    }
+    text = tiny_gemma4_text_config(layer_types=["full_attention"]).to_dict()
+    text["use_bidirectional_attention"] = "vision"
+    payload["text_config"] = text
     config = VGemma4Config.from_dict(payload)
-    assert config.text_config.use_bidirectional_attention is None
-    assert getattr(config.text_config, "is_causal", True) is True
+    config._set_ops_implementation(make_eager_ops_config())
+    model = get_model_class(config)(config).eval().to(get_device_type())
+    out = model(**_on_device(_sample("image")), use_cache=False)
+    assert torch.isfinite(out.logits).all()
+
+
+def test_gemma4_visual_attention_sdpa_materializes_sliding_mask():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+
+    payload = tiny_gemma4_config().to_dict()
+    payload["text_config"] = {**payload["text_config"], "sliding_window": 32}
+    config = VGemma4Config.from_dict(payload)
+    config._set_ops_implementation(make_eager_ops_config(attn_implementation="sdpa"))
+    for tower in (config, config.text_config):
+        tower.ops_config.attn_implementation = "sdpa"
+        tower._attn_implementation = "sdpa"
+    model = get_model_class(config)(config).eval().to(get_device_type())
+    out = model(**_on_device(_sample("image")), use_cache=False)
+    assert torch.isfinite(out.logits).all()
 
 
 def test_gemma4_media_beam_order():

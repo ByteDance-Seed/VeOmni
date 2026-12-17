@@ -79,8 +79,16 @@ class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
         text = config_dict.get("text_config")
         if isinstance(text, dict) and "is_causal" in text:
             # is_causal is derived from use_bidirectional_attention in __post_init__; drop the stale value.
-            config_dict = {**config_dict, "text_config": {k: v for k, v in text.items() if k != "is_causal"}}
+            text = {k: v for k, v in text.items() if k != "is_causal"}
+            config_dict = {**config_dict, "text_config": text}
         if kwargs.pop("text_only", False) is not True:
+            text_override = kwargs.pop("text_config", None)
+            if isinstance(text, dict) and isinstance(text_override, dict):
+                # Nested overrides must go through the local loader so derived depth/layout fields follow them.
+                normalized = Gemma4TextConfig.from_dict(text, **text_override)
+                config_dict = {**config_dict, "text_config": normalized.to_dict()}
+            elif text_override is not None:
+                kwargs["text_config"] = text_override
             return super().from_dict(config_dict, **kwargs)
 
         text = config_dict.get("text_config")

@@ -335,6 +335,10 @@ def _dispatch_parameter(
         module._parameters[local_name].data.copy_(sharded_tensor)
     else:  # not dtensor
         tensor = tensor.to(orig_tensor)
+        if tuple(tensor.shape) != tuple(orig_tensor.shape):
+            raise RuntimeError(
+                f"Shape mismatch for {full_param_name}: loaded {tuple(tensor.shape)}, expected {tuple(orig_tensor.shape)}."
+            )
         module._parameters[local_name].data.copy_(tensor)
 
 
@@ -497,8 +501,12 @@ def load_model_weights(
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
     state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
+    dispatched_names: set[str] = set()
 
     def _dispatch_kv(name: str, tensor: "torch.Tensor") -> None:
+        if name in dispatched_names:
+            raise ValueError(f"Duplicate checkpoint key maps to '{name}'.")
+        dispatched_names.add(name)
         if name in buffer_dict.keys():  # persistent buffers
             buffer_dict[name] = tensor.clone()
         elif name in parameter_names_to_load:
@@ -1417,6 +1425,7 @@ def rank0_load_and_broadcast_weights(
 
     buffer_dict = {name: buffer.clone() for name, buffer in model.named_buffers()}
     parameter_names_to_load = {name for name, _ in model.named_parameters()}
+    broadcast_names: set[str] = set()
     # Preserve ParallelPlan spec_info across meta -> device materialization.
     from veomni.distributed.torch_parallelize import to_empty_preserving_spec_info
 
@@ -1762,6 +1771,9 @@ def rank0_load_and_broadcast_weights(
 
             if name is None or shape is None or dtype is None:
                 raise RuntimeError("Received incomplete broadcast metadata.")
+            if name in broadcast_names:
+                raise ValueError(f"Duplicate checkpoint key maps to '{name}'.")
+            broadcast_names.add(name)
             if (
                 (
                     (cpu_load_param_name is not None and name in cpu_load_param_name)

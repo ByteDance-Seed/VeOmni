@@ -1676,6 +1676,8 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     )
     if types is None or config.use_bidirectional_attention != "vision":
         return masks
+    if "sliding_attention" not in masks:
+        return masks
     if mask is not None and mask.dim() != 2:
         raise ValueError(f"Gemma 4 vision attention requires a 2D attention_mask, got a {mask.dim()}D mask.")
     past = cache.get_seq_length() if cache is not None else 0
@@ -1699,6 +1701,19 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     # The causal sliding mask already contains all eligible backward edges.
     extra = same.triu(1)[:, None]
     local = masks["sliding_attention"]
+    if local is None:
+        # SDPA can skip a causal sliding mask; the visual overlay needs a materialized tensor.
+        local = create_sliding_window_causal_mask(
+            config,
+            embeds,
+            mask,
+            cache,
+            positions,
+            allow_is_causal_skip=False,
+            attn_implementation=config.ops_config.attn_implementation,
+        )
+        if local is None:
+            raise ValueError("Gemma 4 visual attention requires a materialized sliding mask.")
     # Cached prefixes shift current keys right; local layers only keep the sliding window origin.
     sliding_window = getattr(config, "sliding_window", None)
     origin = max(past - sliding_window + 1, 0) if sliding_window is not None else 0
@@ -1759,6 +1774,19 @@ class Gemma4Model(Gemma4PreTrainedModel):
         if positions is None:
             raise ValueError(f"Missing {kind}_position_ids.")
         if metadata is None:
+            if mask is None:
+                raise ValueError(f"Missing {kind} placeholder mask.")
+            area = self.config.vision_config.pooling_kernel_size**2
+            if positions.shape[1] % area:
+                raise ValueError(f"Invalid {kind} patch layout.")
+            counts = (positions != -1).all(-1).sum(-1)
+            if (counts % area).any() or (counts == 0).any():
+                raise ValueError(f"Incomplete {kind} pooling block.")
+            lengths = counts // area
+            edges = F.pad(mask.bool().flatten().int(), (1, 1)).diff()
+            spans = (edges == -1).nonzero().flatten() - (edges == 1).nonzero().flatten()
+            if not torch.equal(spans, lengths):
+                raise ValueError(f"{kind} features and tokens do not match per image or frame.")
             indices, locations = None, mask.flatten().nonzero().flatten()
         else:
             indices, locations = metadata[kind]["indices"], metadata[kind]["locations"]
