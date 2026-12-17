@@ -907,16 +907,14 @@ class TestDecodeCacheAndGenerate:
             vis.generate(conv_b)
             torch.testing.assert_close(conv_a[0].value, conv_b[0].value, atol=1e-6, rtol=1e-6)
 
-        # Verify vision metadata attaches host segment lengths so packed SDPA avoids per-block .tolist() syncs.
+        # Verify vision metadata attaches host packed slices so packed SDPA avoids per-block .tolist() syncs.
         from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import build_deepseek_v41_vit_metadata
-        from veomni.ops.kernels.attention.helper import _cu_seqlens_segment_lengths
 
         meta = build_deepseek_v41_vit_metadata(
             [[2, 2], [2, 3]], vis_cfg.rope_dim, vis_cfg.rope_theta, torch.device("cpu")
         )
-        assert meta["cu_seqlens"]._segment_lengths == (4, 6)
+        assert meta["cu_seqlens"]._packed_sequence_slices == ((0, 4), (4, 10))
         assert meta["cu_seqlens"]._host_cu == (0, 4, 10)
-        assert _cu_seqlens_segment_lengths(meta["cu_seqlens"]) == [4, 6]
 
     def test_omni_fsm_one_token_request_emits_token_after_prefill(self):
         """End-to-end ``OmniModel._generate_fsm`` on ``graph_infer.yaml`` handles ``max_new_tokens=1``."""

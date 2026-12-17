@@ -223,14 +223,6 @@ def extract_packed_varlen_cu_seqlens(
     return cleaned, (cu_q, cu_k)
 
 
-def _cu_seqlens_segment_lengths(cu_seqlens: torch.Tensor) -> list[int]:
-    """Return packed segment lengths, reusing precomputed host metadata when attached."""
-    cached = getattr(cu_seqlens, "_segment_lengths", None)
-    if cached is not None:
-        return list(cached)
-    return (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-
-
 def packed_split_attention_forward(
     forward_fn: Callable,
     module: torch.nn.Module,
@@ -279,13 +271,13 @@ def packed_split_attention_forward(
     if slices_q is not None:
         lengths_q = _lengths_from_packed_slices(slices_q, cu_seqlens=cu_seqlens_q, name="packed_sequence_slices")
     else:
-        lengths_q = _cu_seqlens_segment_lengths(cu_seqlens_q)
+        lengths_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).tolist()
     if slices_k is not None:
         lengths_k = _lengths_from_packed_slices(slices_k, cu_seqlens=cu_seqlens_k, name="packed_sequence_slices_k")
     elif cu_seqlens_k is cu_seqlens_q:
         lengths_k = lengths_q
     else:
-        lengths_k = _cu_seqlens_segment_lengths(cu_seqlens_k)
+        lengths_k = (cu_seqlens_k[1:] - cu_seqlens_k[:-1]).tolist()
     if len(lengths_q) != len(lengths_k):
         raise ValueError(
             "Packed varlen attention requires the same number of query and key segments, "

@@ -170,6 +170,12 @@ class DeepseekV41VisionAttention(nn.Module):
         q_attn = q.to(attn_dtype).transpose(0, 1).unsqueeze(0)
         k_attn = k.to(attn_dtype).transpose(0, 1).unsqueeze(0)
         v_attn = v.to(attn_dtype).transpose(0, 1).unsqueeze(0)
+        packed_slices = getattr(cu_seqlens, "_packed_sequence_slices", None)
+        slice_kwargs = (
+            {"packed_sequence_slices": packed_slices, "packed_sequence_slices_k": packed_slices}
+            if packed_slices is not None
+            else {}
+        )
         out, _ = self.veomni_attn(
             self,
             q_attn,
@@ -184,6 +190,7 @@ class DeepseekV41VisionAttention(nn.Module):
             max_length_k=max_seqlen,
             is_causal=False,
             skip_ulysses=True,
+            **slice_kwargs,
         )
         out = out.squeeze(0)
 
@@ -310,13 +317,13 @@ def build_deepseek_v41_vit_metadata(
             cu.append(cu[-1] + pad)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
-    segment_lengths = tuple(b - a for a, b in zip(cu, cu[1:]))
+    packed_slices = tuple(zip(cu, cu[1:]))
     cu_tensor = torch.tensor(cu, dtype=torch.int32, device=device)
-    cu_tensor._segment_lengths = segment_lengths
+    cu_tensor._packed_sequence_slices = packed_slices
     cu_tensor._host_cu = tuple(cu)
     return {
         "cu_seqlens": cu_tensor,
-        "max_seqlen": max(segment_lengths, default=0),
+        "max_seqlen": max((b - a for a, b in packed_slices), default=0),
         "cos": cos,
         "sin": sin,
     }
