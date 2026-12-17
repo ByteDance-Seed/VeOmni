@@ -41,8 +41,10 @@ def main():
         "--include-conditional",
         nargs="?",
         const="*",
+        action="append",
+        default=[],
         metavar="NAME",
-        help="Include one conditional selection by name, or all when no name is supplied",
+        help="Include a conditional selection by name (repeatable), or all when no name is supplied",
     )
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--keep-going", action="store_true")
@@ -86,11 +88,11 @@ def main():
     manifest_path = Path(__file__).parent / "suites" / manifest_name
     manifest = json.loads(manifest_path.read_text())
     suite = [row for row in manifest if row["suite"] == args.suite]
-    if args.include_conditional not in (None, "*") and not any(
-        row.get("conditional") and row["name"] == args.include_conditional for row in suite
-    ):
-        parser.error(f"Unknown conditional group {args.include_conditional!r} for {caps.backend} {args.suite}")
-    selected = [row for row in suite if not row.get("conditional") or args.include_conditional in ("*", row["name"])]
+    requested = set(args.include_conditional)
+    available = {row["name"] for row in suite if row.get("conditional")}
+    for name in requested - available - {"*"}:
+        parser.error(f"Unknown conditional group {name!r} for {caps.backend} {args.suite}")
+    selected = [row for row in suite if not row.get("conditional") or "*" in requested or row["name"] in requested]
     if args.only:
         selected = [row for row in selected if row["name"] in args.only.split(",")]
     if not selected:

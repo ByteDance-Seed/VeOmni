@@ -550,11 +550,13 @@
   {
     "name": "moe-ep-balance-unit",
     "suite": "unit",
+    "conditional": true,
     "args": [
       "-v",
       "-s",
       "-x",
       "tests/parallel/test_moe_ep_load_balance_dispatch.py",
+      "tests/parallel/test_moe_ep_load_balance_npu.py",
       "tests/utils/test_moe_monitor.py"
     ]
   },
