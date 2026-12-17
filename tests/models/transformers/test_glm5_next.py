@@ -31,6 +31,8 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+    Glm5NextTextAttention,
+    Glm5NextTextIndexer,
     Glm5NextTextMLP,
     Glm5NextTextModel,
 )
@@ -106,6 +108,30 @@ def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     assert text.layers[0].ffn_hc.base.dtype == torch.float32
     assert text.layers[0].ffn_hc.scale.dtype == torch.float32
     assert model.get_ignore_modules_in_mixed_precision() == (type(sparse.gate),)
+
+
+def test_glm5_next_indexer_selection_is_an_ops_row():
+    """``dsa_indexer_implementation`` must reach the indexer's selection stage."""
+    config = _tiny_config()
+    config._set_ops_implementation(eager_ops_config())
+    indexer = Glm5NextTextIndexer(config, layer_idx=0)
+
+    handle = indexer.veomni_indexer_selection
+    assert handle.op == "dsa_indexer"
+    assert handle.variant == "glm5_next"
+    assert handle.impl == "eager"
+
+
+def test_glm5_next_dsa_attention_is_an_ops_row():
+    """``dsa_attention_implementation`` must reach the sparse attention."""
+    config = _tiny_config()
+    config._set_ops_implementation(eager_ops_config())
+    attention = Glm5NextTextAttention(config, layer_idx=1)
+
+    handle = attention.veomni_dsa_attention
+    assert handle.op == "dsa_attention"
+    assert handle.variant == "glm"
+    assert handle.impl == "eager"
 
 
 def test_glm5_next_text_eager_matches_hf(monkeypatch):

@@ -65,6 +65,7 @@ from veomni.distributed.sequence_parallel import (
 )
 from veomni.models.loss_utils import ForCausalLMLoss
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
+from veomni.models.transformers.deepseek_v4.packed_utils import resolve_packed_sequence_slices
 from veomni.ops import VeomniOp
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs
@@ -1169,6 +1170,15 @@ class Glm5NextTextIndexer(nn.Module):
         for _p in self.parameters():
             _p.requires_grad_(False)
 
+        # Selection stage (score pools -> top-k over pools -> expand to token ids ->
+        # append the incomplete tail). Both the eager reference and the fused CANN
+        # `pool_key_indexer` row implement the same contract; see the row docstrings.
+        self.veomni_indexer_selection = VeomniOp(
+            "dsa_indexer",
+            "glm5_next",
+            config.ops_config.dsa_indexer_implementation,
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -1213,15 +1223,10 @@ class Glm5NextTextIndexer(nn.Module):
 
         packed_states = torch.cat([k, gate_scores, valid_channel], dim=-1)
 
-        kv_len = seq_len
         current_length = seq_len
         if past_key_values is not None:
-            cache_layer = past_key_values.layers[self.layer_idx]
-
             packed_states = past_key_values.update_indexer(packed_states, self.layer_idx)
-            # Only different on static caches where key is a static full tensor to max len
-            kv_len = cache_layer.keys.shape[-2]
-            current_length = cache_layer.get_seq_length()
+            current_length = past_key_values.layers[self.layer_idx].get_seq_length()
 
         # Get pools based on the valid key entries (based on padding / causality)
         valid_keys = packed_states[..., -1].bool()
@@ -1232,62 +1237,25 @@ class Glm5NextTextIndexer(nn.Module):
             current_length=current_length - (seq_len - q_end),
         )
 
-        # Key difference: Score across pools, not on a per token basis
+        # Key difference: Score across pools, not on a per token basis.
+        # The selection stage lives in `dsa_indexer`/`glm5_next` so the eager
+        # reference and the fused CANN row are one implementation.
         pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states=packed_states)
-        scores = torch.matmul(q.float(), pool_keys.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        # Weight per head and sum across heads: [B, S_q, 1, H] @ [B, S_q, H, P] -> [B, S_q, P]
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-        weights = weights[:, q_start:q_end]
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Clamp invalid / static pool ends
-        pool_end = pool_indices[..., -1].clamp(0, kv_len - 1)
-        pool_visible = visible_tokens.gather(
-            dim=-1,
-            index=pool_end[:, None, :].expand(batch_size, q_len, -1),
+        weights_raw = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))[:, q_start:q_end]
+        return self.veomni_indexer_selection(
+            q,
+            pool_keys,
+            pool_indices,
+            pool_valid,
+            weights_raw,
+            visible_tokens,
+            valid_keys,
+            attention_mask[:, q_start:q_end],
+            index_topk=self.index_topk,
+            index_kpool=self.index_kpool,
+            sm_scale=self.softmax_scale,
+            always_tail=self.index_kpool_always_select_tail,
         )
-        # A pool is selectable only if its final token is visible to the query
-        valid_candidates = pool_visible & pool_valid[:, None]
-
-        index_scores = index_scores.masked_fill(
-            ~valid_candidates,
-            torch.finfo(index_scores.dtype).min,
-        )
-
-        # Similar budgeting as in original but compressed by its pool size
-        select_k = min(self.index_topk // self.index_kpool, index_scores.shape[-1])
-
-        # Selection is based on 2 steps
-        #   1. The actual scores (selected indices)
-        #   2. And removing invalid rows based on padding (selected valid)
-        selected = index_scores.topk(select_k, dim=-1).indices
-        batch_idx = torch.arange(batch_size, device=hidden_states.device)[:, None, None]
-
-        selected_valid = valid_candidates.gather(-1, selected)
-        selected_indices = pool_indices[batch_idx, selected]
-
-        # Convert selected pools back into the raw tokens
-        # [B, S, K, P] -> [B, S, K * P]
-        topk_indices = selected_indices.flatten(-2)
-        topk_indices = topk_indices.masked_fill(
-            ~selected_valid[..., None].expand_as(selected_indices).flatten(-2),
-            -1,
-        )
-
-        output_width = self.index_topk
-        if self.index_kpool_always_select_tail:
-            topk_indices = self.append_visible_tail(topk_indices, visible_tokens, valid_keys)
-            output_width += self.index_kpool - 1  # expanded tail size maximum
-
-        # Pad so we fill up with invalid entries instead of gathered selections
-        topk_indices = F.pad(topk_indices, (0, output_width - topk_indices.shape[-1]), value=-1)
-
-        topk_indices = topk_indices[..., :output_width]
-        topk_indices = topk_indices.masked_fill(~attention_mask[:, q_start:q_end, None], -1)
-
-        return topk_indices.to(torch.int32)
 
     def get_visible_tokens(
         self,
@@ -1382,58 +1350,6 @@ class Glm5NextTextIndexer(nn.Module):
         # Keep fixed pool dimension to avoid GPU->CPU sync from boolean indexing;
         # callers mask invalid pools via pool_valid.
         return pool_keys, pool_indices, pool_valid
-
-    def append_visible_tail(
-        self,
-        topk_indices: torch.Tensor,
-        token_visible: torch.BoolTensor,
-        key_valid: torch.BoolTensor,
-    ) -> torch.Tensor:
-        """
-        Append the current incomplete pool as raw token indices.
-        So we if we have a pool size of 4:
-            - [P P A B C D E F]
-            - [A B C D] (selected pool)
-            - [E F] (appended tail)
-        """
-        if (max_tail_width := self.index_kpool - 1) == 0:
-            return topk_indices
-
-        batch_size, _, kv_length = token_visible.shape
-        device = token_visible.device
-
-        # Example, index_kpool=4:
-        #   visible keys: [A, B, C, D, E, F]
-        #   full pools:   [A, B, C, D]
-        #   tail:                     [E, F]
-        #
-        # visible_count = 6
-        # tail_count    = 6 % 4 = 2
-        # tail_start    = first_key + visible_count - tail_count
-        # tail_indices  = tail_start + [0, 1, ..., index_kpool - 2]
-        first_key = torch.where(
-            key_valid.any(-1),
-            key_valid.long().argmax(-1),
-            torch.full((batch_size,), kv_length, dtype=torch.long, device=device),
-        )
-        visible_count = token_visible.long().sum(-1)
-        tail_count = visible_count.remainder(self.index_kpool)
-        tail_offsets = torch.arange(max_tail_width, device=device)
-
-        tail_start = first_key[:, None] + visible_count - tail_count
-        tail_indices = tail_start[..., None] + tail_offsets
-
-        # We exclude tails that are just use to fill in positions + those that go beyond the max length
-        tail_valid = (tail_offsets[None, None, :] < tail_count[..., None]) & tail_indices.lt(kv_length)
-
-        # Also check for padding based tokens
-        kv_idx = tail_indices.clamp(0, kv_length - 1)
-        tail_visible = token_visible.gather(dim=-1, index=kv_idx)
-
-        # Get the valid conclusion
-        tail_indices = tail_indices.masked_fill(~(tail_valid & tail_visible), -1)
-
-        return torch.cat([topk_indices, tail_indices], dim=-1)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1613,6 +1529,13 @@ class Glm5NextTextAttention(nn.Module):
         self.next_skip_topk = (
             not self.skip_topk and config.indexer_types[min(layer_idx + 1, len(config.indexer_types) - 1)] == "shared"
         )
+        # ``eager`` keeps Hugging Face's own math; ``cann`` consumes absorbed
+        # MLA latents and runs sparse FlashMLA on the index list.
+        self.veomni_dsa_attention = VeomniOp(
+            "dsa_attention",
+            "glm",
+            config.ops_config.dsa_attention_implementation,
+        )
 
     def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
@@ -1645,6 +1568,12 @@ class Glm5NextTextAttention(nn.Module):
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
         parallel_state = get_parallel_state()
         ulysses_enabled = bool(parallel_state.ulysses_enabled)
+        dsa_attn_impl = self.veomni_dsa_attention.impl
+        if dsa_attn_impl not in {"eager", "cann"}:
+            raise ValueError(
+                "Glm5NextTextAttention supports dsa_attention_implementation 'eager' or 'cann', "
+                f"got {dsa_attn_impl!r}."
+            )
 
         # LoRA based path is guaranteed based on the config validation
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
@@ -1655,9 +1584,12 @@ class Glm5NextTextAttention(nn.Module):
         k_pass = self.kv_a_layernorm(kv_pass).view(batch_size, 1, seq_length, self.kv_lora_rank)
         k_rot = k_rot.view(batch_size, 1, seq_length, self.qk_rope_head_dim)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
-
         if ulysses_enabled:
+            if dsa_attn_impl != "eager":
+                raise ValueError(
+                    "glm5_next fused dsa_attention does not support Ulysses SP yet; "
+                    "use dsa_attention_implementation='eager'."
+                )
             # Refuse before mutating the cache (same order as KDA `_forward_ulysses`).
             if past_key_values is not None:
                 raise RuntimeError("glm5_next DSA Ulysses SP does not support KV-cache decode")
@@ -1673,6 +1605,7 @@ class Glm5NextTextAttention(nn.Module):
             # to multi-head). Full-indexer inputs are gathered only when this
             # layer owns an indexer — shared layers reuse prev top-k and must
             # not pay three unused sequence all-gathers.
+            key_states, value_states = self.expand_kv(k_pass, k_rot)
             query_states = (
                 gather_seq_scatter_heads(
                     query_states.transpose(1, 2).contiguous(),
@@ -1738,6 +1671,114 @@ class Glm5NextTextAttention(nn.Module):
             # Keep full-sequence top-k for the next shared indexer layer.
             return attn_output, attn_weights, topk_indices if self.next_skip_topk else None
 
+        if dsa_attn_impl == "cann":
+            # Fused rows: check the model contract here rather than letting the
+            # operator drop arguments it cannot honour.
+            if self.qk_rope_head_dim:
+                raise ValueError(
+                    "GLM fused dsa_attention has no fused RoPE and requires qk_rope_head_dim=0; "
+                    f"got {self.qk_rope_head_dim}. Use dsa_attention_implementation='eager'."
+                )
+            if past_key_values is not None:
+                raise ValueError(
+                    "GLM fused dsa_attention covers training forward/backward only and takes no inference cache; "
+                    "use dsa_attention_implementation='eager'."
+                )
+            if attention_mask is None:
+                raise ValueError(
+                    "GLM fused dsa_attention needs the indexer's [B, S] validity mask to exclude padding."
+                )
+            output_attentions = bool(kwargs.get("output_attentions", False)) or bool(
+                getattr(self.config, "output_attentions", False)
+            )
+            if output_attentions:
+                raise ValueError(
+                    "GLM fused dsa_attention does not return attention weights; "
+                    "use dsa_attention_implementation='eager'."
+                )
+            # The operator takes no dense mask: the indexer already encoded causality
+            # and padding as ``-1`` slots. A *padded* batch would additionally hand it a
+            # fully masked query row with no keys to select, which this path does not
+            # validate, so refuse it instead of guessing. ``attention_mask_is_all_ones``
+            # is recorded by the collator on CPU, keeping the check off the hot path.
+            mask_all_ones = kwargs.get("attention_mask_is_all_ones")
+            if mask_all_ones is False or (
+                mask_all_ones is None and attention_mask.device.type == "cpu" and not bool(attention_mask.all())
+            ):
+                raise ValueError(
+                    "GLM fused dsa_attention requires an unpadded batch: the operator takes no dense mask and a "
+                    "fully masked query row would select no keys. Use dsa_attention_implementation='eager'."
+                )
+
+            if self.indexer is not None:
+                topk_indices = self.indexer(
+                    hidden_states=hidden_states,
+                    q_resid=q_resid,
+                    attention_mask=attention_mask,
+                    past_key_values=None,
+                )
+            else:
+                if prev_topk_indices is None:
+                    raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
+                topk_indices = prev_topk_indices
+
+            # Absorb the K/V projection into the query so the operator sees the same
+            # low-rank pair it was validated against: [B, S, H, 512] query latent,
+            # [B, S, 1, 512] KV latent, [B, S, K] indices, empty RoPE. ``kv_b_proj`` is
+            # not a LoRA target for this model, so the weight is the plain ``nn.Linear``
+            # weight even in a LoRA run.
+            kv_b_weight = self.kv_b_proj.weight.contiguous().view(
+                self.num_heads,
+                self.qk_nope_head_dim + self.v_head_dim,
+                self.kv_lora_rank,
+            )
+            k_nope_weight = kv_b_weight[:, : self.qk_nope_head_dim, :]
+            value_weight = kv_b_weight[:, self.qk_nope_head_dim :, :]
+            q_nope_absorbed = torch.einsum("bhsd,hdr->bshr", query_states, k_nope_weight).contiguous()
+            kv_cache = k_pass.transpose(1, 2).contiguous()
+            # A packed batch's document boundaries travel as host tuples from the
+            # collator; the device-tensor fallback may synchronize, which is why the
+            # training path supplies the tuples.
+            packed_sequence_slices = resolve_packed_sequence_slices(
+                kwargs.get("packed_sequence_slices"),
+                kwargs.get("cu_seq_lens_q"),
+                batch_size * seq_length,
+            )
+            # The GLM indexer has no document boundaries: it scores the whole row as one
+            # cache, so a truly packed batch hands the operator indices that belong to a
+            # different document and the operator rejects them. One document per batch
+            # row is what the collator emits for an unpacked batch and is accepted;
+            # anything narrower is refused here rather than producing garbage.
+            if packed_sequence_slices is not None:
+                per_row = tuple((row * seq_length, (row + 1) * seq_length) for row in range(batch_size))
+                if tuple(packed_sequence_slices) != per_row:
+                    raise ValueError(
+                        "GLM fused dsa_attention cannot isolate packed documents: the indexer scores the whole row "
+                        "as a single cache, so its indices would point across document boundaries. Got "
+                        f"packed_sequence_slices={tuple(packed_sequence_slices)}, expected one document per batch "
+                        f"row {per_row}. Use dsa_attention_implementation='eager'."
+                    )
+            attention_dropout = 0.0 if not self.training else self.attention_dropout
+            compressed_attn_output = self.veomni_dsa_attention(
+                query_states.new_empty(batch_size, self.num_heads, seq_length, 0),
+                k_pass.new_empty(batch_size, seq_length, 1, 0),
+                kv_cache,
+                q_nope_absorbed,
+                topk_indices,
+                softmax_scale=self.scaling,
+                attention_mask=None,
+                use_cache=False,
+                training=self.training,
+                attention_dropout=attention_dropout,
+                packed_sequence_slices=packed_sequence_slices,
+            )
+            attn_output = torch.einsum("bshr,hvr->bshv", compressed_attn_output, value_weight)
+            attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+            attn_output = self.o_proj(attn_output)
+            return attn_output, None, topk_indices if self.next_skip_topk else None
+
+        # Eager path (non-Ulysses).
+        key_states, value_states = self.expand_kv(k_pass, k_rot)
         # Cache update (non-Ulysses path only; SP refused cache above).
         if past_key_values is not None:
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)

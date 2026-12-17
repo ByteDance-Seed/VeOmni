@@ -1,0 +1,278 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""``dsa_attention`` ``glm`` ``cann`` row.
+
+The layout translation (TND, canonical index rows, document bounds) and every
+refusal are host work, so those cases ask for no accelerator: a fake
+``cann_ops_transformer`` records what the adapter hands the kernel. The parity
+case runs the real Sparse FlashMLA on Ascend against the eager GLM row.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops import resolve_op
+from veomni.ops.kernels.dsa.attention.glm import cann as cann_attention
+from veomni.ops.kernels.dsa.attention.glm import eager as eager_attention
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+
+
+# Only the parity case below executes a kernel; every other case records the
+# arguments an adapter hands its kernel, which is host work.
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+_HEADS, _DIM = 2, 512
+
+
+class _FakeOps:
+    """Records the Sparse FlashMLA call and returns zero outputs."""
+
+    def __init__(self) -> None:
+        self.calls: list[SimpleNamespace] = []
+        self.metadata_calls = 0
+        self.grad_calls = 0
+
+    def sparse_flash_mla_metadata(self, *args, **kwargs):
+        self.metadata_calls += 1
+        return {"meta": kwargs}
+
+    def sparse_flash_mla(self, q, **kwargs):
+        self.calls.append(SimpleNamespace(op="forward", q=q, **kwargs))
+        heads = q.shape[1]
+        out = torch.zeros_like(q)
+        lse = torch.zeros(q.shape[0], heads, dtype=torch.float32, device=q.device)
+        return out, lse
+
+    def sparse_flash_mla_grad_metadata(self, *args, **kwargs):
+        return {"meta": kwargs}
+
+    def sparse_flash_mla_grad(self, q, dout, out, lse, **kwargs):
+        self.grad_calls += 1
+        self.calls.append(SimpleNamespace(op="backward", q=q, dout=dout, **kwargs))
+        kv = kwargs["ori_kv"]
+        return torch.zeros_like(q), torch.zeros_like(kv), None, None
+
+
+@pytest.fixture
+def fake_ops(monkeypatch: pytest.MonkeyPatch) -> _FakeOps:
+    ops = _FakeOps()
+    monkeypatch.setattr(cann_attention, "_cann", lambda: ops)
+    return ops
+
+
+def _inputs(batch: int = 2, seq: int = 4, heads: int = _HEADS, topk: int = 4):
+    q_pe = torch.empty(batch, seq, heads, 0)
+    k_pe = torch.empty(batch, seq, 1, 0)
+    kv_cache = torch.randn(batch, seq, 1, _DIM, dtype=torch.bfloat16)
+    q_nope = torch.randn(batch, seq, heads, _DIM, dtype=torch.bfloat16)
+    # A deliberately unsorted selection per token: ``[2, 0, -1, 1]`` then
+    # ``[1, 3, -1, 2]``, wrapping around, with ``-1`` when the token is shorter
+    # than ``topk``. ``_canonical_indices`` must sort each row and push ``-1``.
+    rows = torch.arange(seq).view(1, seq, 1)
+    columns = torch.arange(topk).view(1, 1, topk)
+    pattern = torch.tensor([2, 0, -1, 1, 3], dtype=torch.long)
+    raw = pattern[(rows + columns) % pattern.numel()]
+    short = rows < (topk - 1)
+    indices = torch.where(short, raw, torch.full_like(raw, -1))
+    indices = indices.expand(batch, -1, -1).contiguous().to(torch.int32)
+    return q_pe, k_pe, kv_cache, q_nope, indices
+
+
+def test_canonical_indices_sorts_live_rows_and_pushes_minus_one_to_the_tail():
+    indices = torch.tensor([[2, 0, -1, 1], [1, 3, -1, 2], [-1, -1, -1, -1]], dtype=torch.int32)
+    out = cann_attention._canonical_indices(indices)
+    expected = torch.tensor([[0, 1, 2, -1], [1, 2, 3, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_canonical_indices_is_exact_for_indices_above_float16_range(dtype):
+    """The rewrite sorts in float32; this pins the precision that relies on.
+
+    Above 2048 ``float16`` stops representing consecutive integers, so a
+    "cheaper" half-precision sort would merge or reorder real document
+    positions. Every real index is below ``2**24``, which float32 holds exactly.
+    """
+    indices = torch.tensor(
+        [[12345, 99999, -1, 12346], [-1, -1, -1, -1], [1234567, 12345, 123456, 234567]],
+        dtype=dtype,
+    )
+    out = cann_attention._canonical_indices(indices)
+    expected = torch.tensor(
+        [[12345, 12346, 99999, -1], [-1, -1, -1, -1], [12345, 123456, 234567, 1234567]],
+        dtype=torch.int32,
+    )
+    assert out.dtype == torch.int32
+    assert torch.equal(out, expected)
+
+
+def test_canonical_indices_keeps_a_saturated_row_live():
+    """A row that selects every key must come back fully live, never padded."""
+    indices = torch.arange(2051, dtype=torch.int32).unsqueeze(0).flip(-1)
+    out = cann_attention._canonical_indices(indices)
+    assert torch.equal(out, indices.flip(-1))
+    assert int(out.ge(0).sum()) == int(indices.ge(0).sum())
+
+
+def test_document_bounds_defaults_to_one_document_per_batch_row():
+    assert cann_attention._document_bounds(2, 3, None) == [(0, 3), (3, 6)]
+
+
+def test_document_bounds_honours_the_collator_slices():
+    assert cann_attention._document_bounds(1, 6, ((0, 2), (2, 6))) == [(0, 2), (2, 6)]
+
+
+@pytest.mark.parametrize(
+    ("slices", "match"),
+    [
+        (((0, 2), (3, 4)), "non-contiguous"),
+        (((1, 4),), "span the whole packed sequence"),
+        (((0, 0),), "empty packed slice"),
+        ((), "empty packed_sequence_slices"),
+    ],
+)
+def test_document_bounds_rejects_slices_it_cannot_express(slices, match: str):
+    with pytest.raises(ValueError, match=match):
+        cann_attention._document_bounds(1, 4, slices)
+
+
+def test_wrapper_hands_the_kernel_canonical_tnd_rows(fake_ops: _FakeOps):
+    out = cann_attention.wrapper(*_inputs())
+
+    assert out.shape == (2, 4, _HEADS, _DIM)
+    assert fake_ops.metadata_calls == 1
+    call = fake_ops.calls[0]
+    # TND: one row per token, one shared KV head, canonical ascending indices.
+    assert call.q.shape == (8, _HEADS, _DIM)
+    assert call.ori_kv.shape == (8, 1, _DIM)
+    assert call.ori_sparse_indices.shape == (8, 1, 4)
+    rows = call.ori_sparse_indices.squeeze(1).tolist()
+    for row in rows:
+        live = [value for value in row if value >= 0]
+        assert live == sorted(live)
+        assert row[: len(live)] == live
+    assert call.ori_topk_length.tolist() == [[len([v for v in row if v >= 0])] for row in rows]
+    assert call.cu_seqlens_q.tolist() == [0, 4, 8]
+    # No implicit mask: the index list decides visibility.
+    assert call.ori_mask_mode == 0
+    assert call.ori_win_left == -1
+    assert call.ori_win_right == -1
+    assert call.layout_q == "TND"
+    assert call.layout_kv == "TND"
+    assert call.topk_value_mode == 1
+
+
+def test_wrapper_splits_the_segments_the_collator_supplies(fake_ops: _FakeOps):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs(batch=1, seq=6)
+    cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, packed_sequence_slices=((0, 2), (2, 6)))
+
+    call = fake_ops.calls[0]
+    assert call.cu_seqlens_q.tolist() == [0, 2, 6]
+    assert call.q.shape == (6, _HEADS, _DIM)
+
+
+def test_wrapper_backward_returns_kv_gradient(fake_ops: _FakeOps):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
+    q_nope.requires_grad_(True)
+    kv_cache.requires_grad_(True)
+    out = cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices)
+    out.sum().backward()
+
+    assert fake_ops.grad_calls == 1
+    assert fake_ops.calls[-1].op == "backward"
+    assert q_nope.grad is not None and torch.count_nonzero(q_nope.grad) == 0
+    assert kv_cache.grad is not None and torch.count_nonzero(kv_cache.grad) == 0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"q_pe": torch.empty(2, 4, _HEADS, 64)}, "no fused RoPE"),
+        ({"k_pe": torch.empty(2, 4, 1, 64)}, "no fused RoPE"),
+        ({"return_attn_weights": True}, "does not return attention weights"),
+        ({"use_cache": True}, "does not support an inference KV cache"),
+        ({"attention_mask": torch.ones(2, 4)}, "takes no dense mask"),
+        ({"training": True, "attention_dropout": 0.1}, "requires attention_dropout=0"),
+    ],
+)
+def test_wrapper_rejects_what_the_kernel_cannot_express(fake_ops: _FakeOps, overrides, match: str):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
+    call = dict(q_pe=q_pe, k_pe=k_pe, kv_cache=kv_cache, q_nope_absorbed=q_nope, topk_indices=indices)
+    call.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        cann_attention.wrapper(**call)
+    assert fake_ops.calls == []
+
+
+@pytest.mark.parametrize(
+    ("which", "mutate", "match"),
+    [
+        ("kv", lambda q, kv: (q, torch.randn(q.shape[0], q.shape[1], 2, _DIM)), "expects a single shared KV head"),
+        ("kv", lambda q, kv: (q, kv[:, :-1]), "one KV row per query row"),
+        ("q", lambda q, kv: (q[..., :256], kv), "expects head dim 512"),
+    ],
+)
+def test_wrapper_checks_the_latent_shape(fake_ops: _FakeOps, which: str, mutate, match: str):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
+    q_nope, kv_cache = mutate(q_nope, kv_cache)
+    with pytest.raises(ValueError, match=match):
+        cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices)
+
+
+def test_wrapper_accepts_a_four_dimensional_index_head(fake_ops: _FakeOps):
+    q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
+    cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices.unsqueeze(2))
+    assert fake_ops.calls[0].ori_sparse_indices.shape == (8, 1, 4)
+
+
+def test_row_is_registered_for_npu_only():
+    entry = resolve_op("dsa_attention", "glm", "cann")
+    assert entry.requirement is not None
+    assert entry.requires == ("cann_ops_transformer",)
+    assert entry.wrapper is cann_attention.wrapper
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="needs Ascend NPU and cann_ops_transformer",
+)
+@pytest.mark.parametrize("seq_len", [256, 512], ids=["below_two_pools", "two_pools"])
+@pytest.mark.parametrize("topk", [8, 64], ids=["topk8", "topk64"])
+def test_cann_matches_eager(seq_len: int, topk: int):
+    device = get_device_type()
+    torch.manual_seed(0)
+    heads, batch = 4, 1
+    q_nope = torch.randn(batch, seq_len, heads, _DIM, dtype=torch.bfloat16, device=device)
+    kv_cache = torch.randn(batch, seq_len, 1, _DIM, dtype=torch.bfloat16, device=device)
+    q_pe = torch.empty(batch, seq_len, heads, 0, dtype=torch.bfloat16, device=device)
+    k_pe = torch.empty(batch, seq_len, 1, 0, dtype=torch.bfloat16, device=device)
+
+    # Causal, document-local selection with ``-1`` padding, in score order.
+    rows = torch.arange(seq_len, device=device).view(1, seq_len, 1)
+    columns = torch.arange(topk, device=device).view(1, 1, topk)
+    indices = torch.where(columns <= rows, columns, torch.full_like(columns, -1)).to(torch.int32)
+    indices = torch.clamp(indices + (rows % 3), max=seq_len - 1)
+    indices = torch.where(columns <= rows, indices, torch.full_like(indices, -1)).to(torch.int32)
+
+    expected = eager_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, softmax_scale=_DIM**-0.5)
+    actual = cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, softmax_scale=_DIM**-0.5)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)

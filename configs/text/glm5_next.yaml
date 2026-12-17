@@ -17,7 +17,10 @@
 # indices attention). Context parallel is still refused — keep
 # cp_size=1. Prefer moe_implementation: eager for the first bring-up; fused_npu
 # / fused_triton remain available once validated. mHC pre/post bind via
-# VeomniOp; DSA/KDA fused VeomniOp rows are not wired yet. Switch-style
+# VeomniOp; DSA fused rows are wired (`dsa_indexer_implementation: cann` runs
+# `pool_key_indexer`, `dsa_attention_implementation: cann` runs sparse
+# FlashMLA, both opt-in under Ulysses SP: fused DSA attention needs SP off);
+# KDA fused rows are not wired yet. Switch-style
 # load_balancing_loss is refused (sigmoid + bias router). linear_num_heads and
 # num_attention_heads must be divisible by ulysses_size.
 #

@@ -1545,6 +1545,8 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
+    "dsa_attention_implementation": frozenset({"cann"}),
+    "dsa_indexer_implementation": frozenset({"cann"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
 }
@@ -1555,6 +1557,8 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
+    "dsa_attention_implementation": frozenset({"cann"}),
+    "dsa_indexer_implementation": frozenset({"cann"}),
 }
 
 _AITER_ATTENTION_IMPLEMENTATIONS = frozenset(
@@ -1846,15 +1850,17 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
-            "cann_ops_transformer); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
+            "(pool_key_indexer; falls back to eager for padded or cached sequences); "
+            "'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN sparse FlashMLA "
-            "(requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+            "FlashMLA (requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(

@@ -1,0 +1,218 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""``dsa_indexer`` ``glm5_next`` rows: eager reference and CANN ``pool_key_indexer``.
+
+The fused kernel cannot express every call: it pools from token 0 and maps
+query row ``i`` onto pool row ``i``, while GLM starts pooling at the first valid
+token. Every out-of-contract case therefore has to fall back to the eager row
+*exactly*, which is host work and runs without an accelerator. The parity case
+runs the real kernel on Ascend.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+
+import pytest
+import torch
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops import resolve_op
+from veomni.ops.kernels.dsa.indexer.glm5_next import cann as cann_indexer
+from veomni.ops.kernels.dsa.indexer.glm5_next import eager as eager_indexer
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+_HEAD_DIM = 128
+
+
+def _inputs(
+    *,
+    batch: int = 1,
+    seq_len: int = 16,
+    heads: int = 2,
+    head_dim: int = _HEAD_DIM,
+    index_kpool: int = 4,
+    padded: bool = False,
+    cache_len: int = 0,
+):
+    """Causal, unpadded k-pool inputs in GLM's layout."""
+    dtype = torch.bfloat16
+    num_pools = seq_len // index_kpool
+
+    q = torch.randn(batch, seq_len, heads, head_dim, dtype=dtype)
+    pool_keys = torch.randn(batch, num_pools, head_dim, dtype=dtype)
+    offsets = torch.arange(num_pools * index_kpool).view(1, num_pools, index_kpool)
+    pool_indices = offsets.expand(batch, num_pools, index_kpool).clone()
+    pool_valid = torch.ones(batch, num_pools, dtype=torch.bool)
+    weights_raw = torch.randn(batch, seq_len, heads, dtype=dtype)
+
+    kv_len = seq_len + cache_len
+    q_pos = torch.arange(seq_len).view(1, seq_len, 1) + cache_len
+    kv_pos = torch.arange(kv_len).view(1, 1, kv_len)
+    visible_tokens = (kv_pos <= q_pos).expand(batch, seq_len, kv_len).clone()
+    valid_keys = torch.ones(batch, kv_len, dtype=torch.bool)
+    attention_mask = torch.ones(batch, seq_len, dtype=torch.bool)
+    if padded:
+        # Drop the first two keys, so pooling in GLM would start at token 2.
+        valid_keys[:, :2] = False
+        visible_tokens[:, :, :2] = False
+        attention_mask[:, :2] = False
+    return {
+        "q": q,
+        "pool_keys": pool_keys,
+        "pool_indices": pool_indices,
+        "pool_valid": pool_valid,
+        "weights_raw": weights_raw,
+        "visible_tokens": visible_tokens,
+        "valid_keys": valid_keys,
+        "attention_mask": attention_mask,
+        "index_topk": 8,
+        "index_kpool": index_kpool,
+        "sm_scale": head_dim**-0.5,
+        "always_tail": True,
+    }
+
+
+def _run(wrapper, kwargs):
+    return wrapper(**kwargs)
+
+
+def test_row_is_registered_for_npu_only():
+    eager_entry = resolve_op("dsa_indexer", "glm5_next", "eager")
+    assert eager_entry.wrapper is eager_indexer.wrapper
+    assert eager_entry.requirement is None
+
+    cann_entry = resolve_op("dsa_indexer", "glm5_next", "cann")
+    assert cann_entry.wrapper is cann_indexer.wrapper
+    assert cann_entry.requirement is not None
+    assert cann_entry.requires == ("cann_ops_transformer",)
+
+
+def test_eager_row_selects_whole_pools_and_appends_the_tail():
+    kwargs = _inputs(seq_len=16, index_kpool=4)
+    out = _run(eager_indexer.wrapper, kwargs)
+
+    assert out.dtype == torch.int32
+    # index_topk (8) + index_kpool - 1 (3)
+    assert tuple(out.shape) == (1, 16, 11)
+    # Every live entry is a real token id, and rows never see the future.
+    live = out[0] >= 0
+    assert bool((out[0][live] < 16).all())
+    for row in range(16):
+        assert bool((out[0, row][out[0, row] >= 0] <= row).all())
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"padded": True}, "sequence has padding"),
+        ({"cache_len": 4}, "indexer cache is non-empty"),
+        ({"head_dim": 64}, "index_head_dim=64 is not in"),
+        ({"index_kpool": 3}, "index_topk is not a multiple of index_kpool"),
+    ],
+    ids=["padding", "cache", "head-dim", "topk-multiple"],
+)
+def test_cann_row_falls_back_to_the_eager_row(overrides, reason):
+    kwargs = _inputs(**overrides)
+    assert cann_indexer._fallback_reason(**kwargs) is not None
+    assert cann_indexer._fallback_reason(**kwargs).startswith(reason)
+    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+
+
+def test_cann_row_falls_back_when_a_pool_is_incomplete():
+    kwargs = _inputs()
+    kwargs["pool_valid"][0, -1] = False
+    assert cann_indexer._fallback_reason(**kwargs) == "an incomplete pool survived pooling"
+    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+
+
+def test_cann_row_falls_back_when_pools_are_not_contiguous_from_zero():
+    kwargs = _inputs()
+    kwargs["pool_indices"][0, 0, 0] = 4
+    assert cann_indexer._fallback_reason(**kwargs) == "pool_indices are not the contiguous 0-based layout"
+    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+
+
+def test_cann_row_falls_back_when_the_tail_is_disabled():
+    kwargs = _inputs()
+    kwargs["always_tail"] = False
+    assert cann_indexer._fallback_reason(**kwargs) == "index_kpool_always_select_tail is off"
+    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+
+
+def test_cann_row_falls_back_when_sm_scale_is_not_the_kernel_constant():
+    kwargs = _inputs()
+    kwargs["sm_scale"] = 0.5
+    assert "the kernel hard-codes it" in cann_indexer._fallback_reason(**kwargs)
+    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(
+    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
+    reason="needs Ascend NPU and cann_ops_transformer",
+)
+@pytest.mark.parametrize(
+    "seq_len, heads, index_kpool, index_topk",
+    [(16, 4, 4, 8), (12, 2, 4, 8), (10, 2, 4, 8), (32, 4, 4, 16)],
+    ids=["s16", "s12", "s10-tail", "s32"],
+)
+def test_cann_matches_eager(seq_len, heads, index_kpool, index_topk):
+    device = get_device_type()
+    torch.manual_seed(0)
+    batch = 1
+    num_pools = seq_len // index_kpool
+
+    q = torch.randn(batch, seq_len, heads, 128, dtype=torch.bfloat16, device=device)
+    pool_keys = torch.randn(batch, num_pools, 128, dtype=torch.bfloat16, device=device)
+    offsets = torch.arange(num_pools * index_kpool, device=device).view(1, num_pools, index_kpool)
+    pool_indices = offsets.expand(batch, num_pools, index_kpool).clone()
+    pool_valid = torch.ones(batch, num_pools, dtype=torch.bool, device=device)
+    weights_raw = torch.randn(batch, seq_len, heads, dtype=torch.bfloat16, device=device)
+
+    q_pos = torch.arange(seq_len, device=device).view(1, seq_len, 1)
+    kv_pos = torch.arange(seq_len, device=device).view(1, 1, seq_len)
+    visible_tokens = (kv_pos <= q_pos).expand(batch, seq_len, seq_len).clone()
+    valid_keys = torch.ones(batch, seq_len, dtype=torch.bool, device=device)
+    attention_mask = torch.ones(batch, seq_len, dtype=torch.bool, device=device)
+
+    kwargs = {
+        "q": q,
+        "pool_keys": pool_keys,
+        "pool_indices": pool_indices,
+        "pool_valid": pool_valid,
+        "weights_raw": weights_raw,
+        "visible_tokens": visible_tokens,
+        "valid_keys": valid_keys,
+        "attention_mask": attention_mask,
+        "index_topk": index_topk,
+        "index_kpool": index_kpool,
+        "sm_scale": 128**-0.5,
+        "always_tail": True,
+    }
+    assert cann_indexer._fallback_reason(**kwargs) is None, "case should exercise the fused kernel"
+
+    expected = _run(eager_indexer.wrapper, kwargs)
+    actual = _run(cann_indexer.wrapper, kwargs)
+    assert tuple(actual.shape) == tuple(expected.shape)
+    # The kernel accumulates the pool scores in bf16, so compare the selected
+    # token *sets* per row rather than the order the ties are broken in.
+    for row in range(seq_len):
+        got = {int(t) for t in actual[0, row].tolist() if t >= 0}
+        want = {int(t) for t in expected[0, row].tolist() if t >= 0}
+        assert got == want, f"row {row}: got {sorted(got)} want {sorted(want)}"

@@ -14,12 +14,15 @@
 
 """DeepSeek Sparse Attention compound kernels.
 
-``dsa_attention`` / ``dsa_indexer`` each have ``deepseek_v4`` and ``glm``
-rows. Fused impls are opaque wrappers around TileLang, Triton, or FlashMLA
-``Function.apply``. The ``deepseek_v4`` ``triton`` indexer is the AMD ROCm
-counterpart of the TileLang one; its Triton attention row implements the same
-sparse MQA contract. The ``deepseek_v4`` ``cann`` rows call the Ascend CANN
-Lightning Indexer and sparse FlashMLA.
+``dsa_attention`` / ``dsa_indexer`` have ``deepseek_v4``, ``deepseek_v41``
+and ``glm`` rows, and ``dsa_indexer`` also has a ``glm5_next`` row for
+GLM-5.3-Flash's k-pool indexer selection. Fused impls are opaque wrappers
+around TileLang, Triton, or FlashMLA ``Function.apply``. The ``deepseek_v4``
+``triton`` indexer is the AMD ROCm counterpart of the TileLang one; its Triton
+attention row implements the same sparse MQA contract. The ``deepseek_v4``
+``cann`` rows call the Ascend CANN Lightning Indexer and sparse FlashMLA, and
+the ``glm`` ``cann`` attention row calls the Ascend CANN sparse FlashMLA. The
+``glm5_next`` ``cann`` indexer row calls ``pool_key_indexer``.
 """
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
@@ -28,6 +31,7 @@ from .attention.deepseek_v4 import cann as dsv4_attn_cann
 from .attention.deepseek_v4 import eager as dsv4_attn_eager
 from .attention.deepseek_v4 import tilelang as dsv4_attn_tilelang
 from .attention.deepseek_v4 import triton as dsv4_attn_triton
+from .attention.glm import cann as glm_attn_cann
 from .attention.glm import eager as glm_attn_eager
 from .attention.glm import flashmla_cudnn as glm_attn_flashmla
 from .indexer.deepseek_v4 import cann as dsv4_indexer_cann
@@ -38,6 +42,8 @@ from .indexer.deepseek_v41 import eager as dsv41_indexer_eager
 from .indexer.deepseek_v41 import tilelang as dsv41_indexer_tilelang
 from .indexer.glm import cudnn as glm_indexer_cudnn
 from .indexer.glm import eager as glm_indexer_eager
+from .indexer.glm5_next import cann as glm5_indexer_cann
+from .indexer.glm5_next import eager as glm5_indexer_eager
 
 
 _TILELANG = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
@@ -98,6 +104,16 @@ register_op(
     wrapper=glm_attn_flashmla.wrapper,
     requirement=_GLM_FUSED,
     requires=("cudnn", "flash_mla"),
+)
+
+register_op(
+    "dsa_attention",
+    "glm",
+    "cann",
+    description="Ascend CANN GLM sparse attention (sparse FlashMLA, TND)",
+    wrapper=glm_attn_cann.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
 )
 
 register_op(
@@ -181,4 +197,22 @@ register_op(
     wrapper=glm_indexer_cudnn.wrapper,
     requirement=_GLM_FUSED,
     requires=("cudnn", "flash_mla"),
+)
+
+register_op(
+    "dsa_indexer",
+    "glm5_next",
+    "eager",
+    description="PyTorch GLM-5.3-Flash k-pool indexer selection",
+    wrapper=glm5_indexer_eager.wrapper,
+)
+
+register_op(
+    "dsa_indexer",
+    "glm5_next",
+    "cann",
+    description="Ascend CANN GLM-5.3-Flash k-pool indexer (pool_key_indexer)",
+    wrapper=glm5_indexer_cann.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
 )
