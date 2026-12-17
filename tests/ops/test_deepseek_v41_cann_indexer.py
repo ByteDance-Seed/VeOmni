@@ -155,12 +155,28 @@ def test_parse_cann_causal_runs_uses_host_precomputed_metadata():
 
 
 def test_parse_cann_causal_runs_handles_inference_tensors():
-    """Inference-mode tensors do not track _version and must bypass the versioned cache cleanly."""
+    """Inference-mode CPU tensors parse cleanly without relying on tensor _version."""
     with torch.inference_mode():
         rs, re = _make_causal_ranges([4096], ratio=4)
         assert rs.is_inference() and re.is_inference()
         runs = dsv41_cann.parse_cann_causal_runs(rs, re, topk=512)
     assert runs == [(0, 4096, 0, 1024, 4, 0, True)]
+
+
+def test_parse_cann_causal_runs_avoids_d2h_sync_on_device_ranges_without_metadata():
+    """Non-CPU range tensors without host metadata must fall back to eager without copying to CPU."""
+    with torch.inference_mode():
+        rs_meta = torch.empty(4096, dtype=torch.int32, device="meta")
+        re_meta = torch.empty(4096, dtype=torch.int32, device="meta")
+        # Meta tensors cannot be copied to CPU; succeeding proves zero host-device transfer.
+        runs = dsv41_cann.parse_cann_causal_runs(rs_meta, re_meta, topk=512)
+    assert runs == [(0, 4096, 0, 0, 0, 0, False)]
+
+    # Once host metadata is attached, the same non-CPU tensor resolves CANN eligibility on host.
+    rs_meta = torch.empty(4096, dtype=torch.int32, device="meta")
+    re_meta = torch.empty(4096, dtype=torch.int32, device="meta")
+    rs_meta._cann_causal_runs = ((0, 4096, 0, 1024, 4, 0),)
+    assert dsv41_cann.parse_cann_causal_runs(rs_meta, re_meta, topk=512) == [(0, 4096, 0, 1024, 4, 0, True)]
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
@@ -176,6 +192,13 @@ def test_cann_wrapper_real_npu_visibility_padding_and_parity():
     rs_cpu, re_cpu = _make_causal_ranges(doc_lengths, ratio)
     rs = rs_cpu.to(device)
     re = re_cpu.to(device)
+    # Without host-precomputed metadata, device ranges fall back to eager without D2H copies.
+    assert dsv41_cann.parse_cann_causal_runs(rs, re, topk=topk) == [(0, int(rs.shape[0]), 0, 0, 0, 0, False)]
+    # Attach host-precomputed causal runs matching CompressionPlan to dispatch the CANN kernel.
+    rs._cann_causal_runs = (
+        (0, doc_lengths[0], 0, doc_lengths[0] // ratio, ratio, 0),
+        (doc_lengths[0], sum(doc_lengths), doc_lengths[0] // ratio, sum(doc_lengths) // ratio, ratio, 0),
+    )
     S, C = int(rs.shape[0]), sum(length // ratio for length in doc_lengths)
 
     torch.manual_seed(123)

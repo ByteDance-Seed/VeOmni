@@ -17,13 +17,14 @@
 Accelerates dense non-candidate-source ``DeepseekV41Indexer`` layers on Ascend NPU
 using ``cann_ops_transformer.ops.lightning_indexer`` (strict BF16 Q/K + FP32 head
 weights, ``mask_mode=3``). Supports single-document, packed multi-document, CP
-sharded, and Zigzag-rebalanced query layouts by parsing contiguous causal runs
-directly from ``(range_starts, range_ends)`` and verifying exact alignment against
-CANN's ``mask_mode=3`` visibility equation before dispatching each run.
+sharded, and Zigzag-rebalanced query layouts using host-precomputed
+``_cann_causal_runs`` metadata from ``CompressionPlan`` (or CPU range tensors)
+without issuing synchronous device-to-host copies in forward.
 
 Falls back cleanly to ``eager.wrapper`` for candidate-source / candidate-consumer
 layers, differentiable student scoring (``return_scores=True``), non-NPU / non-BF16
-inputs, or runs shorter than ``topk``.
+inputs, device ranges without host-precomputed run metadata, or runs shorter than
+``topk``.
 """
 
 from __future__ import annotations
@@ -98,9 +99,6 @@ def _contiguous_4d(x: Tensor) -> Tensor:
     return out
 
 
-_RUN_CACHE: dict[str, object] = {"sig": None, "runs": None, "refs": None}
-
-
 def parse_cann_causal_runs(
     range_starts: Tensor,
     range_ends: Tensor,
@@ -111,9 +109,10 @@ def parse_cann_causal_runs(
     Returns a list of ``(q0, q1, k0, vis_end, ratio, residual, use_cann)`` tuples
     partitioning ``[0, seq_len)``. When ``range_starts`` carries host-precomputed
     ``_cann_causal_runs`` metadata (from ``CompressionPlan``), eligibility is
-    resolved purely on CPU with zero device-to-host copies. Otherwise, the ranges
-    are copied once in a coalesced transfer and cached across layers sharing the
-    same tensors.
+    resolved purely on CPU with zero device-to-host copies. When that metadata is
+    absent on non-CPU tensors, returns a single non-CANN span so the caller falls
+    back to the device-side eager path without blocking device-to-host transfers.
+    CPU range tensors without precomputed metadata are parsed directly on host.
     """
     seq_len = int(range_starts.shape[0])
     if seq_len == 0:
@@ -130,22 +129,14 @@ def parse_cann_causal_runs(
             runs.append((q0, q1, k0, vis_end, ratio if use_cann else 0, residual if use_cann else 0, use_cann))
         return runs
 
-    can_cache = not (range_starts.is_inference() or range_ends.is_inference())
-    sig = (id(range_starts), range_starts._version, id(range_ends), range_ends._version, topk) if can_cache else None
-    if can_cache and _RUN_CACHE["sig"] == sig:
-        return _RUN_CACHE["runs"]
+    # Never issue blocking device-to-host copies in forward when host run metadata is absent.
+    if range_starts.device.type != "cpu" or range_ends.device.type != "cpu":
+        return [(0, seq_len, 0, 0, 0, 0, False)]
 
+    rs = range_starts.detach().to(dtype=torch.int64)
+    re = range_ends.detach().to(dtype=torch.int64)
     if seq_len == 1:
-        stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
-        runs = [(0, 1, int(stacked[0, 0]), int(stacked[1, 0]), 0, 0, False)]
-        if can_cache:
-            _RUN_CACHE["sig"] = sig
-            _RUN_CACHE["runs"] = runs
-            _RUN_CACHE["refs"] = (range_starts, range_ends)
-        return runs
-
-    stacked = torch.stack((range_starts, range_ends), dim=0).detach().to(device="cpu", dtype=torch.int64)
-    rs, re = stacked[0], stacked[1]
+        return [(0, 1, int(rs[0]), int(re[0]), 0, 0, False)]
 
     diffs_re = re[1:] - re[:-1]
     split_mask = (rs[1:] != rs[:-1]) | (diffs_re < 0) | (diffs_re > 1)
@@ -186,10 +177,6 @@ def parse_cann_causal_runs(
 
         runs.append((q0, q1, k0, vis_end, ratio, residual, True))
 
-    if can_cache:
-        _RUN_CACHE["sig"] = sig
-        _RUN_CACHE["runs"] = runs
-        _RUN_CACHE["refs"] = (range_starts, range_ends)
     return runs
 
 
