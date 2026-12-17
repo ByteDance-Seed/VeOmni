@@ -50,36 +50,23 @@ class MoERouterMonitorCallback(Callback):
             logger.info_rank0("MoE router monitor disabled (moe_load_balance_monitor_interval=0).")
             return
 
-        config = self.trainer.model.model_config
-        if not hasattr(config, "num_experts"):
-            logger.warning_rank0(
-                "moe_load_balance_monitor_interval > 0 but model config has no 'num_experts'. "
-                "MoE router monitor not activated."
-            )
-            return
+        from ...utils.moe_monitor import MoERouterMonitor
 
-        from ...utils.moe_monitor import MoERouterMonitor, set_active_monitor
-
-        # Process groups are read lazily in on_train_begin once the device
-        # mesh is guaranteed to be initialized.
-        self.monitor = MoERouterMonitor(num_experts=config.num_experts)
-        set_active_monitor(self.monitor)
-        ps = self.parallel_state
-        logger.info_rank0(
-            f"MoE router monitor created: num_experts={config.num_experts}, "
-            f"interval={args.train.moe_load_balance_monitor_interval}, "
-            f"ep_size={ps.ep_size if ps.ep_enabled else 1}"
-        )
+        config = getattr(self.trainer.model, "model_config", None)
+        self.monitor = MoERouterMonitor(num_experts=getattr(config, "num_experts", None))
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         if self.monitor is None:
             return
-        from ...utils.moe_monitor import attach_moe_router_monitor
+        from ...utils.moe_monitor import attach_moe_router_monitor, set_active_monitor
 
-        # fsdp_group is the dp_sp mesh dim — exactly the set of ranks that
-        # hold distinct token slices. EP is intentionally not in this group;
-        # see MoERouterMonitor.__init__ docstring.
+        # Omni runtimes override these defaults with their own tower's mesh.
         self.monitor.dp_group = self.parallel_state.fsdp_group
+        extra_sizes = getattr(self.parallel_state, "extra_parallel_sizes", None)
+        if isinstance(extra_sizes, dict):
+            self.monitor.ep_size = int(extra_sizes.get("ep", 1))
+        else:
+            self.monitor.ep_size = int(getattr(self.parallel_state, "ep_size", 1) or 1)
 
         attached = attach_moe_router_monitor(self.trainer.model, self.monitor)
         if attached == 0:
@@ -88,11 +75,9 @@ class MoERouterMonitorCallback(Callback):
                 "Disabling monitor. To add support for a new router class, register an "
                 "extractor in veomni/utils/moe_monitor.py (see ROUTER_EXTRACTORS)."
             )
-            from ...utils.moe_monitor import set_active_monitor
-
-            set_active_monitor(None)
             self.monitor = None
         else:
+            set_active_monitor(self.monitor)
             logger.info_rank0(f"MoE router monitor: attached to {attached} router module(s).")
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
@@ -100,26 +85,48 @@ class MoERouterMonitorCallback(Callback):
         if self.monitor is None or state.global_step % args.train.moe_load_balance_monitor_interval != 0:
             return
 
-        # compute_metrics runs an all-reduce across EP/DP groups, so every rank
-        # must call it — but only rank 0 logs.
-        metrics = self.monitor.compute_metrics(current_step=state.global_step)
-        if not metrics or args.train.global_rank != 0 or not args.train.wandb.enable:
+        wandb_enabled = bool(args.train.wandb.enable)
+        metrics_cfg = getattr(args.train, "metrics", None)
+        metrics_enabled = bool(metrics_cfg and metrics_cfg.enable)
+        should_format = args.train.global_rank == 0 and (wandb_enabled or metrics_enabled)
+        per_layer = getattr(args.train, "moe_monitor_log_per_layer", False)
+        # All ranks participate in the reduction, only logging ranks format.
+        metrics = self.monitor.compute_metrics(
+            current_step=state.global_step,
+            format_only_on=should_format,
+            render_heatmap=wandb_enabled,
+            log_per_layer=per_layer or wandb_enabled,
+        )
+        if not metrics or args.train.global_rank != 0:
             return
 
-        import wandb
-
-        wandb_metrics = {}
+        step_env_metrics = getattr(self.trainer, "step_env_metrics", None)
+        if step_env_metrics is None:
+            step_env_metrics = {}
+            self.trainer.step_env_metrics = step_env_metrics
         for k, v in metrics.items():
-            if k.endswith("expert_load_heatmap"):
-                start, end = self.monitor._last_step_range
-                wandb_metrics[k] = wandb.Image(v, caption=f"Steps {start}-{end}")
-            else:
-                wandb_metrics[k] = v
-        wandb.log(wandb_metrics, step=state.global_step)
+            if (
+                not k.endswith("expert_load_heatmap")
+                and isinstance(v, (int, float))
+                and (per_layer or "/layer_" not in k)
+            ):
+                step_env_metrics[k] = float(v)
+
+        if wandb_enabled:
+            import wandb
+
+            wandb_metrics = {}
+            for k, v in metrics.items():
+                if k.endswith("expert_load_heatmap"):
+                    start, end = self.monitor._last_step_range
+                    wandb_metrics[k] = wandb.Image(v, caption=f"Steps {start}-{end}")
+                else:
+                    wandb_metrics[k] = v
+            wandb.log(wandb_metrics, step=state.global_step)
 
         start, end = self.monitor._last_step_range
         logger.info_rank0(
-            f"Step {state.global_step}: uploaded MoE load balance heatmap "
+            f"Step {state.global_step}: computed MoE load balance stats "
             f"(steps {start}-{end}), "
             f"max_vio max={metrics['moe/max_vio/max']:.4f} avg={metrics['moe/max_vio/avg']:.4f}, "
             f"min_vio max={metrics['moe/min_vio/max']:.4f} avg={metrics['moe/min_vio/avg']:.4f}, "
@@ -130,6 +137,7 @@ class MoERouterMonitorCallback(Callback):
         if self.monitor is not None:
             from ...utils.moe_monitor import set_active_monitor
 
+            self.monitor.disable()
             set_active_monitor(None)
             self.monitor = None
             logger.info_rank0("MoE router monitor disabled.")

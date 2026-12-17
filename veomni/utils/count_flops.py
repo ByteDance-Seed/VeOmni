@@ -13,6 +13,10 @@
 # limitations under the License.
 
 
+import math
+import os
+from typing import Any
+
 from transformers import PretrainedConfig
 
 from ..lora.config import LORA_MODULES_BY_MODEL_TYPE, VeOmniLoraConfig
@@ -23,18 +27,87 @@ from .device import get_device_name
 logger = logging.get_logger(__name__)
 
 
-def get_device_flops(unit="T"):
+# Ordered so more specific device substrings (e.g. "GB200", "H200", "L40S", "910C")
+# are matched before shorter prefixes ("B200", "H20", "L40", "910B").
+_DEVICE_PEAK_FLOPS_TABLE: tuple[tuple[str, float], ...] = (
+    # NVIDIA Blackwell
+    ("GB200", 2565e12),
+    ("B200", 2382e12),
+    ("GB300", 2500e12),
+    ("B300", 2250e12),
+    # NVIDIA Hopper
+    ("H200", 989e12),
+    ("H100", 989e12),
+    ("H800", 989e12),
+    ("H20", 148e12),
+    # NVIDIA Ampere / Ada / Blackwell Workstation & Consumer
+    ("A100", 312e12),
+    ("A800", 312e12),
+    ("L40S", 362e12),
+    ("L40", 181.05e12),
+    ("L20", 119.5e12),
+    ("RTX 5090", 209.5e12),
+    ("RTX 4090", 165.2e12),
+    ("RTX 3070 Ti", 21.75e12),
+    # AMD ROCm Instinct
+    ("MI355X", 2500e12),
+    ("MI350X", 2300e12),
+    ("MI325X", 1307.4e12),
+    ("MI300X", 1307.4e12),
+    ("MI300A", 980.6e12),
+    ("MI250", 362.1e12),
+    # Huawei Ascend NPU
+    ("910C", 750e12),
+    ("910B", 354e12),
+    ("910_93", 354e12),
+    # Cambricon MLU
+    ("MLU590", 314e12),
+)
+
+
+def _lookup_device_peak_flops() -> float | None:
+    """Resolve raw peak dense BF16 FLOPs (in FLOP/s) from env override or device name, or None."""
+    env_val = os.getenv("VEOMNI_DEVICE_PEAK_TFLOPS")
+    if env_val is not None and env_val.strip():
+        try:
+            env_tflops = float(env_val)
+            if math.isfinite(env_tflops) and env_tflops > 0:
+                return env_tflops * 1e12
+        except ValueError:
+            pass
+        logger.warning_once(
+            f"Ignoring invalid VEOMNI_DEVICE_PEAK_TFLOPS={env_val!r}; expected a positive finite float."
+        )
+
+    try:
+        device_name = get_device_name() or ""
+    except Exception:
+        device_name = ""
+
+    for pattern, peak_flops in _DEVICE_PEAK_FLOPS_TABLE:
+        if pattern in device_name:
+            return peak_flops
+    return None
+
+
+def is_device_flops_known() -> bool:
+    """Return True if peak FLOPs are known via VEOMNI_DEVICE_PEAK_TFLOPS or hardware table."""
+    return _lookup_device_peak_flops() is not None
+
+
+def get_device_flops(unit: str = "T") -> float:
     """Peak dense BF16 FLOPS of the current device.
 
-    All entries follow one convention: SM count x per-SM dense BF16 FLOPs per clock
-    (2048 Ampere, 4096 Hopper, 8192 Blackwell) x tensor-core boost clock. NVIDIA
+    All NVIDIA entries follow one convention: SM count x per-SM dense BF16 FLOPs per
+    clock (2048 Ampere, 4096 Hopper, 8192 Blackwell) x tensor-core boost clock. NVIDIA
     publishes that boost clock up to Hopper, so the datasheet numbers already match;
     for Blackwell it is the clock the deployed part actually runs at (`nvidia-smi
     --query-gpu=clocks.max.sm`), which is higher than the clock behind the datasheet.
     H20 and 910B are throughput-capped SKUs the formula does not describe.
+    Set ``VEOMNI_DEVICE_PEAK_TFLOPS`` to override peak TFLOPS explicitly.
     """
 
-    def unit_convert(number, level):
+    def unit_convert(number: float, level: str) -> float:
         units = ["B", "K", "M", "G", "T", "P"]
         if number <= 0:
             return number
@@ -44,30 +117,9 @@ def get_device_flops(unit="T"):
             ptr += 1
         return number
 
-    device_name = get_device_name()
-    flops = float("inf")  # INF flops for unkown gpu type
-    if "H100" in device_name or "H800" in device_name or "H200" in device_name:
-        flops = 989e12
-    elif "A100" in device_name or "A800" in device_name:
-        flops = 312e12
-    elif "L40" in device_name:
-        flops = 181.05e12
-    elif "L20" in device_name:
-        flops = 119.5e12
-    elif "H20" in device_name:
-        flops = 148e12
-    elif "910B" in device_name or "910_93" in device_name:
-        flops = 354e12
-    elif "GB200" in device_name:
-        flops = 2565e12
-    elif "B200" in device_name:
-        flops = 2382e12
-    elif "GB300" in device_name:
-        flops = 2500e12
-    elif "B300" in device_name:
-        flops = 2250e12
-    flops_unit = unit_convert(flops, unit)
-    return flops_unit
+    peak_flops = _lookup_device_peak_flops()
+    flops = peak_flops if peak_flops is not None else float("inf")
+    return unit_convert(flops, unit)
 
 
 class VeomniFlopsCounter:
@@ -82,34 +134,7 @@ class VeomniFlopsCounter:
 
     def __init__(self, config: PretrainedConfig):
         self.estimate_func = {
-            "qwen2_vl": self._estimate_qwen2_vl_flops,
-            # the only difference between Qwen2 and Qwen2.5 for counting flops is the window attention
-            # used in the ViT for Qwen2.5VL which is considered in the _estimate_qwen2_vl_flops function.
-            "qwen2_5_vl": self._estimate_qwen2_vl_flops,
-            # qwen3_vl's vit uses full self attention while qwen2-vl/qwen2.5-vl uses window attention.
-            "qwen3_vl": self._estimate_qwen3_vl_flops,
-            "qwen3_vl_moe": self._estimate_qwen3_vl_moe_flops,
-            "deepseek_v3": self._estimate_deepseek_v3_flops,
-            "deepseek_v4": self._estimate_deepseek_v4_flops,
-            "qwen3_moe": self._estimate_qwen3_moe_flops,
-            "llama": self._estimate_llama_flops,
-            "qwen2": self._estimate_qwen2_flops,
-            # qwen3_next
-            "qwen3_next": self._estimate_qwen3_next_flops,
-            # qwen3 reused _estimate_qwen2_flops func because the only model structure diff between qwen2 dense and qwen3 dense is that
-            # qwen3 has additional RMSNorm layers for q and k.
-            # RMSNorm layers have minimal impact at the MFU and can be ignored.
-            "qwen3": self._estimate_qwen2_flops,
-            "seed_oss": self._estimate_seed_flops,
-            "qwen3_5": self._estimate_qwen3_5_family_flops,
-            "qwen3_5_text": self._estimate_qwen3_5_family_flops,
-            "qwen3_5_moe": self._estimate_qwen3_5_family_flops,
-            "qwen3_5_moe_text": self._estimate_qwen3_5_family_flops,
-            "qwen4_exp": self._estimate_qwen4_exp_flops,
-            "gpt_oss": self._estimate_gpt_oss_flops,
-            "gemma3": self._estimate_gemma3_flops,
-            "gemma3_text": self._estimate_gemma3_flops,
-            "MiniMaxH3DiTModel": self._estimate_minimax_h3_flops,
+            model_type: fn.__get__(self, type(self)) for model_type, fn in FLOPS_FUNCTION_MAP.items()
         }
 
         self.config = config
@@ -1560,3 +1585,37 @@ class VeomniFlopsCounter:
         estimated_flops = func(tokens_sum, batch_seqlens, delta_time, **kwargs)
         promised_flops = get_device_flops()
         return estimated_flops, promised_flops
+
+
+FLOPS_FUNCTION_MAP = {
+    "qwen2_vl": VeomniFlopsCounter._estimate_qwen2_vl_flops,
+    # the only difference between Qwen2 and Qwen2.5 for counting flops is the window attention
+    # used in the ViT for Qwen2.5VL which is considered in the _estimate_qwen2_vl_flops function.
+    "qwen2_5_vl": VeomniFlopsCounter._estimate_qwen2_vl_flops,
+    # qwen3_vl's vit uses full self attention while qwen2-vl/qwen2.5-vl uses window attention.
+    "qwen3_vl": VeomniFlopsCounter._estimate_qwen3_vl_flops,
+    "qwen3_vl_moe": VeomniFlopsCounter._estimate_qwen3_vl_moe_flops,
+    "deepseek_v3": VeomniFlopsCounter._estimate_deepseek_v3_flops,
+    "deepseek_v4": VeomniFlopsCounter._estimate_deepseek_v4_flops,
+    "qwen3_moe": VeomniFlopsCounter._estimate_qwen3_moe_flops,
+    "llama": VeomniFlopsCounter._estimate_llama_flops,
+    "qwen2": VeomniFlopsCounter._estimate_qwen2_flops,
+    "qwen3_next": VeomniFlopsCounter._estimate_qwen3_next_flops,
+    # qwen3 reuses _estimate_qwen2_flops because the only structural difference is Q/K RMSNorm.
+    "qwen3": VeomniFlopsCounter._estimate_qwen2_flops,
+    "seed_oss": VeomniFlopsCounter._estimate_seed_flops,
+    "qwen3_5": VeomniFlopsCounter._estimate_qwen3_5_family_flops,
+    "qwen3_5_text": VeomniFlopsCounter._estimate_qwen3_5_family_flops,
+    "qwen3_5_moe": VeomniFlopsCounter._estimate_qwen3_5_family_flops,
+    "qwen3_5_moe_text": VeomniFlopsCounter._estimate_qwen3_5_family_flops,
+    "qwen4_exp": VeomniFlopsCounter._estimate_qwen4_exp_flops,
+    "gpt_oss": VeomniFlopsCounter._estimate_gpt_oss_flops,
+    "gemma3": VeomniFlopsCounter._estimate_gemma3_flops,
+    "gemma3_text": VeomniFlopsCounter._estimate_gemma3_flops,
+    "MiniMaxH3DiTModel": VeomniFlopsCounter._estimate_minimax_h3_flops,
+}
+
+
+def has_flops_estimator(config: Any) -> bool:
+    """Return True if ``config.model_type`` has a registered model FLOPs estimator."""
+    return getattr(config, "model_type", None) in FLOPS_FUNCTION_MAP

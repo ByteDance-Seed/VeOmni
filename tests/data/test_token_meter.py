@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.utils import helper
+from veomni.utils import dist_utils, helper
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -81,6 +81,7 @@ def _sp_worker(rank, rendezvous, missing):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         if missing:
@@ -123,6 +124,7 @@ def _real_collator_sp_worker(rank, rendezvous):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         assert metrics["token_accounting/physical_window_tokens"] == 16
@@ -168,6 +170,7 @@ def _actual_mesh_worker(rank, rendezvous, use_cp):
         with (
             patch.object(helper, "compute_device_memory_metrics", return_value={}),
             patch.object(helper, "get_device_type", return_value="cpu"),
+            patch.object(dist_utils, "get_device_type", return_value="cpu"),
         ):
             metrics = meter.step(delta_time=2.0, global_step=1)
         names = ("physical_window_tokens", "aligned_compute_tokens", "source_input_tokens", "loss_tokens")
@@ -237,3 +240,42 @@ def test_ambiguous_input_is_not_reported_as_exact():
         }
     )
     assert not meter._batch_token_stats_complete
+
+
+def test_padding_flag_micro_batch_skipped_on_uninitialized_meter(monkeypatch):
+    """Dynamic-batching tail padding micro-batches must not inflate tokens or break object.__new__(EnvironMeter)."""
+    state = SimpleNamespace(sp_enabled=False, dp_group=None)
+    meter = _meter(state)
+    assert meter.supports_step_timing is True
+
+    real_batch = {
+        "input_ids": torch.arange(4).unsqueeze(0),
+        "labels": torch.tensor([[4, 5, -100, 7]]),
+        "attention_mask": torch.ones(1, 4, dtype=torch.long),
+    }
+    padded_batch = {
+        "input_ids": torch.arange(4).unsqueeze(0),
+        "labels": torch.tensor([[4, 5, 6, 7]]),
+        "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        "padding_flag": True,
+    }
+
+    meter.add(real_batch)
+    meter.add(padded_batch)
+    meter.add([padded_batch])
+
+    assert meter.batch_seqlens == [4]
+    assert meter._batch_token_stats == [(4, 4, 2, 4)]
+
+    monkeypatch.setattr(helper, "all_reduce", lambda values, **kwargs: values)
+    monkeypatch.setattr(helper, "compute_device_memory_metrics", lambda: {})
+    monkeypatch.setattr(helper, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(helper.dist, "get_world_size", lambda *args, **kwargs: 1)
+
+    metrics = meter.step(delta_time=2.0, global_step=1)
+    assert meter.consume_tokens == 4
+    assert metrics["consumed_chunk_num"] == 1
+    assert metrics["environ/padding_micro_batches"] == 2
+    assert int(metrics["token_accounting/source_input_tokens"]) == 4
+    assert int(metrics["token_accounting/loss_tokens"]) == 2
+    assert meter._padding_micro_batches == 0

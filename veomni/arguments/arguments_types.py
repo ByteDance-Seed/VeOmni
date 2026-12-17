@@ -58,6 +58,7 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── comm_audit.*         → CommAuditConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -351,6 +352,31 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class CommAuditConfig:
+    """train.comm_audit.* — Opt-in bounded-window collective and ProcessGroup route audit."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable bounded-window distributed collective auditing on [start_step, end_step)."},
+    )
+    start_step: int = field(
+        default=2,
+        metadata={"help": "First global step (inclusive) to record distributed collectives."},
+    )
+    end_step: int = field(
+        default=5,
+        metadata={"help": "Stop step (exclusive) at which collective audit wrappers uninstall."},
+    )
+
+    def __post_init__(self) -> None:
+        if self.enable and (self.start_step < 1 or self.end_step <= self.start_step):
+            raise ValueError(
+                "train.comm_audit requires end_step > start_step >= 1 when enable=True, "
+                f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+            )
 
 
 @dataclass
@@ -1413,8 +1439,18 @@ class TrainingArguments:
             )
         },
     )
+    moe_monitor_log_per_layer: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics and "
+                "metrics.jsonl. W&B always receives per-layer series when enabled."
+            )
+        },
+    )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
