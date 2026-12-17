@@ -1,5 +1,7 @@
 import itertools
+import logging
 import math
+from collections.abc import Callable
 from typing import List
 
 import torch
@@ -15,10 +17,17 @@ logger = get_logger(__name__)
 
 
 def clip_grad_norm(
-    model, max_norm: float, norm_type: float = 2.0, error_if_nonfinite: bool = False, foreach: bool | None = None
+    model,
+    max_norm: float,
+    norm_type: float = 2.0,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
+    pre_clip_hook: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     if getattr(get_parallel_state(), "extra_parallel_only", False):
         _average_extra_parallel_only_replicated_grads(model)
+    if pre_clip_hook is not None:
+        pre_clip_hook()
     if hasattr(model, "_extra_parallel_param_groups"):
         return extra_parallel_fsdp2_clip_grad_norm(
             model,
@@ -105,7 +114,7 @@ def _cpu_offload_fsdp2_clip_grad_norm(
     total_norm = _finalize_total_norm(total_norm_or_pth_sum, norm_type)
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
 
-    torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach=foreach)
+    _clip_grads_with_finite_safe_norm_(params, max_norm, total_norm, foreach=foreach)
 
     return total_norm
 
@@ -188,12 +197,14 @@ def extra_parallel_fsdp2_clip_grad_norm(
         norm_type=norm_type,
         reduce_groups=[] if getattr(ps, "extra_parallel_only", False) else _fsdp_grad_norm_reduce_groups(ps),
     )
-    logger.debug_rank0(f"non_extra_parallel total grad norm: {non_extra_parallel_total}")
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug_rank0(f"non_extra_parallel total grad norm: {non_extra_parallel_total}")
 
-    for para in ps.extra_parallel_names:
-        logger.debug_rank0(
-            f"{para}_params reduces groups: {extra_parallel_fsdp_group[para]=}, {extra_parallel_group[para]=}"
-        )
+    if logger.isEnabledFor(logging.DEBUG):
+        for para in ps.extra_parallel_names:
+            logger.debug_rank0(
+                f"{para}_params reduces groups: {extra_parallel_fsdp_group[para]=}, {extra_parallel_group[para]=}"
+            )
 
     # Compute and reduce ExtraParallel: first across para_fsdp (e.g. ep_fsdp, emb_fsdp), then across para (e.g. ep, emb)
     extra_parallel_total = {
@@ -211,7 +222,8 @@ def extra_parallel_fsdp2_clip_grad_norm(
                 ],
             )
             extra_parallel_total[para] = para_total
-            logger.debug_rank0(f"{para} total grad norm: {para_total}")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug_rank0(f"{para} total grad norm: {para_total}")
 
     # Replicated-across-Para subgroup (currently only Mode-2 shared LoRA on the
     # ``ep`` mesh): reduce ONLY across para_fsdp -- skipping the ``para`` (e.g.
@@ -231,7 +243,8 @@ def extra_parallel_fsdp2_clip_grad_norm(
                 ],
             )
             extra_parallel_replicated_total[para] = para_total
-            logger.debug_rank0(f"{para} replicated total grad norm: {para_total}")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug_rank0(f"{para} replicated total grad norm: {para_total}")
 
     # Persistent 2D ExtraParallel parameters are not managed by FSDP. Their
     # local DTensor shards are unique across both mesh axes, so reduce their
@@ -248,7 +261,8 @@ def extra_parallel_fsdp2_clip_grad_norm(
                 reduce_groups=[(f"{para}_flat", ps.extra_parallel_flat_group(para))],
             )
             persistent_extra_parallel_total[para] = para_total
-            logger.debug_rank0(f"{para} persistent 2D total grad norm: {para_total}")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug_rank0(f"{para} persistent 2D total grad norm: {para_total}")
 
     if math.isinf(norm_type):
         # ``torch.maximum`` is a 2-arg elementwise op, not variadic. Unpacking
@@ -277,20 +291,57 @@ def extra_parallel_fsdp2_clip_grad_norm(
 
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
 
-    # Apply the same clip coefficient to all groups only when total_norm is finite;
-    # multiplying by max_norm / (nan + 1e-6) would broadcast NaN into every parameter grad.
-    if bool(torch.isfinite(total_norm).item()):
-        for para in ps.extra_parallel_names:
-            torch.nn.utils.clip_grads_with_norm_(extra_parallel_params[para], max_norm, total_norm, foreach=foreach)
-            torch.nn.utils.clip_grads_with_norm_(
-                extra_parallel_replicated_params[para], max_norm, total_norm, foreach=foreach
-            )
-            torch.nn.utils.clip_grads_with_norm_(
-                persistent_extra_parallel_params[para], max_norm, total_norm, foreach=foreach
-            )
-        torch.nn.utils.clip_grads_with_norm_(non_extra_parallel_params, max_norm, total_norm, foreach=foreach)
+    # Apply the same clip coefficient to all groups device-side without a host sync;
+    # non-finite norms map to scale 1.0 so NaN/Inf is never broadcast into finite grads.
+    for para in ps.extra_parallel_names:
+        _clip_grads_with_finite_safe_norm_(extra_parallel_params[para], max_norm, total_norm, foreach=foreach)
+        _clip_grads_with_finite_safe_norm_(
+            extra_parallel_replicated_params[para], max_norm, total_norm, foreach=foreach
+        )
+        _clip_grads_with_finite_safe_norm_(
+            persistent_extra_parallel_params[para], max_norm, total_norm, foreach=foreach
+        )
+    _clip_grads_with_finite_safe_norm_(non_extra_parallel_params, max_norm, total_norm, foreach=foreach)
 
     return total_norm
+
+
+@torch.no_grad()
+def _clip_grads_with_finite_safe_norm_(
+    parameters: List[torch.nn.Parameter],
+    max_norm: float,
+    total_norm: torch.Tensor,
+    foreach: bool | None = None,
+) -> None:
+    """Scale gradients by ``min(max_norm / (total_norm + 1e-6), 1.0)`` when ``total_norm`` is finite,
+    and by ``1.0`` (no-op) when ``total_norm`` is NaN/Inf, with zero host synchronization.
+    """
+    if not parameters:
+        return
+    max_norm_f = float(max_norm)
+    if max_norm_f >= 1e-6:
+        safe_norm = torch.where(torch.isfinite(total_norm), total_norm, torch.zeros_like(total_norm))
+        torch.nn.utils.clip_grads_with_norm_(parameters, max_norm_f, safe_norm, foreach=foreach)
+        return
+
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return
+    clip_coef = torch.clamp(max_norm_f / (total_norm + 1e-6), max=1.0)
+    safe_coef = torch.where(torch.isfinite(total_norm), clip_coef, torch.ones_like(total_norm))
+    by_device: dict[torch.device, List[torch.Tensor]] = {}
+    for g in grads:
+        by_device.setdefault(g.device, []).append(g)
+    for device, device_grads in by_device.items():
+        coef_dev = safe_coef.to(device)
+        if foreach is not False and all(not isinstance(g, DTensor) for g in device_grads):
+            try:
+                torch._foreach_mul_(device_grads, coef_dev)
+                continue
+            except RuntimeError:
+                pass
+        for g in device_grads:
+            g.mul_(coef_dev)
 
 
 def _finalize_total_norm(total_norm_or_pth_sum: torch.Tensor, norm_type: float) -> torch.Tensor:
@@ -389,9 +440,11 @@ def _fsdp2_reduce_group(
     else:
         p = float(norm_type)
         val = _local_pth_sum(params, p)
-        logger.debug_rank0(f"local total grad norm: {val}. ProcessGroups to sum {reduce_groups}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug_rank0(f"local total grad norm: {val}. ProcessGroups to sum {reduce_groups}")
         for name, group in reduce_groups:
             if group is not None:
                 dist.all_reduce(val, op=dist.ReduceOp.SUM, group=group)
-                logger.debug_rank0(f"After Sum of group {name} total grad norm is {val}")
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug_rank0(f"After Sum of group {name} total grad norm is {val}")
         return val

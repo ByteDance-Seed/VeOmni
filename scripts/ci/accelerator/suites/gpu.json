@@ -715,6 +715,7 @@
     "args": [
       "-s",
       "-x",
+      "tests/trainer/test_sync_and_startup.py",
       "tests/utils/test_comm_audit.py",
       "tests/utils/test_moe_monitor.py",
       "tests/utils/test_triton_metrics.py",
