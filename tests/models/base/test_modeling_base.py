@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, OffloadPolicy
 from transformers import PretrainedConfig
@@ -30,6 +31,7 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+_ACCEL_LAUNCH = LaunchSpec(nproc=2)
 
 
 class _DummyConfig(PretrainedConfig):
@@ -47,6 +49,17 @@ class _DummyModel(VeOmniPreTrainedModel):
         super().__init__(config)
         self.proj = nn.Linear(4, 4, bias=False)
         self.register_buffer("table", torch.zeros(4), persistent=False)
+        self.post_init()
+
+
+class _NestedDummyModel(VeOmniPreTrainedModel):
+    config_class = _DummyConfig
+
+    def __init__(self, config: _DummyConfig):
+        super().__init__(config)
+        self.stem = nn.Linear(4, 4, bias=False)
+        self.child = _DummyModel(config)
+        self.post_init()
 
 
 def _make_fake_fsdp_block(policy: OffloadPolicy, device: torch.device) -> nn.Module:
@@ -105,3 +118,53 @@ def test_device_ignores_non_cpu_offload_fsdp_state(monkeypatch):
         lambda m: getattr(m, "_fake_state", None),
     )
     assert mod.device == torch.device("cpu")
+
+
+def _fsdp2_cpu_offload_device_worker() -> None:
+    from veomni.arguments import MixedPrecisionConfig
+    from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state
+    from veomni.distributed.torch_parallelize import build_parallelize_model
+    from veomni.utils.device import get_device_id, get_device_type
+
+    world_size = dist.get_world_size()
+    _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, dp_mode="fsdp2")
+    try:
+        with init_empty_weights():
+            model = _NestedDummyModel(_DummyConfig())
+        model = build_parallelize_model(
+            model,
+            weights_path=None,
+            init_device="meta",
+            mixed_precision=MixedPrecisionConfig(enable=False),
+            enable_gradient_checkpointing=False,
+            enable_fsdp_offload=True,
+            basic_modules=[],
+        )
+        expected_device = torch.device(get_device_type(), get_device_id())
+        assert isinstance(model, FSDPModule)
+        assert not isinstance(model.child, FSDPModule)
+        assert all(param.device.type == "cpu" for param in model.parameters())
+        assert model.child.table.device == expected_device
+        assert model.device == expected_device
+        assert model.child.device == expected_device
+
+        # Also exercise the FSDPModule state fallback against real FSDP2 CPUOffloadPolicy state.
+        del model._fsdp_cpu_offload_device
+        assert model.device == expected_device
+        dist.barrier()
+    finally:
+        clear_parallel_state()
+
+
+@pytest.mark.launch_plan(provider=_ACCEL_LAUNCH)
+def test_device_reports_accelerator_for_nested_models_under_fsdp2_cpu_offload():
+    from tests.tools.launch_utils import torchrun
+    from veomni.utils.device import get_device_type, get_torch_device
+
+    if (
+        get_device_type() == "cpu"
+        or not get_torch_device().is_available()
+        or get_torch_device().device_count() < _ACCEL_LAUNCH.nproc
+    ):
+        pytest.skip(f"Requires {_ACCEL_LAUNCH.nproc} accelerator devices for FSDP2 CPU offload test.")
+    torchrun(_fsdp2_cpu_offload_device_worker, _ACCEL_LAUNCH.nproc)
