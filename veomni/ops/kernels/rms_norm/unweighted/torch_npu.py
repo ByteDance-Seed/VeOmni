@@ -39,7 +39,8 @@ class _Meta:
 @lru_cache(maxsize=16)
 def _unit_weight(dim: int, dtype: torch.dtype, device: torch.device) -> Tensor:
     """Cache a constant unit affine weight for ``torch_npu.npu_rms_norm``."""
-    return torch.ones(dim, dtype=dtype, device=device)
+    with torch.inference_mode(False):
+        return torch.ones(dim, dtype=dtype, device=device)
 
 
 def _eager_fallback(x: Tensor, eps: float) -> tuple[Tensor, SavedState]:

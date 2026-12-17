@@ -80,7 +80,11 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     head_dim = x.shape[-1]
     partial_slice = (head_dim - rope_dim, head_dim)
 
-    x_bsnd = x.transpose(1, 2).contiguous() if unsqueeze_dim == 1 else x.clone(memory_format=torch.contiguous_format)
+    x_bsnd = (
+        x.transpose(1, 2).clone(memory_format=torch.contiguous_format)
+        if unsqueeze_dim == 1
+        else x.clone(memory_format=torch.contiguous_format)
+    )
     batch, seq_len = x_bsnd.shape[:2]
     r1, r2 = _prepare_tables(cos, sin, batch, seq_len)
 
@@ -106,7 +110,7 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
 
     r1, r2 = saved.tensors
     gx_bsnd = (
-        grad_output.transpose(1, 2).contiguous()
+        grad_output.transpose(1, 2).clone(memory_format=torch.contiguous_format)
         if meta.unsqueeze_dim == 1
         else grad_output.clone(memory_format=torch.contiguous_format)
     )

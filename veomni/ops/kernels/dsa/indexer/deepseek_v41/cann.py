@@ -326,9 +326,7 @@ def wrapper(
     )
     if can_use_cann and not use_packed:
         expected_cmp = (query_offset + seq_len) // compress_ratio
-        if query_offset == 0 and compressed_len != expected_cmp:
-            can_use_cann = False
-        elif query_offset > 0 and compressed_len < expected_cmp:
+        if compressed_len < expected_cmp:
             can_use_cann = False
 
     if not can_use_cann:

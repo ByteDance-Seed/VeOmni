@@ -82,7 +82,8 @@ def wrapper(
     gate = mlp.gate_proj(x)
     up = mlp.up_proj(x)
     hidden_dim = gate.shape[-1]
-    if hidden_dim % 64 != 0 or gate.dtype != up.dtype or gate.dtype not in (torch.bfloat16, torch.float32):
+    hidden_align = 128 if x.device.type == "npu" else 64
+    if hidden_dim % hidden_align != 0 or gate.dtype != up.dtype or gate.dtype not in (torch.bfloat16, torch.float32):
         gate_c, up_c = _eager.clamp_gate_up_in_fp32(gate, up, swiglu_limit)
         hidden = torch.nn.functional.silu(gate_c) * up_c
         if hidden.dtype != x.dtype:

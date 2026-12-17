@@ -360,7 +360,8 @@ def wrapper(
             "cann DeepSeek-V4 sparse attention does not support output_attentions=True; use the eager implementation."
         )
     if topk_idxs is not None:
-        if attention_mask is not None or topk_idxs.shape[-1] == 0 or ori_kv.shape[1] == 0:
+        kv = ori_kv if cmp_kv is None else torch.cat((ori_kv, cmp_kv), dim=1)
+        if attention_mask is not None or topk_idxs.shape[-1] == 0 or kv.shape[1] == 0:
             return eager.wrapper(
                 q,
                 ori_kv,
@@ -381,7 +382,7 @@ def wrapper(
             )
         return npu_sparse_flash_mla_explicit_topk(
             q,
-            ori_kv,
+            kv,
             topk_idxs,
             attn_sink,
             softmax_scale=sm_scale,

@@ -56,6 +56,7 @@ def _npu_wrapper(
         and hc_mult == 4
         and hidden_streams.shape[-2] == 4
         and sinkhorn_iters >= 1
+        and (not collapse or hidden_streams.shape[-1] % 64 == 0)
     ):
         return _eager.wrapper(
             hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=collapse
