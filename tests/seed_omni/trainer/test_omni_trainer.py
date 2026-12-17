@@ -60,7 +60,8 @@ def test_cascade_module_reshard_keeps_params_gathered_between_micro_steps(micro_
 def _accumulate_grads(num_micro_steps: int) -> torch.Tensor:
     weight = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
 
-    def forward(micro_batch):
+    def forward(micro_batch, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = (weight * micro_batch["x"]).pow(2).mean()
         return {"loss": loss, "losses": {}}
 

@@ -2020,7 +2020,9 @@ class TrainingMixin(TrainingModuleMixin):
             sample_seqlens = [int(s) for s in (cu[1:] - cu[:-1]).tolist()]
         else:
             (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(pos)
-            sample_seqlens = [int(s) for s in valid_seqlens_from_cu_seqlens(cu_seq_lens_q).tolist()]
+            sample_seqlens = [
+                int(s) for s in valid_seqlens_from_cu_seqlens(cu_seq_lens_q, tail_padding_length=0).tolist()
+            ]
         self.metric_meter_set_seqlens("forward", sample_seqlens)
         pos._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
 
