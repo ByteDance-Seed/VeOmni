@@ -17,7 +17,14 @@
 import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.arguments import AcceleratorConfig, FSDPConfig, MixedPrecisionConfig, ModelArguments, OptimizerConfig
+from veomni.arguments import (
+    AcceleratorConfig,
+    FSDPConfig,
+    MixedPrecisionConfig,
+    ModelArguments,
+    OptimizerConfig,
+    PrefixTreeConfig,
+)
 from veomni.distributed.torch_compile import CompileConfig
 
 
@@ -644,3 +651,10 @@ def test_meta_init_without_fsdp_names_the_single_rank_config(monkeypatch):
     )
     with pytest.raises(ValueError, match="mixed_precision.enable: false"):
         torch_parallelize.build_parallelize_model(nn.Sequential(nn.Linear(2, 2)), init_device="meta")
+
+
+def test_prefix_tree_enabled_requires_a_real_boolean():
+    with pytest.raises(ValueError, match="enabled must be a boolean"):
+        PrefixTreeConfig(enabled="false")
+    assert PrefixTreeConfig(enabled=False).enabled is False
+    assert PrefixTreeConfig(enabled=True).enabled is True

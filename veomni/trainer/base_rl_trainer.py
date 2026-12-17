@@ -47,7 +47,12 @@ class BaseRLTrainer(BaseTrainer):
 
     def _build_preforward_postforward(self):
         """Build preforward and postforward hooks."""
-        self.pre_forward = Preforward()
+        prefix_tree = getattr(self.args.data, "prefix_tree", None)
+        self.pre_forward = Preforward(
+            prefix_tree_enabled=getattr(prefix_tree, "enabled", False),
+            prefix_tree_min_saved_tokens=getattr(prefix_tree, "min_saved_tokens", 1),
+            prefix_tree_max_nodes=getattr(prefix_tree, "max_nodes", 262_144),
+        )
         self.post_forward = Postforward()
 
     # rewrite: do not build collate_fn in dataloader, as we pack and sp slice data in training loop in preforward
