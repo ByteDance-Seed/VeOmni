@@ -82,7 +82,11 @@ class Gemma4Config(VeOmniPretrainedConfig, _Gemma4Config):
         text = config_dict.get("text_config")
         if not isinstance(text, dict) or text.get("model_type") != "gemma4_text":
             raise ValueError("Gemma4 text_only requires a gemma4_text text_config.")
-        return Gemma4TextConfig.from_dict({**text, "architectures": ["Gemma4ForCausalLM"]}, **kwargs)
+        result = Gemma4TextConfig.from_dict({**text, "architectures": ["Gemma4ForCausalLM"]}, **kwargs)
+        # Key normalization erases the language_model prefix before conversion.
+        config = result[0] if isinstance(result, tuple) else result
+        config._from_composite_checkpoint = True
+        return result
 
 
 class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
@@ -114,7 +118,19 @@ class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
         if merged.get("layer_types") is not None:
             # HF normalizes the final layer in place.
             merged["layer_types"] = list(merged["layer_types"])
+            if (
+                "per_layer_config" in kwargs
+                and "num_hidden_layers" in merged
+                and len(merged["layer_types"]) != merged["num_hidden_layers"]
+            ):
+                # Rebuild stale layer types before post-init can discard the caller's explicit overrides.
+                merged["layer_types"] = derive_layer_types(merged["num_hidden_layers"])
         return super().from_dict(merged, **passthrough)
+
+    def to_dict(self):
+        output = super().to_dict()
+        output.pop("_from_composite_checkpoint", None)
+        return output
 
     def __post_init__(self, **kwargs: Any) -> None:
         layer_types = getattr(self, "layer_types", None)

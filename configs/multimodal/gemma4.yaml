@@ -45,6 +45,7 @@ train:
     enable: false
   checkpoint:
     output_dir: gemma4_vlm_sft
-    save_steps: 0
-    save_epochs: 0
+    # Save DCP at the end of the 100-step run or an earlier epoch boundary.
+    save_steps: 100
+    save_epochs: 1
     save_hf_weights: false

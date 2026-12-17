@@ -17,6 +17,7 @@
 import pytest
 import torch
 from safetensors.torch import save_file
+from torch.utils._pytree import tree_map_only
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
 
@@ -26,6 +27,11 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.data import MainCollator
 from veomni.models import get_model_class
 from veomni.models.checkpoint.weights import load_model_weights
+from veomni.utils.device import get_device_type
+
+
+def _on_device(data):
+    return tree_map_only(torch.Tensor, lambda tensor: tensor.to(get_device_type()), data)
 
 
 def _model():
@@ -66,7 +72,9 @@ def test_gemma4_vlm_parity(kind):
     ours.load_state_dict(hf.state_dict(), strict=True)
     assert ours.lm_head.weight is ours.model.language_model.embed_tokens.weight
     assert "model.language_model.layers.*.experts.down_proj" in ours.get_parallel_plan().extra_parallel_plan["ep"]
-    inputs = _sample(kind)
+    hf.to(get_device_type())
+    ours.to(get_device_type())
+    inputs = _on_device(_sample(kind))
     labels = inputs["input_ids"].clone()
     labels[:, :-3] = -100
     ref = hf(**inputs, labels=labels, use_cache=False)
@@ -125,8 +133,8 @@ def test_gemma4_vlm_sharded_eval_missing_media(monkeypatch):
 
     from veomni.models.transformers.gemma4 import modeling_gemma4
 
-    model = _model().eval()
-    data = _sample("text")
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("text"))
     with torch.no_grad():
         reference = model(**data, use_cache=False)
         monkeypatch.setattr(
@@ -148,9 +156,10 @@ def test_gemma4_vlm_packing():
     collate = MainCollator(
         data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
     )
+    model.to(get_device_type())
     items = [_sample(k) for k in ("image", "text", "video", "image")]
-    packed = collate([_feature(item) for item in items])
-    expected = torch.cat([model(**item, use_cache=False).logits for item in items], dim=1)
+    packed = _on_device(collate([_feature(item) for item in items]))
+    expected = torch.cat([model(**_on_device(item), use_cache=False).logits for item in items], dim=1)
     packed["pixel_values"].requires_grad_()
     out = model(**packed, use_cache=False)
     torch.testing.assert_close(out.logits, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
@@ -166,8 +175,8 @@ def test_gemma4_vlm_packing():
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_gemma4_vlm_generation(use_cache):
     torch.manual_seed(82)
-    model = _model().eval()
-    data = _sample("image")
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
     with torch.no_grad():
         gen = model.generate(**data, max_new_tokens=2, do_sample=False, eos_token_id=None, use_cache=use_cache)
         for _ in range(2):
@@ -180,7 +189,7 @@ def test_gemma4_vlm_generation(use_cache):
 
 def test_gemma4_vlm_frozen_tower_and_metadata():
     torch.manual_seed(11)
-    model = _model().train()
+    model = _model().train().to(get_device_type())
     model.model.vision_tower.requires_grad_(False)
     model.activation_checkpointing_enable({"use_reentrant": False})
     data = _sample("both")
@@ -189,7 +198,7 @@ def test_gemma4_vlm_frozen_tower_and_metadata():
     collate = MainCollator(
         data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
     )
-    packed = collate([batch])
+    packed = _on_device(collate([batch]))
     assert isinstance(packed["multimodal_metadata"]["image"], dict)
     fast = model(**packed, use_cache=False)
     packed.pop("multimodal_metadata")
@@ -199,6 +208,60 @@ def test_gemma4_vlm_frozen_tower_and_metadata():
     assert all(p.grad is None for p in model.model.vision_tower.parameters())
     assert model.model.embed_vision.embedding_projection.weight.grad.count_nonzero() > 0
     assert ids.shape[1] == fast.logits.shape[1]
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_gemma4_missing_media(kind):
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample(kind))
+    data.pop("pixel_values" if kind == "image" else "pixel_values_videos")
+    with pytest.raises(ValueError, match=f"Missing {kind} pixels"):
+        model(**data, use_cache=False)
+
+
+def test_gemma4_misaligned_image_spans():
+    model = _model()
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    first, second = [_feature(_sample("image")) for _ in range(2)]
+    # Four tokens in total, but the second sample would receive a patch from the first.
+    first["image_mask"][4] = False
+    second["image_mask"][5] = True
+    with pytest.raises(ValueError, match="features and tokens"):
+        collate([first, second])
+
+
+@torch.no_grad()
+def test_gemma4_static_visual_prefill():
+    torch.manual_seed(82)
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
+    args = dict(max_new_tokens=3, do_sample=False, eos_token_id=None, return_dict_in_generate=True, output_logits=True)
+    dynamic = model.generate(**data, **args, cache_implementation="dynamic")
+    static = model.generate(**data, **args, cache_implementation="static")
+    torch.testing.assert_close(static.logits, dynamic.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
+def test_gemma4_media_beam_order():
+    model = _model().eval().to(get_device_type())
+    ids = torch.tensor([[120, 120, 5, 120, 120, 5], [121, 121, 5, 121, 121, 5], [120, 120, 5, 121, 121, 5]])
+    rows = torch.arange(3)
+    batch = _on_device(
+        dict(
+            input_ids=ids,
+            pixel_values=rows,
+            image_position_ids=rows,
+            pixel_values_videos=rows,
+            video_position_ids=rows,
+            num_frames_per_video=torch.tensor([2, 1]),
+        )
+    )
+    expanded_ids, data = model._expand_inputs_for_generation(expand_size=2, **batch)
+    torch.testing.assert_close(expanded_ids.cpu(), ids.repeat_interleave(2, dim=0))
+    for key in ("pixel_values", "image_position_ids", "pixel_values_videos", "video_position_ids"):
+        assert data[key].tolist() == [0, 1, 0, 1, 2, 2]
+    assert data["num_frames_per_video"].tolist() == [2, 2, 1, 1]
 
 
 def test_gemma4_transform(monkeypatch):

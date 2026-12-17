@@ -387,6 +387,10 @@ def test_gemma4_config_depth_override_rebuilds_per_depth_state():
     assert config.per_layer_config[0].head_dim == 16
     assert config.per_layer_config[5].num_key_value_heads == 1
 
+    explicit = _registered_config_class().from_dict(payload, num_hidden_layers=6, per_layer_config={})
+    assert explicit.layer_types == derive_layer_types(6)
+    assert [explicit.per_layer_config[i].head_dim for i in range(6)] == [16] * 6
+
 
 def test_gemma4_config_override_keeps_explicit_layer_types():
     """An explicit list of matching length is a deliberate layout, not a stale one."""
@@ -619,6 +623,23 @@ def test_gemma4_invalid_text_tensor(tmp_path, key, error):
     _write_gemma4_input(tmp_path, hf, overrides={key: tensor})
     with pytest.raises(ValueError, match=error):
         _load_text_model(tmp_path, None)
+
+
+def test_gemma4_composite_without_vision_still_requires_text_weights():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
+
+    config = Gemma4Config.from_dict({"model_type": "gemma4", "text_config": _tiny_config().to_dict()}, text_only=True)
+    assert "_from_composite_checkpoint" not in config.to_dict()
+    model = _build_ours(config)
+    converter = get_checkpoint_tensor_converter(model)
+    missing = "model.layers.0.self_attn.q_proj.weight"
+    for name in model.state_dict():
+        if name not in (missing, "lm_head.weight"):
+            converter.can_handle(name)
+    with pytest.raises(ValueError, match="missing=.*q_proj"):
+        converter.finalize()
+    converter.can_handle(missing)
+    assert converter.finalize() == []
 
 
 def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):

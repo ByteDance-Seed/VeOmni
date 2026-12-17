@@ -889,7 +889,9 @@ class _Gemma4TextCheckpoint:
     def finalize(self) -> list[ConvertedCheckpointTensor]:
         # Catch incomplete source shards before the generic loader initializes
         # missing parameters. Native text-only checkpoints keep their own policy.
-        if any(key.startswith(_VISION_PREFIXES) for key in self.seen):
+        if getattr(self.model.config, "_from_composite_checkpoint", False) or any(
+            key.startswith(_VISION_PREFIXES) for key in self.seen
+        ):
             self.model._check_text_keys({key for key in self.seen if not key.startswith(_VISION_PREFIXES)})
         return []
 
@@ -1627,6 +1629,8 @@ def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
             if locations.numel():
                 raise ValueError(f"Missing {kind} pixels for placeholder tokens.")
             continue
+        if mask is None:
+            raise ValueError(f"Missing {kind} placeholder mask.")
         positions = batch[kind + "_position_ids"]
         if positions.shape[:-1] != batch[key].shape[:-1] or positions.shape[1] % area:
             raise ValueError(f"Invalid {kind} patch layout.")
@@ -1638,8 +1642,12 @@ def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
             raise ValueError("Video frame counts do not match the patch batch.")
         width = positions.shape[1] // area
         indices = (torch.arange(width)[None, :] < lengths[:, None]).flatten().nonzero().flatten()
-        if indices.numel() != locations.numel():
-            raise ValueError(f"{kind} features and tokens do not match.")
+        # The processor wraps each image or frame in a separate contiguous token span.
+        # Matching just the total lets one sample consume another sample's features.
+        edges = F.pad(mask.flatten().int(), (1, 1)).diff()
+        spans = (edges == -1).nonzero().flatten() - (edges == 1).nonzero().flatten()
+        if not torch.equal(spans, lengths):
+            raise ValueError(f"{kind} features and tokens do not match per image or frame.")
         metadata[kind] = {"indices": indices, "locations": locations}
     batch["multimodal_metadata"] = metadata
 
@@ -1673,6 +1681,9 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     # The causal sliding mask already contains all eligible backward edges.
     extra = same.triu(1)[:, None]
     local = masks["sliding_attention"]
+    # Static caches can have unused columns beyond the prompt.
+    if local.shape[-1] > extra.shape[-1]:
+        extra = F.pad(extra, (0, local.shape[-1] - extra.shape[-1]))
     masks["sliding_attention"] = local.masked_fill(extra, True if local.dtype == torch.bool else 0.0)
     return masks
 
@@ -1711,7 +1722,8 @@ class Gemma4Model(Gemma4PreTrainedModel):
     def _insert(self, embeds, kind, pixels, positions, mask, metadata):
         # FSDP peers must execute the same number of tower calls, even on text-only ranks.
         if pixels is None:
-            if metadata is None and mask is not None and mask.device.type == "cpu" and mask.any():
+            # Packed training validates the masks on CPU. Direct inference has no such guarantee.
+            if metadata is None and mask is not None and mask.any():
                 raise ValueError(f"Missing {kind} pixels for placeholder tokens.")
             if get_parallel_state().fsdp_enabled:
                 cfg = self.config.vision_config
@@ -1913,10 +1925,56 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             attentions=outputs.attentions,
         )
 
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # Visual tensors are indexed by image or frame, not by prompt. The default
+        # row-wise expansion would turn [A, B] into [A, A, B, B] for two beams.
+        media = {}
+        if expand_size > 1:
+            for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+                if model_kwargs.get(key) is None:
+                    continue
+                if model_kwargs.get("multimodal_metadata") is not None:
+                    raise ValueError("Beam expansion requires unpacked Gemma 4 media.")
+                pos = kind + "_position_ids"
+                if model_kwargs.get(pos) is None:
+                    raise ValueError(f"Missing {pos}.")
+                mask = model_kwargs.get(kind + "_mask")
+                if mask is None:
+                    if input_ids is None:
+                        raise ValueError(f"Beam expansion needs input_ids or an explicit {kind} mask.")
+                    mask = input_ids == getattr(self.config, kind + "_token_id")
+                starts = mask & ~F.pad(mask[:, :-1], (1, 0))
+                ends = starts.sum(-1).cumsum(0)
+                pixels = model_kwargs.pop(key)
+                owners = torch.searchsorted(ends, torch.arange(pixels.shape[0], device=ends.device), right=True)
+                # Group complete prompt copies stably, including prompts with no media.
+                order = owners.repeat(expand_size).argsort(stable=True) % pixels.shape[0]
+                media[key] = pixels.index_select(0, order)
+                media[pos] = model_kwargs.pop(pos).index_select(0, order)
+                if kind == "video":
+                    counts = model_kwargs.pop("num_frames_per_video", None)
+                    if counts is None:
+                        raise ValueError("Video inputs require num_frames_per_video.")
+                    video_owners = owners.index_select(0, counts.cumsum(0) - counts)
+                    video_order = video_owners.repeat(expand_size).argsort(stable=True) % counts.shape[0]
+                    media["num_frames_per_video"] = counts.index_select(0, video_order)
+        input_ids, expanded = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        expanded.update(media)
+        return input_ids, expanded
+
     def prepare_inputs_for_generation(self, input_ids, use_cache=True, is_first_iteration=False, **kwargs):
         inputs = super().prepare_inputs_for_generation(
             input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
         )
+        if (
+            is_first_iteration
+            and isinstance(inputs.get("attention_mask"), dict)
+            and (inputs.get("pixel_values") is not None or inputs.get("pixel_values_videos") is not None)
+        ):
+            # Rebuild static-cache prefill masks with the same visual edges as dynamic prefill.
+            inputs["attention_mask"] = kwargs.get("attention_mask")
         if use_cache and not is_first_iteration:
             for key in (
                 "pixel_values",
