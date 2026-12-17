@@ -10,6 +10,7 @@ import torch
 from diffusers import UniPCMultistepScheduler
 
 from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY, DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
+from veomni.data.seed_omni.utils.media_metadata import is_frame_rate
 
 from .....utils.conversation import ConversationItem
 from ...core import policy_action_alignment, unpatchify_latent
@@ -134,6 +135,7 @@ class _WamState:
     video_scheduler: Any
     action_scheduler: Any
     action_start_frame_offset: int = 1
+    output_fps: int | None = None
 
     def action_output(self) -> dict[str, Any]:
         return {
@@ -189,21 +191,25 @@ def _action_conditioning(action: ConversationItem | None, latent_frames: int, hi
     return history + int(has_state), offset
 
 
-def _positive_whole(value: Any, name: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
-        or not math.isclose(value, round(value), rel_tol=1e-12)
-    ):
-        raise ValueError(f"{name} must be a positive whole number, got {value!r}.")
-    return float(round(value))
+def _positive_rate(value: Any, name: str) -> float:
+    if not is_frame_rate(value):
+        raise ValueError(f"{name} must be positive and finite, got {value!r}.")
+    return float(value)
 
 
 def _video_fps(video: ConversationItem, generation_kwargs: dict[str, Any]) -> float:
     fps = video.meta.get(FPS_KEY, generation_kwargs.get("fps", T2V_GENERATION_DEFAULTS["fps"]))
-    return _positive_whole(fps, "fps")
+    return _positive_rate(fps, "fps")
+
+
+def _output_fps(generation_kwargs: dict[str, Any], conditioning_fps: float) -> int:
+    """Only the video writer needs a whole rate. Never round the RoPE timeline."""
+    if "fps" not in generation_kwargs:
+        return max(1, round(conditioning_fps))
+    fps = _positive_rate(generation_kwargs["fps"], "fps")
+    if not math.isclose(fps, round(fps), rel_tol=1e-12):
+        raise ValueError(f"Video output fps must be a positive whole number, got {fps!r}.")
+    return round(fps)
 
 
 def _unipc_scheduler(flow_shift: float, num_train_timesteps: int, scheduler_config: dict[str, Any] | None = None):

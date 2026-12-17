@@ -25,7 +25,8 @@ from ..configuration import T2V_GENERATION_DEFAULTS
 from .common import (
     _UNIPC_CONFIG,
     SIGNAL_FORWARD_DYNAMICS_COMPLETE,
-    _positive_whole,
+    _output_fps,
+    _positive_rate,
     _prompt_embedding,
     _unipc_scheduler,
     _video_fps,
@@ -95,7 +96,7 @@ def _forward_dynamics_action(
     if action is not None:
         _check_finite_action(clean[:, :raw_dim])
     clean[:, raw_dim:] = 0
-    return clean, raw_dim, int(domain_id), _positive_whole(action_fps, "action_fps")
+    return clean, raw_dim, int(domain_id), _positive_rate(action_fps, "action_fps")
 
 
 class ForwardDynamicsInferenceMixin:
@@ -141,7 +142,7 @@ class ForwardDynamicsInferenceMixin:
         if state is None:
             raise ValueError("advance_forward_dynamics needs prepare_forward_dynamics_query earlier in the step.")
         self._advance_policy(state, video_branches, action_velocities)
-        outputs: dict[str, Any] = {"conversation_list": conversation_list, "video_fps": state.fps}
+        outputs: dict[str, Any] = {"conversation_list": conversation_list, "video_fps": state.output_fps}
         if state.step_index >= int(state.video_scheduler.timesteps.shape[0]):
             outputs["generated_latent"] = state.latents
             outputs[FSM_SIGNAL_KEY] = SIGNAL_FORWARD_DYNAMICS_COMPLETE
@@ -166,8 +167,10 @@ class ForwardDynamicsInferenceMixin:
             raise ValueError(
                 f"forward dynamics latent must be ({channels}, T, H, W) with T >= 2, got {tuple(clean_latent.shape)}."
             )
+        fps = _video_fps(video, generation_kwargs)
+        output_fps = _output_fps(generation_kwargs, fps)
         clean_action, raw_dim, domain_id, action_fps = _forward_dynamics_action(
-            action_item, generation_kwargs, self.config.action_dim, _video_fps(video, generation_kwargs)
+            action_item, generation_kwargs, self.config.action_dim, fps
         )
         steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
         step_limit = int(self.config.num_train_timesteps)
@@ -215,7 +218,8 @@ class ForwardDynamicsInferenceMixin:
             prompt=prompt.to(device=device, dtype=dtype),
             negative=negative_hidden.to(device=device, dtype=dtype),
             grid=build_latent_grid(tuple(clean_latent.shape), (1, *self.patch_size)),
-            fps=_video_fps(video, generation_kwargs),
+            fps=fps,
+            output_fps=output_fps,
             guidance_scale=guidance,
             step_index=0,
             video_scheduler=video_scheduler,

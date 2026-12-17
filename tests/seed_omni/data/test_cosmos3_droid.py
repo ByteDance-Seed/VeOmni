@@ -49,6 +49,13 @@ from veomni.data.seed_omni.utils.video import VideoInputs
 from veomni.models.seed_omni.modules.cosmos3.vae.stitch import stitch_camera_items
 
 
+def test_conversion_refuses_empty_input_before_creating_output(tmp_path: Path) -> None:
+    output = tmp_path / "shards"
+    with pytest.raises(ValueError, match="No eligible DROID episodes"):
+        _write_shards([], output, 2)
+    assert not output.exists()
+
+
 def test_conversion_refuses_to_mix_shard_sets(tmp_path: Path) -> None:
     rows = [{"videos": [f"{i}.mp4"]} for i in range(2)]
     paths = _write_shards(rows, tmp_path, 2)

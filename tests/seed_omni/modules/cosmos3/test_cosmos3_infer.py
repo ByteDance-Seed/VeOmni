@@ -29,7 +29,7 @@ from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
 from veomni.models.seed_omni.modules.cosmos3.action.modeling import Cosmos3Action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import Cosmos3FlowConnectorConfig
-from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.common import _positive_whole
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.common import _output_fps, _positive_rate
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.mixins.forward_dynamics import _forward_dynamics_action
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     Cosmos3FlowConnector,
@@ -398,7 +398,7 @@ def test_wam_graph_emits_the_clip_and_the_action():
                     type="video",
                     value=clean,
                     role="user",
-                    meta={"cosmos3_latent": True, "cosmos3_fps": 20.0},
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
                 ),
             ]
         },
@@ -410,7 +410,7 @@ def test_wam_graph_emits_the_clip_and_the_action():
             "domain_id": 5,
             "raw_action_dim": 4,
             "action_steps": 4,
-            "action_fps": 20,
+            "action_fps": 12.5,
             "fps": 20,
         },
     )
@@ -419,8 +419,9 @@ def test_wam_graph_emits_the_clip_and_the_action():
     actions = [item for item in generated if item["type"] == "action"]
     assert len(videos) == 1 and len(actions) == 1
     assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
+    assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 20
     assert tuple(actions[0]["value"].shape) == (4, 4)
-    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 20.0}
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 5, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 12.5}
 
 
 @torch.no_grad()
@@ -599,7 +600,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
                     type="video",
                     value=clean,
                     role="user",
-                    meta={"cosmos3_latent": True, "cosmos3_fps": 30.0},
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
                 ),
                 ConversationItem(
                     type="action",
@@ -608,7 +609,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
                     meta={
                         DOMAIN_ID_KEY: 2,
                         RAW_ACTION_DIM_KEY: 4,
-                        ACTION_FPS_KEY: 30.0,
+                        ACTION_FPS_KEY: 12.5,
                         "action_mode": FORWARD_DYNAMICS_ACTION_MODE,
                     },
                 ),
@@ -619,7 +620,6 @@ def test_forward_dynamics_graph_emits_only_the_clip():
             "guidance_scale": 1.0,
             "seed": 0,
             "negative_prompt": "no",
-            "fps": 30,
         },
     )
     assert model.generation_graph.is_done()
@@ -627,6 +627,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
     actions = [item for item in generated if item["type"] == "action"]
     assert len(videos) == 1 and actions == []
     assert videos[0]["value"].dtype == torch.uint8 and videos[0]["value"].shape[0] == 2
+    assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 30
 
 
 def test_forward_dynamics_step_pins_the_observation_and_the_action(step_modules: _StepModules) -> None:
@@ -728,7 +729,7 @@ def test_inverse_dynamics_graph_emits_only_the_action():
                     type="video",
                     value=clean,
                     role="user",
-                    meta={"cosmos3_latent": True, "cosmos3_fps": 5.0},
+                    meta={"cosmos3_latent": True, "cosmos3_fps": 30000 / 1001},
                 ),
             ]
         },
@@ -737,11 +738,10 @@ def test_inverse_dynamics_graph_emits_only_the_action():
             "guidance_scale": 1.0,
             "seed": 0,
             "negative_prompt": "no",
-            "fps": 5,
+            "fps": 29.97,
             "domain_id": 7,
             "raw_action_dim": 4,
             "action_steps": 4,
-            "action_fps": 5,
         },
     )
     assert model.generation_graph.is_done()
@@ -749,15 +749,21 @@ def test_inverse_dynamics_graph_emits_only_the_action():
     actions = [item for item in generated if item["type"] == "action"]
     assert videos == [] and len(actions) == 1
     assert actions[0]["value"].shape == (4, 4)
-    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 7, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 5.0}
+    assert actions[0]["meta"] == {DOMAIN_ID_KEY: 7, RAW_ACTION_DIM_KEY: 4, ACTION_FPS_KEY: 30000 / 1001}
 
 
 @pytest.mark.parametrize("name", ["fps", "action_fps"])
-def test_action_rates_tolerate_only_roundoff(name: str) -> None:
-    assert _positive_whole(15.000000000000002, name) == 15.0
-    assert _positive_whole(14.999999999999998, name) == 15.0
+@pytest.mark.parametrize("value", [True, 0, -1, float("nan"), float("inf"), "15"])
+def test_action_rates_reject_invalid_values(name: str, value: object) -> None:
+    with pytest.raises(ValueError, match="positive and finite"):
+        _positive_rate(value, name)
+
+
+def test_only_explicit_video_output_rates_require_whole_numbers() -> None:
+    assert _output_fps({"fps": 15.000000000000002}, 29.97) == 15
+    assert _output_fps({"fps": 14.999999999999998}, 29.97) == 15
     with pytest.raises(ValueError, match="positive whole"):
-        _positive_whole(15.5, name)
+        _output_fps({"fps": 15.5}, 29.97)
 
 
 @pytest.mark.parametrize("mode", ["wam", "inverse_dynamics"])
@@ -775,7 +781,7 @@ def test_policy_query_aligns_action_prefix(
     video = torch.randn(2, 5, 4, 4)  # 17 source frames
     conversation = [
         ConversationItem(type="text", value=prompt, role="user"),
-        ConversationItem(type="video", value=video, role="user", meta={LATENT_KEY: True, FPS_KEY: 15.0}),
+        ConversationItem(type="video", value=video, role="user", meta={LATENT_KEY: True, FPS_KEY: 30000 / 1001}),
     ]
     if supplied:
         action = torch.ones(rows, connector.config.action_dim)
@@ -787,11 +793,15 @@ def test_policy_query_aligns_action_prefix(
         generation_kwargs={
             "action_steps": rows,
             "num_history_actions": history,
+            "fps": 15,
+            "action_fps": 12.5,
             "domain_id": 2,
             "raw_action_dim": 4,
             "num_inference_steps": 2,
         },
     )
+    assert query["video_fps"] == 30000 / 1001
+    assert query["action_fps"] == 12.5
     assert query["action_start_frame_offset"] == offset
     assert torch.equal(query["action_mask"][0][:, 0].bool(), torch.arange(rows) < clean)
     assert torch.all(query["noisy_actions"][0][:clean, :4] == 1)

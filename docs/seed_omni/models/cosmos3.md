@@ -287,6 +287,8 @@ pytest tests/seed_omni/modules/cosmos3/ -q
 
 `infer/action.yaml` defaults to WAM. `--model.model_config.infer_type` selects the graph only. The commands below also set the sampling parameters and embodiment for each example. Match `domain_id` and `raw_action_dim` to your data. The forward-dynamics JSON must contain one action vector per row.
 
+Action inference preserves fractional video and action rates for mRoPE. For WAM and forward dynamics, `infer.generation_kwargs.fps` sets the output video's whole-number playback rate independently of the input clip's timing. If omitted, playback uses the nearest positive integer to the sampled clip rate. Inverse dynamics emits no video and has no whole-number restriction.
+
 ```bash
 cfg=configs/seed_omni/Cosmos3/cosmos3_nano/infer/action.yaml
 

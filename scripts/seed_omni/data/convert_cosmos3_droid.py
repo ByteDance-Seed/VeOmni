@@ -173,6 +173,8 @@ def _vector(value: Any) -> list[float]:
 def _write_shards(rows: Sequence[Mapping[str, Any]], output_dir: Path, num_shards: int) -> list[str]:
     if num_shards < 1:
         raise ValueError(f"num_shards must be positive, got {num_shards}.")
+    if not rows:
+        raise ValueError("No eligible DROID episodes to write. Check the input splits and episode lengths.")
     if any(output_dir.rglob("*.parquet")):
         raise FileExistsError(f"{output_dir} already contains parquet files. Choose a fresh output directory.")
     buckets: list[list[Mapping[str, Any]]] = [[] for _ in range(num_shards)]

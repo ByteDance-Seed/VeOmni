@@ -24,7 +24,7 @@ from .common import (
     _UNIPC_CONFIG,
     SIGNAL_INVERSE_DYNAMICS_COMPLETE,
     _action_conditioning,
-    _positive_whole,
+    _positive_rate,
     _prompt_embedding,
     _unipc_scheduler,
     _video_fps,
@@ -79,7 +79,7 @@ def _inverse_dynamics_action(
     if history > int(clean.shape[0]):
         raise ValueError(f"num_history_actions {history} exceeds the {int(clean.shape[0])} action steps.")
     clean[:, raw_dim:] = 0
-    return clean, raw_dim, domain_id, _positive_whole(action_fps, "action_fps"), history
+    return clean, raw_dim, domain_id, _positive_rate(action_fps, "action_fps"), history
 
 
 class InverseDynamicsInferenceMixin:
@@ -150,8 +150,9 @@ class InverseDynamicsInferenceMixin:
             raise ValueError(
                 f"inverse dynamics latent must be ({channels}, T, H, W) with T >= 1, got {tuple(clean_latent.shape)}."
             )
+        fps = _video_fps(video, generation_kwargs)
         clean_action, raw_dim, domain_id, action_fps, history = _inverse_dynamics_action(
-            action_item, generation_kwargs, self.config.action_dim, _video_fps(video, generation_kwargs)
+            action_item, generation_kwargs, self.config.action_dim, fps
         )
         clean_rows, offset = _action_conditioning(action_item, clean_latent.shape[1], history)
         steps = int(generation_kwargs.get("num_inference_steps", T2V_GENERATION_DEFAULTS["num_inference_steps"]))
@@ -202,7 +203,7 @@ class InverseDynamicsInferenceMixin:
             prompt=prompt.to(device=device, dtype=dtype),
             negative=negative_hidden.to(device=device, dtype=dtype),
             grid=build_latent_grid(tuple(clean_latent.shape), (1, *self.patch_size)),
-            fps=_video_fps(video, generation_kwargs),
+            fps=fps,
             guidance_scale=guidance,
             step_index=0,
             video_scheduler=video_scheduler,
