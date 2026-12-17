@@ -23,28 +23,21 @@ from transformers import PreTrainedModel
 from .configuration_base import as_veomni_config, get_veomni_config_class
 
 
-def _resolve_fsdp_offload_device(module: nn.Module) -> torch.device | None:
-    """Return the FSDP2 compute device when ``module`` uses ``CPUOffloadPolicy``.
+def set_fsdp_cpu_offload_device(model: nn.Module, device: torch.device | str | None) -> None:
+    """Record the FSDP2 compute device on every ``VeOmniPreTrainedModel`` under ``model``.
 
     Under FSDP2 ``CPUOffloadPolicy``, parameters stay on CPU while buffers and
     forward/backward compute run on the accelerator. ``PreTrainedModel.device``
     reads ``next(self.parameters()).device``, which reports ``cpu`` in that setup.
+    Wrappers (both VeOmni's ``parallelize_model_fsdp2`` and external FSDP2
+    integrations) call this once after wrapping with ``CPUOffloadPolicy`` so both
+    the wrapped root and any unwrapped nested ``VeOmniPreTrainedModel`` report
+    the compute device. Pass ``None`` to clear the recorded device.
     """
-    offload_device = getattr(module, "_fsdp_cpu_offload_device", None)
-    if offload_device is not None:
-        return offload_device
-
-    from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
-    from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
-
-    for sub in module.modules():
-        if not isinstance(sub, FSDPModule):
-            continue
-        state = _get_module_fsdp_state(sub)
-        group = state._fsdp_param_group if state is not None else None
-        if group is not None and isinstance(group.offload_policy, CPUOffloadPolicy):
-            return group.device
-    return None
+    resolved = torch.device(device) if device is not None else None
+    for sub in model.modules():
+        if isinstance(sub, VeOmniPreTrainedModel):
+            sub._fsdp_cpu_offload_device = resolved
 
 
 class VeOmniPreTrainedModel(PreTrainedModel):
@@ -62,7 +55,7 @@ class VeOmniPreTrainedModel(PreTrainedModel):
     def device(self) -> torch.device:
         param_device = super().device
         if param_device.type == "cpu":
-            offload_device = _resolve_fsdp_offload_device(self)
+            offload_device = getattr(self, "_fsdp_cpu_offload_device", None)
             if offload_device is not None:
                 return offload_device
         return param_device

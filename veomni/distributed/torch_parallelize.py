@@ -1197,12 +1197,9 @@ def parallelize_model_fsdp2(
         accelerator_type = get_device_type()
         _move_buffers_to_device(model, accelerator_type)
         if enable_fsdp_cpu_offload and accelerator_type != "cpu":
-            from ..models.modeling_base import VeOmniPreTrainedModel
+            from ..models.modeling_base import set_fsdp_cpu_offload_device
 
-            compute_device = torch.device(accelerator_type, get_device_id())
-            for sub in model.modules():
-                if isinstance(sub, VeOmniPreTrainedModel):
-                    sub._fsdp_cpu_offload_device = compute_device
+            set_fsdp_cpu_offload_device(model, torch.device(accelerator_type, get_device_id()))
 
     # Register grad norm clipping method for FSDP2
     from .fsdp2 import clip_grad_norm as clip_grad_norm_fn

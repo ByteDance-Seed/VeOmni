@@ -841,6 +841,7 @@ class TestReviewRegressions:
 
     def test_llm_and_mtp_inherit_base_fsdp_cpu_offload_device_resolution(self):
         from veomni.models.checkpoint.weights import init_empty_weights
+        from veomni.models.modeling_base import set_fsdp_cpu_offload_device
 
         mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
         mtp_schedule.pop("kept_layer_ids", None)
@@ -861,7 +862,7 @@ class TestReviewRegressions:
             mod = cls(cfg)
             assert mod.device == torch.device("cpu")
 
-            mod._fsdp_cpu_offload_device = fake_dev
+            set_fsdp_cpu_offload_device(mod, fake_dev)
             assert mod.device == fake_dev
 
             with init_empty_weights():
