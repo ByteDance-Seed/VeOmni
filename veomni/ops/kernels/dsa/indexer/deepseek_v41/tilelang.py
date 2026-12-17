@@ -87,12 +87,16 @@ def wrapper(
     candidate_topk_blocks: int = 0,
     is_candidate_source: bool = False,
     candidates: Tensor | None = None,
+    compress_ratio: int | None = None,
+    packed_sequence_slices: tuple[tuple[int, int], ...] | None = None,
+    query_offset: int = 0,
 ) -> tuple[Tensor, Tensor | None, Tensor | None]:
     """Run DeepSeek-V4.1 sparse indexer using TileLang forward and backward kernels.
 
     Falls back to eager math when inputs are not CUDA BF16 or outside TileLang
     head-count / head-dim constraints.
     """
+    del compress_ratio, packed_sequence_slices, query_offset
     _batch, seq_len, n_heads, head_dim = query.shape
     compressed_len = index_k.shape[1]
     topk = min(topk, compressed_len)

@@ -1680,12 +1680,14 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
-    "gated_mlp_implementation": frozenset(),
+    "gated_mlp_implementation": frozenset({"tilelang"}),
     "linear_implementation": frozenset(),
     "kv_round_implementation": frozenset({"none"}),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
     "moe_implementation": frozenset({"fused_npu"}),
+    "engram_implementation": frozenset({"tilelang"}),
+    "moe_router_implementation": frozenset({"tilelang"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
@@ -1854,11 +1856,12 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Gated MLP (act(gate(x)) * up(x)). 'liger_kernel' (SiLU only; GPU, MLU) | "
+            "'tilelang' (TileKernels fused clamped SwiGLU; NVIDIA SM90+, Ascend NPU) | "
             "'qat' (dtype='fp8', SM90+ or ROCm gfx942/gfx950) | "
             "'torchao' (dtype='fp8', 'mxfp8', 'nvfp4', or 'mxfp4', needs the "
             "'torchao' package) | 'deepgemm' (native FP8 GEMM forward/dgrad/wgrad, dtype='fp8', "
             "SiLU only, SM90/SM100) | 'eager'. "
-            "No NPU backend. Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
+            "Unset: 'liger_kernel' on GPU/MLU, 'eager' on NPU."
         },
     )
     linear_implementation: Optional[str] | OpsSelection = field(
@@ -2021,11 +2024,25 @@ class OpsImplementationConfig:
         default="eager",
         metadata={
             "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
-            "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
-            "'cann' enables the Ascend CANN fused pre/post path "
+            "DeepSeek V4/V4.1 TileKernels forward/backward path on NVIDIA SM90+ and Ascend NPU; "
+            "'triton' enables DeepSeek V4 forward/backward kernels on AMD ROCm and does not support "
+            "V4.1 staggered mHC; 'cann' enables the Ascend CANN fused pre/post path "
             "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
             "uses PyTorch."
+        },
+    )
+    engram_implementation: Literal["eager", "tilelang"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 Engram residual-stream gate implementation. 'tilelang' uses "
+            "TileKernels fused Engram gate on NVIDIA SM90+ and Ascend NPU; 'eager' uses PyTorch."
+        },
+    )
+    moe_router_implementation: Literal["eager", "tilelang"] = field(
+        default="eager",
+        metadata={
+            "help": "DeepSeek-V4.1 MoE top-k router implementation. 'tilelang' uses TileKernels "
+            "fused sqrtsoftplus top-k routing on NVIDIA SM90+ and Ascend NPU; 'eager' uses PyTorch."
         },
     )
     kv_round_implementation: Optional[str] | OpsSelection = field(

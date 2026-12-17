@@ -26,7 +26,7 @@ can read the projection weights or has to run the projection modules. See
 ``._module`` for that decision and why it belongs to the row.
 """
 
-from ...platform import GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
@@ -35,11 +35,14 @@ from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import liger_kernel as standard_liger
 from .standard import qat as standard_qat
+from .standard import tilelang as standard_tilelang
 from .standard import torchao as standard_torchao
 
 
 _GPU = GpuKernelRequirement()
 _MLU = MluKernelRequirement()
+_NPU = NpuKernelRequirement()
+_TILELANG_GPU = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 #: DeepGEMM ships Hopper and Blackwell kernels only; see the ``linear`` family.
 _NVIDIA_SM90_OR_SM100 = GpuKernelRequirement(
@@ -103,6 +106,26 @@ register_op(
     wrapper=standard_deepgemm.wrapper,
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
+    "tilelang",
+    description="TileKernels fused clamped SwiGLU MLP on NVIDIA SM90+",
+    wrapper=standard_tilelang.wrapper,
+    requirement=_TILELANG_GPU,
+    requires=("tile_kernels",),
+)
+
+register_op(
+    "gated_mlp",
+    "standard",
+    "tilelang",
+    description="TileKernels fused clamped SwiGLU MLP on Ascend NPU",
+    wrapper=standard_tilelang.wrapper,
+    requirement=_NPU,
+    requires=("tile_kernels",),
 )
 
 
