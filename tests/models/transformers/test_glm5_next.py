@@ -31,8 +31,6 @@ from veomni.models.transformers.glm5_next.modeling_glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
-    Glm5NextTextAttention,
-    Glm5NextTextIndexer,
     Glm5NextTextMLP,
     Glm5NextTextModel,
 )
@@ -110,30 +108,6 @@ def test_glm5_next_keeps_hf_fp32_modules_under_bf16(monkeypatch):
     assert model.get_ignore_modules_in_mixed_precision() == (type(sparse.gate),)
 
 
-def test_glm5_next_indexer_selection_is_an_ops_row():
-    """``dsa_indexer_implementation`` must reach the indexer's selection stage."""
-    config = _tiny_config()
-    config._set_ops_implementation(eager_ops_config())
-    indexer = Glm5NextTextIndexer(config, layer_idx=0)
-
-    handle = indexer.veomni_indexer_selection
-    assert handle.op == "dsa_indexer"
-    assert handle.variant == "glm5_next"
-    assert handle.impl == "eager"
-
-
-def test_glm5_next_dsa_attention_is_an_ops_row():
-    """``dsa_attention_implementation`` must reach the sparse attention."""
-    config = _tiny_config()
-    config._set_ops_implementation(eager_ops_config())
-    attention = Glm5NextTextAttention(config, layer_idx=1)
-
-    handle = attention.veomni_dsa_attention
-    assert handle.op == "dsa_attention"
-    assert handle.variant == "glm"
-    assert handle.impl == "eager"
-
-
 def test_glm5_next_text_eager_matches_hf(monkeypatch):
     import transformers.models.glm5_next.modeling_glm5_next as hf_glm5_next
 
@@ -156,6 +130,12 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
+    assert ours.layers[1].self_attn.veomni_dsa_attention.impl == "eager"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.op == "dsa_attention"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.variant == "glm"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.impl == "eager"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.op == "dsa_indexer"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.variant == "glm5_next"
     ours.load_state_dict(hf.state_dict())
     # HF keeps indexer params trainable; VeOmni freezes them (no training objective).
     _freeze_dsa_indexers(hf)

@@ -90,6 +90,7 @@ def wrapper(
     index_kpool: int,
     sm_scale: float,
     always_tail: bool,
+    attention_mask_is_all_ones: bool | None = None,
 ) -> Tensor:
     """Score the k-pools, take the top ``index_topk // index_kpool`` and expand them.
 
@@ -98,7 +99,11 @@ def wrapper(
     ``[B, S, H]``, ``visible_tokens`` ``[B, S, kv_len]``, ``valid_keys``
     ``[B, kv_len]`` and ``attention_mask`` ``[B, S]``. Returns ``[B, S, W]``
     ``torch.int32``, ``W = index_topk (+ index_kpool - 1)``.
+
+    ``attention_mask_is_all_ones`` is the host-side hint the fused sibling row
+    consumes; the eager math already has the mask and ignores it.
     """
+    del attention_mask_is_all_ones
     batch_size, seq_len = q.shape[:2]
     kv_len = visible_tokens.shape[-1]
 

@@ -167,6 +167,34 @@ def _host_tail_padding_length(kwargs: dict) -> int:
     return int(value)
 
 
+def _resolve_attention_mask_all_ones(attention_mask, hint: bool | None) -> bool | None:
+    """Resolve the host mask flag once at the model boundary.
+
+    The collator precomputes ``attention_mask_is_all_ones`` on CPU; a caller
+    that bypasses it is validated once here so the fused DSA rows never inspect
+    device tensor values in the per-layer forward (which would sync).
+    """
+    if hint is not None:
+        return hint
+    if attention_mask is None:
+        return True
+    if isinstance(attention_mask, dict):
+        masks = []
+        seen = set()
+        for value in attention_mask.values():
+            if isinstance(value, torch.Tensor) and id(value) not in seen:
+                seen.add(id(value))
+                masks.append(value)
+        if not masks:
+            return True
+        return all(bool(mask.all()) for mask in masks)
+    if isinstance(attention_mask, torch.Tensor):
+        # Non-2D masks carry no 2D padding signal; create_recurrent_attention_mask
+        # replaces them with an all-ones mask below.
+        return bool(attention_mask.all()) if attention_mask.dim() == 2 else True
+    return True
+
+
 def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
     """Fail fast when multiple samples share one packed row.
 
@@ -1188,6 +1216,7 @@ class Glm5NextTextIndexer(nn.Module):
         past_key_values: Cache | None,
         query_start: int | None = None,
         query_end: int | None = None,
+        attention_mask_is_all_ones: bool | None = None,
     ) -> torch.LongTensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA) based on grouping pools (and tails).
@@ -1200,6 +1229,8 @@ class Glm5NextTextIndexer(nn.Module):
             query_start / query_end: Optional half-open query-row window. Under Ulysses the
                 caller gathers the full sequence then asks each rank to score only its shard
                 of query rows (deepseek_v4 pattern); keys / pools stay full-sequence.
+            attention_mask_is_all_ones: Host-side hint resolved at the model boundary (or by the
+                collator) so the fused row can validate padding without reading device tensors.
 
         Returns:
             `torch.Tensor`: the `int32` top-k token indices of shape `[B, S_q, topk]` (or
@@ -1255,6 +1286,7 @@ class Glm5NextTextIndexer(nn.Module):
             index_kpool=self.index_kpool,
             sm_scale=self.softmax_scale,
             always_tail=self.index_kpool_always_select_tail,
+            attention_mask_is_all_ones=attention_mask_is_all_ones,
         )
 
     def get_visible_tokens(
@@ -1574,6 +1606,7 @@ class Glm5NextTextAttention(nn.Module):
                 "Glm5NextTextAttention supports dsa_attention_implementation 'eager' or 'cann', "
                 f"got {dsa_attn_impl!r}."
             )
+        mask_all_ones = kwargs.get("attention_mask_is_all_ones")
 
         # LoRA based path is guaranteed based on the config validation
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
@@ -1645,6 +1678,7 @@ class Glm5NextTextAttention(nn.Module):
                     past_key_values=None,
                     query_start=q_start,
                     query_end=q_end,
+                    attention_mask_is_all_ones=mask_all_ones,
                 )
                 topk_indices = gather_outputs(topk_local, gather_dim=1, group=group)
             else:
@@ -1699,12 +1733,18 @@ class Glm5NextTextAttention(nn.Module):
             # The operator takes no dense mask: the indexer already encoded causality
             # and padding as ``-1`` slots. A *padded* batch would additionally hand it a
             # fully masked query row with no keys to select, which this path does not
-            # validate, so refuse it instead of guessing. ``attention_mask_is_all_ones``
-            # is recorded by the collator on CPU, keeping the check off the hot path.
-            mask_all_ones = kwargs.get("attention_mask_is_all_ones")
-            if mask_all_ones is False or (
-                mask_all_ones is None and attention_mask.device.type == "cpu" and not bool(attention_mask.all())
-            ):
+            # validate, so refuse it instead of guessing. The model boundary resolves
+            # ``attention_mask_is_all_ones`` once; CPU callers without the hint validate
+            # locally, accelerator callers must supply the host flag instead of syncing.
+            if mask_all_ones is None:
+                if attention_mask.device.type != "cpu":
+                    raise ValueError(
+                        "GLM fused dsa_attention needs the host attention_mask_is_all_ones flag on "
+                        "accelerator inputs; call through Glm5NextTextModel or pass "
+                        "attention_mask_is_all_ones=True/False."
+                    )
+                mask_all_ones = bool(attention_mask.all())
+            if not mask_all_ones:
                 raise ValueError(
                     "GLM fused dsa_attention requires an unpadded batch: the operator takes no dense mask and a "
                     "fully masked query row would select no keys. Use dsa_attention_implementation='eager'."
@@ -1716,6 +1756,7 @@ class Glm5NextTextAttention(nn.Module):
                     q_resid=q_resid,
                     attention_mask=attention_mask,
                     past_key_values=None,
+                    attention_mask_is_all_ones=mask_all_ones,
                 )
             else:
                 if prev_topk_indices is None:
@@ -1724,9 +1765,15 @@ class Glm5NextTextAttention(nn.Module):
 
             # Absorb the K/V projection into the query so the operator sees the same
             # low-rank pair it was validated against: [B, S, H, 512] query latent,
-            # [B, S, 1, 512] KV latent, [B, S, K] indices, empty RoPE. ``kv_b_proj`` is
-            # not a LoRA target for this model, so the weight is the plain ``nn.Linear``
-            # weight even in a LoRA run.
+            # [B, S, 1, 512] KV latent, [B, S, K] indices, empty RoPE. A wrapped
+            # ``kv_b_proj`` (e.g. LoRA) cannot be absorbed from its own forward, so
+            # reading the raw weight below is only valid for an exact ``nn.Linear``.
+            if type(self.kv_b_proj) is not nn.Linear:
+                raise ValueError(
+                    "GLM fused dsa_attention reads kv_b_proj.weight directly and cannot run when "
+                    "kv_b_proj is wrapped (for example by LoRA); exclude kv_b_proj from the LoRA "
+                    "targets or use dsa_attention_implementation='eager'."
+                )
             kv_b_weight = self.kv_b_proj.weight.contiguous().view(
                 self.num_heads,
                 self.qk_nope_head_dim + self.v_head_dim,
@@ -1789,6 +1836,7 @@ class Glm5NextTextAttention(nn.Module):
                 q_resid=q_resid,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
+                attention_mask_is_all_ones=mask_all_ones,
             )
         else:
             if prev_topk_indices is None:
@@ -2074,6 +2122,8 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
         _reject_packed_multi_sample_batch(kwargs)
+        mask_all_ones = _resolve_attention_mask_all_ones(attention_mask, kwargs.get("attention_mask_is_all_ones"))
+        kwargs["attention_mask_is_all_ones"] = mask_all_ones
         output_router_logits = kwargs.pop("output_router_logits", None)
         _reject_switch_style_router_aux(
             output_router_logits,

@@ -70,6 +70,22 @@ def _pool_key_indexer():
     return _OP
 
 
+def _usable_pool_count(pool_keys: Tensor, visible_tokens: Tensor, index_kpool: int) -> int:
+    """Return the number of complete pools the fused kernel should score.
+
+    The model pools with ``ceil(kv_len / kpool)`` entries and marks a trailing
+    partial pool invalid; its tokens are appended by the tail helper instead.
+    Excluding that structural trailing pool here lets the common non-multiple
+    sequence length use the fused row without inspecting device values.
+    """
+    kv_len = visible_tokens.shape[-1]
+    num_pools = pool_keys.shape[1]
+    complete_pools = kv_len // index_kpool
+    if kv_len % index_kpool and num_pools == complete_pools + 1:
+        return complete_pools
+    return num_pools
+
+
 def _fallback_reason(
     q: Tensor,
     pool_keys: Tensor,
@@ -84,8 +100,15 @@ def _fallback_reason(
     index_kpool: int,
     sm_scale: float,
     always_tail: bool,
+    attention_mask_is_all_ones: bool | None = None,
 ) -> str | None:
-    """Return why the fused path cannot run, or ``None`` when it can."""
+    """Return why the fused path cannot run, or ``None`` when it can.
+
+    ``attention_mask_is_all_ones`` is the host-side flag propagated from the
+    model boundary / collator. When it is a bool the padding, pool completeness
+    and zero-based layout checks need no device-to-host sync; callers that omit
+    it fall back to inspecting the tensors.
+    """
     del weights_raw  # any dtype is accepted; the kernel takes the query's
     batch_size, seq_len = q.shape[:2]
     if not always_tail:
@@ -101,17 +124,21 @@ def _fallback_reason(
     # Pooling must start at token 0 and the visibility mask must be plain causal.
     if visible_tokens.shape[-1] != seq_len:
         return "indexer cache is non-empty (kv_len != q_len)"
-    if not bool(attention_mask.all()) or not bool(valid_keys.all()):
+    if attention_mask_is_all_ones is None:
+        if not bool(attention_mask.all()) or not bool(valid_keys.all()):
+            return "sequence has padding"
+    elif not attention_mask_is_all_ones:
         return "sequence has padding"
-    num_pools = pool_keys.shape[1]
-    if num_pools < index_topk // index_kpool:
-        return f"only {num_pools} complete pools, need {index_topk // index_kpool}"
-    if not bool(pool_valid.all()):
-        return "an incomplete pool survived pooling"
-    expected = torch.arange(num_pools * index_kpool, device=pool_indices.device)
-    expected = expected.view(1, num_pools, index_kpool).expand(batch_size, num_pools, index_kpool)
-    if not torch.equal(pool_indices, expected):
-        return "pool_indices are not the contiguous 0-based layout"
+    usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)
+    if usable_pools < index_topk // index_kpool:
+        return f"only {usable_pools} complete pools, need {index_topk // index_kpool}"
+    if attention_mask_is_all_ones is not True:
+        if not bool(pool_valid[:, :usable_pools].all()):
+            return "an incomplete pool survived pooling"
+        expected = torch.arange(usable_pools * index_kpool, device=pool_indices.device)
+        expected = expected.view(1, usable_pools, index_kpool).expand(batch_size, usable_pools, index_kpool)
+        if not torch.equal(pool_indices[:, :usable_pools], expected):
+            return "pool_indices are not the contiguous 0-based layout"
     return None
 
 
@@ -129,6 +156,7 @@ def wrapper(
     index_kpool: int,
     sm_scale: float,
     always_tail: bool,
+    attention_mask_is_all_ones: bool | None = None,
 ) -> Tensor:
     """Fused k-pool selection; falls back to the eager row when out of contract.
 
@@ -149,6 +177,7 @@ def wrapper(
         index_kpool=index_kpool,
         sm_scale=sm_scale,
         always_tail=always_tail,
+        attention_mask_is_all_ones=attention_mask_is_all_ones,
     )
     if reason is not None:
         return eager.wrapper(
@@ -164,18 +193,23 @@ def wrapper(
             index_kpool=index_kpool,
             sm_scale=sm_scale,
             always_tail=always_tail,
+            attention_mask_is_all_ones=attention_mask_is_all_ones,
         )
 
     batch_size, seq_len = q.shape[:2]
+    usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)
     tail = torch.full(
         (batch_size,),
         seq_len % index_kpool,
         dtype=torch.int64,
         device=q.device,
     )
+    # Size-1 batch dims keep the sliced parent stride even through `.contiguous()`,
+    # but the kernel checks axis-0 stride; clone in contiguous format forces it.
+    pool_keys_k = pool_keys[:, :usable_pools].clone(memory_format=torch.contiguous_format).unsqueeze(2)
     indices, _ = _pool_key_indexer()(
         q,
-        pool_keys.unsqueeze(2),
+        pool_keys_k,
         weights_raw.to(q.dtype),
         tail,
         layout_q="BSND",

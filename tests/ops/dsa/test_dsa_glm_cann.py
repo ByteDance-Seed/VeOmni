@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops import resolve_op
+from veomni.ops import OP_REGISTRY
 from veomni.ops.kernels.dsa.attention.glm import cann as cann_attention
 from veomni.ops.kernels.dsa.attention.glm import eager as eager_attention
 from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
@@ -244,8 +244,9 @@ def test_wrapper_accepts_a_four_dimensional_index_head(fake_ops: _FakeOps):
 
 
 def test_row_is_registered_for_npu_only():
-    entry = resolve_op("dsa_attention", "glm", "cann")
+    entry = next(entry for entry in OP_REGISTRY.list_entries("dsa_attention", "glm") if entry.impl == "cann")
     assert entry.requirement is not None
+    assert entry.requirement.device == "npu"
     assert entry.requires == ("cann_ops_transformer",)
     assert entry.wrapper is cann_attention.wrapper
 
@@ -273,6 +274,27 @@ def test_cann_matches_eager(seq_len: int, topk: int):
     indices = torch.clamp(indices + (rows % 3), max=seq_len - 1)
     indices = torch.where(columns <= rows, indices, torch.full_like(indices, -1)).to(torch.int32)
 
-    expected = eager_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, softmax_scale=_DIM**-0.5)
-    actual = cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, softmax_scale=_DIM**-0.5)
+    kv_eager = kv_cache.detach().clone().requires_grad_(True)
+    q_eager = q_nope.detach().clone().requires_grad_(True)
+    kv_cann = kv_cache.detach().clone().requires_grad_(True)
+    q_cann = q_nope.detach().clone().requires_grad_(True)
+
+    expected = eager_attention.wrapper(q_pe, k_pe, kv_eager, q_eager, indices, softmax_scale=_DIM**-0.5)
+    actual = cann_attention.wrapper(q_pe, k_pe, kv_cann, q_cann, indices, softmax_scale=_DIM**-0.5)
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+    grad_out = torch.randn_like(expected)
+    expected.backward(grad_out)
+    actual.backward(grad_out)
+    assert q_eager.grad is not None and q_cann.grad is not None
+    assert kv_eager.grad is not None and kv_cann.grad is not None
+    # bfloat16 gradients: the kernel accumulates in bf16 (relative L2 error is
+    # ~5e-3 in both directions; one element near the gradient scale can differ
+    # by one bf16 step). Check both the elementwise bound and the L2 norm.
+    for name, actual_grad, eager_grad in (
+        ("q", q_cann.grad, q_eager.grad),
+        ("kv", kv_cann.grad, kv_eager.grad),
+    ):
+        torch.testing.assert_close(actual_grad, eager_grad, atol=1.5e-1, rtol=2e-2)
+        rel_l2 = (actual_grad.float() - eager_grad.float()).norm() / eager_grad.float().norm().clamp_min(1e-9)
+        assert rel_l2 <= 1e-2, f"{name} gradient relative L2 {rel_l2.item():.3e} exceeds 1e-2"
