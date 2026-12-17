@@ -68,7 +68,6 @@ from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
 from veomni.ops import VeomniOp
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.model_outputs import MoeCausalLMOutputWithLogProbs
-from veomni.utils.moe_monitor import record_router_indices
 
 
 # ======================================================================
@@ -438,7 +437,6 @@ class Glm5NextTextMoE(nn.Module):
         residuals = hidden_states
         orig_shape = hidden_states.shape
         _, topk_weights, topk_indices = self.gate(hidden_states)
-        record_router_indices(self.gate, topk_indices)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         hidden_states = self.experts(hidden_states, topk_indices, topk_weights).view(*orig_shape)
         hidden_states = hidden_states + self.shared_experts(residuals)

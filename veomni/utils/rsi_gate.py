@@ -151,8 +151,10 @@ def _check_entry(
 def validate_manifest_compatibility(
     base_manifest: Optional[Mapping[str, Any]],
     cand_manifest: Optional[Mapping[str, Any]],
+    *,
+    allow_batch_size_change: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Verify baseline and candidate runs share identical hardware, world size, model type, and seed."""
+    """Verify baseline and candidate runs share identical hardware, world size, model type, batching, and seed."""
     checks: List[Dict[str, Any]] = []
     if base_manifest is None or cand_manifest is None:
         checks.append(
@@ -168,13 +170,16 @@ def validate_manifest_compatibility(
         )
         return checks
 
-    compat_fields = (
+    compat_fields: List[Tuple[str, Tuple[str, ...]]] = [
         ("hardware.device_type", ("hardware", "device_type")),
         ("hardware.device_name", ("hardware", "device_name")),
         ("hardware.world_size", ("hardware", "world_size")),
         ("model.model_type", ("model", "model_type")),
         ("batching.seed", ("batching", "seed")),
-    )
+    ]
+    if not allow_batch_size_change:
+        compat_fields.append(("batching.global_batch_size", ("batching", "global_batch_size")))
+
     for label, path in compat_fields:
         bval = _get_nested(base_manifest, *path)
         cval = _get_nested(cand_manifest, *path)
@@ -215,26 +220,46 @@ def validate_manifest_compatibility(
     return checks
 
 
+def _filter_records_for_attempt(
+    records: List[Dict[str, Any]],
+    summary: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    """Filter step records to the summary's attempt (preserving any earlier resumed prefix steps)."""
+    attempt_id = summary.get("attempt_id")
+    if not attempt_id:
+        return records
+    tagged_steps = [
+        rec.get("step") for rec in records if rec.get("attempt_id") == attempt_id and isinstance(rec.get("step"), int)
+    ]
+    if not tagged_steps:
+        return [rec for rec in records if not rec.get("attempt_id")]
+    min_attempt_step = min(tagged_steps)
+    return [
+        rec
+        for rec in records
+        if rec.get("attempt_id") == attempt_id or (isinstance(rec.get("step"), int) and rec["step"] < min_attempt_step)
+    ]
+
+
+def _extract_step_map(records: List[Dict[str, Any]], key: str) -> Dict[int, float]:
+    step_map: Dict[int, float] = {}
+    for rec in records:
+        step = rec.get("step")
+        val = _finite(rec.get(key))
+        if isinstance(step, int) and val is not None:
+            step_map[step] = val
+    return step_map
+
+
 def _align_step_series(
     base_records: List[Dict[str, Any]],
     cand_records: List[Dict[str, Any]],
     key: str,
 ) -> List[Tuple[int, float, float]]:
-    base_map: Dict[int, float] = {}
-    for rec in base_records:
-        step = rec.get("step")
-        val = _finite(rec.get(key))
-        if isinstance(step, int) and val is not None:
-            base_map[step] = val
-
-    aligned: List[Tuple[int, float, float]] = []
-    for rec in cand_records:
-        step = rec.get("step")
-        val = _finite(rec.get(key))
-        if isinstance(step, int) and val is not None and step in base_map:
-            aligned.append((step, base_map[step], val))
-    aligned.sort(key=lambda item: item[0])
-    return aligned
+    base_map = _extract_step_map(base_records, key)
+    cand_map = _extract_step_map(cand_records, key)
+    common_steps = sorted(set(base_map) & set(cand_map))
+    return [(step, base_map[step], cand_map[step]) for step in common_steps]
 
 
 def _resolve_vram_pair(
@@ -274,6 +299,7 @@ def compare_runs(
     *,
     mode: str = "rsi",
     strict_math: bool = False,
+    allow_batch_size_change: bool = False,
     tolerances: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
     """Compare candidate telemetry against baseline across all 4 guardrail pillars and win criteria."""
@@ -288,9 +314,48 @@ def compare_runs(
     cand_art = load_run_artifacts(Path(candidate_dir))
     base_sum = base_art["summary"]
     cand_sum = cand_art["summary"]
+    base_metrics = _filter_records_for_attempt(base_art["metrics"], base_sum)
+    cand_metrics = _filter_records_for_attempt(cand_art["metrics"], cand_sum)
 
     checks: List[Dict[str, Any]] = []
-    checks.extend(validate_manifest_compatibility(base_art["manifest"], cand_art["manifest"]))
+    checks.extend(
+        validate_manifest_compatibility(
+            base_art["manifest"],
+            cand_art["manifest"],
+            allow_batch_size_change=allow_batch_size_change,
+        )
+    )
+
+    # Verify manifest and summary belong to the same attempt and artifacts are complete.
+    cand_manifest = cand_art["manifest"]
+    cand_manifest_attempt = cand_manifest.get("attempt_id") if isinstance(cand_manifest, Mapping) else None
+    cand_summary_attempt = cand_sum.get("attempt_id")
+    if cand_manifest_attempt and cand_summary_attempt and cand_manifest_attempt != cand_summary_attempt:
+        checks.append(
+            _check_entry(
+                "correctness",
+                "attempt_id_consistency",
+                "FAIL",
+                baseline=cand_manifest_attempt,
+                candidate=cand_summary_attempt,
+                threshold="manifest.attempt_id == summary.attempt_id",
+                detail=(
+                    f"Candidate run_manifest.json attempt_id={cand_manifest_attempt!r} does not match "
+                    f"run_summary.json attempt_id={cand_summary_attempt!r} (stale summary from a prior attempt)."
+                ),
+            )
+        )
+    if cand_sum.get("artifacts_incomplete"):
+        checks.append(
+            _check_entry(
+                "correctness",
+                "artifacts_complete",
+                "FAIL",
+                candidate=False,
+                threshold="artifacts_incomplete == false",
+                detail="Candidate telemetry reported an I/O error while writing run artifacts.",
+            )
+        )
 
     # Pillar 1: Correctness, Spikes & Adam Invariants
     cand_status = cand_sum.get("status")
@@ -320,8 +385,30 @@ def compare_runs(
     )
 
     # Stepwise loss parity
-    loss_pairs = _align_step_series(base_art["metrics"], cand_art["metrics"], "loss")
-    if not loss_pairs:
+    base_loss_map = _extract_step_map(base_metrics, "loss")
+    cand_loss_map = _extract_step_map(cand_metrics, "loss")
+    common_loss_steps = sorted(set(base_loss_map) & set(cand_loss_map))
+    loss_pairs = [(step, base_loss_map[step], cand_loss_map[step]) for step in common_loss_steps]
+    loss_coverage_error: Optional[str] = None
+    if strict_math:
+        base_expected = base_sum.get("total_steps")
+        cand_expected = cand_sum.get("total_steps")
+        if not base_loss_map or not cand_loss_map:
+            loss_coverage_error = "Strict-math mode requires complete per-step loss records in metrics.jsonl."
+        elif set(base_loss_map) != set(cand_loss_map):
+            loss_coverage_error = (
+                f"Strict-math step mismatch: baseline has {len(base_loss_map)} steps, "
+                f"candidate has {len(cand_loss_map)} steps ({len(common_loss_steps)} overlapping)."
+            )
+        elif isinstance(base_expected, int) and base_expected > 0 and len(base_loss_map) != base_expected:
+            loss_coverage_error = (
+                f"Baseline metrics.jsonl has {len(base_loss_map)} loss steps vs summary total_steps={base_expected}."
+            )
+        elif isinstance(cand_expected, int) and cand_expected > 0 and len(cand_loss_map) != cand_expected:
+            loss_coverage_error = (
+                f"Candidate metrics.jsonl has {len(cand_loss_map)} loss steps vs summary total_steps={cand_expected}."
+            )
+    elif not loss_pairs:
         b_l5 = base_sum.get("loss_last_5") or []
         c_l5 = cand_sum.get("loss_last_5") or []
         if isinstance(b_l5, list) and isinstance(c_l5, list) and len(b_l5) == len(c_l5) and b_l5:
@@ -331,7 +418,19 @@ def compare_runs(
                 if _finite(bv) is not None and _finite(cv) is not None
             ]
 
-    if loss_pairs:
+    if loss_coverage_error is not None:
+        checks.append(
+            _check_entry(
+                "correctness",
+                "stepwise_loss_parity",
+                "FAIL",
+                baseline=len(base_loss_map),
+                candidate=len(cand_loss_map),
+                threshold=f"full step alignment & max |Δloss| <= {tol['strict_loss_abs_tol']:.1e}",
+                detail=loss_coverage_error,
+            )
+        )
+    elif loss_pairs:
         max_abs_loss = max(abs(c - b) for _, b, c in loss_pairs)
         max_rel_loss = max(abs(c - b) / max(abs(b), 1e-4) for _, b, c in loss_pairs)
         _, b_last, c_last = loss_pairs[-1]
@@ -368,8 +467,37 @@ def compare_runs(
         )
 
     # Stepwise grad_norm parity
-    gn_pairs = _align_step_series(base_art["metrics"], cand_art["metrics"], "grad_norm")
-    if gn_pairs:
+    base_gn_map = _extract_step_map(base_metrics, "grad_norm")
+    cand_gn_map = _extract_step_map(cand_metrics, "grad_norm")
+    common_gn_steps = sorted(set(base_gn_map) & set(cand_gn_map))
+    gn_pairs = [(step, base_gn_map[step], cand_gn_map[step]) for step in common_gn_steps]
+    gn_coverage_error: Optional[str] = None
+    if strict_math:
+        if not base_gn_map or not cand_gn_map:
+            gn_coverage_error = "Strict-math mode requires complete per-step grad_norm records in metrics.jsonl."
+        elif set(base_gn_map) != set(cand_gn_map):
+            gn_coverage_error = (
+                f"Strict-math grad_norm step mismatch: baseline has {len(base_gn_map)} steps, "
+                f"candidate has {len(cand_gn_map)} steps ({len(common_gn_steps)} overlapping)."
+            )
+        elif base_loss_map and set(base_gn_map) != set(base_loss_map):
+            gn_coverage_error = (
+                f"Strict-math grad_norm steps ({len(base_gn_map)}) do not cover all loss steps ({len(base_loss_map)})."
+            )
+
+    if gn_coverage_error is not None:
+        checks.append(
+            _check_entry(
+                "correctness",
+                "stepwise_grad_norm_parity",
+                "FAIL",
+                baseline=len(base_gn_map),
+                candidate=len(cand_gn_map),
+                threshold=f"full step alignment & max rel Δ <= {tol['strict_grad_norm_rel_tol']:.2%}",
+                detail=gn_coverage_error,
+            )
+        )
+    elif gn_pairs:
         max_rel_gn = max(abs(c - b) / max(abs(b), 1e-6) for _, b, c in gn_pairs)
         gn_tol = tol["strict_grad_norm_rel_tol"] if strict_math else tol["relaxed_grad_norm_rel_tol"]
         checks.append(
@@ -713,7 +841,32 @@ def compare_runs(
 
     if mode == "regression":
         reg_limit = max(tol["regression_max_p50_regression_pct"], tol["rsi_cv_multiplier"] * b_cv * 100.0)
-        if p50_delta_pct is not None:
+        if allow_batch_size_change:
+            if tps_gain_pct is not None:
+                tps_non_reg = tps_gain_pct >= -reg_limit
+                checks.append(
+                    _check_entry(
+                        "performance",
+                        "tokens_per_s_p50_non_regression",
+                        "PASS" if tps_non_reg else "FAIL",
+                        baseline=round(b_tps, 2) if b_tps is not None else None,
+                        candidate=round(c_tps, 2) if c_tps is not None else None,
+                        delta=f"{tps_gain_pct:+.2f}%",
+                        threshold=f">= -{reg_limit:.2f}% (work-normalized)",
+                    )
+                )
+                passed = guardrails_passed and tps_non_reg
+            else:
+                checks.append(
+                    _check_entry(
+                        "performance",
+                        "tokens_per_s_p50_non_regression",
+                        "FAIL",
+                        detail="Missing measured tokens_per_s.p50 required when allow_batch_size_change=True",
+                    )
+                )
+                passed = False
+        elif p50_delta_pct is not None:
             p50_ok = p50_delta_pct <= reg_limit
             checks.append(
                 _check_entry(
@@ -736,8 +889,11 @@ def compare_runs(
     else:
         speedup_thresh = max(tol["rsi_min_speedup_pct"], tol["rsi_cv_multiplier"] * b_cv * 100.0)
         step_speedup_pct = -p50_delta_pct if p50_delta_pct is not None else None
-        tps_ok = True if tps_gain_pct is None else (tps_gain_pct >= speedup_thresh)
-        throughput_win = bool(step_speedup_pct is not None and step_speedup_pct >= speedup_thresh and tps_ok)
+        tps_ok = tps_gain_pct is not None and tps_gain_pct >= speedup_thresh
+        if allow_batch_size_change:
+            throughput_win = bool(tps_ok)
+        else:
+            throughput_win = bool(step_speedup_pct is not None and step_speedup_pct >= speedup_thresh and tps_ok)
 
         vram_win = False
         vram_saved_gb: Optional[float] = None
@@ -745,10 +901,14 @@ def compare_runs(
         if base_vram is not None and cand_vram is not None and base_vram > 0.0:
             vram_saved_gb = base_vram - cand_vram
             vram_win_thresh = max(tol["rsi_min_vram_win_gb"], (tol["rsi_min_vram_win_pct"] / 100.0) * base_vram)
-            p50_neutral = p50_delta_pct is not None and p50_delta_pct <= tol["rsi_vram_win_max_p50_regression_pct"]
-            p95_neutral = (
-                True if p95_delta_pct is None else (p95_delta_pct <= tol["rsi_vram_win_max_p95_regression_pct"])
-            )
+            if allow_batch_size_change:
+                p50_neutral = tps_gain_pct is not None and tps_gain_pct >= -tol["rsi_vram_win_max_p50_regression_pct"]
+                p95_neutral = True
+            else:
+                p50_neutral = p50_delta_pct is not None and p50_delta_pct <= tol["rsi_vram_win_max_p50_regression_pct"]
+                p95_neutral = (
+                    True if p95_delta_pct is None else (p95_delta_pct <= tol["rsi_vram_win_max_p95_regression_pct"])
+                )
             vram_win = bool(vram_saved_gb >= vram_win_thresh and p50_neutral and p95_neutral)
 
         win_summary["throughput_win"] = throughput_win
@@ -764,8 +924,12 @@ def compare_runs(
                 baseline=round(b_p50, 4) if b_p50 is not None else None,
                 candidate=round(c_p50, 4) if c_p50 is not None else None,
                 delta=(f"{step_speedup_pct:+.2f}% speedup" if step_speedup_pct is not None else None),
-                threshold=f">= +{speedup_thresh:.2f}% (and tokens/s parity)",
-                detail=(f"tokens_per_s delta={tps_gain_pct:+.2f}%" if tps_gain_pct is not None else ""),
+                threshold=f">= +{speedup_thresh:.2f}% (and measured tokens/s parity)",
+                detail=(
+                    f"tokens_per_s delta={tps_gain_pct:+.2f}%"
+                    if tps_gain_pct is not None
+                    else "Missing measured tokens_per_s.p50"
+                ),
             )
         )
         checks.append(
@@ -894,6 +1058,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Use tight systems/overlap parity tolerances (|Δloss| <= 1e-4, rel Δgrad_norm <= 1e-3).",
     )
     parser.add_argument(
+        "--allow-batch-size-change",
+        action="store_true",
+        help="Allow differing manifest batching.global_batch_size and require work-normalized tokens_per_s comparison.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -906,6 +1075,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.candidate_dir,
         mode=args.mode,
         strict_math=args.strict_math,
+        allow_batch_size_change=args.allow_batch_size_change,
     )
     sys.stdout.write(build_markdown_summary(result))
 

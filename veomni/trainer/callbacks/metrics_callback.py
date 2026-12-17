@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -1042,8 +1043,14 @@ class MetricsLogCallback(Callback):
         self._adam_max_update_ratio_max: Optional[float] = None
         self._adam_update_rms_last: Optional[float] = None
         self._clip_eligible_steps: set[int] = set()
+        self._attempt_id: str = ""
+        self._io_error: bool = False
 
         maybe_install_triton_hooks()
+
+    def _record_io_error(self, action: str, exc: OSError) -> None:
+        self._io_error = True
+        logger.warning_rank0(f"MetricsLogCallback failed to {action}: {exc}; marking telemetry artifacts incomplete.")
 
     def _get_args(self) -> Any:
         core = _unwrap_trainer_core(self.trainer)
@@ -1221,6 +1228,7 @@ class MetricsLogCallback(Callback):
 
         manifest: Dict[str, Any] = {
             "schema_version": 1,
+            "attempt_id": self._attempt_id,
             "timestamp_utc": _utc_now_iso(),
             **git_prov,
             "trainer_class": str(trainer_cls),
@@ -1272,7 +1280,9 @@ class MetricsLogCallback(Callback):
         param_to_ps: Dict[int, Any] = {}
 
         # Per-device accumulators avoid per-parameter host syncs during chunked reductions.
-        adam_sum_by_dev: Dict[torch.device, torch.Tensor] = {}
+        # Keep element counts in exact int64 so distributed reduction never overflows float32 (> 2^24).
+        adam_count_by_dev: Dict[torch.device, torch.Tensor] = {}
+        adam_sq_by_dev: Dict[torch.device, torch.Tensor] = {}
         adam_max_by_dev: Dict[torch.device, torch.Tensor] = {}
         mod_w_sq_by_dev: Dict[torch.device, torch.Tensor] = {}
         mod_w_numel_by_dev: Dict[torch.device, torch.Tensor] = {}
@@ -1299,7 +1309,7 @@ class MetricsLogCallback(Callback):
                 dev = w_local.device
                 if dev not in mod_w_sq_by_dev:
                     mod_w_sq_by_dev[dev] = torch.zeros(len(_MODALITIES), dtype=torch.float64, device=dev)
-                    mod_w_numel_by_dev[dev] = torch.zeros(len(_MODALITIES), dtype=torch.float64, device=dev)
+                    mod_w_numel_by_dev[dev] = torch.zeros(len(_MODALITIES), dtype=torch.int64, device=dev)
 
                 mod_idx = _MODALITY_TO_IDX[modality]
                 w_flat = w_local.reshape(-1)
@@ -1307,7 +1317,7 @@ class MetricsLogCallback(Callback):
                 for start in range(0, n_el, _DIAG_CHUNK_SIZE):
                     chunk = w_flat[start : min(start + _DIAG_CHUNK_SIZE, n_el)].float()
                     mod_w_sq_by_dev[dev][mod_idx] += chunk.square().sum(dtype=torch.float64)
-                mod_w_numel_by_dev[dev][mod_idx] += float(n_el)
+                mod_w_numel_by_dev[dev][mod_idx] += n_el
 
         optimizer = getattr(model_obj, "optimizer", None) if model_obj is not None else None
         if optimizer is None:
@@ -1339,44 +1349,48 @@ class MetricsLogCallback(Callback):
                         continue
 
                     dev = m_local.device
-                    if dev not in adam_sum_by_dev:
-                        adam_sum_by_dev[dev] = torch.zeros(4, dtype=torch.float64, device=dev)
+                    if dev not in adam_count_by_dev:
+                        adam_count_by_dev[dev] = torch.zeros(3, dtype=torch.int64, device=dev)
+                        adam_sq_by_dev[dev] = torch.zeros(1, dtype=torch.float64, device=dev)
                         adam_max_by_dev[dev] = torch.zeros(1, dtype=torch.float64, device=dev)
 
                     m_flat = m_local.reshape(-1)
                     v_flat = v_local.reshape(-1)
-                    acc_sum = adam_sum_by_dev[dev]
+                    acc_cnt = adam_count_by_dev[dev]
+                    acc_sq = adam_sq_by_dev[dev]
                     acc_max = adam_max_by_dev[dev]
                     for start in range(0, n_el, _DIAG_CHUNK_SIZE):
                         end = min(start + _DIAG_CHUNK_SIZE, n_el)
                         m_chunk = m_flat[start:end].float()
                         v_chunk = v_flat[start:end].float().clamp_min(0.0)
                         sqrt_v = v_chunk.sqrt()
-                        acc_sum[1] += (sqrt_v < eps).sum(dtype=torch.float64)
+                        acc_cnt[1] += (sqrt_v < eps).sum(dtype=torch.int64)
                         abs_ratio = m_chunk.abs().div_(sqrt_v.add_(eps))
-                        acc_sum[2] += (abs_ratio > 10.0).sum(dtype=torch.float64)
-                        acc_sum[3] += abs_ratio.square().sum(dtype=torch.float64)
+                        acc_cnt[2] += (abs_ratio > 10.0).sum(dtype=torch.int64)
+                        acc_sq[0] += abs_ratio.square().sum(dtype=torch.float64)
                         chunk_max = abs_ratio.max().to(torch.float64)
                         acc_max[0] = torch.maximum(acc_max[0], chunk_max)
-                    acc_sum[0] += float(n_el)
+                    acc_cnt[0] += n_el
 
-        # Collapse per-device local accumulators onto host float64 lists before the single collective.
-        total_adam_sum = [0.0, 0.0, 0.0, 0.0]
+        # Collapse per-device local accumulators onto host exact ints + float64 lists before collectives.
+        total_adam_counts = [0, 0, 0]
+        total_adam_sq = 0.0
         total_adam_max = 0.0
-        for dev, t in adam_sum_by_dev.items():
-            vals = t.cpu().tolist()
-            for i in range(4):
-                total_adam_sum[i] += float(vals[i])
+        for dev, t_cnt in adam_count_by_dev.items():
+            cnt_vals = t_cnt.cpu().tolist()
+            for i in range(3):
+                total_adam_counts[i] += int(cnt_vals[i])
+            total_adam_sq += float(adam_sq_by_dev[dev].cpu().item())
             total_adam_max = max(total_adam_max, float(adam_max_by_dev[dev].cpu().item()))
 
         total_w_sq = [0.0] * len(_MODALITIES)
-        total_w_numel = [0.0] * len(_MODALITIES)
+        total_w_numel = [0] * len(_MODALITIES)
         for dev, t_sq in mod_w_sq_by_dev.items():
             sq_vals = t_sq.cpu().tolist()
             n_vals = mod_w_numel_by_dev[dev].cpu().tolist()
             for i in range(len(_MODALITIES)):
                 total_w_sq[i] += float(sq_vals[i])
-                total_w_numel[i] += float(n_vals[i])
+                total_w_numel[i] += int(n_vals[i])
 
         # Consume pre-clip modality grad norms from VeOmniModelRuntime / OmniModelRuntime.
         pending_grad_sq = [0.0] * len(_MODALITIES)
@@ -1409,8 +1423,10 @@ class MetricsLogCallback(Callback):
             if hasattr(model_obj, "_capture_modality_grads_next"):
                 model_obj._capture_modality_grads_next = False
 
-        # Perform 1 SUM + 1 MAX tiny collective across WORLD when distributed.
-        packed_sum = [*total_adam_sum, *total_w_sq, *total_w_numel, *pending_grad_sq]
+        # Reduce exact int64 counts separately from float sums/max so HCCL (no float64 all_reduce)
+        # preserves exact counts above 2^24 and uses compensated (hi, lo) float32 pairs for float sums.
+        packed_counts = [*total_adam_counts, *total_w_numel]
+        packed_floats = [total_adam_sq, *total_w_sq, *pending_grad_sq]
         packed_max = [total_adam_max]
         if dist.is_initialized() and dist.get_world_size() > 1:
             dev_type = get_device_type()
@@ -1419,23 +1435,43 @@ class MetricsLogCallback(Callback):
             if dev_type != "cpu" and backend != "gloo":
                 dev_mod = get_torch_device()
                 coll_dev = f"{dev_type}:{dev_mod.current_device()}" if hasattr(dev_mod, "current_device") else dev_type
-            sum_tensor = torch.tensor(packed_sum, dtype=torch.float64, device=coll_dev)
-            max_tensor = torch.tensor(packed_max, dtype=torch.float64, device=coll_dev)
-            dist.all_reduce(sum_tensor, op=dist.ReduceOp.SUM)
-            dist.all_reduce(max_tensor, op=dist.ReduceOp.MAX)
-            packed_sum = sum_tensor.cpu().tolist()
-            packed_max = max_tensor.cpu().tolist()
 
-        adam_numel = float(packed_sum[0])
-        adam_underflow = float(packed_sum[1])
-        adam_extreme = float(packed_sum[2])
-        adam_sq_ratio = float(packed_sum[3])
+            count_tensor = torch.tensor(packed_counts, dtype=torch.int64, device=coll_dev)
+            dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
+            packed_counts = [int(v) for v in count_tensor.cpu().tolist()]
+
+            if backend == "hccl":
+                hi_vals = torch.tensor(packed_floats, dtype=torch.float32)
+                lo_vals = torch.tensor(
+                    [float(orig - float(hi)) for orig, hi in zip(packed_floats, hi_vals.tolist())],
+                    dtype=torch.float32,
+                )
+                comp_tensor = torch.cat([hi_vals, lo_vals]).to(device=coll_dev)
+                max_tensor = torch.tensor(packed_max, dtype=torch.float32, device=coll_dev)
+                dist.all_reduce(comp_tensor, op=dist.ReduceOp.SUM)
+                dist.all_reduce(max_tensor, op=dist.ReduceOp.MAX)
+                comp_host = comp_tensor.cpu().tolist()
+                n_f = len(packed_floats)
+                packed_floats = [float(comp_host[i]) + float(comp_host[n_f + i]) for i in range(n_f)]
+                packed_max = [float(v) for v in max_tensor.cpu().tolist()]
+            else:
+                sum_tensor = torch.tensor(packed_floats, dtype=torch.float64, device=coll_dev)
+                max_tensor = torch.tensor(packed_max, dtype=torch.float64, device=coll_dev)
+                dist.all_reduce(sum_tensor, op=dist.ReduceOp.SUM)
+                dist.all_reduce(max_tensor, op=dist.ReduceOp.MAX)
+                packed_floats = [float(v) for v in sum_tensor.cpu().tolist()]
+                packed_max = [float(v) for v in max_tensor.cpu().tolist()]
+
+        adam_numel = int(packed_counts[0])
+        adam_underflow = int(packed_counts[1])
+        adam_extreme = int(packed_counts[2])
+        adam_sq_ratio = float(packed_floats[0])
         adam_max_ratio = float(packed_max[0])
 
         n_mod = len(_MODALITIES)
-        red_w_sq = packed_sum[4 : 4 + n_mod]
-        red_w_numel = packed_sum[4 + n_mod : 4 + 2 * n_mod]
-        red_grad_sq = packed_sum[4 + 2 * n_mod : 4 + 3 * n_mod]
+        red_w_numel = packed_counts[3 : 3 + n_mod]
+        red_w_sq = packed_floats[1 : 1 + n_mod]
+        red_grad_sq = packed_floats[1 + n_mod : 1 + 2 * n_mod]
 
         modality_weight_rms: Dict[str, Optional[float]] = {}
         for idx, mod_name in enumerate(_MODALITIES):
@@ -1485,19 +1521,58 @@ class MetricsLogCallback(Callback):
             "modality_grad_norm": modality_grad_norm,
         }
 
-    def _ensure_jsonl_open(self, output_dir: str) -> IO[str]:
-        if self._jsonl_file is None or self._jsonl_file.closed:
+    def _prepare_jsonl(self, output_dir: str, resume_step: int) -> Optional[IO[str]]:
+        self._close_jsonl()
+        jsonl_path = os.path.join(output_dir, "metrics.jsonl")
+        try:
             os.makedirs(output_dir, exist_ok=True)
+            if resume_step > 0 and os.path.isfile(jsonl_path):
+                kept_by_step: Dict[int, str] = {}
+                with open(jsonl_path, "r", encoding="utf-8") as existing:
+                    for raw_line in existing:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        step_val = parsed.get("step") if isinstance(parsed, dict) else None
+                        if isinstance(step_val, int) and step_val <= resume_step:
+                            kept_by_step[step_val] = line
+                with open(jsonl_path, "w", encoding="utf-8") as rewritten:
+                    for step_key in sorted(kept_by_step):
+                        rewritten.write(kept_by_step[step_key] + "\n")
+                self._jsonl_file = open(jsonl_path, "a", encoding="utf-8")
+            else:
+                self._jsonl_file = open(jsonl_path, "w", encoding="utf-8")
+        except OSError as exc:
+            self._jsonl_file = None
+            self._record_io_error(f"open {jsonl_path}", exc)
+        return self._jsonl_file
+
+    def _ensure_jsonl_open(self, output_dir: str) -> Optional[IO[str]]:
+        if self._jsonl_file is None or self._jsonl_file.closed:
             jsonl_path = os.path.join(output_dir, "metrics.jsonl")
-            self._jsonl_file = open(jsonl_path, "a", encoding="utf-8")
+            try:
+                os.makedirs(output_dir, exist_ok=True)
+                self._jsonl_file = open(jsonl_path, "a", encoding="utf-8")
+            except OSError as exc:
+                self._jsonl_file = None
+                self._record_io_error(f"open {jsonl_path}", exc)
         return self._jsonl_file
 
     def _close_jsonl(self) -> None:
         if self._jsonl_file is not None and not self._jsonl_file.closed:
             try:
                 self._jsonl_file.flush()
+            except OSError as exc:
+                self._record_io_error("flush metrics.jsonl", exc)
             finally:
-                self._jsonl_file.close()
+                try:
+                    self._jsonl_file.close()
+                except OSError as exc:
+                    self._record_io_error("close metrics.jsonl", exc)
         self._jsonl_file = None
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
@@ -1514,6 +1589,8 @@ class MetricsLogCallback(Callback):
         self._steady_window_start_step = None
         self._steady_sync_wall_time_s = None
         self._vram_total_gb = _detect_vram_total_gb()
+        self._attempt_id = uuid.uuid4().hex[:12]
+        self._io_error = False
 
         self._grad_norm_detector.reset()
         self._loss_detector.reset()
@@ -1544,14 +1621,30 @@ class MetricsLogCallback(Callback):
         if not output_dir or not self._is_rank0():
             return
 
-        os.makedirs(output_dir, exist_ok=True)
+        # Invalidate any stale run_summary.json from a prior attempt so a crashed rerun cannot
+        # inherit a previous attempt's completed verdict.
+        summary_path = os.path.join(output_dir, "run_summary.json")
+        if os.path.exists(summary_path):
+            try:
+                os.remove(summary_path)
+            except OSError as exc:
+                self._record_io_error(f"remove stale {summary_path}", exc)
+
         manifest = self._build_manifest(state=state)
         manifest_path = os.path.join(output_dir, "run_manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, allow_nan=False)
-            f.write("\n")
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2, allow_nan=False)
+                f.write("\n")
+        except OSError as exc:
+            self._record_io_error(f"write {manifest_path}", exc)
 
-        self._ensure_jsonl_open(output_dir)
+        resume_step = max(
+            int(getattr(state, "global_step", 0) or 0),
+            int(getattr(core, "start_step", 0) or 0),
+        )
+        self._prepare_jsonl(output_dir, resume_step=resume_step)
 
     def on_step_begin(self, state: TrainerState, micro_batches: List[Dict[str, Any]] = None, **kwargs) -> None:
         enabled, _warmup_steps, _sync_window, diagnostic_interval = self._get_metrics_config()
@@ -1953,11 +2046,18 @@ class MetricsLogCallback(Callback):
 
         if diagnostics is not None:
             record["diagnostics"] = diagnostics
+        if self._attempt_id:
+            record["attempt_id"] = self._attempt_id
 
         self._step_records.append(record)
         fh = self._ensure_jsonl_open(output_dir)
-        fh.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
-        fh.flush()
+        if fh is not None:
+            try:
+                fh.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                fh.flush()
+            except OSError as exc:
+                self._record_io_error("write metrics.jsonl", exc)
+                self._close_jsonl()
 
     def on_train_end(self, state: TrainerState, **kwargs) -> None:
         enabled, warmup_steps, sync_window, _diagnostic_interval = self._get_metrics_config()
@@ -2218,7 +2318,9 @@ class MetricsLogCallback(Callback):
 
             summary: Dict[str, Any] = {
                 "schema_version": 1,
+                "attempt_id": self._attempt_id,
                 "status": "completed",
+                "artifacts_incomplete": bool(self._io_error),
                 "timestamp_utc": _utc_now_iso(),
                 "total_steps": len(records),
                 "warmup_step_count": len(warmup_records),
@@ -2259,10 +2361,13 @@ class MetricsLogCallback(Callback):
             if isinstance(raw_comm_audit, Mapping):
                 summary["comm_audit"] = {k: v for k, v in raw_comm_audit.items() if k != "ranks"}
 
-            os.makedirs(output_dir, exist_ok=True)
             summary_path = os.path.join(output_dir, "run_summary.json")
-            with open(summary_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2, allow_nan=False)
-                f.write("\n")
+            try:
+                os.makedirs(output_dir, exist_ok=True)
+                with open(summary_path, "w", encoding="utf-8") as f:
+                    json.dump(summary, f, indent=2, allow_nan=False)
+                    f.write("\n")
+            except OSError as exc:
+                self._record_io_error(f"write {summary_path}", exc)
         finally:
             self._close_jsonl()

@@ -1480,6 +1480,15 @@ class TrainingArguments:
             )
         },
     )
+    moe_monitor_log_per_layer: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics and "
+                "metrics.jsonl. W&B always receives per-layer series when enabled."
+            )
+        },
+    )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
     metrics: MetricsConfig = field(default_factory=MetricsConfig)

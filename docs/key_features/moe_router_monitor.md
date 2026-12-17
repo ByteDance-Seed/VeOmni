@@ -65,8 +65,8 @@ has allocated counters from at least one router observation, a registered layer
 without observations has a zero row, producing `max_vio=-1`, `min_vio=-1` and
 `avg_vio=1`. This means **no observations**, not balanced routing or measured load.
 
-Before any router has recorded data, the counter dictionary is empty:
-`_stack_and_reduce()` returns an empty matrix and `compute_metrics()` returns
+Before any router has recorded data, the monitor has no active router groups:
+`get_load_matrix()` returns an empty matrix and `compute_metrics()` returns
 `{}`. No heatmap or violation metrics are published, and the caption range does
 not advance. Once counters exist, resets zero them without removing them; a
 later window with no new observations can therefore still produce zero rows.

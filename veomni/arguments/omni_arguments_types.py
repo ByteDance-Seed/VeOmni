@@ -750,6 +750,15 @@ class OmniTrainingArguments:
             )
         },
     )
+    moe_monitor_log_per_layer: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics and "
+                "metrics.jsonl. W&B always receives per-layer series when enabled."
+            )
+        },
+    )
     training_task: OmniTrainingTask = field(
         default="online_training",
         metadata={

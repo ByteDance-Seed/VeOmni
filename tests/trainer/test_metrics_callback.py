@@ -1231,3 +1231,111 @@ def test_local_device_memory_snapshot_enriched_fields(monkeypatch):
     assert snap["small_pool_reserved_gb"] == pytest.approx(2.0)
     assert snap["num_ooms"] == 1
     assert isinstance(snap["allocator_conf"], dict)
+
+
+def test_metrics_callback_diagnostics_hccl_avoids_float64_and_preserves_int64_counts(tmp_path, monkeypatch):
+    import math
+
+    param = nn.Parameter(torch.full((4,), 2.0, dtype=torch.float32))
+    model = nn.Module()
+    model.register_parameter("weight", param)
+    opt = SimpleNamespace(
+        param_groups=[{"eps": 1e-8, "params": [param]}],
+        state={
+            param: {
+                "exp_avg": torch.tensor([1e-9, 20.0, 1.0, 2.0], dtype=torch.float32),
+                "exp_avg_sq": torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+            }
+        },
+    )
+    trainer = _build_mock_trainer(output_dir=str(tmp_path / "hccl_diag"), warmup_steps=0)
+    trainer.args.train.metrics = MetricsConfig(enable=True, steady_warmup_steps=0, diagnostic_interval=1)
+    trainer.model = SimpleNamespace(
+        model=model,
+        model_config=SimpleNamespace(model_type="qwen3"),
+        optimizer=opt,
+        parallel_state=SimpleNamespace(dp_enabled=False, dp_rank=0),
+        _capture_modality_grads_next=False,
+        last_modality_grad_sq={"language": torch.tensor(12.25, dtype=torch.float64)},
+    )
+
+    seen_dtypes: list[torch.dtype] = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        seen_dtypes.append(tensor.dtype)
+        if tensor.dtype == torch.int64:
+            # Simulate large peer rank counts (> 2^24) to verify exact int64 reduction.
+            tensor[0] += 1 << 26
+        elif op == metrics_cb_module.dist.ReduceOp.SUM:
+            tensor.mul_(2.0)
+
+    monkeypatch.setattr(metrics_cb_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(metrics_cb_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(metrics_cb_module.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(metrics_cb_module.dist, "get_backend", lambda: "hccl")
+    monkeypatch.setattr(metrics_cb_module, "get_device_type", lambda: "cpu")
+    monkeypatch.setattr(metrics_cb_module.dist, "all_reduce", fake_all_reduce)
+
+    cb = MetricsLogCallback(trainer)
+    diag = cb._collect_optimizer_and_modality_diagnostics()
+    assert torch.float64 not in seen_dtypes
+    assert torch.int64 in seen_dtypes
+    assert torch.float32 in seen_dtypes
+    # Exact int64 count: 4 + (1 << 26), underflow count = 1.
+    assert diag["adam_underflow_ratio"] == pytest.approx(1.0 / (4 + (1 << 26)), rel=1e-12)
+    assert diag["adam_extreme_ratio_count"] == 1
+    assert diag["modality_grad_norm"]["language"] == pytest.approx(math.sqrt(24.5), rel=1e-6)
+
+
+def test_metrics_callback_attempt_isolation_resume_dedup_and_io_resilience(tmp_path):
+    run_dir = tmp_path / "attempt_run"
+    trainer = _build_mock_trainer(output_dir=str(run_dir), warmup_steps=0)
+    cb1 = MetricsLogCallback(trainer)
+    cb1.on_train_begin(TrainerState(global_step=0))
+    for s in (1, 2, 3):
+        trainer.step_train_metrics = {
+            "training/total_loss": 2.0 - 0.1 * s,
+            "training/grad_norm": 1.0,
+            "training/lr": 1e-4,
+        }
+        cb1.on_step_end(TrainerState(global_step=s), loss=2.0 - 0.1 * s, grad_norm=1.0)
+    cb1.on_train_end(TrainerState(global_step=3))
+
+    manifest1 = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    summary1 = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert manifest1["attempt_id"] == summary1["attempt_id"]
+    assert summary1["artifacts_incomplete"] is False
+
+    # Fresh rerun into the same directory invalidates stale run_summary.json and truncates metrics.jsonl.
+    cb2 = MetricsLogCallback(trainer)
+    cb2.on_train_begin(TrainerState(global_step=0))
+    assert not (run_dir / "run_summary.json").exists()
+    manifest2 = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest2["attempt_id"] != manifest1["attempt_id"]
+    for s in (1, 2, 3):
+        cb2.on_step_end(TrainerState(global_step=s), loss=1.5 - 0.1 * s, grad_norm=1.0)
+    cb2.on_train_end(TrainerState(global_step=3))
+    recs2 = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["step"] for r in recs2] == [1, 2, 3]
+    assert all(r["attempt_id"] == manifest2["attempt_id"] for r in recs2)
+
+    # Resume from step 2 retains steps <= 2 and replaces step 3 without duplicating step 3.
+    cb3 = MetricsLogCallback(trainer)
+    cb3.on_train_begin(TrainerState(global_step=2))
+    trainer.step_train_metrics = {"training/total_loss": 1.11, "training/grad_norm": 0.9, "training/lr": 1e-4}
+    cb3.on_step_end(TrainerState(global_step=3), loss=1.11, grad_norm=0.9)
+    cb3.on_train_end(TrainerState(global_step=3))
+    recs3 = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["step"] for r in recs3] == [1, 2, 3]
+    assert recs3[-1]["loss"] == pytest.approx(1.11)
+
+    # I/O failure (metrics.jsonl is a directory) must not crash training and marks artifacts_incomplete.
+    broken_dir = tmp_path / "broken_io"
+    (broken_dir / "metrics.jsonl").mkdir(parents=True)
+    trainer_broken = _build_mock_trainer(output_dir=str(broken_dir), warmup_steps=0)
+    cb_broken = MetricsLogCallback(trainer_broken)
+    cb_broken.on_train_begin(TrainerState(global_step=0))
+    cb_broken.on_step_end(TrainerState(global_step=1), loss=1.0, grad_norm=0.5)
+    cb_broken.on_train_end(TrainerState(global_step=1))
+    broken_summary = json.loads((broken_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert broken_summary["artifacts_incomplete"] is True

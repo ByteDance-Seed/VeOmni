@@ -87,6 +87,7 @@ def register_router_extractor(class_name: str) -> Callable[[RouterExtractor], Ro
 @register_router_extractor("MiniMaxM3VLTopKRouter")
 @register_router_extractor("DeepseekV3TopkRouter")
 @register_router_extractor("GlmMoeDsaTopkRouter")
+@register_router_extractor("Glm5NextTextTopkRouter")
 @register_router_extractor("DeepseekV4TopKRouter")
 @register_router_extractor("DeepseekV4HashRouter")
 @register_router_extractor("DeepseekV41TopKRouter")

@@ -14,7 +14,7 @@ Each iteration executes one atomic optimization hypothesis against a reproducibl
 1. **Capture Baseline** -> fixed short training run emitting native JSON artifacts.
 2. **Diagnose Bottleneck** -> classify compute, exposed collective comm, host sync/idle bubbles, dataloader stalls, or memory pressure from structured artifacts.
 3. **Implement Minimal Change** -> route kernel work to `/veomni-new-op`, profiling deep-dives to `/veomni-profile`, or surgical trainer/parallel/config edits.
-4. **Verify 3 Hard Gates** -> Correctness, Stability, and Performance. Commit winners; `git checkout --` losers immediately.
+4. **Verify 3 Hard Gates** -> Correctness, Stability, and Performance. Run each experiment in a dedicated git worktree (or record the pre-experiment diff before editing) so reverting a `REVERT` candidate only undoes the experiment's own changes and never discards pre-existing user edits. Commit winners cleanly.
 
 ---
 
@@ -83,7 +83,7 @@ Inspect the generated JSON artifacts in `<output_dir>` and `<trace_dir>` in orde
 
 ## Step 3: Enforce the Quantitative Acceptance Gate (`veomni/utils/rsi_gate.py`)
 
-Re-run the candidate against the exact baseline command (`--train.checkpoint.output_dir=<candidate_dir>`), then evaluate all 4 guardrail pillars and win criteria mechanically with `veomni/utils/rsi_gate.py`:
+Re-run the candidate against the exact baseline command with both `--train.checkpoint.output_dir=<candidate_dir>` and `--train.profile.trace_dir=<candidate_dir>/traces` (so candidate traces do not overwrite `<baseline_dir>/traces/profile_summary_latest.json`), then evaluate all 4 guardrail pillars and win criteria mechanically with `veomni/utils/rsi_gate.py`:
 
 ```bash
 python3 -m veomni.utils.rsi_gate <baseline_dir> <candidate_dir> \

@@ -644,7 +644,7 @@ def test_glm_moe_dsa_moe_block_reports_router_indices_to_the_monitor(build_toy):
     set_active_monitor(monitor)
     try:
         moe(torch.randn(1, num_tokens, config.hidden_size, generator=generator))
-        counts = monitor._stack_and_reduce()
+        counts = monitor._groups[0].counts.clone()
     finally:
         set_active_monitor(None)
 

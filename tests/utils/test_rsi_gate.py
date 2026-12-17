@@ -346,3 +346,89 @@ def test_rsi_gate_manifest_and_four_pillar_guardrails(tmp_path):
     md = build_markdown_summary(res_bad)
     assert "## RSI Gate Verdict: **REVERT**" in md
     assert rsi_gate_main([str(base), str(cand_bad), "--mode", "rsi"]) == 1
+
+
+def test_rsi_gate_global_batch_size_strict_alignment_measured_tps_and_attempt_checks(tmp_path):
+    base = _write_run_dir(
+        tmp_path / "base",
+        manifest_overrides={"batching": {"global_batch_size": 64}},
+        summary_overrides={"total_steps": 4},
+    )
+
+    # 1. Fixed-batch comparison rejects global_batch_size mismatch; explicit flag allows work-normalized comparison.
+    cand_gbs = _write_run_dir(
+        tmp_path / "cand_gbs",
+        manifest_overrides={"batching": {"global_batch_size": 32}},
+        summary_overrides={
+            "total_steps": 4,
+            "steady_state": {"step_time_s": {"p50": 4.20, "p95": 4.35}, "tokens_per_s": {"p50": 7600.0}},
+        },
+    )
+    res_gbs_reject = compare_runs(base, cand_gbs, mode="rsi")
+    assert res_gbs_reject["verdict"] == "REVERT"
+    assert "batching.global_batch_size" in res_gbs_reject["failed_guardrails"]
+    res_gbs_allow = compare_runs(base, cand_gbs, mode="rsi", allow_batch_size_change=True)
+    assert res_gbs_allow["verdict"] == "KEEP"
+
+    # 2. Strict-math requires full step alignment (partial overlap and loss_last_5 fallback must FAIL).
+    cand_extra_steps = _write_run_dir(
+        tmp_path / "cand_extra_steps",
+        manifest_overrides={"batching": {"global_batch_size": 64}},
+        summary_overrides={
+            "total_steps": 5,
+            "steady_state": {"step_time_s": {"p50": 4.20, "p95": 4.35}, "tokens_per_s": {"p50": 7600.0}},
+        },
+        metrics_rows=[
+            {"step": 1, "loss": 1.5000, "grad_norm": 5.000},
+            {"step": 2, "loss": 1.4000, "grad_norm": 4.000},
+            {"step": 3, "loss": 1.3000, "grad_norm": 3.000},
+            {"step": 4, "loss": 1.2000, "grad_norm": 2.000},
+            {"step": 5, "loss": 9.9000, "grad_norm": 99.000},
+        ],
+    )
+    res_partial = compare_runs(base, cand_extra_steps, mode="rsi", strict_math=True)
+    assert res_partial["verdict"] == "REVERT"
+    assert "stepwise_loss_parity" in res_partial["failed_guardrails"]
+    assert "stepwise_grad_norm_parity" in res_partial["failed_guardrails"]
+
+    # 3. Missing tokens_per_s.p50 must NOT declare a throughput win, while VRAM win still passes.
+    base_no_tps = _write_run_dir(
+        tmp_path / "base_no_tps",
+        manifest_overrides={"batching": {"global_batch_size": 64}},
+        summary_overrides={"steady_state": {"tokens_per_s": {"p50": None}}},
+    )
+    cand_no_tps = _write_run_dir(
+        tmp_path / "cand_no_tps",
+        manifest_overrides={"batching": {"global_batch_size": 64}},
+        summary_overrides={"steady_state": {"step_time_s": {"p50": 4.20, "p95": 4.35}, "tokens_per_s": {"p50": None}}},
+    )
+    res_no_tps = compare_runs(base_no_tps, cand_no_tps, mode="rsi")
+    assert res_no_tps["verdict"] == "REVERT"
+    assert res_no_tps["win_summary"]["throughput_win"] is False
+
+    cand_no_tps_vram = _write_run_dir(
+        tmp_path / "cand_no_tps_vram",
+        manifest_overrides={"batching": {"global_batch_size": 64}},
+        summary_overrides={
+            "steady_state": {"step_time_s": {"p50": 4.68, "p95": 4.84}, "tokens_per_s": {"p50": None}},
+            "vram": {"device_used_max_gb": 47.0, "allocator_reserved_max_gb": 43.6},
+        },
+    )
+    res_no_tps_vram = compare_runs(base_no_tps, cand_no_tps_vram, mode="rsi")
+    assert res_no_tps_vram["verdict"] == "KEEP"
+    assert res_no_tps_vram["win_summary"]["vram_win"] is True
+
+    # 4. Stale summary (attempt_id mismatch) and incomplete artifacts fail guardrails.
+    cand_stale = _write_run_dir(
+        tmp_path / "cand_stale",
+        manifest_overrides={"attempt_id": "new_attempt", "batching": {"global_batch_size": 64}},
+        summary_overrides={
+            "attempt_id": "old_attempt",
+            "artifacts_incomplete": True,
+            "steady_state": {"step_time_s": {"p50": 4.20, "p95": 4.35}, "tokens_per_s": {"p50": 7600.0}},
+        },
+    )
+    res_stale = compare_runs(base, cand_stale, mode="rsi")
+    assert res_stale["verdict"] == "REVERT"
+    assert "attempt_id_consistency" in res_stale["failed_guardrails"]
+    assert "artifacts_complete" in res_stale["failed_guardrails"]

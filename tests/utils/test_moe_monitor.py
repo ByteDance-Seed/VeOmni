@@ -666,3 +666,48 @@ def test_seed_omni_router_classes_and_non_ep_extra_parallel(active_monitor):
     stub(torch.zeros(2, 4))
     metrics = active_monitor.compute_metrics(1, render_heatmap=False)
     assert metrics["moe/neff2_ratio_mean"] == 1.0
+
+
+def test_moe_monitor_log_per_layer_declared_and_reaches_callback(tmp_path, monkeypatch):
+    import sys
+
+    from veomni.arguments.arguments_types import TrainingArguments, VeOmniArguments
+    from veomni.arguments.omni_arguments_types import OmniTrainingArguments
+    from veomni.arguments.parser import parse_args
+    from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
+
+    assert TrainingArguments().moe_monitor_log_per_layer is False
+    assert OmniTrainingArguments().moe_monitor_log_per_layer is False
+
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "model:\n  model_path: dummy\n"
+        "data:\n  train_path: dummy\n"
+        "train:\n  moe_load_balance_monitor_interval: 1\n  moe_monitor_log_per_layer: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg)])
+    parsed = parse_args(VeOmniArguments)
+    assert parsed.train.moe_monitor_log_per_layer is True
+
+    calls = []
+    callback = object.__new__(MoERouterMonitorCallback)
+    callback.monitor = SimpleNamespace(
+        _last_step_range=(0, 1),
+        compute_metrics=lambda **kw: (
+            calls.append(kw)
+            or {
+                "moe/max_vio/max": 0.0,
+                "moe/max_vio/avg": 0.0,
+                "moe/min_vio/max": 0.0,
+                "moe/min_vio/avg": 0.0,
+                "moe/avg_vio/max": 0.0,
+                "moe/avg_vio/avg": 0.0,
+                "moe/max_vio/layer_0": 0.0,
+            }
+        ),
+    )
+    callback.trainer = SimpleNamespace(args=parsed, step_env_metrics={})
+    callback.on_step_end(SimpleNamespace(global_step=1))
+    assert calls[0]["log_per_layer"] is True
+    assert "moe/max_vio/layer_0" in callback.trainer.step_env_metrics
