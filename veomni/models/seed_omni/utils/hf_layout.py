@@ -248,6 +248,11 @@ class OmniHFModuleLayout:
     state; a tensor it returns as a plain tensor is written by the rank that
     returns it, so a key must come from one rank only unless all ranks return
     the same value.
+
+    ``export_weights`` (optional) streams ``(module_key, tensor)`` pairs
+    directly from a live FSDP2/EP module without materializing the full state
+    dict at once — used by online RL weight-refit loops alongside
+    :meth:`OmniHFLayout.source_key`.
     """
 
     key_prefixes: tuple[tuple[str, str], ...]
@@ -255,6 +260,7 @@ class OmniHFModuleLayout:
     build_assets: Callable[[str], dict[str, Any]] | None = None
     generated_tensors: Callable[[str, OmniModuleConfig], dict[str, torch.Tensor]] | None = None
     export_state: Callable[[torch.nn.Module, dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+    export_weights: Callable[[torch.nn.Module], Iterable[tuple[str, torch.Tensor]]] | None = None
 
     def config_for(self, hf_config: PretrainedConfig, source_path: str | None = None) -> OmniModuleConfig:
         """Call ``build_config`` with ``source_path`` only when it asks for it.

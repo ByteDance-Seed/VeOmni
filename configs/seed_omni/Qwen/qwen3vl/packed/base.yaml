@@ -1,7 +1,7 @@
 # Qwen3-VL-2B packed training launcher (conversation graph stays in base.yaml).
 #
 # Packed tokens / M-RoPE / visual masks are built in the text-encoder
-# preprocessor; graph nodes are pack_encode / pack_forward / pack_decode.
+# preprocessor; graph nodes run with `hook_prefix="packed"` (`packed_pre_forward` / `packed_post_forward`).
 # Inference graphs are unchanged (conversation FSM).
 #
 # Prerequisite — split the upstream Qwen3-VL checkpoint, OR point `model_path`
@@ -22,7 +22,7 @@
 model:
   model_path: Qwen3-VL-2B-Instruct
   model_config:
-    modules: configs/seed_omni/Qwen/qwen3vl/packed/modules_train.yaml
+    modules: configs/seed_omni/Qwen/qwen3vl/train/modules_train.yaml
     train_graph: configs/seed_omni/Qwen/qwen3vl/packed/graph_train.yaml
     infer_graph:
       vision_understanding: configs/seed_omni/Qwen/qwen3vl/infer/graph_infer.yaml
@@ -86,6 +86,7 @@ train:
   global_batch_size: 32
   micro_batch_size: 1
   dyn_bsz: false
+  hook_prefix: packed
 
   checkpoint:
     output_dir: outputs/qwen3vl_omni_sft_packed

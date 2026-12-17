@@ -501,7 +501,23 @@ def export_weights(
             if device is None:
                 device_type = get_device_type()
                 device = torch.device(device_type, get_device_id()) if device_type != "cpu" else torch.device("cpu")
-            unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
+            orig_dtype = param.dtype
+            if orig_dtype == getattr(torch, "float8_e8m0fnu", None):
+                local = param.to_local().to(device, non_blocking=True).view(torch.uint8)
+                unsharded_tensor = (
+                    DTensor.from_local(
+                        local,
+                        param.device_mesh,
+                        param.placements,
+                        run_check=False,
+                        shape=param.shape,
+                        stride=param.stride(),
+                    )
+                    .full_tensor()
+                    .view(orig_dtype)
+                )
+            else:
+                unsharded_tensor = param.to(device, non_blocking=True).full_tensor()
         else:
             unsharded_tensor = param
 
@@ -513,7 +529,10 @@ def export_weights(
             buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
             for src_ep_rank in range(ep_size):
                 tensor = unsharded_tensor if src_ep_rank == ep_rank else buffer
-                torch.distributed.broadcast(tensor, group_src=src_ep_rank, group=ps.ep_group)
+                bcast_tensor = (
+                    tensor.view(torch.uint8) if tensor.dtype == getattr(torch, "float8_e8m0fnu", None) else tensor
+                )
+                torch.distributed.broadcast(bcast_tensor, group_src=src_ep_rank, group=ps.ep_group)
                 yield from split_moe_params(name, tensor, ep_rank=src_ep_rank)
 
         else:
