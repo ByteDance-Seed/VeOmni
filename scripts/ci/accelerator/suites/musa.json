@@ -1,0 +1,27 @@
+[
+  {
+    "name": "musa-runtime",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_dist_utils_group.py",
+      "tests/utils/test_get_compute_units.py",
+      "tests/optim/test_optimizer_vlm_param_groups.py",
+      "tests/models/test_model_runtime.py",
+      "tests/ops/attention/test_sdpa_attention.py::test_musa_packed_sdpa",
+      "tests/checkpoints/test_dcp_checkpointer.py::TestMultiOptimizerState::test_fsdp2_multi_optimizer_roundtrip"
+    ]
+  },
+  {
+    "name": "musa-scheduler",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/ci/test_accelerator.py"
+    ]
+  }
+]
