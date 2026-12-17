@@ -66,9 +66,16 @@ from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_positi
 from ......utils.tensor_utils import unflatten
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.metric_meter_mixin import MetricMeterMixin
-from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
+from ....mixins.training_module_mixin import (
+    TrainingModuleMixin,
+    packed_post_forward,
+    packed_pre_forward,
+    post_forward,
+    pre_forward,
+)
 from ....utils.conversation import ConversationItem
 from ...base.llm_packing import item_token_len, pack_llm_conversations_for_forward, scatter_llm_hidden_states
+from ...base.packing import PACKED_HIDDEN, ensure_packed_batch_dim, masked_scatter_embeds
 from ...base.sp_shard import (
     gather_sp_sharded_groups,
     modality_groups,
@@ -1991,6 +1998,128 @@ class TrainingMixin(TrainingModuleMixin):
                 forwarded["_loss_tokens"] = {"indexer_kl_loss": kl_tokens}
         return forwarded
 
+    @packed_pre_forward("forward")
+    def packed_forward_pre(
+        self,
+        inputs_embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        ngram_embeds: list[torch.Tensor] | None = None,
+        image_mask: torch.Tensor | None = None,
+        image_embeds: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del kwargs
+        ps = get_parallel_state()
+        embeds = ensure_packed_batch_dim(inputs_embeds.to(self.device, non_blocking=True))
+        pos = position_ids.to(self.device, non_blocking=True)
+        if pos.dim() == 1:
+            pos = pos.unsqueeze(0)
+        valid_len = int(pos.shape[1])
+
+        if image_mask is not None:
+            mask = image_mask.to(self.device, dtype=torch.bool, non_blocking=True)
+            if mask.dim() == 1:
+                mask = mask.unsqueeze(0)
+        else:
+            mask = None
+
+        if cu_seqlens is not None:
+            cu = cu_seqlens.reshape(-1)
+            sample_seqlens = [int(s) for s in (cu[1:] - cu[:-1]).tolist()]
+        else:
+            (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(pos)
+            sample_seqlens = [
+                int(s) for s in valid_seqlens_from_cu_seqlens(cu_seq_lens_q, tail_padding_length=0).tolist()
+            ]
+        self.metric_meter_set_seqlens("forward", sample_seqlens)
+        pos._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+
+        ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
+
+        if ps.cp_size > 1:
+            pad = -valid_len % ps.cp_size
+            if pad:
+                tail = torch.arange(pad, device=pos.device, dtype=pos.dtype)
+                seq_slices = getattr(pos, "_sequence_slices", None)
+                pos = torch.cat([pos, tail.expand(pos.shape[0], -1)], dim=1)
+                if seq_slices is not None:
+                    pos._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            shard = SequenceShard(
+                group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=pos, valid_len=valid_len
+            )
+            full_embeds = not ps.skip_sp_gather_between_modules
+            if image_embeds is not None and mask is not None and full_embeds:
+                embeds = masked_scatter_embeds(embeds, mask, image_embeds)
+            if full_embeds:
+                if pad:
+                    embeds = torch.cat([embeds, embeds.new_zeros((embeds.shape[0], pad, embeds.shape[2]))], dim=1)
+                embeds = shard.local_rows(embeds)
+            if mask is not None:
+                full_mask = torch.cat([mask, mask.new_zeros((mask.shape[0], pad))], dim=1) if pad else mask
+                local_mask = shard.local_rows(full_mask)
+                if image_embeds is not None and not full_embeds:
+                    n_before = int(full_mask[:, : shard.start].sum().item())
+                    k_local = int(local_mask.sum().item())
+                    flat_img = image_embeds.reshape(-1, image_embeds.size(-1))
+                    embeds = masked_scatter_embeds(embeds, local_mask, flat_img[n_before : n_before + k_local])
+                mask = local_mask
+            if ngram_embeds is not None:
+                sharded_ngram: list[torch.Tensor] = []
+                for rows in ngram_embeds:
+                    if rows.shape[1] == shard.local_len and shard.local_len != valid_len:
+                        sharded_ngram.append(rows)
+                    else:
+                        padded_rows = (
+                            torch.cat([rows, rows.new_zeros((rows.shape[0], pad, *rows.shape[2:]))], dim=1)
+                            if pad
+                            else rows
+                        )
+                        sharded_ngram.append(shard.local_rows(padded_rows))
+                ngram_embeds = sharded_ngram
+            local_pos = shard.local_rows(pos)
+            self._sequence_shard = shard
+            return dict(
+                inputs_embeds=embeds,
+                position_ids=local_pos,
+                ngram_embeds=ngram_embeds,
+                image_mask=mask,
+                sequence_shard=shard,
+            )
+
+        if image_embeds is not None and mask is not None:
+            embeds = masked_scatter_embeds(embeds, mask, image_embeds)
+
+        self._sequence_shard = None
+        return dict(
+            inputs_embeds=embeds,
+            position_ids=pos,
+            ngram_embeds=ngram_embeds,
+            image_mask=mask,
+        )
+
+    @packed_post_forward("forward")
+    def packed_forward_post(self, **outputs: Any) -> dict[str, Any]:
+        hidden_states = outputs["hidden_states"]
+        shard = self._sequence_shard
+        self._sequence_shard = None
+        ps = get_parallel_state()
+
+        if shard is not None:
+            if not ps.skip_sp_gather_between_modules:
+                hidden_states = shard.gather(hidden_states).narrow(1, 0, shard.valid_len)
+            else:
+                valid_rows = sp_valid_in_window(shard.valid_len, shard.rank, shard.size)
+                hidden_states = hidden_states.narrow(1, 0, valid_rows)
+
+        forwarded: dict[str, Any] = {PACKED_HIDDEN: ensure_packed_batch_dim(hidden_states)}
+        kl_loss, kl_tokens = self._fold_and_reduce_indexer_kl(outputs, shard, ps)
+        if kl_loss is not None:
+            forwarded["_loss"] = {"indexer_kl_loss": kl_loss}
+            if kl_tokens is not None:
+                forwarded["_loss_tokens"] = {"indexer_kl_loss": kl_tokens}
+        return forwarded
+
     @staticmethod
     def _indexer_loss_reduce_group(ps: Any, shard: SequenceShard | None = None) -> Any:
         if ps.fsdp_group is not None:
@@ -2042,7 +2171,14 @@ class TrainingMixin(TrainingModuleMixin):
         local_total = 0
         for mb in micro_batches:
             conv = mb.get("conversation_list")
-            valid_len = sum(item_token_len(part) for sample in (conv or []) for part in sample if not part.is_dummy)
+            if conv is not None:
+                valid_len = sum(item_token_len(part) for sample in conv for part in sample if not part.is_dummy)
+            elif mb.get("position_ids") is not None:
+                valid_len = int(mb["position_ids"].shape[-1])
+            elif mb.get("input_ids") is not None:
+                valid_len = int(mb["input_ids"].reshape(-1).numel())
+            else:
+                valid_len = 0
             if ps.cp_size > 1:
                 local_total += sp_valid_in_window(valid_len, ps.cp_rank, ps.cp_size)
             else:

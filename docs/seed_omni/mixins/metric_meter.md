@@ -91,7 +91,7 @@ class VeOmniMixin(BaseMixin, TrainingMixin, InferenceModuleMixin, MetricMeter):
 | [`MetricMeterMixin.metric_meter_add(method)`](../../../veomni/models/seed_omni/mixins/metric_meter_mixin.py#L120) | [`execute_train_node`](../../../veomni/models/seed_omni/utils/executor.py#L33), once per training node, right after `pre_forward` and before the endpoint runs, inside the module's `ParallelState` scope | [Appends](../../../veomni/models/seed_omni/mixins/metric_meter_mixin.py#L136) the lengths stashed for the running `method` to the module's per-step buffer, then [clears](../../../veomni/models/seed_omni/mixins/metric_meter_mixin.py#L137) the whole stash, so copies a shared hook left under other call-sites cannot leak into a later node. Over gradient accumulation it runs once per micro-batch, so the buffer holds the whole global step. |
 | [`MetricMeterMixin.metric_meter_collect() -> (flops, seqlens)`](../../../veomni/models/seed_omni/mixins/metric_meter_mixin.py#L139) | [`OmniModelRuntime.metric_meter_collect`](../../../veomni/models/seed_omni/omni_model_runtime.py#L596) | Returns `(estimate_flops(buffer), buffer)` and empties the buffer for the next step. |
 | [`OmniModelRuntime.metric_meter_collect() -> {name: (flops, seqlens)}`](../../../veomni/models/seed_omni/omni_model_runtime.py#L596) | [`OmniStepMetricsCallback.on_step_end`](../../../veomni/trainer/callbacks/omni_callbacks/step_metrics_callback.py#L76) | Drains every module with `isinstance(omni_module, MetricMeterMixin)`. Keys are module names, so they are identical on every rank even when a rank's batch did not use a module (it reports `(0.0, [])`). |
-| [`OmniEnvironMeter.add(micro_batch)`](../../../veomni/utils/omni_helper.py#L123) | [`OmniStepMetricsCallback.on_step_begin`](../../../veomni/trainer/callbacks/omni_callbacks/step_metrics_callback.py#L66), once per micro-batch | Counts samples — `len(conversation_list)`, or a packed batch's `packed_cu_seqlens` boundaries — and, for multi-source, gathers `ds_idx`. Never looks at tokens. |
+| [`OmniEnvironMeter.add(micro_batch)`](../../../veomni/utils/omni_helper.py#L123) | [`OmniStepMetricsCallback.on_step_begin`](../../../veomni/trainer/callbacks/omni_callbacks/step_metrics_callback.py#L66), once per micro-batch | Counts samples — `len(conversation_list)`, or a packed batch's `cu_seqlens` boundaries — and, for multi-source, gathers `ds_idx`. Never looks at tokens. |
 | [`OmniEnvironMeter.step(delta_time, global_step, module_metrics)`](../../../veomni/utils/omni_helper.py#L145) | [`OmniStepMetricsCallback.on_step_end`](../../../veomni/trainer/callbacks/omni_callbacks/step_metrics_callback.py#L73) | [One DP all-reduce](../../../veomni/utils/omni_helper.py#L177) of FLOPs, sample count and per-module token sums, then the metrics listed below. |
 
 The `OmniEnvironMeter` itself is built in
@@ -183,7 +183,7 @@ the cumulative counters survive a resume.
   a graph, or runs on every micro-batch, adds its lengths each time, and
   `metric_meter_collect` prices them all once at step end. Stash at each
   call-site only when they cost the same per token, or never run in the same
-  graph (such as `encode` and `pack_encode`). When per-token costs differ,
+  graph (such as carrier and packed `encode` hooks). When per-token costs differ,
   stash at one call-site and fold the others' cost into the formula: the text
   encoder counts on `encode` and prices `lm_head` there, stashing nothing on
   `decode`.

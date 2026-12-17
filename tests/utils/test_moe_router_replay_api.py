@@ -276,6 +276,7 @@ _MODELING_FILES = {
     _REPO_ROOT / "veomni/models/transformers/qwen4_exp/modeling_qwen4_exp.py": 1,
     # TopKRouter + HashRouter.
     _REPO_ROOT / "veomni/models/transformers/deepseek_v4/modeling_deepseek_v4.py": 2,
+    _REPO_ROOT / "veomni/models/seed_omni/modules/deepseek_v41/llm/modeling.py": 1,
 }
 
 
@@ -287,7 +288,7 @@ def test_generated_file_wires_maybe_replay_indices(path: Path, expected_calls: i
     # alongside `get_active_replay` (to skip the guarded block on the default
     # path), so match module path + imported name rather than a fixed line.
     assert re.search(
-        r"from\s+veomni\.utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
+        r"from\s+(?:veomni\.|\.+)\s*utils\.moe_router_replay\s+import\s+[^\n]*\bmaybe_replay_indices\b",
         src,
     ), f"{path.name} dropped the maybe_replay_indices import"
     # Call sites must be present (match arbitrary whitespace/newlines after the name).
