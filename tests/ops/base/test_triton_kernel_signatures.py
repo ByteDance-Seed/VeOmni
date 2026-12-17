@@ -66,6 +66,7 @@ def _free_functions_only() -> frozenset[str]:
 
 #: Receiver names for other modules whose functions share a name with a
 #: ``triton.language`` one (``torch.tensor``, ``libdevice.div_rn``, ``desc.load``).
+#: Names ending in ``_desc`` (``a_desc.load``) are tensor descriptors too.
 _NOT_A_TRITON_VALUE = frozenset(
     {"tl", "triton", "language", "torch", "libdevice", "np", "numpy", "math", "F", "nn", "desc", "self"}
 )
@@ -110,7 +111,9 @@ def _offenders(paths: list[pathlib.Path], free: frozenset[str]) -> list[str]:
             if name not in free:
                 continue
             receiver = node.func.value
-            if isinstance(receiver, ast.Name) and receiver.id in _NOT_A_TRITON_VALUE:
+            if isinstance(receiver, ast.Name) and (
+                receiver.id in _NOT_A_TRITON_VALUE or receiver.id.endswith("_desc")
+            ):
                 continue
             out.append(f"{path}:{node.lineno} calls {name}() as a method; use tl.{name}(...)")
     return out
