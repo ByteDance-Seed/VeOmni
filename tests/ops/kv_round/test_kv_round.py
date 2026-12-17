@@ -21,7 +21,7 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY, VeomniOp
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -668,3 +668,163 @@ def test_fp4_triton_rounds_midpoints_to_the_even_code(device: str, scale_fmt: st
     for row, (m, even) in enumerate(midpoints.items()):
         stored = got[row, 1].to(torch.float32).item()
         assert stored == even * scale_power, f"midpoint {m} stored as {stored}, expected {even * scale_power}"
+
+
+def _e4m3_parity_inputs() -> torch.Tensor:
+    # Cover all 65,536 bfloat16 bit patterns plus dense ULP sweeps around every
+    # subnormal, normal, tie-to-even (464.0), and overflow (> 464.0) boundary.
+    bf16_vals = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16).float()
+    edge_bits = []
+    for center in (0.0, 2**-10, 2**-9, 2**-8, 2**-7, 2**-6, 1.0, 448.0, 464.0, 480.0):
+        base = torch.tensor([center], dtype=torch.float32).view(torch.int32).item()
+        for delta in range(-32, 33):
+            if base + delta >= 0:
+                edge_bits.append(base + delta)
+                edge_bits.append((base + delta) | -2147483648)
+    edge_bits.extend([0x7F800000, -2147483648 | 0x7F800000, 0x7FC00000, 0x7F800001, 0x7FFFFFFF])
+    return torch.cat([bf16_vals, torch.tensor(edge_bits, dtype=torch.int32).view(torch.float32)])
+
+
+def test_round_e4m3_bits_matches_pytorch_float8_e4m3fn_bitwise():
+    """The NPU bitwise E4M3FN helper must match PyTorch's narrowing cast bitwise."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    x = _e4m3_parity_inputs()
+
+    ref = x.to(torch.float8_e4m3fn).float()
+    got = _round_e4m3_bits(x)
+
+    ref_nan = torch.isnan(ref)
+    assert torch.equal(torch.isnan(got), ref_nan)
+    finite = ~ref_nan
+    assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
+
+    # Non-FP32 inputs are upcast before bit manipulation rather than misread as int32.
+    bf16_raw = torch.arange(-32768, 32768, dtype=torch.int16).view(torch.bfloat16)
+    got_bf16 = _round_e4m3_bits(bf16_raw)
+    ref_bf16 = bf16_raw.float().to(torch.float8_e4m3fn).float()
+    assert torch.equal(torch.isnan(got_bf16), torch.isnan(ref_bf16))
+    finite_bf16 = ~torch.isnan(ref_bf16)
+    assert torch.equal(got_bf16[finite_bf16].view(torch.int32), ref_bf16[finite_bf16].view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("site", ["window", "compressed"])
+def test_kv_round_bits_matches_native_at_model_sites(monkeypatch, site, dtype):
+    """Eager kv_round wiring matches native float8_e4m3fn cast across E4M3 model sites."""
+    import importlib
+
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+
+    gen = torch.Generator().manual_seed(910)
+    values = (
+        torch.randn(257, 256, generator=gen) * torch.exp2(torch.randint(-15, 12, (257, 1), generator=gen).float())
+    ).to(dtype)
+    values[0].zero_()
+    variant = "standard" if site == "window" else "fp4"
+    module = importlib.import_module(f"veomni.ops.kernels.kv_round.{variant}.eager")
+    op = module.fp8_roundtrip if site == "window" else module.fp4_roundtrip
+    kwargs = {"block_size": 32} if site == "window" else {"block_size": 16, "scale_fmt": "e4m3"}
+    expected = op(values, **kwargs)
+    monkeypatch.setattr(module, "round_e4m3", _round_e4m3_bits)
+    actual = op(values, **kwargs)
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(actual.view(bits), expected.view(bits))
+
+
+def test_pow2_and_ue8m0_scale_mul_matches_lshift():
+    """Integer-multiplication scale builders match the original ``<< 23`` bit-shift formulas."""
+    from veomni.ops.kernels.kv_round.fp4.eager import FP4_MAX, _pow2_scale
+    from veomni.ops.kernels.kv_round.standard.eager import _FP8_MAX_INV, _ue8m0_scale
+
+    gen = torch.Generator().manual_seed(910)
+    amax = torch.exp2(torch.empty(257, 8, 1).uniform_(-20.0, 20.0, generator=gen))
+    amax[0] = 1e-4
+
+    scaled = (amax * _FP8_MAX_INV).contiguous()
+    bits = scaled.view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) - 127
+    log2_ceil = exponent + ((bits & ((1 << 23) - 1)) != 0).to(torch.int32)
+    expected_ue8m0 = ((log2_ceil + 127) << 23).view(torch.float32)
+    assert torch.equal(_ue8m0_scale(amax).view(torch.int32), expected_ue8m0.view(torch.int32))
+
+    ratio = (amax * (1.0 / FP4_MAX)).clamp_min(torch.finfo(torch.float32).tiny).contiguous()
+    ratio_bits = ratio.view(torch.int32)
+    exp_byte = (((ratio_bits >> 23) & 0xFF) + ((ratio_bits & 0x7FFFFF) != 0).to(torch.int32)).clamp(max=254)
+    expected_pow2 = (exp_byte << 23).view(torch.float32)
+    assert torch.equal(_pow2_scale(amax).view(torch.int32), expected_pow2.view(torch.int32))
+
+
+def test_kv_round_eager_avoids_tensor_left_shift(monkeypatch):
+    """Eager kv_round paths must avoid tensor << so Ascend CANN never falls back to AICPU LeftShift."""
+    from veomni.ops.kernels.kv_round.e4m3 import _round_e4m3_bits
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+
+    def _forbid_lshift(self, other):
+        raise AssertionError("tensor << is forbidden on kv_round eager path (triggers CANN AICPU LeftShift)")
+
+    monkeypatch.setattr(torch.Tensor, "__lshift__", _forbid_lshift)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    _round_e4m3_bits(x.float().clamp(-448.0, 448.0))
+    fp8_roundtrip(x, block_size=32)
+    fp4_roundtrip(x, block_size=16, scale_fmt="e4m3")
+    fp4_roundtrip(x, block_size=16, scale_fmt="ue8m0")
+
+
+def test_round_e4m3_dispatches_by_device(monkeypatch):
+    """``round_e4m3`` uses native fp8 cast off NPU and routes NPU tensors to ``_round_e4m3_bits``."""
+    from types import SimpleNamespace
+
+    from veomni.ops.kernels.kv_round import e4m3
+
+    called = []
+
+    def _spy(values):
+        called.append(values)
+        return values
+
+    monkeypatch.setattr(e4m3, "_round_e4m3_bits", _spy)
+
+    # Non-NPU tensor takes the native cast path without calling the bitwise fallback.
+    cpu_val = torch.tensor([1.25, -448.0], dtype=torch.float32)
+    assert torch.equal(e4m3.round_e4m3(cpu_val), cpu_val.to(torch.float8_e4m3fn).float())
+    assert not called
+
+    # Simulated NPU tensor routes to the bitwise fallback.
+    fake_npu = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert e4m3.round_e4m3(fake_npu) is fake_npu
+    assert called == [fake_npu]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU kv_round device test requires Ascend NPU")
+def test_kv_round_npu_matches_cpu_reference():
+    """Real NPU tensors exercise ``round_e4m3`` and mul-scale paths with bitwise CPU parity."""
+    from veomni.ops.kernels.kv_round.e4m3 import round_e4m3
+    from veomni.ops.kernels.kv_round.fp4.eager import fp4_roundtrip
+    from veomni.ops.kernels.kv_round.standard.eager import fp8_roundtrip
+
+    x = _e4m3_parity_inputs()
+    ref = x.to(torch.float8_e4m3fn).float()
+    got = round_e4m3(x.to("npu")).cpu()
+    ref_nan = torch.isnan(ref)
+    assert torch.equal(torch.isnan(got), ref_nan)
+    finite = ~ref_nan
+    assert torch.equal(got[finite].view(torch.int32), ref[finite].view(torch.int32))
+
+    gen = torch.Generator().manual_seed(910)
+    for dtype in (torch.float32, torch.bfloat16):
+        values = (
+            torch.randn(65, 256, generator=gen) * torch.exp2(torch.randint(-15, 12, (65, 1), generator=gen).float())
+        ).to(dtype)
+        values[0].zero_()
+        bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+        for op, kwargs in (
+            (fp8_roundtrip, {"block_size": 32}),
+            (fp4_roundtrip, {"block_size": 16, "scale_fmt": "e4m3"}),
+            (fp4_roundtrip, {"block_size": 32, "scale_fmt": "ue8m0"}),
+        ):
+            expected = op(values, **kwargs)
+            actual = op(values.to("npu"), **kwargs).cpu()
+            assert torch.equal(actual.view(bits), expected.view(bits))

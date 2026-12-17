@@ -60,7 +60,7 @@ from ......models.transformers.deepseek_v4.dspark import (
     main_window_indices,
 )
 from ......ops import OpsSelection, VeomniOp
-from ......ops.kernels.dsa.attention.deepseek_v4.eager import dense_sparse_attn
+from ......ops.kernels.dsa.attention.deepseek_v4.eager import SPARSE_QUERY_CHUNK, dense_sparse_attn
 from ......utils.moe_router_replay import get_active_replay, maybe_replay_indices
 from ......utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids, valid_seqlens_from_cu_seqlens
 from ......utils.tensor_utils import unflatten
@@ -1012,15 +1012,24 @@ def dense_sparse_mqa_target(
     """Pure PyTorch sparse-MQA teacher target matching ``sparse_mqa_target_fwd`` (detached)."""
     if sm_scale is None:
         sm_scale = q.shape[-1] ** -0.5
-    kv_len = kv.shape[1]
-    valid = (topk_idxs >= 0) & (topk_idxs < kv_len)
-    safe = topk_idxs.clamp(0, max(kv_len - 1, 0)).long()
-    gathered = kv[:, None, :, :].expand(-1, q.shape[1], -1, -1)
-    gathered = gathered.gather(2, safe.unsqueeze(-1).expand(-1, -1, -1, kv.shape[-1]))
-    scores = torch.einsum("bmhd,bmkd->bmhk", q.float(), gathered.float()) * sm_scale
-    contrib = torch.exp2(scores * math.log2(math.e) - lse.float().unsqueeze(-1))
-    contrib = contrib.masked_fill(~valid.unsqueeze(2), 0.0)
-    return contrib.sum(dim=2)
+    batch, kv_len, dim = kv.shape
+    seq_len = q.shape[1]
+    if seq_len == 0 or kv_len == 0 or topk_idxs.shape[-1] == 0:
+        return q.new_zeros((batch, seq_len, topk_idxs.shape[-1]), dtype=torch.float32)
+    batch_offsets = torch.arange(batch, device=kv.device).view(-1, 1, 1) * kv_len
+    flat_kv = kv.reshape(batch * kv_len, dim)
+    chunks: list[torch.Tensor] = []
+    for begin in range(0, seq_len, SPARSE_QUERY_CHUNK):
+        rows = slice(begin, min(begin + SPARSE_QUERY_CHUNK, seq_len))
+        idx = topk_idxs[:, rows]
+        valid = (idx >= 0) & (idx < kv_len)
+        safe = idx.clamp(0, max(kv_len - 1, 0)).long()
+        flat_idx = safe + batch_offsets
+        gathered = flat_kv.index_select(0, flat_idx.flatten()).reshape(*idx.shape, dim)
+        scores = torch.einsum("bmhd,bmkd->bmhk", q[:, rows].float(), gathered.float()) * sm_scale
+        log_mass = scores * math.log2(math.e) - lse[:, rows].float().unsqueeze(-1)
+        chunks.append(log_mass.masked_fill(~valid.unsqueeze(2), -torch.inf).exp2().sum(dim=2))
+    return torch.cat(chunks, dim=1)
 
 
 class DeepseekV41Indexer(nn.Module):
