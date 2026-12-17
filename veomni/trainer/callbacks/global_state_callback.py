@@ -37,6 +37,7 @@ On-disk contract: ``docs/usage/checkpoint.md``.
 """
 
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
@@ -91,7 +92,12 @@ class GlobalStateCallback(Callback):
         return self.trainer.args.train.global_rank
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
-        self.load_global_state()
+        ckpt_cfg = getattr(getattr(getattr(self.trainer, "args", None), "train", None), "checkpoint", None)
+        load_path = getattr(ckpt_cfg, "load_path", None)
+        startup_timing = getattr(state, "startup_timing", None)
+        ctx = startup_timing.track_ckpt_load() if (startup_timing is not None and load_path) else nullcontext()
+        with ctx:
+            self.load_global_state()
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
         dcp_due = self.dcp_every_n_steps and state.global_step % self.dcp_every_n_steps == 0

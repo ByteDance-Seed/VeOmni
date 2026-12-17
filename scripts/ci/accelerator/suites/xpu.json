@@ -290,5 +290,29 @@
       "-x",
       "tests/optim/test_muon_unit.py"
     ]
+  },
+  {
+    "name": "rsi-telemetry-unit",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/trainer/test_metrics_callback.py",
+      "tests/trainer/test_sync_and_startup.py",
+      "tests/utils/test_comm_audit.py",
+      "tests/utils/test_moe_monitor.py",
+      "tests/utils/test_profile_summary.py",
+      "tests/utils/test_rsi_gate.py",
+      "tests/utils/test_triton_metrics.py",
+      "tests/utils/test_helper.py::test_device_memory_helpers_handle_cpu_and_mocks",
+      "tests/utils/test_helper.py::test_allocator_config_precedence",
+      "tests/utils/test_helper.py::test_device_peak_is_paired_before_max_and_shares_compile_reduction",
+      "tests/utils/test_helper.py::test_allocator_churn_is_local_step_delta",
+      "tests/utils/test_helper.py::test_compute_device_memory_metrics_watermarks_retries_headroom_and_timing",
+      "tests/utils/test_helper.py::test_padding_guard_and_step_timing_in_meter",
+      "tests/utils/test_helper.py::test_omni_meter_padding_dummy_items_and_timing_fallback",
+      "tests/utils/test_helper.py::test_skew_uses_only_existing_reductions"
+    ]
   }
 ]

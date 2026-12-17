@@ -58,6 +58,8 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── metrics.*            → MetricsConfig
+#   ├── comm_audit.*         → CommAuditConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
 #   └── checkpoint.*         → CheckpointConfig
@@ -351,6 +353,83 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class MetricsConfig:
+    """train.metrics.* — Native structured JSON telemetry settings."""
+
+    enable: bool = field(
+        default=True,
+        metadata={
+            "help": "Enable native JSON telemetry (run_manifest.json, metrics.jsonl, run_summary.json, crash_rank_<r>.json) in output_dir."
+        },
+    )
+    steady_warmup_steps: int = field(
+        default=3,
+        metadata={
+            "help": "Number of initial steps treated as warmup before steady-state aggregation in run_summary.json."
+        },
+    )
+    sync_steady_window: bool = field(
+        default=False,
+        metadata={
+            "help": "Synchronize device once at steady-state window start and end for exact wall-clock throughput when sync_each_train_step is False."
+        },
+    )
+    diagnostic_interval: int = field(
+        default=0,
+        metadata={
+            "help": "Step interval for low-frequency optimizer moment underflow and per-modality weight/grad health diagnostics. 0 disables."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if self.steady_warmup_steps < 0:
+            raise ValueError(
+                f"train.metrics.steady_warmup_steps must be non-negative, got {self.steady_warmup_steps!r}."
+            )
+        if self.diagnostic_interval < 0:
+            raise ValueError(
+                f"train.metrics.diagnostic_interval must be non-negative, got {self.diagnostic_interval!r}."
+            )
+
+
+@dataclass
+class CommAuditConfig:
+    """train.comm_audit.* — Opt-in bounded-window collective and ProcessGroup route audit."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable bounded-window distributed collective auditing on [start_step, end_step)."},
+    )
+    start_step: int = field(
+        default=2,
+        metadata={"help": "First global step (inclusive) to record distributed collectives."},
+    )
+    end_step: int = field(
+        default=5,
+        metadata={"help": "Stop step (exclusive) at which collective audit wrappers uninstall."},
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.comm_audit.enable must be a bool, got {self.enable!r}.")
+        if (
+            not isinstance(self.start_step, int)
+            or isinstance(self.start_step, bool)
+            or not isinstance(self.end_step, int)
+            or isinstance(self.end_step, bool)
+        ):
+            raise ValueError(
+                "train.comm_audit requires integer start_step and end_step, "
+                f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+            )
+        if self.enable and (self.start_step < 1 or self.end_step <= self.start_step):
+            raise ValueError(
+                "train.comm_audit requires end_step > start_step >= 1 when enable=True, "
+                f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+            )
 
 
 @dataclass
@@ -1413,13 +1492,28 @@ class TrainingArguments:
             )
         },
     )
+    moe_monitor_log_per_layer: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics. "
+                "W&B always receives per-layer series when enabled."
+            )
+        },
+    )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    metrics: MetricsConfig = field(default_factory=MetricsConfig)
+    comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
+        if not isinstance(self.moe_monitor_log_per_layer, bool):
+            raise ValueError(
+                f"train.moe_monitor_log_per_layer must be a bool, got {self.moe_monitor_log_per_layer!r}."
+            )
         if self.dyn_bsz_physical_overflow_ratio < 1.0:
             raise ValueError(
                 f"dyn_bsz_physical_overflow_ratio must be >= 1.0, got {self.dyn_bsz_physical_overflow_ratio}."

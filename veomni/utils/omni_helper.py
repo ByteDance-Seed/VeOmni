@@ -23,6 +23,7 @@ module-agnostic concerns.
 """
 
 import gc
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch.distributed as dist
@@ -34,9 +35,12 @@ from .dist_utils import all_reduce
 from .helper import (
     MultiSourceInfoTracker,
     _get_multisource_ds_idx,
+    _memory_and_skew_metrics,
+    _reset_memory_meter_state,
     compute_device_memory_metrics,
     empty_cache,
 )
+from .triton_metrics import maybe_install_triton_hooks
 
 
 if TYPE_CHECKING:
@@ -45,6 +49,26 @@ if TYPE_CHECKING:
     from ..distributed.parallel_state import ParallelState
 
 logger = logging.get_logger(__name__)
+
+
+def _is_dummy_item(item: Any) -> bool:
+    if isinstance(item, dict):
+        return bool(item.get("is_dummy", False))
+    return bool(getattr(item, "is_dummy", False))
+
+
+def _count_dummy_items(conversation_list: Any) -> int:
+    if not isinstance(conversation_list, (list, tuple)):
+        return 0
+    count = 0
+    for sample in conversation_list:
+        if isinstance(sample, (list, tuple)):
+            for item in sample:
+                if _is_dummy_item(item):
+                    count += 1
+        elif _is_dummy_item(sample):
+            count += 1
+    return count
 
 
 class OmniEnvironMeter:
@@ -71,6 +95,8 @@ class OmniEnvironMeter:
       multi-source + memory.
     """
 
+    supports_step_timing: bool = True
+
     def __init__(
         self,
         global_batch_size: int,
@@ -81,6 +107,8 @@ class OmniEnvironMeter:
         gc_steps: int = 0,
         parallel_state: Optional["ParallelState"] = None,
     ) -> None:
+        maybe_install_triton_hooks()
+        _reset_memory_meter_state()
         self.global_batch_size = global_batch_size
         self.parallel_state = parallel_state if parallel_state is not None else get_parallel_state()
         self.enable_multisource = enable_multisource
@@ -95,6 +123,8 @@ class OmniEnvironMeter:
         # Per-step accumulators (reset in step), filled by add():
         self.batch_count = 0
         self.batch_ds_idx: List[int] = []
+        self._padding_micro_batches = 0
+        self._dummy_items = 0
 
         if self.enable_multisource:
             if dataloader is None or data_path is None:
@@ -107,6 +137,13 @@ class OmniEnvironMeter:
 
         if self.gc_steps > 0:
             gc.disable()
+
+    def reset(self) -> None:
+        """Reset per-step accumulators."""
+        self.batch_count = 0
+        self.batch_ds_idx = []
+        self._padding_micro_batches = 0
+        self._dummy_items = 0
 
     def state_dict(self) -> Dict[str, Any]:
         state_dict = {"consume_tokens": self.consume_tokens, "consume_chunks": self.consume_chunks}
@@ -128,9 +165,16 @@ class OmniEnvironMeter:
         the training samples (one per conversation, or one per packed sequence) and,
         for multi-source, gather the per-sample dataset indices.
         """
+        if isinstance(micro_batch, dict) and micro_batch.get("padding_flag", False):
+            self._padding_micro_batches = getattr(self, "_padding_micro_batches", 0) + 1
+            return
+
         conversation_list = micro_batch.get("conversation_list")
         if conversation_list is not None:
             self.batch_count += len(conversation_list)
+            dummy_count = _count_dummy_items(conversation_list)
+            if dummy_count:
+                self._dummy_items = getattr(self, "_dummy_items", 0) + dummy_count
         elif "input_ids" in micro_batch:
             # A packed batch carries no carrier, so the count above does not apply.
             # Its samples are the packed sequences the collator joined, and
@@ -138,6 +182,11 @@ class OmniEnvironMeter:
             # not depend on multi-source metadata being attached.
             cu = micro_batch.get("cu_seqlens")
             self.batch_count += max(0, int(cu.numel()) - 1) if cu is not None else 1
+            if micro_batch.get("is_dummy", False):
+                self._dummy_items = getattr(self, "_dummy_items", 0) + 1
+        elif micro_batch.get("is_dummy", False):
+            self._dummy_items = getattr(self, "_dummy_items", 0) + 1
+
         if self.enable_multisource:
             # Pops `ds_idx` / `source_name` / `cur_token_num` off the batch.
             self.batch_ds_idx.extend(_get_multisource_ds_idx(micro_batch))
@@ -146,7 +195,10 @@ class OmniEnvironMeter:
         self,
         delta_time: float,
         global_step: int,
-        module_metrics: Dict[str, Any],
+        module_metrics: Optional[Dict[str, Any]] = None,
+        *,
+        step_compute_s: Optional[float] = None,
+        data_wait_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Roll up per-module ``(theoretical_flops, seqlens)`` into metrics.
 
@@ -161,29 +213,42 @@ class OmniEnvironMeter:
           image tokens the text-encoder / vision modules also count, so merging
           would double-count. Each module gets its own ``trace/<module>/`` tokens.
 
-        Everything is DP-reduced in a single all-reduce, then the one whole-graph
-        ``delta_time`` is applied. ``module_metrics`` must have the same keys on
-        every DP rank; they are packed in sorted order, so insertion order may differ.
+        Totals use the DP sum; per-module maxima share the world memory reduction.
+        ``module_metrics`` must have the same keys on every rank; they are packed
+        in sorted order, so insertion order may differ.
         """
+        module_metrics = module_metrics or {}
         names = sorted(module_metrics)
+        n_mods = len(names)
         num_samples = len(self.batch_ds_idx)
+        local_padding_mb = int(getattr(self, "_padding_micro_batches", 0))
+        local_dummy_items = int(getattr(self, "_dummy_items", 0))
 
         # Pack one DP all-reduce:
-        # [total_flops, real_samples, num_ranks, tokens_m..., ranks_aligned_m...].
+        # Preserve the existing slots and append rank time and squared lengths.
         total_flops_local = sum(flops for flops, _ in module_metrics.values())
+        tokens = [float(sum(module_metrics[name][1])) for name in names]
+        seqlen_sq = [float(sum(s * s for s in module_metrics[name][1])) for name in names]
         packed = [float(total_flops_local), float(self.batch_count), 1.0]
-        packed += [float(sum(module_metrics[name][1])) for name in names]
+        packed += tokens
         packed += [float(len(module_metrics[name][1]) == num_samples) for name in names]
+        packed += [float(local_padding_mb), float(local_dummy_items)]
+        packed += [float(step_compute_s or 0.0), *seqlen_sq]
         reduced = all_reduce(tuple(packed), op="sum", group=self.parallel_state.dp_group)
 
         total_flops = reduced[0]
         real_global_batch_size = int(reduced[1])
         num_ranks = int(reduced[2])
-        global_tokens = dict(zip(names, reduced[3 : 3 + len(names)]))
-        ranks_aligned = dict(zip(names, reduced[3 + len(names) :]))
+        global_tokens = dict(zip(names, reduced[3 : 3 + n_mods]))
+        ranks_aligned = dict(zip(names, reduced[3 + n_mods : 3 + 2 * n_mods]))
+        padding_micro_batches = int(reduced[3 + 2 * n_mods])
+        dummy_items = int(reduced[4 + 2 * n_mods])
+        step_time_sum, *global_seqlen_sq = reduced[5 + 2 * n_mods :]
 
         flops_achieved = total_flops / delta_time if delta_time else 0
-        flops_promised = get_device_flops() * self.world_size
+        device_flops = get_device_flops()
+        flops_known = float(math.isfinite(device_flops) and device_flops > 0)
+        flops_promised = device_flops * self.world_size
         mfu = flops_achieved / flops_promised if flops_promised else 0
 
         self.consume_chunks += real_global_batch_size
@@ -191,7 +256,18 @@ class OmniEnvironMeter:
         metrics: Dict[str, Any] = {"consumed_chunk_num": self.consume_chunks}  # global real training samples
         # With no metered module the FLOPs are unmeasured, not zero.
         if names:
-            metrics.update({"flops_achieved(T)": flops_achieved, "flops_promised(T)": flops_promised, "mfu": mfu})
+            metrics.update(
+                {
+                    "flops_achieved(T)": flops_achieved,
+                    "flops_promised(T)": flops_promised,
+                    "mfu": mfu,
+                    "environ/flops_known": flops_known,
+                }
+            )
+        if padding_micro_batches > 0:
+            metrics["environ/padding_micro_batches"] = padding_micro_batches
+        if dummy_items > 0:
+            metrics["omni/dummy_items"] = dummy_items
 
         # Per-module token statistics (no cross-module merge → no double count).
         for name in names:
@@ -204,7 +280,21 @@ class OmniEnvironMeter:
             # avg_seq_len: this module's tokens per configured sample slot (global_batch_size).
             metrics[prefix + "avg_seq_len"] = tokens_m / self.global_batch_size if self.global_batch_size else 0
 
-        metrics.update(compute_device_memory_metrics())
+        skew = {"omni/flops_max_over_mean": (total_flops_local, total_flops)}
+        for i, name in enumerate(names):
+            skew[f"trace/{name}/tokens_max_over_mean"] = (tokens[i], global_tokens[name])
+        for i, name in enumerate(names):
+            skew[f"trace/{name}/seqlen_sq_max_over_mean"] = (seqlen_sq[i], global_seqlen_sq[i])
+        metrics.update(
+            _memory_and_skew_metrics(
+                compute_device_memory_metrics,
+                step_compute_s=step_compute_s,
+                data_wait_s=data_wait_s,
+                step_time_sum=step_time_sum,
+                dp_size=num_ranks,
+                skew=skew,
+            )
+        )
 
         if self.enable_multisource:
             # The tracker step is a DP collective, so every rank enters it, and the
@@ -222,8 +312,7 @@ class OmniEnvironMeter:
                 per_sample_seqlens = module_metrics[source][1]
             metrics.update(self.multisource_tracker.step(self.batch_ds_idx, per_sample_seqlens))
 
-        self.batch_count = 0
-        self.batch_ds_idx = []
+        self.reset()
 
         if self.empty_cache_steps > 0 and global_step % self.empty_cache_steps == 0:
             empty_cache()

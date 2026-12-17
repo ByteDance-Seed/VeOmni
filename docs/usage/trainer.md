@@ -229,3 +229,39 @@ denominator. In particular, do not compare it across SP configurations for
 objectives whose collator does not shift labels, or treat it as the exact DPO,
 classification, or MTP target count. Token throughput uses the step timer,
 which starts after meter input collection and does not include its overhead.
+
+## Native Telemetry, Diagnostics, and Profiler Summaries
+
+When `train.metrics.enable=true` (enabled by default) and `train.checkpoint.output_dir` (`train.output_dir`) is set, the trainer writes structured JSON telemetry directly into `output_dir`:
+
+- **`run_manifest.json`** (rank 0 at `on_train_begin`): captures repo-rooted git provenance (`git_commit`, `git_dirty`, `git_dirty_count`, `git_dirty_files`, `git_diff_sha1`), hardware (`device_name`, `peak_tflops_per_gpu`, `flops_known`), parallel topology (`dp_size`, `fsdp_mode`, `tp_size`, `ep_size`, `ulysses_size`), model parameter counts and bound `VeomniOp` implementations (`model.ops_bound`), memory-saving settings, batching configuration, caching-allocator settings (`allocator`), secret-redacted runtime `env` snapshot, and pre-step `startup_timing` (`dist_setup_s`, `model_build_s`, `dataloader_init_s`, `ckpt_load_s`).
+- **`metrics.jsonl`** (rank 0 per step, flushed immediately): records loss and `grad_norm` finiteness, exact `grad_clipped`, zero-GPU-overhead `grad_norm_spike` and `loss_spike` flags (`AdaptiveRobustSpikeDetector`), host phase timings (`data_wait_s`, `fwd_bwd_s`, `optim_s`, `ckpt_s`, `profile_s`), cross-rank `straggler_ratio` and `straggler_imbalance_ratio` (`max/mean`), throughput (`tokens_per_s`, `tflops_per_gpu`, `mfu_pct`), per-step and lifetime device/driver memory (`step_peak_allocated_gb`, `step_peak_reserved_gb`, `device_used_gb`, `peak_device_used_gb`, `non_pytorch_gb`, `headroom_gb`, `allocator_headroom_gb`, `frag_ratio`, `inactive_split_peak_gb`, `step_alloc_retries`, `step_device_allocs`, `step_device_frees`, `step_ooms`, `proc_rss_gb`, `cpu_used_gb`, `cpu_avail_gb`, `cpu_used_pct`), `torch.compile` and Triton compile/load deltas (`frames_compiled_delta`, `triton_compiles_delta`, `triton_cache_hits_delta`, `triton_loads_delta`, `triton_load_ms`), optional `multimodal` token/FLOP skew metrics, and optional `diagnostics` when `train.metrics.diagnostic_interval > 0`.
+- **`run_summary.json`** (rank 0 at `on_train_end`): aggregates steady-state `p50`, `p90`, `p95`, `mean`, `min`, `max`, and `cv` for `step_time_s`, `tokens_per_s`, `tflops_per_gpu`, `mfu_pct`, and `grad_norm` (automatically excluding initial warmup steps `train.metrics.steady_warmup_steps` and `profiler_active` steps), structured `vram`, `host_memory`, `stability`, and `startup_timing` blocks, plus clean-steady-interval leak slopes (`outside_allocator_leak_mb_per_step`, `proc_rss_steady_leak_mb_per_step`) that exclude transitions straddling `profiler_active` steps. Set `train.metrics.sync_steady_window=true` when `train.sync_each_train_step=false` to synchronize device boundaries once around the steady-state window.
+- **`comm_audit_summary.json`** (rank 0 when `train.comm_audit.enable=true`): records collective call counts, payload bytes, `<4KB` small-message counts, ProcessGroup route labels, and variable `all_to_all_single` split skew over the half-open window `[train.comm_audit.start_step, train.comm_audit.end_step)`.
+- **`crash_rank_<r>.json`** (rank-local on uncaught exception or OOM): written with zero distributed collectives so single-rank failures never hang collectives; records `phase`, `is_oom`, offending micro-batch shapes and `cu_seq_lens_q` metadata, local allocator and driver counters (`device_used_gb`, `non_pytorch_gb`, `driver_free_gb`, `num_alloc_retries`, `inactive_split_bytes`, `inactive_split_peak_gb`, `large_pool_reserved_gb`, `small_pool_reserved_gb`, `num_ooms`, `allocator_conf`), host RAM, and compact traceback before re-raising.
+
+### Low-Frequency Optimizer Diagnostics & Collective Route Audit
+
+- **Optimizer & Modality Health (`train.metrics.diagnostic_interval`)**: disabled by default (`0`). Setting `--train.metrics.diagnostic_interval=100` runs a placement-deduplicated, chunked FSDP2 Adam moment check (`adam_underflow_ratio`, `adam_extreme_ratio_count`, `adam_max_update_ratio`, `adam_update_rms`) and per-modality weight/grad norms (`vision`, `audio`, `connector`, `language`) every `N` steps across `DTensor`, HSDP, ExtraParallel, `SwapAdamW`, and nested `MultiOptimizer` topologies.
+- **Bounded-Window Collective Audit (`train.comm_audit.*`)**: opt-in via `--train.comm_audit.enable=true --train.comm_audit.start_step=2 --train.comm_audit.end_step=5` to audit distributed collectives and `ProcessGroup` routing over `[start_step, end_step)`.
+
+### Quantitative RSI & Regression Gate (`veomni/utils/rsi_gate.py`)
+
+Compare a candidate run directory against a baseline run directory across manifest compatibility, correctness/spikes/Adam invariants, runtime hygiene, VRAM/outside-allocator leaks, host memory/`p95` tail latency, and RSI speedup or VRAM win criteria:
+
+```bash
+python3 -m veomni.utils.rsi_gate <baseline_dir> <candidate_dir> --mode rsi --output <candidate_dir>/gate_verdict.json
+```
+
+Use `--strict-math` for pure systems/overlap changes and `--mode regression` for non-regression CI verification (`PASS`/`FAIL`; exits `0` on `KEEP`/`PASS` and `1` on `REVERT`/`FAIL`).
+
+### Interval-Union Profiler Summaries
+
+When `train.profile.enable=true`, `create_profiler()` automatically summarizes exported Chrome/Ascend traces into `<trace_dir>/profile_summary_rank<r>_<stem>.json` and `<trace_dir>/profile_summary_latest.json` (from rank 0). Multi-stream compute, collective communication, and memory copy intervals are merged via interval union (`veomni/utils/profile_summary.py`) rather than raw duration sums, reporting `compute_union_ms`, `comm_union_ms`, `comm_overlapped_ms`, `comm_exposed_pct`, `memcpy_exposed_ms`, `gpu_idle_exposed_pct`, `host_sync_total_ms`, sub-category breakdowns, and `top_kernels` / `top_comm_kernels`.
+
+You can also summarize any historical `.json`, `.pt.trace.json.gz`, or Ascend profiler output directory standalone:
+
+```bash
+python3 -m veomni.utils.profile_summary <trace.pt.trace.json.gz> --out <summary.json> --top-k 15
+```
+
