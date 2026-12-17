@@ -70,8 +70,8 @@ def test_packed_train_graph_is_a_dag_of_pack_nodes():
     graph = TrainingGraph(spec)
     names = [node.name for node in graph.iter_nodes()]
     assert names[0] == "qwen3vl_text_encoder.encode"
-    assert "qwen3vl_vision" in names
-    assert "qwen3vl_llm" in names
+    assert "qwen3vl_vision.forward" in names
+    assert "qwen3vl_llm.forward" in names
     assert "qwen3vl_text_encoder.decode" in names
 
 

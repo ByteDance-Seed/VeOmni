@@ -237,6 +237,8 @@ class OmniModelRuntime:
         self.omni_model_runtime_args = omni_model_runtime_args
         self.train_args = train_args
         self.hf_source = hf_source
+        if ":" in parallel_state_prefix:
+            raise ValueError(f"parallel_state_prefix must not contain ':', got {parallel_state_prefix!r}.")
         self._parallel_state_prefix = parallel_state_prefix
         self.optimizer: MultiOptimizer | None = None
         self.lr_scheduler: MultiLRScheduler | None = None

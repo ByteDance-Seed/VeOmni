@@ -525,8 +525,9 @@ class OmniTrainer:
         micro_batch = self.preforward(micro_batch)
 
         # Forward: spill activations to CPU (if enabled) + batch-invariant ops.
+        hook_prefix = getattr(self.args.train, "hook_prefix", "carrier")
         with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-            result: Dict[str, Any] = self.model.forward(micro_batch, hook_prefix=self.args.train.hook_prefix)
+            result: Dict[str, Any] = self.model.forward(micro_batch, hook_prefix=hook_prefix)
 
         total_loss: torch.Tensor = result["loss"]
         loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})

@@ -650,19 +650,31 @@ class DeepseekV41LlmConverter:
 
 def _quantize_expert_slab_local(
     local: torch.Tensor,
+    expert_dtype: str,
     block: int = QUANT_BLOCK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a local ``[E_local, out, in]`` expert slab to packed FP4 ``(weight, scale)``."""
+    """Quantize a local ``[E_local, out, in]`` expert slab to ``(weight, scale)``."""
     n_experts, out_dim, in_dim = local.shape
     if n_experts == 0:
+        if expert_dtype == "fp4":
+            return (
+                torch.empty((0, out_dim, in_dim // 2), dtype=torch.int8, device=local.device),
+                torch.empty((0, out_dim, in_dim // block), dtype=SCALE_DTYPE, device=local.device),
+            )
         return (
-            torch.empty((0, out_dim, in_dim // 2), dtype=torch.int8, device=local.device),
-            torch.empty((0, out_dim, in_dim // block), dtype=SCALE_DTYPE, device=local.device),
+            torch.empty((0, out_dim, in_dim), dtype=torch.float8_e4m3fn, device=local.device),
+            torch.empty((0, out_dim // block, in_dim // block), dtype=SCALE_DTYPE, device=local.device),
         )
-    packed_2d, scale_2d = quant_fp4_blockwise(local.reshape(-1, in_dim), block)
+    if expert_dtype == "fp4":
+        packed_2d, scale_2d = quant_fp4_blockwise(local.reshape(-1, in_dim), block)
+        return (
+            packed_2d.view(n_experts, out_dim, in_dim // 2),
+            scale_2d.view(n_experts, out_dim, in_dim // block),
+        )
+    pairs = [quant_fp8_blockwise(local[i], (block, block)) for i in range(n_experts)]
     return (
-        packed_2d.view(n_experts, out_dim, in_dim // 2),
-        scale_2d.view(n_experts, out_dim, in_dim // block),
+        torch.stack([p[0] for p in pairs], dim=0),
+        torch.stack([p[1] for p in pairs], dim=0),
     )
 
 
@@ -683,15 +695,16 @@ def _unpermute_ep_fsdp_dim0(full: torch.Tensor, mesh, placements) -> torch.Tenso
 
 def _quantize_expert_slab(
     tensor: torch.Tensor,
+    expert_dtype: str,
     *,
     should_quantize: Callable[[str], bool] | None,
     key: str,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Quantize a 3D stacked expert slab across EP ranks to packed FP4 ``(weight, scale)`` on the owner rank."""
+    """Quantize a 3D stacked expert slab across EP ranks and return ``(weight, scale)`` on the owner rank."""
     if not isinstance(tensor, DTensor):
         if should_quantize is not None and not should_quantize(key):
             return None
-        return _quantize_expert_slab_local(tensor, QUANT_BLOCK_SIZE)
+        return _quantize_expert_slab_local(tensor, expert_dtype, QUANT_BLOCK_SIZE)
 
     mesh = tensor.device_mesh
     placements = [
@@ -707,9 +720,9 @@ def _quantize_expert_slab(
     if not has_dim0_shard:
         if should_quantize is not None and not should_quantize(key):
             return None
-        return _quantize_expert_slab_local(local, QUANT_BLOCK_SIZE)
+        return _quantize_expert_slab_local(local, expert_dtype, QUANT_BLOCK_SIZE)
 
-    q_local, s_local = _quantize_expert_slab_local(local, QUANT_BLOCK_SIZE)
+    q_local, s_local = _quantize_expert_slab_local(local, expert_dtype, QUANT_BLOCK_SIZE)
     e_global = tensor.shape[0]
     q_shape = torch.Size((e_global, *q_local.shape[1:]))
     s_shape = torch.Size((e_global, *s_local.shape[1:]))
@@ -767,6 +780,7 @@ def _export_split_llm_weights(
         if cfg is not None
         else None
     )
+    expert_export_dtype = (ckpt_quant or {}).get("expert_dtype") or getattr(cfg, "expert_dtype", "fp4") or "fp4"
 
     # When fqn_to_index_mapping was loaded without scale keys (or was None) but
     # the module originated from a quantized split checkpoint, populate scale
@@ -822,7 +836,7 @@ def _export_split_llm_weights(
                 yield s_key, full_s
                 continue
             if tensor.ndim == 3:
-                res = _quantize_expert_slab(tensor, should_quantize=should_quantize, key=key)
+                res = _quantize_expert_slab(tensor, expert_export_dtype, should_quantize=should_quantize, key=key)
                 if res is None:
                     continue
                 yield key, res[0]

@@ -145,9 +145,9 @@ def _run_hook(raw: Any, hook_prefix: str, phase: str, method: str, payload: dict
         if legacy_fn is not None:
             return legacy_fn(method=method, **payload)
     else:
-        hook_fn = getattr(raw, attr, None)
-        if hook_fn is not None:
-            return hook_fn(method=method, **payload)
+        cls_attr = getattr(type(raw), attr, None)
+        if cls_attr is not None and cls_attr is not getattr(TrainingModuleMixin, f"dispatch_{phase}", None):
+            return getattr(raw, attr)(method=method, **payload)
     dispatch_fn = getattr(raw, f"dispatch_{phase}", None)
     if dispatch_fn is not None:
         return dispatch_fn(hook_prefix, method, **payload)

@@ -2030,9 +2030,10 @@ class TrainingMixin(TrainingModuleMixin):
             pad = -valid_len % ps.cp_size
             if pad:
                 tail = torch.arange(pad, device=pos.device, dtype=pos.dtype)
+                seq_slices = getattr(pos, "_sequence_slices", None)
                 pos = torch.cat([pos, tail.expand(pos.shape[0], -1)], dim=1)
-                if getattr(pos, "_sequence_slices", None) is not None:
-                    pos._sequence_slices = (*pos._sequence_slices, (valid_len, valid_len + pad))
+                if seq_slices is not None:
+                    pos._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
             shard = SequenceShard(
                 group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=pos, valid_len=valid_len
             )

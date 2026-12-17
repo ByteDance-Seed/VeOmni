@@ -430,20 +430,49 @@ _EXPERT_PROJ_TO_W = {
 }
 
 
+_PLAIN_FLOAT_DTYPES = (torch.float64, torch.float32, torch.bfloat16, torch.float16)
+
+
+def _cast_to_source_dtype(
+    key: str,
+    tensor: torch.Tensor,
+    source_dtypes: Mapping[str, torch.dtype] | None,
+) -> torch.Tensor:
+    if source_dtypes is None:
+        return tensor
+    target = source_dtypes.get(key)
+    if target is not None and tensor.dtype in _PLAIN_FLOAT_DTYPES and target in _PLAIN_FLOAT_DTYPES:
+        if tensor.dtype != target:
+            return tensor.to(target)
+    return tensor
+
+
 def export_llm_weights(
     model: torch.nn.Module,
     *,
     fp8_blocks: Mapping[str, tuple[int, int]],
     fp4_block: int | None,
+    source_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Lockstep GPU streaming export of ``deepseek_v41_llm`` in release format.
 
     Reuses :func:`veomni.models.checkpoint.convert.export_weights` for FSDP2
     unsharding, EP broadcast, and fused-expert splitting, then renames expert
-    projections to ``w1``/``w2``/``w3`` and applies FP8/FP4 blockwise
-    quantization matching the source release checkpoint.
+    projections to ``w1``/``w2``/``w3``, applies FP8/FP4 blockwise quantization
+    matching the source release checkpoint, and casts non-quantized floating
+    tensors to their source release dtypes.
     """
     from ....checkpoint.convert import export_weights as _export_weights
+
+    config = model.config
+    if getattr(config, "model_type", None) != "deepseek_v41_mtp" and (
+        config.num_hidden_layers != RELEASED_NUM_HIDDEN_LAYERS
+    ):
+        raise NotImplementedError(
+            f"Exporting a {config.num_hidden_layers}-layer DeepSeek-V4.1 llm in the release layout is not "
+            f"supported: the release has {RELEASED_NUM_HIDDEN_LAYERS} layers, and a shrunk stack is a "
+            "selection of them. Export the full model, or save the split checkpoint instead."
+        )
 
     for key, tensor in _export_weights(model):
         if ".mlp.experts." in key:
@@ -460,17 +489,17 @@ def export_llm_weights(
                     parts[-2] = _EXPERT_PROJ_TO_W[proj]
                     out_key = ".".join(parts)
                     if tensor.dtype == torch.int8 or fp4_block is None:
-                        yield out_key, tensor.contiguous().clone()
+                        yield out_key, _cast_to_source_dtype(out_key, tensor, source_dtypes).contiguous().clone()
                     else:
                         packed, w_scale = quant_fp4_blockwise(tensor.contiguous(), fp4_block)
                         yield out_key, packed
                         yield released_scale_name(out_key), w_scale
                     continue
-            yield key, tensor.clone()
+            yield key, _cast_to_source_dtype(key, tensor, source_dtypes).clone()
             continue
 
         if key.endswith("_scale") or key not in fp8_blocks or tensor.dtype == torch.float8_e4m3fn:
-            yield key, tensor
+            yield key, _cast_to_source_dtype(key, tensor, source_dtypes)
             continue
 
         weight, weight_scale = quant_fp8_blockwise(tensor, fp8_blocks[key])
@@ -530,19 +559,27 @@ def _token_map(source_path: str, config) -> dict[str, Any]:
     return {"token_map": build_ngram_token_map(source_path, config)}
 
 
-def _release_blocks(source_path: str, layout: OmniHFLayout) -> tuple[dict[str, tuple[int, int]], int | None]:
-    """The llm's quantization blocks as the release's scales have them, from its headers only.
+def _release_specs(
+    source_path: str, layout: OmniHFLayout
+) -> tuple[dict[str, tuple[int, int]], int | None, dict[str, torch.dtype]]:
+    """The llm's quantization blocks and plain-float source dtypes, from headers only.
 
     Returns each fp8 dense weight's ``(rows, cols)`` block under its module key,
-    and the fp4 experts' column block.
+    the fp4 experts' column block (``None`` for unquantized releases), and the
+    module-keyed source dtypes for non-quantized floating tensors.
     """
     specs = source_tensor_specs(source_path, read_source_weight_files(source_path))
     fp8_blocks: dict[str, tuple[int, int]] = {}
     fp4_blocks: set[int] = set()
+    source_dtypes: dict[str, torch.dtype] = {}
     for name, (dtype, shape) in specs.items():
-        scale = specs.get(released_scale_name(name)) if name.endswith(".weight") else None
-        routed = layout.route(name) if scale is not None else None
+        routed = layout.route(name)
         if routed is None or routed[0] not in (LLM, MTP):
+            continue
+        if dtype in _PLAIN_FLOAT_DTYPES:
+            source_dtypes[routed[1]] = dtype
+        scale = specs.get(released_scale_name(name)) if name.endswith(".weight") else None
+        if scale is None:
             continue
         scale_shape = scale[1]
         if ".mlp.experts." in routed[1]:
@@ -553,7 +590,7 @@ def _release_blocks(source_path: str, layout: OmniHFLayout) -> tuple[dict[str, t
             fp8_blocks[routed[1]] = (shape[0] // scale_shape[0], shape[1] // scale_shape[1])
     if len(fp4_blocks) > 1:
         raise ValueError(f"{source_path}: experts mix fp4 column blocks {sorted(fp4_blocks)}.")
-    return fp8_blocks, fp4_blocks.pop() if fp4_blocks else None
+    return fp8_blocks, (fp4_blocks.pop() if fp4_blocks else None), source_dtypes
 
 
 def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
@@ -564,16 +601,16 @@ def build_deepseek_v41_hf_layout(source_path: str) -> OmniHFLayout:
     num_stages = text_config.get("num_nextn_predict_layers", 0) or 0
 
     @functools.cache
-    def release_blocks() -> tuple[dict[str, tuple[int, int]], int | None]:
-        return _release_blocks(source_path, layout)
+    def release_specs() -> tuple[dict[str, tuple[int, int]], int | None, dict[str, torch.dtype]]:
+        return _release_specs(source_path, layout)
 
     def llm_export(model, state):
-        fp8_blocks, fp4_block = release_blocks()
+        fp8_blocks, fp4_block, _ = release_specs()
         return export_llm_state(model, state, fp8_blocks=fp8_blocks, fp4_block=fp4_block)
 
     def llm_export_weights(model):
-        fp8_blocks, fp4_block = release_blocks()
-        return export_llm_weights(model, fp8_blocks=fp8_blocks, fp4_block=fp4_block)
+        fp8_blocks, fp4_block, source_dtypes = release_specs()
+        return export_llm_weights(model, fp8_blocks=fp8_blocks, fp4_block=fp4_block, source_dtypes=source_dtypes)
 
     layout = OmniHFLayout(
         modules={

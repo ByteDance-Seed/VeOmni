@@ -114,6 +114,14 @@ def test_custom_hook_prefix_registration_dispatch_and_validation():
         def _streaming_post(self, **outputs):
             return {"post": "streaming", **outputs}
 
+        @pre_forward("forward", prefix="dispatch")
+        def _dispatch_pre(self, **kwargs):
+            return {"tag": "dispatch", **kwargs}
+
+        @post_forward("forward", prefix="dispatch")
+        def _dispatch_post(self, **outputs):
+            return {"post": "dispatch", **outputs}
+
     class _PassThroughModule(TrainingModuleMixin, nn.Module):
         supported_hook_prefixes = ("carrier", "streaming")
 
@@ -135,6 +143,8 @@ def test_custom_hook_prefix_registration_dispatch_and_validation():
     assert run_post_forward(mod, "packed", "forward", {"y": 2}) == {"post": "packed", "y": 2}
     assert run_pre_forward(mod, "streaming", "forward", {"x": 1}) == {"tag": "streaming", "x": 1}
     assert run_post_forward(mod, "streaming", "forward", {"y": 2}) == {"post": "streaming", "y": 2}
+    assert run_pre_forward(mod, "dispatch", "forward", {"x": 1}) == {"tag": "dispatch", "x": 1}
+    assert run_post_forward(mod, "dispatch", "forward", {"y": 2}) == {"post": "dispatch", "y": 2}
 
     legacy = _LegacyOverrideModule()
     assert run_pre_forward(legacy, "carrier", "forward", {"x": 1}) == {"legacy_pre": "forward", "x": 1}
