@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from scripts.ci.accelerator.launch_plan import LaunchSpec
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import cann as dsv41_cann
 from veomni.ops.kernels.dsa.indexer.deepseek_v41 import eager as dsv41_eager
 from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
@@ -84,8 +84,12 @@ def test_cann_wrapper_falls_back_cleanly_to_eager():
     rs = torch.zeros(S, dtype=torch.int32)
     re = torch.arange(1, S + 1, dtype=torch.int32).clamp(max=C)
 
-    out_cann = dsv41_cann.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, candidate_block_size=4, candidate_topk_blocks=2)
-    out_eager = dsv41_eager.wrapper(q, k, w, rs, re, topk, is_candidate_source=True, candidate_block_size=4, candidate_topk_blocks=2)
+    out_cann = dsv41_cann.wrapper(
+        q, k, w, rs, re, topk, is_candidate_source=True, candidate_block_size=4, candidate_topk_blocks=2
+    )
+    out_eager = dsv41_eager.wrapper(
+        q, k, w, rs, re, topk, is_candidate_source=True, candidate_block_size=4, candidate_topk_blocks=2
+    )
     assert torch.equal(out_cann[0], out_eager[0])
     assert out_cann[1] is None and out_eager[1] is None
     assert torch.equal(out_cann[2], out_eager[2])
@@ -104,8 +108,15 @@ def test_cann_wrapper_dispatches_under_grad_enabled_and_preserves_fp32_weights()
 
     class _FakeOps:
         def lightning_indexer(self, q_in, k_in, w_in, k_topk, **kwargs):
-            seen_calls.append((q_in.shape, k_in.shape, w_in.dtype, float(w_in[0, 0, 0].item()), k_topk, kwargs["cmp_ratio"]))
-            sel = torch.arange(k_topk, dtype=torch.int32).view(1, 1, 1, k_topk).expand(1, q_in.shape[1], 1, k_topk).clone()
+            seen_calls.append(
+                (q_in.shape, k_in.shape, w_in.dtype, float(w_in[0, 0, 0].item()), k_topk, kwargs["cmp_ratio"])
+            )
+            sel = (
+                torch.arange(k_topk, dtype=torch.int32)
+                .view(1, 1, 1, k_topk)
+                .expand(1, q_in.shape[1], 1, k_topk)
+                .clone()
+            )
             return sel, None
 
     with (
@@ -209,9 +220,9 @@ def test_cann_wrapper_real_npu_visibility_padding_and_parity():
     pos = torch.arange(C, device=device).unsqueeze(0)
     valid = (pos >= lo) & (pos < hi)
     per_head = torch.einsum("bmhd,bcd->bmhc", q[:, sample_rows].float(), k.float()).relu()
-    ref_scores = (per_head * w[:, sample_rows].float().unsqueeze(-1)).sum(dim=2).masked_fill(~valid.unsqueeze(0), -1e30)
+    ref_scores = (
+        (per_head * w[:, sample_rows].float().unsqueeze(-1)).sum(dim=2).masked_fill(~valid.unsqueeze(0), -1e30)
+    )
     ref_idx = ref_scores[0].topk(topk, dim=-1).indices
 
     assert torch.equal(idx_2d[sample_rows].sort(dim=-1).values, ref_idx.to(torch.int32).sort(dim=-1).values)
-
-
