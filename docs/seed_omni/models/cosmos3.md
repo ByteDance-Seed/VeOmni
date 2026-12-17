@@ -121,7 +121,7 @@ Where each step of the data pipeline happens:
 | CFG dropout: one prompt in ten becomes empty | dataset preprocessor, a per-sample draw | `mm_configs.cfg_dropout_rate`, `mm_configs.cfg_dropout_seed` |
 | Decode every source frame | SeedOmni video loader | `mm_configs.fps: null`, no `max_frames` |
 | Stitch video items that carry `_stitch_row` into one clip and drop the other camera items. A clip without that meta is unchanged | `cosmos3_vae` preprocessor | `_stitch_row`, `_stitch_col`, and `_stitch_size` or `_stitch_scale` on each camera item |
-| Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. A decoded clip already at `sample_fps` and already `4k + 1` is kept whole, so a 33-frame or 17-frame action window stays that length. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.model_config` |
+| Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. A decoded clip already at `sample_fps` and already `4k + 1` is kept whole, so a 33-frame or 17-frame action window stays that length. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.processor_config` |
 | Map to `[-1, 1]` and resize to a multiple of 32 (VAE stride 16 x patch 2) | `cosmos3_vae` preprocessor | — |
 | Chat template with the generation prompt, truncate to 2048, append `[eos, <\|vision_start\|>]` | `cosmos3_text_encoder` preprocessor | `max_sequence_length` |
 
@@ -300,7 +300,7 @@ python tasks/omni/infer_omni.py "$cfg" \
 python tasks/omni/infer_omni.py "$cfg" \
   --infer.prompt '<task>' --infer.videos /path/to/clip.mp4 \
   --model.model_config.infer_type forward_dynamics \
-  --model.model_config.modules.cosmos3_vae.model_config.max_frames 61 \
+  --model.model_config.modules.cosmos3_vae.processor_config.max_frames 61 \
   --infer.generation_kwargs.action_path /path/to/action.json \
   --infer.generation_kwargs.domain_id 2 --infer.generation_kwargs.raw_action_dim 9 \
   --infer.generation_kwargs.num_inference_steps 30 --infer.generation_kwargs.guidance_scale 1.0

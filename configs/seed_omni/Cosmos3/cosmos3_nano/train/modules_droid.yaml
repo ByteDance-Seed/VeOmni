@@ -9,7 +9,7 @@ cosmos3_text_encoder:
 cosmos3_vae:
   model_path: cosmos3_vae
   accelerator: {gradient_checkpointing: {enable: false}}
-  model_config:
+  processor_config:
     # The preprocessor cuts the window (33 frames for wam, 17 for forward
     # dynamics) at 15 fps. A window already at that rate and already 4k+1 is
     # kept whole, so the action steps stay aligned with those frames.

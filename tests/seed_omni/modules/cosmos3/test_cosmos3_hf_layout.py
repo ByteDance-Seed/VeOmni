@@ -18,6 +18,8 @@ from veomni.models.seed_omni.modules.cosmos3 import hf_layout as hf_layout_modul
 from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import Cosmos3FlowConnector
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import ACTION, COSMOS3_HF_LAYOUT, FLOW, MOT, TEXT, VAE
 from veomni.models.seed_omni.modules.cosmos3.mot.modeling import Cosmos3Mot
+from veomni.models.seed_omni.processing_omni import OmniProcessor
+from veomni.models.seed_omni.utils.conversation import ConversationItem
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import (
     OMNI_HF_LAYOUT_DETECTORS,
@@ -26,7 +28,7 @@ from veomni.models.seed_omni.utils.hf_layout import (
     save_hf_source_checkpoint,
 )
 
-from .test_cosmos3 import TINY_MOT, _modules
+from .test_cosmos3 import TINY_MOT, _clip_item, _modules
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -253,12 +255,26 @@ def test_recipe_resolves_direct_checkpoint(
     if scenario in ("forward_dynamics", "inverse_dynamics"):
         argv += ["--model.model_config.infer_type", scenario]
     if scenario == "forward_dynamics":
-        argv += ["--model.model_config.modules.cosmos3_vae.model_config.max_frames", "61"]
+        argv += ["--model.model_config.modules.cosmos3_vae.processor_config.max_frames", "61"]
     monkeypatch.setattr(sys, "argv", argv)
     args = parse_omni_args(OmniArguments, preload_path_fields=("model.model_config.modules",))
     runtime = build_omni_model_runtime_args(args, for_inference=scenario is not None)
     assert read_hf_source(runtime.seed_omni_model_path).model_type == "cosmos3_omni"
     assert set(runtime.modules) == expected
+    if scenario != "t2v":
+        vae = runtime.modules[VAE]
+        assert vae.processor_config["sample_fps"] == (15 if ACTION in expected else 5)
+        assert vae.processor_config.keys().isdisjoint(vae.model_config or {})
+        # Exercise the same worker construction as training and inference, including the FD CLI override.
+        processor = OmniProcessor.from_config(runtime.to_hf_config(), checkpoint_root=runtime.resolved_model_path)
+        frames = 65 if scenario is not None else 33
+        clip = _clip_item(frames, 32, 32, fps=15.0)
+        prompt = ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")
+        processor.preprocess_batch({"conversation_list": [[prompt, clip]]}, inference=scenario is not None)
+        if scenario is not None:
+            assert clip.value.shape[1] == (61 if scenario == "forward_dynamics" else 17)
+        else:
+            assert clip.value.shape[1] == (33 if ACTION in expected else 9)
     if scenario is not None:
         assert runtime.infer_type == scenario
         assert args.data.train_path == ""
@@ -266,9 +282,7 @@ def test_recipe_resolves_direct_checkpoint(
             assert module.accelerator.fsdp_config.fsdp_mode == "eager"
             assert not module.accelerator.gradient_checkpointing.enable
         if ACTION in expected:
-            vae = runtime.modules[VAE].model_config
-            assert vae["sample_fps"] == runtime.generation_kwargs["action_fps"] == 15
-            assert vae["max_frames"] == (61 if scenario == "forward_dynamics" else 17)
+            assert runtime.generation_kwargs["action_fps"] == 15
 
 
 def test_cosmos3_detection_is_registered_not_hardcoded():

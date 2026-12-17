@@ -6,7 +6,7 @@ cosmos3_vae:
   accelerator:
     gradient_checkpointing:
       enable: false
-  model_config:
+  processor_config:
     sample_fps: 5
     min_frames: 5
     max_frames: 117

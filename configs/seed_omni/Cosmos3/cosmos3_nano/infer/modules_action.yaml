@@ -3,7 +3,7 @@ cosmos3_text_encoder:
   model_path: cosmos3_text_encoder
 cosmos3_vae:
   model_path: cosmos3_vae
-  model_config:
+  processor_config:
     sample_fps: 15
     min_frames: 5
     # WAM and inverse dynamics. Override this cap to 61 for forward dynamics.

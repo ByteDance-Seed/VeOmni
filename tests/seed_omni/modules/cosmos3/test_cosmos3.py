@@ -670,9 +670,20 @@ def _clip_item(frames: int, height: int, width: int, stride: int = 1, fps: float
     )
 
 
+def test_vae_sampling_settings_belong_to_the_processor() -> None:
+    config = Cosmos3VaeConfig()
+    processor = Cosmos3VaePreprocessor(config)
+    assert (processor.sample_fps, processor.min_frames, processor.max_frames) == (5.0, 5, 117)
+    assert (processor.frame_factor, processor.frame_factor_remainder) == (4, 1)
+    fields = {"sample_fps", "min_frames", "max_frames", "frame_factor", "frame_factor_remainder"}
+    assert fields.isdisjoint(config.to_dict())
+    with pytest.raises(ValueError, match="frame_factor_remainder"):
+        Cosmos3VaePreprocessor(config, frame_factor=4, frame_factor_remainder=4)
+
+
 @pytest.mark.parametrize("frames", [17, 33])
 def test_vae_preserves_fixed_action_windows_only(frames: int) -> None:
-    processor = Cosmos3VaePreprocessor(Cosmos3VaeConfig(sample_fps=15.0, max_frames=117))
+    processor = Cosmos3VaePreprocessor(Cosmos3VaeConfig(), sample_fps=15.0, max_frames=117)
     item = _clip_item(frames, 32, 32, fps=15.0)
     item.meta[ACTION_WINDOW_FRAMES_KEY] = frames
     assert processor.select_frames(item)[0].shape[0] == frames
@@ -703,10 +714,7 @@ def test_vae_preprocessor_stitches_camera_items_before_selecting_frames():
     from veomni.data.seed_omni.utils.video import VideoInputs
 
     preprocessor = Cosmos3VaePreprocessor(
-        Cosmos3VaeConfig(
-            vae_config={"scale_factor_spatial": 16, "scale_factor_temporal": 4},
-            sample_fps=5.0,
-        )
+        Cosmos3VaeConfig(vae_config={"scale_factor_spatial": 16, "scale_factor_temporal": 4}), sample_fps=5.0
     )
     left, right = _clip_item(5, 32, 32, fps=5.0), _clip_item(5, 32, 32, fps=5.0)
     left.value.video.fill_(3)
@@ -1482,7 +1490,7 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     droid = args.model.launcher_config("modules")
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
-    assert droid["cosmos3_vae"]["model_config"]["sample_fps"] == 15
+    assert droid["cosmos3_vae"]["processor_config"]["sample_fps"] == 15
 
 
 def test_only_action_recipes_include_the_action_module():

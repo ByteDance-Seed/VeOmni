@@ -79,16 +79,26 @@ def prefix_frame_indices(
 
 
 class Cosmos3VaePreprocessor(ModulePreprocessorBase):
-    def __init__(self, config: Cosmos3VaeConfig, **kwargs: Any) -> None:
-        del kwargs
+    def __init__(
+        self,
+        config: Cosmos3VaeConfig,
+        *,
+        sample_fps: float = 5.0,
+        min_frames: int = 5,
+        max_frames: int = 117,
+        frame_factor: int = 4,
+        frame_factor_remainder: int = 1,
+    ) -> None:
+        if not 0 <= frame_factor_remainder < frame_factor:
+            raise ValueError(f"frame_factor_remainder must be in [0, {frame_factor}), got {frame_factor_remainder}.")
         self.spatial_scale = config.spatial_scale
         self.temporal_scale = config.temporal_scale
         self.latent_patch_size = config.latent_patch_size
-        self.sample_fps = config.sample_fps
-        self.min_frames = config.min_frames
-        self.max_frames = config.max_frames
-        self.frame_factor = config.frame_factor
-        self.frame_factor_remainder = config.frame_factor_remainder
+        self.sample_fps = sample_fps
+        self.min_frames = min_frames
+        self.max_frames = max_frames
+        self.frame_factor = frame_factor
+        self.frame_factor_remainder = frame_factor_remainder
 
     @classmethod
     def from_pretrained(

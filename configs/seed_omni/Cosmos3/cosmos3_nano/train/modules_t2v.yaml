@@ -9,7 +9,7 @@ cosmos3_text_encoder:
 cosmos3_vae:
   model_path: cosmos3_vae
   accelerator: {gradient_checkpointing: {enable: false}}
-  model_config:
+  processor_config:
     # sample_fps frames per second of clip, aligned to 4k+1 (k+1 latent frames) within
     # [min_frames, max_frames], read as a fixed-stride prefix of the source clip.
     sample_fps: 5
