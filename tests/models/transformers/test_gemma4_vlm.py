@@ -18,6 +18,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch.utils._pytree import tree_map_only
+from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
 
@@ -243,6 +244,41 @@ def test_gemma4_static_visual_prefill():
     torch.testing.assert_close(static.logits, dynamic.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
+def test_gemma4_media_rejects_4d_attention_mask():
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
+    length = data["input_ids"].shape[1]
+    data["attention_mask"] = torch.ones(1, 1, length, length, device=get_device_type())
+    with pytest.raises(ValueError, match="2D attention_mask"):
+        model(**data, use_cache=False)
+
+
+@torch.no_grad()
+def test_gemma4_visual_prefill_after_cached_prefix():
+    torch.manual_seed(82)
+    model = _model().eval().to(get_device_type())
+    data = _on_device(_sample("image"))
+    ids = data["input_ids"]
+    full = model(**data, use_cache=False)
+    split = 2
+    prefix, rest = ids[:, :split], ids[:, split:]
+    for attention_mask in (None, torch.ones_like(ids)):
+        cache = DynamicCache()
+        model(input_ids=prefix, cache=cache, use_cache=True)
+        kwargs = dict(
+            input_ids=rest,
+            mm_token_type_ids=data["mm_token_type_ids"][:, split:],
+            pixel_values=data["pixel_values"],
+            image_position_ids=data["image_position_ids"],
+            cache=cache,
+            use_cache=True,
+        )
+        if attention_mask is not None:
+            kwargs["attention_mask"] = attention_mask
+        cached = model(**kwargs)
+        torch.testing.assert_close(cached.logits, full.logits[:, split:], atol=EAGER_ATOL, rtol=EAGER_RTOL)
+
+
 def test_gemma4_media_beam_order():
     model = _model().eval().to(get_device_type())
     ids = torch.tensor([[120, 120, 5, 120, 120, 5], [121, 121, 5, 121, 121, 5], [120, 120, 5, 121, 121, 5]])
@@ -295,8 +331,7 @@ def test_gemma4_transform(monkeypatch):
     assert feature["image_mask"].sum() == 2
     labels = feature["labels"]
     assert labels[labels != -100].tolist() == [ord(c) for c in "red!"]
-    with pytest.raises(ValueError, match="max_seq_len"):
-        fn(sample, max_seq_len=3)
+    assert fn(sample, max_seq_len=3) == []
     with pytest.raises(ValueError, match="Missing"):
         fn(dict(messages=messages, images=[]))
 

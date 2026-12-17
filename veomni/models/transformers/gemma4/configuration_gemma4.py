@@ -103,9 +103,15 @@ class Gemma4TextConfig(VeOmniPretrainedConfig, _Gemma4TextConfig):
         field_names = {field.name for field in fields(cls)}
         geometry = {"global_head_dim", "num_global_key_value_heads"}
         merged = dict(config_dict)
+        # is_causal is derived from use_bidirectional_attention in __post_init__; drop the stale serialized value.
+        merged.pop("is_causal", None)
+        attention_k_eq_v_changed = "attention_k_eq_v" in kwargs and kwargs["attention_k_eq_v"] != merged.get(
+            "attention_k_eq_v"
+        )
         if "per_layer_config" not in kwargs and (
             geometry.intersection(kwargs)
             or ("layer_types" in kwargs and kwargs["layer_types"] != merged.get("layer_types"))
+            or attention_k_eq_v_changed
         ):
             # Rebuild serialized full-attention overrides even if the depth is unchanged.
             cls._carry_over_full_attention_geometry(merged.pop("per_layer_config", None), merged)

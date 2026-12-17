@@ -466,6 +466,25 @@ def test_gemma4_packed_rejects_cache(prebuilt_mask, use_cache):
         )
 
 
+def test_gemma4_config_reload_recomputes_derived_fields():
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    payload = _tiny_config().to_dict()
+    bidirectional = Gemma4TextConfig.from_dict(payload, use_bidirectional_attention="all")
+    saved = bidirectional.to_dict()
+    assert saved["is_causal"] is False
+    causal = Gemma4TextConfig.from_dict(saved, use_bidirectional_attention=None)
+    assert causal.use_bidirectional_attention is None
+    assert getattr(causal, "is_causal", True) is True
+
+    reloaded = Gemma4TextConfig.from_dict(payload, attention_k_eq_v=False)
+    fresh = Gemma4TextConfig.from_dict(
+        {key: value for key, value in payload.items() if key != "per_layer_config"}, attention_k_eq_v=False
+    )
+    assert reloaded.per_layer_config[5].head_dim == 32
+    assert reloaded.per_layer_config[5].num_key_value_heads == fresh.per_layer_config[5].num_key_value_heads == 2
+
+
 def test_gemma4_shared_kv_checkpointing():
     torch.manual_seed(2)
     model = _build_ours(_shared_kv_config()).train()
@@ -478,6 +497,15 @@ def test_gemma4_shared_kv_checkpointing():
 
     with pytest.raises(ValueError, match="reentrant"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    with pytest.raises(ValueError, match="reentrant"):
+        model.activation_checkpointing_enable({"use_reentrant": True})
+    # An empty kwargs dict falls back to reentrant in torch; shared KV must still force non-reentrant.
+    model.activation_checkpointing_enable({})
+    model(ids, labels=ids, use_cache=False).loss.backward()
+    for weight, grad in zip(producers, expected, strict=True):
+        assert grad is not None and weight.grad is not None
+        torch.testing.assert_close(weight.grad, grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+    model.zero_grad(set_to_none=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model(ids, labels=ids, use_cache=False).loss.backward()
     for weight, grad in zip(producers, expected, strict=True):

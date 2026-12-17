@@ -565,7 +565,8 @@ def process_sample_gemma4(sample, processor, position_id_func, max_seq_len=8192,
     if any(n != len(sample.get(k + "s") or []) for k, n in seen.items()):
         raise ValueError("Gemma 4 media counts do not match the conversation.")
     if len(ids) > max_seq_len:
-        raise ValueError("Gemma 4 conversation exceeds max_seq_len; truncation may split a visual block.")
+        # Truncation may split a visual block, so skip the sample instead.
+        return []
     input_ids = torch.tensor(ids)
     labels = torch.tensor(targets)
     image_mask = input_ids == processor.image_token_id

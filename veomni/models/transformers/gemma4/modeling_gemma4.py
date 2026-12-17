@@ -677,10 +677,11 @@ class Gemma4PreTrainedModel(PreTrainedModel):
     def activation_checkpointing_enable(self, activation_checkpointing_kwargs=None, every_n_layers=1, offload=False):
         # Reentrant checkpointing runs the KV producer under no_grad. Its
         # side-channel dictionary cannot carry gradients back from reuse layers.
-        if getattr(self.config.get_text_config(), "num_kv_shared_layers", 0) and (
-            activation_checkpointing_kwargs or {}
-        ).get("use_reentrant", False):
-            raise ValueError("Gemma4 shared KV requires non-reentrant activation checkpointing.")
+        if getattr(self.config.get_text_config(), "num_kv_shared_layers", 0):
+            activation_checkpointing_kwargs = dict(activation_checkpointing_kwargs or {})
+            if activation_checkpointing_kwargs.get("use_reentrant", False):
+                raise ValueError("Gemma4 shared KV requires non-reentrant activation checkpointing.")
+            activation_checkpointing_kwargs["use_reentrant"] = False
         return super().activation_checkpointing_enable(activation_checkpointing_kwargs, every_n_layers, offload)
 
     @torch.no_grad()
@@ -1666,9 +1667,17 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     )
     if types is None or config.use_bidirectional_attention != "vision":
         return masks
+    if mask is not None and mask.dim() != 2:
+        raise ValueError(f"Gemma 4 vision attention requires a 2D attention_mask, got a {mask.dim()}D mask.")
+    past = cache.get_seq_length() if cache is not None else 0
     visual = (types == 1) | (types == 2)
     if mask is not None:
-        visual = visual & mask.bool()
+        current_mask = mask
+        if current_mask.shape[-1] != visual.shape[-1]:
+            current_mask = current_mask[:, past : past + visual.shape[-1]]
+        if current_mask.shape[-1] != visual.shape[-1]:
+            raise ValueError("Gemma 4 attention_mask does not cover the current media tokens.")
+        visual = visual & current_mask.bool()
     starts = ~visual
     if (cu := kwargs.get("cu_seq_lens_q")) is not None:
         # cu can describe either one layout shared by every row or the flattened batch.
@@ -1681,9 +1690,12 @@ def _vision_masks(config, embeds, mask, cache, positions, types, kwargs):
     # The causal sliding mask already contains all eligible backward edges.
     extra = same.triu(1)[:, None]
     local = masks["sliding_attention"]
-    # Static caches can have unused columns beyond the prompt.
-    if local.shape[-1] > extra.shape[-1]:
-        extra = F.pad(extra, (0, local.shape[-1] - extra.shape[-1]))
+    # Cached prefixes shift current keys right; static caches can have unused columns beyond the prompt.
+    left = past
+    right = local.shape[-1] - left - extra.shape[-1]
+    if left < 0 or right < 0:
+        raise ValueError("Gemma 4 visual mask does not fit the attention key length.")
+    extra = F.pad(extra, (left, right))
     masks["sliding_attention"] = local.masked_fill(extra, True if local.dtype == torch.bool else 0.0)
     return masks
 

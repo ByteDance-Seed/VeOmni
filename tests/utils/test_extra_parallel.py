@@ -205,6 +205,16 @@ def _meta_model(converter_cls=Qwen3MoeCheckpointTensorConverter, with_mtp: bool 
     return model
 
 
+def test_duplicate_mapped_checkpoint_keys_are_rejected(monkeypatch, tmp_path):
+    state = _write_checkpoint(tmp_path)
+    state["alias.lm_head.weight"] = state["lm_head.weight"].clone()
+    save_file(state, str(tmp_path / "model.safetensors"))
+    model = _meta_model()
+    model._checkpoint_conversion_mapping = {r"^alias\.": ""}
+    with pytest.raises(ValueError, match="both map"):
+        _load_as_rank(monkeypatch, tmp_path, 0, model)
+
+
 @pytest.mark.parametrize("ep_rank", range(EP_SIZE))
 def test_per_expert_mtp_experts_stream_into_the_local_fused_slice(monkeypatch, tmp_path, ep_rank):
     state = _write_checkpoint(tmp_path)

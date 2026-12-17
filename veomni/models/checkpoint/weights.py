@@ -921,7 +921,16 @@ def load_model_weights_ep_sharded(
         bare_name = _convert_weight_key(raw_name, model)
         return bare_name if source_converter is None else source_converter.module_key(bare_name)
 
-    bare_to_raw = {bare: raw for raw in key_to_file if (bare := _bare_name(raw)) is not None}
+    bare_to_raw = {}
+    for raw in key_to_file:
+        bare = _bare_name(raw)
+        if bare is None:
+            continue
+        if bare in bare_to_raw:
+            raise ValueError(
+                f"extra_parallel_stream_load: checkpoint keys {bare_to_raw[bare]!r} and {raw!r} both map to '{bare}'."
+            )
+        bare_to_raw[bare] = raw
 
     def _rowwise_companion(bare_name: str) -> Optional[str]:
         companion = checkpoint_converter_dim0_rowwise_companion(converter, bare_name)
