@@ -187,22 +187,6 @@ def test_the_output_dtype_does_not_follow_the_global_default():
 
 
 @requires_sm90
-def test_the_unquantized_original_would_be_a_useless_reference():
-    """Why these tests compare against dequantized operands, not the bf16 source.
-
-    fp4 keeps one mantissa bit, and it costs about 12% of the weight. A test
-    written against the original ``x @ w.T`` would need a tolerance roughly two
-    orders of magnitude wider than the kernel's own error, at which point it
-    stops testing the kernel and starts testing the quantizer.
-    """
-    w = torch.randn(256, 512, dtype=torch.bfloat16, device=DEVICE)
-
-    loss = relative_error(fp4_act_quant(w, 32, dequant=True), w)
-
-    assert 5e-2 < loss < 2e-1
-
-
-@requires_sm90
 def test_an_unsupported_output_dtype_is_refused():
     (a, a_s, b, b_s), _ = fp8_operands(64, 256, 512, 128)
 

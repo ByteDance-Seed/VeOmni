@@ -918,6 +918,92 @@ class TestDecodeCacheAndGenerate:
         assert meta["cu_seqlens"]._host_cu == (0, 4, 10)
         assert _cu_seqlens_segment_lengths(meta["cu_seqlens"]) == [4, 6]
 
+    def test_omni_fsm_one_token_request_emits_token_after_prefill(self):
+        """End-to-end ``OmniModel._generate_fsm`` on ``graph_infer.yaml`` handles ``max_new_tokens=1``."""
+        from veomni.models.seed_omni.configuration_omni import OmniConfig
+        from veomni.models.seed_omni.modeling_omni import OmniModel
+        from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.configuration import (
+            DeepseekV41TextEncoderConfig,
+        )
+        from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.modeling import DeepseekV41TextEncoder
+        from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.processing import DeepseekV41ChatTemplate
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.configuration import (
+            DeepseekV41VisionEncoderConfig,
+        )
+        from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionEncoder
+
+        torch.manual_seed(17)
+        llm_cfg = _tiny_llm_config(sliding_window=8, engram_layer_ids=[1])
+        mtp_kwargs = {k: v for k, v in llm_cfg.to_dict().items() if k != "model_type"}
+        mtp_cfg = DeepseekV41MtpConfig(**mtp_kwargs)
+        te_cfg = DeepseekV41TextEncoderConfig(
+            vocab_size=llm_cfg.vocab_size,
+            hidden_size=llm_cfg.hidden_size,
+            eos_token_id=llm_cfg.vocab_size - 1,
+            dspark_block_size=mtp_cfg.dspark_block_size,
+            dspark_noise_token_id=llm_cfg.vocab_size - 2,
+        )
+        vis_cfg = DeepseekV41VisionEncoderConfig(
+            num_hidden_layers=1,
+            hidden_size=32,
+            num_attention_heads=4,
+            intermediate_size=64,
+            patch_size=4,
+            downsample_ratio=2,
+            out_hidden_size=llm_cfg.hidden_size,
+            ops_implementation={
+                "attn_implementation": "sdpa",
+                "rms_norm_implementation": "eager",
+                "rotary_pos_emb_implementation": "eager",
+            },
+        )
+        ngram_cfg = _tiny_ngram_config(vocab_size=llm_cfg.vocab_size, layer_ids=list(llm_cfg.engram_layer_ids))
+        from types import SimpleNamespace
+
+        te = DeepseekV41TextEncoder(te_cfg).eval()
+        te._chat_template = DeepseekV41ChatTemplate
+        te._tokenizer = SimpleNamespace(decode=lambda ids, **_: ",".join(map(str, ids)))
+        with torch.no_grad():
+            te.lm_head.weight.zero_()
+            te.lm_head.weight[5].fill_(1.0)
+        ngram = DeepseekV41Ngram(ngram_cfg).eval()
+        with torch.no_grad():
+            ngram.token_map.copy_(torch.arange(llm_cfg.vocab_size) % ngram_cfg.compressed_vocab_size)
+        modules = {
+            "deepseek_v41_vision": DeepseekV41VisionEncoder(vis_cfg).eval(),
+            "deepseek_v41_ngram": ngram,
+            "deepseek_v41_text_encoder": te,
+            "deepseek_v41_llm": DeepseekV41Llm(llm_cfg).eval(),
+            "deepseek_v41_mtp": DeepseekV41Mtp(mtp_cfg).eval(),
+        }
+        infer_graph = yaml.safe_load((INFER_CONFIG_DIR / "graph_infer.yaml").read_text())
+        omni_cfg = OmniConfig(
+            _module_entries={name: {"model_path": name} for name in modules},
+            training_graphs={},
+            generation_graphs={"vision_understanding": infer_graph},
+            infer_type="vision_understanding",
+        )
+        omni = OmniModel(omni_cfg, modules).eval()
+
+        prompt_ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+        omni.reset()
+        conv = [ConversationItem(type="text", value=prompt_ids.clone(), role="user", meta={"input_ids": prompt_ids})]
+        generated = omni.generate(
+            {"conversation_list": conv}, generation_kwargs={"max_new_tokens": 1, "do_sample": False}
+        )
+        assert len(generated) == 1
+        assert generated[0]["meta"]["token_ids"] == [5]
+        assert omni.generation_graph.is_done()
+
+        omni.reset()
+        conv3 = [ConversationItem(type="text", value=prompt_ids.clone(), role="user", meta={"input_ids": prompt_ids})]
+        generated3 = omni.generate(
+            {"conversation_list": conv3}, generation_kwargs={"max_new_tokens": 3, "do_sample": False}
+        )
+        assert len(generated3) == 1
+        assert len(generated3[0]["meta"]["token_ids"]) == 3
+        assert omni.generation_graph.is_done()
+
 
 class TestDeepInferStoragePolicy:
     def test_deepinfer_preserves_quantized_storage_and_training_ops_dequantize(self):
