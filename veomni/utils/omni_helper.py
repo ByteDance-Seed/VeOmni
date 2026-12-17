@@ -175,12 +175,12 @@ class OmniEnvironMeter:
             dummy_count = _count_dummy_items(conversation_list)
             if dummy_count:
                 self._dummy_items = getattr(self, "_dummy_items", 0) + dummy_count
-        elif "packed_input_ids" in micro_batch:
+        elif "input_ids" in micro_batch:
             # A packed batch carries no carrier, so the count above does not apply.
             # Its samples are the packed sequences the collator joined, and
-            # `packed_cu_seqlens` has one boundary per sample — the count that does
+            # `cu_seqlens` has one boundary per sample — the count that does
             # not depend on multi-source metadata being attached.
-            cu = micro_batch.get("packed_cu_seqlens")
+            cu = micro_batch.get("cu_seqlens")
             self.batch_count += max(0, int(cu.numel()) - 1) if cu is not None else 1
             if micro_batch.get("is_dummy", False):
                 self._dummy_items = getattr(self, "_dummy_items", 0) + 1

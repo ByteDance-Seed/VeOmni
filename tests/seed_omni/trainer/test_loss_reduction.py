@@ -111,7 +111,8 @@ def test_token_mean_accumulated_gradient_and_logged_loss_match_single_step_refer
     )
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = ((mb["x"] @ param_acc - mb["t"]) ** 2).mean()
         n = torch.tensor(mb["x"].shape[0], dtype=torch.int64)
         return {"loss": loss, "losses": {"text_enc.decode": loss}, "loss_tokens": {"text_enc.decode": n}}
@@ -166,7 +167,8 @@ def test_token_mean_scales_grads_through_nested_multi_optimizer():
     outer_opt.step = capture_step
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = (p_dense * mb["a"]).sum() + (p_expert * mb["b"]).sum()
         return {
             "loss": loss,
@@ -202,7 +204,8 @@ def test_sample_mean_stays_equal_weighted():
     optimizer = SimpleNamespace(param_groups=[{"params": [param]}], step=MagicMock(), zero_grad=MagicMock())
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = param * mb["val"]
         return {
             "loss": loss,
@@ -232,7 +235,8 @@ def test_token_mean_handles_zero_token_window_cleanly():
     optimizer = SimpleNamespace(param_groups=[{"params": [param]}], step=MagicMock(), zero_grad=MagicMock())
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         loss = param * 0.0
         return {
             "loss": loss,
@@ -262,7 +266,7 @@ def test_token_mean_rejects_multi_loss_or_missing_loss_tokens():
 
     # Multi-loss output (e.g. text + image or router aux loss) -> rejected before backward.
     model_multi = SimpleNamespace(
-        forward=lambda mb: {
+        forward=lambda mb, **_: {
             "loss": param * 2.0,
             "losses": {"text_enc.decode": param * 1.5, "llm.forward": param * 0.5},
             "loss_tokens": {"text_enc.decode": torch.tensor(4, dtype=torch.int64)},
@@ -275,7 +279,7 @@ def test_token_mean_rejects_multi_loss_or_missing_loss_tokens():
 
     # Single loss without `_loss_tokens` -> rejected before backward.
     model_missing = SimpleNamespace(
-        forward=lambda mb: {
+        forward=lambda mb, **_: {
             "loss": param * 1.0,
             "losses": {"flow.decode_velocity": param * 1.0},
             "loss_tokens": {},
@@ -293,7 +297,7 @@ def test_non_finite_grad_norm_skips_optimizer_step(bad_norm):
     optimizer = SimpleNamespace(param_groups=[{"params": [param]}], step=MagicMock(), zero_grad=MagicMock())
     lr_scheduler = SimpleNamespace(step=MagicMock())
     model = SimpleNamespace(
-        forward=lambda mb: {"loss": param * 1.0, "losses": {"decode": param * 1.0}},
+        forward=lambda mb, **_: {"loss": param * 1.0, "losses": {"decode": param * 1.0}},
         clip_grad_norm=lambda: torch.tensor(bad_norm),
         optimizer=optimizer,
         lr_scheduler=lr_scheduler,
@@ -354,7 +358,8 @@ def test_multi_loss_token_mean_single_micro_step_preserves_independent_scales():
     )
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         ce = (param[0] - 1.0) ** 2
         kl = (param[1] + 3.0) ** 2
         return {
@@ -420,7 +425,8 @@ def test_multi_loss_token_mean_grad_accum_matches_independent_token_mean_referen
     )
     lr_scheduler = SimpleNamespace(step=MagicMock())
 
-    def forward(mb):
+    def forward(mb, *, hook_prefix="carrier"):
+        assert hook_prefix == "carrier"
         ce = ((mb["ce_x"] @ p_acc - mb["ce_t"]) ** 2).mean()
         kl = (p_acc[1] * mb["kl_val"]) ** 2
         return {
@@ -461,7 +467,7 @@ def test_multi_loss_token_mean_grad_accum_requires_count_loss_tokens():
     """Multi-loss token_mean with num_micro_steps>1 fails fast if count_loss_tokens is missing."""
     param = torch.nn.Parameter(torch.tensor(1.0))
     model = SimpleNamespace(
-        forward=lambda mb: {
+        forward=lambda mb, **_: {
             "loss": param * 2.0,
             "losses": {"a": param * 1.0, "b": param * 1.0},
             "loss_tokens": {

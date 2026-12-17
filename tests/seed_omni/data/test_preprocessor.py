@@ -226,14 +226,13 @@ def test_an_unknown_role_is_refused():
 
 
 def test_length_fns_size_a_packed_sample_by_its_packed_tensors():
-    """A packed sample has no carrier, no `input_ids` and no `attention_mask`, so
-    the generic branches cannot size it and dynamic batching would count it as one
-    token. Read the packed tensors instead."""
+    """A packed sample carries flat `input_ids` and `labels` with no carrier or
+    `attention_mask`, so dynamic batching reads their token counts directly."""
     labels = torch.full((1, 40), IGNORE_INDEX, dtype=torch.long)
     labels[0, 10:22] = 7  # 12 supervised tokens
     packed = {
-        "packed_input_ids": torch.zeros(1, 40, dtype=torch.long),
-        "packed_labels": labels,
+        "input_ids": torch.zeros(1, 40, dtype=torch.long),
+        "labels": labels,
     }
     assert get_length_fn(packed) == 40
     assert get_length_by_labels_fn(packed) == 12

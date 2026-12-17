@@ -44,11 +44,11 @@ def _l2norm_fwd(x: Tensor, dim: int = -1, eps: float = 1e-6) -> tuple[Tensor, Te
     return (x_fp32 * inv_norm).to(x.dtype), inv_norm
 
 
-def _l2norm_bwd(y: Tensor, inv_norm: Tensor, grad_y: Tensor, dim: int = -1) -> Tensor:
+def _l2norm_bwd(x: Tensor, inv_norm: Tensor, grad_y: Tensor, dim: int = -1) -> Tensor:
     """Apply the L2-normalization Jacobian to ``grad_y``."""
-    y_fp32, grad_fp32 = y.float(), grad_y.float()
+    y_fp32, grad_fp32 = x.float() * inv_norm, grad_y.float()
     projection = (grad_fp32 * y_fp32).sum(dim=dim, keepdim=True)
-    return ((grad_fp32 - y_fp32 * projection) * inv_norm).to(y.dtype)
+    return ((grad_fp32 - y_fp32 * projection) * inv_norm).to(x.dtype)
 
 
 def _chunk_fwd(
@@ -252,6 +252,8 @@ def forward(
 
     if scale is None:
         scale = key.shape[-1] ** -0.5
+    # A rounded normalized vector loses the radial component of the gradient.
+    raw_q, raw_k = query, key
     if use_qk_l2norm_in_kernel:
         query, query_inv_norm = _l2norm_fwd(query)
         key, key_inv_norm = _l2norm_fwd(key)
@@ -275,7 +277,7 @@ def forward(
     if final_state is None:
         final_state = output.new_empty(0)
     return (output.to(query.dtype), final_state), SavedState(
-        (query, key, value, g_cum, beta, a, initial_state, cu_seqlens, query_inv_norm, key_inv_norm),
+        (raw_q, raw_k, value, g_cum, beta, a, initial_state, cu_seqlens, query_inv_norm, key_inv_norm),
         _Meta(
             scale,
             chunk_size,
@@ -299,10 +301,16 @@ def backward(grad_output: tuple[Tensor, Tensor], saved: SavedState) -> tuple[Ten
     cu_opt = cu_seqlens if meta.has_cu_seqlens else None
     dht_opt = dht if meta.output_final_state else None
 
+    if meta.use_qk_l2norm:
+        norm_q = (query.float() * query_inv_norm).to(query.dtype)
+        norm_k = (key.float() * key_inv_norm).to(key.dtype)
+    else:
+        norm_q, norm_k = query, key
+
     guarded_bwd = input_guard(_chunk_bwd)
     grad_q, grad_k, grad_v, grad_beta, grad_g, grad_h0 = guarded_bwd(
-        query,
-        key,
+        norm_q,
+        norm_k,
         value,
         g_cum,
         beta,

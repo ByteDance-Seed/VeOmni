@@ -222,7 +222,7 @@ class VeOmniModelRuntime:
         self.last_modality_grad_sq = None
         with track_active_model_build():
             self.setup()
-            with use_parallel_state(self.model_name):
+            with use_parallel_state(self.parallel_state_name):
                 self._build_model()
                 self._freeze_model_module()
                 self._build_parallelized_model()
@@ -263,8 +263,13 @@ class VeOmniModelRuntime:
             raise AttributeError(f"{type(self).__name__}.model is not built yet.")
         return model.train(mode)
 
+    @property
+    def parallel_state_name(self) -> str:
+        """Registry key for this runtime's :class:`ParallelState`."""
+        return self.model_name
+
     def setup(self) -> None:
-        """Build this model's device mesh and register it under :attr:`model_name`.
+        """Build this model's device mesh and register it under :attr:`parallel_state_name`.
 
         The process group itself is job-bound and must already be initialised by
         :meth:`BaseTrainer._setup`; this only derives the model's own
@@ -273,7 +278,7 @@ class VeOmniModelRuntime:
         """
         from ..distributed.parallel_state import init_parallel_state_from_config
 
-        init_parallel_state_from_config(self.mesh_accelerator, self.model_name)
+        init_parallel_state_from_config(self.mesh_accelerator, self.parallel_state_name)
 
     @property
     def parallel_state(self):
@@ -283,7 +288,7 @@ class VeOmniModelRuntime:
         single source of truth, so a state re-registered mid-job is picked up
         instead of silently serving a stale mesh.
         """
-        return get_parallel_state_by_name(self.model_name)
+        return get_parallel_state_by_name(self.parallel_state_name)
 
     @property
     def unwrapped_module(self) -> torch.nn.Module:
@@ -782,7 +787,7 @@ class VeOmniModelRuntime:
         """Clip this model's gradients under its own parallelism and return the norm."""
         if max_norm is None:
             max_norm = self.args.optimizer.max_grad_norm
-        with use_parallel_state(self.model_name):
+        with use_parallel_state(self.parallel_state_name):
             capture = bool(getattr(self, "_capture_modality_grads_next", False))
             if capture:
                 self._capture_modality_grads_next = False

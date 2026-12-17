@@ -185,3 +185,29 @@ NNODES=16 NODE_RANK=<rank> MASTER_ADDR=<host> bash train.sh \
 - **Training-only scope**: This SeedOmni integration covers multimodal training
   (image, video, and text SFT) and checkpoint load/export; no generation graph is
   shipped yet.
+- **Ascend NPU support**: Context parallelism is enabled for the DeepSeek-V4.1
+  SeedOmni modules (`deepseek_v41_llm`, `deepseek_v41_mtp`, `deepseek_v41_ngram`,
+  `deepseek_v41_text_encoder`). Under `cp_size > 1`, all four modules avoid
+  full-sequence activation replication: `deepseek_v41_llm` and `deepseek_v41_mtp`
+  shard sequences via `SequenceShard` (gathering KV only inside attention),
+  `deepseek_v41_ngram` slices `hash_ids` to its local `1 / cp_size` window
+  before sharded table lookup and dequantization, and `deepseek_v41_text_encoder`
+  operates on `sp_group == cp_group` local slices (`skip_sp_gather_between_modules: true`).
+  On Ascend NPU, set `dsa_indexer_implementation: eager`,
+  `dsa_attention_implementation: eager`, `kv_round_implementation: eager` (or
+  `none` for BF16 runs), and `moe_implementation: fused_npu`, and replace any
+  GPU-only op selections in the shipped recipes with NPU-supported values:
+  - `deepseek_v41_llm` / `deepseek_v41_mtp`: `linear_implementation` (`eager`),
+    `mhc_implementation`, `gated_mlp_implementation`,
+    `rotary_pos_emb_implementation`, and `rms_norm_implementation`
+    (`eager` / `torch_npu` / `cann`);
+  - `deepseek_v41_text_encoder`: `cross_entropy_loss_implementation: liger_kernel`
+    → `chunk_loss` (or `eager`);
+  - `deepseek_v41_vision`: `attn_implementation: flash_attention_2` →
+    `veomni_flash_attention_2` (preferred on NPU for Ulysses SP without
+    per-block host sync; `veomni_sdpa` / `veomni_eager` also work as fallbacks).
+  The eager DSA indexer/attention paths chunk and checkpoint along the query/key
+  axes, the shared block dequantizer decodes FP8/UE8M0 tensors via a cached
+  device LUT, and quantized HF export (`quant_fp8_blockwise` /
+  `quant_fp4_blockwise`) encodes UE8M0 scales bitwise and offloads FP8 casts on
+  NPU.
