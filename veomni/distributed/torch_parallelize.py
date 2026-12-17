@@ -1388,7 +1388,7 @@ def build_parallelize_model(
         )
 
     if not parallel_state.fsdp_enabled:
-        if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
+        if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu", "musa"]:
             raise ValueError(
                 "`init_device=meta` needs a wrapper (FSDP2 or DDP) to materialize the model, and a wrapper "
                 "is applied only with more than one rank. On a single rank use fsdp_config.fsdp_mode: ddp "

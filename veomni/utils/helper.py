@@ -43,6 +43,7 @@ from .count_flops import VeomniFlopsCounter
 from .device import (
     IS_CUDA_AVAILABLE,
     IS_MLU_AVAILABLE,
+    IS_MUSA_AVAILABLE,
     IS_NPU_AVAILABLE,
     IS_XPU_AVAILABLE,
     get_device_type,
@@ -662,6 +663,9 @@ def enable_full_determinism(seed: int, *, strict: bool | None = None):
         torch.xpu.manual_seed(seed)
         torch.xpu.manual_seed_all(seed)
 
+    if IS_MUSA_AVAILABLE:
+        torch.musa.manual_seed_all(seed)
+
 
 def set_seed(seed: int, full_determinism: bool = False) -> None:
     """
@@ -741,7 +745,7 @@ def empty_cache() -> None:
     """
     gc.collect()
 
-    if IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE:
+    if IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE or IS_MLU_AVAILABLE or IS_XPU_AVAILABLE or IS_MUSA_AVAILABLE:
         from veomni.utils.device import empty_cache
 
         empty_cache()
