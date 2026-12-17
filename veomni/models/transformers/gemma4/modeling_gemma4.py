@@ -167,7 +167,13 @@ def create_gemma4_masks(
         cu_seq_lens_q = torch.tensor((starts[0], *ends), device="cpu", dtype=cu_seq_lens_q.dtype, pin_memory=True)
 
     batch_size, seq_length = inputs_embeds.shape[0], inputs_embeds.shape[1]
-    if batch_size > 1 and cu_seq_lens_q.numel() > 2 and int(cu_seq_lens_q[-1].item()) == seq_length:
+    shared_layout = False
+    if batch_size > 1 and cu_seq_lens_q.numel() > 2:
+        if packed_sequence_slices:
+            shared_layout = len(packed_sequence_slices) > 1 and packed_sequence_slices[-1][1] == seq_length
+        elif cu_seq_lens_q.device.type == "cpu":
+            shared_layout = int(cu_seq_lens_q[-1].item()) == seq_length
+    if shared_layout:
         # Shared per-row packed boundaries: flatten them so 2D-mask paths keep sample isolation.
         lengths = (cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]).repeat(batch_size)
         cu_seq_lens_q = torch.cat([cu_seq_lens_q.new_zeros(1), lengths.cumsum(0)])
@@ -1659,8 +1665,12 @@ def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
         if (counts % area).any() or (counts == 0).any():
             raise ValueError(f"Incomplete {kind} pooling block.")
         lengths = counts // area
-        if kind == "video" and batch["num_frames_per_video"].sum() != len(lengths):
-            raise ValueError("Video frame counts do not match the patch batch.")
+        if kind == "video":
+            frames = batch["num_frames_per_video"]
+            if frames.ndim != 1 or (frames < 0).any():
+                raise ValueError("num_frames_per_video must be a 1D non-negative tensor.")
+            if frames.sum() != len(lengths):
+                raise ValueError("Video frame counts do not match the patch batch.")
         width = positions.shape[1] // area
         indices = (torch.arange(width)[None, :] < lengths[:, None]).flatten().nonzero().flatten()
         # The processor wraps each image or frame in a separate contiguous token span.
@@ -1838,12 +1848,15 @@ class Gemma4Model(Gemma4PreTrainedModel):
         if pixel_values_videos is not None:
             if num_frames_per_video is None:
                 raise ValueError("Video inputs require num_frames_per_video.")
-            if num_frames_per_video.ndim != 1 or (num_frames_per_video < 0).any():
-                raise ValueError("num_frames_per_video must be a 1D non-negative tensor.")
+            if num_frames_per_video.ndim != 1:
+                raise ValueError("num_frames_per_video must be a 1D tensor.")
             if video_position_ids is None:
                 raise ValueError("Missing video_position_ids.")
-            if int(num_frames_per_video.sum().item()) != pixel_values_videos.shape[0]:
-                raise ValueError("Video frame counts do not match the patch batch.")
+            if multimodal_metadata is None:
+                if (num_frames_per_video < 0).any():
+                    raise ValueError("num_frames_per_video must be a non-negative tensor.")
+                if int(num_frames_per_video.sum().item()) != pixel_values_videos.shape[0]:
+                    raise ValueError("Video frame counts do not match the patch batch.")
         if input_ids is not None:
             if image_mask is None:
                 image_mask = input_ids == self.config.image_token_id

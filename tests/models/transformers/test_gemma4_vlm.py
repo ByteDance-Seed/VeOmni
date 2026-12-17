@@ -137,11 +137,18 @@ def test_gemma4_shared_packed_layout_with_2d_mask():
     types = torch.ones(2, 4, dtype=torch.long)
     positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]])
     attention_mask = torch.ones(2, 4, dtype=torch.long)
-    masks = _vision_masks(
-        config, embeds, attention_mask, None, positions, types, {"cu_seq_lens_q": torch.tensor([0, 2, 4])}
-    )
-    for key in ("sliding_attention", "full_attention"):
-        assert masks[key][:, 0, 2, 0].lt(0).all()
+    for extra in ({}, {"packed_sequence_slices": ((0, 2), (2, 4))}):
+        masks = _vision_masks(
+            config,
+            embeds,
+            attention_mask,
+            None,
+            positions,
+            types,
+            {"cu_seq_lens_q": torch.tensor([0, 2, 4]), **extra},
+        )
+        for key in ("sliding_attention", "full_attention"):
+            assert masks[key][:, 0, 2, 0].lt(0).all()
     unpacked = _vision_masks(
         config,
         embeds,
@@ -401,6 +408,32 @@ def test_gemma4_direct_inference_misaligned_spans(kind):
         )
     with pytest.raises(ValueError, match="per image or frame"):
         model(input_ids=ids, use_cache=False, **kwargs)
+
+
+def _collated_video_feature():
+    grid = torch.tensor([[x, y] for y in range(2) for x in range(4)])
+    ids = torch.tensor([[2, 5, 123, 121, 121, 124, 9, 10, 11]])
+    batch = dict(
+        input_ids=ids,
+        mm_token_type_ids=(ids == 120).long() + 2 * (ids == 121),
+        attention_mask=torch.ones_like(ids),
+        pixel_values_videos=torch.rand(1, 8, 12),
+        video_position_ids=grid[None],
+        num_frames_per_video=torch.tensor([1]),
+    )
+    return _feature(batch)
+
+
+def test_gemma4_video_frame_counts_collator():
+    model = _model()
+    collate = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
+    )
+    collate([_collated_video_feature()])
+    with pytest.raises(ValueError, match="Video frame counts"):
+        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([1, 1])}])
+    with pytest.raises(ValueError, match="non-negative"):
+        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([-1, 3])}])
 
 
 def test_gemma4_video_frame_counts_validated():
