@@ -65,7 +65,7 @@ train:
 ```yaml
 model:
   accelerator:
-    init_device: cuda # the accelerator device (cuda, npu, mlu or xpu)
+    init_device: cuda # the accelerator device (cuda, npu, mlu, xpu or musa)
     fsdp_config:
       fsdp_mode: ddp
       mixed_precision:

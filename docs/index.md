@@ -41,6 +41,7 @@ hardware_support/ascend_npu.md
 hardware_support/rocm.md
 hardware_support/mlu.md
 hardware_support/xpu.md
+hardware_support/musa.md
 ```
 
 ```{toctree}
