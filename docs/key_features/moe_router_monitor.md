@@ -60,16 +60,15 @@ For E experts, let `C[l,e]` be the count and
 `D[l,e] = E * P[l,e] - 1`. The three metrics are the maximum, minimum and mean
 absolute value of each row of D.
 
-Uniform routing with observations gives zero for all three. Once the monitor
-has allocated counters from at least one router observation, a registered layer
-without observations has a zero row, producing `max_vio=-1`, `min_vio=-1` and
-`avg_vio=1`. This means **no observations**, not balanced routing or measured load.
-
-Before any router has recorded data, the monitor has no active router groups:
-`get_load_matrix()` returns an empty matrix and `compute_metrics()` returns
-`{}`. No heatmap or violation metrics are published, and the caption range does
-not advance. Once counters exist, resets zero them without removing them; a
-later window with no new observations can therefore still produce zero rows.
+Uniform routing with observations gives zero for all three. An unattached
+monitor (one with no registered router groups) takes the empty-return path:
+`get_load_matrix()` returns an empty matrix, `compute_metrics()` returns `{}`,
+and the caption range does not advance. Once `attach_moe_router_monitor()` has
+attached routers, zero-filled `[layers, experts]` tables are pre-allocated on
+each group, so even before the first forward (or after a reset with no new
+observations) an attached layer with zero selections has a zero row producing
+`max_vio=-1`, `min_vio=-1`, and `avg_vio=1`, and `compute_metrics()` advances
+the window. This means **no observations**, not balanced routing or measured load.
 
 ### Aggregation across parallel ranks
 
@@ -95,8 +94,9 @@ recognized, it warns and disables monitoring.
 Supported routers expose selected top-k indices directly in their forward output, and
 the custom op `veomni::record_moe_expert_counts` (`scatter_add_` into a static
 `[layers, experts]` `int64` table) accumulates counts on-device without graph breaks.
-A saved-tensor hook pauses counting during activation-checkpoint recomputation so
-recomputed forwards are not double-counted.
+Inside the custom op, checking `torch._C._current_graph_task_id() != -1` returns
+immediately whenever an autograd backward graph task is active, so eager
+activation-checkpoint recomputation is not double-counted.
 
 ## Configuration and usage
 
@@ -113,23 +113,27 @@ train:
 ```
 
 This is a **configuration fragment**, not a complete model/data configuration.
-Use the recipe's existing launch command after merging. When `train.metrics.enable=true`
-(the default), rank 0 also records scalar `moe/*` health metrics in `metrics.jsonl`
-even when `train.wandb.enable=false`.
+Use the recipe's existing launch command after merging. Rank 0 populates scalar
+`moe/*` health metrics on `trainer.step_env_metrics` and logs a summary line
+even when `train.wandb.enable=false`; W&B is only required for heatmap rendering
+and upload.
 
 | Field | Default | Behavior |
 | --- | --- | --- |
 | `train.moe_load_balance_monitor_interval` | `0` | Disabled at zero or negative values. Use a positive integer N to report every N optimizer steps. |
-| `train.moe_monitor_log_per_layer` | `false` | Emit per-layer `moe/{max,min,avg}_vio/layer_<i>` keys into `step_env_metrics` and `metrics.jsonl` (W&B always receives per-layer series when enabled). |
-| `train.wandb.enable` | `false` | Publishes scalars and `moe/expert_load_heatmap` images to W&B on rank 0. |
+| `train.moe_monitor_log_per_layer` | `false` | Emit per-layer `moe/{max,min,avg}_vio/layer_<i>` keys into `step_env_metrics` (W&B always receives per-layer series when enabled). |
+| `train.wandb.enable` | `false` | Publishes scalars and heatmap images to W&B on rank 0. |
 
 Run through at least one reporting boundary. Confirm startup reports attached
-router modules and inspect these keys:
+router modules and inspect these keys (in single-group models they use `moe/...`;
+in multi-group / multi-tower runs such as `llm` + `mtp`, per-group heatmaps and
+per-layer series are prefixed as `moe/<group>/...` while combined aggregates stay
+under `moe/...`):
 
-* `moe/expert_load_heatmap`: expert columns, registered-router layer rows (W&B image);
-* `moe/{max,min,avg}_vio/layer_<i>`: per-layer metrics;
-* `moe/{max,min,avg}_vio/{max,avg}`: across-layer aggregates;
-* `moe/{neff2_mean,neff2_min,neff2_ratio_mean,dead_experts_avg,dead_experts_max,healthy_experts_avg,normal_experts_avg}`: effective expert count and health-band summaries (plus `ep_load_max_over_mean` under EP and `bias*_spread` / `bias*_absmean` / `bias*_delta_absmean` on biased gates).
+* `moe/expert_load_heatmap` (or `moe/<group>/expert_load_heatmap` for multi-group runs): expert columns, registered-router layer rows (W&B image);
+* `moe/{max,min,avg}_vio/layer_<i>` (or `moe/<group>/{max,min,avg}_vio/layer_<i>`): per-layer metrics;
+* `moe/{max,min,avg}_vio/{max,avg}` (plus `moe/<group>/...` for multi-group runs): across-layer aggregates;
+* `moe/{neff2_mean,neff2_min,neff2_ratio_mean,dead_experts_avg,dead_experts_max,healthy_experts_avg,normal_experts_avg}`: effective expert count and health-band summaries (plus `ep_load_max_over_mean` under EP and `bias*_spread_max` / `bias*_absmean` / `bias*_delta_absmean` on biased gates).
 
 All ranks execute the collective count reduction and reset at each reporting boundary,
 while `MoERouterMonitorCallback` passes `format_only_on` and `render_heatmap` so only

@@ -753,8 +753,8 @@ class OmniTrainingArguments:
         default=False,
         metadata={
             "help": (
-                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics and "
-                "metrics.jsonl. W&B always receives per-layer series when enabled."
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics. "
+                "W&B always receives per-layer series when enabled."
             )
         },
     )
@@ -790,6 +790,10 @@ class OmniTrainingArguments:
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
+        if not isinstance(self.moe_monitor_log_per_layer, bool):
+            raise ValueError(
+                f"train.moe_monitor_log_per_layer must be a bool, got {self.moe_monitor_log_per_layer!r}."
+            )
         if self.training_task not in get_args(OmniTrainingTask):
             known = ", ".join(get_args(OmniTrainingTask))
             raise ValueError(f"Unknown train.training_task {self.training_task!r}; expected one of: {known}.")

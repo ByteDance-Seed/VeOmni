@@ -175,7 +175,7 @@ def _get_multisource_ds_idx(micro_batch: Dict[str, "torch.Tensor"]) -> List[int]
 
 _LIFETIME_MAX_ALLOCATED_GB: float = 0.0
 _LIFETIME_MAX_RESERVED_GB: float = 0.0
-_LAST_MAX_ALLOC_RETRIES: int = 0
+_LAST_LOCAL_ALLOC_RETRIES: int = 0
 _LAST_LOCAL_DEV_ALLOCS: int | None = None
 _LAST_LOCAL_DEV_FREES: int | None = None
 _LAST_LOCAL_OOMS: int | None = None
@@ -183,11 +183,11 @@ _LAST_LOCAL_OOMS: int | None = None
 
 def _reset_memory_meter_state() -> None:
     """Start a new meter lifetime with fresh watermarks and local baselines."""
-    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_MAX_ALLOC_RETRIES
+    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_LOCAL_ALLOC_RETRIES
     global _LAST_LOCAL_DEV_ALLOCS, _LAST_LOCAL_DEV_FREES, _LAST_LOCAL_OOMS
     _LIFETIME_MAX_ALLOCATED_GB = 0.0
     _LIFETIME_MAX_RESERVED_GB = 0.0
-    _LAST_MAX_ALLOC_RETRIES = 0
+    _LAST_LOCAL_ALLOC_RETRIES = 0
     _LAST_LOCAL_DEV_ALLOCS = _LAST_LOCAL_DEV_FREES = _LAST_LOCAL_OOMS = None
     reset_triton_metrics()
 
@@ -238,7 +238,7 @@ def compute_device_memory_metrics(
     memory and minimum rank peak memory use negated max-reduction in the same
     single collective so zero extra collectives are issued.
     """
-    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_MAX_ALLOC_RETRIES
+    global _LIFETIME_MAX_ALLOCATED_GB, _LIFETIME_MAX_RESERVED_GB, _LAST_LOCAL_ALLOC_RETRIES
 
     dev = get_torch_device()
     max_alloc_fn = getattr(dev, "max_memory_allocated", None)
@@ -257,6 +257,8 @@ def compute_device_memory_metrics(
     if not isinstance(memory_stats, dict):
         memory_stats = {}
     num_alloc_retries = int(memory_stats.get("num_alloc_retries", 0))
+    local_retry_delta = max(0, num_alloc_retries - _LAST_LOCAL_ALLOC_RETRIES)
+    _LAST_LOCAL_ALLOC_RETRIES = num_alloc_retries
     step_dev_allocs, step_dev_frees, step_ooms = _allocator_step_deltas(memory_stats)
     frag_ratio = 1.0 - raw_peak_allocated / raw_peak_reserved if raw_peak_reserved > 0 else 0.0
     inactive_split_peak_gb = float(memory_stats.get("inactive_split_bytes.all.peak", 0)) / (1024**3)
@@ -325,6 +327,7 @@ def compute_device_memory_metrics(
             float(triton["triton_cache_hits_delta"]),
             float(triton["triton_loads_delta"]),
             float(triton["triton_load_ms"]),
+            float(local_retry_delta),
         ]
     )
     extra_start = len(packed)
@@ -347,8 +350,7 @@ def compute_device_memory_metrics(
 
     _LIFETIME_MAX_ALLOCATED_GB = max(_LIFETIME_MAX_ALLOCATED_GB, max_step_alloc)
     _LIFETIME_MAX_RESERVED_GB = max(_LIFETIME_MAX_RESERVED_GB, max_step_reserved)
-    step_alloc_retries = max(0, max_retries - _LAST_MAX_ALLOC_RETRIES)
-    _LAST_MAX_ALLOC_RETRIES = max_retries
+    step_alloc_retries = int(round(float(reduced[ext + 12])))
 
     metrics: Dict[str, Any] = {
         "max_memory_allocated(GB)": _LIFETIME_MAX_ALLOCATED_GB,

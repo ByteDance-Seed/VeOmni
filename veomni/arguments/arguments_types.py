@@ -372,6 +372,18 @@ class CommAuditConfig:
     )
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.comm_audit.enable must be a bool, got {self.enable!r}.")
+        if (
+            not isinstance(self.start_step, int)
+            or isinstance(self.start_step, bool)
+            or not isinstance(self.end_step, int)
+            or isinstance(self.end_step, bool)
+        ):
+            raise ValueError(
+                "train.comm_audit requires integer start_step and end_step, "
+                f"got start_step={self.start_step!r}, end_step={self.end_step!r}."
+            )
         if self.enable and (self.start_step < 1 or self.end_step <= self.start_step):
             raise ValueError(
                 "train.comm_audit requires end_step > start_step >= 1 when enable=True, "
@@ -1443,8 +1455,8 @@ class TrainingArguments:
         default=False,
         metadata={
             "help": (
-                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics and "
-                "metrics.jsonl. W&B always receives per-layer series when enabled."
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics. "
+                "W&B always receives per-layer series when enabled."
             )
         },
     )
@@ -1456,6 +1468,10 @@ class TrainingArguments:
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
+        if not isinstance(self.moe_monitor_log_per_layer, bool):
+            raise ValueError(
+                f"train.moe_monitor_log_per_layer must be a bool, got {self.moe_monitor_log_per_layer!r}."
+            )
         if self.dyn_bsz_physical_overflow_ratio < 1.0:
             raise ValueError(
                 f"dyn_bsz_physical_overflow_ratio must be >= 1.0, got {self.dyn_bsz_physical_overflow_ratio}."

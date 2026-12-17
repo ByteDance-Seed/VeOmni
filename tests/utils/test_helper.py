@@ -515,13 +515,15 @@ def test_device_peak_is_paired_before_max_and_shares_compile_reduction(monkeypat
         assert op == "max"
         events.append("max")
         assert values[9:14] == (18, 26, 2, 0.25, 0.5)
-        # A peer has more outside-allocator memory but a smaller paired peak.
-        peer = [*values[:9], 20, 23, 8, 0.1, 0, 3, 2, 1, 2, 3, 4, 5.5, 10, 1]
+        # A peer has more outside-allocator memory but a smaller paired peak,
+        # and reports a per-step retry delta of 3 while its cumulative retries are 0.
+        peer = [*values[:9], 20, 23, 8, 0.1, 0, 3, 2, 1, 2, 3, 4, 5.5, 3, 10, 1]
         return [max(a, b) for a, b in zip(values, peer, strict=True)]
 
     monkeypatch.setattr(helper, "all_reduce", reduce)
     metrics = helper.compute_device_memory_metrics(extra_max_scalars=[4, 8])
     assert events == ["reserved", "driver", "reset", "max"]
+    assert metrics["memory/step_alloc_retries"] == 3
     assert metrics["memory/device_used(GB)"] == 20
     assert metrics["memory/peak_device_used(GB)"] == 26
     assert metrics["memory/non_pytorch(GB)"] == 8
@@ -780,9 +782,9 @@ def test_skew_uses_only_existing_reductions(monkeypatch, omni):
         if op == "max":
             assert group is None
             assert values[9:12] == (1, -1, 0.2)
-            assert values[24:] == ((10, 8, 6, 34, 36) if omni else (8, 34, 6, 12, 2, 10))
+            assert values[25:] == ((10, 8, 6, 34, 36) if omni else (8, 34, 6, 12, 2, 10))
             peer_max = [30, 4, 0, 16, 0] if omni else [4, 16, 0, 4, 6, 30]
-            peer = [*values[:9], 3, -3, 0, *values[12:24], *peer_max]
+            peer = [*values[:9], 3, -3, 0, *values[12:25], *peer_max]
             return [max(a, b) for a, b in zip(values, peer, strict=True)]
         assert group is dp
         if isinstance(values, torch.Tensor):
