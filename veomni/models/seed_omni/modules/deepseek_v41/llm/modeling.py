@@ -672,6 +672,11 @@ class DeepseekV41EngramConnection(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
+        self.veomni_engram_gate = VeomniOp(
+            "engram",
+            "gate",
+            resolve_module_op_impl(config, "engram_implementation"),
+        )
 
     def forward(
         self,
@@ -680,17 +685,15 @@ class DeepseekV41EngramConnection(nn.Module):
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         kv = dispatch_linear(self.veomni_wkv, self.wkv, ngram_embeds.flatten(-2))
-        key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
-
-        weight = self.q_weight.float() * self.k_weight.float()
-        stream = hidden_streams.float()
-        rstd = torch.rsqrt(stream.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
-        dot = (stream * weight * key).sum(-1) * rstd * self.hidden_size**-0.5
-        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot))
-        if token_mask is not None:
-            gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        return (stream + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden_streams.dtype)
+        return self.veomni_engram_gate(
+            hidden_streams,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            token_mask=token_mask,
+        )
 
 
 def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
@@ -750,6 +753,8 @@ class CompressionPlan:
     window_positions: torch.Tensor
     range_starts: torch.Tensor
     range_ends: torch.Tensor
+    sequence_slices: tuple[tuple[int, int], ...] = ()
+    query_offset: int = 0
 
     @property
     def compressed_len(self) -> int:
@@ -766,6 +771,8 @@ class CompressionPlan:
             window_positions=self.window_positions,
             range_starts=self.range_starts[start:end],
             range_ends=self.range_ends[start:end],
+            sequence_slices=self.sequence_slices,
+            query_offset=self.query_offset + start,
         )
 
 
@@ -858,6 +865,7 @@ def build_compression_plans(
             window_positions=positions[window_starts] if window_starts.numel() else window_starts,
             range_starts=range_starts,
             range_ends=range_ends,
+            sequence_slices=tuple((int(begin), int(end)) for begin, end in sequence_slices),
         )
     return plans
 
@@ -1125,6 +1133,9 @@ class DeepseekV41Indexer(nn.Module):
             candidate_topk_blocks=self.candidate_topk_blocks,
             is_candidate_source=self.is_candidate_source,
             candidates=shared.candidates if self.uses_candidates else None,
+            compress_ratio=plan.ratio,
+            packed_sequence_slices=plan.sequence_slices or None,
+            query_offset=plan.query_offset,
         )
         if self.is_candidate_source and emitted is not None:
             shared.candidates = emitted
@@ -1465,6 +1476,11 @@ class DeepseekV41TopKRouter(nn.Module):
         self.e_score_correction_bias_vl = (
             nn.Buffer(torch.zeros(self.num_experts)) if config.enable_vision_routing_bias else None
         )
+        self.veomni_moe_router = VeomniOp(
+            "moe_router",
+            "deepseek_v41",
+            resolve_module_op_impl(config, "moe_router_implementation"),
+        )
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -1481,6 +1497,22 @@ class DeepseekV41TopKRouter(nn.Module):
             logits = F.linear(flat.float(), self.weight.float())
             if self.gate_temp != 1.0:
                 logits = logits / self.gate_temp
+
+        uniform_route = bool(image_mask is not None and getattr(self, "_uniform_route_image_mask", False))
+        if get_active_replay() is None:
+            weights, indices = self.veomni_moe_router(
+                logits,
+                self.e_score_correction_bias,
+                top_k=self.top_k,
+                scoring_func=self.scoring_func_name,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+                image_bias=self.e_score_correction_bias_vl,
+                image_mask=image_mask,
+                uniform_route_image_mask=uniform_route,
+            )
+            return logits, weights, indices
+
         scores = self.score_fn(logits)
 
         bias = self.e_score_correction_bias.float()
@@ -1492,13 +1524,12 @@ class DeepseekV41TopKRouter(nn.Module):
             )
 
         indices = torch.topk(scores + bias, self.top_k, dim=-1, sorted=False).indices
-        if get_active_replay() is not None:
-            indices = maybe_replay_indices(self, scores, indices)
+        indices = maybe_replay_indices(self, scores, indices)
         weights = scores.gather(1, indices)
         if self.norm_topk_prob and self.top_k > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + TOPK_NORM_EPS)
         weights = weights * self.routed_scaling_factor
-        if image_mask is not None and getattr(self, "_uniform_route_image_mask", False):
+        if uniform_route:
             img_flat = image_mask.reshape(-1, 1)
             ar = torch.arange(indices.shape[0], device=indices.device, dtype=indices.dtype).unsqueeze(1)
             ks = torch.arange(self.top_k, device=indices.device, dtype=indices.dtype).unsqueeze(0)

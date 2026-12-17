@@ -26,6 +26,7 @@ registers an eager row plus optional CUDA / NPU adapters. ``full`` and
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
 from .deepseek_v4 import eager as dsv4_eager
+from .deepseek_v4 import torch_npu as dsv4_npu
 from .deepseek_v4 import triton as dsv4_triton
 from .full import eager as full_eager
 from .full import liger_kernel as full_liger
@@ -168,6 +169,18 @@ register_op(
     description="Triton DeepSeek-V4 rotary embedding over a trailing interleaved slice",
     requirement=_GPU,
     requires=("triton",),
+)
+
+register_op(
+    "rope",
+    "deepseek_v4",
+    "torch_npu",
+    dsv4_npu.forward,
+    dsv4_npu.backward,
+    description="Ascend CANN DeepSeek-V4 rotary embedding over a trailing interleaved slice",
+    requirement=NpuKernelRequirement(),
+    requires=("cann_ops_transformer",),
+    default=True,
 )
 
 register_op(

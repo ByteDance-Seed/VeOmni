@@ -35,6 +35,7 @@ from .standard import torch_npu as standard_npu
 from .standard import triton as standard_triton
 from .unweighted import eager as unweighted_eager
 from .unweighted import liger_kernel as unweighted_liger
+from .unweighted import torch_npu as unweighted_npu
 
 
 _GPU = GpuKernelRequirement()
@@ -214,5 +215,16 @@ register_op(
     description="Liger Kernel RMSNorm without an affine weight",
     requirement=_MLU,
     requires=("liger_kernel",),
+    default=True,
+)
+
+register_op(
+    "rms_norm",
+    "unweighted",
+    "torch_npu",
+    unweighted_npu.forward,
+    unweighted_npu.backward,
+    description="torch_npu RMSNorm without an affine weight",
+    requirement=NpuKernelRequirement(),
     default=True,
 )

@@ -49,7 +49,7 @@ from torch import Tensor
 from ......distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from ......utils import logging
 from ...sparse_indices import CompressedCandidates
-from ...vendor.npu_sparse_flash_mla import npu_sparse_flash_mla
+from ...vendor.npu_sparse_flash_mla import npu_sparse_flash_mla, npu_sparse_flash_mla_explicit_topk
 from . import eager
 
 
@@ -353,11 +353,41 @@ def wrapper(
     kernel widths, and one that names a row past it. Packed calls without CP take
     the TND path, which needs batch size 1 and reads the slice boundaries on the host.
     """
-    if topk_idxs is not None:
-        logger.warning_once(
-            "cann DeepSeek-V4 sparse attention does not consume explicit topk_idxs; running the eager row."
+    if dropout:
+        raise ValueError("cann DeepSeek-V4 sparse attention requires dropout=0.")
+    if return_attn_weights:
+        raise ValueError(
+            "cann DeepSeek-V4 sparse attention does not support output_attentions=True; use the eager implementation."
         )
-    if topk_idxs is not None or attention_mask is not None or cmp_kv is None or cmp_kv.shape[1] == 0:
+    if topk_idxs is not None:
+        if attention_mask is not None or topk_idxs.shape[-1] == 0 or ori_kv.shape[1] == 0:
+            return eager.wrapper(
+                q,
+                ori_kv,
+                cmp_kv,
+                attn_sink,
+                position_ids,
+                sliding_window=sliding_window,
+                compress_ratio=compress_ratio,
+                candidates=candidates,
+                packed_sequence_slices=packed_sequence_slices,
+                query_offset=query_offset,
+                attention_mask=attention_mask,
+                sm_scale=sm_scale,
+                return_lse=return_lse,
+                dropout=dropout,
+                return_attn_weights=return_attn_weights,
+                topk_idxs=topk_idxs,
+            )
+        return npu_sparse_flash_mla_explicit_topk(
+            q,
+            ori_kv,
+            topk_idxs,
+            attn_sink,
+            softmax_scale=sm_scale,
+            return_lse=return_lse,
+        )
+    if attention_mask is not None or cmp_kv is None or cmp_kv.shape[1] == 0:
         return eager.wrapper(
             q,
             ori_kv,
@@ -376,16 +406,10 @@ def wrapper(
             return_attn_weights=return_attn_weights,
             topk_idxs=topk_idxs,
         )
-    if dropout:
-        raise ValueError("cann DeepSeek-V4 sparse attention requires dropout=0.")
-    if return_attn_weights:
-        raise ValueError(
-            "cann DeepSeek-V4 sparse attention does not support output_attentions=True; use the eager implementation."
-        )
     if return_lse:
         raise ValueError(
-            "cann DeepSeek-V4 sparse attention does not return the softmax LSE the indexer loss needs; "
-            "use the eager or tilelang implementation."
+            "cann DeepSeek-V4 sparse attention without explicit topk_idxs does not return the softmax LSE "
+            "the indexer loss needs; pass explicit topk_idxs or use the eager or tilelang implementation."
         )
     slices = None
     if packed_sequence_slices is not None:
