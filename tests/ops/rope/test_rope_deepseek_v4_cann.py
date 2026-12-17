@@ -25,7 +25,7 @@ from veomni.ops import OP_REGISTRY, VeomniOp
 from veomni.ops.kernels.rope.deepseek_v4 import cann as dsv4_rope_cann
 from veomni.ops.kernels.rope.deepseek_v4 import eager as dsv4_rope_eager
 from veomni.ops.platform import NpuKernelRequirement
-from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_name, get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -52,7 +52,7 @@ def test_cann_rope_falls_back_cleanly_on_cpu_and_trainable_tables():
 def test_missing_cann_package_is_an_explicit_error():
     with (
         patch("veomni.ops.registry.get_device_type", return_value="npu"),
-        patch.object(NpuKernelRequirement, "check"),
+        patch.object(dsv4_rope_cann.Ascend910CRequirement, "matches", return_value=True),
         patch("veomni.ops.registry.is_package_available", return_value=False),
         pytest.raises(RuntimeError, match="cann_ops_transformer"),
     ):
@@ -71,44 +71,56 @@ def test_cross_device_tables_never_reach_vendor(other, side):
     vendor.assert_not_called()
 
 
-@pytest.mark.parametrize("soc", ["Ascend950PR", "Ascend910_9500", "Ascend910_9382"])
-def test_cann_rope_soc_dispatch_and_compact_tables(soc):
-    x = torch.randn(2, 8, 16, 64, dtype=torch.bfloat16)
-    cos, sin = torch.randn(1, 16, 16), torch.randn(1, 16, 16)
+@pytest.mark.parametrize("soc", ["Ascend950PR", "Ascend910_9500", "Ascend910B4", "Ascend910_9382", "Ascend910C"])
+def test_cann_rope_soc_resolution(soc):
     dsv4_rope_cann._is_910c.cache_clear()
     try:
         with (
-            patch.object(dsv4_rope_cann, "_ops") as vendor,
-            patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
+            patch("veomni.ops.registry.get_device_type", return_value="npu"),
+            patch("veomni.ops.registry.is_package_available", return_value=True),
+            patch.object(NpuKernelRequirement, "matches", return_value=True),
             patch.object(dsv4_rope_cann, "get_torch_device") as device,
         ):
+            device.return_value.current_device.return_value = 0
             device.return_value.get_device_name.return_value = soc
-            y, saved = dsv4_rope_cann.forward(x, cos, sin)
-            assert len(saved.tensors) == 2
-            assert all(t.shape == (1, 16, 16) and t.dtype == torch.float32 for t in saved.tensors)
-            kernel = vendor.return_value.inplace_partial_rotary_mul
-            assert kernel.call_count == int(soc == "Ascend910_9382")
-            dx, _, _ = dsv4_rope_cann.backward(x, saved)
-            if soc != "Ascend910_9382":
-                vendor.assert_not_called()
-                ref, state = dsv4_rope_eager.forward(x, cos, sin)
-                assert torch.equal(y, ref)
-                assert torch.equal(dx, dsv4_rope_eager.backward(x, state)[0])
-                return
-            fwd, bwd = kernel.call_args_list
-            assert fwd.args[1].shape == (2, 16, 1, 32)
-            assert torch.equal(fwd.args[1][0, :, 0, ::2], cos[0])
-            assert torch.equal(bwd.args[1], fwd.args[1])
-            assert torch.equal(bwd.args[2], -fwd.args[2])
+            if soc in ("Ascend910_9382", "Ascend910C"):
+                assert OP_REGISTRY.resolve("rope", "deepseek_v4", "cann").forward is dsv4_rope_cann.forward
+            else:
+                with pytest.raises(RuntimeError, match="requires Ascend 910C"):
+                    OP_REGISTRY.resolve("rope", "deepseek_v4", "cann")
     finally:
         dsv4_rope_cann._is_910c.cache_clear()
 
 
+def test_cann_rope_compact_tables():
+    x = torch.randn(2, 8, 16, 64, dtype=torch.bfloat16)
+    cos, sin = torch.randn(1, 16, 16), torch.randn(1, 16, 16)
+    with (
+        patch.object(dsv4_rope_cann, "_ops") as vendor,
+        patch.object(dsv4_rope_cann, "_is_npu_tensor", return_value=True),
+        patch.object(dsv4_rope_cann, "_is_910c", return_value=True),
+    ):
+        _, saved = dsv4_rope_cann.forward(x, cos, sin)
+        assert len(saved.tensors) == 2
+        assert all(t.shape == (1, 16, 16) and t.dtype == torch.float32 for t in saved.tensors)
+        dsv4_rope_cann.backward(x, saved)
+        fwd, bwd = vendor.return_value.inplace_partial_rotary_mul.call_args_list
+        assert fwd.args[1].shape == (2, 16, 1, 32)
+        assert torch.equal(fwd.args[1][0, :, 0, ::2], cos[0])
+        assert torch.equal(bwd.args[1], fwd.args[1])
+        assert torch.equal(bwd.args[2], -fwd.args[2])
+
+
+@pytest.fixture
+def cann_910c():
+    if not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None:
+        pytest.skip("requires Ascend NPU with cann_ops_transformer")
+    if not get_device_name().startswith(("Ascend910_93", "Ascend910C")):
+        pytest.skip("requires Ascend 910C")
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="requires Ascend NPU with cann_ops_transformer",
-)
+@pytest.mark.usefixtures("cann_910c")
 @pytest.mark.parametrize(
     "unsqueeze_dim,dtype,table_batch",
     [(1, torch.bfloat16, 2), (2, torch.bfloat16, 2), (-3, torch.float16, 1), (-2, torch.float16, 1)],
@@ -138,8 +150,9 @@ def test_cann_rope_real_npu_forward_backward_parity(
     grad_orig = grad_out.clone()
     with patch.object(ops, "inplace_partial_rotary_mul", wraps=ops.inplace_partial_rotary_mul) as kernel:
         out_c = op_cann(x_c, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        assert kernel.call_count == 1
         out_c.backward(grad_out)
-    assert kernel.call_count == (2 if dsv4_rope_cann._is_910c(x_c.device.index) else 0)
+    assert kernel.call_count == 2
     assert torch.equal(grad_out, grad_orig)
 
     x_e = x_base.clone().requires_grad_(True)
@@ -156,18 +169,12 @@ def test_cann_rope_real_npu_forward_backward_parity(
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="requires Ascend NPU with cann_ops_transformer",
-)
+@pytest.mark.usefixtures("cann_910c")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("force_eager", [False, True])
-def test_cann_rope_real_npu_checkpoint_parity_with_mixed_table_dtypes(dtype, force_eager, monkeypatch):
+def test_cann_rope_real_npu_checkpoint_parity_with_mixed_table_dtypes(dtype):
     """Checkpointed gradients match non-checkpointed even when first forward sees BF16 and recompute sees FP32."""
     device = torch.device(get_device_type())
     B, H, S, head_dim, rope_dim = 2, 8, 128, 512, 64
-    if force_eager:
-        monkeypatch.setattr(dsv4_rope_cann, "_is_910c", lambda _: False)
     torch.manual_seed(7)
     x_base = torch.randn(B, H, S, head_dim, device=device, dtype=dtype)
     angles = torch.randn(1, S, rope_dim // 2, device=device, dtype=torch.float32)
@@ -201,10 +208,7 @@ def test_cann_rope_real_npu_checkpoint_parity_with_mixed_table_dtypes(dtype, for
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="requires Ascend NPU with cann_ops_transformer",
-)
+@pytest.mark.usefixtures("cann_910c")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_inference_cache_and_cancellation_against_original_tables(dtype):
     device = torch.device(get_device_type())
@@ -222,10 +226,7 @@ def test_inference_cache_and_cancellation_against_original_tables(dtype):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="requires Ascend NPU with cann_ops_transformer",
-)
+@pytest.mark.usefixtures("cann_910c")
 @pytest.mark.parametrize("cos_grad,sin_grad", [(True, True), (True, False), (False, True)])
 def test_cann_rope_real_npu_trainable_tables_fallback(cos_grad: bool, sin_grad: bool):
     """Verify NPU fallback matches eager gradients when cos and/or sin require gradients."""
@@ -252,10 +253,7 @@ def test_cann_rope_real_npu_trainable_tables_fallback(cos_grad: bool, sin_grad: 
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
-@pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="requires Ascend NPU with cann_ops_transformer",
-)
+@pytest.mark.usefixtures("cann_910c")
 @pytest.mark.parametrize("head_dim,rope_dim", [(65, 32), (1026, 64)])
 def test_cann_rope_real_npu_unsupported_head_dim_fallback(head_dim: int, rope_dim: int):
     """Verify odd or >1024 head widths fall back cleanly to eager on NPU."""

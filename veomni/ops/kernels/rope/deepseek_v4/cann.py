@@ -23,6 +23,7 @@ import torch
 from torch import Tensor
 
 from .....utils.device import get_torch_device
+from ....platform import NpuKernelRequirement
 from ....registry import SavedState
 from . import eager as _eager
 
@@ -35,7 +36,6 @@ class _Meta:
     nope_dim: int
     cos_dtype: torch.dtype
     sin_dtype: torch.dtype
-    eager_meta: object | None = None
 
 
 def _is_npu_tensor(x: Tensor) -> bool:
@@ -53,6 +53,19 @@ def _is_910c(device_index: int | None) -> bool:
     """Only the 910C BS1D table layout has been validated (not 950PR/DT)."""
     name = get_torch_device().get_device_name(device_index)
     return name.startswith(("Ascend910_93", "Ascend910C"))
+
+
+class Ascend910CRequirement(NpuKernelRequirement):
+    """Require the Ascend 910C layout supported by CANN RoPE."""
+
+    def matches(self) -> bool:
+        """Check the current NPU without probing devices on other platforms."""
+        return super().matches() and _is_910c(get_torch_device().current_device())
+
+    def check(self) -> None:
+        """Reject explicit selection on unsupported hardware during resolution."""
+        if not self.matches():
+            raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
 
 
 def _fixed_table(table: Tensor) -> Tensor:
@@ -99,11 +112,12 @@ def _expand_cos_sin(cos: Tensor, sin: Tensor, batch_size: int) -> tuple[Tensor, 
 def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> tuple[Tensor, SavedState]:
     """Rotate the trailing interleaved slice of ``x`` via Ascend CANN ``inplace_partial_rotary_mul``.
 
-    Falls back to ``eager.forward`` outside Ascend 910C, for unsupported dtypes/shapes,
-    or trainable ``cos`` / ``sin`` tables.
+    Requires Ascend 910C. Unsupported dtypes/shapes and trainable tables use ``eager.forward``.
     """
     if cos.device != x.device or sin.device != x.device:
         raise ValueError(f"RoPE tensors must share a device: x={x.device}, cos={cos.device}, sin={sin.device}")
+    if _is_npu_tensor(x) and not _is_910c(x.device.index):
+        raise RuntimeError("CANN RoPE requires Ascend 910C (A3)")
     if not _supports_fixed_tables(x, cos, sin, unsqueeze_dim):
         return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
@@ -116,10 +130,6 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     # first pass and FP32 on replay. Keep the first-pass dtypes in non-tensor
     # metadata so backward reproduces the coefficients actually used.
     cos_saved, sin_saved = _fixed_table(cos), _fixed_table(sin)
-    if not _is_910c(x.device.index):
-        out, saved = _eager.forward(x, cos_saved, sin_saved, unsqueeze_dim=unsqueeze_dim)
-        return out, SavedState(saved.tensors, _Meta(norm_dim, nope_dim, cos.dtype, sin.dtype, saved.metadata))
-
     cos_r, sin_r = _expand_cos_sin(cos_saved, sin_saved, x.shape[0])
     # Always clone into a fresh contiguous [B, S, H, D] buffer so caller's ``x`` is never mutated.
     if norm_dim == 1:
@@ -149,8 +159,6 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
         raise ValueError("RoPE gradient and saved tables must share a device")
     cos_saved = cos_saved.to(meta.cos_dtype)
     sin_saved = sin_saved.to(meta.sin_dtype)
-    if meta.eager_meta is not None:
-        return _eager.backward(grad_output, SavedState((cos_saved, sin_saved), meta.eager_meta))
     head_dim = grad_output.shape[-1]
     cos_r, neg_sin_r = _expand_cos_sin(cos_saved, -sin_saved, grad_output.shape[0])
 
