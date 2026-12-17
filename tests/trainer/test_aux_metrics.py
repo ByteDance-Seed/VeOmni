@@ -326,12 +326,13 @@ def _environ_meter_callback(env_metrics=None, lr=None):
     """``EnvironMeterCallback`` reduced to what ``on_step_end`` reads."""
     callback = object.__new__(trace_callback_module.EnvironMeterCallback)
     callback.parallel_state = SimpleNamespace(fsdp_group=None)
-    callback.start_time = time.time()
+    callback.start_time = time.perf_counter()
     callback.lora_config = None
     callback.freeze_vit = None
+    lrs = lr if isinstance(lr, list) else ([lr] if lr is not None else None)
     callback.trainer = SimpleNamespace(
         environ_meter=SimpleNamespace(step=lambda delta_time, global_step, **kwargs: dict(env_metrics or {})),
-        model=SimpleNamespace(lr_scheduler=None if lr is None else SimpleNamespace(get_last_lr=lambda: [lr])),
+        model=SimpleNamespace(lr_scheduler=None if lrs is None else SimpleNamespace(get_last_lr=lambda: lrs)),
     )
     return callback
 
@@ -489,3 +490,51 @@ def test_tqdm_callback_includes_efficiency_metrics_from_step_env_metrics():
         refresh=False,
     )
     cb.data_loader_tqdm.update.assert_called_once()
+
+
+def test_environ_meter_batches_all_reduce_and_logs_distinct_lr_groups(monkeypatch):
+    """``EnvironMeterCallback.on_step_end`` batches FSDP reduction and records multi-group LRs."""
+    reduce_calls = []
+
+    def fake_all_reduce(value, group=None):
+        reduce_calls.append(value)
+        return value
+
+    monkeypatch.setattr(trace_callback_module, "all_reduce", fake_all_reduce)
+    recorded_step_kwargs = {}
+
+    callback = _environ_meter_callback(lr=[1e-4, 2e-5])
+    callback.trainer.environ_meter = SimpleNamespace(
+        supports_step_timing=True,
+        step=lambda delta_time, **kwargs: (
+            recorded_step_kwargs.update(delta_time=delta_time, **kwargs) or {"mfu": 0.4, "flops_achieved(T)": 320.0}
+        ),
+    )
+
+    state = TrainerState(
+        global_step=3,
+        step_timing={"data_wait_s": 0.05, "fwd_bwd_s": 0.35, "optim_s": 0.10, "step_compute_s": 0.50},
+    )
+    callback.on_step_end(
+        state,
+        loss=1.5,
+        loss_dict={"ce_loss": 1.2, "aux_loss": 0.3},
+        grad_norm=0.75,
+        aux_metrics={"router_cv": 0.12},
+    )
+
+    # Single batched all_reduce call for total_loss + losses + aux_metrics + grad_norm
+    assert len(reduce_calls) == 1
+    assert len(reduce_calls[0]) == 5
+    assert recorded_step_kwargs["delta_time"] == pytest.approx(0.50)
+    assert recorded_step_kwargs["step_compute_s"] == pytest.approx(0.50)
+    assert recorded_step_kwargs["data_wait_s"] == pytest.approx(0.05)
+
+    assert callback.trainer.step_train_metrics["training/lr"] == pytest.approx(1e-4)
+    assert callback.trainer.step_env_metrics["environ/lr_group_0"] == pytest.approx(1e-4)
+    assert callback.trainer.step_env_metrics["environ/lr_group_1"] == pytest.approx(2e-5)
+    assert callback.trainer.step_env_metrics["training/mfu"] == pytest.approx(0.4)
+    assert callback.trainer.step_env_metrics["training/mfu(%)"] == pytest.approx(40.0)
+    assert callback.trainer.step_env_metrics["training/flops_achieved(T)"] == pytest.approx(320.0)
+    assert callback.trainer.step_env_metrics["training/tflops_per_gpu"] == pytest.approx(320.0)
+    assert callback.trainer.step_env_metrics["training/step_time(s)"] == pytest.approx(0.50)

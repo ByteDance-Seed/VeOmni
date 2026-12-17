@@ -546,5 +546,16 @@
       "-x",
       "tests/optim/test_lr_scheduler.py"
     ]
+  },
+  {
+    "name": "rsi-sync-startup-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/trainer/test_sync_and_startup.py"
+    ]
   }
 ]

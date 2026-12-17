@@ -707,5 +707,15 @@
       "-x",
       "tests/optim/test_adafactor_fsdp2.py"
     ]
+  },
+  {
+    "name": "rsi-sync-startup-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/trainer/test_sync_and_startup.py"
+    ]
   }
 ]

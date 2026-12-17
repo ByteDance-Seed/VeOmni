@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 import torch
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 class TrainerState:
     global_step: int = 0
     epoch: int = 0
+    step_timing: Dict[str, float] = field(default_factory=dict)
+    phase: str = "init"
 
 
 class Callback:
