@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from torch import Tensor
 
+from .....utils.device import get_torch_device
 from ....registry import SavedState
 from . import eager as _eager
 
@@ -69,12 +71,30 @@ def _can_use_cann(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int) -> bo
     return 0 < rope_dim <= head_dim <= 1024 and head_dim % 2 == 0
 
 
-def _expand_cos_sin(cos: Tensor, sin: Tensor, batch_size: int) -> tuple[Tensor, Tensor]:
+@lru_cache(maxsize=16)
+def _is_ascend_950(device_index: int | None) -> bool:
+    """Return True on Ascend 950 / A5 devices where CANN RoPE requires BSND tables."""
+    try:
+        name = get_torch_device().get_device_name(device_index)
+    except Exception:
+        return False
+    return "Ascend910_95" in name or "Ascend950" in name
+
+
+def _expand_cos_sin(
+    cos: Tensor,
+    sin: Tensor,
+    batch_size: int,
+    num_heads: int,
+    *,
+    expand_heads: bool = False,
+) -> tuple[Tensor, Tensor]:
     cos_r = cos.repeat_interleave(2, dim=-1).unsqueeze(2).float()
     sin_r = sin.repeat_interleave(2, dim=-1).unsqueeze(2).float()
-    if cos_r.shape[0] == 1 and batch_size > 1:
-        cos_r = cos_r.expand(batch_size, -1, -1, -1)
-        sin_r = sin_r.expand(batch_size, -1, -1, -1)
+    target_heads = num_heads if expand_heads else 1
+    if (cos_r.shape[0] == 1 and batch_size > 1) or target_heads > 1:
+        cos_r = cos_r.expand(batch_size, -1, target_heads, -1)
+        sin_r = sin_r.expand(batch_size, -1, target_heads, -1)
     return cos_r.contiguous(), sin_r.contiguous()
 
 
@@ -92,7 +112,14 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     head_dim = x.shape[-1]
     nope_dim = head_dim - rope_dim
 
-    cos_r, sin_r = _expand_cos_sin(cos, sin, x.shape[0])
+    num_heads = x.shape[1] if norm_dim == 1 else x.shape[2]
+    cos_r, sin_r = _expand_cos_sin(
+        cos,
+        sin,
+        x.shape[0],
+        num_heads,
+        expand_heads=_is_ascend_950(x.device.index),
+    )
     # Always clone into a fresh contiguous [B, S, H, D] buffer so caller's ``x`` is never mutated.
     if norm_dim == 1:
         out_bsnd = x.transpose(1, 2).clone(memory_format=torch.contiguous_format)

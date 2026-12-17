@@ -1536,7 +1536,7 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset(),
     "linear_implementation": frozenset(),
@@ -1551,7 +1551,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
