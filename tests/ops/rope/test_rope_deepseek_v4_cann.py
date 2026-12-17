@@ -139,3 +139,33 @@ def test_cann_rope_real_npu_unsupported_head_dim_fallback(head_dim: int, rope_di
     gx_c, _, _ = dsv4_rope_cann.backward(grad_out, saved_c)
     gx_e, _, _ = dsv4_rope_eager.backward(grad_out, saved_e)
     assert torch.equal(gx_c, gx_e)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+def test_v41_vision_attention_ignores_root_cann_rope_and_honors_vision_override():
+    """Root rotary_pos_emb_implementation='cann' must not break V4.1 vision's ('rope', 'full') op."""
+    from types import SimpleNamespace
+
+    from veomni.models.seed_omni.modules.deepseek_v41.vision.modeling import DeepseekV41VisionAttention
+
+    cfg_root_cann = SimpleNamespace(
+        num_attention_heads=2,
+        head_dim=16,
+        hidden_size=32,
+        ops_implementation={"rotary_pos_emb_implementation": "cann", "attn_implementation": "sdpa"},
+    )
+    attn = DeepseekV41VisionAttention(cfg_root_cann)
+    assert attn.veomni_rope.impl == VeomniOp("rope", "full").impl
+
+    cfg_vision_override = SimpleNamespace(
+        num_attention_heads=2,
+        head_dim=16,
+        hidden_size=32,
+        ops_implementation={
+            "rotary_pos_emb_implementation": "cann",
+            "rotary_pos_emb_vision_implementation": "eager",
+            "attn_implementation": "sdpa",
+        },
+    )
+    attn_override = DeepseekV41VisionAttention(cfg_vision_override)
+    assert attn_override.veomni_rope.impl == "eager"
