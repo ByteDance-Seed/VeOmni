@@ -51,6 +51,7 @@ from veomni.trainer.dit_trainer import DiTTrainer
 from veomni.trainer.text_dpo_trainer import TextDPOTrainer
 from veomni.trainer.text_trainer import TextTrainer
 from veomni.trainer.vlm_trainer import VLMTrainer
+from veomni.utils.profile_summary import summarize_chrome_trace
 from veomni.utils.startup_timer import (
     StartupTimer,
     begin_startup_timer,
@@ -598,19 +599,12 @@ def test_base_trainer_emits_record_function_stage_annotations_into_chrome_trace(
         trainer.train_step(iter([[{"labels": torch.tensor([[1, 2]])}]]))
     prof.export_chrome_trace(str(trace_path))
 
-    import json
-
-    trace = json.loads(trace_path.read_text(encoding="utf-8"))
-    events = trace.get("traceEvents", [])
-    stage_events: dict[str, list[float]] = {}
-    for ev in events:
-        name = ev.get("name", "")
-        if ev.get("ph") == "X" and name.startswith("veomni/"):
-            stage_events.setdefault(name.split("/", 1)[1], []).append(float(ev.get("dur", 0.0)))
+    summary = summarize_chrome_trace(trace_path)
+    stages = summary["stage_breakdown"]
     for required in ("data_wait", "forward_backward", "forward_mb", "backward_mb", "clip_grad_norm", "optimizer_step"):
-        assert required in stage_events, f"Missing stage {required!r} in {list(stage_events)}"
-        assert len(stage_events[required]) == 1
-        assert stage_events[required][0] > 0.0
+        assert required in stages, f"Missing stage {required!r} in {list(stages)}"
+        assert stages[required]["calls"] == 1
+        assert stages[required]["wall_ms"] > 0.0
 
 
 def test_omni_trainer_defers_accumulator_finalize_metrics_until_after_zero_grad(monkeypatch):

@@ -24,6 +24,7 @@ from .checkpoint_callback import CheckpointCallback
 from .comm_audit_callback import CommAuditCallback
 from .evaluate_callback import EvaluateCallback
 from .global_state_callback import GlobalStateCallback
+from .metrics_callback import MetricsLogCallback, summarize_micro_batch_metadata, write_crash_snapshot
 from .trace_callback import (
     RESERVED_TRAINING_METRIC_NAMES,
     EnvironMeterCallback,
@@ -43,6 +44,9 @@ __all__ = [
     "CommAuditCallback",
     "GlobalStateCallback",
     "EvaluateCallback",
+    "MetricsLogCallback",
+    "summarize_micro_batch_metadata",
+    "write_crash_snapshot",
     "WandbTraceCallback",
     "ProfileTraceCallback",
     "EnvironMeterCallback",

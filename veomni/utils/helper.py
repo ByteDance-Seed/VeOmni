@@ -1277,6 +1277,23 @@ def create_profiler(
             memory._dump_snapshot(gpu_memory_file)
             logger.info(f"Profiling memory visualization saved at {gpu_memory_file}.")
 
+        try:
+            from .profile_summary import export_profile_summary
+
+            summary_dir = CACHE_DIR if trace_dir.startswith("hdfs://") else trace_dir
+            summary_file = export_profile_summary(
+                trace_file,
+                output_dir=summary_dir,
+                global_rank=global_rank,
+                gpu_memory_file=gpu_memory_file if profile_memory else None,
+            )
+            if summary_file and trace_dir.startswith("hdfs://"):
+                copy(summary_file, trace_dir)
+        except ImportError:
+            pass
+        except Exception as e:
+            logger.warning(f"Failed to generate profile summary from {trace_file}: {e}")
+
         if trace_dir.startswith("hdfs://"):
             copy(trace_file, trace_dir)
             logger.info(f"Profiling result uploaded to {trace_dir}.")

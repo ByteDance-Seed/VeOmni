@@ -48,7 +48,7 @@ from .base import (
     _accumulate_step_scalar,
     _materialize_step_metrics,
 )
-from .callbacks import TrainerState
+from .callbacks import TrainerState, write_crash_snapshot
 
 
 logger = helper.create_logger(__name__)
@@ -347,6 +347,7 @@ class DiTTrainer:
             self.base._build_lr_scheduler()
             self.base._build_training_context(self.base.model)
 
+        self.base._owner_trainer_class = type(self).__name__
         self.base._init_callbacks()
 
     @property
@@ -507,6 +508,8 @@ class DiTTrainer:
             return v
 
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}
+        self._active_micro_batch = micro_batch
+        self.base._active_micro_batch = micro_batch
         if getattr(self.base, "LOG_SAMPLE", True):
             helper.print_example(example=micro_batch, rank=self.base.args.train.local_rank)
             self.base.LOG_SAMPLE = False
@@ -619,6 +622,8 @@ class DiTTrainer:
         with torch.profiler.record_function("veomni/forward_backward"):
             for micro_step, micro_batch in enumerate(micro_batches):
                 self.micro_batch_loss_weight = micro_batch_num_samples[micro_step] / total_num_samples
+                self._active_micro_batch = micro_batch
+                self.base._active_micro_batch = micro_batch
                 if self.training_task != "offline_embedding":
                     self.base.model_reshard(micro_step, num_micro_batches)
                     self.base._configure_hsdp_allreduce(micro_step, num_micro_batches)
@@ -633,6 +638,8 @@ class DiTTrainer:
                     for k, v in loss_dict.items():
                         total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
 
+        self._active_micro_batch = None
+        self.base._active_micro_batch = None
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
         self.base.state.phase = "optimizer"
@@ -659,49 +666,55 @@ class DiTTrainer:
         args = self.base.args
         if getattr(self.base, "state", None) is None:
             self.base.state = TrainerState()
-        self.base.state.phase = "train_begin"
-        self.on_train_begin()
-        if self.training_task == "offline_embedding":
-            args.train.num_train_epochs = 1
+        try:
+            self.base.state.phase = "train_begin"
+            self.on_train_begin()
+            if self.training_task == "offline_embedding":
+                args.train.num_train_epochs = 1
 
-        logger.info(
-            f"Rank{args.train.local_rank} Start training. "
-            f"Start step: {self.base.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.base.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
+            logger.info(
+                f"Rank{args.train.local_rank} Start training. "
+                f"Start step: {self.base.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.base.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
+            )
 
-        for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
-            if self.base.train_dataloader is not None and hasattr(self.base.train_dataloader, "set_epoch"):
-                self.base.train_dataloader.set_epoch(epoch)
-            self.base.state.epoch = epoch
-            self.on_epoch_begin()
+            for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
+                if self.base.train_dataloader is not None and hasattr(self.base.train_dataloader, "set_epoch"):
+                    self.base.train_dataloader.set_epoch(epoch)
+                self.base.state.epoch = epoch
+                self.on_epoch_begin()
 
-            if self.base.train_dataloader is not None:
-                self.base.data_iterator = VeOmniIter(
-                    self.base.train_dataloader,
-                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
-                )
-            else:
-                self.base.data_iterator = None
+                if self.base.train_dataloader is not None:
+                    self.base.data_iterator = VeOmniIter(
+                        self.base.train_dataloader,
+                        use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                    )
+                else:
+                    self.base.data_iterator = None
 
-            for _ in range(self.base.start_step, args.train_steps):
-                try:
-                    self.train_step(self.base.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+                for _ in range(self.base.start_step, args.train_steps):
+                    try:
+                        self.train_step(self.base.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-            self.base.state.phase = "epoch_end"
-            self.on_epoch_end()
-            self.base.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if args.data.dataloader.use_background_prefetcher:
-                self.base.data_iterator.stop()
+                self.base.state.phase = "epoch_end"
+                self.on_epoch_end()
+                self.base.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if args.data.dataloader.use_background_prefetcher:
+                    self.base.data_iterator.stop()
 
-        self.base.state.phase = "train_end"
-        self.on_train_end()
+            self.base.state.phase = "train_end"
+            self.on_train_end()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()

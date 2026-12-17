@@ -58,6 +58,7 @@ def _resolve_hdfs_path(path: Optional[str]) -> Optional[str]:
 #       └── torch_compile.*  → TorchCompileConfig
 #   train.*
 #   ├── wandb.*              → WandbConfig
+#   ├── metrics.*            → MetricsConfig
 #   ├── comm_audit.*         → CommAuditConfig
 #   ├── profile.*            → ProfileConfig
 #   ├── channel_loss.*       → ChannelLossConfig
@@ -352,6 +353,46 @@ class WandbConfig:
         default=None,
         metadata={"help": "Wandb run ID for resuming a previous run."},
     )
+
+
+@dataclass
+class MetricsConfig:
+    """train.metrics.* — Native structured JSON telemetry settings."""
+
+    enable: bool = field(
+        default=True,
+        metadata={
+            "help": "Enable native JSON telemetry (run_manifest.json, metrics.jsonl, run_summary.json, crash_rank_<r>.json) in output_dir."
+        },
+    )
+    steady_warmup_steps: int = field(
+        default=3,
+        metadata={
+            "help": "Number of initial steps treated as warmup before steady-state aggregation in run_summary.json."
+        },
+    )
+    sync_steady_window: bool = field(
+        default=False,
+        metadata={
+            "help": "Synchronize device once at steady-state window start and end for exact wall-clock throughput when sync_each_train_step is False."
+        },
+    )
+    diagnostic_interval: int = field(
+        default=0,
+        metadata={
+            "help": "Step interval for low-frequency optimizer moment underflow and per-modality weight/grad health diagnostics. 0 disables."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if self.steady_warmup_steps < 0:
+            raise ValueError(
+                f"train.metrics.steady_warmup_steps must be non-negative, got {self.steady_warmup_steps!r}."
+            )
+        if self.diagnostic_interval < 0:
+            raise ValueError(
+                f"train.metrics.diagnostic_interval must be non-negative, got {self.diagnostic_interval!r}."
+            )
 
 
 @dataclass
@@ -1450,6 +1491,7 @@ class TrainingArguments:
     )
     # sub-argument groups
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    metrics: MetricsConfig = field(default_factory=MetricsConfig)
     comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)

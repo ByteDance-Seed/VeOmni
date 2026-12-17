@@ -97,11 +97,14 @@ from ..callbacks import (
     CommAuditCallback,
     EvaluateCallback,
     GlobalStateCallback,
+    MetricsLogCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
+    summarize_micro_batch_metadata,
+    write_crash_snapshot,
 )
 from ..callbacks.omni_callbacks import (
     GraphProfileCallback,
@@ -417,6 +420,13 @@ class OmniTrainer:
             self.global_state_callback,
             self.evaluate_callback,
         ]
+        metrics_cfg = getattr(getattr(self.args, "train", None), "metrics", None)
+        output_dir = getattr(getattr(getattr(self.args, "train", None), "checkpoint", None), "output_dir", None)
+        if metrics_cfg is not None and metrics_cfg.enable and output_dir:
+            self.metrics_log_callback = MetricsLogCallback(self)
+            self._callbacks.append(self.metrics_log_callback)
+        else:
+            self.metrics_log_callback = None
         self.state = TrainerState()
         self.state.startup_timing = get_active_startup_timer()
 
@@ -521,6 +531,7 @@ class OmniTrainer:
 
     def preforward(self, micro_batch: Dict[str, Any]) -> Dict[str, Any]:
         micro_batch = batch_to_device(micro_batch, self.device)
+        self._active_micro_batch = micro_batch
         if getattr(self, "LOG_SAMPLE", True):
             helper.print_example(example=micro_batch, rank=self.args.train.local_rank)
             self.LOG_SAMPLE = False
@@ -551,6 +562,8 @@ class OmniTrainer:
             loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
             loss_tokens: Dict[str, torch.Tensor] = result.get("loss_tokens", {})
             del result
+            self._active_micro_batch_summary = summarize_micro_batch_metadata(micro_batch)
+            self._active_micro_batch = None
             micro_batch.clear()
 
             scaled_loss, token_counts = scale_omni_micro_batch_loss(
@@ -629,6 +642,8 @@ class OmniTrainer:
         accumulator = OmniLossAccumulator(loss_reduction=loss_reduction, num_micro_steps=num_micro_steps)
         with torch.profiler.record_function("veomni/forward_backward"):
             for micro_step, micro_batch in enumerate(micro_batches):
+                self._active_micro_batch = micro_batch
+                self._active_micro_batch_summary = None
                 self.model_reshard(micro_step, num_micro_steps)
                 loss, loss_dict, token_counts = self.forward_backward_step(
                     micro_batch,
@@ -637,6 +652,8 @@ class OmniTrainer:
                 )
                 accumulator.update(loss, loss_dict, token_counts)
 
+        self._active_micro_batch = None
+        self._active_micro_batch_summary = None
         grad_scale = accumulator.finalize_grad_scale()
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
@@ -688,6 +705,7 @@ class OmniTrainer:
 
         num_micro_steps = len(micro_batches)
         for micro_step, micro_batch in enumerate(micro_batches):
+            self._active_micro_batch = micro_batch
             self.model_reshard(micro_step, num_micro_steps)
             micro_batch = self.preforward(micro_batch)
             with (
@@ -698,6 +716,7 @@ class OmniTrainer:
                 result: Dict[str, Any] = self.model.forward(micro_batch)
             self.offline_cache_writer.save_conversation_list(result["conversation_list"])
 
+        self._active_micro_batch = None
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
         step_timing["fwd_bwd_s"] = fwd_bwd_s
         step_timing["optim_s"] = 0.0
@@ -710,52 +729,60 @@ class OmniTrainer:
         args: OmniArguments = self.args
         if getattr(self, "state", None) is None:
             self.state = TrainerState()
-        self.state.phase = "train_begin"
-        self.on_train_begin()
-        # After on_train_begin, which hands it the shard position saved with the cursor.
-        if self.offline_cache_writer is not None:
-            self.offline_cache_writer.open()
-        logger.info(
-            f"Rank{args.train.local_rank} Start training. "
-            f"Start step: {self.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
-
-        for epoch in range(self.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.train_dataloader, "set_epoch"):
-                self.train_dataloader.set_epoch(epoch)
-            self.state.epoch = epoch
-
-            self.on_epoch_begin()
-
-            self.data_iterator = VeOmniIter(
-                self.train_dataloader,
-                use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+        try:
+            self.state.phase = "train_begin"
+            self.on_train_begin()
+            # After on_train_begin, which hands it the shard position saved with the cursor.
+            if self.offline_cache_writer is not None:
+                self.offline_cache_writer.open()
+            logger.info(
+                f"Rank{args.train.local_rank} Start training. "
+                f"Start step: {self.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
             )
 
-            step_fn = self.offline_cache_step if args.train.training_task == "offline_embedding" else self.train_step
-            for _ in range(self.start_step, args.train_steps):
-                try:
-                    step_fn(self.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+            for epoch in range(self.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.train_dataloader, "set_epoch"):
+                    self.train_dataloader.set_epoch(epoch)
+                self.state.epoch = epoch
 
-            self.state.phase = "epoch_end"
-            self.on_epoch_end()
+                self.on_epoch_begin()
 
-            self.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                self.data_iterator = VeOmniIter(
+                    self.train_dataloader,
+                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                )
 
-            if args.data.dataloader.use_background_prefetcher:
-                self.data_iterator.stop()
+                step_fn = (
+                    self.offline_cache_step if args.train.training_task == "offline_embedding" else self.train_step
+                )
+                for _ in range(self.start_step, args.train_steps):
+                    try:
+                        step_fn(self.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
 
-        self.state.phase = "train_end"
-        self.on_train_end()
-        if self.offline_cache_writer is not None:
-            self.offline_cache_writer.finalize()
+                self.state.phase = "epoch_end"
+                self.on_epoch_end()
+
+                self.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+
+                if args.data.dataloader.use_background_prefetcher:
+                    self.data_iterator.stop()
+
+            self.state.phase = "train_end"
+            self.on_train_end()
+            if self.offline_cache_writer is not None:
+                self.offline_cache_writer.finalize()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if getattr(self, "data_iterator", None) is not None and args.data.dataloader.use_background_prefetcher:
             self.data_iterator.stop()

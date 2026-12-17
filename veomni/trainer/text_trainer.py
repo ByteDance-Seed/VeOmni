@@ -34,7 +34,7 @@ from .base import (
     _materialize_step_metrics,
     mean_aux_metrics,
 )
-from .callbacks import TrainerState
+from .callbacks import TrainerState, write_crash_snapshot
 
 
 logger = helper.create_logger(__name__)
@@ -74,6 +74,7 @@ class TextTrainer:
             self.base._build_dataloader()
         self.base._build_lr_scheduler()
         self.base._build_training_context(self.base.model)
+        self.base._owner_trainer_class = type(self).__name__
         self.base._init_callbacks()
 
     def _build_data_transform(self):
@@ -136,6 +137,8 @@ class TextTrainer:
         # forward and backward pass with gradient_accumulationsteps
         with torch.profiler.record_function("veomni/forward_backward"):
             for micro_step, micro_batch in enumerate(micro_batches):
+                self._active_micro_batch = micro_batch
+                self.base._active_micro_batch = micro_batch
                 mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
                 self.base.model_reshard(micro_step, num_micro_steps)
                 self.base._configure_hsdp_allreduce(micro_step, num_micro_steps)
@@ -152,6 +155,8 @@ class TextTrainer:
                 for k, v in aux_metrics.items():
                     total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
+        self._active_micro_batch = None
+        self.base._active_micro_batch = None
         fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
         # Gradient clipping and optimizer/scheduler step
@@ -186,46 +191,52 @@ class TextTrainer:
         args: VeOmniArguments = self.base.args
         if getattr(self.base, "state", None) is None:
             self.base.state = TrainerState()
-        self.base.state.phase = "train_begin"
-        self.on_train_begin()
-        logger.info(
-            f"Rank{args.train.local_rank} Start training. "
-            f"Start step: {self.base.start_step}. "
-            f"Train steps: {args.train_steps}. "
-            f"Start epoch: {self.base.start_epoch}. "
-            f"Train epochs: {args.train.num_train_epochs}."
-        )
-
-        for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
-            if hasattr(self.base.train_dataloader, "set_epoch"):
-                self.base.train_dataloader.set_epoch(epoch)
-            self.base.state.epoch = epoch
-
-            self.on_epoch_begin()
-
-            # Create a batch generator
-            self.base.data_iterator = VeOmniIter(
-                self.base.train_dataloader,
-                use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+        try:
+            self.base.state.phase = "train_begin"
+            self.on_train_begin()
+            logger.info(
+                f"Rank{args.train.local_rank} Start training. "
+                f"Start step: {self.base.start_step}. "
+                f"Train steps: {args.train_steps}. "
+                f"Start epoch: {self.base.start_epoch}. "
+                f"Train epochs: {args.train.num_train_epochs}."
             )
 
-            for _ in range(self.base.start_step, args.train_steps):
-                try:
-                    self.train_step(self.base.data_iterator)
-                except StopIteration:
-                    logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
-                    break
+            for epoch in range(self.base.start_epoch, args.train.num_train_epochs):
+                if hasattr(self.base.train_dataloader, "set_epoch"):
+                    self.base.train_dataloader.set_epoch(epoch)
+                self.base.state.epoch = epoch
 
-            self.base.state.phase = "epoch_end"
-            self.on_epoch_end()
+                self.on_epoch_begin()
 
-            self.base.start_step = 0
-            helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if args.data.dataloader.use_background_prefetcher:
-                self.base.data_iterator.stop()
+                # Create a batch generator
+                self.base.data_iterator = VeOmniIter(
+                    self.base.train_dataloader,
+                    use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
+                )
 
-        self.base.state.phase = "train_end"
-        self.on_train_end()
+                for _ in range(self.base.start_step, args.train_steps):
+                    try:
+                        self.train_step(self.base.data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}"
+                        )
+                        break
+
+                self.base.state.phase = "epoch_end"
+                self.on_epoch_end()
+
+                self.base.start_step = 0
+                helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if args.data.dataloader.use_background_prefetcher:
+                    self.base.data_iterator.stop()
+
+            self.base.state.phase = "train_end"
+            self.on_train_end()
+        except BaseException as exc:
+            write_crash_snapshot(self, exc)
+            raise
 
         if args.data.dataloader.use_background_prefetcher:
             self.base.data_iterator.stop()
