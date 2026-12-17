@@ -2306,6 +2306,9 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self.model = DeepseekV41Backbone(config)
         self.post_init()
 
+    def get_decoder(self) -> nn.Module:
+        return self.model
+
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs) -> None:
         checkpoint_kwargs = dict(gradient_checkpointing_kwargs or {})
         if checkpoint_kwargs.get("use_reentrant"):

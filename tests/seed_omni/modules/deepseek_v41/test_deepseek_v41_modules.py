@@ -822,6 +822,13 @@ class TestReviewRegressions:
         assert out["grids"] == [grid]
         assert len(vis._visual_output_slots) == 1 and vis._visual_output_slots[0].item is real_item
 
+    def test_llm_get_decoder_exposes_backbone_layers(self):
+        cfg = tiny_llm_config()
+        llm = DeepseekV41Llm(cfg)
+        decoder = llm.get_decoder()
+        assert decoder is llm.model
+        assert len(decoder.layers) == cfg.num_hidden_layers
+
     def test_reentrant_gradient_checkpointing_rejected_on_llm_and_mtp(self):
         llm = DeepseekV41Llm(tiny_llm_config())
         with pytest.raises(ValueError, match="reentrant"):
