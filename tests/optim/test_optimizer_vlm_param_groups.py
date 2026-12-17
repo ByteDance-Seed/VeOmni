@@ -1,5 +1,6 @@
 """Regression tests for VLM-style optimizer param groups + DCP resume."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -12,11 +13,13 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.tensor import Shard
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.tools.launch_utils import musa_launch_plan, require_musa
 from veomni.distributed.parallel_plan import SpecInfo
 from veomni.optim.optimizer import (
     build_optimizer,
     filter_empty_param_groups,
 )
+from veomni.utils.device import get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -211,3 +214,64 @@ def test_vlm_style_optimizer_dcp_roundtrip_step_succeeds():
     loss2 = model2(torch.randn(2, 4)).sum()
     loss2.backward()
     opt2.step()
+
+
+@pytest.mark.parametrize("layout", ["same_group", "different_groups", "mixed_flags"])
+def test_incompatible_legacy_groups_fail_before_step(monkeypatch, layout):
+    from veomni.optim.optimizer import _build_adamw
+
+    monkeypatch.setenv("VEOMNI_MUSA_LEGACY_ADAMW", "1")
+    musa = SimpleNamespace(device=SimpleNamespace(type="musa"))
+    cpu = SimpleNamespace(device=SimpleNamespace(type="cpu"))
+    groups = [{"params": [musa]}, {"params": [cpu]}]
+    if layout == "same_group":
+        groups = [{"params": [musa, cpu]}]
+    if layout == "mixed_flags":
+        groups[1] = dict(params=[musa], fused=False, foreach=True)
+    with pytest.raises(ValueError, match="VEOMNI_MUSA_LEGACY_ADAMW"):
+        _build_adamw(groups, fused=True, lr=1e-3, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
+
+
+@pytest.mark.launch_plan(provider=musa_launch_plan)
+def test_musa_adamw_updates_parameters():
+    """Some torch_musa builds construct fused AdamW but reject its first step."""
+    require_musa()
+    model = torch.nn.Linear(4, 2, bias=False, device=get_device_type(), dtype=torch.float32)
+    reference = torch.nn.Parameter(model.weight.detach().clone())
+    options = dict(lr=1e-3, betas=(0.9, 0.95), weight_decay=0.01)
+    optimizer = build_optimizer(model, fused=True, **options)
+    if os.getenv("VEOMNI_MUSA_LEGACY_ADAMW") == "1":
+        from torch_musa.optim import FusedAdamW
+
+        assert isinstance(optimizer, FusedAdamW)
+    else:
+        assert isinstance(optimizer, torch.optim.AdamW)
+    assert all(group["fused"] for group in optimizer.param_groups)
+    baseline = torch.optim.AdamW([reference], fused=False, foreach=True, **options)
+    for step, scale in enumerate((1.0, -0.25, 0.5), start=1):
+        model.weight.grad = torch.full_like(model.weight, scale)
+        reference.grad = model.weight.grad.clone()
+        optimizer.step()
+        baseline.step()
+        assert optimizer.state[model.weight]["step"].item() == step
+        torch.testing.assert_close(model.weight, reference, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.launch_plan(provider=musa_launch_plan)
+def test_musa_explicit_foreach_groups(monkeypatch):
+    """A CPU group after a MUSA group must not cause a partial legacy update."""
+    require_musa()
+    monkeypatch.setenv("VEOMNI_MUSA_LEGACY_ADAMW", "1")
+    model = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.full((2, 2), 0.5, device=d)) for d in (get_device_type(), "cpu")]
+    )
+    groups = [dict(params=[p], fused=False, foreach=True) for p in model]
+    optimizer = build_optimizer(model, fused=True, param_groups=groups)
+    reference = torch.nn.Parameter(model[0].detach().cpu().clone())
+    baseline = torch.optim.AdamW([reference], lr=1e-3, betas=(0.9, 0.95), weight_decay=0.01, foreach=True)
+    for p in (*model, reference):
+        p.grad = torch.ones_like(p)
+    baseline.step()
+    optimizer.step()
+    for p in model:
+        torch.testing.assert_close(p.cpu(), reference, atol=1e-6, rtol=1e-5)

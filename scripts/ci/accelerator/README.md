@@ -18,6 +18,10 @@ through `ZE_AFFINITY_MASK`. It reads `suites/xpu.json`, which lists the unit
 selections that do not need kernels missing on Intel GPU; it has no e2e
 selections yet.
 
+`--backend musa --suite unit` reads `suites/musa.json`. On a Moore Threads host,
+set `MUSA_VISIBLE_DEVICES` to the allocated devices before starting the runner.
+The distributed tests require two devices. CPU workers receive an empty mask.
+
 GPU/NPU unit and e2e workflows all use parallel dispatch.
 GPU/NPU device discovery, owned host IDs, child visibility and logical-rank
 mapping are handled by accelerator adapters. NPU assignments stay inside the
@@ -246,7 +250,7 @@ projection deliberately raises instead of guessing whether to transpose it.
 | `runtime/devices.py` | GPU/NPU probing and child visibility |
 | `runtime/workers.py` | Workspaces, interruptible thread pools, subprocess timeouts and scoped cleanup |
 | `runtime/ports.py` | Live spawn rendezvous servers and legacy cooperative port allocation |
-| `suites/gpu.json`, `suites/npu.json`, `suites/xpu.json` | Unit/e2e selections and environment settings |
+| `suites/gpu.json`, `suites/npu.json`, `suites/xpu.json`, `suites/musa.json` | Unit/e2e selections and environment settings |
 
 CPU scheduler tests live in `tests/ci/` and are selected by every manifest.
 Documentation checks are separate; see the [CI tool index](../README.md).

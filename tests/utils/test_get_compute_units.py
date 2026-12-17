@@ -17,9 +17,14 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils.device import get_compute_units
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _accelerator(device_type):
@@ -71,6 +76,27 @@ def test_an_xpu_and_an_mlu_host_keep_their_own_counters():
         assert get_compute_units() == 64
 
 
+def test_a_musa_host_reads_the_mp_count():
+    props = SimpleNamespace(multi_processor_count=60)
+    with (
+        patch.object(torch, "accelerator", _accelerator("musa")),
+        patch.object(
+            torch,
+            "musa",
+            SimpleNamespace(current_device=lambda: 1, get_device_properties=lambda index: [None, props][index]),
+            create=True,
+        ),
+    ):
+        assert get_compute_units() == 60
+
+
 def test_a_cpu_only_host_reports_its_threads():
     with patch.object(torch, "accelerator", _accelerator(None)):
+        assert get_compute_units() == torch.get_num_threads()
+
+
+def test_a_registered_musa_runtime_without_visible_devices_uses_cpu_threads():
+    accelerator = _accelerator("musa")
+    accelerator.is_available = lambda: False
+    with patch.object(torch, "accelerator", accelerator), patch.object(torch, "musa", SimpleNamespace(), create=True):
         assert get_compute_units() == torch.get_num_threads()
