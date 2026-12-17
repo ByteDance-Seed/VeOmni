@@ -92,6 +92,7 @@ def register_router_extractor(class_name: str) -> Callable[[RouterExtractor], Ro
 @register_router_extractor("DeepseekV4HashRouter")
 @register_router_extractor("DeepseekV41TopKRouter")
 @register_router_extractor("DiffusionGemmaTextRouter")
+@register_router_extractor("LLaDATopKRouter")
 def _extract_topk(output: Any, index: int = 2) -> Optional[torch.Tensor]:
     if isinstance(output, (tuple, list)) and len(output) > index:
         indices = output[index]
@@ -147,12 +148,9 @@ def attach_moe_router_monitor(model, monitor: "MoERouterMonitor") -> int:
         for path, module in root.named_modules():
             cls = type(module).__name__
             extractor = ROUTER_EXTRACTORS.get(cls)
-            experts = _expert_count(module)
             if extractor is None and cls not in EXTERNAL_RECORD_ROUTERS:
-                # Expert banks and parent MoE blocks also have num_experts.
-                if not experts or not cls.endswith(("Router", "MoEGate")):
-                    continue
-                extractor = _extract_kimi if cls.endswith("MoEGate") else _extract_topk
+                continue
+            experts = _expert_count(module)
             seen.add(id(module))
             if id(module) in monitor._counts:
                 continue
@@ -165,10 +163,15 @@ def attach_moe_router_monitor(model, monitor: "MoERouterMonitor") -> int:
         for (tower, experts), entries in groups.items():
             routers = [module for module, _ in entries]
             first = routers[0]
-            param = next(first.parameters(), None)
-            if param is None:
-                param = next(first.buffers(), None)
-            device = param.device if param is not None else torch.get_default_device()
+            param = None
+            for iterable in (first.parameters(), first.buffers(), root.parameters(), root.buffers()):
+                param = next(iterable, None)
+                if param is not None:
+                    break
+            if param is not None:
+                device = param.device
+            else:
+                device = torch.device(getattr(state, "device_type", None) or torch.get_default_device())
             if device.type == "meta":
                 device = get_device_type()
             elif device.type == "cpu":
@@ -375,13 +378,23 @@ class MoERouterMonitor:
         # Pack scalars, optional layer vectors and optional heatmaps together.
         payload = {}
         combined = defaultdict(list)
-        for group in self._groups:
-            path = prefix
-            stats = group.statistics()
-            if len(self._groups) > 1:
+        base_labels = []
+        if len(self._groups) > 1:
+            for group in self._groups:
                 tower = group.tower
                 if not tower or sum(g.tower == tower for g in self._groups) > 1:
                     tower = f"{tower}/e{group.counts.size(1)}" if tower else f"e{group.counts.size(1)}"
+                base_labels.append(tower)
+        label_counts: dict[str, int] = defaultdict(int)
+        for idx, group in enumerate(self._groups):
+            path = prefix
+            stats = group.statistics()
+            if len(self._groups) > 1:
+                tower = base_labels[idx]
+                if base_labels.count(tower) > 1:
+                    occ = label_counts[tower]
+                    label_counts[tower] = occ + 1
+                    tower = f"{tower}_{occ}"
                 path = f"{prefix}/{tower}"
                 for key, values in stats.items():
                     combined[key].append(values)

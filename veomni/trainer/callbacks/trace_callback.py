@@ -87,11 +87,9 @@ class MoERouterMonitorCallback(Callback):
             return
 
         wandb_enabled = bool(args.train.wandb.enable)
-        metrics_cfg = getattr(args.train, "metrics", None)
-        metrics_enabled = bool(metrics_cfg and metrics_cfg.enable)
-        should_format = args.train.global_rank == 0 and (wandb_enabled or metrics_enabled)
-        per_layer = getattr(args.train, "moe_monitor_log_per_layer", False)
-        # All ranks participate in the reduction, only logging ranks format.
+        should_format = args.train.global_rank == 0
+        per_layer = bool(getattr(args.train, "moe_monitor_log_per_layer", False))
+        # All ranks participate in the reduction, only rank 0 formats.
         metrics = self.monitor.compute_metrics(
             current_step=state.global_step,
             format_only_on=should_format,

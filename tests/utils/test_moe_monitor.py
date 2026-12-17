@@ -504,7 +504,8 @@ def test_health_and_bias_delta(active_monitor, monkeypatch):
         "DeepseekV4TopKRouter",
         "DeepseekV4HashRouter",
         "DeepseekV41TopKRouter",
-        "FutureTopKRouter",
+        "Glm5NextTextTopkRouter",
+        "LLaDATopKRouter",
     ],
 )
 def test_router_discovery(active_monitor, name):
@@ -565,18 +566,30 @@ def test_checkpoint_recompute_does_not_count(active_monitor):
 
 
 @pytest.mark.parametrize("per_layer", [True, False])
-def test_monitor_callback_composite_config_without_wandb(monkeypatch, per_layer):
+def test_monitor_callback_composite_config_without_wandb(tmp_path, monkeypatch, per_layer):
+    import sys
+
+    from veomni.arguments.arguments_types import VeOmniArguments
+    from veomni.arguments.parser import parse_args
     from veomni.trainer.callbacks.trace_callback import MoERouterMonitorCallback
 
-    train = SimpleNamespace(
-        global_rank=0,
-        moe_load_balance_monitor_interval=1,
-        moe_monitor_log_per_layer=per_layer,
-        wandb=SimpleNamespace(enable=False),
-        metrics=SimpleNamespace(enable=True),
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        "model:\n  model_path: dummy\n"
+        "data:\n  train_path: dummy\n"
+        "train:\n"
+        "  moe_load_balance_monitor_interval: 1\n"
+        f"  moe_monitor_log_per_layer: {'true' if per_layer else 'false'}\n"
+        "  wandb:\n    enable: false\n",
+        encoding="utf-8",
     )
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg)])
+    parsed = parse_args(VeOmniArguments)
+    assert parsed.train.moe_monitor_log_per_layer is per_layer
+    assert parsed.train.wandb.enable is False
+
     model = SimpleNamespace(model_config=SimpleNamespace(), unwrapped_module=TwoLayerModel())
-    trainer = SimpleNamespace(args=SimpleNamespace(train=train), model=model)
+    trainer = SimpleNamespace(args=parsed, model=model)
     callback = MoERouterMonitorCallback(trainer)
     state = SimpleNamespace(global_step=1)
     callback.on_train_begin(state)
@@ -674,3 +687,41 @@ def test_moe_monitor_log_per_layer_declared_and_reaches_callback(tmp_path, monke
     callback.on_step_end(SimpleNamespace(global_step=1))
     assert calls[0]["log_per_layer"] is True
     assert "moe/max_vio/layer_0" in callback.trainer.step_env_metrics
+
+
+def test_unregistered_router_is_not_hooked_and_late_record_keys_are_unique(active_monitor):
+    class CustomRouter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = 4
+
+        def forward(self, x):
+            return torch.zeros(x.size(0), 4)
+
+    custom = CustomRouter()
+    assert attach_moe_router_monitor(custom, active_monitor) == 0
+    # Forward must succeed cleanly without an extractor assertion.
+    assert custom(torch.zeros(2, 4)).shape == (2, 4)
+
+    r1, r2 = CustomRouter(), CustomRouter()
+    active_monitor.record(r1, torch.tensor([[0, 0]]))
+    active_monitor.record(r2, torch.tensor([[0, 1], [2, 3]]))
+    metrics = active_monitor.compute_metrics(1, render_heatmap=False)
+    assert "moe/e4_0/neff2_ratio_mean" in metrics
+    assert "moe/e4_1/neff2_ratio_mean" in metrics
+    assert metrics["moe/e4_0/neff2_ratio_mean"] == 0.25
+    assert metrics["moe/e4_1/neff2_ratio_mean"] == 1.0
+
+
+def test_telemetry_config_rejects_quoted_booleans_and_float_audit_steps():
+    from veomni.arguments.arguments_types import CommAuditConfig, TrainingArguments
+    from veomni.arguments.omni_arguments_types import OmniTrainingArguments
+
+    with pytest.raises(ValueError, match="bool"):
+        CommAuditConfig(enable="false")
+    with pytest.raises(ValueError, match="integer"):
+        CommAuditConfig(enable=True, start_step=2.1, end_step=2.9)
+    with pytest.raises(ValueError, match="bool"):
+        TrainingArguments(moe_monitor_log_per_layer="false")
+    with pytest.raises(ValueError, match="bool"):
+        OmniTrainingArguments(moe_monitor_log_per_layer="false")

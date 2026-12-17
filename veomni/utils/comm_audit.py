@@ -42,6 +42,8 @@ _FUNCTIONAL_OPS = {
     torch.ops._c10d_functional.reduce_scatter_tensor.default: ("reduce_scatter_tensor", 3),
     torch.ops._c10d_functional.all_to_all_single.default: ("all_to_all_single", 3),
 }
+if hasattr(torch.ops._c10d_functional, "all_reduce_"):
+    _FUNCTIONAL_OPS[torch.ops._c10d_functional.all_reduce_.default] = ("all_reduce", 2)
 _BASE_MESH_NAMES = (
     "fsdp",
     "dp",
