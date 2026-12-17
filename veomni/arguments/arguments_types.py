@@ -1735,7 +1735,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (DeepSeek-V4/V4.1, Ascend 910C, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },

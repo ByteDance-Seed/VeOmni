@@ -33,6 +33,9 @@ class _Meta:
 
     unsqueeze_dim: int
     nope_dim: int
+    cos_dtype: torch.dtype
+    sin_dtype: torch.dtype
+    eager_meta: object | None = None
 
 
 def _is_npu_tensor(x: Tensor) -> bool:
@@ -45,7 +48,20 @@ def _ops():
     return ops
 
 
-def _can_use_cann(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int) -> bool:
+@lru_cache(maxsize=16)
+def _is_910c(device_index: int | None) -> bool:
+    """Only the 910C BS1D table layout has been validated (not 950PR/DT)."""
+    name = get_torch_device().get_device_name(device_index)
+    return name.startswith(("Ascend910_93", "Ascend910C"))
+
+
+def _fixed_table(table: Tensor) -> Tensor:
+    # A cached inference tensor cannot be saved by autograd in a later training step.
+    table = table.float()
+    return table.clone() if table.is_inference() and not torch.is_inference_mode_enabled() else table
+
+
+def _supports_fixed_tables(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int) -> bool:
     if (
         x.numel() == 0
         or x.ndim != 4
@@ -71,40 +87,24 @@ def _can_use_cann(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int) -> bo
     return 0 < rope_dim <= head_dim <= 1024 and head_dim % 2 == 0
 
 
-@lru_cache(maxsize=16)
-def _is_ascend_950(device_index: int | None) -> bool:
-    """Return True on Ascend 950 / A5 devices where CANN RoPE requires BSND tables."""
-    try:
-        name = get_torch_device().get_device_name(device_index)
-    except Exception:
-        return False
-    return "Ascend910_95" in name or "Ascend950" in name
-
-
-def _expand_cos_sin(
-    cos: Tensor,
-    sin: Tensor,
-    batch_size: int,
-    num_heads: int,
-    *,
-    expand_heads: bool = False,
-) -> tuple[Tensor, Tensor]:
+def _expand_cos_sin(cos: Tensor, sin: Tensor, batch_size: int) -> tuple[Tensor, Tensor]:
     cos_r = cos.repeat_interleave(2, dim=-1).unsqueeze(2).float()
     sin_r = sin.repeat_interleave(2, dim=-1).unsqueeze(2).float()
-    target_heads = num_heads if expand_heads else 1
-    if (cos_r.shape[0] == 1 and batch_size > 1) or target_heads > 1:
-        cos_r = cos_r.expand(batch_size, -1, target_heads, -1)
-        sin_r = sin_r.expand(batch_size, -1, target_heads, -1)
+    if cos_r.shape[0] == 1 and batch_size > 1:
+        cos_r = cos_r.expand(batch_size, -1, 1, -1)
+        sin_r = sin_r.expand(batch_size, -1, 1, -1)
     return cos_r.contiguous(), sin_r.contiguous()
 
 
 def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> tuple[Tensor, SavedState]:
     """Rotate the trailing interleaved slice of ``x`` via Ascend CANN ``inplace_partial_rotary_mul``.
 
-    Falls back to ``eager.forward`` for non-NPU inputs, unsupported dtypes/shapes,
+    Falls back to ``eager.forward`` outside Ascend 910C, for unsupported dtypes/shapes,
     or trainable ``cos`` / ``sin`` tables.
     """
-    if not _can_use_cann(x, cos, sin, unsqueeze_dim):
+    if cos.device != x.device or sin.device != x.device:
+        raise ValueError(f"RoPE tensors must share a device: x={x.device}, cos={cos.device}, sin={sin.device}")
+    if not _supports_fixed_tables(x, cos, sin, unsqueeze_dim):
         return _eager.forward(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
     norm_dim = unsqueeze_dim % x.ndim
@@ -112,14 +112,15 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
     head_dim = x.shape[-1]
     nope_dim = head_dim - rope_dim
 
-    num_heads = x.shape[1] if norm_dim == 1 else x.shape[2]
-    cos_r, sin_r = _expand_cos_sin(
-        cos,
-        sin,
-        x.shape[0],
-        num_heads,
-        expand_heads=_is_ascend_950(x.device.index),
-    )
+    # Save half-width FP32 tables. FSDP2 can feed a direct caller BF16 on the
+    # first pass and FP32 on replay. Keep the first-pass dtypes in non-tensor
+    # metadata so backward reproduces the coefficients actually used.
+    cos_saved, sin_saved = _fixed_table(cos), _fixed_table(sin)
+    if not _is_910c(x.device.index):
+        out, saved = _eager.forward(x, cos_saved, sin_saved, unsqueeze_dim=unsqueeze_dim)
+        return out, SavedState(saved.tensors, _Meta(norm_dim, nope_dim, cos.dtype, sin.dtype, saved.metadata))
+
+    cos_r, sin_r = _expand_cos_sin(cos_saved, sin_saved, x.shape[0])
     # Always clone into a fresh contiguous [B, S, H, D] buffer so caller's ``x`` is never mutated.
     if norm_dim == 1:
         out_bsnd = x.transpose(1, 2).clone(memory_format=torch.contiguous_format)
@@ -134,7 +135,8 @@ def forward(x: Tensor, cos: Tensor, sin: Tensor, *, unsqueeze_dim: int = 1) -> t
         partial_slice=[nope_dim, head_dim],
     )
     out = out_bsnd.transpose(1, 2) if norm_dim == 1 else out_bsnd
-    return out, SavedState((cos_r, sin_r), _Meta(norm_dim, nope_dim))
+    # Save only compact half-width tables; expand to vendor layout on demand in backward.
+    return out, SavedState((cos_saved, sin_saved), _Meta(norm_dim, nope_dim, cos.dtype, sin.dtype))
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | None, Tensor | None]:
@@ -142,9 +144,15 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor | N
     meta = saved.metadata
     if not isinstance(meta, _Meta):
         return _eager.backward(grad_output, saved)
-    cos_r, sin_r = saved.tensors
+    cos_saved, sin_saved = saved.tensors
+    if cos_saved.device != grad_output.device or sin_saved.device != grad_output.device:
+        raise ValueError("RoPE gradient and saved tables must share a device")
+    cos_saved = cos_saved.to(meta.cos_dtype)
+    sin_saved = sin_saved.to(meta.sin_dtype)
+    if meta.eager_meta is not None:
+        return _eager.backward(grad_output, SavedState((cos_saved, sin_saved), meta.eager_meta))
     head_dim = grad_output.shape[-1]
-    neg_sin_r = (-sin_r).contiguous()
+    cos_r, neg_sin_r = _expand_cos_sin(cos_saved, -sin_saved, grad_output.shape[0])
 
     if meta.unsqueeze_dim == 1:
         grad_bsnd = grad_output.transpose(1, 2).clone(memory_format=torch.contiguous_format)

@@ -702,6 +702,18 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+class _RotaryTables:
+    """Keep fixed FP32 coefficients outside FSDP2's tuple/dataclass input casts."""
+
+    __slots__ = ("values",)
+
+    def __init__(self, values: tuple[torch.Tensor, torch.Tensor]) -> None:
+        self.values = values
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return self.values[index]
+
+
 @dataclass
 class SharedAttentionState:
     """What a source layer publishes for the layers that follow it."""
@@ -712,8 +724,8 @@ class SharedAttentionState:
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
     window_indices: torch.Tensor | None = None
-    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
-    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
+    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
 
 
 @dataclass
@@ -1672,8 +1684,8 @@ class DeepseekV41Backbone(nn.Module):
                 shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
             else:
                 shared.window_indices = first_attn._local_window_indices(shard)
-            shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
-            shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
+            shared.main_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=False))
+            shared.compress_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=True))
 
         hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
         pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)
