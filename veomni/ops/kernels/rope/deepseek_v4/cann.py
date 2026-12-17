@@ -66,7 +66,7 @@ def _can_use_cann(x: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int) -> bo
         return False
     rope_dim = cos.shape[-1] * 2
     head_dim = x.shape[-1]
-    return 0 < rope_dim <= head_dim
+    return 0 < rope_dim <= head_dim <= 1024 and head_dim % 2 == 0
 
 
 def _expand_cos_sin(cos: Tensor, sin: Tensor, batch_size: int) -> tuple[Tensor, Tensor]:
