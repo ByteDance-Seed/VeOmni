@@ -28,6 +28,7 @@ usage/trainer.md
 usage/adding_models.md
 usage/multimodal_data_processing.md
 usage/data_packing_and_dyn_bsz.md
+usage/long_context_dyn_bsz_cold_start.md
 usage/dit_microbatching.md
 usage/low_precision_training.md
 usage/hdfs_fuse_patch.md
