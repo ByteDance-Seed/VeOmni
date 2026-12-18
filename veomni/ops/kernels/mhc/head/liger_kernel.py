@@ -28,7 +28,7 @@ def wrapper(
 ) -> Tensor:
     """Compute the final gates in FP32 and use Liger for the weighted reduction."""
     require_liger_input(hidden_streams, hc_mult)
-    from liger_kernel.ops.backends._cambricon.ops.mhc import LigerMHCPreFunction
+    from liger_kernel.ops.mhc import LigerMHCPreFunction
 
     flat = unweighted_rms(hidden_streams.flatten(2).float(), norm_eps)
     with torch.autocast(device_type=hidden_streams.device.type, enabled=False):
