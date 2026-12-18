@@ -582,7 +582,7 @@ def test_large_carried_tensors_are_sliced_across_ranks_and_consolidated_on_every
 
     # Lower the threshold so the carried tensor ``decoder.proj.weight`` is sliced across ranks.
     monkeypatch.setattr(hf_layout_mod, "_SHARDED_CARRY_BYTES", 8)
-    monkeypatch.setattr(save_utils_mod, "is_torch_version_greater_than", lambda _v: True)
+    monkeypatch.setattr(save_utils_mod, "is_torch_version_greater_or_equal_to", lambda _v: True)
     group = object()
     monkeypatch.setattr(save_utils_mod, "_consolidation_process_group", lambda: group)
 

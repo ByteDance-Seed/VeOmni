@@ -175,7 +175,7 @@ def is_video_audio_available() -> bool:
 
 
 @lru_cache
-def is_torch_version_greater_than(value: str) -> bool:
+def is_torch_version_greater_or_equal_to(value: str) -> bool:
     return _get_package_version("torch") >= version.parse(value)
 
 
