@@ -189,10 +189,38 @@ def _resolve_attention_mask_all_ones(attention_mask, hint: bool | None) -> bool 
             return True
         return all(bool(mask.all()) for mask in masks)
     if isinstance(attention_mask, torch.Tensor):
-        # Non-2D masks carry no 2D padding signal; create_recurrent_attention_mask
-        # replaces them with an all-ones mask below.
-        return bool(attention_mask.all()) if attention_mask.dim() == 2 else True
-    return True
+        return bool(attention_mask.all()) if attention_mask.dim() == 2 else None
+    return None
+
+
+def _reject_fused_dsa_dense_mask(
+    attention_mask,
+    dsa_attention_implementation: str,
+    dsa_indexer_implementation: str,
+) -> None:
+    """Refuse dense masks the fused DSA rows cannot consume without silently dropping them.
+
+    ``create_recurrent_attention_mask`` drops non-2-D masks and the model then
+    builds an all-ones mask; with fused sparse FlashMLA that would let queries
+    attend keys the caller explicitly blocked. Fused rows therefore require a
+    plain 2-D ``[B, S]`` padding mask.
+    """
+    if dsa_attention_implementation == "eager" and dsa_indexer_implementation == "eager":
+        return
+    if attention_mask is None:
+        return
+    if isinstance(attention_mask, dict):
+        masks = [value for value in attention_mask.values() if isinstance(value, torch.Tensor)]
+    elif isinstance(attention_mask, torch.Tensor):
+        masks = [attention_mask]
+    else:
+        return
+    if any(mask.dim() != 2 for mask in masks):
+        raise ValueError(
+            "GLM fused DSA rows only support a 2-D [B, S] padding mask; dense 4-D / sliding-window "
+            "masks are not forwarded to the fused rows. Use dsa_attention_implementation='eager' and "
+            "dsa_indexer_implementation='eager' with a dense mask."
+        )
 
 
 def _reject_packed_multi_sample_batch(kwargs: dict) -> None:
@@ -1623,6 +1651,11 @@ class Glm5NextTextAttention(nn.Module):
                     "glm5_next fused dsa_attention does not support Ulysses SP yet; "
                     "use dsa_attention_implementation='eager'."
                 )
+            if self.indexer is not None and self.indexer.veomni_indexer_selection.impl != "eager":
+                raise ValueError(
+                    "glm5_next fused dsa_indexer does not support Ulysses SP query windows yet; "
+                    "use dsa_indexer_implementation='eager'."
+                )
             # Refuse before mutating the cache (same order as KDA `_forward_ulysses`).
             if past_key_values is not None:
                 raise RuntimeError("glm5_next DSA Ulysses SP does not support KV-cache decode")
@@ -1721,6 +1754,17 @@ class Glm5NextTextAttention(nn.Module):
             if attention_mask is None:
                 raise ValueError(
                     "GLM fused dsa_attention needs the indexer's [B, S] validity mask to exclude padding."
+                )
+            if attention_mask.dim() != 2:
+                raise ValueError(
+                    "GLM fused dsa_attention only supports a 2-D [B, S] padding mask; dense masks require "
+                    "dsa_attention_implementation='eager'."
+                )
+            if not self.config.index_kpool_always_select_tail and self.config.index_kpool > 1:
+                raise ValueError(
+                    "GLM fused dsa_attention requires index_kpool_always_select_tail=True when "
+                    "index_kpool > 1: early query rows cannot see any complete pool and would have zero "
+                    "selected keys. Use dsa_attention_implementation='eager'."
                 )
             output_attentions = bool(kwargs.get("output_attentions", False)) or bool(
                 getattr(self.config, "output_attentions", False)
@@ -2122,8 +2166,16 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         _reject_unsupported_context_parallel()
         _reject_packed_multi_sample_batch(kwargs)
-        mask_all_ones = _resolve_attention_mask_all_ones(attention_mask, kwargs.get("attention_mask_is_all_ones"))
-        kwargs["attention_mask_is_all_ones"] = mask_all_ones
+        dsa_attention_impl = self.config.ops_config.dsa_attention_implementation
+        dsa_indexer_impl = self.config.ops_config.dsa_indexer_implementation
+        _reject_fused_dsa_dense_mask(attention_mask, dsa_attention_impl, dsa_indexer_impl)
+        if dsa_attention_impl == "eager" and dsa_indexer_impl == "eager":
+            # Eager rows discard the host padding flag; do not read a device mask.
+            mask_all_ones = kwargs.get("attention_mask_is_all_ones")
+        else:
+            mask_all_ones = _resolve_attention_mask_all_ones(attention_mask, kwargs.get("attention_mask_is_all_ones"))
+        if mask_all_ones is not None:
+            kwargs["attention_mask_is_all_ones"] = mask_all_ones
         output_router_logits = kwargs.pop("output_router_logits", None)
         _reject_switch_style_router_aux(
             output_router_logits,

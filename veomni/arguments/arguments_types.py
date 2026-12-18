@@ -1851,8 +1851,8 @@ class OpsImplementationConfig:
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
             "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
-            "(pool_key_indexer; falls back to eager for padded or cached sequences); "
-            "'triton' is the DeepSeek-V4 indexer on AMD ROCm."
+            "(pool_key_indexer; falls back to eager for padded or cached sequences; Ulysses SP requires "
+            "'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
     dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
@@ -1860,7 +1860,8 @@ class OpsImplementationConfig:
         metadata={
             "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
             "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
-            "FlashMLA (requires cann_ops_transformer); 'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
         },
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(

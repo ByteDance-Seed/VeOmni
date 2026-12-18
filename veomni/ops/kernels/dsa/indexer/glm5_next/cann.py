@@ -206,7 +206,9 @@ def wrapper(
     )
     # Size-1 batch dims keep the sliced parent stride even through `.contiguous()`,
     # but the kernel checks axis-0 stride; clone in contiguous format forces it.
-    pool_keys_k = pool_keys[:, :usable_pools].clone(memory_format=torch.contiguous_format).unsqueeze(2)
+    # Cast to the query dtype: under autocast / fp32 LayerNorm, pool_keys follows
+    # k_norm's dtype while q follows wq_b's.
+    pool_keys_k = pool_keys[:, :usable_pools].to(q.dtype).clone(memory_format=torch.contiguous_format).unsqueeze(2)
     indices, _ = _pool_key_indexer()(
         q,
         pool_keys_k,
