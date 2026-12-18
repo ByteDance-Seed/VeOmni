@@ -31,6 +31,9 @@ VeOmni registers the model as `qwen_audio_jev` for the Hugging Face / ModelScope
 - Sequence/context parallelism (`ulysses_size > 1`, `cp_size > 1`), streaming decision rows and `train.freeze_*`
   shortcuts are not supported yet; both the packed audio placeholder spans and the audio features are not sharded
   across SP ranks. Full fine-tuning and VeOmni LoRA work.
+- Packed multi-segment micro batches need kernel-backed Qwen3.5 linear attention (`causal_conv1d` /
+  `chunk_gated_delta_rule`); the eager GatedDeltaNet ops only support a single collated segment (for example
+  `micro_batch_size: 1`) and raise on multi-segment rows.
 
 ## Data Format
 
@@ -103,6 +106,11 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen_audio_jev/qwen_audio_je
 `ceil(train_size / (global_batch_size * max_seq_len))`), `dyn_bsz_buffer_size: 32`, and exports Hugging Face weights
 (`checkpoint.save_hf_weights` defaults to true) to `outputs/qwen_audio_jev_tiny_esc10/checkpoints/global_step_*/hf_ckpt`.
 
+Under FSDP2 mixed precision keep `accelerator.fsdp_config.mixed_precision.cast_forward_inputs: false` (set in that
+config): the collator emits FP32 Score and Noul targets, and forward-input casting would round fractional targets such
+as `2.999` to BF16 before the loss sees them. The model raises if a floating target arrives narrower than FP32; audio
+features are still cast explicitly to the encoder weight dtype inside `encode_audio`.
+
 On a single GPU (no multi-rank FSDP2 wrap) use `accelerator.fsdp_config.fsdp_mode: ddp`,
 `init_device: cuda`, `mixed_precision.enable: false` (bfloat16 weights), and on hosts without a usable FlashAttention
 build add:
@@ -122,10 +130,12 @@ run the upstream inference SDK on it, copy `modeling_jev.py`, `configuration_jev
 ## Verification
 
 - `tests/models/transformers/qwen/test_qwen_audio_jev.py` covers registry/config loading, forward/loss/gradient
-  parity against a Transformers-module reference, packed micro-batch parity (including per-head means), padded audio
-  batch parity, head-width validation, initialization, the collate hook, and save/reload round-trip.
-- `tests/models/transformers/qwen/test_qwen_audio_jev_accelerator.py` runs the tiny model on the accelerator with
-  host-default backend ops: packed collator forward/backward, unpacked single-request fallback parity, and a mixed
-  linear-attention selection (kernel causal conv with eager delta rule).
+  parity against a Transformers-module reference (including a BF16-unrepresentable FP32 Score target), packed
+  micro-batch parity (including per-head means), padded audio batch parity, head-width validation, initialization,
+  eager linear-attention collator handling (single segment allowed, multi-segment rejected), two-request fallback
+  boundaries, the collate hook, and save/reload round-trip.
+- `tests/models/transformers/qwen/test_qwen_audio_jev_accelerator.py` runs one mixed linear-attention case on the
+  accelerator (host kernel causal conv with eager delta rule) through `MainCollator`, comparing the packed collated
+  forward/backward and unpacked fallback against the kernel reference.
 - `tests/data/test_qwen_audio_jev_data.py` checks the exact upstream prompt layout, Choice/Noul/Score targets,
   paired-audio spans, validation errors, and packed metadata construction.
