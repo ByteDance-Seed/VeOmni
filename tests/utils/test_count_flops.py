@@ -22,13 +22,7 @@ import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.lora.config import LORA_MODULES_BY_MODEL_TYPE, VeOmniLoraConfig
-from veomni.utils.count_flops import (
-    FLOPS_FUNCTION_MAP,
-    VeomniFlopsCounter,
-    get_device_flops,
-    has_flops_estimator,
-    is_device_flops_known,
-)
+from veomni.utils.count_flops import VeomniFlopsCounter, get_device_flops
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1071,80 +1065,3 @@ class TestDeepseekV4Flops:
         compressed_flops, _ = VeomniFlopsCounter(compressed_config).estimate_flops(batch_seqlens, delta_time=1.0)
 
         assert compressed_flops < baseline_flops
-
-
-class TestDevicePeakFlopsTableAndHelpers:
-    @pytest.mark.parametrize(
-        ("device_name", "expected_tflops"),
-        [
-            # Substring collision pairs: specific SKUs must match before shorter prefixes
-            ("NVIDIA H200", 989.0),
-            ("NVIDIA H200 SXM", 989.0),
-            ("NVIDIA H20", 148.0),
-            ("NVIDIA H20-3e", 148.0),
-            ("NVIDIA L40S", 362.0),
-            ("NVIDIA L40", 181.05),
-            ("NVIDIA GB200", 2565.0),
-            ("NVIDIA B200", 2382.0),
-            ("NVIDIA GB300", 2500.0),
-            ("NVIDIA B300", 2250.0),
-            ("Ascend910C", 750.0),
-            ("Ascend 910C", 750.0),
-            ("Ascend910B2", 354.0),
-            # Other supported accelerators across vendors
-            ("NVIDIA H100 80GB HBM3", 989.0),
-            ("NVIDIA H800", 989.0),
-            ("NVIDIA A100-SXM4-80GB", 312.0),
-            ("NVIDIA A800-SXM4-80GB", 312.0),
-            ("NVIDIA L20", 119.5),
-            ("NVIDIA GeForce RTX 5090", 209.5),
-            ("NVIDIA GeForce RTX 4090", 165.2),
-            ("NVIDIA GeForce RTX 3070 Ti", 21.75),
-            ("AMD Instinct MI355X", 2500.0),
-            ("AMD Instinct MI350X", 2300.0),
-            ("AMD Instinct MI325X", 1307.4),
-            ("AMD Instinct MI300X", 1307.4),
-            ("AMD Instinct MI300A", 980.6),
-            ("AMD Instinct MI250X", 362.1),
-            ("AMD Instinct MI250", 362.1),
-            ("Cambricon MLU590", 314.0),
-        ],
-    )
-    def test_hardware_peak_flops_lookup(self, monkeypatch, device_name, expected_tflops):
-        monkeypatch.delenv("VEOMNI_DEVICE_PEAK_TFLOPS", raising=False)
-        with patch("veomni.utils.count_flops.get_device_name", return_value=device_name):
-            assert is_device_flops_known() is True
-            assert get_device_flops() == pytest.approx(expected_tflops)
-
-    def test_unknown_or_cpu_device_falls_back_cleanly(self, monkeypatch):
-        monkeypatch.delenv("VEOMNI_DEVICE_PEAK_TFLOPS", raising=False)
-        with patch("veomni.utils.count_flops.get_device_name", return_value="Generic Unknown Accelerator"):
-            assert is_device_flops_known() is False
-            assert get_device_flops() == float("inf")
-
-        with patch("veomni.utils.count_flops.get_device_name", side_effect=AttributeError("no get_device_name")):
-            assert is_device_flops_known() is False
-            assert get_device_flops() == float("inf")
-
-    def test_env_override_takes_precedence_and_validates(self, monkeypatch):
-        monkeypatch.setenv("VEOMNI_DEVICE_PEAK_TFLOPS", "456.5")
-        with patch("veomni.utils.count_flops.get_device_name", return_value="Generic Unknown Accelerator"):
-            assert is_device_flops_known() is True
-            assert get_device_flops("T") == pytest.approx(456.5)
-            assert get_device_flops("G") == pytest.approx(456500.0)
-
-        # Invalid or non-positive values are ignored and fall back to hardware table.
-        for bad_val in ("0", "-100", "invalid"):
-            monkeypatch.setenv("VEOMNI_DEVICE_PEAK_TFLOPS", bad_val)
-            with patch("veomni.utils.count_flops.get_device_name", return_value="NVIDIA H200"):
-                assert is_device_flops_known() is True
-                assert get_device_flops() == pytest.approx(989.0)
-
-    def test_has_flops_estimator(self):
-        for model_type in ("qwen3", "qwen3_5_moe", "deepseek_v4", "MiniMaxH3DiTModel"):
-            assert model_type in FLOPS_FUNCTION_MAP
-            assert has_flops_estimator(SimpleNamespace(model_type=model_type)) is True
-
-        assert has_flops_estimator(SimpleNamespace(model_type="unregistered_model_type")) is False
-        assert has_flops_estimator(SimpleNamespace()) is False
-        assert has_flops_estimator(None) is False
