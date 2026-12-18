@@ -108,3 +108,38 @@ def test_block_pointer_removal_switches_kernel_and_stays_correct(monkeypatch):
 
     assert gemm._SAME_MN_KERNEL is gemm._fallback_kernels(a.device.type)[0]
     assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
+
+
+@pytest.mark.parametrize("block_ptr_removed", [False, True])
+def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, monkeypatch):
+    """The EP load-balancing launcher extends selected FP32 prefixes, with or without block pointers."""
+    _require_triton_gpu()
+    from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
+
+    if block_ptr_removed:
+
+        class RemovedBlockPtrKernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    raise NotImplementedError("Block pointers have been removed in favor of the tensor descriptor API")
+
+                return launch
+
+        fake = RemovedBlockPtrKernel()
+        monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", fake)
+        monkeypatch.setattr(gemm, "_SAME_MN_KERNEL", fake)
+        monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", False)
+
+    device = get_device_type()
+    a, b, cumsum_k, g, m, n, _ = _inputs(device)
+    chosen = torch.tensor([3, 0], device=device)
+    seed = torch.randn(g, m, n, device=device, dtype=torch.float32)
+    out = seed.clone()
+    gemm.group_gemm_weight_grad(a, b, out, cumsum_k, len(a), accumulate=True, group_indices=chosen)
+
+    ref = seed + _reference(a, b, cumsum_k, g, m, n)
+    ref[[1, 2]] = seed[[1, 2]]  # experts that were not selected stay untouched
+    assert torch.equal(out[[1, 2]], seed[[1, 2]])
+    assert _rel_err(out, ref) < 1e-2
+    if block_ptr_removed:
+        assert gemm._BLOCK_PTR_REMOVED
