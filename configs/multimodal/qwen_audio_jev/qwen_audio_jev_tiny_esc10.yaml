@@ -8,6 +8,9 @@ model:
     ulysses_size: 1
     fsdp_config:
       fsdp_mode: fsdp2
+      mixed_precision:
+        # Keep FP32 Score/Noul targets intact; encode_audio casts audio features itself.
+        cast_forward_inputs: false
 
 data:
   train_path: data/esc10/train.jsonl
