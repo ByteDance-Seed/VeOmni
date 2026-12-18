@@ -19,7 +19,7 @@ Four variants share this package: ``pre`` (supports ``collapse=True`` for V4 and
 and ``collapse`` (DeepSeek-V4.1 multi-stream weighted collapse). Eager is the
 modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
 ``triton`` uses AMD Primus kernels on ROCm for DeepSeek-V4 ``pre``, ``post``,
-and ``head`` only. Cambricon ``Ligerkernel_mlu`` supports the same V4 variants.
+and ``head`` only. Cambricon ``ligerkernel_mlu`` supports the same V4 variants.
 ``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
 """
@@ -191,7 +191,7 @@ for _variant, _wrapper in (("pre", liger_mlu.pre), ("post", liger_mlu.post), ("h
     register_op(
         "mhc",
         _variant,
-        "Ligerkernel_mlu",
+        "ligerkernel_mlu",
         description=f"Liger Kernel mHC {_variant} on MLU",
         wrapper=_wrapper,
         requirement=MluKernelRequirement(),
