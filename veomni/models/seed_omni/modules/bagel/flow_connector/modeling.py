@@ -525,7 +525,7 @@ class TrainingMixin(TrainingModuleMixin):
         for item in iter_desired_items(
             conversation_list,
             types=["text", "image", "output"],
-            roles=["user", "assistant"],
+            exclude_roles=["system"],
         ):
             if item.is_dummy:
                 continue

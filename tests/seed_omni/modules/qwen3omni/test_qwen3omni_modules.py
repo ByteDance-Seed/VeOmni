@@ -952,6 +952,50 @@ def test_talker_prompt_assembly_matches_upstream(history):
     assert actual["inputs_embeds"].size(1) == case.surviving + 9
 
 
+def test_talker_build_prompt_routes_tool_turns_like_user_spans():
+    """Tool-result turns project through the user-span path into the talker prompt."""
+    module = _tiny_talker()
+    tool_role_id = 1011
+    role_ids = {**ROLE_TOKEN_IDS, "tool": tool_role_id}
+    rows = [
+        ("text", "system", [IM_START, SYSTEM, 10, IM_END]),
+        ("text", "user", [IM_START, USER, 20, IM_END]),
+        ("text", "assistant", [IM_START, ASSISTANT, 30, IM_END]),
+        ("text", "tool", [IM_START, tool_role_id, AUDIO_START]),
+        ("audio", "tool", [AUDIO_PAD, AUDIO_PAD]),
+        ("text", "tool", [AUDIO_END, 40, IM_END]),
+        ("text", "assistant", [IM_START, ASSISTANT, 50]),
+    ]
+    prompt_ids = torch.tensor([tok for _, _, toks in rows for tok in toks], dtype=torch.long)
+    segments = [PromptSegment(role, kind, len(toks)) for kind, role, toks in rows]
+    torch.manual_seed(3)
+    thinker_embed = torch.randn(1, prompt_ids.numel() + 4, THINKER_HIDDEN_SIZE)
+    thinker_hidden = torch.randn(1, prompt_ids.numel() + 4, THINKER_HIDDEN_SIZE)
+    payload = {**_talker_payload(prompt_ids, segments), "role_token_ids": role_ids}
+
+    with torch.no_grad():
+        actual = module.build_prompt(
+            thinker_embed=thinker_embed,
+            thinker_hidden=thinker_hidden,
+            talker_prompt=payload,
+            speaker="ethan",
+        )
+        # Replacing the tool role token with USER yields identical projected embeddings.
+        as_user_ids = prompt_ids.clone()
+        as_user_ids[as_user_ids == tool_role_id] = USER
+        as_user_segments = [PromptSegment("user" if s.role == "tool" else s.role, s.type, s.length) for s in segments]
+        expected = module.build_prompt(
+            thinker_embed=thinker_embed,
+            thinker_hidden=thinker_hidden,
+            talker_prompt=_talker_payload(as_user_ids, as_user_segments),
+            speaker="ethan",
+        )
+
+    torch.testing.assert_close(actual["inputs_embeds"], expected["inputs_embeds"], rtol=0, atol=0)
+    torch.testing.assert_close(actual["trailing_text_hidden"], expected["trailing_text_hidden"], rtol=0, atol=0)
+    assert actual["talker_input_ids"].shape == expected["talker_input_ids"].shape
+
+
 def test_talker_generate_fsdp_converter_and_carrier_helpers(monkeypatch):
     module = _tiny_talker()
     case = _talker_case(history=False)

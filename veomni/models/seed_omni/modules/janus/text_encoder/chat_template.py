@@ -115,7 +115,7 @@ class JanusChatTemplate(TextEncoderChatTemplate):
                 continue
             role = item.role
             if role != prev_role:
-                if role == "user":
+                if role in ("user", "tool"):
                     if prev_role == "assistant":
                         # Close the preceding assistant turn before the next user
                         # one: Janus' wire format is ``...<|Assistant|>:answer</s>
@@ -130,7 +130,7 @@ class JanusChatTemplate(TextEncoderChatTemplate):
                                 "text", self.chat_markers.eos_token, "assistant", loss_mask=eos_loss_mask
                             )
                         )
-                    out.append(self._build_conversation_item("text", self.chat_markers.user_prefix, "user"))
+                    out.append(self._build_conversation_item("text", self.chat_markers.user_prefix, role, loss_mask=0))
                 elif role == "assistant":
                     # The bare marker. Upstream emits ``<|Assistant|>: `` — with a
                     # trailing space — only when a response follows, and that space
@@ -156,7 +156,7 @@ class JanusChatTemplate(TextEncoderChatTemplate):
 
             if item.type == "text":
                 text = str(item.value)
-                if prev_was_user_image and role == "user" and not text.startswith("\n"):
+                if prev_was_user_image and role in ("user", "tool") and not text.startswith("\n"):
                     text = "\n" + text
                 if role == "assistant" and not prev_turn_has_text:
                     # First text span of an assistant turn: upstream renders
@@ -186,7 +186,7 @@ class JanusChatTemplate(TextEncoderChatTemplate):
                 out.append(self._build_conversation_item("text", boi, role, loss_mask=0))
                 out.append(item)  # media row passed through verbatim (keeps value/role/meta)
                 out.append(self._build_conversation_item("text", self.chat_markers.eoi_token, role))
-                prev_was_user_image = role == "user"
+                prev_was_user_image = role in ("user", "tool")
                 if role == "assistant":
                     prev_turn_ended_on_image = True
             else:
@@ -252,8 +252,8 @@ class JanusChatTemplate(TextEncoderChatTemplate):
 
     @staticmethod
     def _sample_has_user_image(sample: list[ConversationItem]) -> bool:
-        """Return True when the raw conversation includes a user ``image`` row."""
-        return any(item.type == "image" and item.role == "user" and not item.is_dummy for item in sample)
+        """Return True when the raw conversation includes an input (non-assistant) ``image`` row."""
+        return any(item.type == "image" and item.role != "assistant" and not item.is_dummy for item in sample)
 
     @staticmethod
     def _ends_on_generated_image(sample: list[ConversationItem]) -> bool:
