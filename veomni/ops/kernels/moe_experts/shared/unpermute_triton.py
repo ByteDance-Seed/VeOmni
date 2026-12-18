@@ -81,20 +81,61 @@ def _combine_backward(
     NEED_X: tl.constexpr,
     NEED_W: tl.constexpr,
     BLOCK: tl.constexpr,
+    ALIAS_TOPK: tl.constexpr = 0,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     token = tl.load(Index + row).to(tl.int64)
+    weight_row = row
+    if ALIAS_TOPK:
+        weight_row = token
+        token = token // ALIAS_TOPK
     grad = tl.load(DY + token * H + col, col < H, other=0).to(tl.float32)
     if NEED_X:
-        w = tl.load(W + row).to(tl.float32)
-        tl.store(DX + row * H + col, (grad * w).to(PRODUCT), col < H)
+        w = tl.load(W + weight_row).to(tl.float32)
+        dx = (grad * w).to(PRODUCT)
+        if ALIAS_TOPK:
+            # Match the unique-index accumulation into the alias gather's +0 buffer.
+            dx = tl.where(dx == 0, 0, dx)
+        tl.store(DX + row * H + col, dx, col < H)
     if NEED_W:
         x = tl.load(X + row * H + col, col < H, other=0).to(tl.float32)
         # Autograd rounds each product before sum_to_size for low-precision
         # multiplication, then casts the reduction to the weight dtype.
         dw = tl.sum((grad * x).to(PRODUCT).to(tl.float32), 0)
-        tl.store(DW + row, dw)
+        tl.store(DW + weight_row, dw)
+
+
+def combine_backward(tokens, weights, indices, grad_output, needs_tokens, needs_weights, *, alias_topk=0):
+    """Differentiate standard rows or a validated physical-to-occurrence permutation.
+
+    Alias rows use the standard combine's reduction tree and write each routing
+    gradient once, without a product buffer or an atomic scatter.
+    """
+    grad_output = grad_output.contiguous()
+    dx = torch.empty_like(tokens) if needs_tokens else None
+    dw = torch.empty_like(weights) if needs_weights else None
+    if tokens.numel() and (dx is not None or dw is not None):
+        with get_torch_device().device(tokens.device):
+            _combine_backward[(tokens.shape[0],)](
+                tokens,
+                weights,
+                indices,
+                grad_output,
+                dx,
+                dw,
+                tokens.shape[1],
+                _DTYPE_TO_TRITON[torch.promote_types(tokens.dtype, weights.dtype)],
+                dx is not None,
+                dw is not None,
+                triton.next_power_of_2(tokens.shape[1]),
+                ALIAS_TOPK=alias_topk,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    elif dw is not None:
+        dw.zero_()
+    return dx, dw
 
 
 def gather_sum_triton(
@@ -180,7 +221,6 @@ class WeightedUnpermute(torch.autograd.Function):
         tokens, weights, indices = tokens.contiguous(), weights.contiguous(), indices.contiguous()
         dtype = torch.promote_types(tokens.dtype, weights.dtype)
         ctx.save_for_backward(tokens, weights, indices)
-        ctx.product = _DTYPE_TO_TRITON[dtype]
         return gather_sum_triton(
             tokens,
             indices,
@@ -195,26 +235,5 @@ class WeightedUnpermute(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Gather output gradients and reduce router gradients without expanded temporaries."""
         tokens, weights, indices = ctx.saved_tensors
-        grad_output = grad_output.contiguous()
-        dx = torch.empty_like(tokens) if ctx.needs_input_grad[0] else None
-        dw = torch.empty_like(weights) if ctx.needs_input_grad[1] else None
-        if tokens.numel() and (dx is not None or dw is not None):
-            with get_torch_device().device(tokens.device):
-                _combine_backward[(tokens.shape[0],)](
-                    tokens,
-                    weights,
-                    indices,
-                    grad_output,
-                    dx,
-                    dw,
-                    tokens.shape[1],
-                    ctx.product,
-                    dx is not None,
-                    dw is not None,
-                    triton.next_power_of_2(tokens.shape[1]),
-                    num_warps=8,
-                    enable_fp_fusion=False,
-                )
-        elif dw is not None:
-            dw.zero_()
+        dx, dw = combine_backward(tokens, weights, indices, grad_output, *ctx.needs_input_grad[:2])
         return dx, dw, None, None

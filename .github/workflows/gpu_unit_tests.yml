@@ -118,29 +118,14 @@ jobs:
             sleep 3
             nvidia-smi || true
           fi
-      - name: Detect changed paths for conditional tests
-        id: changes
-        run: |
-          BASE_SHA="${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}"
-          CHANGED=$(git diff --name-only "$BASE_SHA" HEAD -- || true)
-          if echo "$CHANGED" | grep -qE '(veomni/distributed/sequence_parallel/|veomni/models/transformers/qwen3_5/)'; then
-            echo "qwen3_5_ulysses=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "qwen3_5_ulysses=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Sync dependencies
         run: |
           uv sync --frozen --extra gpu --group dev
       - name: Run GPU unit tests on eight GPUs
         shell: bash
         env:
-          QWEN3_5_ULYSSES: ${{ steps.changes.outputs.qwen3_5_ulysses }}
-        run: |
-          extra_args=()
-          if [ "$QWEN3_5_ULYSSES" = "true" ]; then
-            extra_args+=(--include-conditional)
-          fi
-          uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit "${extra_args[@]}"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/accelerator/run_suite.sh cuda unit
 
       - name: Sync the torchao extra
         # float8 training and the torchao FP4 QAT rows need torchao, which stays
