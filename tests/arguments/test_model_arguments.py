@@ -669,3 +669,101 @@ def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
     train.moe_ep_load_balance.validate(model, load_path=None)
     with pytest.raises(ValueError, match="ROCm"):
         enabled.validate(model, load_path=None)
+
+
+def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, tmp_path):
+    import sys
+    from dataclasses import dataclass
+    from typing import Any, Optional, Tuple
+
+    from veomni.arguments import VeOmniArguments, parse_args, save_args
+    from veomni.arguments.parser import _instantiate_recursive
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        "model:\n  model_path: weights\n  optimizer:\n    betas: [0.85, 0.98]\ndata:\n  train_path: dummy\n"
+    )
+
+    # YAML list converts to tuple on load.
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
+    yaml_args = parse_args(VeOmniArguments)
+    assert yaml_args.model.optimizer.betas == (0.85, 0.98)
+    assert isinstance(yaml_args.model.optimizer.betas, tuple)
+
+    # CLI override wins over YAML and keeps tuple type, surviving save_args round-trip.
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path), "--model.optimizer.betas", "0.9", "0.99"])
+    cli_args = parse_args(VeOmniArguments)
+    assert cli_args.model.optimizer.betas == (0.9, 0.99)
+    assert isinstance(cli_args.model.optimizer.betas, tuple)
+
+    save_dir = tmp_path / "saved"
+    save_args(cli_args, str(save_dir))
+    monkeypatch.setattr(sys, "argv", ["prog", str(save_dir / "veomni_cli.yaml")])
+    reloaded = parse_args(VeOmniArguments)
+    assert reloaded.model.optimizer.betas == (0.9, 0.99)
+    assert isinstance(reloaded.model.optimizer.betas, tuple)
+
+    # Wrong arity or non-sequence fails fast on both CLI and YAML instantiation.
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path), "--model.optimizer.betas", "0.9"])
+    with pytest.raises(SystemExit):
+        parse_args(VeOmniArguments)
+    with pytest.raises(ValueError, match="Expected 2 values for optimizer.betas"):
+        _instantiate_recursive(ModelArguments, {"model_path": "weights", "optimizer": {"betas": [0.9]}})
+    with pytest.raises(ValueError, match="Expected a sequence for optimizer.betas"):
+        _instantiate_recursive(ModelArguments, {"model_path": "weights", "optimizer": {"betas": 0.9}})
+
+    # Variadic, heterogeneous, optional, PEP 604 union, and Any tuple annotations parse cleanly too.
+    @dataclass
+    class _TupleSample:
+        variadic: Tuple[int, ...] = (1,)
+        pair: tuple[str, int] = ("a", 1)
+        flags: Optional[Tuple[bool, bool]] = None
+        bounds: tuple[int, int] | None = None
+        raw: Tuple[Any, ...] = ()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prog",
+            "--variadic",
+            "1",
+            "2",
+            "3",
+            "--pair",
+            "b",
+            "7",
+            "--flags",
+            "true",
+            "false",
+            "--bounds",
+            "4",
+            "8",
+            "--raw",
+            "x",
+            "y",
+        ],
+    )
+    sample = parse_args(_TupleSample)
+    assert sample.variadic == (1, 2, 3)
+    assert sample.pair == ("b", 7)
+    assert sample.flags == (True, False)
+    assert sample.bounds == (4, 8)
+    assert sample.raw == ("x", "y")
+    assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
+
+    # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
+    for bad_cfg, pattern in (
+        ({"betas": [True, False]}, r"optimizer\.betas\[0\]"),
+        ({"betas": [0.9, None]}, r"optimizer\.betas\[1\]"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _instantiate_recursive(ModelArguments, {"model_path": "weights", "optimizer": bad_cfg})
+    for bad_sample, pattern in (
+        ({"variadic": [True, 2]}, r"variadic\[0\]"),
+        ({"variadic": [1.5]}, r"variadic\[0\]"),
+        ({"flags": [1, 0]}, r"flags\[0\]"),
+        ({"flags": ["maybe", "true"]}, r"flags\[0\]"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _instantiate_recursive(_TupleSample, bad_sample)

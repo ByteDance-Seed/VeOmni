@@ -15,9 +15,10 @@
 import argparse
 import dataclasses
 import os
+import types
 from dataclasses import asdict, is_dataclass
 from enum import Enum
-from typing import Any, Dict, Literal, Type, TypeVar, Union, get_type_hints
+from typing import Any, Dict, Literal, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
@@ -72,6 +73,78 @@ def _deep_update(source: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str,
     return source
 
 
+def _unwrap_optional(field_type: Any) -> Any:
+    """Unwrap ``Union[..., None]`` / ``T | None`` to its first non-None member."""
+    origin = get_origin(field_type)
+    if origin in (Union, types.UnionType):
+        args = get_args(field_type)
+        if type(None) in args:
+            for arg in args:
+                if arg is not type(None):
+                    return arg
+    return field_type
+
+
+def _is_tuple_type(field_type: Any) -> bool:
+    return field_type is tuple or get_origin(field_type) is tuple
+
+
+def _argparse_elem_type(elem_type: Any) -> Any:
+    """Return the argparse ``type`` callable for a list/tuple element type, if any."""
+    if elem_type is Any:
+        return None
+    if elem_type is bool:
+        return _string_to_bool
+    if isinstance(elem_type, type):
+        return elem_type
+    return None
+
+
+def _coerce_tuple_element(elem_type: Any, value: Any, elem_path: str) -> Any:
+    if elem_type is Any or not isinstance(elem_type, type):
+        return value
+    if elem_type is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            try:
+                return _string_to_bool(value)
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(f"Invalid value for {elem_path}: {value!r}") from exc
+        raise ValueError(f"Expected bool for {elem_path}, got {type(value).__name__}: {value!r}")
+    if value is None:
+        raise ValueError(f"Expected {elem_type.__name__} for {elem_path}, got None")
+    if elem_type in (int, float) and isinstance(value, bool):
+        raise ValueError(f"Expected {elem_type.__name__} for {elem_path}, got bool: {value!r}")
+    if elem_type is int and isinstance(value, float):
+        raise ValueError(f"Expected int for {elem_path}, got float: {value!r}")
+    if isinstance(value, elem_type):
+        return value
+    try:
+        return elem_type(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid value for {elem_path}: {value!r}") from exc
+
+
+def _coerce_tuple_value(field_type: Any, raw_value: Any, dotted_name: str) -> tuple:
+    if not isinstance(raw_value, (list, tuple)):
+        raise ValueError(f"Expected a sequence for {dotted_name}, got {type(raw_value).__name__}: {raw_value!r}")
+
+    type_args = get_args(field_type)
+    if not type_args:
+        return tuple(raw_value)
+    if len(type_args) == 2 and type_args[1] is Ellipsis:
+        return tuple(
+            _coerce_tuple_element(type_args[0], item, f"{dotted_name}[{idx}]") for idx, item in enumerate(raw_value)
+        )
+    if len(raw_value) != len(type_args):
+        raise ValueError(f"Expected {len(type_args)} values for {dotted_name}, got {len(raw_value)}: {raw_value!r}")
+    return tuple(
+        _coerce_tuple_element(elem_type, item, f"{dotted_name}[{idx}]")
+        for idx, (elem_type, item) in enumerate(zip(type_args, raw_value, strict=True))
+    )
+
+
 # --- Recursive Argument Generation ---
 def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], prefix: str = ""):
     """
@@ -87,12 +160,7 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
         field_name = field_info.name
         arg_name = f"{prefix}.{field_name}" if prefix else field_name
 
-        field_type = type_hints.get(field_name, field_info.type)
-
-        if hasattr(field_type, "__origin__") and field_type.__origin__ is Union:
-            args = field_type.__args__
-            if type(None) in args:
-                field_type = args[0]
+        field_type = _unwrap_optional(type_hints.get(field_name, field_info.type))
 
         if is_dataclass(field_type):
             _add_arguments_recursive(parser, field_type, prefix=arg_name)
@@ -106,16 +174,30 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
                 kwargs["nargs"] = "?"
                 kwargs["const"] = True
             # Handle List (Simple handling, no deep recursion for lists of objects)
-            elif hasattr(field_type, "__origin__") and field_type.__origin__ is list:
+            elif get_origin(field_type) is list:
                 kwargs["nargs"] = "+"
-                list_item_type = field_type.__args__[0]
-                if list_item_type is bool:
-                    kwargs["type"] = _string_to_bool
+                list_item_type = get_args(field_type)[0]
+                elem_callable = _argparse_elem_type(list_item_type)
+                if elem_callable is not None:
+                    kwargs["type"] = elem_callable
+            elif _is_tuple_type(field_type):
+                type_args = get_args(field_type)
+                if not type_args:
+                    kwargs["nargs"] = "+"
+                elif len(type_args) == 2 and type_args[1] is Ellipsis:
+                    kwargs["nargs"] = "+"
+                    elem_callable = _argparse_elem_type(type_args[0])
+                    if elem_callable is not None:
+                        kwargs["type"] = elem_callable
                 else:
-                    kwargs["type"] = list_item_type
-            elif hasattr(field_type, "__origin__") and field_type.__origin__ is Literal:
-                kwargs["choices"] = list(field_type.__args__)
-                kwargs["type"] = type(field_type.__args__[0])
+                    kwargs["nargs"] = len(type_args)
+                    if len(set(type_args)) == 1:
+                        elem_callable = _argparse_elem_type(type_args[0])
+                        if elem_callable is not None:
+                            kwargs["type"] = elem_callable
+            elif get_origin(field_type) is Literal:
+                kwargs["choices"] = list(get_args(field_type))
+                kwargs["type"] = type(get_args(field_type)[0])
             else:
                 kwargs["type"] = field_type
 
@@ -173,18 +255,14 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
         raw_value = config_dict[field_name]
 
         # Prefer resolved type hint
-        field_type = type_hints.get(field_name, field_info.type)
-
-        # Unwrap Optional[T]
-        if hasattr(field_type, "__origin__") and field_type.__origin__ is Union:
-            args = field_type.__args__
-            if type(None) in args:
-                field_type = args[0]
+        field_type = _unwrap_optional(type_hints.get(field_name, field_info.type))
+        child_path = f"{path}.{field_name}" if path else field_name
 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):
-            child_path = f"{path}.{field_name}" if path else field_name
             field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
+        elif _is_tuple_type(field_type) and raw_value is not None:
+            field_values[field_name] = _coerce_tuple_value(field_type, raw_value, child_path)
         else:
             field_values[field_name] = raw_value
 
