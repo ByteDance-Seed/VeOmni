@@ -40,8 +40,9 @@ is 2.96x / 3.16x at S=2048 / 4096 on CANN 9.3.0 B086).
 
 Not every call is expressible: the kernel pools from token 0 and maps query row
 ``i`` onto pool row ``i`` (``mask_mode=3``). GLM's pooling starts at the first
-valid token, so left padding and a non-empty indexer cache fall back to the
-eager row, which stays the numerical reference.
+valid token, so left padding, a non-empty indexer cache and other out-of-contract
+shapes raise an explicit ``ValueError`` pointing at
+``dsa_indexer_implementation='eager'`` instead of silently falling back.
 """
 
 from __future__ import annotations
@@ -101,13 +102,17 @@ def _fallback_reason(
     sm_scale: float,
     always_tail: bool,
     attention_mask_is_all_ones: bool | None = None,
+    pool_layout_is_canonical: bool | None = None,
 ) -> str | None:
     """Return why the fused path cannot run, or ``None`` when it can.
 
-    ``attention_mask_is_all_ones`` is the host-side flag propagated from the
-    model boundary / collator. When it is a bool the padding, pool completeness
-    and zero-based layout checks need no device-to-host sync; callers that omit
-    it fall back to inspecting the tensors.
+    ``attention_mask_is_all_ones`` is the host-side padding flag propagated from
+    the model boundary / collator. ``pool_layout_is_canonical`` is the separate
+    host-side guarantee (passed by the model) that ``pool_valid`` is complete and
+    ``pool_indices`` follow the contiguous zero-based layout. Skipping the
+    value-based pool checks requires that explicit layout flag; the mask hint
+    alone never bypasses them. Callers that omit a hint fall back to inspecting
+    the tensors for validation.
     """
     del weights_raw  # any dtype is accepted; the kernel takes the query's
     batch_size, seq_len = q.shape[:2]
@@ -132,7 +137,7 @@ def _fallback_reason(
     usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)
     if usable_pools < index_topk // index_kpool:
         return f"only {usable_pools} complete pools, need {index_topk // index_kpool}"
-    if attention_mask_is_all_ones is not True:
+    if pool_layout_is_canonical is not True:
         if not bool(pool_valid[:, :usable_pools].all()):
             return "an incomplete pool survived pooling"
         expected = torch.arange(usable_pools * index_kpool, device=pool_indices.device)
@@ -157,12 +162,14 @@ def wrapper(
     sm_scale: float,
     always_tail: bool,
     attention_mask_is_all_ones: bool | None = None,
+    pool_layout_is_canonical: bool | None = None,
 ) -> Tensor:
-    """Fused k-pool selection; falls back to the eager row when out of contract.
+    """Fused k-pool selection; refuses out-of-contract calls explicitly.
 
     The arguments and the return value are ``eager.wrapper``'s. ``sm_scale`` is
     unused here because ``pool_key_indexer`` hard-codes ``D**-0.5``; the guard
-    below keeps that honest.
+    below keeps that honest. An unsupported call raises ``ValueError`` naming
+    the eager alternative instead of silently falling back.
     """
     reason = _fallback_reason(
         q,
@@ -178,23 +185,10 @@ def wrapper(
         sm_scale=sm_scale,
         always_tail=always_tail,
         attention_mask_is_all_ones=attention_mask_is_all_ones,
+        pool_layout_is_canonical=pool_layout_is_canonical,
     )
     if reason is not None:
-        return eager.wrapper(
-            q,
-            pool_keys,
-            pool_indices,
-            pool_valid,
-            weights_raw,
-            visible_tokens,
-            valid_keys,
-            attention_mask,
-            index_topk=index_topk,
-            index_kpool=index_kpool,
-            sm_scale=sm_scale,
-            always_tail=always_tail,
-            attention_mask_is_all_ones=attention_mask_is_all_ones,
-        )
+        raise ValueError(f"cann glm5_next dsa_indexer cannot run: {reason}; use dsa_indexer_implementation='eager'.")
 
     batch_size, seq_len = q.shape[:2]
     usable_pools = _usable_pool_count(pool_keys, visible_tokens, index_kpool)

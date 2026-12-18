@@ -67,8 +67,11 @@ class _FakeOps:
     def sparse_flash_mla_grad(self, q, dout, out, lse, **kwargs):
         self.grad_calls += 1
         self.calls.append(SimpleNamespace(op="backward", q=q, dout=dout, **kwargs))
-        kv = kwargs["ori_kv"]
-        return torch.zeros_like(q), torch.zeros_like(kv), None, None
+        # Deterministic non-zero gradients derived from dout so the test checks
+        # both gradient slots and the TND reshape/ordering handed to the kernel.
+        dq = dout * 2
+        dkv = dout.sum(dim=1, keepdim=True) + 1
+        return dq, dkv, None, None
 
 
 @pytest.fixture
@@ -189,17 +192,23 @@ def test_wrapper_splits_the_segments_the_collator_supplies(fake_ops: _FakeOps):
     assert call.q.shape == (6, _HEADS, _DIM)
 
 
-def test_wrapper_backward_returns_kv_gradient(fake_ops: _FakeOps):
+def test_wrapper_backward_returns_kv_and_query_gradients(fake_ops: _FakeOps):
     q_pe, k_pe, kv_cache, q_nope, indices = _inputs()
     q_nope.requires_grad_(True)
     kv_cache.requires_grad_(True)
     out = cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices)
-    out.sum().backward()
+    grad_out = (torch.arange(out.numel()) % 7 + 1).to(out.dtype).view_as(out)
+    out.backward(grad_out)
 
     assert fake_ops.grad_calls == 1
-    assert fake_ops.calls[-1].op == "backward"
-    assert q_nope.grad is not None and torch.count_nonzero(q_nope.grad) == 0
-    assert kv_cache.grad is not None and torch.count_nonzero(kv_cache.grad) == 0
+    call = fake_ops.calls[-1]
+    assert call.op == "backward"
+    # The kernel receives the flattened TND gradient, in order.
+    assert torch.equal(call.dout, grad_out.reshape(-1, _HEADS, _DIM))
+    assert q_nope.grad is not None and kv_cache.grad is not None
+    # Slots follow the backward return contract: dq from slot 0, dkv from slot 1.
+    torch.testing.assert_close(q_nope.grad, grad_out * 2)
+    torch.testing.assert_close(kv_cache.grad, grad_out.sum(dim=2, keepdim=True) + 1)
 
 
 @pytest.mark.parametrize(

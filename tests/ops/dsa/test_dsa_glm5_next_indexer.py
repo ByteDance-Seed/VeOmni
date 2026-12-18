@@ -24,6 +24,7 @@ runs the real kernel on Ascend.
 from __future__ import annotations
 
 import importlib.util
+import re
 
 import pytest
 import torch
@@ -130,41 +131,50 @@ def test_eager_row_selects_whole_pools_and_appends_the_tail():
 
 
 @pytest.mark.parametrize(
-    "overrides, reason",
+    ("overrides", "mutate", "reason"),
     [
-        ({"padded": True}, "sequence has padding"),
-        ({"cache_len": 4}, "indexer cache is non-empty"),
-        ({"head_dim": 64}, "index_head_dim=64 is not in"),
-        ({"index_kpool": 3}, "index_topk is not a multiple of index_kpool"),
+        ({"padded": True}, None, "sequence has padding"),
+        ({"cache_len": 4}, None, "indexer cache is non-empty (kv_len != q_len)"),
+        ({"head_dim": 64}, None, "index_head_dim=64 is not in"),
+        ({"index_kpool": 3}, None, "index_topk is not a multiple of index_kpool"),
+        (
+            {},
+            lambda kwargs: kwargs["pool_valid"].__setitem__((0, -1), False),
+            "an incomplete pool survived pooling",
+        ),
+        (
+            {},
+            lambda kwargs: kwargs["pool_indices"].__setitem__((0, 0, 0), 4),
+            "pool_indices are not the contiguous 0-based layout",
+        ),
+        ({}, lambda kwargs: kwargs.__setitem__("always_tail", False), "index_kpool_always_select_tail is off"),
+        ({}, lambda kwargs: kwargs.__setitem__("sm_scale", 0.5), "the kernel hard-codes it"),
     ],
-    ids=["padding", "cache", "head-dim", "topk-multiple"],
+    ids=[
+        "padding",
+        "cache",
+        "head-dim",
+        "topk-multiple",
+        "incomplete-pool",
+        "non-contiguous-pools",
+        "tail-disabled",
+        "sm-scale",
+    ],
 )
-def test_cann_row_falls_back_to_the_eager_row(overrides, reason):
+def test_cann_row_rejects_out_of_contract_calls(overrides, mutate, reason):
     kwargs = _inputs(**overrides)
+    if mutate is not None:
+        mutate(kwargs)
+    if reason in (
+        "an incomplete pool survived pooling",
+        "pool_indices are not the contiguous 0-based layout",
+    ):
+        # The mask hint alone must never bypass pool layout validation for
+        # callers that did not supply the model's pool_layout_is_canonical flag.
+        kwargs["attention_mask_is_all_ones"] = True
     assert cann_indexer._fallback_reason(**kwargs) is not None
-    assert cann_indexer._fallback_reason(**kwargs).startswith(reason)
-    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
-
-
-def test_cann_row_falls_back_when_a_pool_is_incomplete():
-    kwargs = _inputs()
-    kwargs["pool_valid"][0, -1] = False
-    assert cann_indexer._fallback_reason(**kwargs) == "an incomplete pool survived pooling"
-    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
-
-
-def test_cann_row_falls_back_when_pools_are_not_contiguous_from_zero():
-    kwargs = _inputs()
-    kwargs["pool_indices"][0, 0, 0] = 4
-    assert cann_indexer._fallback_reason(**kwargs) == "pool_indices are not the contiguous 0-based layout"
-    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
-
-
-def test_cann_row_falls_back_when_the_tail_is_disabled():
-    kwargs = _inputs()
-    kwargs["always_tail"] = False
-    assert cann_indexer._fallback_reason(**kwargs) == "index_kpool_always_select_tail is off"
-    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        cann_indexer.wrapper(**kwargs)
 
 
 def test_cann_row_accepts_the_structural_trailing_partial_pool():
@@ -174,11 +184,12 @@ def test_cann_row_accepts_the_structural_trailing_partial_pool():
     assert cann_indexer._fallback_reason(**kwargs) is None
 
 
-def test_cann_row_falls_back_when_sm_scale_is_not_the_kernel_constant():
-    kwargs = _inputs()
-    kwargs["sm_scale"] = 0.5
-    assert "the kernel hard-codes it" in cann_indexer._fallback_reason(**kwargs)
-    torch.testing.assert_close(_run(cann_indexer.wrapper, kwargs), _run(eager_indexer.wrapper, kwargs))
+def test_cann_row_layout_flag_skips_pool_value_checks():
+    kwargs = _inputs(seq_len=10, index_kpool=4, model_pools=True)
+    kwargs["attention_mask_is_all_ones"] = True
+    kwargs["pool_indices"][0, 0, 0] = 4
+    assert cann_indexer._fallback_reason(**kwargs) == "pool_indices are not the contiguous 0-based layout"
+    assert cann_indexer._fallback_reason(**kwargs, pool_layout_is_canonical=True) is None
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
@@ -204,7 +215,9 @@ def test_cann_matches_eager(seq_len, heads, index_kpool, index_topk):
     kwargs["q"] = q
     kwargs["pool_keys"] = torch.randn(batch, kwargs["pool_keys"].shape[1], 128, dtype=torch.bfloat16, device=device)
     kwargs["weights_raw"] = torch.randn(batch, seq_len, heads, dtype=torch.bfloat16, device=device)
+    kwargs["index_topk"] = index_topk
     kwargs["attention_mask_is_all_ones"] = True
+    kwargs["pool_layout_is_canonical"] = True
     assert cann_indexer._fallback_reason(**kwargs) is None, "case should exercise the fused kernel"
 
     expected = _run(eager_indexer.wrapper, kwargs)

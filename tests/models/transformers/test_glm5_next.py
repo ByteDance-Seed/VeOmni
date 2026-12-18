@@ -24,6 +24,7 @@ import torch
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMLP as HFGlm5NextTextMLP
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel as HFGlm5NextTextModel
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_glm5_next_config as _tiny_mm_config
 from tests.models.tiny_configs import tiny_glm5_next_text_config as _tiny_config
@@ -152,6 +153,7 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
     )
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_glm5_next_fused_dsa_rejects_dense_mask():
     config = _tiny_config()
     config._set_ops_implementation(eager_ops_config())

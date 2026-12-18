@@ -1301,6 +1301,11 @@ class Glm5NextTextIndexer(nn.Module):
         # reference and the fused CANN row are one implementation.
         pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states=packed_states)
         weights_raw = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))[:, q_start:q_end]
+        # The model's pool builder guarantees complete, zero-based contiguous
+        # pools only when the batch is unpadded, uncached and not query-windowed.
+        pool_layout_is_canonical = (
+            attention_mask_is_all_ones is True and past_key_values is None and q_start == 0 and q_end == seq_len
+        )
         return self.veomni_indexer_selection(
             q,
             pool_keys,
@@ -1315,6 +1320,7 @@ class Glm5NextTextIndexer(nn.Module):
             sm_scale=self.softmax_scale,
             always_tail=self.index_kpool_always_select_tail,
             attention_mask_is_all_ones=attention_mask_is_all_ones,
+            pool_layout_is_canonical=pool_layout_is_canonical,
         )
 
     def get_visible_tokens(
