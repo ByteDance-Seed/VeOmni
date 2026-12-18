@@ -374,6 +374,7 @@ VeOmni MoE-LoRA wrappers require the **v5 fused experts layout** (`gate_up_proj`
 
 | Model | Runtime expert layout | Notes |
 |---|---|---|
+| `minimax_m3_vl` | fused `gate_up_proj` | Independent expert adapters with SwiGLU-OAI on eager or fused_npu. |
 | `qwen3_moe`        | fused `gate_up_proj` | Reference; per-expert disk → fused via on-load converter. |
 | `qwen3_5_moe`      | fused `gate_up_proj` | Disk already v5 layout. |
 | `qwen3_vl_moe`     | fused `gate_up_proj` | VLM; FQN includes `model.language_model.`. |
@@ -399,12 +400,27 @@ The fused GPU path lives in `veomni/ops/kernels/moe_experts_lora/` and reuses th
 `group_gemm_same_nk` / `group_gemm_same_mn` primitives as the non-LoRA MoE forward, so it
 inherits the same EP `all-to-all` dispatch pipeline. Each wrapper constructs
 `VeomniOp("moe_experts_lora", variant, impl)` from the wrapped experts'
-`veomni_moe.impl`. If no LoRA row is available (for example `fused_quack`, or
-`fused_triton` on MLU), the wrapper uses `eager`. The exception is
-`deepgemm`: both shared and independent wrappers reject it before moving
-the base parameters, to avoid silently changing precision. This restriction
-only applies to LoRA targeting expert weights; dense-module LoRA is unaffected.
-MoE-LoRA requires SiLU experts and rejects other activations at wrap time.
+`veomni_moe.impl`. Standard SiLU experts fall back to `eager` when the LoRA
+backend is unavailable. Both wrappers reject `deepgemm` and `qat` for expert
+adapters to preserve the requested precision. Dense-module LoRA is unaffected.
+
+MiniMax M3 uses independent expert adapters with the base model's SwiGLU-OAI
+scale and clamp limit. Select `eager` or `fused_npu`. The Triton LoRA kernel
+only supports standard SwiGLU and rejects OAI on forward. The following
+targets cover text attention, dense MLPs, shared experts and routed experts.
+The exclusion keeps the vision tower and sparse attention indexer frozen.
+
+```yaml
+model:
+  lora_config:
+    lora_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+    exclude_modules: '.*\.(vision_tower|indexer)\..*'
+    share_expert_lora: false
+```
+
+The names `gate_proj`, `up_proj` and `down_proj` also target routed experts.
+For linear layers only, use `gate_up_proj` and qualified names such as
+`mlp.down_proj` and `shared_experts.down_proj`.
 
 ### 5.4 Expert Parallelism (EP)
 

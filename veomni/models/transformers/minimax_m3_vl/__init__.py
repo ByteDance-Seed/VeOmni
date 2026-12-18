@@ -37,6 +37,17 @@ def register_minimax_m3_vl_processor():
     return MiniMaxM3VLProcessor
 
 
+def _convert_lora_targets_to_parameters(model, lora_modules, target_parameter_patterns):
+    """Keep the dense and shared MLP linears alongside the routed expert parameters."""
+    modules = ["gate_up_proj" if name in ("gate_proj", "up_proj") else name for name in lora_modules]
+    parameters = list(target_parameter_patterns)
+    if {"gate_proj", "up_proj"}.intersection(lora_modules):
+        parameters.append("model.language_model.layers.*.mlp.experts.gate_up_proj")
+    if "down_proj" in lora_modules:
+        parameters.append("model.language_model.layers.*.mlp.experts.down_proj")
+    return list(dict.fromkeys(modules)), list(dict.fromkeys(parameters))
+
+
 # Only the multimodal ``MiniMaxM3SparseForConditionalGeneration`` is supported:
 # the checkpoint converter and parallel plan use its ``model.language_model.*``
 # parameter names.
@@ -53,6 +64,7 @@ def register_minimax_m3_vl_modeling(architecture: str):
             f"MiniMax M3 VL supports only MiniMaxM3SparseForConditionalGeneration, got architecture {architecture!r}."
         )
     model_cls = MiniMaxM3SparseForConditionalGeneration
+    model_cls._convert_lora_targets_to_parameters = staticmethod(_convert_lora_targets_to_parameters)
     model_cls._create_checkpoint_tensor_converter = staticmethod(create_minimax_m3_vl_checkpoint_tensor_converter)
     model_cls._convert_fqn_to_index_mapping = staticmethod(convert_minimax_m3_vl_fqn_to_index_mapping)
     return model_cls

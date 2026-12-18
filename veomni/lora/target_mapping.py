@@ -126,8 +126,8 @@ def resolve_fused_moe_lora_targets(model: nn.Module, lora_config: dict[str, Any]
 
     explicit_parameters = list(resolved.get("target_parameters") or [])
     new_modules, new_parameters = converter(base, list(lora_modules), explicit_parameters)
-    if new_parameters == explicit_parameters:
-        # No semantic MoE name was present; nothing to rewrite.
+    # A fused dense projection may need rewriting even when expert patterns are explicit.
+    if new_parameters == explicit_parameters and new_modules == list(lora_modules):
         return resolved
 
     _assert_patterns_match(base, new_parameters)
