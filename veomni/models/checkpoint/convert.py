@@ -28,6 +28,7 @@ load when an index mapping is supplied).
 
 import inspect
 import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, Generator, List, Optional, Protocol, Tuple, Union
 
@@ -304,8 +305,22 @@ FqnToIndexMappingConverter = Callable[[Dict[str, int]], Dict[str, int]]
 
 
 def shard_index_from_filename(filename: str) -> int:
-    """Parse shard index from ``model-00003-of-00014.safetensors`` style names."""
-    return int(filename.split("-")[1])
+    """Parse the shard index from a safetensors shard filename.
+
+    HuggingFace exports use ``model-00003-of-00014.safetensors`` (exporters may
+    append suffixes, e.g. ``model-00001-extra.safetensors``); released
+    checkpoints may use other prefixes such as ``part-00001.safetensors``. The
+    first numeric component of the stem is the shard index; names without one
+    map to shard 0.
+    """
+    stem = filename.rsplit("/", 1)[-1]
+    if stem.endswith(".safetensors"):
+        stem = stem[: -len(".safetensors")]
+    for part in stem.split("-"):
+        if part.isdigit():
+            return int(part)
+    match = re.search(r"(\d+)$", stem)
+    return int(match.group(1)) if match else 0
 
 
 def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, int]:

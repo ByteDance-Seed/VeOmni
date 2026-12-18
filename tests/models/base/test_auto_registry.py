@@ -123,6 +123,9 @@ from tests.models.tiny_configs import (
     tiny_qwen3_vl_moe_config as _tiny_qwen3_vl_moe_config,
 )
 from tests.models.tiny_configs import (
+    tiny_qwen_audio_jev_config as _tiny_qwen_audio_jev_config,
+)
+from tests.models.tiny_configs import (
     tiny_qwen_image_config as _tiny_qwen_image_config,
 )
 from tests.models.tiny_configs import (
@@ -182,6 +185,7 @@ _STANDALONE_HF_FAMILIES = frozenset(
         "qwen3_vl",
         "qwen3_vl_moe",
         "qwen4_exp",
+        "qwen_audio_jev",
         "seed_oss",
     }
 )
@@ -665,6 +669,23 @@ _MODEL_CASES = (
         isolation_op_path="model.language_model.layers.0.self_attn.veomni_attn",
         config_factory=_tiny_qwen3_vl_config,
         architectures=("Qwen3VLForConditionalGeneration", "Qwen3VLModel"),
+    ),
+    _ModelCase(
+        model_type="qwen_audio_jev",
+        eager_ops=(
+            ("language_model.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("language_model.layers.0.linear_attn.veomni_rms_norm_gated", "rms_norm_gated"),
+            ("language_model.layers.0.linear_attn.veomni_causal_conv1d", "causal_conv1d"),
+            ("language_model.layers.0.linear_attn.veomni_chunk_gated_delta_rule", "chunk_gated_delta_rule"),
+            ("audio_encoder.layers.0.input_layernorm.veomni_rms_norm", "rms_norm"),
+            ("audio_encoder.layers.0.self_attn.veomni_attn", "attention"),
+            ("audio_encoder.layers.0.self_attn.veomni_rope", "rope"),
+            ("audio_encoder.layers.0.mlp.veomni_gated_mlp", "gated_mlp"),
+        ),
+        isolation_op_path="language_model.layers.0.input_layernorm.veomni_rms_norm",
+        config_factory=_tiny_qwen_audio_jev_config,
+        architectures=("QwenAudioJevForAudioDecision",),
+        has_registered_config=True,
     ),
     _ModelCase(
         model_type="qwen3_vl_moe",

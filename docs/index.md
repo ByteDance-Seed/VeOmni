@@ -55,6 +55,7 @@ examples/qwen3_vl.md
 examples/qwen_image_edit.md
 examples/qwen3_omni_moe.md
 examples/qwen3_omni_offline_av.md
+examples/qwen_audio_jev.md
 examples/minimax_h3.md
 examples/minimax_h3_smoke_test.md
 examples/minimax_m3_vl.md

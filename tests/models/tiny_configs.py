@@ -1341,3 +1341,48 @@ def tiny_kimi_linear_config(architecture: str = "KimiLinearForCausalLM") -> Pret
     config = tiny_kimi_k3_config().text_config
     config.architectures = [architecture]
     return config
+
+
+def tiny_qwen_audio_jev_audio_config(**overrides) -> dict:
+    """Tiny Qwen-Audio-3.1-Jev-Tiny audio encoder/adaptor settings."""
+    audio = {
+        "input_size": 8,
+        "encoder_dim": 16,
+        "conv_dim": 8,
+        "attention_heads": 2,
+        "kv_heads": 1,
+        "head_dim": 8,
+        "num_blocks": 2,
+        "intermediate_size": 32,
+        "block_causal_size": 2,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "adaptor_downsample_rate": 2,
+        "adaptor_ffn_dim": 16,
+        "adaptor_num_layers": 0,
+        "window_size": 64,
+    }
+    audio.update(overrides)
+    return audio
+
+
+def tiny_qwen_audio_jev_config(
+    architecture: str = "QwenAudioJevForAudioDecision",
+    *,
+    layer_types: list[str] | None = None,
+    audio_config: dict | None = None,
+    **overrides,
+) -> PretrainedConfig:
+    from veomni.models.transformers.qwen_audio_jev.configuration_qwen_audio_jev import QwenAudioJevConfig
+
+    text = tiny_qwen3_5_text_config(layer_types=layer_types)
+    kwargs = {
+        "text_config": text,
+        "audio_config": tiny_qwen_audio_jev_audio_config(**(audio_config or {})),
+        "max_choice_options": 8,
+        "max_score_levels": 4,
+        "architectures": [architecture],
+        "attn_implementation": "eager",
+    }
+    kwargs.update(overrides)
+    return QwenAudioJevConfig(**kwargs)

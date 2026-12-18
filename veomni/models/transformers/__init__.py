@@ -42,6 +42,7 @@ from . import (
     qwen3_vl,
     qwen3_vl_moe,
     qwen4_exp,
+    qwen_audio_jev,
     seed_oss,
     wan,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "qwen3_vl",
     "qwen3_vl_moe",
     "qwen4_exp",
+    "qwen_audio_jev",
     "seed_oss",
     "wan",
 ]
