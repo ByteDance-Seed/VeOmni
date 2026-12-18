@@ -99,6 +99,10 @@ class GlobalStateCallback(Callback):
         if dcp_due or hf_due:
             self.save_global_state(state)
 
+    def on_epoch_begin(self, state: TrainerState, **kwargs) -> None:
+        if self._last_saved_step < 0:
+            self._last_saved_step = state.global_step
+
     def on_epoch_end(self, state: TrainerState, **kwargs) -> None:
         dcp_due = self.dcp_every_n_epochs and (state.epoch + 1) % self.dcp_every_n_epochs == 0
         hf_due = self.save_hf_weights and self.hf_every_n_epochs and (state.epoch + 1) % self.hf_every_n_epochs == 0

@@ -82,6 +82,12 @@ class CheckpointCallback(Callback):
         if self.save_hf_weights and self.hf_every_n_steps and state.global_step % self.hf_every_n_steps == 0:
             self._save_hf(state)
 
+    def on_epoch_begin(self, state: TrainerState, **kwargs) -> None:
+        if self._last_dcp_step < 0:
+            self._last_dcp_step = state.global_step
+        if self._last_hf_step < 0:
+            self._last_hf_step = state.global_step
+
     def on_epoch_end(self, state: TrainerState, **kwargs):
         if self.dcp_every_n_epochs and (state.epoch + 1) % self.dcp_every_n_epochs == 0:
             if state.global_step != self._last_dcp_step:
