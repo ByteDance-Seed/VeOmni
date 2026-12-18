@@ -117,8 +117,8 @@ def read_model_type(model_path: str) -> str:
 
 
 # Side-effect only: attach @register factories under bagel/, base/, cosmos3/, deepseek_v41/,
-# diffusion_gemma/, fake_model/, janus/, llada/, llada_moe/, llada_v/, llada2_uni/, qwen3/,
-# qwen3_moe/, qwen3omni/, qwen3vl/, and text_encoder/. Imported after
+# diffusion_gemma/, fake_model/, janus/, llada/, llada_moe/, llada_v/, llada2_uni/, minimax_h3/,
+# qwen3/, qwen3_moe/, qwen3omni/, qwen3vl/, and text_encoder/. Imported after
 # ``read_hf_model_type`` so the convert_registry ↔ modules cycle resolves: each family's
 # ``convert_model`` imports ``convert_registry``, whose ``convert_checkpoint`` reads
 # ``read_hf_model_type`` back from this module.
@@ -134,6 +134,7 @@ from . import (  # noqa: F401  E402
     llada2_uni,
     llada_moe,
     llada_v,
+    minimax_h3,
     qwen3,
     qwen3_moe,
     qwen3omni,

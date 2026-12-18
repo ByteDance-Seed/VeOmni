@@ -107,7 +107,9 @@ def fetch_audios(audios: List[AudioInput], **kwargs):
 
 
 def extract_audio_from_video(
-    video_input: Union[str, bytes], max_duration_seconds: Optional[float] = None
+    video_input: Union[str, bytes],
+    max_duration_seconds: Optional[float] = None,
+    mono: bool = True,
 ) -> Tuple[Optional[np.ndarray], Optional[int]]:
     """Extract audio from video file using PyAV.
 
@@ -115,10 +117,12 @@ def extract_audio_from_video(
         video_input: Video file path (str) or video bytes
         max_duration_seconds: Maximum audio duration to extract (prevents OOM).
                             If None, uses video duration + 1 second buffer.
+        mono: When True (default), average multi-channel streams to 1-D mono.
+            When False, return float32 ``(channels, samples)`` preserving channel layout.
 
     Returns:
         Tuple containing:
-            - audio: Mono audio array (np.ndarray) or None if no audio stream
+            - audio: Mono ``(T,)`` or multi-channel ``(C, T)`` audio array (np.ndarray), or None if no audio stream
             - audio_fps: Audio sample rate (int) or None if no audio stream
 
     Raises:
@@ -152,19 +156,30 @@ def extract_audio_from_video(
             # Decode audio frames
             for frame in container.decode(audio_stream):
                 frame_np = frame.to_ndarray()
+                if frame_np.ndim == 1:
+                    frame_np = frame_np[None, :]
+                elif frame.format.is_packed and frame.layout.nb_channels > 1:
+                    # Packed PyAV frames are shaped (1, samples * channels).
+                    frame_np = frame_np.reshape(-1, frame.layout.nb_channels).T
                 audio_frames_list.append(frame_np)
                 current_samples += frame_np.shape[1]
                 if current_samples >= max_samples:
                     break
 
-            # Concatenate and convert to mono
+            # Concatenate channels
             if len(audio_frames_list) > 0:
                 aframes = np.concatenate(audio_frames_list, axis=1)
-                # Convert multi-channel to mono
-                if aframes.shape[0] > 1:
-                    aframes = np.mean(aframes, axis=0)
+                if np.issubdtype(aframes.dtype, np.integer):
+                    info = np.iinfo(aframes.dtype)
+                    scale = float(max(abs(info.min), info.max))
+                    aframes = aframes.astype(np.float32) / scale
                 else:
-                    aframes = aframes[0]
+                    aframes = aframes.astype(np.float32, copy=False)
+                if mono:
+                    if aframes.shape[0] > 1:
+                        aframes = np.mean(aframes, axis=0)
+                    else:
+                        aframes = aframes[0]
                 audio = aframes
 
         container.close()
