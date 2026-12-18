@@ -255,6 +255,57 @@ class TestMultiOptimizerState:
         )
 
 
+def test_extra_parallel_state_key_matching_uses_fqn_boundaries(monkeypatch):
+    """A prefix FQN must not also capture a sibling FQN whose name extends it."""
+    from torch.distributed.tensor import Shard
+
+    import veomni.checkpoint.dcp_checkpointer as checkpointer
+
+    class _FakeMesh:
+        mesh_dim_names = ("ep_fsdp", "ep")
+
+        def __getitem__(self, key):
+            return "ep_fsdp_submesh"
+
+    def _spec(para_name):
+        return SimpleNamespace(
+            placement=Shard(0),
+            persistent_fsdp_shard_dim=None,
+            para_name=para_name,
+            para_fsdp_mesh=_FakeMesh(),
+            fsdp_shard_dim=1,
+        )
+
+    specs = {
+        "tables.0.weight": _spec("emb"),
+        "tables.0.weight_scale": _spec("emb"),
+        "experts.gate_up_proj": _spec("ep"),
+        "experts.gate_up_proj_bias": _spec("ep"),
+    }
+    state = {
+        "state.tables.0.weight.exp_avg": torch.zeros(2, 2),
+        "state.tables.0.weight_scale.exp_avg": torch.zeros(2, 2),
+        "state.experts.gate_up_proj.exp_avg": torch.zeros(4, 2),
+        "state.experts.gate_up_proj_bias.exp_avg": torch.zeros(4, 2),
+        "param_groups.tables.0.weight_scale.lr": 1e-3,
+    }
+    restored = []
+    monkeypatch.setattr(checkpointer, "_validate_extra_parallel_meshes", lambda parallel_state: None)
+    monkeypatch.setattr(
+        checkpointer,
+        "restore_extra_parallel_dim",
+        lambda tensor, para_fsdp_mesh, fsdp_submesh, ep_shard_dim, fsdp_shard_dim: (
+            restored.append((tuple(tensor.shape), ep_shard_dim, fsdp_shard_dim)) or tensor
+        ),
+    )
+
+    checkpointer._apply_extra_parallel_dim(
+        state, specs, SimpleNamespace(dp_mode="fsdp2"), "restore", key_match="substring"
+    )
+
+    assert restored == [((4, 2), 0, 1), ((4, 2), 0, 1), ((2, 2), 0, 1), ((2, 2), 0, 1)]
+
+
 class TestSwapOptimizerState:
     """DCP save/load for ``SwapAdamW`` (host-resident state), plus stock<->swap
     interop, both through the flattened FQN-keyed optimizer state dict."""

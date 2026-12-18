@@ -143,7 +143,10 @@ def _apply_extra_parallel_dim(
                 continue
             spec_info = extra_parallel_fqn2spec_info[name]
         else:  # "substring"
-            matches = [k for k in extra_parallel_keys if k in name]
+            # Match on dotted-path boundaries: optimizer state keys embed the FQN as
+            # ``...<fqn>.<state key>``, so a bare substring test lets a prefix FQN
+            # such as ``tables.0.weight`` also match ``tables.0.weight_scale``.
+            matches = [k for k in extra_parallel_keys if f".{k}." in f".{name}."]
             if not matches:
                 continue
             assert len(matches) == 1, f"Ambiguous ExtraParallel spec match for state key '{name}': {matches}"
