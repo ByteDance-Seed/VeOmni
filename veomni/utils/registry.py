@@ -15,6 +15,17 @@
 from typing import Callable, List, MutableMapping, Optional, Type, Union
 
 
+class RegistryKeyError(KeyError, ValueError):
+    """Raised when a key is not found in a Registry.
+
+    Subclasses both KeyError (for MutableMapping compliance) and ValueError
+    (for compatibility with callers catching ValueError).
+    """
+
+    def __str__(self) -> str:
+        return ValueError.__str__(self)
+
+
 class Registry(MutableMapping):
     # Class instance object, so that a call to `register` can be reflected into all other files correctly, even if
     # a new instance is created (in order to locally override a given function)
@@ -28,18 +39,26 @@ class Registry(MutableMapping):
 
     def __getitem__(self, key):
         # First check if instance has a local override
-        if key not in self.valid_keys():
-            raise ValueError(f"Unknown {self._name} name: {key}. No {self._name} registered for this source.")
         if key in self._local_mapping:
             return self._local_mapping[key]
-        return self._global_mapping[key]
+        if key in self._global_mapping:
+            return self._global_mapping[key]
+        raise RegistryKeyError(f"Unknown {self._name} name: {key}. No {self._name} registered for this source.")
 
     def __setitem__(self, key, value):
         # Allow local update of the default functions without impacting other instances
         self._local_mapping.update({key: value})
 
     def __delitem__(self, key):
-        del self._local_mapping[key]
+        found = False
+        if key in self._local_mapping:
+            del self._local_mapping[key]
+            found = True
+        if key in self._global_mapping:
+            del self._global_mapping[key]
+            found = True
+        if not found:
+            raise RegistryKeyError(f"Unknown {self._name} name: {key}. No {self._name} registered for this source.")
 
     def __iter__(self):
         # Ensure we use all keys, with the overwritten ones on top
