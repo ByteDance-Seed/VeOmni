@@ -153,6 +153,9 @@ global batch size to match the chosen data-parallel launch size.
 
 Then launch `configs/dit/qwen_image21_offline.yaml`, supplying the same three
 model-path overrides and `--data.train_path output/qwen_image21_embedding`.
+The offline preset uses a map-style dataset so all sequence-parallel ranks stop
+at the last full global batch or at `train.max_steps` (100 by default), whichever
+comes first.
 This stage reads the VAE configuration for latent normalization and samples
 new noise and a timestep each step. The framework saves both generators in the
 checkpoint extra state for resumption.

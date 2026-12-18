@@ -42,7 +42,7 @@ data:
   data_type: diffusion
   source_name: Qwen-Image-2.1
   data_transform: dit_offline
-  datasets_type: iterable
+  datasets_type: mapping
   text_keys: text
   log_sample: false
   dataloader:

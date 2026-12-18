@@ -20,7 +20,7 @@ import os
 import sys
 from math import prod
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -29,6 +29,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 
 from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config, tiny_ops
+from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig, MixedPrecisionConfig
 from veomni.distributed.parallel_state import (
     clear_parallel_state,
@@ -41,6 +42,9 @@ from veomni.models import build_foundation_model
 from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen_image21_transformer import (
     QwenImage21Transformer2DModel,
 )
+from veomni.trainer.base import BaseTrainer
+from veomni.trainer.callbacks import TrainerState
+from veomni.trainer.dit_trainer import DiTTrainer, OfflineEmbeddingSaver, VeOmniDiTArguments
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type, get_dist_comm_backend, set_device
 
 
@@ -85,7 +89,48 @@ def parallel_config(world_size, ulysses):
     )
 
 
-def run_cpu_sp():
+def check_offline_sp_epoch(cache):
+    if torch.distributed.get_rank() == 0:
+        saver = OfflineEmbeddingSaver(str(cache), dataset_length=4)
+        for index in range(4):
+            saver.save({"sample_id": index})
+    torch.distributed.barrier()
+
+    argv = [
+        "train_dit.py",
+        "configs/dit/qwen_image21_offline.yaml",
+        "--data.train_path",
+        str(cache),
+        "--model.accelerator.ulysses_size",
+        "2",
+        "--train.global_batch_size",
+        "2",
+    ]
+    with patch.object(sys, "argv", argv):
+        args = parse_args(VeOmniDiTArguments)
+
+    trainer = DiTTrainer.__new__(DiTTrainer)
+    trainer.training_task = args.train.training_task
+    base = trainer.base = BaseTrainer.__new__(BaseTrainer)
+    base.args = args
+    base.state = TrainerState()
+    base._callbacks = []
+    base.model = Mock(args=args.model, parallel_state=get_parallel_state())
+    trainer._build_data_transform()
+    trainer._build_dataset()
+    trainer._build_dataloader()
+
+    # Fail before an extra broadcast would strand the non-reading SP ranks.
+    assert args.train_steps == 2
+    trainer.forward_backward_step = Mock(return_value=(torch.zeros(()), {}))
+    with patch.object(base, "destroy_distributed"):
+        trainer.train()
+    assert base.state.global_step == base.model.optimizer.step.call_count == 2
+    if base.data_iterator is not None:
+        assert next(base.data_iterator, None) is None
+
+
+def run_cpu_sp(output_dir):
     torch.set_num_threads(1)
     torch.utils.checkpoint.DefaultDeviceType.set_device_type("cpu")
     torch.distributed.init_process_group("gloo")
@@ -101,6 +146,8 @@ def run_cpu_sp():
                 reference = QwenImage21Transformer2DModel(tiny_config()).train()
             with use_parallel_state(name):
                 state = get_parallel_state()
+                if not gradient_checkpointing:
+                    check_offline_sp_epoch(Path(output_dir) / "offline")
                 candidate = QwenImage21Transformer2DModel(tiny_config()).train()
             candidate.load_state_dict(reference.state_dict(), strict=True)
             if gradient_checkpointing:
@@ -290,7 +337,7 @@ def run_accelerator_case(checkpoint, *, bf16, sequence_parallel):
 def main(output_dir, mode):
     if mode == "sp-cpu":
         with patch("veomni.distributed.parallel_state.get_device_type", return_value="cpu"):
-            run_cpu_sp()
+            run_cpu_sp(output_dir)
         return
     if mode != "accelerator" or not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
         raise RuntimeError("The accelerator suite requires two GPUs or NPUs.")
