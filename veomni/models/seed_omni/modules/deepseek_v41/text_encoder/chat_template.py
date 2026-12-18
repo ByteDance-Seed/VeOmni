@@ -43,10 +43,15 @@ Tool definitions, tool calls, reasoning content, and tool call IDs ride on
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from string import Formatter
+from typing import Any, Iterable
 
-from ....utils.conversation import ConversationItem
+import torch
+
+from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from ...text_encoder.chat_template import TextEncoderChatTemplate
 
 
@@ -59,6 +64,107 @@ DSML_TOKEN = "｜DSML｜"
 SYSTEM_SP_TOKEN = "<｜System｜>"
 USER_SP_TOKEN = "<｜User｜>"
 ASSISTANT_SP_TOKEN = "<｜Assistant｜>"
+
+_SPECIAL_SPANS_KEY = "_dsv41_special_spans"
+
+# Grounding markers that the assistant may generate and pass back as control tokens.
+_GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in _GROUNDING_TOKENS))
+
+
+class _Prompt(str):
+    """String carrying template control-token spans for literal fast tokenization."""
+
+    special_spans: tuple[tuple[int, int], ...]
+
+    def __new__(cls, text: str, special_spans: tuple[tuple[int, int], ...] = ()) -> _Prompt:
+        result = super().__new__(cls, text)
+        result.special_spans = special_spans
+        return result
+
+    def __add__(self, other: str) -> _Prompt:
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([self, other])
+
+    def __radd__(self, other: str) -> _Prompt:
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([other, self])
+
+
+def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
+    texts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for part in parts:
+        if texts:
+            offset += len(separator)
+        if isinstance(part, _Prompt):
+            spans.extend((start + offset, end + offset) for start, end in part.special_spans)
+        texts.append(part)
+        offset += len(part)
+    return _Prompt(separator.join(texts), tuple(spans))
+
+
+def _special(text: str) -> _Prompt:
+    return _Prompt(text, ((0, len(text)),) if text else ())
+
+
+def _format_prompt(template: str, **values: object) -> _Prompt:
+    parts: list[str] = []
+    for literal, field, format_spec, conversion in Formatter().parse(template):
+        parts.append(literal)
+        if field is not None:
+            assert not format_spec and conversion is None
+            value = values[field]
+            parts.append(value if isinstance(value, _Prompt) else format(value, ""))
+    return _join_prompts(parts)
+
+
+def _assistant_content(text: str) -> _Prompt:
+    spans = list(text.special_spans) if isinstance(text, _Prompt) else []
+    spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
+    return _Prompt(text, tuple(sorted(spans)))
+
+
+@lru_cache(maxsize=2)
+def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int) -> tuple[Any, dict[str, int]]:
+    """Snapshot a HF fast tokenizer backend with ``added_tokens`` stripped for literal text encoding."""
+    data = json.loads(backend.to_str())
+    special_ids = {token["content"]: token["id"] for token in data["added_tokens"]}
+    data["added_tokens"] = []
+    data["padding"] = None
+    data["truncation"] = None
+    return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
+
+
+def _tokenize_with_spans(
+    text: str,
+    spans: tuple[tuple[int, int], ...],
+    plain_backend: Any,
+    special_ids: dict[str, int],
+) -> list[int]:
+    token_ids: list[int] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            token_ids.extend(plain_backend.encode(text[cursor:start], add_special_tokens=False).ids)
+        token_ids.append(special_ids[text[start:end]])
+        cursor = end
+    if cursor < len(text):
+        token_ids.extend(plain_backend.encode(text[cursor:], add_special_tokens=False).ids)
+    return token_ids
+
 
 # Leading-space tag names are not a typo: V4.1 uses
 # "<｜DSML｜ calls>" / "<｜DSML｜ invoke>" / "<｜DSML｜ parameter>".
@@ -165,14 +271,15 @@ def tool_calls_from_openai_format(tool_calls: list[dict[str, Any]]) -> list[dict
 
 
 def render_tools(tools: list[dict[str, Any]]) -> str:
-    return TOOLS_TEMPLATE.format(
+    return _format_prompt(
+        TOOLS_TEMPLATE,
         tool_schemas="\n".join(to_json(tool) for tool in tools),
-        dsml=DSML_TOKEN,
+        dsml=_special(DSML_TOKEN),
         block=TOOL_CALLS_BLOCK_NAME,
         tag=TOOL_CALL_TAG_NAME,
         param=TOOL_PARAMETER_TAG_NAME,
-        think_start=THINKING_START_TOKEN,
-        think_end=THINKING_END_TOKEN,
+        think_start=_special(THINKING_START_TOKEN),
+        think_end=_special(THINKING_END_TOKEN),
     )
 
 
@@ -195,15 +302,19 @@ def encode_arguments_to_dsml(tool_call: dict[str, Any]) -> str:
         if not isinstance(arguments, dict):
             arguments = {"arguments": tool_call["arguments"]}
 
-    return "\n".join(
-        TOOL_PARAMETER_TEMPLATE.format(
-            dsml=DSML_TOKEN,
-            tag=TOOL_PARAMETER_TAG_NAME,
-            key=key,
-            is_str="true" if isinstance(value, str) else "false",
-            value=value if isinstance(value, str) else to_json(value),
-        )
-        for key, value in arguments.items()
+    return _join_prompts(
+        [
+            _format_prompt(
+                TOOL_PARAMETER_TEMPLATE,
+                dsml=_special(DSML_TOKEN),
+                tag=TOOL_PARAMETER_TAG_NAME,
+                key=_assistant_content(str(key)),
+                is_str="true" if isinstance(value, str) else "false",
+                value=_assistant_content(value if isinstance(value, str) else to_json(value)),
+            )
+            for key, value in arguments.items()
+        ],
+        "\n",
     )
 
 
@@ -307,6 +418,18 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
             raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {mode!r}")
         return mode
 
+    def _build_text_item(
+        self,
+        prompt: str,
+        role: str,
+        *,
+        loss_mask: int,
+        meta: dict[str, Any] | None = None,
+    ) -> ConversationItem:
+        part_meta = dict(meta or {})
+        part_meta[_SPECIAL_SPANS_KEY] = prompt.special_spans if isinstance(prompt, _Prompt) else ()
+        return self._build_conversation_item("text", str(prompt), role, loss_mask=loss_mask, meta=part_meta)
+
     @staticmethod
     def _coalesce_text_parts(parts: list[ConversationItem]) -> list[ConversationItem]:
         """Merge adjacent ``text`` items sharing ``(role, loss_mask)`` before BPE tokenization.
@@ -326,7 +449,13 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
                 and coalesced[-1].role == part.role
                 and coalesced[-1].meta.get("loss_mask") == part.meta.get("loss_mask")
             ):
-                coalesced[-1].value = str(coalesced[-1].value) + str(part.value)
+                prev = coalesced[-1]
+                prev_text = str(prev.value)
+                offset = len(prev_text)
+                prev_spans = prev.meta.get(_SPECIAL_SPANS_KEY, ())
+                part_spans = part.meta.get(_SPECIAL_SPANS_KEY, ())
+                prev.value = prev_text + str(part.value)
+                prev.meta[_SPECIAL_SPANS_KEY] = prev_spans + tuple((s + offset, e + offset) for s, e in part_spans)
                 continue
             coalesced.append(part)
         return coalesced
@@ -354,15 +483,14 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         has_tools = any(item.meta.get("tools") for turn in turns for item in turn.items)
         drop_thinking = self.drop_thinking and not has_tools
 
-        prefix = BOS_TOKEN
-        if resolved_mode == "thinking":
-            prefix += SYSTEM_SP_TOKEN + render_reasoning_effort(resolved_effort)
-        elif turns and turns[0].role == "system":
-            prefix += SYSTEM_SP_TOKEN
+        prefix: _Prompt = _special(BOS_TOKEN)
+        if turns:
+            if resolved_mode == "thinking":
+                prefix += _special(SYSTEM_SP_TOKEN) + render_reasoning_effort(resolved_effort)
+            elif turns[0].role == "system":
+                prefix += _special(SYSTEM_SP_TOKEN)
         prefix_meta = {"thinking_mode": resolved_mode} if has_mode_override else None
-        out: list[ConversationItem] = [
-            self._build_conversation_item("text", prefix, "user", loss_mask=0, meta=prefix_meta)
-        ]
+        out: list[ConversationItem] = [self._build_text_item(prefix, "user", loss_mask=0, meta=prefix_meta)]
 
         for index, turn in enumerate(turns):
             if turn.role == "system":
@@ -405,19 +533,19 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
     def _render_system(self, turn: _Turn, index: int) -> list[ConversationItem]:
         # Turn 0's `<｜System｜>` is already in the prefix; a mid-conversation
         # system message carries its own.
-        text = SYSTEM_SP_TOKEN if index > 0 else ""
+        prompt: _Prompt = _special(SYSTEM_SP_TOKEN) if index > 0 else _Prompt("")
         for item in turn.items:
             if item.type != "text":
                 raise ValueError(f"system turns carry text only, got {item.type!r}")
-            text += str(item.value)
+            prompt += str(item.value)
         first = turn.items[0]
         tools = first.meta.get("tools")
         if tools:
-            text += "\n\n" + render_tools(tools_from_openai_format(tools))
+            prompt += "\n\n" + render_tools(tools_from_openai_format(tools))
         response_format = first.meta.get("response_format")
         if response_format:
-            text += "\n\n" + RESPONSE_FORMAT_TEMPLATE.format(schema=to_json(response_format))
-        return [self._build_conversation_item("text", text, "user", loss_mask=0)]
+            prompt += "\n\n" + RESPONSE_FORMAT_TEMPLATE.format(schema=to_json(response_format))
+        return [self._build_text_item(prompt, "user", loss_mask=0)]
 
     @staticmethod
     def _split_user_turn_blocks(items: list[ConversationItem]) -> list[tuple[str, list[ConversationItem]]]:
@@ -452,27 +580,27 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
 
     def _emit_input_item(self, item: ConversationItem) -> ConversationItem:
         if item.type == "text":
-            return self._build_conversation_item("text", str(item.value), "user", loss_mask=0)
+            return self._build_text_item(str(item.value), "user", loss_mask=0)
         if item.type in ("image", "audio"):
             # Passed through verbatim: the sibling media encoder owns the span.
             return item
         raise ValueError(f"DeepSeek-V4.1 {item.role} turns support text/image/audio, got {item.type!r}")
 
     def _render_user(self, turn: _Turn) -> list[ConversationItem]:
-        out: list[ConversationItem] = [self._build_conversation_item("text", USER_SP_TOKEN, "user", loss_mask=0)]
+        out: list[ConversationItem] = [self._build_text_item(_special(USER_SP_TOKEN), "user", loss_mask=0)]
         blocks = self._split_user_turn_blocks(turn.items)
         for block_idx, (kind, block_items) in enumerate(blocks):
             if block_idx > 0:
-                out.append(self._build_conversation_item("text", "\n\n", "user", loss_mask=0))
+                out.append(self._build_text_item("\n\n", "user", loss_mask=0))
             if kind == "user":
                 out.append(self._emit_input_item(block_items[0]))
             else:
-                out.append(self._build_conversation_item("text", TOOL_OUTPUT_START, "user", loss_mask=0))
+                out.append(self._build_text_item(TOOL_OUTPUT_START, "user", loss_mask=0))
                 for item_idx, item in enumerate(block_items):
                     if item_idx > 0:
-                        out.append(self._build_conversation_item("text", "\n\n", "user", loss_mask=0))
+                        out.append(self._build_text_item("\n\n", "user", loss_mask=0))
                     out.append(self._emit_input_item(item))
-                out.append(self._build_conversation_item("text", TOOL_OUTPUT_END, "user", loss_mask=0))
+                out.append(self._build_text_item(TOOL_OUTPUT_END, "user", loss_mask=0))
         return out
 
     def _render_assistant(
@@ -488,49 +616,82 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         effective_mode = self._turn_thinking_mode(turn, thinking_mode)
         keep_thinking = effective_mode == "thinking" and (not drop_thinking or index > last_user)
 
-        header = ASSISTANT_SP_TOKEN + (THINKING_START_TOKEN if keep_thinking else THINKING_END_TOKEN)
+        header = _special(ASSISTANT_SP_TOKEN) + _special(THINKING_START_TOKEN if keep_thinking else THINKING_END_TOKEN)
 
-        body = ""
+        body: _Prompt = _Prompt("")
         if keep_thinking:
-            body += str(first.meta.get("reasoning_content") or "") + THINKING_END_TOKEN
-        body += content
+            body += _assistant_content(str(first.meta.get("reasoning_content") or "")) + _special(THINKING_END_TOKEN)
+        body += _assistant_content(content)
 
         tool_calls = first.meta.get("tool_calls")
         if tool_calls:
             calls = tool_calls_from_openai_format(tool_calls)
-            rendered = "\n".join(
-                TOOL_CALL_TEMPLATE.format(
-                    dsml=DSML_TOKEN,
-                    tag=TOOL_CALL_TAG_NAME,
-                    name=tool_name_for_encoding(call),
-                    arguments=encode_arguments_to_dsml(call),
-                )
-                for call in calls
+            rendered = _join_prompts(
+                [
+                    _format_prompt(
+                        TOOL_CALL_TEMPLATE,
+                        dsml=_special(DSML_TOKEN),
+                        tag=TOOL_CALL_TAG_NAME,
+                        name=tool_name_for_encoding(call),
+                        arguments=encode_arguments_to_dsml(call),
+                    )
+                    for call in calls
+                ],
+                "\n",
             )
-            body += "\n\n" + TOOL_CALLS_TEMPLATE.format(
-                dsml=DSML_TOKEN, tool_calls=rendered, block=TOOL_CALLS_BLOCK_NAME
+            body += "\n\n" + _format_prompt(
+                TOOL_CALLS_TEMPLATE,
+                dsml=_special(DSML_TOKEN),
+                tool_calls=rendered,
+                block=TOOL_CALLS_BLOCK_NAME,
             )
 
         if not first.meta.get("wo_eos", False):
-            body += EOS_TOKEN
+            body += _special(EOS_TOKEN)
         loss_mask = int(first.meta.get("loss_mask", 1))
         return [
-            self._build_conversation_item("text", header, "assistant", loss_mask=0),
-            self._build_conversation_item("text", body, "assistant", loss_mask=loss_mask),
+            self._build_text_item(header, "assistant", loss_mask=0),
+            self._build_text_item(body, "assistant", loss_mask=loss_mask),
         ]
 
     def tokenize(self, parts: list[ConversationItem]) -> None:
-        """The base tokenize, plus a surviving copy of the ids in ``meta``.
+        """Tokenize text parts in place with control-token boundary isolation and stash ``input_ids``.
+
+        Matches ``encoding.py``'s ``tokenize_prompt``: template control tokens
+        (and assistant grounding markers) retain their special token IDs, while
+        same-named text inside user/system/tool content is encoded literally as
+        ordinary text when backed by a Hugging Face fast tokenizer.
 
         ``encode`` overwrites each text item's ``value`` with its embedding, so
-        after it runs the ids are gone from the carrier. The n-gram node needs
-        them — it hashes token ids, not embeddings — and DAG execution does not
-        guarantee the n-gram node runs before the text encoder.
+        a surviving copy of the ids is kept in ``meta["input_ids"]`` for the
+        n-gram node.
         """
-        super().tokenize(parts)
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        plain = None
+        special_ids: dict[str, int] = {}
+        if backend is not None:
+            plain, special_ids = _literal_tokenizer(
+                backend,
+                backend.get_vocab_size(with_added_tokens=False),
+                len(backend.get_added_tokens_decoder()),
+            )
+
         for part in parts:
-            if part.type == "text":
-                part.meta["input_ids"] = part.value.detach().clone()
+            if part.type != "text":
+                continue
+            text = str(part.value)
+            loss_mask = int(part.meta.pop("loss_mask"))
+            spans = part.meta.pop(_SPECIAL_SPANS_KEY, None)
+            if plain is not None and spans is not None and all(text[s:e] in special_ids for s, e in spans):
+                input_ids = _tokenize_with_spans(text, spans, plain, special_ids)
+            else:
+                input_ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+            labels = input_ids if loss_mask else [-100] * len(input_ids)
+            part.value = torch.tensor(input_ids, dtype=torch.long)
+            part.meta["labels"] = torch.tensor(labels, dtype=torch.long)
+            part.meta["attention_mask"] = torch.ones(len(input_ids), dtype=torch.long)
+            part.meta[_OMNI_TOKEN_LEN] = len(input_ids)
+            part.meta["input_ids"] = part.value.detach().clone()
 
     @staticmethod
     def merge_text_embeds(parts: list[ConversationItem]) -> list[ConversationItem]:
@@ -559,8 +720,10 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         if thinking_mode not in ("chat", "thinking"):
             raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {thinking_mode!r}")
 
-        header = ASSISTANT_SP_TOKEN + (THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN)
-        header_item = self._build_conversation_item("text", header, "assistant", loss_mask=0)
+        header = _special(ASSISTANT_SP_TOKEN) + _special(
+            THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN
+        )
+        header_item = self._build_text_item(header, "assistant", loss_mask=0)
         insert_at = len(sample)
         while insert_at > 0 and sample[insert_at - 1].is_dummy:
             insert_at -= 1
