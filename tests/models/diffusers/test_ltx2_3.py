@@ -639,3 +639,74 @@ def test_ltx_save_preserves_module_ops(tmp_path):
     model.save_pretrained(tmp_path)
     assert json.loads((tmp_path / "config.json").read_text())["ops_implementation"] == config.ops_implementation
     assert type(config).from_pretrained(tmp_path).ops_implementation == config.ops_implementation
+
+
+def test_ltx2_3_interleaved_rope_sp_uses_dynamic_seq_dim(monkeypatch):
+    from ltx_core.model.transformer.transformer import TransformerArgs
+
+    recorded_slice_dims = []
+
+    def fake_slice(tensor, dim, group):
+        recorded_slice_dims.append((tuple(tensor.shape), dim))
+        return tensor.narrow(dim, 0, tensor.shape[dim] // 2)
+
+    monkeypatch.setattr(ltx_modeling, "slice_input_tensor", fake_slice)
+
+    # 3D INTERLEAVED RoPE has shape (B, T, D); sequence axis is dim=1 (= ndim - 2).
+    x = torch.randn(1, 6, 8)
+    pe_3d = (torch.randn(1, 6, 8), torch.randn(1, 6, 8))
+    cross_pe_3d = (torch.randn(1, 6, 8), torch.randn(1, 6, 8))
+    args = TransformerArgs(
+        x=x,
+        context=torch.randn(1, 4, 8),
+        context_mask=None,
+        timesteps=torch.randn(1, 6, 8),
+        embedded_timestep=torch.randn(1, 8),
+        positional_embeddings=pe_3d,
+        cross_positional_embeddings=cross_pe_3d,
+        cross_scale_shift_timestep=None,
+        cross_gate_timestep=None,
+        enabled=True,
+    )
+
+    sliced = ltx_modeling._slice_transformer_args_for_sp(args, group=None)
+    assert sliced.x.shape == (1, 3, 8)
+    assert sliced.positional_embeddings[0].shape == (1, 3, 8)
+    assert sliced.cross_positional_embeddings[0].shape == (1, 3, 8)
+    assert ((1, 6, 8), 1) in recorded_slice_dims
+
+    # Also verify cross-attention k_pe gather in LTXSPAttention_forward uses dim = t.ndim - 2.
+    gather_calls = []
+
+    def fake_gather(tensor, gather_dim, padding_dim, unpad_dim_size):
+        gather_calls.append((tuple(tensor.shape), gather_dim, padding_dim, unpad_dim_size))
+        return torch.cat([tensor, tensor], dim=gather_dim).narrow(gather_dim, 0, unpad_dim_size)
+
+    monkeypatch.setattr(ltx_modeling, "gather_outputs", fake_gather)
+    monkeypatch.setattr(
+        ltx_modeling,
+        "get_parallel_state",
+        lambda: SimpleNamespace(sp_enabled=True, ulysses_group=None, ulysses_size=2),
+    )
+
+    dummy_attn = SimpleNamespace(
+        to_v=lambda t: t,
+        to_q=lambda t: t,
+        to_k=lambda t: t,
+        preattention_function=lambda q, k, *_a: (q, k),
+        attention_function=lambda q, k, v, _h: q,
+        heads=2,
+        dim_head=4,
+        to_gate_logits=None,
+        to_out=lambda t: t,
+    )
+    k_pe_3d = (torch.randn(1, 3, 8), torch.randn(1, 3, 8))
+    out = ltx_modeling.LTXSPAttention_forward(
+        dummy_attn,
+        x=torch.randn(1, 3, 8),
+        context=torch.randn(1, 3, 8),
+        k_pe=k_pe_3d,
+        sp_context_length=6,
+    )
+    assert out.shape == (1, 3, 8)
+    assert gather_calls == [((1, 3, 8), 1, 1, 6), ((1, 3, 8), 1, 1, 6), ((1, 3, 8), 1, 1, 6)]

@@ -66,7 +66,10 @@ def LTXSPAttention_forward(
     if is_cross_attention and context_length is not None and get_parallel_state().sp_enabled:
         context = gather_outputs(context, gather_dim=1, padding_dim=1, unpad_dim_size=context_length)
         if k_pe is not None:
-            k_pe = tuple(gather_outputs(t, gather_dim=2, padding_dim=2, unpad_dim_size=context_length) for t in k_pe)
+            k_pe = tuple(
+                gather_outputs(t, gather_dim=t.ndim - 2, padding_dim=t.ndim - 2, unpad_dim_size=context_length)
+                for t in k_pe
+            )
 
     context = x if context is None else context
     use_attention = not all_perturbed
@@ -141,9 +144,12 @@ def _slice_transformer_args_for_sp(args, group):
     def seq(t, dim):
         return slice_input_tensor(t, dim=dim, group=group) if t.shape[dim] == num_tokens else t
 
-    updates = {"x": seq(args.x, 1), "positional_embeddings": tuple(seq(t, 2) for t in args.positional_embeddings)}
+    updates = {
+        "x": seq(args.x, 1),
+        "positional_embeddings": tuple(seq(t, t.ndim - 2) for t in args.positional_embeddings),
+    }
     if args.cross_positional_embeddings is not None:
-        updates["cross_positional_embeddings"] = tuple(seq(t, 2) for t in args.cross_positional_embeddings)
+        updates["cross_positional_embeddings"] = tuple(seq(t, t.ndim - 2) for t in args.cross_positional_embeddings)
     for name in ("timesteps", "prompt_timestep", "cross_scale_shift_timestep", "cross_gate_timestep"):
         t = getattr(args, name)
         if t is not None and t.ndim > 1:
