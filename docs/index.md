@@ -24,6 +24,7 @@ usage/arguments.md
 usage/ops.md
 usage/parallelism.md
 usage/checkpoint.md
+usage/dataloader_resume_protocol.md
 usage/trainer.md
 usage/adding_models.md
 usage/multimodal_data_processing.md
