@@ -644,3 +644,28 @@ def test_meta_init_without_fsdp_names_the_single_rank_config(monkeypatch):
     )
     with pytest.raises(ValueError, match="mixed_precision.enable: false"):
         torch_parallelize.build_parallelize_model(nn.Sequential(nn.Linear(2, 2)), init_device="meta")
+
+
+def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
+    import torch
+
+    from veomni.arguments import TrainingArguments
+    from veomni.arguments.arguments_types import MoEEPBalanceConfig
+
+    monkeypatch.setattr("veomni.utils.import_utils.is_torch_mlu_available", lambda: False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    model = ModelArguments(config_path="test-config")
+    train = TrainingArguments()
+    assert not train.moe_ep_load_balance.enabled and not train._singleton_grad_scaling_groups
+    with pytest.raises(ValueError, match="requires load balancing enabled"):
+        MoEEPBalanceConfig(optimize_memory=True).validate(model, load_path=None)
+    enabled = MoEEPBalanceConfig(enabled=True)
+    with pytest.raises(ValueError, match="ep_size > 1"):
+        enabled.validate(model, load_path=None)
+    with pytest.raises(ValueError, match="positive integer"):
+        MoEEPBalanceConfig(enabled=True, max_replicas_per_rank=True).validate(model, load_path=None)
+
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    train.moe_ep_load_balance.validate(model, load_path=None)
+    with pytest.raises(ValueError, match="ROCm"):
+        enabled.validate(model, load_path=None)

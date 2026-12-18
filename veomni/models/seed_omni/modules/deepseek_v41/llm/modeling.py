@@ -1166,7 +1166,7 @@ class DeepseekV41Attention(nn.Module):
         self.is_kv_source = layer_idx in config.kv_source_layer_ids
         self.is_index_source = layer_idx in config.index_source_layer_ids
 
-        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads, dtype=torch.float32))
+        self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
         quant_dtype = linear_quant_dtype(config)
         linear_impl = resolve_module_op_impl(config, "linear_implementation")
 
@@ -2305,6 +2305,9 @@ class DeepseekV41Llm(TrainingMixin, MeterMixin, BaseMixin, PretrainedOmniModule)
         self.config = config
         self.model = DeepseekV41Backbone(config)
         self.post_init()
+
+    def get_decoder(self) -> nn.Module:
+        return self.model
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs) -> None:
         checkpoint_kwargs = dict(gradient_checkpointing_kwargs or {})

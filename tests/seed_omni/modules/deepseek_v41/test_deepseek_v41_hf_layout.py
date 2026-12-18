@@ -33,13 +33,13 @@ from veomni.models.seed_omni.modules.deepseek_v41.checkpoint_tensor_converter im
     quant_fp4_blockwise,
     quant_fp8_blockwise,
 )
-from veomni.models.seed_omni.modules.deepseek_v41.convert_model import convert_deepseek_v41_checkpoint
 from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import (
     LLM,
     MODULES,
     MTP,
     NGRAM,
     build_deepseek_v41_hf_layout,
+    convert_deepseek_v41_checkpoint,
     llm_layer_names,
     mtp_layer_names,
 )
@@ -654,7 +654,7 @@ def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, 
 class TestNgramStreamLoad:
     def test_each_rank_streams_its_table_rows_and_gets_the_token_map(self, release, monkeypatch):
         """The tables shard by row with their scales read beside them; ``token_map`` is built, not read."""
-        from veomni.models.seed_omni.modules.deepseek_v41 import convert_model as v41_convert_model
+        from veomni.models.seed_omni.modules.deepseek_v41 import hf_layout as v41_hf_layout
         from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
 
         path, _, _ = release
@@ -669,7 +669,7 @@ class TestNgramStreamLoad:
         config = build_deepseek_v41_hf_layout(path).build_module_configs(path)[NGRAM]
         tables = _add_ngram_tables(path, config)
         token_map = torch.arange(config.vocab_size, dtype=torch.int64) % config.compressed_vocab_size
-        monkeypatch.setattr(v41_convert_model, "build_ngram_token_map", lambda _path, _config: token_map.clone())
+        monkeypatch.setattr(v41_hf_layout, "build_ngram_token_map", lambda _path, _config: token_map.clone())
 
         source = HFSource(path=os.path.realpath(path), model_type="deepseek_v41")
         whole = load_module_from_hf_source(DeepseekV41Ngram, config, source, NGRAM, device_map="cpu").state_dict()
@@ -882,7 +882,7 @@ def test_resolve_omni_checkpoint_root_passes_path_to_deepseek_v41_layout(tmp_pat
 
 def test_convert_llm_rejects_missing_required_weight(tmp_path):
     """Missing required LLM weights (e.g. ``layers.0.attn_norm.weight``) fail conversion instead of being skipped."""
-    from veomni.models.seed_omni.modules.deepseek_v41.convert_model import (
+    from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import (
         TensorSource,
         _build_configs,
         convert_llm,
@@ -908,7 +908,7 @@ def test_ngram_stream_load_rejects_truncated_table_below_logical_rows(tmp_path, 
     """Streaming EP load must reject checkpoint tables with fewer than logical ``num_embeddings`` rows."""
     import copy
 
-    from veomni.models.seed_omni.modules.deepseek_v41 import convert_model as v41_convert_model
+    from veomni.models.seed_omni.modules.deepseek_v41 import hf_layout as v41_hf_layout
 
     path = str(tmp_path / f"release_trunc_{quantized}")
     _release(path, quantized=quantized)
@@ -925,7 +925,7 @@ def test_ngram_stream_load_rejects_truncated_table_below_logical_rows(tmp_path, 
     trunc_cfg.num_embeddings = [512] * len(ENGRAM_LAYERS)
     _add_ngram_tables(path, trunc_cfg)
     token_map = torch.arange(config.vocab_size, dtype=torch.int64) % config.compressed_vocab_size
-    monkeypatch.setattr(v41_convert_model, "build_ngram_token_map", lambda _path, _config: token_map.clone())
+    monkeypatch.setattr(v41_hf_layout, "build_ngram_token_map", lambda _path, _config: token_map.clone())
 
     with pytest.raises(RuntimeError, match="below required logical dim0=1000"):
         _stream_ngram_as_rank(path, monkeypatch, rank=0)
@@ -933,7 +933,7 @@ def test_ngram_stream_load_rejects_truncated_table_below_logical_rows(tmp_path, 
 
 def test_convert_llm_allows_ratio1_kv_source_without_wgate(tmp_path):
     """A ratio-1 KV source (e.g. default layer 20) has no ``compressor.wgate.weight``, while ratio > 1 requires it."""
-    from veomni.models.seed_omni.modules.deepseek_v41.convert_model import (
+    from veomni.models.seed_omni.modules.deepseek_v41.hf_layout import (
         TensorSource,
         _build_configs,
         convert_llm,
@@ -1031,3 +1031,25 @@ def test_training_gemm_ops_imply_bf16_storage_and_clean_export_dict():
     # Frozen ngram module still keeps FP8 static storage.
     ngram_cfg = DeepseekV41NgramConfig(weight_quantization=dict(QUANTIZATION))
     assert quantized_storage_dtype(ngram_cfg) == torch.float8_e4m3fn
+
+
+def test_deepseek_v41_offline_convert_routes_through_hf_layout(tmp_path):
+    """DeepSeek-V4.1 registers no separate converter; ``convert_checkpoint`` streams via ``DeepseekV41HFLayout``."""
+    from veomni.models.seed_omni.utils.convert_registry import OMNI_CONVERT_REGISTRY, convert_checkpoint
+    from veomni.models.seed_omni.utils.hf_layout import has_hf_layout, read_hf_source
+
+    assert has_hf_layout("deepseek_v41")
+    assert "deepseek_v41" not in OMNI_CONVERT_REGISTRY.valid_keys()
+
+    release_dir = str(tmp_path / "release")
+    out_dir = str(tmp_path / "split")
+    _release(release_dir, quantized=False)
+    convert_checkpoint(release_dir, out_dir, modules=[LLM])
+
+    with open(os.path.join(out_dir, "config.json"), encoding="utf-8") as f:
+        root_cfg = json.load(f)
+    assert root_cfg["model_type"] == "omni"
+    assert read_hf_source(out_dir) is None
+    assert os.path.isfile(os.path.join(out_dir, LLM, "model.safetensors"))
+    for name in MODULES:
+        assert os.path.isfile(os.path.join(out_dir, name, "config.json"))
