@@ -215,6 +215,65 @@ class TestMultiOptimizerState:
             _fsdp2_multi_optimizer_worker, args=(_CI_ACCELERATOR_2.nproc, tmp_path), nprocs=_CI_ACCELERATOR_2.nproc
         )
 
+    def test_extra_parallel_aware_state_dict_keeps_sparse_save(self, monkeypatch, tmp_path):
+        """An ExtraParallel-aware save must not materialize synthetic state for unstepped sub-optimizers."""
+        from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+
+        import veomni.checkpoint.dcp_checkpointer as checkpointer
+        from veomni.checkpoint.dcp_checkpointer import OptimizerState
+        from veomni.optim.optimizer import MultiOptimizer
+
+        model = nn.Linear(4, 4)
+        optimizer = MultiOptimizer(
+            model,
+            {
+                "adamw_w": torch.optim.AdamW([model.weight], lr=1e-3),
+                "adamw_b": torch.optim.AdamW([model.bias], lr=1e-3),
+            },
+            ["adamw_w", "adamw_b"],
+        )
+        # Only bias gets a gradient; the adamw_w sub-optimizer remains empty.
+        model.bias.grad = torch.randn_like(model.bias)
+        optimizer.step()
+        # The LR scheduler advances the unstepped sub-optimizer's learning rate too.
+        optimizer.optimizers_dict["adamw_w"].param_groups[0]["lr"] = 0.123
+        model._fqn2spec_info = {}
+        monkeypatch.setattr(checkpointer, "_validate_extra_parallel_meshes", lambda parallel_state: None)
+        parallel_state = SimpleNamespace(dp_mode="fsdp2")
+
+        saved = OptimizerState(model, optimizer, parallel_state=parallel_state).state_dict()
+
+        assert "state.bias.exp_avg" in saved
+        assert not any(k.startswith("state.weight.") for k in saved)
+        assert saved["param_groups.weight.lr"] == 0.123
+        assert saved["param_groups.bias.lr"] == 1e-3
+        assert not optimizer.optimizers_dict["adamw_w"].state
+
+        dcp.save(
+            {"optimizer": OptimizerState(model, optimizer, parallel_state=parallel_state)},
+            checkpoint_id=tmp_path,
+        )
+        fresh_model = nn.Linear(4, 4)
+        fresh_model._fqn2spec_info = {}
+        fresh_optimizer = MultiOptimizer(
+            fresh_model,
+            {
+                "adamw_w": torch.optim.AdamW([fresh_model.weight], lr=0.0),
+                "adamw_b": torch.optim.AdamW([fresh_model.bias], lr=0.0),
+            },
+            ["adamw_w", "adamw_b"],
+        )
+        dcp.load(
+            {"optimizer": OptimizerState(fresh_model, fresh_optimizer, parallel_state=parallel_state, load=True)},
+            checkpoint_id=tmp_path,
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        assert fresh_optimizer.optimizers_dict["adamw_w"].param_groups[0]["lr"] == 0.123
+        assert fresh_optimizer.optimizers_dict["adamw_b"].param_groups[0]["lr"] == 1e-3
+
+        dense = OptimizerState(model, optimizer, parallel_state=parallel_state, load=True).state_dict()
+        assert "state.weight.exp_avg" in dense
+
     def test_multi_optimizer_sparse_state_excludes_synthetic(self, tmp_path):
         """A fresh sub-optimizer must not have synthetic state materialized in the checkpoint."""
         from torch.distributed.checkpoint import FileSystemReader
