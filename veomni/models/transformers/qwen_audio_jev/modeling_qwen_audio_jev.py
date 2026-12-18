@@ -169,29 +169,73 @@ def _validate_jev_head_widths(
             )
 
 
+def _has_eager_linear_attention(modules: list[nn.Module]) -> bool:
+    return any(
+        module.veomni_causal_conv1d.impl == "eager" or module.veomni_chunk_gated_delta_rule.impl == "eager"
+        for module in modules
+    )
+
+
 def _single_request_varlen_kwargs(
     linear_attn_modules: list[nn.Module], sequence_length: int, device: torch.device
 ) -> dict[str, Any]:
     """Varlen kwargs for one unpacked request (a single segment over the whole row).
 
     Full attention always receives the complete quartet. The Qwen3.5 linear-attention
-    consumers only need an empty table for their eager reference implementations;
-    other backends (FLA/Triton/Ascend) take the real single-segment boundaries.
+    eager implementations only accept a dense single sequence (empty table); other
+    backends (FLA/Triton/Ascend) take the real single-segment boundaries.
     """
     cu_seq_lens_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=device)
-    eager_linear_attention = any(
-        module.veomni_causal_conv1d.impl == "eager" or module.veomni_chunk_gated_delta_rule.impl == "eager"
-        for module in linear_attn_modules
-    )
     return {
         "cu_seq_lens_q": cu_seq_lens_q,
         "cu_seq_lens_k": cu_seq_lens_q,
         "max_length_q": sequence_length,
         "max_length_k": sequence_length,
         "linear_attn_cu_seq_lens_q": (
-            torch.empty(0, dtype=torch.int32, device=device) if eager_linear_attention else cu_seq_lens_q
+            torch.empty(0, dtype=torch.int32, device=device)
+            if _has_eager_linear_attention(linear_attn_modules)
+            else cu_seq_lens_q
         ),
     }
+
+
+def _prepare_varlen_kwargs(
+    provided: dict[str, Any],
+    linear_attn_modules: list[nn.Module],
+    *,
+    sequence_length: int,
+    device: torch.device,
+    decision_positions: list[int],
+) -> dict[str, Any]:
+    """Resolve attention/varlen kwargs, rejecting ambiguous or unsupported layouts.
+
+    An unpacked request (single decision position, no explicit boundaries) gets a
+    single ``[0, T]`` segment. Multiple decision positions are a packed row and
+    require explicit cumulative boundaries; otherwise linear attention and the
+    causal convolution would carry state across sample boundaries. Eager
+    GatedDeltaNet ops only support one dense segment, so a single collated
+    segment passes them the empty sentinel (which they require) while genuinely
+    packed segments are rejected before launch.
+    """
+    text_kwargs = dict(provided)
+    if "cu_seq_lens_q" not in text_kwargs:
+        if len(decision_positions) != 1:
+            raise ValueError(
+                "Packed qwen_audio_jev requests need explicit cu_seq_lens_q boundaries; "
+                "use the collator metadata or pass cu_seq_lens_q/cu_seq_lens_k/max_length_q/max_length_k."
+            )
+        text_kwargs.update(_single_request_varlen_kwargs(linear_attn_modules, sequence_length, device))
+        return text_kwargs
+    if _has_eager_linear_attention(linear_attn_modules):
+        cu_seq_lens_q = text_kwargs["cu_seq_lens_q"]
+        if cu_seq_lens_q.numel() != 2:
+            raise ValueError(
+                "Packed multi-segment qwen_audio_jev batches need a varlen-capable GatedDeltaNet backend; "
+                "eager causal_conv1d/chunk_gated_delta_rule only supports one segment. Use micro_batch_size=1 "
+                "or select kernel-backed causal_conv1d_implementation/chunk_gated_delta_rule_implementation."
+            )
+        text_kwargs["linear_attn_cu_seq_lens_q"] = torch.empty(0, dtype=torch.int32, device=cu_seq_lens_q.device)
+    return text_kwargs
 
 
 def collate_audio_jev_metadata(
@@ -309,6 +353,13 @@ def qwen_audio_jev_decision_loss(
     masked out before reduction; every head yields an exact differentiable zero
     when it has no active rows, and targets are validated by the data transform.
     """
+    for name, labels in (("noul_labels", noul_labels), ("score_labels", score_labels)):
+        if labels is not None and labels.is_floating_point() and labels.dtype != torch.float32:
+            raise ValueError(
+                f"qwen_audio_jev {name} must stay float32 to preserve fractional targets (got {labels.dtype}); "
+                "under FSDP2 mixed precision set "
+                "accelerator.fsdp_config.mixed_precision.cast_forward_inputs: false."
+            )
     device = choice_logits.device
     batch_size = choice_logits.shape[0]
 
@@ -585,6 +636,29 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
         metadata = self._resolve_metadata(
             multimodal_metadata, speech, feature_beg, fake_token_len, decision_positions, decision_position
         )
+        provided_kwargs = {
+            key: kwargs[key]
+            for key in (
+                "cu_seq_lens_q",
+                "cu_seq_lens_k",
+                "max_length_q",
+                "max_length_k",
+                "linear_attn_cu_seq_lens_q",
+                "cu_seqlens_list_q",
+                "chunk_indices_q",
+                "chunk_indices_list_q",
+                "attention_mask_is_all_ones",
+            )
+            if kwargs.get(key) is not None
+        }
+        gdn_layers = [layer.linear_attn for layer in self.language_model.layers if hasattr(layer, "linear_attn")]
+        text_kwargs = _prepare_varlen_kwargs(
+            provided_kwargs,
+            gdn_layers,
+            sequence_length=input_ids.shape[-1],
+            device=input_ids.device,
+            decision_positions=metadata["decision_positions"],
+        )
 
         embeds = self.get_input_embeddings()(input_ids.clamp(min=0)).masked_fill(
             (input_ids == AUDIO_INPUT_INDEX)[..., None], 0
@@ -610,24 +684,6 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
                 )
             embeds[0, begin : begin + count] = value.to(embeds.dtype)
 
-        text_kwargs = {
-            key: kwargs[key]
-            for key in (
-                "cu_seq_lens_q",
-                "cu_seq_lens_k",
-                "max_length_q",
-                "max_length_k",
-                "linear_attn_cu_seq_lens_q",
-                "cu_seqlens_list_q",
-                "chunk_indices_q",
-                "chunk_indices_list_q",
-                "attention_mask_is_all_ones",
-            )
-            if kwargs.get(key) is not None
-        }
-        if "cu_seq_lens_q" not in text_kwargs:
-            gdn_layers = [layer.linear_attn for layer in self.language_model.layers if hasattr(layer, "linear_attn")]
-            text_kwargs.update(_single_request_varlen_kwargs(gdn_layers, input_ids.shape[-1], input_ids.device))
         hidden = self.language_model(
             inputs_embeds=embeds,
             attention_mask=attention_mask,

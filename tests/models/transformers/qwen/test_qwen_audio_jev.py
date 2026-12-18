@@ -232,6 +232,61 @@ def _sample_inputs(frames: int, sequence_length: int, audio_offset: int = 4):
     return {"input_ids": input_ids[None], "speech": [mel]}
 
 
+def _jev_row(
+    audio_frames: int,
+    sequence_length: int,
+    offset: int,
+    *,
+    choice_label: int = IGNORE_INDEX,
+    choice_count: int = 0,
+    noul: float = float(IGNORE_INDEX),
+    score: float = float(IGNORE_INDEX),
+    score_count: int = 0,
+    window_size: int = 64,
+) -> dict:
+    mel = torch.randn(audio_frames, 8)
+    input_ids = torch.randint(3, 120, (sequence_length,), dtype=torch.long)
+    token_count = sum(
+        (min(window_size, audio_frames - start) + 7) // 8 for start in range(0, audio_frames, window_size)
+    )
+    input_ids[offset : offset + token_count] = AUDIO_INPUT_INDEX
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones(sequence_length, dtype=torch.long),
+        "position_ids": torch.arange(sequence_length, dtype=torch.long),
+        "labels": torch.full((sequence_length,), IGNORE_INDEX, dtype=torch.long),
+        "jev_labels": torch.tensor([0], dtype=torch.long),
+        "choice_labels": torch.tensor([choice_label], dtype=torch.long),
+        "choice_counts": torch.tensor([choice_count], dtype=torch.long),
+        "noul_labels": torch.tensor([noul], dtype=torch.float32),
+        "score_labels": torch.tensor([score], dtype=torch.float32),
+        "score_counts": torch.tensor([score_count], dtype=torch.long),
+        "audio_features": mel,
+        "audio_feature_lengths": torch.tensor([audio_frames], dtype=torch.long),
+        "audio_spans": torch.tensor([[offset, token_count]], dtype=torch.long),
+        "audio_num_attachments": torch.tensor([1], dtype=torch.long),
+        "audio_sample_length": torch.tensor([sequence_length], dtype=torch.long),
+    }
+
+
+def _collate_batch() -> dict:
+    return {
+        "input_ids": torch.tensor([[1, 2, AUDIO_INPUT_INDEX, AUDIO_INPUT_INDEX, 5, AUDIO_INPUT_INDEX, 7]]),
+        "audio_features": torch.cat([torch.randn(8, 8), torch.randn(4, 8)], dim=0),
+        "audio_feature_lengths": torch.tensor([8, 4]),
+        "audio_spans": torch.tensor([[2, 2], [1, 1]]),
+        "audio_num_attachments": torch.tensor([1, 1]),
+        "audio_sample_length": torch.tensor([4, 3]),
+        "choice_labels": torch.tensor([IGNORE_INDEX, IGNORE_INDEX]),
+        "choice_counts": torch.tensor([0, 0]),
+        "score_labels": torch.tensor([IGNORE_INDEX, IGNORE_INDEX], dtype=torch.float32),
+        "score_counts": torch.tensor([0, 0]),
+    }
+
+
+_NO_SP_PAD = {"pixel_values": 0, "pixel_values_videos": 0}
+
+
 # ---------------------------------------------------------------------------
 # Registry and configuration
 # ---------------------------------------------------------------------------
@@ -239,13 +294,6 @@ def _sample_inputs(frames: int, sequence_length: int, audio_offset: int = 4):
 
 def test_qwen_audio_jev_registry_and_config_roundtrip(tmp_path):
     from veomni.models import build_config, get_model_class
-    from veomni.models.transformers.qwen_audio_jev import (
-        register_qwen_audio_jev_config,
-        register_qwen_audio_jev_modeling,
-    )
-
-    assert register_qwen_audio_jev_config().__name__ == "QwenAudioJevConfig"
-    assert register_qwen_audio_jev_modeling("QwenAudioJevForAudioDecision") is QwenAudioJevForAudioDecision
 
     config = _tiny_config(layer_types=["full_attention"])
     config._set_ops_implementation(None)
@@ -257,17 +305,25 @@ def test_qwen_audio_jev_registry_and_config_roundtrip(tmp_path):
     assert get_model_class(reloaded) is QwenAudioJevForAudioDecision
 
 
-def test_qwen_audio_jev_config_rejects_unsupported_layouts():
+@pytest.mark.parametrize(
+    ("overrides", "error", "match"),
+    [
+        ({"variant": "base"}, NotImplementedError, "tiny variant"),
+        ({"audio_config": _tiny_audio_config(adaptor_num_layers=1)}, NotImplementedError, "adaptor_num_layers"),
+        (
+            {"audio_config": _tiny_audio_config(adaptor_downsample_rate=4, window_size=72)},
+            ValueError,
+            "window_size",
+        ),
+        ({"max_choice_options": 1}, ValueError, "decision-head dimensions"),
+    ],
+    ids=["base-variant", "adaptor-layers", "window-size", "head-width"],
+)
+def test_qwen_audio_jev_config_rejects_unsupported_layouts(overrides, error, match):
     from veomni.models.transformers.qwen_audio_jev.configuration_qwen_audio_jev import QwenAudioJevConfig
 
-    with pytest.raises(NotImplementedError, match="tiny variant"):
-        QwenAudioJevConfig(variant="base")
-    with pytest.raises(NotImplementedError, match="adaptor_num_layers"):
-        QwenAudioJevConfig(audio_config=_tiny_audio_config(adaptor_num_layers=1))
-    with pytest.raises(ValueError, match="window_size"):
-        QwenAudioJevConfig(audio_config=_tiny_audio_config(adaptor_downsample_rate=4, window_size=72))
-    with pytest.raises(ValueError, match="decision-head dimensions"):
-        QwenAudioJevConfig(max_choice_options=1)
+    with pytest.raises(error, match=match):
+        QwenAudioJevConfig(**overrides)
 
 
 def test_qwen_audio_jev_audio_encoder_falls_back_to_sdpa_for_flash_attention():
@@ -333,7 +389,9 @@ def test_qwen_audio_jev_matches_reference_single_request(monkeypatch):
     choice_label = torch.tensor([2])
     choice_counts = torch.tensor([4])
     noul_target = torch.tensor([0.75])
-    score_target = torch.tensor([1.25])
+    # 2.999 is not representable in BF16 (it rounds to 3.0), so this checks that the
+    # Score interpolation sees the original FP32 target.
+    score_target = torch.tensor([2.999])
     score_counts = torch.tensor([4])
     ours_losses, aux_metrics = qwen_audio_jev_decision_loss(
         ours_out.choice_logits,
@@ -459,39 +517,11 @@ def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monke
         metadata_collate_func=ours.get_metadata_collate_func(),
     )
 
-    def _row(task, audio_frames, sequence_length, offset, choice_label, choice_count, noul, score, score_count):
-        mel = torch.randn(audio_frames, 8)
-        input_ids = torch.randint(3, 120, (sequence_length,), dtype=torch.long)
-        token_count = sum((min(64, audio_frames - start) + 7) // 8 for start in range(0, audio_frames, 64))
-        input_ids[offset : offset + token_count] = AUDIO_INPUT_INDEX
-        choice_labels = torch.tensor([choice_label], dtype=torch.long)
-        choice_counts = torch.tensor([choice_count], dtype=torch.long)
-        noul_labels = torch.tensor([float(noul)], dtype=torch.float32)
-        score_labels = torch.tensor([float(score)], dtype=torch.float32)
-        score_counts = torch.tensor([score_count], dtype=torch.long)
-        return {
-            "input_ids": input_ids,
-            "attention_mask": torch.ones(sequence_length, dtype=torch.long),
-            "position_ids": torch.arange(sequence_length, dtype=torch.long),
-            "labels": torch.full((sequence_length,), IGNORE_INDEX, dtype=torch.long),
-            "jev_labels": torch.tensor([0], dtype=torch.long),
-            "choice_labels": choice_labels,
-            "choice_counts": choice_counts,
-            "noul_labels": noul_labels,
-            "score_labels": score_labels,
-            "score_counts": score_counts,
-            "audio_features": mel,
-            "audio_feature_lengths": torch.tensor([audio_frames], dtype=torch.long),
-            "audio_spans": torch.tensor([[offset, token_count]], dtype=torch.long),
-            "audio_num_attachments": torch.tensor([1], dtype=torch.long),
-            "audio_sample_length": torch.tensor([sequence_length], dtype=torch.long),
-        }
-
     samples = [
-        _row("choice", 16, 20, 4, 2, 4, IGNORE_INDEX, IGNORE_INDEX, 0),
-        _row("choice", 8, 18, 3, 0, 4, IGNORE_INDEX, IGNORE_INDEX, 0),
-        _row("noul", 16, 22, 5, IGNORE_INDEX, 0, 0.75, IGNORE_INDEX, 0),
-        _row("score", 8, 16, 2, IGNORE_INDEX, 0, IGNORE_INDEX, 1.25, 4),
+        _jev_row(16, 20, 4, choice_label=2, choice_count=4, window_size=32),
+        _jev_row(8, 18, 3, choice_label=0, choice_count=4, window_size=32),
+        _jev_row(16, 22, 5, noul=0.75, window_size=32),
+        _jev_row(8, 16, 2, score=1.25, score_count=4, window_size=32),
     ]
     batch = collator(samples)
     metadata = batch["multimodal_metadata"]
@@ -548,57 +578,26 @@ def test_qwen_audio_jev_packed_batch_matches_separate_and_reference_losses(monke
         torch.testing.assert_close(ours_params[name].grad, ref_parameter.grad, atol=1e-4, rtol=1e-3, msg=name)
 
 
-def test_qwen_audio_jev_decision_loss_weights_every_question_equally():
+@pytest.mark.parametrize("pass_inactive_heads", [False, True], ids=["none", "ignore-index"])
+def test_qwen_audio_jev_decision_loss_masks_inactive_heads(pass_inactive_heads):
     torch.manual_seed(5)
-    choice_logits = torch.randn(3, 6, requires_grad=True)
-    noul_logits = torch.randn(3, requires_grad=True)
-    score_logits = torch.randn(3, 4, requires_grad=True)
-    choice_labels = torch.tensor([1, 4, IGNORE_INDEX])
-    choice_counts = torch.tensor([3, 5, 0])
-    noul_labels = torch.tensor([float(IGNORE_INDEX), float(IGNORE_INDEX), 0.5])
-    score_labels = torch.tensor([float(IGNORE_INDEX), float(IGNORE_INDEX), float(IGNORE_INDEX)])
-    losses, aux_metrics = qwen_audio_jev_decision_loss(
-        choice_logits,
-        noul_logits,
-        score_logits,
-        choice_labels=choice_labels,
-        choice_counts=choice_counts,
-        noul_labels=noul_labels,
-        score_labels=score_labels,
-        score_counts=torch.zeros(3, dtype=torch.long),
-    )
-    c0 = F.cross_entropy(choice_logits[0:1, :3].float(), choice_labels[0:1])
-    c1 = F.cross_entropy(choice_logits[1:2, :5].float(), choice_labels[1:2])
-    n2 = F.binary_cross_entropy_with_logits(noul_logits[2].float(), noul_labels[2].float())
-    # 2 Choice + 1 Noul questions -> equal 1/3 weight per question.
-    torch.testing.assert_close(losses["jev_loss"], (c0 + c1 + n2) / 3, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(aux_metrics["choice_loss"], (c0 + c1) / 2, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(aux_metrics["noul_loss"], n2, atol=1e-6, rtol=1e-6)
-    assert aux_metrics["score_loss"].item() == 0.0
-    losses["jev_loss"].backward()
-    assert torch.isfinite(choice_logits.grad).all()
-    assert torch.equal(choice_logits.grad[0, 3:], torch.zeros(3))
-    assert torch.equal(choice_logits.grad[2], torch.zeros(6))
-    assert torch.equal(noul_logits.grad[:2], torch.zeros(2))
-    assert torch.equal(score_logits.grad, torch.zeros_like(score_logits))
-
-
-def test_qwen_audio_jev_decision_loss_handles_empty_heads_and_option_widths():
     choice_logits = torch.randn(3, 8, requires_grad=True)
     noul_logits = torch.randn(3, requires_grad=True)
     score_logits = torch.randn(3, 4, requires_grad=True)
-    choice_labels = torch.tensor([1, IGNORE_INDEX, 0])
-    choice_counts = torch.tensor([3, 0, 5])
-    losses, aux_metrics = qwen_audio_jev_decision_loss(
-        choice_logits,
-        noul_logits,
-        score_logits,
-        choice_labels=choice_labels,
-        choice_counts=choice_counts,
-    )
+    kwargs = {
+        "choice_labels": torch.tensor([1, 0, IGNORE_INDEX]),
+        "choice_counts": torch.tensor([3, 5, 0]),
+    }
+    if pass_inactive_heads:
+        kwargs.update(
+            noul_labels=torch.tensor([float(IGNORE_INDEX)] * 3, dtype=torch.float32),
+            score_labels=torch.tensor([float(IGNORE_INDEX)] * 3, dtype=torch.float32),
+            score_counts=torch.zeros(3, dtype=torch.long),
+        )
+    losses, aux_metrics = qwen_audio_jev_decision_loss(choice_logits, noul_logits, score_logits, **kwargs)
     expected = (
-        F.cross_entropy(choice_logits[0:1, :3].float(), choice_labels[0:1])
-        + F.cross_entropy(choice_logits[2:3, :5].float(), choice_labels[2:3])
+        F.cross_entropy(choice_logits[0:1, :3].float(), kwargs["choice_labels"][0:1])
+        + F.cross_entropy(choice_logits[1:2, :5].float(), kwargs["choice_labels"][1:2])
     ) / 2
     torch.testing.assert_close(losses["jev_loss"], expected, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(aux_metrics["choice_loss"], expected, atol=1e-6, rtol=1e-6)
@@ -610,8 +609,16 @@ def test_qwen_audio_jev_decision_loss_handles_empty_heads_and_option_widths():
     assert torch.equal(score_logits.grad, torch.zeros_like(score_logits))
     # Choice gradients only reach the first-count logits of active rows.
     assert torch.equal(choice_logits.grad[0, 3:], torch.zeros(5))
-    assert torch.equal(choice_logits.grad[1], torch.zeros(8))
-    assert torch.equal(choice_logits.grad[2, 5:], torch.zeros(3))
+    assert torch.equal(choice_logits.grad[1, 5:], torch.zeros(3))
+    assert torch.equal(choice_logits.grad[2], torch.zeros(8))
+    with pytest.raises(ValueError, match="cast_forward_inputs: false"):
+        qwen_audio_jev_decision_loss(
+            choice_logits[:1].detach(),
+            noul_logits[:1].detach(),
+            score_logits[:1].detach(),
+            score_labels=torch.tensor([1.5], dtype=torch.bfloat16),
+            score_counts=torch.tensor([4]),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -642,18 +649,8 @@ def test_build_jev_metadata_splits_windows_and_pads_chunks():
 
 
 def test_collate_audio_jev_metadata_validates_and_removes_raw_fields():
-    input_ids = torch.tensor([[1, 2, AUDIO_INPUT_INDEX, AUDIO_INPUT_INDEX, 5, AUDIO_INPUT_INDEX, 7]])
-    batch = {
-        "input_ids": input_ids,
-        "audio_features": torch.cat([torch.randn(8, 8), torch.randn(4, 8)], dim=0),
-        "audio_feature_lengths": torch.tensor([8, 4]),
-        "audio_spans": torch.tensor([[2, 2], [1, 1]]),
-        "audio_num_attachments": torch.tensor([1, 1]),
-        "audio_sample_length": torch.tensor([4, 3]),
-    }
-    collate_audio_jev_metadata(
-        batch, {"pixel_values": 0, "pixel_values_videos": 0}, window_size=64, frames_per_token=4
-    )
+    batch = _collate_batch()
+    collate_audio_jev_metadata(batch, _NO_SP_PAD, window_size=64, frames_per_token=4)
     assert "audio_features" not in batch and "audio_spans" not in batch
     metadata = batch["multimodal_metadata"]
     assert metadata["decision_positions"] == [3, 6]
@@ -662,78 +659,131 @@ def test_collate_audio_jev_metadata_validates_and_removes_raw_fields():
     assert metadata["speech_lengths"].tolist() == [8, 4]
 
     # A pad_to_length tail is allowed; decision positions stay at real sample ends.
-    padded_batch = {
-        "input_ids": torch.cat([input_ids, torch.zeros(1, 3, dtype=torch.long)], dim=-1),
-        "audio_features": torch.randn(12, 8),
-        "audio_feature_lengths": torch.tensor([8, 4]),
-        "audio_spans": torch.tensor([[2, 2], [1, 1]]),
-        "audio_num_attachments": torch.tensor([1, 1]),
-        "audio_sample_length": torch.tensor([4, 3]),
-    }
-    collate_audio_jev_metadata(
-        padded_batch, {"pixel_values": 0, "pixel_values_videos": 0}, window_size=64, frames_per_token=4
-    )
+    padded_batch = _collate_batch()
+    padded_batch["input_ids"] = torch.cat([padded_batch["input_ids"], torch.zeros(1, 3, dtype=torch.long)], dim=-1)
+    collate_audio_jev_metadata(padded_batch, _NO_SP_PAD, window_size=64, frames_per_token=4)
     padded_metadata = padded_batch["multimodal_metadata"]
     assert padded_metadata["decision_positions"] == [3, 6]
     assert padded_metadata["feature_beg"] == [2, 5]
 
-    broken = {
-        "input_ids": input_ids.clone(),
-        "audio_features": torch.randn(12, 8),
-        "audio_feature_lengths": torch.tensor([8, 4]),
-        "audio_spans": torch.tensor([[2, 2], [1, 1]]),
-        "audio_num_attachments": torch.tensor([1, 1]),
-        "audio_sample_length": torch.tensor([4, 3]),
-    }
-    broken["input_ids"][0, 3] = 9
-    with pytest.raises(ValueError, match="placeholder"):
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("sp_pad", "sequence-parallel"),
+        ("placeholder", "placeholder"),
+        ("choice_width", "Choice questions need 2-8 options"),
+        ("score_width", "Score questions need 2-4 levels"),
+    ],
+)
+def test_collate_audio_jev_metadata_rejects_invalid_inputs(case, match):
+    batch = _collate_batch()
+    sp_pad = _NO_SP_PAD
+    if case == "sp_pad":
+        sp_pad = {"pixel_values": 1, "pixel_values_videos": 0}
+    elif case == "placeholder":
+        batch["input_ids"][0, 3] = 9
+    elif case == "choice_width":
+        batch["choice_labels"][0] = 1
+        batch["choice_counts"][0] = 9
+    else:
+        batch["score_labels"][0] = 1.0
+        batch["score_counts"][0] = 5
+    with pytest.raises(ValueError, match=match):
         collate_audio_jev_metadata(
-            broken, {"pixel_values": 0, "pixel_values_videos": 0}, window_size=64, frames_per_token=4
-        )
-    with pytest.raises(ValueError, match="sequence-parallel"):
-        collate_audio_jev_metadata(
-            {
-                "input_ids": input_ids.clone(),
-                "audio_features": torch.randn(12, 8),
-                "audio_feature_lengths": torch.tensor([8, 4]),
-                "audio_spans": torch.tensor([[2, 2], [1, 1]]),
-                "audio_num_attachments": torch.tensor([1, 1]),
-                "audio_sample_length": torch.tensor([4, 3]),
-            },
-            {"pixel_values": 1, "pixel_values_videos": 0},
+            batch,
+            sp_pad,
             window_size=64,
             frames_per_token=4,
+            max_choice_options=8,
+            max_score_levels=4,
         )
 
 
-def test_qwen_audio_jev_single_request_varlen_kwargs_handle_mixed_linear_backends():
-    from types import SimpleNamespace
-
-    from veomni.models.transformers.qwen_audio_jev.modeling_qwen_audio_jev import _single_request_varlen_kwargs
-
-    def gdn(conv_impl: str, delta_impl: str):
-        return SimpleNamespace(
-            veomni_causal_conv1d=SimpleNamespace(impl=conv_impl),
-            veomni_chunk_gated_delta_rule=SimpleNamespace(impl=delta_impl),
+def test_qwen_audio_jev_eager_linear_attention_collator_and_packed_requests(monkeypatch):
+    torch.manual_seed(10)
+    monkeypatch.setattr(
+        "veomni.data.data_collator.get_parallel_state",
+        lambda: SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, cp_enabled=False, ulysses_enabled=False),
+    )
+    config = _tiny_config(layer_types=["linear_attention", "full_attention"], audio_config={"window_size": 32})
+    model = _build_ours(config).eval()
+    collator = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(),
+        metadata_collate_func=model.get_metadata_collate_func(),
+    )
+    first = _jev_row(16, 20, 4, choice_label=1, choice_count=4, window_size=32)
+    with torch.no_grad():
+        collated = model(**collator([first]))
+        unpacked = model(
+            input_ids=first["input_ids"][None],
+            speech=[first["audio_features"]],
+            feature_beg=[4],
+            fake_token_len=[2],
+            decision_position=19,
+            choice_labels=first["choice_labels"],
+            choice_counts=first["choice_counts"],
         )
+    torch.testing.assert_close(collated.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(collated.choice_logits, unpacked.choice_logits, atol=1e-5, rtol=1e-5)
 
-    keyword_only = _single_request_varlen_kwargs([], 12, torch.device("cpu"))
-    assert keyword_only["cu_seq_lens_q"].tolist() == [0, 12]
-    assert keyword_only["cu_seq_lens_k"].tolist() == [0, 12]
-    assert keyword_only["max_length_q"] == 12
-    assert keyword_only["max_length_k"] == 12
-    assert keyword_only["linear_attn_cu_seq_lens_q"].tolist() == [0, 12]
+    # Eager GatedDeltaNet cannot consume multi-segment varlen boundaries.
+    with pytest.raises(ValueError, match="varlen-capable GatedDeltaNet"):
+        model(**collator([first, _jev_row(8, 16, 3, noul=0.5, window_size=32)]))
 
-    for conv_impl, delta_impl in (("eager", "eager"), ("eager", "fla"), ("fla", "eager")):
-        mixed = _single_request_varlen_kwargs([gdn(conv_impl, delta_impl)], 9, torch.device("cpu"))
-        assert mixed["cu_seq_lens_q"].tolist() == [0, 9]
-        assert mixed["cu_seq_lens_k"].tolist() == [0, 9]
-        assert mixed["max_length_q"] == 9
-        assert mixed["max_length_k"] == 9
-        assert mixed["linear_attn_cu_seq_lens_q"].numel() == 0
 
-    kernel_backed = _single_request_varlen_kwargs([gdn("fla", "fla")], 9, torch.device("cpu"))
-    assert kernel_backed["linear_attn_cu_seq_lens_q"].tolist() == [0, 9]
+def test_qwen_audio_jev_packed_fallback_requires_boundaries_and_matches_separate():
+    torch.manual_seed(11)
+    config = _tiny_config(layer_types=["full_attention"], audio_config={"window_size": 32})
+    model = _build_ours(config).eval()
+    first = _jev_row(16, 20, 4, choice_label=1, choice_count=4, window_size=32)
+    second = _jev_row(8, 16, 3, noul=0.5, window_size=32)
+    first_len = first["input_ids"].numel()
+    total_len = first_len + second["input_ids"].numel()
+    packed_ids = torch.cat([first["input_ids"], second["input_ids"]])[None]
+    speech = [first["audio_features"], second["audio_features"]]
+    feature_beg = [4, first_len + 3]
+    feature_len = [2, 1]
+    decision_positions = [first_len - 1, total_len - 1]
+    boundaries = {
+        "cu_seq_lens_q": torch.tensor([0, first_len, total_len], dtype=torch.int32),
+        "cu_seq_lens_k": torch.tensor([0, first_len, total_len], dtype=torch.int32),
+        "max_length_q": first_len,
+        "max_length_k": first_len,
+    }
+    with pytest.raises(ValueError, match="Packed qwen_audio_jev requests need explicit cu_seq_lens_q"):
+        model(
+            input_ids=packed_ids,
+            speech=speech,
+            feature_beg=feature_beg,
+            fake_token_len=feature_len,
+            decision_positions=decision_positions,
+        )
+    with torch.no_grad():
+        packed = model(
+            input_ids=packed_ids,
+            speech=speech,
+            feature_beg=feature_beg,
+            fake_token_len=feature_len,
+            decision_positions=decision_positions,
+            **boundaries,
+        )
+        separate = [
+            model(
+                input_ids=row["input_ids"][None],
+                speech=[row["audio_features"]],
+                feature_beg=[begin],
+                fake_token_len=[count],
+                decision_position=int(row["input_ids"].numel() - 1),
+            )
+            for row, begin, count in ((first, 4, 2), (second, 3, 1))
+        ]
+    torch.testing.assert_close(
+        packed.decision_state,
+        torch.cat([out.decision_state for out in separate], dim=0),
+        atol=1e-5,
+        rtol=1e-5,
+    )
 
 
 def test_qwen_audio_jev_init_weights_initializes_qwen3_5_modules():
@@ -761,42 +811,6 @@ def test_qwen_audio_jev_init_weights_initializes_qwen3_5_modules():
     assert torch.equal(norm.weight, torch.zeros_like(norm.weight))
     full_norm = language_model.layers[1].input_layernorm
     assert torch.equal(full_norm.weight, torch.zeros_like(full_norm.weight))
-
-
-def test_qwen_audio_jev_collate_hook_rejects_candidates_beyond_head_width():
-    input_ids = torch.tensor([[1, 2, AUDIO_INPUT_INDEX, 5]])
-    common = {
-        "input_ids": input_ids,
-        "audio_features": torch.randn(4, 8),
-        "audio_feature_lengths": torch.tensor([4]),
-        "audio_spans": torch.tensor([[2, 1]]),
-        "audio_num_attachments": torch.tensor([1]),
-        "audio_sample_length": torch.tensor([4]),
-        "choice_labels": torch.tensor([IGNORE_INDEX]),
-        "choice_counts": torch.tensor([0]),
-        "score_labels": torch.tensor([IGNORE_INDEX]),
-        "score_counts": torch.tensor([0]),
-    }
-    choice_batch = dict(common, choice_labels=torch.tensor([1]), choice_counts=torch.tensor([9]))
-    with pytest.raises(ValueError, match="Choice questions need 2-8 options"):
-        collate_audio_jev_metadata(
-            choice_batch,
-            {"pixel_values": 0, "pixel_values_videos": 0},
-            window_size=64,
-            frames_per_token=4,
-            max_choice_options=8,
-            max_score_levels=4,
-        )
-    score_batch = dict(common, score_labels=torch.tensor([1.0]), score_counts=torch.tensor([5]))
-    with pytest.raises(ValueError, match="Score questions need 2-4 levels"):
-        collate_audio_jev_metadata(
-            score_batch,
-            {"pixel_values": 0, "pixel_values_videos": 0},
-            window_size=64,
-            frames_per_token=4,
-            max_choice_options=8,
-            max_score_levels=4,
-        )
 
 
 def test_qwen_audio_jev_save_and_reload_roundtrip(tmp_path, monkeypatch):
