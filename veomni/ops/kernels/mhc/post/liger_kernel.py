@@ -24,6 +24,6 @@ from ..helper import require_liger_input
 def wrapper(output: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
     """Convert VeOmni's [in,out] mixing matrix to Liger's [out,in] convention."""
     require_liger_input(residual)
-    from liger_kernel.ops.backends._cambricon.ops.mhc import LigerMHCPostResFunction
+    from liger_kernel.ops.mhc import LigerMHCPostResFunction
 
     return LigerMHCPostResFunction.apply(residual, output, post, comb.transpose(-1, -2).contiguous())

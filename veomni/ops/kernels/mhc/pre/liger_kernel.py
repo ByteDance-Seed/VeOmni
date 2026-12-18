@@ -37,7 +37,7 @@ def wrapper(
     require_liger_input(hidden_streams, hc_mult)
     if not collapse:
         raise ValueError("Liger MLU mHC does not support staggered collapse.")
-    from liger_kernel.ops.backends._cambricon.ops.mhc import LigerMHCCoeffsFunction, LigerMHCPreFunction
+    from liger_kernel.ops.mhc import LigerMHCCoeffsFunction, LigerMHCPreFunction
 
     pre, post, comb = LigerMHCCoeffsFunction.apply(
         hidden_streams,
