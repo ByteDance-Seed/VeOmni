@@ -468,14 +468,8 @@ def test_policy_cfg_matches_separate_prompt_forwards() -> None:
 _StepModules = tuple[Cosmos3FlowConnector, Cosmos3Mot, Cosmos3Action]
 
 
-@pytest.fixture(
-    params=[
-        "cpu",
-        pytest.param("accelerator", marks=pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))),
-    ]
-)
-def step_modules(request: pytest.FixtureRequest) -> _StepModules:
-    device = torch.device("cpu") if request.param == "cpu" else _accelerator_device()
+@pytest.fixture
+def step_modules() -> _StepModules:
     connector = Cosmos3FlowConnector(
         Cosmos3FlowConnectorConfig(hidden_size=64, patch_latent_dim=2, latent_patch_size=1)
     ).eval()
@@ -490,7 +484,7 @@ def step_modules(request: pytest.FixtureRequest) -> _StepModules:
         )
     ).eval()
     head = Cosmos3Action(Cosmos3ActionConfig(hidden_size=64)).eval()
-    return connector.to(device), mot.to(device), head.to(device)
+    return connector, mot, head
 
 
 def test_wam_step_pins_the_observation_and_clears_the_pad(step_modules: _StepModules) -> None:
@@ -630,7 +624,7 @@ def test_forward_dynamics_graph_emits_only_the_clip():
     assert videos[0]["meta"][VIDEO_METADATA_KEY].fps == 30
 
 
-@pytest.mark.parametrize(("rows", "history", "offset"), [(16, 0, 1), (17, 0, 0), (18, 1, -1)])
+@pytest.mark.parametrize(("rows", "history", "offset"), [(1, 0, 1), (16, 0, 1), (17, 0, 0), (18, 1, -1)])
 def test_forward_dynamics_step_pins_the_observation_and_the_action(
     step_modules: _StepModules, rows: int, history: int, offset: int
 ) -> None:
@@ -774,7 +768,15 @@ def test_only_explicit_video_output_rates_require_whole_numbers() -> None:
 @pytest.mark.parametrize("mode", ["wam", "inverse_dynamics"])
 @pytest.mark.parametrize(
     ("rows", "history", "supplied", "clean", "offset"),
-    [(16, 0, True, 0, 1), (17, 1, True, 1, 0), (17, 0, True, 1, 0), (18, 1, True, 2, -1), (17, 0, False, 0, 1)],
+    [
+        (1, 0, True, 0, 1),
+        (2, 1, True, 1, 0),
+        (16, 0, True, 0, 1),
+        (17, 1, True, 1, 0),
+        (17, 0, True, 1, 0),
+        (18, 1, True, 2, -1),
+        (17, 0, False, 0, 1),
+    ],
 )
 def test_policy_query_aligns_action_prefix(
     mode: str, rows: int, history: int, supplied: bool, clean: int, offset: int

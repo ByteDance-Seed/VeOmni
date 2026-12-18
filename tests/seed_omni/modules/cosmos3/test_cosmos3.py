@@ -927,10 +927,11 @@ def test_action_positions_follow_source_frames_not_latent_frames():
     assert not torch.equal(action[0, 0], video[0, 2 * 2])
 
 
-def test_policy_sample_keeps_the_pad_clean_and_frame_zero_clean():
+@pytest.mark.parametrize("steps", [1, 16])
+def test_policy_sample_keeps_the_pad_clean_and_frame_zero_clean(steps: int) -> None:
     connector = _modules()["cosmos3_flow_connector"]
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.randn(16, connector.config.action_dim)
+    action = torch.randn(steps, connector.config.action_dim)
     action[:, 10:] = 0
     noisy, _, video_masks, action_noisy, action_targets, action_masks, _ = connector.sample_policy(
         [latent], [action], [10], [WAM_ACTION_MODE]
@@ -938,7 +939,7 @@ def test_policy_sample_keeps_the_pad_clean_and_frame_zero_clean():
     assert tuple(video_masks[0].shape) == (5, 1, 1)
     assert float(video_masks[0][0]) == 1.0
     assert torch.count_nonzero(video_masks[0][1:]) == 0
-    assert tuple(action_masks[0].shape) == (16, 1)
+    assert tuple(action_masks[0].shape) == (steps, 1)
     assert torch.count_nonzero(action_masks[0]) == 0
     assert torch.count_nonzero(action_noisy[0][:, 10:]) == 0
     assert torch.count_nonzero(action_targets[0][:, 10:]) == 0
@@ -1010,10 +1011,11 @@ def test_forward_dynamics_sample_keeps_frame_zero_and_the_action_clean():
     torch.testing.assert_close(action_noisy[0], expected)
 
 
-def test_inverse_dynamics_sample_keeps_the_video_clean_and_noises_the_action():
+@pytest.mark.parametrize("steps", [3, 16])
+def test_inverse_dynamics_sample_keeps_the_video_clean_and_noises_the_action(steps: int) -> None:
     connector = _modules()["cosmos3_flow_connector"]
     latent = torch.randn(LATENT_CHANNELS, 5, 4, 4)
-    action = torch.randn(16, connector.config.action_dim)
+    action = torch.randn(steps, connector.config.action_dim)
     noisy, _, video_masks, action_noisy, _, action_masks, _ = connector.sample_policy(
         [latent],
         [action],
@@ -1497,36 +1499,6 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"
     assert droid["cosmos3_vae"]["processor_config"]["sample_fps"] == 15
-
-
-def test_only_action_recipes_include_the_action_module():
-    import yaml
-
-    root = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train"
-    for name in ("modules_t2v.yaml", "modules_offline_embedding_t2v.yaml"):
-        t2v = yaml.safe_load((root / name).read_text())
-        assert "cosmos3_action" not in t2v
-    action = yaml.safe_load((root / "modules_droid.yaml").read_text())
-    assert "cosmos3_action" in action
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "modules_t2v.yaml",
-        "modules_droid.yaml",
-        "modules_offline_embedding_t2v.yaml",
-    ],
-)
-def test_only_the_mot_recomputes(name):
-    """The recipes turn recompute on globally; modules without decoder blocks must opt out."""
-    import yaml
-
-    path = Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train" / name
-    modules = yaml.safe_load(path.read_text())
-    for module, entry in modules.items():
-        enabled = entry.get("accelerator", {}).get("gradient_checkpointing", {}).get("enable", True)
-        assert enabled == (module == "cosmos3_mot"), module
 
 
 def test_cfg_dropout_is_a_function_of_the_seed_and_the_row():

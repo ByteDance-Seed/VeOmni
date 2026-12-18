@@ -261,6 +261,9 @@ def test_recipe_resolves_direct_checkpoint(
     runtime = build_omni_model_runtime_args(args, for_inference=scenario is not None)
     assert read_hf_source(runtime.seed_omni_model_path).model_type == "cosmos3_omni"
     assert set(runtime.modules) == expected
+    if scenario is None:
+        for name, module in runtime.modules.items():
+            assert module.accelerator.gradient_checkpointing.enable == (name == MOT), name
     if scenario != "t2v":
         vae = runtime.modules[VAE]
         assert vae.processor_config["sample_fps"] == (15 if ACTION in expected else 5)

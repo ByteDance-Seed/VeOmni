@@ -87,10 +87,9 @@ def policy_action_alignment(
 ) -> tuple[bool, int]:
     """Whether the action stream starts with a state row, and its frame offset.
 
-    Source frames are ``(latent_frames - 1) * compression + 1``. After the
-    history block, that many action rows is the initial-state layout: the row
-    just after history stays clean and sits on source frame 0. One fewer row
-    is the plain layout, and the first predicted action sits on source frame 1.
+    Infer a state row at source frame 0 only if removing it leaves a positive
+    whole number of actions per source-frame interval. A lone row after
+    history is a command at frame 1, not an initial state.
     """
     frames = int(latent_frames)
     steps = int(action_steps)
@@ -108,7 +107,7 @@ def policy_action_alignment(
     base = steps - history
     if base < 1:
         raise ValueError(f"action steps after history must be positive, got {base}.")
-    has_initial_state = pixel_frames > 1 and (base - 1) % (pixel_frames - 1) == 0
+    has_initial_state = base > 1 and pixel_frames > 1 and (base - 1) % (pixel_frames - 1) == 0
     offset = -history if has_initial_state else 1 - history
     return has_initial_state, offset
 
