@@ -576,46 +576,54 @@ def weight_grad_tile_size() -> int:
     return _GROUP_GEMM_BLOCK["BLOCK_K"]
 
 
+def _launch_weight_grad(
+    kernel, a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups
+):
+    kernel[lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)](
+        a_ptr=a,
+        b_ptr=b,
+        c_ptr=c,
+        cumsum_K=cumsum,
+        total_K=original_total,
+        G=groups,
+        M=m,
+        N=n,
+        TRANSPOSE_A=True,
+        TRANSPOSE_B=False,
+        ACCUMULATE_TO_C=accumulate,
+        group_indices_ptr=group_indices,
+        HAS_GROUP_INDICES=group_indices is not None,
+        **_GROUP_GEMM_BLOCK,
+    )
+
+
 def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
     """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes.
 
     Needs ``accumulate`` and ``group_indices``, which the tensor-descriptor kernel does not implement, so once block
-    pointers are known to be removed this uses the pointer-arithmetic kernel on every device.
+    pointers are known to be removed this uses the pointer-arithmetic kernel on every device. Where block pointers
+    work, this is the original launch: one flag check, no closure, no extra work per call.
     """
     global _BLOCK_PTR_REMOVED
     groups, m, n = c.shape
     launch_groups = groups if group_indices is None else group_indices.numel()
     if launch_groups == 0:
         return
-
-    def _launch(kernel):
-        kernel[lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)](
-            a_ptr=a,
-            b_ptr=b,
-            c_ptr=c,
-            cumsum_K=cumsum,
-            total_K=original_total,
-            G=groups,
-            M=m,
-            N=n,
-            TRANSPOSE_A=True,
-            TRANSPOSE_B=False,
-            ACCUMULATE_TO_C=accumulate,
-            group_indices_ptr=group_indices,
-            HAS_GROUP_INDICES=group_indices is not None,
-            **_GROUP_GEMM_BLOCK,
-        )
-
-    if _BLOCK_PTR_REMOVED or _SAME_MN_KERNEL is not group_gemm_same_mn_kernel:
-        _launch(group_gemm_same_mn_ptr_kernel)
-        return
-    try:
-        _launch(group_gemm_same_mn_kernel)
-    except Exception as exc:
-        if not _block_ptr_removed(exc):
-            raise
-        _BLOCK_PTR_REMOVED = True
-        _launch(group_gemm_same_mn_ptr_kernel)
+    if not _BLOCK_PTR_REMOVED and _SAME_MN_KERNEL is group_gemm_same_mn_kernel:
+        try:
+            _launch_weight_grad(
+                group_gemm_same_mn_kernel,
+                a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups,
+            )  # fmt: skip
+            return
+        except Exception as exc:
+            if not _block_ptr_removed(exc):
+                raise
+            _BLOCK_PTR_REMOVED = True
+    _launch_weight_grad(
+        group_gemm_same_mn_ptr_kernel,
+        a, b, c, cumsum, original_total, groups, m, n, accumulate, group_indices, launch_groups,
+    )  # fmt: skip
 
 
 @triton.heuristics(
@@ -778,6 +786,35 @@ def _ensure_triton_allocator() -> None:
     )
 
 
+def _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b):
+    grid = lambda x: (triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]), x["G"])  # noqa: E731
+    if kernel is group_gemm_same_mn_td_kernel:
+        if transpose_a and not transpose_b:
+            _ensure_triton_allocator()
+            kernel[grid](
+                a, b, c, cumsum_K, G=G, M=M, N=N, num_warps=_TD_WARPS.get(a.device.type, 4), **_GROUP_GEMM_BLOCK
+            )
+            return
+        kernel = group_gemm_same_mn_ptr_kernel  # the descriptor kernel only implements the layout every caller uses
+    kernel[grid](
+        a_ptr=a,
+        b_ptr=b,
+        c_ptr=c,
+        cumsum_K=cumsum_K,
+        total_K=b.shape[0],
+        G=G,
+        M=M,
+        N=N,
+        TRANSPOSE_A=transpose_a,
+        TRANSPOSE_B=transpose_b,
+        ACCUMULATE_TO_C=False,
+        # Bind the index argument explicitly for torch.compile.
+        group_indices_ptr=cumsum_K,
+        HAS_GROUP_INDICES=False,
+        **_GROUP_GEMM_BLOCK,
+    )
+
+
 def group_gemm_same_mn(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -787,7 +824,11 @@ def group_gemm_same_mn(
     transpose_a: bool = False,
     transpose_b: bool = False,
 ):
-    """Python launch for ``group_gemm_same_mn_kernel``."""
+    """Python launch for ``group_gemm_same_mn_kernel``.
+
+    Where block pointers work this is the original launch plus one identity check per call. The fallback kernels are
+    reached only after the one-time "Block pointers have been removed" error, and the choice is then kept.
+    """
     global _SAME_MN_KERNEL
     G, M, N = c.shape
 
@@ -802,55 +843,26 @@ def group_gemm_same_mn(
     assert len(cumsum_K) == c.shape[0], f"{len(cumsum_K), c.shape}"
     assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous(), "Not implemented: Noncontiguous input."
 
-    def _launch(kernel):
-        if kernel is group_gemm_same_mn_td_kernel and not (transpose_a and not transpose_b):
-            kernel = (
-                group_gemm_same_mn_ptr_kernel  # the descriptor kernel only implements the layout every caller uses
-            )
-        grid = lambda x: (triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]), x["G"])  # noqa: E731
-        if kernel is group_gemm_same_mn_td_kernel:
-            _ensure_triton_allocator()
-            kernel[grid](
-                a, b, c, cumsum_K, G=G, M=M, N=N, num_warps=_TD_WARPS.get(a.device.type, 4), **_GROUP_GEMM_BLOCK
-            )
-            return
-        kernel[grid](
-            a_ptr=a,
-            b_ptr=b,
-            c_ptr=c,
-            cumsum_K=cumsum_K,
-            total_K=b.shape[0],
-            G=G,
-            M=M,
-            N=N,
-            TRANSPOSE_A=transpose_a,
-            TRANSPOSE_B=transpose_b,
-            ACCUMULATE_TO_C=False,
-            # Bind the index argument explicitly for torch.compile.
-            group_indices_ptr=cumsum_K,
-            HAS_GROUP_INDICES=False,
-            **_GROUP_GEMM_BLOCK,
-        )
-
     with get_torch_device().device(a.device):
+        kernel = _SAME_MN_KERNEL
         try:
-            _launch(_SAME_MN_KERNEL)
+            _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
         except Exception as exc:
             # Only the one-time block-pointer removal switches kernels; any other error, including one
             # from a fallback already in use, propagates.
-            if _SAME_MN_KERNEL is not group_gemm_same_mn_kernel or not _block_ptr_removed(exc):
+            if kernel is not group_gemm_same_mn_kernel or not _block_ptr_removed(exc):
                 raise
             candidates = _fallback_kernels(a.device.type)
-            for kernel in candidates:
+            for candidate in candidates:
                 try:
-                    _launch(kernel)
+                    _launch_same_mn(candidate, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b)
                 except Exception:
-                    if kernel is candidates[-1]:
+                    if candidate is candidates[-1]:
                         raise
                     continue
                 logger.warning_rank0(
                     "MoE wgrad grouped GEMM: this Triton build has no block pointers, "
-                    f"using the {_FALLBACK_NAMES[kernel]} kernel."
+                    f"using the {_FALLBACK_NAMES[candidate]} kernel."
                 )
-                _SAME_MN_KERNEL = kernel
+                _SAME_MN_KERNEL = candidate
                 break
