@@ -15,11 +15,11 @@ from tests.seed_omni.modules.bagel.helpers import (
     bagel_template,
     config_cls,
     load_omni_config,
-    native_model_cls,
+    model_cls,
     tiny_bagel_qwen2_cfg,
 )
 from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import (
     BagelSiglipNavitPreprocessor,
     BagelSiglipNavitProcessor,
@@ -59,13 +59,13 @@ def _build_tiny_bagel_omni_model_and_processor(infer_graph_rel: str) -> tuple[Om
         "num_attention_heads": 2,
         "num_key_value_heads": 2,
     }
-    text_encoder = native_model_cls("bagel_text_encoder")(
+    text_encoder = model_cls("bagel_text_encoder")(
         config_cls("bagel_text_encoder")(vocab_size=int(qwen_kwargs["vocab_size"]), hidden_size=hidden_size)
     ).eval()
     text_encoder._tokenizer = FakeBagelTokenizer()
     text_encoder._chat_template = bagel_template()
 
-    siglip = native_model_cls("bagel_siglip_navit")(
+    siglip = model_cls("bagel_siglip_navit")(
         config_cls("bagel_siglip_navit")(
             hidden_size=hidden_size,
             output_size=hidden_size,
@@ -79,9 +79,9 @@ def _build_tiny_bagel_omni_model_and_processor(infer_graph_rel: str) -> tuple[Om
         )
     ).eval()
 
-    qwen_mot = native_model_cls("bagel_qwen2_mot")(config_cls("bagel_qwen2_mot")(**qwen_kwargs)).eval()
+    qwen_mot = model_cls("bagel_qwen2_mot")(config_cls("bagel_qwen2_mot")(**qwen_kwargs)).eval()
 
-    flow = native_model_cls("bagel_flow_connector")(
+    flow = model_cls("bagel_flow_connector")(
         config_cls("bagel_flow_connector")(
             hidden_size=hidden_size,
             z_channels=2,
@@ -105,7 +105,7 @@ def _build_tiny_bagel_omni_model_and_processor(infer_graph_rel: str) -> tuple[Om
         max_pixels=16,
         downsample=1,
     )
-    vae = native_model_cls("bagel_vae")(vae_cfg).eval()
+    vae = model_cls("bagel_vae")(vae_cfg).eval()
     vae._image_processor = BagelVAEProcessor.from_config(vae_cfg)
 
     model = OmniModel(
@@ -201,7 +201,7 @@ def test_bagel_e2e_generation_across_und_gen_and_edit_scenarios(tmp_path: Path) 
 
 def test_bagel_qwen2_mot_accelerated_denoise_branch_packs_cfg_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify accelerated ``denoise_branch`` stacks active CFG branches into one packed ``forward_inference`` call."""
-    model = BagelQwen2MoTAccelerated(config_cls("bagel_qwen2_mot")(**tiny_bagel_qwen2_cfg()))
+    model = BagelQwen2MoT(config_cls("bagel_qwen2_mot")(**tiny_bagel_qwen2_cfg()))
     state = model._generation_state
     for branch, length, next_pos in ((state.main, 2, 3), (state.cfg_text, 0, 7), (state.cfg_img, 3, 11)):
         cache = model._new_empty_cache()

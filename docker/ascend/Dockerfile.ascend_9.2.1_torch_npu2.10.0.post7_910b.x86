@@ -81,8 +81,8 @@ RUN uv export --frozen --only-group dev --no-emit-project --no-hashes \
     python -m pytest --version
 
 # Match the existing x86 installation path; pip does not install uv groups.
-RUN pip install -e ".[npu]" "transformers==5.16.1" --extra-index-url https://download.pytorch.org/whl/cpu && \
-    python -c "import transformers; assert transformers.__version__ == '5.16.1'"
+RUN pip install -e ".[npu]" "transformers==5.24.1" "huggingface-hub>=1.31.0,<2.0" --extra-index-url https://download.pytorch.org/whl/cpu && \
+    python -c "import transformers; assert transformers.__version__ == '5.24.1'"
 
 # Preserve the parquet workaround from the historical Dockerfile.
 RUN pip install "pyarrow==21.0.0" "pandas==2.3.2"
@@ -131,7 +131,7 @@ RUN git clone https://github.com/flashserve/flash-linear-attention-npu /tmp/fla-
 # The npu extra installs the x86_64 TorchCodec 0.10.0 wheel.
 
 # Record the actual resolved Python packages alongside the retained artifacts.
-RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.10.0'; assert version('torch-npu') == '2.10.0.post7'; assert version('triton') == '3.2.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.16.1'" && \
+RUN python -c "from importlib.metadata import version; assert version('torch').split('+')[0] == '2.10.0'; assert version('torch-npu') == '2.10.0.post7'; assert version('triton') == '3.2.0'; assert version('triton-ascend') == '3.2.2'; assert version('transformers') == '5.24.1'" && \
     python -m pip freeze > /app/a2-image-requirements.txt && \
     sha256sum /app/torch_npu-*.whl /app/triton-*.whl /app/triton_ascend-*.whl /app/flash_linear_attention_npu_a2-*.whl > /app/a2-ci-wheels.sha256
 

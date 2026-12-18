@@ -21,13 +21,11 @@ from tests.seed_omni.modules.bagel.helpers import (
 )
 from veomni.models.checkpoint.weights import load_model_weights
 from veomni.models.seed_omni import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
 )
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated import accelerated
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.accelerated.accelerated import BagelQwen2MoTAttentionAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot import modeling as accelerated
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.configuration import BagelQwen2MoTConfig
 from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_attention_metadata,
@@ -35,8 +33,12 @@ from veomni.models.seed_omni.modules.bagel.qwen2_mot.masking import (
     build_mot_sdpa_mask,
     pad_mot_attention_metadata,
 )
-from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import BagelQwen2MoT, BagelQwen2RotaryEmbedding
-from veomni.models.seed_omni.modules.bagel.siglip_navit.accelerated.accelerated import BagelSiglipNavitAccelerated
+from veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling import (
+    BagelQwen2MoT,
+    BagelQwen2MoTAttention,
+    BagelQwen2RotaryEmbedding,
+    _sdpa_packed_attention,
+)
 from veomni.models.seed_omni.modules.bagel.siglip_navit.configuration import BagelSiglipNavitConfig
 from veomni.models.seed_omni.modules.bagel.siglip_navit.modeling import BagelSiglipNavit
 from veomni.models.seed_omni.modules.bagel.siglip_navit.processing import _OMNI_POSITION_IDS, _OMNI_TOKEN_LEN
@@ -95,16 +97,15 @@ def _expand_magi_mask(mask: MagiAttentionMask, sequence_length: int) -> torch.Te
 def test_bagel_registry_and_yaml_graphs_load(infer_graph: str) -> None:
     """Verify all five BAGEL modules are registered and train + infer YAML configs resolve cleanly."""
     expected = {
-        "bagel_text_encoder": ("BagelTextEncoder", "BagelTextEncoderAccelerated"),
-        "bagel_siglip_navit": ("BagelSiglipNavit", "BagelSiglipNavitAccelerated"),
-        "bagel_qwen2_mot": ("BagelQwen2MoT", "BagelQwen2MoTAccelerated"),
-        "bagel_flow_connector": ("BagelFlowConnector", "BagelFlowConnectorAccelerated"),
-        "bagel_vae": ("BagelVAE", "BagelVAEAccelerated"),
+        "bagel_text_encoder": "BagelTextEncoder",
+        "bagel_siglip_navit": "BagelSiglipNavit",
+        "bagel_qwen2_mot": "BagelQwen2MoT",
+        "bagel_flow_connector": "BagelFlowConnector",
+        "bagel_vae": "BagelVAE",
     }
-    for model_type, (native_name, accel_name) in expected.items():
+    for model_type, class_name in expected.items():
         assert model_type in OMNI_CONFIG_REGISTRY.valid_keys()
-        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == native_name
-        assert OMNI_ACCELERATED_MODEL_REGISTRY[model_type]().__name__ == accel_name
+        assert OMNI_MODEL_REGISTRY[model_type]().__name__ == class_name
     assert {"bagel_siglip_navit", "bagel_vae"}.issubset(set(OMNI_PROCESSOR_REGISTRY.valid_keys()))
 
     cfg = load_omni_config(
@@ -139,13 +140,81 @@ def test_mot_attention_masks_and_sp_padding() -> None:
     assert not bool(visible[:13, 13:].any())
     assert bool(visible[13:, 13:].all())
     assert isinstance(
-        BagelQwen2MoTAttentionAccelerated.build_attention_mask(padded, attn_implementation="veomni_flex_attention"),
+        BagelQwen2MoTAttention.build_attention_mask(padded, attn_implementation="veomni_flex_attention"),
         BlockMask,
     )
     assert isinstance(
-        BagelQwen2MoTAttentionAccelerated.build_attention_mask(padded, attn_implementation="veomni_magi_attention"),
+        BagelQwen2MoTAttention.build_attention_mask(padded, attn_implementation="veomni_magi_attention"),
         MagiAttentionMask,
     )
+
+
+def test_mot_inference_uses_the_dense_mask_even_when_flash_attention_exists() -> None:
+    """A dense mask means an sdpa/eager backend and must reach packed SDPA, not FA2.
+
+    FlashAttention-2 takes a varlen ``cu_seqlens`` contract and ignores a dense
+    mask, so dispatching to it here would silently let documents attend across
+    each other. FA2 is bound at construction on any GPU host regardless of the
+    configured backend, which is what made this reachable.
+    """
+    cfg = BagelQwen2MoTConfig(**{**tiny_bagel_qwen2_cfg(), "num_key_value_heads": 1})
+    attn = BagelQwen2MoTAttention(cfg, layer_idx=0).eval()
+    # Stand in for a host where the FA2 kernel is installed: taking that branch
+    # would raise here instead of returning a tensor.
+    attn.veomni_denoise_attn = object()
+
+    tokens, heads, head_dim = 8, attn.num_heads, attn.head_dim
+    cu = torch.tensor([0, 4, tokens])
+    mask = torch.zeros(tokens, tokens, dtype=torch.bool)
+    mask[:4, :4] = torch.tril(torch.ones(4, 4, dtype=torch.bool))
+    mask[4:, 4:] = True
+
+    out = attn.attend_inference(
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        torch.randn(tokens, heads, head_dim),
+        attention_mask=mask,
+        is_causal=False,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        max_length_q=tokens,
+        max_length_k=tokens,
+    )
+    assert out.shape == (tokens, heads, head_dim)
+
+    # The mask is load-bearing: the same tensors scored with the packed mask and
+    # with a maskless varlen call differ, so silently dropping it changes the
+    # output rather than just its shape.
+    q, k, v = (torch.randn(tokens, heads, head_dim) for _ in range(3))
+    with_mask = _sdpa_packed_attention(q, k, v, attention_mask=mask, scale=head_dim**-0.5, enable_gqa=False)
+    without_mask = _sdpa_packed_attention(
+        q,
+        k,
+        v,
+        attention_mask=None,
+        cu_seq_lens_q=cu,
+        cu_seq_lens_k=cu,
+        scale=head_dim**-0.5,
+        enable_gqa=False,
+    )
+    assert not torch.allclose(with_mask, without_mask, atol=1e-3)
+
+
+def _split_fused_qkv(fused_state: dict, model: BagelQwen2MoT) -> dict:
+    """Rewrite fused ``qkv_proj_{und,gen}`` keys as the released split Q/K/V schema."""
+    attn = model.model.layers[0].self_attn
+    out = dict(fused_state)
+    for branch, suffix in (("und", ""), ("gen", "_moe_gen")):
+        for kind in ("weight", "bias"):
+            key = f"model.layers.0.self_attn.qkv_proj_{branch}.{kind}"
+            if key not in out:
+                continue
+            fused = out.pop(key)
+            q, k, v = fused.split(list(attn.qkv_split_sizes), dim=0)
+            out[f"model.layers.0.self_attn.q_proj{suffix}.{kind}"] = q
+            out[f"model.layers.0.self_attn.k_proj{suffix}.{kind}"] = k
+            out[f"model.layers.0.self_attn.v_proj{suffix}.{kind}"] = v
+    return out
 
 
 def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Path) -> None:
@@ -153,9 +222,12 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     torch.manual_seed(3014)
     eager_cfg = BagelQwen2MoTConfig(**{**tiny_bagel_qwen2_cfg(), "num_key_value_heads": 1})
     eager_ref = BagelQwen2MoT(eager_cfg)
-    eager_split_state = eager_ref.state_dict()
+    # The module keeps one fused projection per MoT branch, so the released
+    # split Q/K/V schema is what the *checkpoint* carries, not what it holds.
+    fused_state = eager_ref.state_dict()
+    eager_split_state = _split_fused_qkv(fused_state, eager_ref)
 
-    reference = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    reference = accelerated.BagelQwen2MoT(_flex_config())
     reference.load_state_dict(eager_split_state)
     runtime_state = reference.state_dict()
     dcp_state = get_model_state_dict(reference)
@@ -164,7 +236,7 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     assert "model.layers.0.self_attn.q_proj.weight" not in runtime_state
     assert set(dcp_state) == set(runtime_state)
 
-    dcp_loaded = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    dcp_loaded = accelerated.BagelQwen2MoT(_flex_config())
     set_model_state_dict(dcp_loaded, dcp_state)
     for name in ("qkv_proj_und", "qkv_proj_gen"):
         expected = getattr(reference.model.layers[0].self_attn, name)
@@ -187,8 +259,8 @@ def test_accelerated_qkv_preserves_hf_checkpoint_schema_and_loaders(tmp_path: Pa
     assert "model.layers.0.self_attn.q_proj.weight" in checkpoint_keys
     assert "model.layers.0.self_attn.qkv_proj_und.weight" not in checkpoint_keys
 
-    hf_loaded = accelerated.BagelQwen2MoTAccelerated.from_pretrained(tmp_path, config=_flex_config())
-    veomni_loaded = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+    hf_loaded = accelerated.BagelQwen2MoT.from_pretrained(tmp_path, config=_flex_config())
+    veomni_loaded = accelerated.BagelQwen2MoT(_flex_config())
     load_model_weights(veomni_loaded, str(tmp_path), init_device="cpu")
     for name in ("qkv_proj_und", "qkv_proj_gen"):
         expected = getattr(reference.model.layers[0].self_attn, name)
@@ -212,7 +284,7 @@ def test_bagel_modules_ops_dispatch_meta_rotary_and_flops(available_nvidia_ops) 
     assert default_cfg._attn_implementation == "veomni_flex_attention"
 
     with torch.device("meta"):
-        meta_model = accelerated.BagelQwen2MoTAccelerated(_flex_config())
+        meta_model = accelerated.BagelQwen2MoT(_flex_config())
     materialized = meta_model.to_empty(device="cpu").to(dtype=torch.bfloat16)
     layer = materialized.model.layers[0]
     assert layer.self_attn.veomni_async_ulysses_qkv.variant == "bagel"
@@ -258,7 +330,7 @@ def test_bagel_modules_ops_dispatch_meta_rotary_and_flops(available_nvidia_ops) 
     assert siglip.vision_model.encoder.layers[0].self_attn.veomni_attn.impl == "veomni_sdpa"
 
     # Multi-image SigLIP FLOPs meter uses per-image lengths while keeping per-sample token counts
-    acc_siglip = BagelSiglipNavitAccelerated(siglip_cfg)
+    acc_siglip = BagelSiglipNavit(siglip_cfg)
     acc_siglip.config.num_hidden_layers = 26
     patch_dim = siglip_cfg.num_channels * siglip_cfg.patch_size * siglip_cfg.patch_size
     items = [
@@ -359,3 +431,66 @@ def test_bagel_pos_embed_two_rank_fsdp2_meta_materialization(tmp_path: Path) -> 
         nprocs=2,
         join=True,
     )
+
+
+def test_bagel_mot_positional_forward_and_default_flex_sdpa_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BagelQwen2MoT accepts positional forward args and falls back default FlexAttention to SDPA when unavailable."""
+    from types import SimpleNamespace
+
+    import veomni.models.seed_omni.modules.bagel.qwen2_mot.modeling as mot_mod
+
+    # Default config (no explicit attn_implementation) falls back to SDPA when Flex binding fails.
+    cfg = BagelQwen2MoTConfig(**{k: v for k, v in tiny_bagel_qwen2_cfg().items() if k != "ops_implementation"})
+    orig_veomni_op = mot_mod.VeomniOp
+
+    def _fail_flex(op_name, variant, impl=None, *args, **kwargs):
+        if op_name == "attention" and impl == "veomni_flex_attention":
+            raise RuntimeError("no flex on cpu")
+        return orig_veomni_op(op_name, variant, impl, *args, **kwargs)
+
+    monkeypatch.setattr(mot_mod, "VeomniOp", _fail_flex)
+    mot = BagelQwen2MoT(cfg).train()
+    assert mot.model.layers[0].self_attn.veomni_attn_impl == "sdpa"
+
+    # Positional forward call delegates cleanly through TrainingModuleMixin.forward(*args, **kwargs).
+    seq = torch.randn(4, cfg.hidden_size)
+    pos = torch.arange(4, dtype=torch.long)
+    tok_types = torch.zeros(4, dtype=torch.long)
+    meta = torch.tensor([[0, 0, 0, 0], [-1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    out = mot(seq, pos, tok_types, meta)
+    assert out["hidden_states"].shape == (4, cfg.hidden_size)
+
+    # FP32 maskless decode stays on SDPA even if veomni_denoise_attn exists.
+    attn = mot.model.layers[0].self_attn
+    attn.veomni_denoise_attn = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("FA2 must not run on FP32"))
+    q = torch.randn(2, attn.num_heads, attn.head_dim, dtype=torch.float32)
+    k = torch.randn(4, attn.num_key_value_heads, attn.head_dim, dtype=torch.float32)
+    v = torch.randn(4, attn.num_key_value_heads, attn.head_dim, dtype=torch.float32)
+    cu_q = torch.tensor([0, 2], dtype=torch.int32)
+    cu_k = torch.tensor([0, 4], dtype=torch.int32)
+    out_attn = attn.attend_inference(
+        q,
+        k,
+        v,
+        attention_mask=None,
+        is_causal=False,
+        cu_seq_lens_q=cu_q,
+        cu_seq_lens_k=cu_k,
+        max_length_q=2,
+        max_length_k=4,
+    )
+    assert out_attn.shape == (2, attn.num_heads, attn.head_dim)
+
+    # Bare train() forward without VeOmni ParallelState must never consult get_parallel_state().
+    def _boom():
+        raise AssertionError("bare BagelQwen2MoT.train() must not call get_parallel_state() when uninitialized")
+
+    monkeypatch.setattr(mot_mod, "is_parallel_state_initialized", lambda: False)
+    monkeypatch.setattr(mot_mod, "get_parallel_state", _boom)
+    assert mot(seq, pos, tok_types, meta)["hidden_states"].shape == (4, cfg.hidden_size)
+
+    # SP + dense SDPA is rejected before building a dense mask against sharded tokens.
+    monkeypatch.setattr(mot_mod, "is_parallel_state_initialized", lambda: True)
+    monkeypatch.setattr(mot_mod, "get_parallel_state", lambda: SimpleNamespace(sp_size=2))
+    with pytest.raises(ValueError, match="fused packed attention backend"):
+        mot(seq, pos, tok_types, meta)

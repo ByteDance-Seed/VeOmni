@@ -378,6 +378,39 @@ def test_minimax_m3_vl_metadata_preserves_visual_batch_boundaries_and_isolates_s
     assert metadata["vit_video_max_seqlen"] == 8
 
 
+def _upstream_vision_rope(upstream, head_dim, merge_size):
+    """Build the upstream vision RoPE reference for a single-axis config.
+
+    transformers 5.23.0 split the old ``MiniMaxM3VL3DRotaryEmbedding`` in two and
+    switched the vision one to take a config instead of a bare ``head_dim``. The
+    math is unchanged (verified bit-exact against the VeOmni class), so the
+    reference is reconstructed here from a minimal config rather than reaching
+    for a class name that no longer exists.
+    """
+    from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLVisionConfig
+
+    config = MiniMaxM3VLVisionConfig(
+        hidden_size=head_dim,
+        num_attention_heads=1,
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    return upstream.MiniMaxM3VLVisionRotaryEmbedding(config)
+
+
+def _reference_rope(reference, grid, dtype, positions=None, merge_size=1):
+    """Run the upstream reference over ``grid`` and return ``(cos, sin)``."""
+    probe = torch.zeros(1, dtype=torch.float32)
+    if positions is not None:
+        return reference(probe, positions)
+    # Upstream takes THW-ordered positions; the merge size controls block ordering.
+    get_vision_position_ids = importlib.import_module(
+        "transformers.models.minimax_m3_vl.modeling_minimax_m3_vl"
+    ).get_vision_position_ids
+    positions = get_vision_position_ids(grid, merge_size, include_temporal=True)
+    cos, sin = reference(probe, positions)
+    return cos.to(dtype), sin.to(dtype)
+
+
 @pytest.mark.parametrize("merge_size", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_minimax_m3_vl_vision_rope_grid_list_matches_upstream(merge_size, dtype):
@@ -385,9 +418,9 @@ def test_minimax_m3_vl_vision_rope_grid_list_matches_upstream(merge_size, dtype)
     upstream = importlib.import_module("transformers.models.minimax_m3_vl.modeling_minimax_m3_vl")
     grid_list = [[1, 2 * merge_size, 3 * merge_size], [3, 3 * merge_size, 2 * merge_size]]
     grid = torch.tensor(grid_list, dtype=torch.long)
-    reference = upstream.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=merge_size)
+    reference = _upstream_vision_rope(upstream, 80, merge_size)
     rope = modeling.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=merge_size)
-    expected = reference(grid, device="cpu", dtype=dtype)
+    expected = _reference_rope(reference, grid, dtype, merge_size=merge_size)
     actual = rope(grid, device="cpu", dtype=dtype, grid_thw_list=grid_list)
     fallback = rope(grid, device="cpu", dtype=dtype)
     for fast, slow, ref in zip(actual, fallback, expected):
@@ -400,10 +433,10 @@ def test_minimax_m3_vl_vision_rope_preserves_precomputed_positions():
     grid_list = [[2, 4, 6]]
     grid = torch.tensor(grid_list, dtype=torch.long)
     positions = upstream.get_vision_position_ids(grid, 2, include_temporal=True).flip(0)
-    reference = upstream.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=2)
+    reference = _upstream_vision_rope(upstream, 80, 2)
     rope = modeling.MiniMaxM3VL3DRotaryEmbedding(80, spatial_merge_size=2)
     kwargs = {"position_ids": positions}
-    expected = reference(grid, "cpu", torch.float32, kwargs={"position_ids": positions})
+    expected = _reference_rope(reference, grid, torch.float32, positions=positions)
     actual = rope(grid, "cpu", torch.float32, kwargs=kwargs, grid_thw_list=grid_list)
     assert "position_ids" not in kwargs
     for result, ref in zip(actual, expected):

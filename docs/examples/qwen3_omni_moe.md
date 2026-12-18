@@ -130,9 +130,8 @@ bash train.sh tasks/train_vlm.py configs/multimodal/qwen3_omni/qwen3_omni.yaml \
 > safetensor keys into VeOmni's fused `gate_up_proj` / `down_proj` layout at
 > load time, so the stock HF checkpoint can be passed directly to training —
 > no offline merge step is required. See
-> `docs/transformers_v5/transformers_v5_moe_weight_loading.md` for the full
-> format matrix and how to convert a VeOmni-format training checkpoint back
-> to per-expert HF keys for inference engines.
+> [Checkpoints & Weight Conversion](../usage/checkpoint.md) for how to convert
+> a VeOmni-format training checkpoint back to per-expert HF keys for inference engines.
 >
 > `scripts/moe_ckpt_merge/moe_merge.py` is deprecated. It still works and may
 > be useful as a one-time optimization for very large checkpoints (e.g.

@@ -16,12 +16,17 @@
 An upstream ``Qwen3OmniMoeForConditionalGeneration`` checkpoint is a container
 over ``thinker`` / ``talker`` / ``code2wav``. It splits into six modules::
 
-    qwen3omni_audio         thinker.audio_tower   -- speech/sound -> embeds
-    qwen3omni_vision        thinker.visual        -- image/video  -> embeds
-    qwen3omni_text_encoder  thinker embed_tokens + lm_head + tokenizer
-    qwen3omni_llm           thinker.model         -- AR backbone (no wte/head)
-    qwen3omni_talker        talker                -- hidden states -> RVQ codes
-    qwen3omni_codec         code2wav + kyutai/mimi -- waveform <-> RVQ codes
+    qwen3omni_audio         thinker.model.audio_tower  -- speech/sound -> embeds
+    qwen3omni_vision        thinker.model.visual       -- image/video  -> embeds
+    qwen3omni_text_encoder  thinker model.language_model.embed_tokens + lm_head + tokenizer
+    qwen3omni_llm           thinker.model.language_model -- AR backbone (no wte/head)
+    qwen3omni_talker        talker                     -- hidden states -> RVQ codes
+    qwen3omni_codec         code2wav + kyutai/mimi     -- waveform <-> RVQ codes
+
+transformers 5.23.0 inserted the `*ThinkerModel` hop, so the towers and backbone
+live under `thinker.model.`. A pre-5.23 checkpoint spells them
+`thinker.audio_tower.*` / `thinker.visual.*` / `thinker.model.*`; the layout
+accepts both.
 
 The codec is one module for both directions because Qwen3-Omni released only
 half of it: ``code2wav`` decodes, but the matching audio tokenizer was never

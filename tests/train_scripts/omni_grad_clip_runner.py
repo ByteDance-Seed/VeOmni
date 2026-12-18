@@ -38,7 +38,7 @@ from veomni.distributed.parallel_state import (
 )
 from veomni.distributed.sequence_parallel.loss import reduce_sequence_parallel_loss
 from veomni.distributed.torch_parallelize import build_parallelize_model
-from veomni.models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+from veomni.models.seed_omni.omni_module_runtime import OmniModuleRuntime
 from veomni.optim import build_optimizer
 from veomni.utils.device import get_device_type, get_dist_comm_backend, get_torch_device
 
@@ -134,9 +134,9 @@ def _init_deterministic_module(cls: type[nn.Module], seed: int, device: torch.de
     return mod
 
 
-def _bind_module_runtime_handle(name: str, model: nn.Module, max_grad_norm: float, dp_mode: str) -> ModuleRuntime:
-    """Create a lightweight ModuleRuntime handle bound to ``name`` and ``model``."""
-    rt = object.__new__(ModuleRuntime)
+def _bind_module_runtime_handle(name: str, model: nn.Module, max_grad_norm: float, dp_mode: str) -> OmniModuleRuntime:
+    """Create a lightweight OmniModuleRuntime handle bound to ``name`` and ``model``."""
+    rt = object.__new__(OmniModuleRuntime)
     rt.model_name = name
     rt.model = model
     rt.args = SimpleNamespace(

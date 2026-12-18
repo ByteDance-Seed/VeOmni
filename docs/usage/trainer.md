@@ -1,6 +1,6 @@
 # Trainer
 
-This document details the Trainer system in VeOmni. While [Basic Modules](./basic_modules.md) introduces the individual components (Dataset, Model, Parallel State, etc.), the `BaseTrainer` orchestrates these components to execute the training loop, handle distributed training complexities, and manage the training lifecycle through callbacks.
+This document details the Trainer system in VeOmni. `BaseTrainer` orchestrates the dataset, model runtime, parallel state, and optimizer to execute the training loop, handle distributed training complexities, and manage the training lifecycle through callbacks.
 
 ## Base Trainer
 
@@ -171,7 +171,7 @@ trainer._callbacks.append(MyCustomCallback(trainer))
 
 ## Customizing the Trainer
 
-To implement a specific training task (like VLM training), compose a `BaseTrainer` and override the step that differs. Model-bound differences belong on a `VeOmniModelRuntime` subclass, not on the trainer. [`VLMTrainer`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/vlm_trainer.py) is the in-tree example.
+To implement a specific training task (like VLM training), compose a `BaseTrainer` and override the step that differs. Model-bound differences belong on a `VeOmniModelRuntime` subclass, not on the trainer. [`VLMTrainer`](https://github.com/ByteDance-Seed/VeOmni/blob/main/veomni/trainer/vlm_trainer.py) is the in-tree example. Discrete-diffusion LMs go one step further and are not trainers at all: each dLLM family (LLaDA family and DiffusionGemma) is a SeedOmni model under [`OmniTrainer`](../../veomni/trainer/omni/omni_trainer.py), launched from `tasks/omni/train_omni.py`. See [LLaDA](../seed_omni/models/llada.md) and [DiffusionGemma](../seed_omni/models/diffusion_gemma.md).
 
 ### Key Methods to Override
 

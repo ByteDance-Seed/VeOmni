@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....utils.conversation import ConversationItem, maybe_merge_outputs
 from ...text_encoder.modeling import TextEncoder
+from .chat_template import Qwen3VLChatTemplate
 from .configuration import Qwen3VLTextEncoderConfig
 from .processing import Qwen3VLTextEncoderPreprocessor
 
@@ -18,15 +19,22 @@ class Qwen3VLTextEncoder(TextEncoder):
     ``(N, D)`` value, get wrapped by ``<|vision_start|>`` / ``<|vision_end|>``
     text rows, and the backbone splices them in by segment order. Only ``text``
     rows are tokenized and embedded here. The ChatML ``generate`` FSM
-    (autoregression keyed on eos / ``<|im_end|>``) is Qwen3-VL-specific;
-    accelerated-only behavior (SP) lives in ``accelerated.py``.
+    (autoregression keyed on eos / ``<|im_end|>``) is Qwen3-VL-specific; both
+    carrier and packed training hooks (``encode`` / ``decode``) plus SP slicing
+    are inherited directly from :class:`TextEncoder`.
     """
 
     config_class = Qwen3VLTextEncoderConfig
     preprocessor_class = Qwen3VLTextEncoderPreprocessor
 
-    def __init__(self, config: Qwen3VLTextEncoderConfig):
-        super().__init__(config)
+    @property
+    def tokenizer(self) -> Any:
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self._chat_template = Qwen3VLChatTemplate(tokenizer)
 
     def generate(
         self,

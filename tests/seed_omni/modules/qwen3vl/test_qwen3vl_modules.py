@@ -10,7 +10,6 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.seed_omni.modules.helpers import load_from_omni, save_as_omni
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.seed_omni.modules import (
-    OMNI_ACCELERATED_MODEL_REGISTRY,
     OMNI_CONFIG_REGISTRY,
     OMNI_MODEL_REGISTRY,
     OMNI_PROCESSOR_REGISTRY,
@@ -19,7 +18,7 @@ from veomni.models.seed_omni.modules.qwen3vl.llm.modeling import (
     qwen3vl_vision_position_advance,
     qwen3vl_vision_position_ids,
 )
-from veomni.models.seed_omni.modules.qwen3vl.vision.accelerated.accelerated import build_qwen3vl_vit_metadata
+from veomni.models.seed_omni.modules.qwen3vl.vision.modeling import build_qwen3vl_vit_metadata
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -79,13 +78,14 @@ def test_vision_dummy_forward_emits_real_shaped_zeros_without_fsdp(monkeypatch):
     """Off-FSDP the dummy vision forward skips the ViT but must still emit zeros
     shaped exactly like a real encode (image_embeds + one feature per deepstack
     layer, no ``None``), so forward_post never branches on the dummy."""
-    import veomni.models.seed_omni.modules.qwen3vl.vision.accelerated.accelerated as vision_accelerated
+    import veomni.models.seed_omni.modules.qwen3vl.vision.modeling as vision_accelerated
 
+    monkeypatch.setattr(vision_accelerated, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(
         vision_accelerated, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=False, sp_enabled=False)
     )
 
-    Enc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_vision"]()
+    Enc = OMNI_MODEL_REGISTRY["qwen3vl_vision"]()
     Cfg = OMNI_CONFIG_REGISTRY["qwen3vl_vision"]()
     vc = dict(
         hidden_size=64,
@@ -124,13 +124,14 @@ def test_vision_dummy_forward_emits_real_shaped_zeros_without_fsdp(monkeypatch):
 def test_vision_dummy_forward_skips_vit_in_eval_even_under_fsdp(monkeypatch):
     """Inference (eval) needs no gradient anchor, so the dummy vision forward
     fabricates zeros even with FSDP enabled — the real ViT must not run."""
-    import veomni.models.seed_omni.modules.qwen3vl.vision.accelerated.accelerated as vision_accelerated
+    import veomni.models.seed_omni.modules.qwen3vl.vision.modeling as vision_accelerated
 
+    monkeypatch.setattr(vision_accelerated, "is_parallel_state_initialized", lambda: True)
     monkeypatch.setattr(
         vision_accelerated, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=True, sp_enabled=False)
     )
 
-    Enc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_vision"]()
+    Enc = OMNI_MODEL_REGISTRY["qwen3vl_vision"]()
     Cfg = OMNI_CONFIG_REGISTRY["qwen3vl_vision"]()
     vc = dict(
         hidden_size=64,
@@ -170,9 +171,8 @@ def test_vision_meter_counts_the_layers_the_vit_actually_has():
     expectations from the instantiated module means the test disagrees with the
     meter whenever either mistake comes back.
     """
-    from veomni.models.seed_omni.modules.qwen3vl.vision.accelerated.accelerated import VisionMeterMixin
     from veomni.models.seed_omni.modules.qwen3vl.vision.configuration import Qwen3VLVisionEncoderConfig
-    from veomni.models.seed_omni.modules.qwen3vl.vision.modeling import Qwen3VLVisionEncoder
+    from veomni.models.seed_omni.modules.qwen3vl.vision.modeling import Qwen3VLVisionEncoder, VisionMeterMixin
 
     config = Qwen3VLVisionEncoderConfig(ops_implementation=make_eager_ops_config())
     meter = VisionMeterMixin.__new__(VisionMeterMixin)
@@ -353,7 +353,7 @@ def test_eager_inference_can_start_from_a_stock_qwen3vl_checkpoint(tmp_path: Pat
     convert-then-infer flow dies at startup with a size-mismatch error. The second
     case pins the guard: a mismatch that is *not* the retargeted merger still raises.
     """
-    Vision = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3vl_vision"]()
+    Vision = OMNI_MODEL_REGISTRY["qwen3vl_vision"]()
     VisionConfig = OMNI_CONFIG_REGISTRY["qwen3vl_vision"]()
 
     stock_vision = dict(_VISION_ARGS, out_hidden_size=32)

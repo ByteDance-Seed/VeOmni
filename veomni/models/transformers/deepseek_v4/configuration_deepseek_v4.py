@@ -26,6 +26,47 @@ from veomni.utils import logging
 logger = logging.get_logger(__name__)
 
 
+def _qat_kwargs_for_sites(selection, sites: list[str]) -> list[dict]:
+    if hasattr(selection, "resolve"):
+        resolved = (selection.resolve(site) for site in sites)
+    else:
+        resolved = ((selection, {}) for _site in sites)
+    return [kwargs for name, kwargs in resolved if name == "qat"]
+
+
+def _deepseek_v4_qat_kwargs(config) -> tuple[list[dict], list[dict], list[dict]]:
+    num_nextn_predict_layers = getattr(config, "num_nextn_predict_layers", 0)
+    num_dspark_layers = num_nextn_predict_layers if getattr(config, "dspark_block_size", 0) > 0 else 0
+    total_layers = config.num_hidden_layers + num_dspark_layers
+    linear_sites = [
+        f"layers.{layer_idx}.{name}"
+        for layer_idx in range(total_layers)
+        for name in ("q_a_proj", "q_b_proj", "kv_proj", "o_a_proj", "o_b_proj")
+    ]
+    linear_sites.extend(
+        f"layers.{layer_idx}.indexer_q_b_proj"
+        for layer_idx, layer_type in enumerate(config.layer_types or ())
+        if layer_type == "compressed_sparse_attention"
+    )
+    if num_dspark_layers > 0:
+        linear_sites.append("mtp.0.main_proj")
+    gated_mlp_sites = [f"layers.{layer_idx}.mlp" for layer_idx in range(total_layers)]
+    moe_sites = [f"layers.{layer_idx}.experts" for layer_idx in range(total_layers)]
+    ops = config.ops_config
+    return (
+        _qat_kwargs_for_sites(ops.linear_implementation, linear_sites),
+        _qat_kwargs_for_sites(ops.gated_mlp_implementation, gated_mlp_sites),
+        _qat_kwargs_for_sites(ops.moe_implementation, moe_sites),
+    )
+
+
+def _effective_moe_qat_dtypes(config, checkpoint_dtype: str) -> set[str]:
+    if not hasattr(config, "ops_config"):
+        return set()
+    _linear_qat, _gated_mlp_qat, moe_qat = _deepseek_v4_qat_kwargs(config)
+    return {kwargs.get("dtype", checkpoint_dtype) for kwargs in moe_qat}
+
+
 class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
     """DeepSeek-V4 config with Lightning Indexer KL and DSpark MTP fields.
 
@@ -174,9 +215,91 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
                         f"dspark_target_layer_ids contains {layer_idx!r}, outside [0, {self.num_hidden_layers})."
                     )
 
+    def _validate_qat_prerequisites(self) -> None:
+        linear_qat, gated_mlp_qat, moe_qat = _deepseek_v4_qat_kwargs(self)
+        dense_qat_dtypes = {kwargs.get("dtype", "fp8") for kwargs in (*linear_qat, *gated_mlp_qat)}
+        if dense_qat_dtypes - {"fp8"}:
+            raise ValueError(f"DeepSeek-V4 linear/gated-MLP QAT supports only dtype='fp8', got {dense_qat_dtypes!r}.")
+        qat_blocks = {kwargs.get("block_size", 128) for kwargs in (*linear_qat, *gated_mlp_qat, *moe_qat)}
+        if not qat_blocks:
+            return
+        if any(
+            isinstance(block_size, bool)
+            or not isinstance(block_size, int)
+            or block_size <= 0
+            or block_size & (block_size - 1)
+            for block_size in qat_blocks
+        ):
+            raise ValueError(f"DeepSeek-V4 QAT block_size values must be positive powers of two, got {qat_blocks}.")
+
+        raw_quant_config = getattr(self, "quantization_config", None)
+        quant_config = raw_quant_config or {}
+        if not isinstance(quant_config, dict):
+            quant_config = quant_config.to_dict() if hasattr(quant_config, "to_dict") else vars(quant_config)
+        raw_weight_block_size = quant_config.get("weight_block_size")
+        if raw_weight_block_size is None:
+            raw_weight_block_size = (128, 128)
+        if not isinstance(raw_weight_block_size, (list, tuple)) or len(raw_weight_block_size) != 2:
+            raise ValueError(
+                "DeepSeek-V4 quantization_config.weight_block_size must contain two dimensions, "
+                f"got {raw_weight_block_size!r}."
+            )
+        weight_block_size = tuple(raw_weight_block_size)
+        expected_tiles = {(block_size, block_size) for block_size in qat_blocks}
+        if expected_tiles != {weight_block_size}:
+            raise ValueError(
+                f"DeepSeek-V4 QAT rows train with weight tiles {sorted(expected_tiles)}, "
+                f"but quantization_config.weight_block_size is {weight_block_size}."
+            )
+
+        if not moe_qat:
+            return
+        top_level_expert_dtype = getattr(self, "expert_dtype", None)
+        metadata_expert_dtype = quant_config.get("expert_dtype")
+        inherits_checkpoint_dtype = any("dtype" not in kwargs for kwargs in moe_qat)
+        if (
+            inherits_checkpoint_dtype
+            and top_level_expert_dtype is not None
+            and metadata_expert_dtype is not None
+            and top_level_expert_dtype != metadata_expert_dtype
+        ):
+            raise ValueError(
+                "DeepSeek-V4 QAT requires expert_dtype to agree between the top-level config and "
+                f"quantization_config, got {top_level_expert_dtype!r} and {metadata_expert_dtype!r}."
+            )
+        if top_level_expert_dtype is not None:
+            expert_dtype = top_level_expert_dtype
+        elif metadata_expert_dtype is not None:
+            expert_dtype = metadata_expert_dtype
+        else:
+            expert_dtype = "fp8"
+        effective_dtypes = {kwargs.get("dtype", expert_dtype) for kwargs in moe_qat}
+        if any(dtype not in ("fp8", "fp4") for dtype in effective_dtypes):
+            raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {effective_dtypes!r}.")
+        if inherits_checkpoint_dtype and expert_dtype not in ("fp8", "fp4"):
+            raise ValueError(f"DeepSeek-V4 QAT supports expert_dtype 'fp8' or 'fp4', got {expert_dtype!r}.")
+        if len(effective_dtypes) == 1:
+            effective_dtype = next(iter(effective_dtypes))
+            self.expert_dtype = effective_dtype
+            quant_config["expert_dtype"] = effective_dtype
+            if raw_quant_config is not None and not isinstance(raw_quant_config, dict):
+                try:
+                    raw_quant_config.expert_dtype = effective_dtype
+                except (AttributeError, TypeError):
+                    self.quantization_config = quant_config
+
+        if "fp4" in effective_dtypes:
+            import torch
+
+            if torch.version.hip is not None:
+                raise ValueError(
+                    "DeepSeek-V4 FP4 expert QAT requires NVIDIA TileLang; AMD ROCm supports FP8 experts only."
+                )
+
     def validate_build_prerequisites(self) -> None:
         """Refuse an invalid DSpark MTP or Lightning Indexer KL configuration before weight loading."""
         self._validate_mtp_prerequisites()
+        self._validate_qat_prerequisites()
 
         enabled = self.dsa_indexer_loss
         if not isinstance(enabled, bool):
@@ -227,21 +350,33 @@ class DeepseekV4Config(VeOmniPretrainedConfig, _DeepseekV4Config):
             return
 
         kernels_config = self.ops_config
-
-        for field_name, reason in (
-            ("dsa_indexer_implementation", "the eager indexer discards the per-slot scores the KL trains against"),
+        indexer_implementation = kernels_config.dsa_indexer_implementation
+        attention_implementation = kernels_config.dsa_attention_implementation
+        for field_name, value, reason in (
+            (
+                "dsa_indexer_implementation",
+                indexer_implementation,
+                "the eager indexer discards the per-slot scores the KL trains against",
+            ),
             (
                 "dsa_attention_implementation",
-                "the teacher distribution is derived from the TileLang attention's log-sum-exp",
+                attention_implementation,
+                "the teacher distribution requires the full base-2 log-sum-exp returned by the fused attention",
             ),
         ):
-            value = getattr(kernels_config, field_name, None)
-            if value != "tilelang":
+            if value not in ("tilelang", "triton"):
                 raise ValueError(
-                    f"dsa_indexer_loss requires {field_name}='tilelang', got {value!r}: {reason}. "
+                    f"dsa_indexer_loss requires {field_name}='tilelang' or 'triton', got {value!r}: {reason}. "
                     "Set it under model.ops_implementation, or switch the objective off with "
                     "dsa_indexer_loss: false / dsa_indexer_loss_coef: 0.0 under model.model_config."
                 )
+        if indexer_implementation != attention_implementation:
+            raise ValueError(
+                "dsa_indexer_loss requires a matched DSA backend pair: "
+                "(dsa_indexer_implementation, dsa_attention_implementation) must be "
+                "('tilelang', 'tilelang') or ('triton', 'triton'), got "
+                f"({indexer_implementation!r}, {attention_implementation!r})."
+            )
 
 
 __all__ = ["DeepseekV4Config"]

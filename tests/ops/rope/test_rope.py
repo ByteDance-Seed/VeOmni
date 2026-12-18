@@ -22,7 +22,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 from transformers.models.deepseek_v3.modeling_deepseek_v3 import apply_rotary_pos_emb_interleave as hf_interleave_rope
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import apply_rotary_pos_emb as hf_dsv4_rope
-from transformers.models.qwen2_vl.modeling_qwen2_vl import apply_multimodal_rotary_pos_emb as hf_mrope
+from transformers.models.qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb as hf_apply_rope
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as hf_full_rope
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb as hf_partial_rope
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb_vision as hf_vision_rope
@@ -45,6 +45,24 @@ from tests.ops.utils import make_grad_leaves
 from veomni.ops import resolve_op
 from veomni.ops.registry import OpEntry
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+
+
+def hf_mrope(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor, mrope_section, unsqueeze_dim: int = 1):
+    """Reference multimodal RoPE, rebuilt from transformers 5.24.1 primitives.
+
+    transformers 5.23.0 deleted ``apply_multimodal_rotary_pos_emb``. The T/H/W
+    channel remix now lives in ``Qwen2VLRotaryEmbedding.recomposition_frequencies``
+    (``cat([m[i % 3] for i, m in enumerate(freq.split(section, dim=-1))])``) and
+    the rotation is the generic ``apply_rotary_pos_emb``. Composing exactly those
+    two keeps this a parity check against upstream rather than a copy of the
+    pre-5.23 helper.
+    """
+    # HF's ``mrope_section * 2`` repeats the three axis widths (4, 2, 2 -> 4, 2, 2, 4, 2, 2)
+    # to cover the ``cat(freqs, freqs)`` last dim. It is repetition, not doubling of each width.
+    sections = list(mrope_section) * 2
+    mixed = torch.cat([m[i % 3] for i, m in enumerate(cos.split(sections, dim=-1))], dim=-1)
+    mixed_sin = torch.cat([m[i % 3] for i, m in enumerate(sin.split(sections, dim=-1))], dim=-1)
+    return hf_apply_rope(q, k, mixed, mixed_sin, unsqueeze_dim=unsqueeze_dim)
 
 
 def _wan_reference_rope_apply(x: Tensor, freqs: Tensor, head_dim: int) -> Tensor:

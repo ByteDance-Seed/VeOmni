@@ -46,7 +46,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from inspect import Parameter, signature
@@ -248,6 +248,11 @@ class OmniHFModuleLayout:
     state; a tensor it returns as a plain tensor is written by the rank that
     returns it, so a key must come from one rank only unless all ranks return
     the same value.
+
+    ``export_weights`` (optional) streams ``(module_key, tensor)`` pairs
+    directly from a live FSDP2/EP module without materializing the full state
+    dict at once — used by online RL weight-refit loops alongside
+    :meth:`OmniHFLayout.source_key`.
     """
 
     key_prefixes: tuple[tuple[str, str], ...]
@@ -255,6 +260,7 @@ class OmniHFModuleLayout:
     build_assets: Callable[[str], dict[str, Any]] | None = None
     generated_tensors: Callable[[str, OmniModuleConfig], dict[str, torch.Tensor]] | None = None
     export_state: Callable[[torch.nn.Module, dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+    export_weights: Callable[[torch.nn.Module], Iterable[tuple[str, torch.Tensor]]] | None = None
 
     def config_for(self, hf_config: PretrainedConfig, source_path: str | None = None) -> OmniModuleConfig:
         """Call ``build_config`` with ``source_path`` only when it asks for it.
@@ -318,12 +324,35 @@ class OmniHFLayout:
         return tuple(sorted(by_length.items(), reverse=True))
 
     @cached_property
-    def _target_index(self) -> dict[str, tuple[tuple[int, dict[str, str]], ...]]:
-        """Per module, ``((length, {module_prefix: source_prefix}), ...)``, longest first."""
-        by_module: dict[str, dict[int, dict[str, str]]] = {}
+    def _target_index(self) -> dict[str, tuple[tuple[int, dict[str, tuple[str, ...]]], ...]]:
+        """Per module, ``((length, {module_prefix: (source_prefix, ...)}), ...)``, longest first.
+
+        A module may list more than one source spelling for the same target — the
+        qwen3-omni family does, because 5.23.0 inserted the ``*ThinkerModel`` hop
+        and a checkpoint may carry either spelling. Every spelling is kept here in
+        the order the module declared them, and :meth:`source_key` picks whichever
+        one the source actually contains. Keeping only the first would make the
+        reverse direction always emit the newest spelling, which a released
+        checkpoint does not have.
+        """
+        collected: dict[str, dict[int, dict[str, list[str]]]] = {}
         for source, name, target in self._rules:
-            by_module.setdefault(name, {}).setdefault(len(target), {}).setdefault(target, source)
-        return {name: tuple(sorted(by_length.items(), reverse=True)) for name, by_length in by_module.items()}
+            bucket = collected.setdefault(name, {}).setdefault(len(target), {}).setdefault(target, [])
+            if source not in bucket:
+                bucket.append(source)
+        return {
+            name: tuple(
+                sorted(
+                    (
+                        (length, {target: tuple(sources) for target, sources in rules.items()})
+                        for length, rules in by_length.items()
+                    ),
+                    key=lambda item: item[0],
+                    reverse=True,
+                )
+            )
+            for name, by_length in collected.items()
+        }
 
     def route(self, source_key: str) -> tuple[str, str] | None:
         """``(module, module_key)`` owning ``source_key``, or ``None`` when no module claims it."""
@@ -334,18 +363,30 @@ class OmniHFLayout:
                 return name, target + source_key[length:]
         return None
 
-    def source_key(self, module: str, module_key: str) -> str | None:
+    def source_key(self, module: str, module_key: str, available: Collection[str] | None = None) -> str | None:
         """The HF key ``module_key`` of ``module`` was read from, or ``None`` when it maps to none.
 
         The reverse of :meth:`route`: the result must route back to the same
         module and key, which rejects a module key that only looks like it
         belongs to a prefix another module claims more specifically.
+
+        ``available`` is the source checkpoint's key set (or any container `in`
+        works on). A module may accept several source spellings for one target —
+        the qwen3-omni family lists both the pre- and post-5.23 form — so the
+        caller passes the keys the checkpoint actually has and the matching
+        spelling is chosen. Without it the first spelling the module declared is
+        used, which is only unambiguous when a module lists one.
         """
         for length, rules in self._target_index.get(module, ()):
-            source = rules.get(module_key[:length])
-            if source is not None:
+            sources = rules.get(module_key[:length])
+            if sources is None:
+                continue
+            for source in sources:
+                if available is not None and source + module_key[length:] not in available:
+                    continue
                 key = source + module_key[length:]
-                return key if self.route(key) == (module, module_key) else None
+                if self.route(key) == (module, module_key):
+                    return key
         return None
 
     def read_hf_config(self, source_path: str) -> PretrainedConfig:
@@ -391,7 +432,7 @@ class OmniHFLayout:
             return {}, {}
 
     def source_weight_files(self, source_path: str) -> dict[str, str]:
-        """``{weight key: shard filename}`` of a safetensors HF checkpoint."""
+        """``{weight key: shard filename}`` of the source checkpoint."""
         return read_source_weight_files(source_path)
 
     def validate_module_state(self, source_path: str, name: str, model: torch.nn.Module) -> None:
@@ -441,6 +482,25 @@ class OmniHFLayout:
             return
         _restore_single_file_name(save_path)
 
+    def convert_to_split(
+        self,
+        source_path: str,
+        output_dir: str,
+        *,
+        training_graph: str | None = None,
+        generation_graph: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Optional streaming offline splitter returning :func:`_save_converted_omni` kwargs.
+
+        Return ``None`` (the default) to let :func:`convert_with_hf_layout` load
+        each module on CPU and save it. Families whose checkpoints are too large
+        to materialize in host RAM override this to stream tensors straight into
+        module subfolders and return ``{"module_names": [...], ...}``.
+        """
+        del source_path, output_dir, training_graph, generation_graph, kwargs
+        return None
+
 
 @dataclass(frozen=True)
 class HFSource:
@@ -451,7 +511,7 @@ class HFSource:
 
     @classmethod
     def from_path(cls, path: str, model_type: str) -> HFSource:
-        layout = get_hf_layout(model_type)
+        layout = get_hf_layout(model_type, os.path.realpath(path))
         return cls(path=os.path.realpath(layout.resolve_source_path(path)), model_type=model_type)
 
     @property
@@ -815,17 +875,32 @@ def load_module_from_hf_source(
     return model
 
 
+def _resolve_local_model_path(model_path: str) -> str:
+    """Return ``model_path`` when it is a local directory, else fetch a Hub snapshot."""
+    if os.path.isdir(model_path):
+        return model_path
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(model_path)
+
+
 def convert_with_hf_layout(
     model_path: str,
     *,
+    output_dir: str | None = None,
     training_graph: str | None = None,
     generation_graph: str | None = None,
     attn_implementation: str | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Offline split through the family's :class:`OmniHFLayout` — the same key map the runtime load uses.
 
     Returns the kwargs :func:`~veomni.models.seed_omni.utils.convert_registry.convert_checkpoint`
-    writes out. Modules load on CPU in the checkpoint's own ``dtype``.
+    writes out. Accepts either a local directory or a Hugging Face Hub repo ID
+    (resolved to a local snapshot before layout lookup). When ``output_dir`` is
+    supplied and the layout overrides :meth:`OmniHFLayout.convert_to_split`,
+    that streaming path handles the module subfolders directly. Otherwise
+    modules load on CPU in the checkpoint's own ``dtype``.
     ``attn_implementation`` is forwarded to every module build, so an explicit
     selection is recorded in the exported config; unset keeps the config
     default, and a backend this host cannot run fails at build time.
@@ -833,9 +908,27 @@ def convert_with_hf_layout(
     from ..modules import OMNI_MODEL_REGISTRY
     from .convert_registry import attach_module_assets
 
-    model_type = _read_root_model_type(model_path)
-    source = HFSource.from_path(model_path, model_type)
+    local_path = _resolve_local_model_path(model_path)
+    model_type = _read_root_model_type(local_path)
+    source = HFSource.from_path(local_path, model_type)
     layout = source.layout
+    if output_dir is not None:
+        split_kwargs = dict(kwargs)
+        if attn_implementation is not None:
+            split_kwargs["attn_implementation"] = attn_implementation
+        streamed = layout.convert_to_split(
+            source.path,
+            output_dir,
+            training_graph=training_graph,
+            generation_graph=generation_graph,
+            **split_kwargs,
+        )
+        if streamed is not None:
+            return streamed
+    if kwargs:
+        raise TypeError(
+            f"convert_with_hf_layout got unexpected keyword argument(s) {sorted(kwargs)} for model_type={model_type!r}."
+        )
     hf_config = layout.read_hf_config(source.path)
     default_dtype = getattr(hf_config, "dtype", None) or getattr(hf_config, "torch_dtype", None)
     module_configs = {name: module.config_for(hf_config, source.path) for name, module in layout.modules.items()}
@@ -1095,13 +1188,18 @@ def save_hf_source_checkpoint(
             exported_keys = _all_ranks_union(module_state)
         unmapped, reshaped, bad_dtypes = [], [], []
         for key in exported_keys:
-            source_key = layout.source_key(name, key)
+            # `weight_files` is the source checkpoint's key set: the layout may
+            # accept several spellings for one target, and only the one this
+            # checkpoint actually stores can be written back.
+            source_key = layout.source_key(name, key, weight_files)
             if source_key is None or source_key not in weight_files:
                 if key in generated_keys:
                     continue
                 # A tied alias the source does not store (``tie_word_embeddings``
                 # checkpoints omit ``lm_head.weight``) is written through its original.
-                if not any(layout.source_key(name, alias) in weight_files for alias in tied.get(key, ())):
+                if not any(
+                    layout.source_key(name, alias, weight_files) in weight_files for alias in tied.get(key, ())
+                ):
                     unmapped.append(key)
                 continue
             if source_key in produced:
@@ -1205,5 +1303,6 @@ __all__ = [
     "read_hf_source",
     "resolve_omni_checkpoint_root",
     "save_hf_source_checkpoint",
+    "read_source_weight_files",
     "source_tensor_specs",
 ]

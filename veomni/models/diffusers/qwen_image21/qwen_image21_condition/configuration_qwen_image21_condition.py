@@ -90,16 +90,24 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
             hub_options, _raise_exceptions_for_missing_entries=False, _raise_exceptions_for_connection_errors=False
         )
         source = Path(pretrained_model_name_or_path)
-        if source.is_file() or cached_file(pretrained_model_name_or_path, "config.json", **probe):
-            config, kwargs = super().get_config_dict(pretrained_model_name_or_path, **kwargs)
-        else:
+        config_file = (
+            str(source) if source.is_file() else cached_file(pretrained_model_name_or_path, "config.json", **probe)
+        )
+        marker = config_file
+        if marker is None:
             # A pipeline root or a metadata-only condition snapshot can omit the root config.json.
             marker = cached_file(pretrained_model_name_or_path, "model_index.json", **probe)
             if marker is None:
                 marker = cached_file(
                     pretrained_model_name_or_path, f"{kwargs.get('vae_subfolder', 'vae')}/config.json", **hub_options
                 )
-            config = {"_commit_hash": extract_commit_hash(marker, None)}
+        revision = extract_commit_hash(marker, None)
+        if revision:
+            hub_options["revision"] = revision
+            kwargs["revision"] = revision
+        config = {}
+        if config_file is not None:
+            config, kwargs = super().get_config_dict(pretrained_model_name_or_path, **kwargs)
         config["base_model_path"] = str(source.parent if source.is_file() else pretrained_model_name_or_path)
         prefix = hub_options.pop("subfolder", None)
         if prefix:

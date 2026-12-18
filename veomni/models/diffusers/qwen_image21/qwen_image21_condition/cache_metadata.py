@@ -3,11 +3,15 @@
 import argparse
 import hashlib
 import json
+import shlex
 from pathlib import Path
 
 from transformers.utils.hub import extract_commit_hash
 
+from veomni.utils import logging
 
+
+logger = logging.get_logger(__name__)
 MANIFEST_NAME = "qwen_image21_condition_manifest.json"
 DEFAULT_SUBFOLDERS = ("processor", "text_encoder", "vae")
 
@@ -59,7 +63,18 @@ def condition_fingerprint(config, vae_config, commit, *, metadata_only):
             )
         source = stored["hub_commit"]
     if source is None:
-        files = snapshot_manifest(root, subfolders, previous=stored.get("files"), metadata_only=metadata_only)
+        previous = stored.get("files")
+        if not previous:
+            command = ["python", "-m", __name__, str(root)]
+            if subfolders != DEFAULT_SUBFOLDERS:
+                command.extend(["--subfolders", *subfolders])
+            logger.warning_once(
+                "No cached Qwen-Image 2.1 component hashes found in %s. Each rank hashes the component files "
+                "at every startup. To reuse the hashes, run `%s` once before launching the job.",
+                root,
+                shlex.join(command),
+            )
+        files = snapshot_manifest(root, subfolders, previous=previous, metadata_only=metadata_only)
         source = {name: entry[2] for name, entry in files.items()}
     identity = {
         "source": source,

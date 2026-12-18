@@ -14,6 +14,7 @@
 
 import pickle
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -176,6 +177,101 @@ def test_create_profiler_skips_memory_dump_when_profile_memory_false(monkeypatch
     assert not isinstance(prof, helper.ProfilerWithMem)
     captured["handler"](prof)
     assert dump_calls == []
+
+
+@pytest.fixture
+def simulated_xpu(monkeypatch):
+    """Select the XPU branches of helper.py and capture the torch profiler it builds."""
+    monkeypatch.setattr(helper, "IS_CUDA_AVAILABLE", False)
+    monkeypatch.setattr(helper, "IS_NPU_AVAILABLE", False)
+    monkeypatch.setattr(helper, "IS_MLU_AVAILABLE", False)
+    monkeypatch.setattr(helper, "IS_XPU_AVAILABLE", True)
+    monkeypatch.setattr(helper, "VEOMNI_UPLOAD_CMD", None)
+    monkeypatch.setattr(helper, "get_device_type", lambda: "xpu")
+    built = {}
+
+    def profile(**kwargs):
+        built.update(kwargs)
+        return MagicMock(name="base_profiler", current_action=ProfilerAction.RECORD)
+
+    monkeypatch.setattr(torch.profiler, "profile", profile)
+
+    def use_device(device):
+        monkeypatch.setattr(helper, "get_torch_device", lambda: device)
+
+    return SimpleNamespace(built=built, use_device=use_device)
+
+
+def _xpu_profiler(tmp_path):
+    return create_profiler(
+        start_step=1,
+        end_step=2,
+        trace_dir=str(tmp_path),
+        record_shapes=False,
+        profile_memory=True,
+        with_stack=False,
+        with_modules=False,
+        global_rank=0,
+    )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_memory_metrics_report_zero_retries_when_allocator_omits_them(monkeypatch):
+    # The Intel GPU caching allocator has no num_alloc_retries entry.
+    device = SimpleNamespace(max_memory_allocated=lambda: 0, max_memory_reserved=lambda: 0, memory_stats=dict)
+    monkeypatch.setattr(helper, "get_torch_device", lambda: device)
+    monkeypatch.setattr(helper, "all_reduce", lambda values, **kwargs: values)
+    assert helper.compute_device_memory_metrics()["num_alloc_retries"] == 0
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_xpu_profiler_caps_memory_history_and_dumps_snapshot(simulated_xpu, tmp_path):
+    memory = SimpleNamespace(_record_memory_history=MagicMock(), _dump_snapshot=MagicMock())
+    simulated_xpu.use_device(SimpleNamespace(memory=memory))
+
+    profiler = _xpu_profiler(tmp_path)
+    assert isinstance(profiler, helper.ProfilerWithMem)
+    assert torch.profiler.ProfilerActivity.XPU in simulated_xpu.built["activities"]
+
+    profiler.start()
+    memory._record_memory_history.assert_called_once_with(enabled="all", context="state", max_entries=100000)
+    profiler.stop()
+    memory._record_memory_history.assert_called_with(enabled=None)
+
+    trace = MagicMock()
+    simulated_xpu.built["on_trace_ready"](trace)
+    trace.export_chrome_trace.assert_called_once()
+    memory._dump_snapshot.assert_called_once()
+    assert memory._dump_snapshot.call_args.args[0].endswith(".pkl")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "device",
+    [SimpleNamespace(), SimpleNamespace(memory=SimpleNamespace())],
+    ids=["no_memory_module", "no_history_api"],
+)
+def test_xpu_profiler_skips_memory_history_without_allocator_api(simulated_xpu, tmp_path, device):
+    simulated_xpu.use_device(device)
+
+    profiler = _xpu_profiler(tmp_path)
+    assert not isinstance(profiler, helper.ProfilerWithMem)
+
+    trace = MagicMock()
+    simulated_xpu.built["on_trace_ready"](trace)  # Must not reach for a missing _dump_snapshot.
+    trace.export_chrome_trace.assert_called_once()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_xpu_profiler_skips_snapshot_without_dump_api(simulated_xpu, tmp_path):
+    simulated_xpu.use_device(SimpleNamespace(memory=SimpleNamespace(_record_memory_history=MagicMock())))
+
+    profiler = _xpu_profiler(tmp_path)
+    assert isinstance(profiler, helper.ProfilerWithMem)
+
+    trace = MagicMock()
+    simulated_xpu.built["on_trace_ready"](trace)
+    trace.export_chrome_trace.assert_called_once()
 
 
 @pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA memory history requires a GPU")

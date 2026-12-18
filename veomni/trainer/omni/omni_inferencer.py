@@ -25,8 +25,8 @@ overrides deep-merged into the launcher base):
   :meth:`OmniModel.from_pretrained`, with standard ``PreTrainedModel``
   sub-modules placed by ``device_map``.
 * any FSDP2 / DDP / ExtraParallel module — the handle is an
-  :class:`~veomni.models.seed_omni.accelerated.omni_model.omni_model_runtime.OmniModelRuntime`
-  composing one :class:`ModuleRuntime` per module.
+  :class:`~veomni.models.seed_omni.omni_model_runtime.OmniModelRuntime`
+  composing one :class:`OmniModuleRuntime` per module.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ from ...arguments.omni_arguments_types import (
     OmniModuleRuntimeArguments,
     build_omni_model_runtime_args,
 )
-from ...models.seed_omni.accelerated import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.modeling_omni import OmniModel
+from ...models.seed_omni.omni_model_runtime import OmniModelRuntime, build_omni_model_runtime
 from ...models.seed_omni.processing_omni import OmniProcessor
 from ...models.seed_omni.utils.graph_profiler import GraphProfiler
 from ...utils import helper
@@ -136,7 +136,7 @@ class OmniInferencer:
         ``model_config``) still apply.
 
         As soon as one module needs FSDP2 / DDP / ExtraParallel, every module is
-        built by its own :class:`ModuleRuntime` under its own
+        built by its own :class:`OmniModuleRuntime` under its own
         :class:`ParallelState` and the handle becomes the VeOmni runtime.
         """
         self.module_names = self.omni_model_runtime.module_names
@@ -148,11 +148,22 @@ class OmniInferencer:
         else:
             config = self.omni_model_runtime.to_hf_config()
             config.load_checkpoint_sidecars(self.checkpoint_root)
+            torch_dtype = self.args.model.launcher_config("torch_dtype", "auto")
+            if torch_dtype is None:
+                torch_dtype = "auto"
+            if isinstance(torch_dtype, str) and torch_dtype != "auto":
+                resolved_dtype = getattr(torch, torch_dtype, None)
+                if not isinstance(resolved_dtype, torch.dtype):
+                    raise ValueError(f"Unsupported torch_dtype={torch_dtype!r} in model_config.")
+                torch_dtype = resolved_dtype
+            device_map = self.args.model.launcher_config("device_map", "auto")
+            if device_map is None:
+                device_map = "auto"
             self.model = OmniModel.from_pretrained(
                 self.checkpoint_root,
                 config=config,
-                torch_dtype="auto",
-                device_map="auto",
+                torch_dtype=torch_dtype,
+                device_map=device_map,
             ).eval()
             logger.info_rank0(
                 f"OmniInferencer: eager load of {len(self.module_names)} module(s) ({self.module_names}) "

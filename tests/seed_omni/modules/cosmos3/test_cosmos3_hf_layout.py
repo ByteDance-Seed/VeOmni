@@ -13,7 +13,10 @@ from transformers import PreTrainedTokenizerFast
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3 import hf_layout as hf_layout_module
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import Cosmos3FlowConnector
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import FLOW, MOT, TEXT, VAE
+from veomni.models.seed_omni.modules.cosmos3.mot.modeling import Cosmos3Mot
 from veomni.models.seed_omni.utils.convert_registry import convert_checkpoint
 from veomni.models.seed_omni.utils.hf_layout import (
     OMNI_HF_LAYOUT_DETECTORS,
@@ -54,7 +57,7 @@ def _release(root: Path, indexed=True):
         tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")), unk_token="<unk>", eos_token="<|im_end|>"
     )
     tok.save_pretrained(root / "text_tokenizer")
-    modules = _modules(accelerated=False)
+    modules = _modules()
     expected = {name: mod.to(torch.bfloat16).state_dict() for name, mod in modules.items()}
     tensors = {k: v for state in expected.values() for k, v in state.items()}
     tensors["blocks.0.unused.weight"] = torch.arange(4)
@@ -87,7 +90,8 @@ def _assert_weights(model, expected):
     assert text.config.generation_marker_ids == [1, 2]
     assert text._tokenizer.convert_tokens_to_ids("<|vision_start|>") == 2
     assert model.config.train_type == "online_training"
-    assert not model.config.generation_graphs
+    assert model.config.infer_type == "t2v"
+    assert set(model.config.generation_graphs) == {"t2v"}
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -113,6 +117,7 @@ def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path):
     _json(index_file, {"weight_map": {k: "transformer/" + v for k, v in weight_map.items()}})
     model = _load(root)
     connector = model.modules_dict[FLOW]
+    assert connector.config.scheduler_config == {"shift": 3}
     with torch.no_grad():
         connector.proj_in.bias.add_(1)
     expected[FLOW]["proj_in.bias"] = connector.proj_in.bias.detach().clone()
@@ -126,6 +131,62 @@ def test_export_reloads_updated_weights_and_preserves_unused_tensors(tmp_path):
     key = "blocks.0.unused.weight"
     assert torch.equal(load_file(out / "transformer" / index["weight_map"][key])[key], torch.arange(4))
     _assert_weights(_load(out), expected)
+
+
+def test_split_checkpoint_load_rebuilds_frequency_buffers(tmp_path):
+    """A converted split loads through HF ``from_pretrained``, which replaces non-persistent buffers."""
+    root = tmp_path / "release"
+    _release(root, indexed=True)
+    split = tmp_path / "split"
+    convert_checkpoint(str(root / "transformer"), str(split), attn_implementation="eager")
+    model = _load(split)
+    mot = model.modules_dict[MOT]
+    flow = model.modules_dict[FLOW]
+    dtype = next(mot.parameters()).dtype
+    reference_mot = Cosmos3Mot(mot.config).to(dtype=dtype).eval()
+    reference_flow = Cosmos3FlowConnector(flow.config).to(dtype=dtype).eval()
+    reference_mot.load_state_dict(mot.state_dict())
+    reference_flow.load_state_dict(flow.state_dict())
+
+    assert mot.rotary_emb.inv_freq.dtype == torch.float32
+    assert flow.time_embedder._timestep_frequencies.dtype == torch.float32
+    torch.testing.assert_close(mot.rotary_emb.inv_freq, reference_mot.rotary_emb.inv_freq, rtol=0, atol=0)
+    torch.testing.assert_close(
+        flow.time_embedder._timestep_frequencies,
+        reference_flow.time_embedder._timestep_frequencies,
+        rtol=0,
+        atol=0,
+    )
+    position_ids = torch.tensor([[16000.0, 1.0], [0.0, 2.0], [1.0, 3.0]])
+    timesteps = torch.tensor([0.0, 0.5, 1.0])
+    with torch.inference_mode():
+        loaded_cos, loaded_sin = mot.rotary_emb(position_ids)
+        reference_cos, reference_sin = reference_mot.rotary_emb(position_ids)
+        torch.testing.assert_close(loaded_cos, reference_cos, rtol=0, atol=0)
+        torch.testing.assert_close(loaded_sin, reference_sin, rtol=0, atol=0)
+        torch.testing.assert_close(
+            flow.time_embedder(timesteps), reference_flow.time_embedder(timesteps), rtol=0, atol=0
+        )
+
+
+def test_missing_scheduler_config_names_the_fallback(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(hf_layout_module.logger, "warning_once", lambda *args, **kwargs: warnings.append(args[0]))
+    missing = tmp_path / "missing"
+    _release(missing, indexed=False)
+    loaded = _load(missing)
+    assert loaded.modules_dict[FLOW].config.scheduler_config is None
+    assert any("scheduler/scheduler_config.json" in message and "in-code UniPC" in message for message in warnings)
+
+    # The weight-free view is cached per source, so the file has to be present on the first read.
+    warnings.clear()
+    present = tmp_path / "present"
+    _release(present, indexed=False)
+    (present / "scheduler").mkdir()
+    _json(present / "scheduler/scheduler_config.json", {"shift": 3})
+    loaded = _load(present)
+    assert not any("scheduler/scheduler_config.json" in message for message in warnings)
+    assert loaded.modules_dict[FLOW].config.scheduler_config == {"shift": 3}
 
 
 def test_missing_tensor_rejected_before_training(tmp_path):

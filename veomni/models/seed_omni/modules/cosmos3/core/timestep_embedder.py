@@ -12,9 +12,11 @@ import torch.nn as nn
 from torch import Tensor
 
 
-def _build_frequencies(dim: int, max_period: int) -> Tensor:
+def _build_frequencies(dim: int, max_period: int, *, device=None) -> Tensor:
     half = dim // 2
-    return torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half)
+    return torch.exp(
+        -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=device) / half
+    )
 
 
 def timestep_embedding(t: Tensor, dim: int, *, max_period: int = 10000, frequencies: Tensor | None = None) -> Tensor:
@@ -38,10 +40,25 @@ class TimestepEmbedder(nn.Module):
         self.linear_2 = nn.Linear(hidden_size, hidden_size)
         self.frequency_embedding_size = frequency_embedding_size
         self.hidden_size = hidden_size
-        # Built on the CPU like the reference, so every device sees the same values.
+        # Keep sinusoid constants in fp32 even when the MLP weights are bf16.
         self.register_buffer(
             "_timestep_frequencies", _build_frequencies(frequency_embedding_size, 10000), persistent=False
         )
+
+    def _rebuild_frequencies(self) -> None:
+        """Replace the fp32 table. ``from_pretrained`` installs an uninitialized copy and skips ``_apply``."""
+        frequencies = self._timestep_frequencies
+        if frequencies.device.type == "meta":
+            return
+        self._timestep_frequencies = _build_frequencies(
+            self.frequency_embedding_size, 10000, device=frequencies.device
+        )
+
+    def _apply(self, fn, recurse: bool = True) -> nn.Module:
+        """Rebuild fp32 frequencies instead of widening rounded or uninitialized values."""
+        module = super()._apply(fn, recurse=recurse)
+        self._rebuild_frequencies()
+        return module
 
     def reset_parameters(self) -> None:
         std = 1.0 / math.sqrt(self.frequency_embedding_size)

@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import copy
 import itertools
@@ -38,7 +38,6 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    CausalLMOutputWithPast,
     MoeModelOutputWithPast,
 )
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -1457,20 +1456,6 @@ class Qwen3VLMoeModelOutputWithPast(BaseModelOutputWithPast):
     router_logits: tuple[torch.FloatTensor] | None = None
 
 
-@auto_docstring
-@dataclass
-class Qwen3VLMoeCausalLMOutputWithPast(CausalLMOutputWithPast):
-    r"""
-    rope_deltas (`torch.LongTensor` of shape `(batch_size, )`, *optional*):
-        The rope index difference between sequence length and multimodal rope.
-        The attribute is deprecated and will be removed in v5.20, use `model.base_model.rope_deltas` instead.
-    """
-
-    rope_deltas: torch.LongTensor | None = None
-    router_logits: tuple[torch.FloatTensor] | None = None
-    aux_loss: torch.FloatTensor | None = None
-
-
 # ======================================================================
 # [MODIFIED CLASS] Qwen3VLMoeModel
 # Methods patched: __init__, get_image_features, get_placeholder_mask, forward
@@ -2181,8 +2166,12 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
         video_grid_thw: torch.LongTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3VLMoeCausalLMOutputWithLogProbs:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -2194,6 +2183,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             cache_position=cache_position,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -2220,12 +2210,26 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
 
         # --- Patch.2 ---
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
+            if (
+                get_parallel_state().sp_enabled
+                and router_attention_mask is not None
+                and router_attention_mask.shape[-1] != outputs[0].shape[1]
+            ):
+                router_attention_mask = slice_input_tensor(
+                    router_attention_mask,
+                    dim=-1,
+                    padding=False,
+                    group=get_parallel_state().sp_group,
+                )
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.text_config.num_experts,
                 self.config.text_config.num_experts_per_tok,
-                attention_mask,
+                router_attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
                 loss = loss + self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)

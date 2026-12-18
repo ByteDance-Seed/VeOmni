@@ -712,11 +712,12 @@ class TestQwen4ExpFlops:
         assert flops == pytest.approx(10_515_264 / 1e12, rel=1e-9)
         assert promised_flops == 1000.0
 
-    def test_transformers_normalized_layer_types(self, qwen4_exp_counter):
+    @pytest.mark.parametrize("normalized_type", ["qwen_sparse_attention", "indexed_attention"])
+    def test_transformers_normalized_layer_types(self, qwen4_exp_counter, normalized_type):
         expected_flops, _ = qwen4_exp_counter.estimate_flops([12, 5], delta_time=1.0)
         config = deepcopy(qwen4_exp_counter.config)
         config.text_config.layer_types = [
-            "qwen_sparse_attention" if layer_type == "full_attention" else layer_type
+            normalized_type if layer_type == "full_attention" else layer_type
             for layer_type in config.text_config.layer_types
         ]
 

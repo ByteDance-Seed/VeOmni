@@ -54,12 +54,11 @@ turning a 0-D GPU scalar into a Python int (``.item()`` / ``int(t)``),
 slicing with a GPU tensor, calling ``repeat_interleave(GPU_repeats)``,
 ``if gpu_tensor:``, etc. Invisible during compute-heavy steps; expensive
 under SP/EP and small micro-batches, and can cascade into NCCL watchdog
-timeouts. See ``/veomni-debug`` for the manual investigation flow against
-real weights.
+timeouts.
 
 This test is the *unit-level ratchet*: it runs on toy configs (so only
 catches sync sites reachable from a tiny forward) and is cheap enough
-to gate PRs. Real-model SP/EP coverage stays with the skill.
+to gate PRs.
 
 Extending to more models
 ------------------------
@@ -325,6 +324,19 @@ _ALLOWED_SYNCS: dict[str, dict[tuple[str, str], str]] = {
     # MiniMax's collator hook supplies image/video grid lists, so the patched
     # 3D RoPE path does not call ``grid_thw.tolist()`` on the accelerator.
     "minimax_m3_vl-fa2-fused": {},
+    # glm5_next-eager: multimodal metadata is wired (vision cu_seqlens fast
+    # path). Residual sync is the shared eager MoE expert loop forced by this
+    # case's ops config; production fused MoE bypasses it (same as DSV4 packed).
+    "glm5_next-eager": {
+        (
+            "veomni/ops/kernels/moe_experts/shared/act_fn_experts.py",
+            "merged_experts_act_fn_forward",
+        ): (
+            "HF-eager-only: the reference expert loop uses nonzero()/item() to iterate "
+            "hit experts. This case forces eager MoE; production fused MoE bypasses "
+            "the loop."
+        ),
+    },
 }
 
 # Cases that are *declared* in CASES but skipped at runtime because they
@@ -351,6 +363,7 @@ _MM_METADATA_WIRED_CASES: set[str] = {
     "qwen2_5_vl-fa2",
     "qwen2_5_omni-fa2",
     "minimax_m3_vl-fa2-fused",
+    "glm5_next-eager",
 }
 
 
@@ -1010,8 +1023,10 @@ def test_no_implicit_sync_in_minimax_h3_forward_backward(mode, attention, cfg_mo
     _assert_no_minimax_h3_step_syncs(model, step, mode, attention)
 
 
-@pytest.mark.parametrize("condition_source", ["cached_references", "post_encode_t2i", "online_raw_t2i"])
-def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source):
+@pytest.mark.parametrize(
+    "condition_source", ["cached_references", "cached_packed", "post_encode_t2i", "online_raw_t2i", "online_raw_i2i"]
+)
+def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source, monkeypatch):
     """Gate cached, post-encode and raw-input H3-Image training steps."""
     if not IS_CUDA_AVAILABLE:
         pytest.skip("CUDA required.")
@@ -1032,6 +1047,11 @@ def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source)
     if condition_source == "cached_references":
         batch["reference_latents"] = [batch["clean_latents"]]
         batch = _to_device_recursive(batch, device)
+    elif condition_source == "cached_packed":
+        references = batch["clean_latents"]
+        batch = {name: values * 2 for name, values in batch.items()}
+        batch["reference_latents"] = [None, references]
+        batch = _to_device_recursive(batch, device)
     elif condition_source == "post_encode_t2i":
         for name in ("prompt_embeds", "clean_latents"):
             batch[name] = _to_device_recursive(batch[name], device)
@@ -1041,7 +1061,9 @@ def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source)
         from tests.models.diffusers.test_minimax_h3_image import _tiny_vae
 
         class TinyTextEncoder(torch.nn.Embedding):
-            def forward(self, input_ids, attention_mask):
+            def forward(self, input_ids, attention_mask, **vision):
+                assert bool(vision) == (condition_source == "online_raw_i2i")
+                assert all(value.device == input_ids.device for value in vision.values())
                 return super().forward(input_ids[0])
 
         condition._tokenizer = lambda *args, **kwargs: {"input_ids": [0, 1, 2]}
@@ -1049,6 +1071,28 @@ def test_no_implicit_sync_in_minimax_h3_image_forward_backward(condition_source)
         condition._vae = _tiny_vae().to(device).eval()
         latents_dim = condition.vae.config.latent_channels
         raw_inputs = {"inputs": ["A rectangle"], "images": [[Image.new("RGB", (70, 20), (96, 128, 192))]]}
+        if condition_source == "online_raw_i2i":
+            from types import SimpleNamespace
+
+            from veomni.models.diffusers.minimax_h3_image.minimax_h3_image_condition import (
+                modeling_minimax_h3_image_condition as image_condition,
+            )
+
+            class TinyImageProcessor:
+                merge_size = 1
+
+                def __call__(self, images, return_tensors):
+                    assert len(images) == 2 and return_tensors == "pt"
+                    return {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.ones(2, 3, dtype=torch.long)}
+
+            condition._tokenizer.convert_tokens_to_ids = {
+                "<|vision_start|>": 0,
+                "<|image_pad|>": 1,
+                "<|vision_end|>": 2,
+            }.get
+            condition._processor = SimpleNamespace(image_processor=TinyImageProcessor())
+            monkeypatch.setattr(image_condition, "resize_reference", lambda image, *_args: image)
+            raw_inputs["reference_images"] = [[Image.new("RGB", (64, 32)), Image.new("RGB", (32, 64))]]
     config = tiny_minimax_h3_config(
         audio_enabled=False,
         num_pdd_heads=condition.config.num_pdd_heads,

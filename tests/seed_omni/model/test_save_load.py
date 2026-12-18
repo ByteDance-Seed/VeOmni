@@ -978,8 +978,26 @@ def test_omni_model_resolve_generation_kwargs_uses_config_defaults():
 
 def test_omni_model_post_init_unions_child_no_split_modules():
     """HF ``post_init`` (re-run after children are attached) is the aggregator."""
-    model = _build_omni_model()
-    assert model._no_split_modules == {"FakeModuleA", "FakeModuleB"}
+
+    class ChildA(FakeModuleA):
+        _no_split_modules = ["BlockA"]
+
+    class ChildB(FakeModuleB):
+        _no_split_modules = ["BlockB"]
+
+    config = OmniConfig(
+        _module_entries=_chain_modules(),
+        training_graphs={"default": _chain_edges()},
+        generation_graphs=_minimal_generation_graphs(),
+    )
+    model = OmniModel(
+        config,
+        {
+            FAKE_A: ChildA(FakeModuleAConfig(hidden_size=HIDDEN_SIZE)),
+            FAKE_B: ChildB(FakeModuleBConfig(hidden_size=HIDDEN_SIZE)),
+        },
+    )
+    assert model._no_split_modules == {"BlockA", "BlockB"}
 
 
 def test_from_pretrained_rejects_missing_endpoint_method(tmp_path):

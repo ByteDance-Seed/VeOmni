@@ -5,6 +5,7 @@ import torch
 from ....graphs.generation_graph import FSM_SIGNAL_KEY
 from ....utils.conversation import ConversationItem, maybe_merge_outputs
 from ...text_encoder.modeling import TextEncoder
+from .chat_template import JanusChatTemplate
 from .configuration import JanusTextEncoderConfig
 from .processing import JanusTextEncoderPreprocessor
 
@@ -19,8 +20,9 @@ class JanusTextEncoder(TextEncoder):
 
     Only the chat template and the T2I-aware ``generate`` FSM (BOS injection,
     ``<boi>`` / ``<eoi>`` signals, classifier-free guidance arming) are
-    genuinely Janus-specific; accelerated-only behavior lives in
-    ``accelerated.py``.
+    genuinely Janus-specific; the SP-aware encode/decode hooks and the FLOP
+    meter come from the shared :class:`~...text_encoder.modeling.TextEncoder`
+    base.
     """
 
     config_class = JanusTextEncoderConfig
@@ -184,6 +186,15 @@ class JanusTextEncoder(TextEncoder):
 
         uncond_inputs_embeds = self.embed_tokens(torch.tensor(input_ids, dtype=torch.long, device=self.device))
         return uncond_inputs_embeds
+
+    @property
+    def tokenizer(self) -> Any:
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self._chat_template = JanusChatTemplate(tokenizer)
 
 
 __all__ = ["JanusTextEncoder", "SIGNAL_START_IMAGE_GEN", "SIGNAL_TEXT_DONE"]

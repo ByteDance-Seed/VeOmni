@@ -270,6 +270,16 @@
     ]
   },
   {
+    "name": "npu-fsdp2-low-precision-reduce-scatter",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/distributed/test_reduce_scatter_fp32_accumulation.py::test_reduce_scatter_fp32_accumulation_hccl"
+    ]
+  },
+  {
     "name": "npu-unit-24",
     "suite": "unit",
     "args": [
@@ -366,6 +376,16 @@
     ]
   },
   {
+    "name": "global-loss-reduction-unit",
+    "suite": "unit",
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_global_loss_reduction.py"
+    ]
+  },
+  {
     "name": "npu-unit-33",
     "suite": "unit",
     "args": [
@@ -428,6 +448,21 @@
     ]
   },
   {
+    "name": "npu-unit-40a-determinism",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
     "name": "npu-e2e-40",
     "suite": "e2e",
     "args": [
@@ -478,5 +513,66 @@
       "-x",
       "tests/optim/test_swap_adamw_device.py"
     ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
+    "name": "muon-offload-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_muon_offload.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
+    ]
+  },
+  {
+    "name": "moe-ep-balance-unit",
+    "suite": "unit",
+    "conditional": true,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/parallel/test_moe_ep_load_balance_dispatch.py",
+      "tests/parallel/test_moe_ep_load_balance_npu.py",
+      "tests/utils/test_moe_monitor.py"
+    ]
+  },
+  {
+    "name": "moe-ep-balance-e2e",
+    "suite": "e2e",
+    "conditional": true,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep4]",
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep2-ac]"
+    ],
+    "env": {
+      "VEOMNI_REQUIRE_EP_BALANCE_E2E": "1"
+    }
   }
 ]

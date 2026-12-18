@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.deepseek_v4.modeling_deepseek_v4
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 from functools import partial
 from types import SimpleNamespace

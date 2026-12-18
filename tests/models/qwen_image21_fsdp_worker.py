@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from math import prod
@@ -25,8 +24,8 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
-from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 
 from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config, tiny_ops
@@ -165,164 +164,148 @@ def run_cpu_sp():
         clear_parallel_state()
 
 
+def run_accelerator_case(checkpoint, *, bf16, sequence_parallel):
+    device = get_device_type()
+    world_size = torch.distributed.get_world_size()
+    with use_parallel_state("base"):
+        torch.manual_seed(427)
+        config = tiny_config()
+        reference = QwenImage21Transformer2DModel(config).eval()
+        unsharded = QwenImage21Transformer2DModel(tiny_config()).train()
+        unsharded.load_state_dict(reference.state_dict(), strict=True)
+        if torch.distributed.get_rank() == 0:
+            unsharded.save_pretrained(checkpoint)
+        torch.distributed.barrier()
+        unsharded.to(device)
+        if bf16:
+            unsharded.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            # A singleton mesh matches FSDP's FP32 master weights and BF16
+            # computation on one device, without cross-rank parameter sharding.
+            singleton_mesh = DeviceMesh(
+                device, torch.arange(world_size).reshape(world_size, 1), mesh_dim_names=("replica", "single")
+            )["single"]
+            policy = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
+            )
+            for block in unsharded.transformer_blocks:
+                fully_shard(block, mesh=singleton_mesh, mp_policy=policy)
+            fully_shard(unsharded, mesh=singleton_mesh, mp_policy=policy)
+        with use_parallel_state("sequence" if sequence_parallel else "base"):
+            sharded = build_foundation_model(
+                str(checkpoint),
+                init_device="meta",
+                torch_dtype="float32",
+                ops_implementation=tiny_ops(),
+            )
+            sharded = build_parallelize_model(
+                sharded,
+                weights_path=str(checkpoint),
+                init_device="meta",
+                mixed_precision=MixedPrecisionConfig(enable=bf16, cast_forward_inputs=False),
+                enable_gradient_checkpointing=bf16,
+                enable_reshard_after_forward=True,
+            ).train()
+        if bf16:
+            assert unsharded.gradient_checkpointing and sharded.gradient_checkpointing
+        assert any(isinstance(parameter, DTensor) for parameter in sharded.parameters())
+        bf16_sp = bf16 and sequence_parallel
+
+        def compare(actual, expected, name):
+            if not bf16_sp:
+                torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4, msg=name)
+                return
+            # BF16 activation gradients are rounded before the FP32 FSDP
+            # reduction. Sequence slicing changes that accumulation order.
+            actual, expected = actual.float(), expected.float()
+            difference = actual - expected
+            norm = expected.norm()
+            relative = float(difference.norm() / norm.clamp_min(1e-12))
+            assert difference.norm() <= 0.02 * norm + 1e-7, (name, relative)
+            assert difference.abs().max() <= 0.02 * expected.abs().max() + 2e-5, name
+
+        cpu_samples = [sample_inputs(False, requires_grad=False), sample_inputs(True, requires_grad=False)]
+        cpu_targets = [torch.randn(1, prod(sample["img_shapes"][0][-1]), 8) for sample in cpu_samples]
+        samples, targets = tree_to(cpu_samples, device), tree_to(cpu_targets, device)
+        # Check FP32 against the native CPU model. BF16 uses a same-precision
+        # singleton mesh to compare FP32 master weights and updates.
+        models = (unsharded, sharded) if bf16 else (reference, unsharded, sharded)
+        plain_parameters = dict(unsharded.named_parameters())
+        for name, parameter in sharded.named_parameters():
+            torch.testing.assert_close(full_cpu(parameter), full_cpu(plain_parameters[name]), atol=0, rtol=0)
+        # SGD keeps the comparison well-conditioned even for near-zero gradients.
+        # The trainer integration separately exercises VeOmni's default AdamW.
+        optimizers = [torch.optim.SGD(model.parameters(), lr=0.01) for model in models]
+        for step in range(2):
+            for optimizer in optimizers:
+                optimizer.zero_grad(set_to_none=True)
+            if not bf16:
+                cpu_predictions, cpu_loss = reference_forward(reference, cpu_samples, cpu_targets)
+                cpu_loss.backward()
+            predictions, loss = candidate_forward(unsharded, samples, targets)
+            with use_parallel_state("sequence" if sequence_parallel else "base"):
+                sharded_predictions, sharded_loss = candidate_forward(sharded, samples, targets)
+            if not bf16:
+                torch.testing.assert_close(loss.cpu(), cpu_loss, atol=3e-5, rtol=3e-4)
+                for cpu, plain in zip(cpu_predictions, predictions, strict=True):
+                    torch.testing.assert_close(plain.cpu(), cpu, atol=3e-5, rtol=3e-4)
+            compare(sharded_loss, loss, "loss")
+            for plain, fsdp in zip(predictions, sharded_predictions, strict=True):
+                compare(fsdp, plain, "prediction")
+            loss.backward()
+            with use_parallel_state("sequence" if sequence_parallel else "base"):
+                sharded_loss.backward()
+            cpu_parameters = dict(reference.named_parameters())
+            plain_parameters = dict(unsharded.named_parameters())
+            sharded_parameters = dict(sharded.named_parameters())
+            assert cpu_parameters.keys() == plain_parameters.keys() == sharded_parameters.keys()
+            nonzero_gradients = 0
+            for name, parameter in plain_parameters.items():
+                actual = sharded_parameters[name].grad
+                if parameter.grad is None:
+                    assert actual is None, name
+                    if not bf16:
+                        assert cpu_parameters[name].grad is None, name
+                    continue
+                assert actual is not None, name
+                plain_grad, fsdp_grad = full_cpu(parameter.grad), full_cpu(actual)
+                assert torch.isfinite(plain_grad).all() and torch.isfinite(fsdp_grad).all(), name
+                nonzero_gradients += int(torch.count_nonzero(plain_grad))
+                if not bf16:
+                    expected = cpu_parameters[name].grad
+                    assert expected is not None, name
+                    torch.testing.assert_close(plain_grad, expected, atol=5e-5, rtol=5e-4, msg=name)
+                compare(fsdp_grad, plain_grad, name)
+            assert nonzero_gradients > 0
+            before = {name: full_cpu(parameter).clone() for name, parameter in plain_parameters.items()}
+            for optimizer in optimizers:
+                optimizer.step()
+            changed = False
+            for name, parameter in plain_parameters.items():
+                plain, fsdp = full_cpu(parameter), full_cpu(sharded_parameters[name])
+                changed |= not torch.equal(plain, before[name])
+                torch.testing.assert_close(fsdp, plain, atol=2e-5, rtol=2e-4, msg=f"step {step}: {name}")
+            assert changed
+
+
 def main(output_dir, mode):
     if mode == "sp-cpu":
         with patch("veomni.distributed.parallel_state.get_device_type", return_value="cpu"):
             run_cpu_sp()
         return
-    if mode not in ("fp32", "bf16-gc", "sp-fp32", "sp-bf16-gc"):
-        raise ValueError(f"Unknown precision mode: {mode}")
-    bf16 = mode.endswith("bf16-gc")
-    sequence_parallel = mode.startswith("sp-")
-    device = get_device_type()
-    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
-        raise RuntimeError("This worker requires real accelerator execution; no CPU fallback is allowed.")
+    if mode != "accelerator" or not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        raise RuntimeError("The accelerator suite requires two GPUs or NPUs.")
     set_device(int(os.environ["LOCAL_RANK"]))
     torch.set_num_threads(1)
     torch.distributed.init_process_group(get_dist_comm_backend())
-    rank = torch.distributed.get_rank()
-    world_size = torch.distributed.get_world_size()
-    assert world_size == 2
-    init_parallel_state_from_config(parallel_config(world_size, 1), name="base")
-    if sequence_parallel:
-        init_parallel_state_from_config(parallel_config(world_size, 2), name="sequence")
     try:
-        with use_parallel_state("base"):
-            torch.manual_seed(427)
-            config = tiny_config()
-            reference = QwenImage21Transformer2DModel(config).eval()
-            unsharded = QwenImage21Transformer2DModel(tiny_config()).train()
-            unsharded.load_state_dict(reference.state_dict(), strict=True)
-            checkpoint = Path(output_dir) / "model"
-            if rank == 0:
-                unsharded.save_pretrained(checkpoint)
-            torch.distributed.barrier()
-            unsharded.to(device)
-            if bf16:
-                unsharded.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-                # A singleton mesh matches FSDP's FP32 master weights and BF16
-                # computation on one device, without cross-rank parameter sharding.
-                singleton_mesh = DeviceMesh(
-                    device, torch.arange(world_size).reshape(world_size, 1), mesh_dim_names=("replica", "single")
-                )["single"]
-                policy = MixedPrecisionPolicy(
-                    param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
-                )
-                for block in unsharded.transformer_blocks:
-                    fully_shard(block, mesh=singleton_mesh, mp_policy=policy)
-                fully_shard(unsharded, mesh=singleton_mesh, mp_policy=policy)
-            with use_parallel_state("sequence" if sequence_parallel else "base"):
-                sharded = build_foundation_model(
-                    str(checkpoint),
-                    init_device="meta",
-                    torch_dtype="float32",
-                    ops_implementation=tiny_ops(),
-                )
-                sharded = build_parallelize_model(
-                    sharded,
-                    weights_path=str(checkpoint),
-                    init_device="meta",
-                    mixed_precision=MixedPrecisionConfig(enable=bf16, cast_forward_inputs=False),
-                    enable_gradient_checkpointing=bf16,
-                    enable_reshard_after_forward=True,
-                ).train()
-            if bf16:
-                assert unsharded.gradient_checkpointing and sharded.gradient_checkpointing
-            assert any(isinstance(parameter, DTensor) for parameter in sharded.parameters())
-            bf16_sp = bf16 and sequence_parallel
-            max_relative_l2 = 0.0
-
-            def compare(actual, expected, name):
-                nonlocal max_relative_l2
-                if not bf16_sp:
-                    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4, msg=name)
-                    return
-                # BF16 activation gradients are rounded before the FP32 FSDP
-                # reduction. Sequence slicing changes that accumulation order.
-                actual, expected = actual.float(), expected.float()
-                difference = actual - expected
-                norm = expected.norm()
-                relative = float(difference.norm() / norm.clamp_min(1e-12))
-                max_relative_l2 = max(max_relative_l2, relative)
-                assert difference.norm() <= 0.02 * norm + 1e-7, (name, relative)
-                assert difference.abs().max() <= 0.02 * expected.abs().max() + 2e-5, name
-
-            cpu_samples = [sample_inputs(False, requires_grad=False), sample_inputs(True, requires_grad=False)]
-            cpu_targets = [torch.randn(1, prod(sample["img_shapes"][0][-1]), 8) for sample in cpu_samples]
-            samples, targets = tree_to(cpu_samples, device), tree_to(cpu_targets, device)
-            # Check FP32 against the native CPU model. BF16 uses a same-precision
-            # singleton mesh to compare FP32 master weights and updates.
-            models = (unsharded, sharded) if bf16 else (reference, unsharded, sharded)
-            plain_parameters = dict(unsharded.named_parameters())
-            for name, parameter in sharded.named_parameters():
-                torch.testing.assert_close(full_cpu(parameter), full_cpu(plain_parameters[name]), atol=0, rtol=0)
-            # SGD keeps the comparison well-conditioned even for near-zero gradients.
-            # The trainer integration separately exercises VeOmni's default AdamW.
-            optimizers = [torch.optim.SGD(model.parameters(), lr=0.01) for model in models]
-            for step in range(2):
-                for optimizer in optimizers:
-                    optimizer.zero_grad(set_to_none=True)
-                if not bf16:
-                    cpu_predictions, cpu_loss = reference_forward(reference, cpu_samples, cpu_targets)
-                    cpu_loss.backward()
-                predictions, loss = candidate_forward(unsharded, samples, targets)
-                with use_parallel_state("sequence" if sequence_parallel else "base"):
-                    sharded_predictions, sharded_loss = candidate_forward(sharded, samples, targets)
-                if not bf16:
-                    torch.testing.assert_close(loss.cpu(), cpu_loss, atol=3e-5, rtol=3e-4)
-                    for cpu, plain in zip(cpu_predictions, predictions, strict=True):
-                        torch.testing.assert_close(plain.cpu(), cpu, atol=3e-5, rtol=3e-4)
-                compare(sharded_loss, loss, "loss")
-                for plain, fsdp in zip(predictions, sharded_predictions, strict=True):
-                    compare(fsdp, plain, "prediction")
-                loss.backward()
-                with use_parallel_state("sequence" if sequence_parallel else "base"):
-                    sharded_loss.backward()
-                cpu_parameters = dict(reference.named_parameters())
-                plain_parameters = dict(unsharded.named_parameters())
-                sharded_parameters = dict(sharded.named_parameters())
-                assert cpu_parameters.keys() == plain_parameters.keys() == sharded_parameters.keys()
-                nonzero_gradients = 0
-                for name, parameter in plain_parameters.items():
-                    actual = sharded_parameters[name].grad
-                    if parameter.grad is None:
-                        assert actual is None, name
-                        if not bf16:
-                            assert cpu_parameters[name].grad is None, name
-                        continue
-                    assert actual is not None, name
-                    plain_grad, fsdp_grad = full_cpu(parameter.grad), full_cpu(actual)
-                    assert torch.isfinite(plain_grad).all() and torch.isfinite(fsdp_grad).all(), name
-                    nonzero_gradients += int(torch.count_nonzero(plain_grad))
-                    if not bf16:
-                        expected = cpu_parameters[name].grad
-                        assert expected is not None, name
-                        torch.testing.assert_close(plain_grad, expected, atol=5e-5, rtol=5e-4, msg=name)
-                    compare(fsdp_grad, plain_grad, name)
-                assert nonzero_gradients > 0
-                before = {name: full_cpu(parameter).clone() for name, parameter in plain_parameters.items()}
-                for optimizer in optimizers:
-                    optimizer.step()
-                changed = False
-                for name, parameter in plain_parameters.items():
-                    plain, fsdp = full_cpu(parameter), full_cpu(sharded_parameters[name])
-                    changed |= not torch.equal(plain, before[name])
-                    torch.testing.assert_close(fsdp, plain, atol=2e-5, rtol=2e-4, msg=f"step {step}: {name}")
-                assert changed
-            if rank == 0:
-                (Path(output_dir) / "result.json").write_text(
-                    json.dumps(
-                        {
-                            "device": device,
-                            "ranks": world_size,
-                            "steps": 2,
-                            "mode": mode,
-                            "native_cpu_fp32": "covered-by-fp32-case" if bf16 else "PASS",
-                            "fsdp2": "PASS",
-                            **({"sp_bf16_max_relative_l2": max_relative_l2} if bf16_sp else {}),
-                        }
-                    )
-                )
+        world_size = torch.distributed.get_world_size()
+        assert world_size == 2
+        init_parallel_state_from_config(parallel_config(world_size, 1), name="base")
+        init_parallel_state_from_config(parallel_config(world_size, 2), name="sequence")
+        for sequence_parallel in (False, True):
+            for bf16 in (False, True):
+                case = f"sp{int(sequence_parallel)}-bf16{int(bf16)}"
+                run_accelerator_case(Path(output_dir) / case, bf16=bf16, sequence_parallel=sequence_parallel)
     finally:
         torch.distributed.destroy_process_group()
         clear_parallel_state()

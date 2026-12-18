@@ -444,6 +444,16 @@
     ]
   },
   {
+    "name": "global-loss-reduction-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/utils/test_global_loss_reduction.py"
+    ]
+  },
+  {
     "name": "42-unit",
     "suite": "unit",
     "conditional": false,
@@ -474,13 +484,13 @@
     ]
   },
   {
-    "name": "muon-offload-parallel-unit",
+    "name": "muon-offload-unit",
     "suite": "unit",
     "conditional": false,
     "args": [
       "-s",
       "-x",
-      "tests/optim/test_muon_offload_parallel.py"
+      "tests/optim/test_muon_offload.py"
     ]
   },
   {
@@ -491,6 +501,16 @@
       "-s",
       "-x",
       "tests/optim/test_optimizer_vlm_param_groups.py"
+    ]
+  },
+  {
+    "name": "lr-scheduler-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_lr_scheduler.py"
     ]
   },
   {
@@ -614,6 +634,21 @@
     ]
   },
   {
+    "name": "59a-determinism-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-v",
+      "-s",
+      "-x",
+      "tests/utils/test_helper.py::test_full_determinism_strict_controls_warn_only",
+      "tests/utils/test_helper.py::test_full_determinism_strict_from_env",
+      "tests/utils/test_helper.py::test_the_flash_adapter_honours_a_callers_deterministic_kwarg",
+      "tests/utils/test_helper.py::test_the_flash_adapter_reads_the_env_var_leniently",
+      "tests/utils/test_helper.py::test_the_fixture_restores_every_device_not_just_the_current_one"
+    ]
+  },
+  {
     "name": "59-e2e",
     "suite": "e2e",
     "conditional": false,
@@ -662,5 +697,40 @@
       "-x",
       "tests/optim/test_swap_adamw_device.py"
     ]
+  },
+  {
+    "name": "adafactor-fsdp2-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/optim/test_adafactor_fsdp2.py"
+    ]
+  },
+  {
+    "name": "moe-ep-balance-unit",
+    "suite": "unit",
+    "conditional": true,
+    "args": [
+      "-s",
+      "-x",
+      "tests/parallel/test_moe_ep_load_balance_dispatch.py",
+      "tests/utils/test_moe_monitor.py"
+    ]
+  },
+  {
+    "name": "moe-ep-balance-e2e",
+    "suite": "e2e",
+    "conditional": true,
+    "args": [
+      "-s",
+      "-x",
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep4]",
+      "tests/e2e/test_qwen3_5_moe_ep_load_balance.py::test_qwen3_5_moe_ep_load_balance_matched_precision_and_telemetry[ep2-ac]"
+    ],
+    "env": {
+      "VEOMNI_REQUIRE_EP_BALANCE_E2E": "1"
+    }
   }
 ]

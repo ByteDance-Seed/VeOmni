@@ -1484,3 +1484,53 @@ def test_npu_fused_vision_attention_matches_eager_across_multimodal_shapes():
             assert len(out_fused) == len(out_eager) == len(grids)
             for a, b in zip(out_fused, out_eager):
                 torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("subclass_wrapper", [False, True], ids=["plain", "fsdp_subclass"])
+@pytest.mark.parametrize("ep_enabled", [True, False], ids=["ep_on", "ep_off"])
+def test_ep_selective_recompute_replays_only_attention(monkeypatch, subclass_wrapper: bool, ep_enabled: bool):
+    """Under transformers 5.23+ ``GradientCheckpointingLayer`` wraps ``forward``
+    via ``__init_subclass__``; verify KimiDecoderLayer still bypasses whole-layer
+    recomputation when EP is active so only attention replays in backward and
+    ``block_sparse_moe`` (which holds EP all-to-all) never replays."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    from torch.utils.checkpoint import checkpoint
+
+    import veomni.models.transformers.kimi_k3.modeling_kimi_k3 as kimi_mod
+    from veomni.models.transformers.kimi_k3.modeling_kimi_k3 import KimiDecoderLayer
+
+    class _DynamicSubclass(KimiDecoderLayer):
+        pass
+
+    config = _tiny_config().text_config
+    config.ops_implementation.update(vars(eager_ops_config()))
+    config._attn_implementation = "eager"
+
+    layer_cls = _DynamicSubclass if subclass_wrapper else KimiDecoderLayer
+    # layer_idx=1 is an MoE layer (has ``block_sparse_moe``).
+    layer = layer_cls(config, layer_idx=1).train()
+    for p in layer.parameters():
+        torch.nn.init.normal_(p, std=0.02)
+    layer.gradient_checkpointing = True
+    layer._gradient_checkpointing_func = partial(checkpoint, use_reentrant=False)
+
+    monkeypatch.setattr(
+        kimi_mod, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=ep_enabled, sp_enabled=False)
+    )
+
+    counts = {"attn": 0, "moe": 0}
+    layer.self_attn.register_forward_pre_hook(lambda _m, _inp: counts.__setitem__("attn", counts["attn"] + 1))
+    layer.block_sparse_moe.register_forward_pre_hook(lambda _m, _inp: counts.__setitem__("moe", counts["moe"] + 1))
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(1, 16, config.hidden_size, requires_grad=True)
+    block_residual = hidden_states.new_zeros(16, 0, config.hidden_size)
+    out, _ = layer(hidden_states, block_residual=block_residual)
+    out.sum().backward()
+
+    assert layer.gradient_checkpointing is True
+    assert counts["attn"] == 2
+    assert counts["moe"] == (1 if ep_enabled else 2)
+    assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()

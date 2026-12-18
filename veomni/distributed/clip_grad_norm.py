@@ -16,7 +16,7 @@ from .parallel_state import ParallelState, get_parallel_state
 
 
 if TYPE_CHECKING:
-    from ..models.seed_omni.accelerated.omni_module.omni_module_runtime import ModuleRuntime
+    from ..models.seed_omni.omni_module_runtime import OmniModuleRuntime
 
 
 @torch.no_grad()
@@ -91,7 +91,7 @@ def veomni_clip_grad_norm(
 
 
 # The two clippers below serve an OmniModel, where every module runs under its own
-# ParallelState. `ModuleRuntime.clip_grad_norm` (omni_module_runtime.py) calls
+# ParallelState. `OmniModuleRuntime.clip_grad_norm` (omni_module_runtime.py) calls
 # `veomni_omni_module_clip_grad_norm` to clip one module and return its norm;
 # `OmniModelRuntime.clip_grad_norm` (omni_model_runtime.py) calls
 # `veomni_omni_model_clip_grad_norm` to combine those per-module norms.
@@ -185,7 +185,7 @@ def veomni_omni_module_clip_grad_norm(
 
 
 def veomni_omni_model_clip_grad_norm(
-    module_runtimes: Mapping[str, "ModuleRuntime"],
+    module_runtimes: Mapping[str, "OmniModuleRuntime"],
     max_grad_norm: float,
     grad_clip_scope: str = "per_module",
 ) -> float:

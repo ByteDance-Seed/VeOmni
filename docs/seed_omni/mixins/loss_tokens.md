@@ -8,10 +8,13 @@ a base class.
 
 - Graph collection: [`OmniModel.forward`](../../../veomni/models/seed_omni/modeling_omni.py)
 - Trainer reduction: [`OmniTrainer.forward_backward_step` / `train_step`](../../../veomni/trainer/omni/omni_trainer.py)
+  (helpers in [`veomni/utils/loss_utils.py`](../../../veomni/utils/loss_utils.py))
 - Reference implementations:
-  [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/accelerated/accelerated.py),
-  [`JanusVqvae`](../../../veomni/models/seed_omni/modules/janus/vqvae/accelerated/accelerated.py),
-  [`BagelFlowConnector`](../../../veomni/models/seed_omni/modules/bagel/flow_connector/accelerated/accelerated.py)
+  [`TextEncoder`](../../../veomni/models/seed_omni/modules/text_encoder/modeling.py),
+  [`JanusVqvae`](../../../veomni/models/seed_omni/modules/janus/vqvae/modeling.py),
+  [`BagelFlowConnector`](../../../veomni/models/seed_omni/modules/bagel/flow_connector/modeling.py),
+  [`DeepseekV41TextEncoder`](../../../veomni/models/seed_omni/modules/deepseek_v41/text_encoder/modeling.py),
+  [`DeepseekV41Llm`](../../../veomni/models/seed_omni/modules/deepseek_v41/llm/modeling.py)
 
 ## Why modules report it
 
@@ -45,10 +48,10 @@ model-specific shifting rules.
    - Reporting an **unreduced local** count alongside a **group-reduced** loss
      silently produces wrong (`local_tokens^2 / group_tokens`) weighting across
      ranks.
-3. **`post_forward` ownership**: The pure-HF `decode` / `forward` method may
-   return a local `"loss_tokens"` count, while the accelerated `post_forward`
-   (or accelerated `decode`) owns the distributed reduction and writes
-   `"_loss_tokens"` into the batch dict alongside `"_loss"`. `OmniModel.forward`
+3. **`post_forward` ownership**: The `decode` / `forward` endpoint may return a
+   local `"loss_tokens"` count, while the module's `post_forward` (or its
+   `decode`) owns the distributed reduction and writes `"_loss_tokens"` into the
+   batch dict alongside `"_loss"`. `OmniModel.forward`
    pops both keys per node into `result["losses"]` and `result["loss_tokens"]`.
 4. **Zero-supervision micro-batches**: When a rank has zero valid targets,
    emit `_loss = 0.0` (anchored to the graph so FSDP2 collectives still run)
@@ -57,11 +60,26 @@ model-specific shifting rules.
    zero gradient without dividing by zero; if every micro-batch in the
    accumulation window sums to zero tokens, `OmniTrainer` skips gradient
    rescaling and logs `0.0`.
-5. **Single-loss scope**: `train.loss_reduction="token_mean"` currently
-   requires a single loss-producing node whose key matches
-   `result["loss_tokens"]`. Multi-loss graphs (e.g. text + image or MoE router
-   auxiliary loss) or losses without `_loss_tokens` raise `ValueError` before
-   backward; use `train.loss_reduction="sample_mean"` for those graphs.
+5. **Single-loss and multi-loss scope**:
+   - Every active loss key in `result["losses"]` must have a matching key in
+     `result["loss_tokens"]` (when a node emits a `{loss_name: tensor}` dict
+     for `_loss`, it must emit a matching `{loss_name: tokens}` dict for
+     `_loss_tokens`, which `OmniModel.forward` flattens under
+     `{node.name}.{loss_name}`). Any loss missing `_loss_tokens` raises
+     `ValueError` before backward.
+   - **Single-loss graphs** scale backward by `_loss_tokens` and divide
+     accumulated gradients once by the window's total tokens at step end — no
+     pre-count hook is required.
+   - **Multi-loss graphs** (e.g. DeepSeek-V4.1's `ce_loss` + `mtp_loss` +
+     `indexer_kl_loss`, where each loss has its own token denominator):
+     - With `num_micro_steps == 1`, each loss is already reduced over its own
+       group tokens and keeps weight `1` (`0` if its token count is zero).
+     - With `num_micro_steps > 1`, each loss module must implement
+       `count_loss_tokens(method=..., micro_batches=...)` returning the
+       group-reduced window total for each of its loss keys so `OmniTrainer`
+       can weight each loss `k` independently by
+       `micro_tokens[k] / window_tokens[k]` without distorting relative loss
+       scales across losses with different token counts.
 
 ## Minimal example
 
@@ -70,10 +88,10 @@ import torch
 import torch.distributed as dist
 
 from veomni.distributed.parallel_state import get_parallel_state
-from veomni.models.seed_omni.mixins.training_module_mixin import post_forward
+from veomni.models.seed_omni.mixins.training_module_mixin import TrainingModuleMixin, post_forward
 
 
-class MyAcceleratedHeadMixin:
+class TrainingMixin(TrainingModuleMixin):
     def decode(self, hidden_states, shift_labels, **kwargs):
         ps = get_parallel_state()
         reduce_group = (

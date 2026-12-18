@@ -3,13 +3,18 @@ name: Auto Label
 on:
   issues:
     types: [opened, edited]
+  # pull_request_target is required so fork PRs can be labeled with GITHUB_TOKEN.
+  # This workflow never checks out or runs PR code (it only reads PR metadata
+  # via actions/github-script). On public repositories, GitHub's default policy
+  # blocks pull_request_target unless a repository Actions event policy allows
+  # [issues, issue_comment, pull_request_target] for this workflow path.
   pull_request_target:
-    types: [opened, edited, ready_for_review, synchronize]
-  # Trigger on comments in the main conversation (Issues & PRs)
+    types: [opened, edited]
+  # Trigger on comments in the main conversation (Issues & PRs).
+  # Do not trigger on pull_request_review_comment: for fork PRs it runs in the
+  # PR head context with a read-only token, stays in action_required for 30 days,
+  # and then emails reviewers with a workflow failure when approval expires.
   issue_comment:
-    types: [created]
-  # Trigger on code review comments (PRs specific lines)
-  pull_request_review_comment:
     types: [created]
 
 permissions:
@@ -18,6 +23,7 @@ permissions:
 
 jobs:
   auto_label:
+    if: github.event.sender.type != 'Bot' && (github.event.action != 'edited' || github.event.changes.title != null)
     runs-on: ubuntu-latest
     steps:
       - name: Analyze content and label
@@ -27,14 +33,14 @@ jobs:
             const payload = context.payload;
             const eventName = context.eventName;
 
-            // --- 1. Safety Check: Ignore Bot Comments ---
+            // --- 1. Safety Check: Ignore Bot Events ---
             // Determine if the actor is a bot to prevent infinite loops
             let isBot = false;
-            if (eventName === 'issue_comment' || eventName === 'pull_request_review_comment') {
-              if (payload.comment.user.type === 'Bot') isBot = true;
+            if (eventName === 'issue_comment') {
+              if (payload.comment && payload.comment.user && payload.comment.user.type === 'Bot') isBot = true;
             } else if (payload.sender && payload.sender.type === 'Bot') {
-               // Catch-all for other events if triggered by a bot
-               isBot = true;
+              // Catch-all for other events if triggered by a bot
+              isBot = true;
             }
 
             if (isBot) {
@@ -48,22 +54,21 @@ jobs:
 
             console.log(`Event triggered: ${eventName}`);
 
-            if (eventName === 'issue_comment' || eventName === 'pull_request_review_comment') {
-              // Case A: Comments (Issue conversation, PR conversation, or PR Code Review)
+            if (eventName === 'issue_comment') {
+              // Case A: Comments in the main Issue or PR conversation
               // We only check the *comment body* to allow "ChatOps" (manual triggering via comment)
-              textToCheck = payload.comment.body.toLowerCase();
+              textToCheck = (payload.comment.body || "").toLowerCase();
 
               // For 'issue_comment', payload.issue.number handles both Issues and PRs
-              // For 'pull_request_review_comment', use payload.pull_request.number
-              targetNumber = (payload.issue && payload.issue.number) || (payload.pull_request && payload.pull_request.number);
+              targetNumber = payload.issue.number;
 
               console.log(`Checking comment on #${targetNumber}`);
 
-            } else if (eventName === 'pull_request' || eventName === 'pull_request_target') {
+            } else if (eventName === 'pull_request_target') {
               // Case B: PR Opened/Edited
               // Check Title only (standard practice to avoid noise from long descriptions)
               const target = payload.pull_request;
-              textToCheck = target.title.toLowerCase();
+              textToCheck = (target.title || "").toLowerCase();
               targetNumber = target.number;
               console.log(`Checking PR title for #${targetNumber}`);
 
@@ -78,11 +83,11 @@ jobs:
               targetNumber = target.number;
               if (action === 'opened') {
                 // Check Title + Body if issue newly opened
-                textToCheck = (target.title + " " + (target.body || "")).toLowerCase();
+                textToCheck = ((target.title || "") + " " + (target.body || "")).toLowerCase();
                 console.log(`Issue Opened: Checking Title + Body for #${targetNumber}`);
               } else {
                 // Check Title only if issue edited
-                textToCheck = target.title.toLowerCase();
+                textToCheck = (target.title || "").toLowerCase();
                 console.log(`Issue Edited: Checking Title ONLY for #${targetNumber}`);
               }
             }
@@ -109,7 +114,7 @@ jobs:
             const labelsToAdd = new Set(); // Use Set to prevent duplicate labels
 
             // --- 4. Match Keywords ---
-            const isCommentEvent = (eventName === 'issue_comment' || eventName === 'pull_request_review_comment');
+            const isCommentEvent = eventName === 'issue_comment';
             function escapeRegExp(string) {
               return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             }

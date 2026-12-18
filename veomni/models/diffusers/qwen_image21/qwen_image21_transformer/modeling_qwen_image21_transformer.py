@@ -24,7 +24,6 @@ import copy
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import chain, groupby, repeat
 from math import prod
 from numbers import Integral
 
@@ -56,11 +55,11 @@ from veomni.distributed.sequence_parallel import (
 from veomni.models.modeling_base import VeOmniPreTrainedModel
 from veomni.ops import VeomniOp
 
+from ..layout import TOKENS_PER_SLOT, prompt_segments
 from .configuration_qwen_image21_transformer import QWEN_IMAGE21_MODEL_FIELDS, QwenImage21Transformer2DConfig
 
 
 _SUPPORTED_ATTENTION = frozenset({"eager", "veomni_eager", "sdpa", "veomni_sdpa"})
-_LATENT_TOKENS_PER_IMAGE_SLOT = 4
 
 
 class _RotaryTable:
@@ -213,37 +212,33 @@ class QwenImage21OutputNorm(nn.Module):
         return self.norm(hidden_states) * (1 + select_modulation(scale, target_mask))
 
 
-def _prefix_segments(image_tokens, image_lengths):
-    """Split the prefix into causal text runs and separate bidirectional images."""
-    if sum(image_lengths) != sum(image_tokens):
-        raise ValueError("img_shapes must account for all image tokens in img_mask.")
-    image_ids = chain.from_iterable(repeat(index, length) for index, length in enumerate(image_lengths[:-1]))
-    prefix_ids = (next(image_ids) if is_image else -1 for is_image in image_tokens[: -image_lengths[-1]])
-    segments = []
-    start = 0
-    for image_id, tokens in groupby(prefix_ids):
-        end = start + sum(1 for _ in tokens)
-        segments.append((start, end, image_id < 0))
-        start = end
-    return segments
-
-
 def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_shapes, img_mask, text_mask):
-    """Interleave text and latents before running the Transformer blocks."""
+    """Use the same validated reference boundaries for interleaving, attention and RoPE."""
+    shapes = img_shapes[0]
+    segments = prompt_segments(img_mask[0, : encoder_hidden_states.shape[1]].tolist(), shapes[:-1])
+    prefix_length = segments[-1][1] if segments else 0
+    length = prefix_length + prod(shapes[-1])
     hidden_states = model.img_in(hidden_states)
     context = model.txt_in(encoder_hidden_states)
-    repeats = torch.where(img_mask[0], _LATENT_TOKENS_PER_IMAGE_SLOT, 1)
-    image_mask = torch.repeat_interleave(img_mask[0], repeats)
-    image_tokens = image_mask.tolist()
-    image_lengths = [prod(shape) for shape in img_shapes[0]]
-    target_tokens = image_lengths[-1]
-    segments = _prefix_segments(image_tokens, image_lengths)
-    target_slots = target_tokens // _LATENT_TOKENS_PER_IMAGE_SLOT
-    joint = torch.cat([context, context.new_zeros(context.shape[0], target_slots, context.shape[2])], dim=1)
-    joint = joint.repeat_interleave(repeats, dim=1)
-    joint[:, image_mask] = hidden_states
-    length = joint.shape[1]
-    prefix_length = length - target_tokens
+    key_valid = None
+    if text_mask is not None:
+        key_valid = torch.ones(context.shape[0], length, dtype=torch.bool, device=context.device)
+
+    parts, image_tokens = [], []
+    slot = latent = 0
+    for start, end, is_text in [*segments, (prefix_length, length, False)]:
+        size = end - start
+        image_tokens.extend([not is_text] * size)
+        if is_text:
+            parts.append(context[:, slot : slot + size])
+            if key_valid is not None:
+                key_valid[:, start:end] = text_mask[:, slot : slot + size]
+            slot += size
+        else:
+            parts.append(hidden_states[:, latent : latent + size])
+            latent += size
+            slot += size // TOKENS_PER_SLOT
+    joint = torch.cat(parts, dim=1)
     rotary = model.pos_embed(img_shapes[0], image_tokens, device=hidden_states.device)
     timestep = timestep.to(hidden_states.dtype)
     modulation_mask = None
@@ -252,12 +247,6 @@ def joint_forward(model, hidden_states, encoder_hidden_states, timestep, img_sha
         modulation_mask = torch.arange(length, device=joint.device) >= prefix_length
     temb = model.time_text_embed(timestep, hidden_states)
     modulation = model.modulation(temb)
-    key_valid = None
-    if text_mask is not None:
-        key_valid = torch.ones(context.shape[0], length, dtype=torch.bool, device=joint.device)
-        text_positions = (~image_mask).nonzero(as_tuple=True)[0]
-        vlm_text = ~img_mask[0][: text_mask.shape[1]]
-        key_valid[:, text_positions] = text_mask.bool()[:, vlm_text]
     parallel = get_parallel_state()
     block_modulation_mask = modulation_mask
     if parallel.ulysses_enabled:
@@ -468,15 +457,17 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
     ):
         img_shapes = self._normalize_img_shapes(img_shapes)
         target_tokens = prod(img_shapes[0][-1])
-        if target_tokens % 4:
+        if target_tokens % TOKENS_PER_SLOT:
             raise ValueError("The target grid must contain a multiple of four latent tokens.")
-        if img_mask.ndim != 2 or img_mask.shape[1] != encoder_hidden_states.shape[1] + target_tokens // 4:
+        target_slots = target_tokens // TOKENS_PER_SLOT
+        if img_mask.ndim != 2 or img_mask.shape[1] != encoder_hidden_states.shape[1] + target_slots:
             raise ValueError("img_mask must include the prompt positions followed by target_tokens / 4 image slots.")
-        if not bool(img_mask[:, -target_tokens // 4 :].all()):
+        img_mask = img_mask.to(device="cpu", dtype=torch.bool)
+        if not img_mask[:, -target_slots:].all():
             raise ValueError("The trailing img_mask slots must all represent the target image.")
         if len(img_shapes) != hidden_states.shape[0] or any(shape != img_shapes[0] for shape in img_shapes):
             raise ValueError("A tensor batch must have the same image layout; use list batches for different layouts.")
-        if not torch.equal(img_mask.bool(), img_mask[:1].bool().expand_as(img_mask)):
+        if not torch.equal(img_mask, img_mask[:1].expand_as(img_mask)):
             raise ValueError("A tensor batch must share img_mask; use list batches for different layouts.")
         if hidden_states.shape[1] != sum(prod(shape) for shape in img_shapes[0]):
             raise ValueError("hidden_states must contain all condition-image latents followed by target latents.")
@@ -486,7 +477,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
             encoder_hidden_states.to(self.dtype),
             timestep,
             img_shapes,
-            img_mask.bool(),
+            img_mask,
             encoder_hidden_states_mask,
         )
         return Transformer2DModelOutput(sample=output) if return_dict else (output,)

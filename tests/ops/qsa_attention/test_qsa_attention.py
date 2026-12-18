@@ -388,7 +388,9 @@ def test_qwen4_exp_attention_layer_tilelang_matches_fp32_reference():
 
     seq_len = 64
     packed_boundary = 17
-    rotary_dim = int(config.head_dim * config.partial_rotary_factor)
+    # transformers 5.24.1 dropped the flat `partial_rotary_factor` attribute and
+    # reads it out of `rope_parameters` instead, as this repo's modeling does.
+    rotary_dim = int(config.head_dim * (config.rope_parameters or {}).get("partial_rotary_factor", 1.0))
     position_embeddings = (
         torch.ones(1, seq_len, rotary_dim, device=DEVICE),
         torch.zeros(1, seq_len, rotary_dim, device=DEVICE),

@@ -37,16 +37,15 @@ from veomni.models.seed_omni.graphs.generation_graph import FSM_SIGNAL_KEY
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.base.llm_packing import scatter_llm_hidden_states
 from veomni.models.seed_omni.modules.base.sp_shard import sp_local_len, sp_valid_in_window
-from veomni.models.seed_omni.modules.qwen3omni.audio.accelerated.accelerated import _scatter_audio_window
 from veomni.models.seed_omni.modules.qwen3omni.audio.configuration import Qwen3OmniAudioEncoderConfig
 from veomni.models.seed_omni.modules.qwen3omni.audio.modeling import (
     Qwen3OmniAudioEncoder,
+    _scatter_audio_window,
     audio_output_lengths,
     encode_qwen3omni_audio_items,
 )
 from veomni.models.seed_omni.modules.qwen3omni.audio.processing import _OMNI_MEL_LEN, Qwen3OmniAudioPreprocessor
 from veomni.models.seed_omni.modules.qwen3omni.carrier import TALKER_CODES_KEY, is_thinker_input
-from veomni.models.seed_omni.modules.qwen3omni.codec.accelerated.accelerated import Qwen3OmniCodecAccelerated
 from veomni.models.seed_omni.modules.qwen3omni.codec.configuration import Qwen3OmniCodecConfig
 from veomni.models.seed_omni.modules.qwen3omni.codec.modeling import (
     SIGNAL_AUDIO_DONE,
@@ -55,23 +54,15 @@ from veomni.models.seed_omni.modules.qwen3omni.codec.modeling import (
     _as_mono_batch,
 )
 from veomni.models.seed_omni.modules.qwen3omni.codec.processing import Qwen3OmniCodecPreprocessor
-from veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated import (
-    Qwen3OmniLlmAccelerated,
-    _fold_fsdp_dummy_anchors,
-    _qwen3omni_modality_groups,
-)
 from veomni.models.seed_omni.modules.qwen3omni.llm.configuration import Qwen3OmniLlmConfig
 from veomni.models.seed_omni.modules.qwen3omni.llm.modeling import (
     THINKER_EMBED,
     THINKER_HIDDEN,
     Qwen3OmniLlm,
+    _fold_fsdp_dummy_anchors,
+    _qwen3omni_modality_groups,
     pack_qwen3omni_conversations_for_forward,
     qwen3omni_vision_position_ids,
-)
-from veomni.models.seed_omni.modules.qwen3omni.talker.accelerated.accelerated import (
-    _talker_prompt,
-    _target_codes,
-    _thinker_traces,
 )
 from veomni.models.seed_omni.modules.qwen3omni.talker.configuration import Qwen3OmniTalkerConfig
 from veomni.models.seed_omni.modules.qwen3omni.talker.modeling import (
@@ -80,20 +71,17 @@ from veomni.models.seed_omni.modules.qwen3omni.talker.modeling import (
     _chatml_turns,
     _speech_prefix_length,
     _speech_span_end,
+    _talker_prompt,
+    _target_codes,
+    _thinker_traces,
     collect_media_metadata,
-)
-from veomni.models.seed_omni.modules.qwen3omni.text_encoder.accelerated.accelerated import (
-    Qwen3OmniTextEncoderAccelerated,
-    _stash_talker_prompts,
-)
-from veomni.models.seed_omni.modules.qwen3omni.text_encoder.accelerated.accelerated import (
-    TrainingMixin as Qwen3OmniTrainingMixin,
 )
 from veomni.models.seed_omni.modules.qwen3omni.text_encoder.chat_template import Qwen3OmniChatTemplate
 from veomni.models.seed_omni.modules.qwen3omni.text_encoder.configuration import Qwen3OmniTextEncoderConfig
 from veomni.models.seed_omni.modules.qwen3omni.text_encoder.modeling import (
     PromptSegment,
     Qwen3OmniTextEncoder,
+    _stash_talker_prompts,
     talker_prompt_segments,
     talker_supervised_mask,
 )
@@ -109,7 +97,7 @@ from veomni.models.seed_omni.modules.qwen3omni.vision.processing import (
     Qwen3OmniVisionPreprocessor,
     _second_per_grid,
 )
-from veomni.models.seed_omni.modules.text_encoder.accelerated.accelerated import TrainingMixin as BaseTrainingMixin
+from veomni.models.seed_omni.modules.text_encoder.modeling import TextEncoder as BaseTextEncoder
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
 from veomni.models.transformers.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoePreTrainedModelForConditionalGeneration as _Upstream,
@@ -267,6 +255,14 @@ def test_audio_preprocessor_encoder_and_sp_scatter():
     assert model._check_and_adjust_attn_implementation("sdpa") == "sdpa"
     assert model.forward(input_features=None, feature_lens=None) == {"audio_embeds": None}
 
+    # Empty audio batches must return non-empty kwargs for FSDP2 root pre-forward compatibility.
+    text_only_conv = [[ConversationItem(type="text", value=torch.tensor([1, 2]), role="user")]]
+    empty_pre = model.forward_pre(conversation_list=text_only_conv)
+    assert empty_pre == {"input_features": None}
+    empty_fwd = model.forward(**empty_pre)
+    assert empty_fwd == {"audio_embeds": None}
+    assert model.forward_post(**empty_fwd) == {"conversation_list": text_only_conv}
+
     items = [
         ConversationItem(type="audio", value=torch.randn(m, NUM_MEL_BINS), role="user", meta={_OMNI_MEL_LEN: m})
         for m in (13, 100, 201)
@@ -327,11 +323,9 @@ def test_text_encoder_untied_tts_embeds_and_decode():
     with torch.no_grad():
         assert torch.equal(module.tts_embeds(), module.embed_tokens(torch.tensor([[1, 2, 3]])))
 
-    assert "_prepare_decode_inputs" in Qwen3OmniTrainingMixin.__dict__
-    assert Qwen3OmniTrainingMixin._prepare_decode_inputs is not BaseTrainingMixin._prepare_decode_inputs
-    accel = Qwen3OmniTextEncoderAccelerated(
-        Qwen3OmniTextEncoderConfig(vocab_size=64, hidden_size=8, tie_word_embeddings=False)
-    )
+    assert "_prepare_decode_inputs" in Qwen3OmniTextEncoder.__dict__
+    assert Qwen3OmniTextEncoder._prepare_decode_inputs is not BaseTextEncoder._prepare_decode_inputs
+    accel = Qwen3OmniTextEncoder(Qwen3OmniTextEncoderConfig(vocab_size=64, hidden_size=8, tie_word_embeddings=False))
     sample = [
         ConversationItem(
             type="text", value=torch.zeros(2, 8), role="user", meta={"labels": torch.zeros(2, dtype=torch.long)}
@@ -488,10 +482,10 @@ def _pack(sample):
     return pack_qwen3omni_conversations_for_forward([sample], torch.device("cpu"), MERGE, POS_PER_SEC)
 
 
-def _accelerated_llm(**config_overrides) -> Qwen3OmniLlmAccelerated:
+def _accelerated_llm(**config_overrides) -> Qwen3OmniLlm:
     torch.manual_seed(0)
     text_config = {**TINY_TEXT_CONFIG, **config_overrides.pop("text_config", {})}
-    return Qwen3OmniLlmAccelerated(
+    return Qwen3OmniLlm(
         Qwen3OmniLlmConfig(ops_implementation=make_eager_ops_config(), text_config=text_config, **config_overrides)
     ).eval()
 
@@ -679,10 +673,10 @@ def test_llm_sp_sharded_handoff_regressions():
     gathered = {"called": False}
     with (
         mock.patch(
-            "veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated.gather_sp_sharded_groups",
+            "veomni.models.seed_omni.modules.qwen3omni.llm.modeling.gather_sp_sharded_groups",
             side_effect=lambda *_, **__: gathered.__setitem__("called", True),
         ),
-        mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated.get_parallel_state") as ps,
+        mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.modeling.get_parallel_state") as ps,
         mock.patch.object(module, "_normalize_visual_inputs", side_effect=lambda e, m, d, **_: (e, m, d)),
     ):
         ps.return_value.sp_size, ps.return_value.sp_group = 2, object()
@@ -707,9 +701,7 @@ def test_llm_sp_sharded_handoff_regressions():
     ]
     module._pack_inputs_embeds_shape = torch.tensor([[4], [3]])
     for rank in range(2):
-        with mock.patch(
-            "veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated.get_parallel_state"
-        ) as ps:
+        with mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.modeling.get_parallel_state") as ps:
             ps.return_value.sp_size, ps.return_value.sp_rank, ps.return_value.sp_group = 2, rank, object()
             ps.return_value.skip_sp_gather_between_modules = True
             module._conversation_carrier = [sample]
@@ -721,7 +713,7 @@ def test_llm_sp_sharded_handoff_regressions():
     traced_mod = _accelerated_llm(collect_thinker_states=True, accept_hidden_layer=1)
     one_tok = [ConversationItem(type="text", value=torch.randn(1, hidden), role="user", meta={_OMNI_TOKEN_LEN: 2})]
     traced_mod._conversation_carrier, traced_mod._pack_inputs_embeds_shape = [one_tok], torch.tensor([[2]])
-    with mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated.get_parallel_state") as ps:
+    with mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.modeling.get_parallel_state") as ps:
         ps.return_value.sp_size, ps.return_value.sp_rank, ps.return_value.sp_group = 2, 0, object()
         ps.return_value.skip_sp_gather_between_modules = True
         traced_mod.forward_post(
@@ -744,7 +736,7 @@ def test_llm_sp_sharded_handoff_regressions():
                 None,
             ),
         ),
-        mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.accelerated.accelerated.get_parallel_state") as ps,
+        mock.patch("veomni.models.seed_omni.modules.qwen3omni.llm.modeling.get_parallel_state") as ps,
     ):
         ps.return_value.sp_size, ps.return_value.fsdp_enabled, ps.return_value.skip_sp_gather_between_modules = (
             1,
@@ -978,8 +970,9 @@ def test_talker_generate_fsdp_converter_and_carrier_helpers(monkeypatch):
     monkeypatch.setattr(
         module,
         "generate_codes",
-        lambda prompt, kwargs, media_metadata=None: seen.__setitem__("meta", media_metadata)
-        or torch.randint(0, 100, (num_groups, 12)),
+        lambda prompt, kwargs, media_metadata=None: (
+            seen.__setitem__("meta", media_metadata) or torch.randint(0, 100, (num_groups, 12))
+        ),
     )
     conv = [
         ConversationItem(type="text", value=torch.zeros(1), role="user"),
@@ -1237,7 +1230,7 @@ def test_codec_config_encode_decode_generate_and_preprocessor():
     with pytest.raises(ValueError, match="would retime it"):
         AudioMetadata(sampling_rate=22050, num_samples=22050).resampled_to(24000, 48000)
 
-    accel = Qwen3OmniCodecAccelerated(_tiny_codec_config()).eval()
+    accel = Qwen3OmniCodec(_tiny_codec_config()).eval()
     short, long = _assistant_audio(0.04), _assistant_audio(0.09)
     with torch.no_grad():
         inputs = accel.pre_forward(method="encode", conversation_list=[[user, short], [long]])
@@ -1258,7 +1251,7 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
 
     from veomni.distributed.parallel_state import clear_parallel_state
     from veomni.distributed.utils import sort_fqn_by_submodule_first
-    from veomni.models.seed_omni.accelerated.utils.dispatch import call_graph_endpoint
+    from veomni.models.seed_omni.utils.dispatch import call_graph_endpoint
     from veomni.utils.device import (
         IS_CUDA_AVAILABLE,
         IS_NPU_AVAILABLE,
@@ -1276,7 +1269,7 @@ def test_codec_encode_with_fsdp2_quantizer_sharded(tmp_path):
     )
     try:
         device = f"{get_device_type()}:0"
-        module = Qwen3OmniCodecAccelerated(_tiny_codec_config()).eval().to(device)
+        module = Qwen3OmniCodec(_tiny_codec_config()).eval().to(device)
         mesh = init_device_mesh(get_device_type(), (1,))
         wrap_targets = set(module._no_split_modules)
         by_fqn = {fqn: mod for fqn, mod in module.named_modules() if type(mod).__name__ in wrap_targets}

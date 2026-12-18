@@ -30,8 +30,7 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.data.data_collator import MainCollator
 from veomni.distributed.parallel_state import _init_parallel_state, clear_parallel_state, use_parallel_state
 from veomni.models.configuration_base import get_veomni_config_class
-from veomni.models.seed_omni import OMNI_ACCELERATED_MODEL_REGISTRY, OMNI_CONFIG_REGISTRY
-from veomni.models.seed_omni.accelerated.utils.executor import TrainNodeRunner
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
 from veomni.models.seed_omni.configuration_omni import OmniConfig
 from veomni.models.seed_omni.modeling_omni import OmniModel
 from veomni.models.seed_omni.modules.base.sp_shard import sp_local_len, sp_valid_in_window
@@ -39,6 +38,7 @@ from veomni.models.seed_omni.modules.qwen3.hf_layout import QWEN3_HF_LAYOUT
 from veomni.models.seed_omni.modules.qwen3.text_encoder.chat_template import Qwen3ChatTemplate
 from veomni.models.seed_omni.modules.qwen3.text_encoder.configuration import Qwen3TextEncoderConfig
 from veomni.models.seed_omni.utils.conversation import _OMNI_TOKEN_LEN, ConversationItem
+from veomni.models.seed_omni.utils.executor import TrainNodeRunner
 from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -153,8 +153,8 @@ def _monolithic_and_split_qwen3(
     torch.manual_seed(2026)
     monolithic = Qwen3ForCausalLM(hf_cfg).to(device=device, dtype=dtype)
 
-    Qwen3TextEncoderAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_text_encoder"]()
-    Qwen3LlmAcc = OMNI_ACCELERATED_MODEL_REGISTRY["qwen3_llm"]()
+    Qwen3TextEncoderAcc = OMNI_MODEL_REGISTRY["qwen3_text_encoder"]()
+    Qwen3LlmAcc = OMNI_MODEL_REGISTRY["qwen3_llm"]()
     Qwen3LlmConfig = OMNI_CONFIG_REGISTRY["qwen3_llm"]()
 
     te_cfg = Qwen3TextEncoderConfig(

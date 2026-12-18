@@ -41,11 +41,18 @@ from veomni.models.transformers.deepseek_v3.checkpoint_tensor_converter import (
 )
 from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
     DeepseekV4CheckpointTensorConverter,
+    _decode_fp8_tensor,
     _dequantize_scaled_weight,
+    _extract_quant_config,
     _get_fp4_e2m1_table,
+    _get_fp8_decode_table,
     convert_deepseek_v4_checkpoint_key,
     create_deepseek_v4_checkpoint_tensor_converter,
     validate_deepseek_v4_export_quant_support,
+)
+from veomni.models.transformers.glm5_next.checkpoint_tensor_converter import (
+    Glm5NextCheckpointTensorConverter,
+    create_glm5_next_checkpoint_tensor_converter,
 )
 from veomni.models.transformers.glm_moe_dsa.checkpoint_tensor_converter import (
     GlmMoeDsaCheckpointTensorConverter,
@@ -73,6 +80,8 @@ from veomni.models.transformers.qwen3_vl_moe.checkpoint_tensor_converter import 
     Qwen3VLMoeCheckpointTensorConverter,
     create_qwen3_vl_moe_checkpoint_tensor_converter,
 )
+from veomni.ops import OpsSelection, SiteOverride
+from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +376,7 @@ _PER_EXPERT_CONVERTERS = pytest.mark.parametrize(
         Qwen3OmniMoeCheckpointTensorConverter,
         DeepseekV3CheckpointTensorConverter,
         GlmMoeDsaCheckpointTensorConverter,
+        Glm5NextCheckpointTensorConverter,
     ],
 )
 
@@ -656,6 +666,84 @@ class TestDeepseekV3ConverterFactory:
         assert converter.num_experts == 8
 
 
+class TestGlm5NextConverter:
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_factory_reads_routed_expert_count_from_text_or_flat_config(self):
+        flat = SimpleNamespace(config=SimpleNamespace(n_routed_experts=8))
+        converter = create_glm5_next_checkpoint_tensor_converter(flat)
+        assert isinstance(converter, Glm5NextCheckpointTensorConverter)
+        assert converter.num_experts == 8
+
+        nested = SimpleNamespace(config=SimpleNamespace(text_config=SimpleNamespace(n_routed_experts=16)))
+        converter = create_glm5_next_checkpoint_tensor_converter(nested)
+        assert converter.num_experts == 16
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_rejects_fp8_release_scale_before_silent_cast(self):
+        converter = Glm5NextCheckpointTensorConverter(num_experts=2)
+        name = "model.layers.0.self_attn.q_b_proj.weight_scale_inv"
+
+        assert converter.can_handle(name)
+        with pytest.raises(ValueError, match="Convert the checkpoint to BF16"):
+            converter.convert(name, torch.ones(1))
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_per_expert_checkpoint_loads_into_fused_experts(self, tmp_path, monkeypatch):
+        """Released Flash checkpoints may ship per-expert routed experts under language_model."""
+        monkeypatch.setenv("MODELING_BACKEND", "veomni")
+        from safetensors.torch import save_file
+
+        from tests.models.tiny_configs import tiny_glm5_next_config
+        from tests.tools.training_utils import make_eager_ops_config
+        from veomni.models.auto import build_foundation_model
+        from veomni.models.checkpoint.weights import load_model_weights
+
+        model = build_foundation_model(
+            config_path=tiny_glm5_next_config(),
+            weights_path=None,
+            torch_dtype="float32",
+            init_device="cpu",
+            ops_implementation=make_eager_ops_config(),
+        )
+        generator = torch.Generator().manual_seed(0)
+        expected = {name: torch.randn(param.shape, generator=generator) for name, param in model.state_dict().items()}
+
+        on_disk = {}
+        for name, tensor in expected.items():
+            if name.endswith(".mlp.experts.gate_up_proj"):
+                prefix = name.removesuffix(".gate_up_proj")
+                gate, up = tensor.chunk(2, dim=1)
+                for expert in range(tensor.shape[0]):
+                    on_disk[f"{prefix}.{expert}.gate_proj.weight"] = gate[expert].contiguous()
+                    on_disk[f"{prefix}.{expert}.up_proj.weight"] = up[expert].contiguous()
+            elif name.endswith(".mlp.experts.down_proj"):
+                prefix = name.removesuffix(".down_proj")
+                for expert in range(tensor.shape[0]):
+                    on_disk[f"{prefix}.{expert}.down_proj.weight"] = tensor[expert].contiguous()
+            else:
+                on_disk[name] = tensor
+        assert not any(name.endswith((".gate_up_proj", ".experts.down_proj")) for name in on_disk)
+
+        model.config.save_pretrained(tmp_path)
+        save_file(on_disk, str(tmp_path / "model.safetensors"))
+        loaded = build_foundation_model(
+            config_path=str(tmp_path),
+            weights_path=None,
+            torch_dtype="float32",
+            init_device="cpu",
+            ops_implementation=make_eager_ops_config(),
+        )
+        # Standalone post-#1464 modeling lives in one shared module (no _gpu/_npu suffix).
+        assert type(model).__module__ == "veomni.models.transformers.glm5_next.modeling_glm5_next"
+        assert type(loaded).__module__ == type(model).__module__
+        load_model_weights(loaded, str(tmp_path), init_device="cpu")
+
+        loaded_state = loaded.state_dict()
+        assert loaded_state.keys() == expected.keys()
+        mismatched = [name for name, tensor in loaded_state.items() if not torch.equal(tensor, expected[name])]
+        assert mismatched == []
+
+
 class TestGlmMoeDsaConverter:
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_factory_reads_routed_expert_count(self):
@@ -924,6 +1012,47 @@ class TestDeepseekV4ConverterConvert:
         restored = maybe_convert_checkpoint_tensor(source, exported[source], converter)
         assert restored.name == target
         assert torch.equal(restored.tensor, weight)
+
+    def test_export_uses_effective_moe_qat_dtype(self):
+        ops = SimpleNamespace(
+            linear_implementation="eager",
+            gated_mlp_implementation="eager",
+            moe_implementation=OpsSelection(name="qat", kwargs={"dtype": "fp8"}),
+        )
+        config = SimpleNamespace(
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            layer_types=["sliding_attention"],
+            ops_config=ops,
+            expert_dtype="fp4",
+            quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+        )
+
+        _quant_cfg, _block_size, expert_dtype, _has_quant = _extract_quant_config(config)
+
+        assert expert_dtype == "fp8"
+
+    def test_export_rejects_mixed_effective_moe_qat_dtypes(self):
+        ops = SimpleNamespace(
+            linear_implementation="eager",
+            gated_mlp_implementation="eager",
+            moe_implementation=OpsSelection(
+                name="qat",
+                kwargs={"dtype": "fp8"},
+                overrides=[SiteOverride(site=r"layers\.1\.experts", kwargs={"dtype": "fp4"})],
+            ),
+        )
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            num_nextn_predict_layers=0,
+            layer_types=["sliding_attention", "sliding_attention"],
+            ops_config=ops,
+            expert_dtype="fp4",
+            quantization_config={"expert_dtype": "fp4", "weight_block_size": [128, 128]},
+        )
+
+        with pytest.raises(ValueError, match="requires one expert dtype"):
+            _extract_quant_config(config)
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     @pytest.mark.parametrize(
@@ -1196,8 +1325,12 @@ class TestDeepseekV4ConverterConvert:
     def test_validate_deepseek_v4_export_quant_support_preflight(self, monkeypatch):
         from veomni.models.transformers.deepseek_v4 import export_quant
 
-        monkeypatch.setattr(export_quant, "IS_CUDA_AVAILABLE", True)
-        monkeypatch.setattr(export_quant, "get_gpu_compute_capability", lambda: 89)
+        error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
+        monkeypatch.setattr(
+            export_quant,
+            "FP8_QUANTIZER_REQUIREMENT",
+            SimpleNamespace(check=lambda: (_ for _ in ()).throw(error)),
+        )
 
         # Unquantized mapping (no .scale keys) succeeds on non-SM90
         validate_deepseek_v4_export_quant_support({"layers.0.attn.wq_a.weight": 1, "embed.weight": 1})
@@ -1215,12 +1348,28 @@ class TestDeepseekV4ConverterConvert:
             )
 
         # On SM90+, preflight validation succeeds
-        monkeypatch.setattr(export_quant.torch.version, "hip", None, raising=False)
-        monkeypatch.setattr(export_quant, "get_gpu_compute_capability", lambda: 90)
+        monkeypatch.setattr(export_quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
         validate_deepseek_v4_export_quant_support(scaled_mapping)
         DeepseekV4CheckpointTensorConverter(num_experts=NUM_EXPERTS).validate_export_support(
             fqn_to_index_mapping=scaled_mapping
         )
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_validate_deepseek_v4_export_quant_support_on_amd(self, monkeypatch):
+        """FP8 export passes on gfx942; FP4 experts still need an SM90+ NVIDIA GPU."""
+        from veomni.models.transformers.deepseek_v4 import export_quant
+
+        monkeypatch.setattr(export_quant, "FP8_QUANTIZER_REQUIREMENT", SimpleNamespace(check=lambda: None))
+        error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
+        monkeypatch.setattr(export_quant, "require_tilelang_sm90", lambda device=None: (_ for _ in ()).throw(error))
+        expert_mapping = {"layers.0.ffn.experts.0.w1.weight": 1, "layers.0.ffn.experts.0.w1.scale": 1}
+
+        validate_deepseek_v4_export_quant_support({"layers.0.attn.wq_a.weight": 1, "layers.0.attn.wq_a.scale": 1})
+        fp8_experts = SimpleNamespace(config=SimpleNamespace(expert_dtype="fp8"), _veomni_fqn_to_index_mapping=None)
+        validate_deepseek_v4_export_quant_support(expert_mapping, model=fp8_experts)
+        fp4_experts = SimpleNamespace(config=SimpleNamespace(expert_dtype="fp4"), _veomni_fqn_to_index_mapping=None)
+        with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
+            validate_deepseek_v4_export_quant_support(expert_mapping, model=fp4_experts)
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_checkpoint_manager_skips_sm90_preflight_on_legacy_save_routes(self, monkeypatch):
@@ -1228,8 +1377,12 @@ class TestDeepseekV4ConverterConvert:
         from veomni.models.transformers.deepseek_v4 import export_quant
         from veomni.utils import save_safetensor_utils
 
-        monkeypatch.setattr(export_quant, "IS_CUDA_AVAILABLE", True)
-        monkeypatch.setattr(export_quant, "get_gpu_compute_capability", lambda: 89)
+        error = RuntimeError("requires an SM90 or later NVIDIA CUDA GPU")
+        monkeypatch.setattr(
+            export_quant,
+            "FP8_QUANTIZER_REQUIREMENT",
+            SimpleNamespace(check=lambda: (_ for _ in ()).throw(error)),
+        )
         monkeypatch.setattr("veomni.models.checkpoint.manager.build_checkpointer", lambda **kwargs: object())
 
         scaled_mapping = {"layers.0.attn.wq_a.weight": 1, "layers.0.attn.wq_a.scale": 1}
@@ -1287,6 +1440,52 @@ class TestDeepseekV4ConverterConvert:
             assert first is second
         finally:
             _get_fp4_e2m1_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    @pytest.mark.parametrize(
+        "fp8_dtype",
+        [
+            dtype
+            for dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e8m0fnu", None))
+            if dtype is not None
+        ],
+    )
+    def test_fp8_lookup_table_matches_native_cast_and_reuses_cache(self, fp8_dtype):
+        _get_fp8_decode_table.cache_clear()
+        try:
+            raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(fp8_dtype)
+            # Populate the cache inside inference_mode first to verify the cached
+            # table is never tagged as an inference tensor in later training steps.
+            with torch.inference_mode():
+                first = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert not first.is_inference()
+            # Exercise both contiguous inputs and strided non-contiguous slices.
+            for sample in (raw, raw[:, ::2]):
+                decoded = _decode_fp8_tensor(sample)
+                expected = sample.float()
+                assert not decoded.is_inference()
+                assert decoded.shape == expected.shape
+                assert torch.equal(decoded.view(torch.int32), expected.view(torch.int32))
+            second = _get_fp8_decode_table(fp8_dtype, torch.device("cpu"))
+            assert first is second
+            # Downstream training autograd can save the decoded tensor for backward.
+            scale = torch.ones((16, 16), requires_grad=True)
+            (_decode_fp8_tensor(raw).nan_to_num(0.0) * scale).sum().backward()
+            assert scale.grad is not None
+        finally:
+            _get_fp8_decode_table.cache_clear()
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
+    @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU FP8/UE8M0 dequant integration test requires Ascend NPU")
+    def test_dequantizes_scaled_fp8_weight_on_npu(self):
+        weight_cpu = _to_fp8(torch.arange(16, dtype=torch.float32).reshape(4, 4))
+        scale_cpu = torch.tensor([[1.0, 2.0], [4.0, 8.0]], dtype=torch.float32).to(torch.float8_e8m0fnu)
+        expected = _dequantize_scaled_weight(weight_cpu, scale_cpu)
+
+        weight_npu = weight_cpu.view(torch.uint8).to("npu").view(weight_cpu.dtype)
+        scale_npu = scale_cpu.view(torch.uint8).to("npu").view(scale_cpu.dtype)
+        actual = _dequantize_scaled_weight(weight_npu, scale_npu).cpu()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dequantizes_conventional_int8_weight_without_unpacking(self):
@@ -2393,3 +2592,144 @@ class TestMiniMaxM3VLConverter:
         model_keys = set(model.state_dict())
         assert sorted(model_keys - converted) == []
         assert sorted(converted - model_keys) == []
+
+
+@pytest.mark.parametrize(
+    "thinker_text_prefix",
+    ["thinker.model.language_model", "thinker.model"],
+    ids=["nested-5.23+", "flat-pre-5.23"],
+)
+def test_moe_split_preserves_qwen3_omni_thinker_prefix(tmp_path: Path, thinker_text_prefix: str):
+    """``moe_split.py`` splits Qwen3-Omni thinker fused experts for both 5.23+ nested and pre-5.23 flat prefixes."""
+    import importlib.util
+
+    from safetensors.torch import load_file, save_file
+    from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
+
+    spec = importlib.util.spec_from_file_location(
+        "moe_split",
+        Path(__file__).resolve().parents[3] / "scripts" / "moe_ckpt_merge" / "moe_split.py",
+    )
+    moe_split = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(moe_split)
+
+    fused_dir = tmp_path / "fused"
+    split_dir = tmp_path / "split"
+    fused_dir.mkdir()
+
+    cfg = Qwen3OmniMoeConfig()
+    cfg.thinker_config.text_config.num_hidden_layers = 1
+    cfg.thinker_config.text_config.num_experts = 2
+    cfg.thinker_config.text_config.hidden_size = 8
+    cfg.thinker_config.text_config.moe_intermediate_size = 4
+    cfg.talker_config.text_config.num_hidden_layers = 0
+    cfg.save_pretrained(fused_dir)
+
+    gate_up = torch.arange(2 * 8 * 8, dtype=torch.bfloat16).reshape(2, 8, 8)
+    down = torch.arange(2 * 8 * 4, dtype=torch.bfloat16).reshape(2, 8, 4)
+    embed = torch.ones((16, 8), dtype=torch.bfloat16)
+    save_file(
+        {
+            f"{thinker_text_prefix}.embed_tokens.weight": embed,
+            f"{thinker_text_prefix}.layers.0.mlp.experts.gate_up_proj": gate_up,
+            f"{thinker_text_prefix}.layers.0.mlp.experts.down_proj": down,
+        },
+        str(fused_dir / "model.safetensors"),
+    )
+
+    moe_split.main(str(fused_dir), str(split_dir))
+    split_tensors = load_file(str(split_dir / "model.safetensors"))
+
+    assert (split_dir / "config.json").is_file()
+    assert f"{thinker_text_prefix}.layers.0.mlp.experts.gate_up_proj" not in split_tensors
+    assert f"{thinker_text_prefix}.layers.0.mlp.experts.down_proj" not in split_tensors
+    assert torch.equal(split_tensors[f"{thinker_text_prefix}.embed_tokens.weight"], embed)
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(
+            split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate
+        )
+        assert torch.equal(
+            split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up
+        )
+        assert torch.equal(split_tensors[f"{thinker_text_prefix}.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
+
+    flat_fused_dir = tmp_path / "flat_fused"
+    flat_split_dir = tmp_path / "flat_split"
+    flat_fused_dir.mkdir()
+    from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+
+    flat_cfg = Qwen3MoeConfig(num_hidden_layers=1, num_experts=2, hidden_size=8, moe_intermediate_size=4)
+    flat_cfg.save_pretrained(flat_fused_dir)
+    save_file(
+        {
+            "model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "model.layers.0.mlp.experts.down_proj": down,
+        },
+        str(flat_fused_dir / "model.safetensors"),
+    )
+    moe_split.main(str(flat_fused_dir), str(flat_split_dir))
+    flat_split_tensors = load_file(str(flat_split_dir / "model.safetensors"))
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up)
+        assert torch.equal(flat_split_tensors[f"model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j])
+
+    # VL wrapper checkpoint (model.language_model.layers.*) + nested split_hf_path inside merge_hf_path
+    from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeConfig
+
+    vl_fused_dir = tmp_path / "vl_fused"
+    vl_nested_split_dir = vl_fused_dir / "split_out"
+    vl_fused_dir.mkdir()
+    vl_cfg = Qwen3VLMoeConfig()
+    vl_cfg.text_config.num_hidden_layers = 1
+    vl_cfg.text_config.num_experts = 2
+    vl_cfg.text_config.hidden_size = 8
+    vl_cfg.text_config.moe_intermediate_size = 4
+    vl_cfg.save_pretrained(vl_fused_dir)
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "model.language_model.layers.0.mlp.experts.down_proj": down,
+        },
+        str(vl_fused_dir / "model.safetensors"),
+    )
+    # Run twice into a subdirectory of merge_hf_path: must not copy split_out into split_out/split_out
+    moe_split.main(str(vl_fused_dir), str(vl_nested_split_dir))
+    moe_split.main(str(vl_fused_dir), str(vl_nested_split_dir))
+    assert not (vl_nested_split_dir / "split_out").exists()
+    vl_split_tensors = load_file(str(vl_nested_split_dir / "model.safetensors"))
+    for j in range(2):
+        expected_gate, expected_up = gate_up[j].chunk(2, dim=0)
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.gate_proj.weight"], expected_gate
+        )
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.up_proj.weight"], expected_up
+        )
+        assert torch.equal(
+            vl_split_tensors[f"model.language_model.layers.0.mlp.experts.{j}.down_proj.weight"], down[j]
+        )
+
+    # Unmatched checkpoint keys must raise rather than silently saving unchanged fused tensors
+    unmatched_dir = tmp_path / "unmatched"
+    unmatched_dir.mkdir()
+    flat_cfg.save_pretrained(unmatched_dir)
+    save_file({"model.embed_tokens.weight": embed}, str(unmatched_dir / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="No fused or stacked MoE expert tensors matched"):
+        moe_split.main(str(unmatched_dir), str(tmp_path / "unmatched_out"))
+
+    # Transposed stock Qwen3-VL-MoE layout [E, H, 2*I] / [E, I, H] must be rejected rather than mis-chunked
+    transposed_dir = tmp_path / "vl_transposed"
+    transposed_dir.mkdir()
+    vl_cfg.save_pretrained(transposed_dir)
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": gate_up.transpose(1, 2).contiguous(),
+            "model.language_model.layers.0.mlp.experts.down_proj": down.transpose(1, 2).contiguous(),
+        },
+        str(transposed_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="Unexpected fused expert layout"):
+        moe_split.main(str(transposed_dir), str(tmp_path / "vl_transposed_out"))

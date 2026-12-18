@@ -212,3 +212,20 @@ def test_gate_allows_seed_omni_module_config_under_cp(monkeypatch):
         NotImplementedError, match="Context parallelism is not implemented for model type 'fake_module_a'"
     ):
         check_context_parallel_supported(FakeModuleAConfig(hidden_size=16))
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    ["deepseek_v41_llm", "deepseek_v41_mtp", "deepseek_v41_ngram", "deepseek_v41_text_encoder"],
+)
+def test_gate_allows_npu_dsv41_seed_omni_modules_under_cp(monkeypatch, model_type):
+    _enable_npu_cp(monkeypatch)
+
+    check_context_parallel_supported(SimpleNamespace(model_type=model_type))
+
+
+def test_gate_rejects_npu_dsv41_vision_under_cp(monkeypatch):
+    _enable_npu_cp(monkeypatch)
+
+    with pytest.raises(NotImplementedError, match="GPU-only"):
+        check_context_parallel_supported(SimpleNamespace(model_type="deepseek_v41_vision"))

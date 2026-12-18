@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import itertools
 from collections.abc import Callable
@@ -74,6 +74,7 @@ from veomni.ops import VeomniOp
 from veomni.utils import logging
 from veomni.utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin, MoeCausalLMOutputWithLogProbs
+from veomni.utils.moe_monitor import record_router_indices, register_external_record_router
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
 
@@ -1059,6 +1060,9 @@ class Qwen3_5MoeMLP(nn.Module):
 class Qwen3_5MoeExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
 
+    _veomni_supports_ep_replicas = True
+    _veomni_ep_load_balancer = None
+
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -1078,6 +1082,8 @@ class Qwen3_5MoeExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         unused = self.gate_up_proj.new_empty(0)
+        balance = self._veomni_ep_load_balancer
+        kwargs = {"load_balancer": balance} if balance is not None else {}
         return self.veomni_moe(
             hidden_states,
             top_k_weights,
@@ -1088,6 +1094,7 @@ class Qwen3_5MoeExperts(nn.Module):
             self.gate_up_proj,
             num_experts=self.num_experts,
             activation=self.activation,
+            **kwargs,
         )
 
 
@@ -1108,6 +1115,9 @@ class Qwen3_5MoeTopKRouter(nn.Module):
         router_top_value = router_top_value.to(router_logits.dtype)
         router_scores = router_top_value
         return router_logits, router_scores, router_indices
+
+
+register_external_record_router(Qwen3_5MoeTopKRouter)
 
 
 # ======================================================================
@@ -1149,6 +1159,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             routing_weights = routing_scores.gather(1, selected_experts)
             routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
             routing_weights = routing_weights.to(target_dtype)
+        record_router_indices(self.gate, selected_experts)
         expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
 
         shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
@@ -2765,15 +2776,29 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoePreTrainedModel, GenerationMixin):
             logits = self.lm_head(hidden_states)
 
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
+            if (
+                get_parallel_state().sp_enabled
+                and router_attention_mask is not None
+                and router_attention_mask.shape[-1] != outputs.last_hidden_state.shape[1]
+            ):
+                router_attention_mask = slice_input_tensor(
+                    router_attention_mask,
+                    dim=-1,
+                    padding=False,
+                    group=get_parallel_state().sp_group,
+                )
             aux_loss = self.load_balancing_loss(
                 outputs.router_logits,
                 self.config.num_experts,
                 self.config.num_experts_per_tok,
-                attention_mask,
+                router_attention_mask,
             )
             if isinstance(loss, torch.Tensor) and isinstance(aux_loss, torch.Tensor):
-                loss += self.config.router_aux_loss_coef * aux_loss.to(loss.device)
+                loss = loss + self.config.router_aux_loss_coef * aux_loss.to(loss.device)
 
         return MoeCausalLMOutputWithLogProbs(
             loss=loss,

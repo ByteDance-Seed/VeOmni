@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.qwen4_exp.modeling_qwen4_exp
-# Base-Transformers-Version: 5.16.1
+# Base-Transformers-Version: 5.24.1
 
 import itertools
 import math
@@ -858,7 +858,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
         if self.num_v_heads // self.num_k_heads > 1 and not (
-            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS and not use_precomputed_states
+            self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS
+            and not use_precomputed_states
+            and (self.veomni_chunk_gated_delta_rule.impl != "fla_npu" or self.num_v_heads // self.num_k_heads <= 4)
         ):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
@@ -2288,7 +2290,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 "allow_is_causal_skip": False,
             }
             causal_mask_mapping = {
-                "full_attention": None,
+                "indexed_attention": None,
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         # --- Patch.3 ---
@@ -2319,7 +2321,10 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # Keep it local to this forward so checkpoint recomputation can reuse it,
         # without retaining device tensors in the cross-batch host cache.
         qsa_metadata = None
-        if not cache_active and "full_attention" in getattr(self.config, "layer_types", ()):
+        if not cache_active and any(
+            layer_type in ("full_attention", "qwen_sparse_attention", "indexed_attention")
+            for layer_type in getattr(self.config, "layer_types", ())
+        ):
             qsa_metadata = prepare_qsa_metadata(
                 inputs_embeds.shape[0],
                 inputs_embeds.shape[1],
@@ -2572,7 +2577,7 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
             "allow_is_causal_skip": False,
         }
         causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
+            "indexed_attention": create_causal_mask(**mask_kwargs),
             "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
         }
         return causal_mask_mapping
@@ -3567,7 +3572,9 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             if sp_enabled:
                 raise ValueError("Qwen4-Exp Ulysses/CP requires precomputed position_ids from the data collator.")
             tensor_attention_mask = (
-                attention_mask.get("full_attention") if isinstance(attention_mask, dict) else attention_mask
+                attention_mask.get("indexed_attention", attention_mask.get("full_attention"))
+                if isinstance(attention_mask, dict)
+                else attention_mask
             )
             position_ids = self.compute_3d_position_ids(
                 input_ids=input_ids,
@@ -3750,8 +3757,12 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen4ExpCausalLMOutputWithLogProbs:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
         # --- Patch.1: Forward the packed position-id layout to the VLM model. ---
         position_ids_layout = kwargs.pop("qwen4_exp_position_ids_layout", None)
         # --- Patch.1 ---
@@ -3767,6 +3778,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             qwen4_exp_position_ids_layout=position_ids_layout,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -3796,8 +3808,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # the sequence-local padding mask that matches local router logits under
         # Ulysses, consistent with Qwen3.5-MoE.
         aux_loss = None
-        if kwargs.get("output_router_logits", False):
-            router_attention_mask = attention_mask
+        if output_router_logits:
+            router_attention_mask = (
+                attention_mask if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2 else None
+            )
             parallel_state = get_parallel_state()
             sp_enabled, sp_group, _, _ = _qwen4_exp_sequence_parallel_state(parallel_state)
             if (
@@ -4041,7 +4055,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             "allow_is_causal_skip": False,
         }
         causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
+            "indexed_attention": create_causal_mask(**mask_kwargs),
             "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
         }
         return causal_mask_mapping

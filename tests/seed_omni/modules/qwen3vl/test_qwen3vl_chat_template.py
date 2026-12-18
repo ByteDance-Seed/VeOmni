@@ -211,8 +211,8 @@ def test_video_split_feeds_the_packer_one_frame_per_visual():
     from veomni.models.seed_omni.modules.qwen3vl.vision.processing import _OMNI_GRID
     from veomni.models.seed_omni.processing_omni import OmniProcessor
 
-    preprocessor = Qwen3VLTextEncoderPreprocessor(_template(), packed_preprocess=True, spatial_merge_size=2)
-    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor})
+    preprocessor = Qwen3VLTextEncoderPreprocessor(_template(), spatial_merge_size=2)
+    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor}, hook_prefix="packed")
     sample = [
         ConversationItem(type="text", value="describe", role="user"),
         ConversationItem(type="video", value=torch.zeros(48, 8), role="user", meta={_OMNI_GRID: [3, 4, 4]}),

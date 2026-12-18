@@ -16,6 +16,7 @@ from veomni.distributed.parallel_state import get_parallel_state
 from veomni.models.modeling_base import VeOmniPreTrainedModel
 from veomni.utils.device import get_device_type
 
+from ..layout import TOKENS_PER_SLOT, prompt_segments
 from .cache_metadata import condition_fingerprint
 from .configuration_qwen_image21_condition import QwenImage21ConditionModelConfig
 from .vae_encoder import QwenImage21VAEEncoder
@@ -70,8 +71,6 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         base = config.base_model_path
         self._sigmas, self._timesteps, self._loss_weights = _build_training_schedule(config.num_train_timesteps)
         hub = dict(getattr(config, "_component_hub_kwargs", {}))
-        if config._commit_hash:
-            hub["revision"] = config._commit_hash
         self.vae_config, revision = QwenImage21VAEEncoder.load_config(
             base, subfolder=config.vae_subfolder, return_commit_hash=True, **hub
         )
@@ -208,7 +207,6 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                     "Qwen3-VL and VAE reference token counts differ after resizing. "
                     "Adjust the reference aspect ratio or training resolution."
                 )
-        model_inputs = model_inputs.to(self.text_encoder.device)
         image_shift = sum(max(height, width) for _, height, width in reference_shapes)
         text_budget = _MAX_TEXT_POSITIONS - 1 - image_shift + self._system_tokens
         text_mask = model_inputs.attention_mask[0].bool() & model_inputs.input_ids[0].ne(self._image_token_id)
@@ -233,6 +231,9 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             ]
             model_inputs.attention_mask[0, prompt_positions[-overflow:]] = 0
 
+        positions = model_inputs.attention_mask[0].nonzero(as_tuple=True)[0][self._system_tokens :]
+        image_mask = model_inputs.input_ids.index_select(1, positions).eq(self._image_token_id)
+        model_inputs = model_inputs.to(self.text_encoder.device)
         encoder_inputs = {"input_ids": model_inputs.input_ids, "attention_mask": model_inputs.attention_mask}
         if references:
             encoder_inputs.update(pixel_values=model_inputs.pixel_values, image_grid_thw=model_inputs.image_grid_thw)
@@ -250,9 +251,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
 
         with backbone.language_model.norm.register_forward_pre_hook(capture_pre_norm):
             backbone(**encoder_inputs, use_cache=False)
-        positions = model_inputs.attention_mask[0].nonzero(as_tuple=True)[0][self._system_tokens :]
-        embeddings = hidden_states.index_select(1, positions)
-        image_mask = model_inputs.input_ids.index_select(1, positions).eq(self._image_token_id)
+        embeddings = hidden_states.index_select(1, positions.to(hidden_states.device))
         return embeddings, image_mask
 
     def _encode_image(self, image):
@@ -402,11 +401,10 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                 if tuple(shape) != actual_shape:
                     raise ValueError("Cached reference grid does not match its VAE posterior.")
                 packed_refs.append(packed)
-            if int(image_mask.bool().sum()) * 4 != sum(ref.shape[1] for ref in packed_refs):
-                raise ValueError("Qwen3-VL reference image slots do not match the VAE reference latent count.")
+            image_mask = image_mask.to(device="cpu", dtype=torch.bool)
+            prompt_segments(image_mask[0].tolist(), ref_shapes)
             noisy_target, velocity, timestep, weight = self._sample_training_inputs(target, target_shape)
             result["loss_weight"].append(weight)
-            image_mask = image_mask.to(device=target.device, dtype=torch.bool)
             result["hidden_states"].append(
                 torch.cat([*packed_refs, noisy_target], dim=1) if packed_refs else noisy_target
             )
@@ -422,7 +420,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                 torch.cat(
                     [
                         image_mask,
-                        image_mask.new_ones(1, math.prod(target_shape) // 4),
+                        image_mask.new_ones(1, math.prod(target_shape) // TOKENS_PER_SLOT),
                     ],
                     dim=1,
                 )

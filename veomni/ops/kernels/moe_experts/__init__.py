@@ -28,12 +28,13 @@ from ...platform import (
     NpuKernelRequirement,
     NvidiaGpuPlatform,
 )
+from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .gpt_oss import eager as gpt_oss_eager
 from .gpt_oss import quack as gpt_oss_quack
 from .kimi_k3 import eager as kimi_k3_eager
 from .kimi_k3 import fused_npu as kimi_k3_fused_npu
-from .shared import unpermute
+from .shared import token_permute, unpermute, weighted_combine
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import mlu as standard_mlu
@@ -48,6 +49,21 @@ from .swiglu_oai import triton as swiglu_oai_triton
 
 _GPU_SM70_OR_ROCM = GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS, ROCM_GPU))
 _NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_QAT_GPU = FP8_QUANTIZER_REQUIREMENT
+
+
+class _TritonAscendRequirement(NpuKernelRequirement):
+    """An importable Triton package alone does not guarantee the Ascend backend."""
+
+    def matches(self) -> bool:
+        """Require both an NPU and the Ascend compiler."""
+        return super().matches() and standard_npu._is_triton_ascend_available()
+
+    def check(self) -> None:
+        """Reject explicit Triton requests when a generic build shadows Triton-Ascend."""
+        if not self.matches():
+            raise RuntimeError("The NPU alias combine requires Triton-Ascend.")
+
 
 #: ``moe_experts`` rows that fake-quantize the operands they are handed. Adapters
 #: need the real weights, and ``moe_experts_lora`` has no matching row, so an
@@ -69,17 +85,68 @@ register_op(
     "standard",
     "eager",
     wrapper=unpermute.eager,
-    description="Weighted token scatter with FP32 accumulation",
+    description="Deterministic weighted token combine with FP32 accumulation",
 )
 register_op(
     "moe_unpermute",
     "standard",
     "triton",
     wrapper=unpermute.triton,
-    description="Fused weighted token scatter with FP32 accumulation",
+    description="Deterministic fused weighted token combine with FP32 accumulation",
     requirement=GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS,)),
     requires=("triton",),
 )
+
+register_op(
+    "moe_token_permute",
+    "standard",
+    "eager",
+    wrapper=token_permute.permute_eager,
+    description="PyTorch MoE token permutation grouped by selected expert indices",
+)
+register_op(
+    "moe_token_permute",
+    "standard",
+    "torch_npu",
+    wrapper=token_permute.permute_torch_npu,
+    description="torch_npu fused MoE token permutation grouped by selected expert indices",
+    requirement=NpuKernelRequirement(),
+)
+register_op(
+    "moe_token_unpermute",
+    "standard",
+    "eager",
+    wrapper=token_permute.unpermute_eager,
+    description="PyTorch weighted MoE token unpermutation with FP32 accumulation from row_ids_map",
+)
+register_op(
+    "moe_token_unpermute",
+    "standard",
+    "torch_npu",
+    wrapper=token_permute.unpermute_torch_npu,
+    description="torch_npu fused weighted MoE token unpermutation from row_ids_map",
+    requirement=NpuKernelRequirement(),
+)
+
+
+register_op(
+    "moe_unpermute",
+    "alias",
+    "eager",
+    wrapper=weighted_combine.eager,
+    description="Combine physical replica rows in logical routing order",
+)
+for requirement in (GpuKernelRequirement(platforms=(NVIDIA_SM70_PLUS,)), _TritonAscendRequirement()):
+    register_op(
+        "moe_unpermute",
+        "alias",
+        "triton",
+        wrapper=weighted_combine.triton,
+        description="Fused BF16 replica combine with backend-specific gradient reduction",
+        requirement=requirement,
+        requires=("triton",),
+        default=True,
+    )
 
 
 register_op(
@@ -137,10 +204,10 @@ register_op(
     "moe_experts",
     "standard",
     "qat",
-    description="TileLang blockwise FP8/FP4 fake-quantized Triton grouped-GEMM routed SwiGLU MoE experts",
+    description="Blockwise FP8/FP4 fake-quantized Triton grouped-GEMM routed SwiGLU MoE experts",
     wrapper=standard_qat.wrapper,
-    requirement=_NVIDIA_SM90_PLUS,
-    requires=("tilelang", "triton"),
+    requirement=_QAT_GPU,
+    requires=("triton",),
 )
 
 register_op(
@@ -153,6 +220,7 @@ register_op(
         platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=90), NvidiaGpuPlatform(min_cc=100, max_cc=100)),
     ),
     requires=("deep_gemm", "triton"),
+    all_gather=standard_deepgemm.all_gather_spec,
 )
 
 register_op(

@@ -50,14 +50,25 @@ when `"ep"` is absent from `extra_parallel_names`, so:
 The build's error message names the dimensions it saw enabled.
 
 
-Children can inherit `expert_weight_fp8_all_gather: true` from the global accelerator.
-It enables FP8 transport only for experts whose actual `veomni_moe.impl` is
-`deepgemm`. A child without matching experts silently skips FP8 registration
-and its compatibility checks, including when the child uses DDP, FP16 or CPU
-offload. Selected experts still undergo all shape, device and FSDP checks.
-The same selection rule applies to standalone models and the composed
-`fsdp_scope: model` wrap; no separate scope flag is needed.
-See [DeepGEMM FP8 transport](../../design/deepgemm_moe.md#optional-fp8-parameter-all-gather).
+Children can inherit `fsdp_config.low_precision_all_gather` (e.g. `[fp8]`, `[mxfp8]`,
+`[fp8, mxfp8]`, or `[auto]`) from the global accelerator. Each requested transport
+activates only on modules whose bound ops match it (DeepGEMM `veomni_moe` for `fp8`;
+dense `torchao`/`mxfp8` rows for `mxfp8`). A child without matching ops silently
+skips registration and compatibility checks, including when the child uses DDP,
+FP16 or CPU offload. Selected parameters still undergo all shape, device and FSDP
+checks.
+
+Under `fsdp_scope: module`, a child owns its FSDP2 wrap and may override
+`low_precision_all_gather`. Under `fsdp_scope: model`, the top-level accelerator
+owns the composed wrap, so its setting applies to the whole wrap and conflicting
+child overrides raise an error. See
+[low-precision training](../../usage/low_precision_training.md#optional-fsdp2-allgather)
+and [parallelism features](../../usage/parallelism.md#low-precision-fsdp2-parameter-all-gather-low_precision_all_gather).
+
+During inference, both per-module (`fsdp_scope: module`) and composed
+(`fsdp_scope: model`) FSDP2 wraps disable `low_precision_all_gather` and use
+ordinary AllGather. Per-module wraps also load BF16 weights directly. Selected
+low-precision operators still run.
 
 Two per-module properties are not accelerator settings but change how the
 module is wrapped and saved:
@@ -96,7 +107,7 @@ module is wrapped and saved:
 
 ## 3. How the runtime keeps modules apart
 
-**One `ParallelState` per module.** `ModuleRuntime.setup()` calls
+**One `ParallelState` per module.** `OmniModuleRuntime.setup()` calls
 `init_parallel_state_from_config(mesh_accelerator, module_name)`, which builds
 the module's device mesh and process groups and registers them under the module
 name. States are cached by topology, so modules whose resolved accelerator

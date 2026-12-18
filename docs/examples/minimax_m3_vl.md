@@ -1,6 +1,6 @@
 # MiniMax M3 VL
 
-MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.16.1`: `transformers.models.minimax_m3_vl` first shipped in 5.12, but 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`, and the VeOmni patches target that version.
+MiniMax M3 VL is registered as `minimax_m3_vl` under VeOmni's transformers backend. The standalone modeling module is based on the pinned `transformers==5.24.1`: `transformers.models.minimax_m3_vl` first shipped in 5.12, and 5.16 changed the indexer to select key blocks per KV group and renamed the vision tower argument to `grid_thw`. The VeOmni patches target the 5.24.1 API (5.23.0 split the vision rotary embedding into a separate class).
 
 GPU:
 
@@ -44,6 +44,13 @@ The `minimax_m3_vl` data transform reuses VeOmni's multimodal fetch and collate 
 MiniMax placeholder ids are preserved in `input_ids`, and the data transform precomputes `image_mask` / `video_mask` from them; the patched forward scatters vision features with those masks and only falls back to `config.image_token_id` / `config.video_token_id` lookups when a caller passes no masks (under sequence parallelism it first gathers the sharded `input_ids`, as the Qwen-VL models do). Under sequence parallelism the gathered vision features are trimmed to the real `sum(t * h * w) // spatial_merge_size**2` tokens, dropping the features of the vision tower's SP-padding tail, so both paths see one feature per placeholder. Labels for placeholder tokens are masked with `IGNORE_INDEX`.
 
 Conversations may contain `system`, `user`, and `assistant` turns; assistant reasoning written as `<mm:think>…</mm:think>` before the answer is kept in every turn, as the checkpoint template renders it. Assistant-only labels come from rendering the conversation turn by turn, and a sample whose rendering rewrites an earlier turn is rejected. Tool-call conversations are not supported: the checkpoint template requires `tool_calls` to be structured on the preceding assistant turn, which VeOmni's conversation format does not carry.
+
+## Router replay
+
+MiniMax M3 calls the router replay hook once per sparse layer. Dense layers do not call it.
+For rollout traces indexed by absolute decoder layer, map each router to its decoder layer
+or skip dense slots before consuming targets in call order. The router uses the replayed
+indices to gather and normalize the original sigmoid scores without the selection bias.
 
 ## Current Scope
 

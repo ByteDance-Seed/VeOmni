@@ -122,9 +122,9 @@ long-video production training recipe.
 Activate the chosen VeOmni accelerator environment and its device runtime first.
 Set `MODEL_ROOT`, `PREPARED_DATA`, `RUN_DIR`, and `NPROC_PER_NODE` for that
 environment. Start with a topology that has enough memory for the full 8.33B model,
-its optimizer, frozen encoders and video activations; the default one-process
-command is not a promise that it fits one card. Dense attention is expensive at
-this resolution. Device availability and memory must be checked before launch.
+its optimizer, frozen encoders and video activations; a one-rank run is not a
+promise that it fits one card. Dense attention is expensive at this resolution.
+Device availability and memory must be checked before launch.
 
 ```bash
 torchrun --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
@@ -134,6 +134,17 @@ torchrun --standalone --nproc_per_node="${NPROC_PER_NODE:-1}" \
   --data.train_path "$PREPARED_DATA" \
   --train.global_batch_size "${NPROC_PER_NODE:-1}" \
   --train.checkpoint.output_dir "$RUN_DIR"
+```
+
+> **Note.** `configs/dit/hunyuanvideo15_t2v.yaml` sets `fsdp_mode: fsdp2` with `init_device: meta`,
+> which need more than one rank. With the default `NPROC_PER_NODE` of 1 the job has one rank and
+> stops before training starts. A one-rank run repeats the same command, adding the settings from
+> [Single-rank runs](../usage/arguments.md#single-rank-runs):
+
+```bash
+  --model.accelerator.init_device cuda \
+  --model.accelerator.fsdp_config.fsdp_mode ddp \
+  --model.accelerator.fsdp_config.mixed_precision.enable false
 ```
 
 The example keeps sample order with `data.dataloader.shuffle: false`, runs four
@@ -239,7 +250,8 @@ and 33 focused Atlas A3 training products tests (two opt-in skips). Both acceler
 include the exact two-rank gradient comparison. The NPU run verified commit
 `593d28f` in an isolated snapshot on Computing-Lab container `80.5.27.194`,
 using driver 26.2.rc1.b081 and the shared CANN 9.2.0 B020 runtime. These
-environments used PyTorch 2.10.0 and Transformers 5.16.1. The pinned-source
+environments used PyTorch 2.10.0 and Transformers 5.16.1 (the pin has since moved
+to 5.24.1; these runs were not repeated). The pinned-source
 comparison and full 8.33B NPU test were not enabled in this review-fix run.
 
 An additional NPU probe materialized meta parameters directly onto the NPU for

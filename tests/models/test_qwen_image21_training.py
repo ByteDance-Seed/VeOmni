@@ -41,7 +41,7 @@ from transformers import (
     Qwen3VLVideoProcessor,
 )
 
-from scripts.ci.accelerator.launch_plan import CasePlan, LaunchSpec, runner_device_count
+from scripts.ci.accelerator.launch_plan import LaunchSpec, runner_device_count
 from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config, tiny_ops
 from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
@@ -66,7 +66,7 @@ from veomni.models.diffusers.qwen_image21.qwen_image21_transformer.modeling_qwen
 )
 from veomni.optim import build_optimizer
 from veomni.trainer.dit_trainer import DiTDataCollator, DiTTrainer, OfflineEmbeddingSaver, VeOmniDiTArguments
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -213,10 +213,10 @@ def condition_model(snapshot, *, edit=False, offline=False, steps=16, dtype="flo
 
 def raw_batch(tmp_path, edit=False):
     Image.new("RGBA", (32, 32), (200, 40, 10, 64)).save(tmp_path / "target.png")
-    record = {"prompt": "a red square", "image_path": "target.png"}
+    record = {"prompt": "a red square", "target_image": "target.png"}
     if edit:
         Image.new("RGBA", (32, 32), (0, 80, 180, 128)).save(tmp_path / "reference.png")
-        record["edit_images"] = ["reference.png"]
+        record["source_images"] = ["reference.png"]
     path = tmp_path / "records.jsonl"
     path.write_text(json.dumps(record) + "\n")
     dataset = build_dataset(
@@ -403,6 +403,31 @@ def test_offline_rejects_changed_weights_before_sampling(snapshot, tmp_path):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
+def test_split_reference_fails_before_sampling_and_rotary(snapshot):
+    # The second reference occupies two slots. Moving one past text preserves the total.
+    inputs = sample_inputs(edit=True)
+    inputs["img_mask"][0, 3:5] = torch.tensor([False, True])
+    with pytest.raises(ValueError, match="contiguous"):
+        QwenImage21Transformer2DModel(tiny_config())(**inputs)
+
+    offline = condition_model(snapshot, edit=True, offline=True)
+    first, second, target = inputs["img_shapes"][0]
+    rng = offline.rng_state_dict()
+    with pytest.raises(ValueError, match="contiguous"):
+        offline.process_condition(
+            latents=[torch.zeros(1, 128, *target)],
+            encoder_hidden_states=[inputs["encoder_hidden_states"]],
+            img_shapes=[[target]],
+            img_mask=[inputs["img_mask"][:, : inputs["encoder_hidden_states"].shape[1]]],
+            edit_latents=[[torch.zeros(1, 128, *shape) for shape in (first, second)]],
+            edit_img_shapes=[[first, second]],
+            condition_version=[modeling_qwen_image21_condition.QWEN_IMAGE21_CONDITION_VERSION],
+            condition_fingerprint=[offline.condition_fingerprint],
+        )
+    assert_tree_equal(offline.rng_state_dict(), rng)
+
+
+@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_copied_hub_manifest_only_identifies_thin_offline_snapshots(snapshot, tmp_path):
     manifest = {"hub_commit": "b" * 40}
     (tmp_path / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
@@ -414,11 +439,13 @@ def test_copied_hub_manifest_only_identifies_thin_offline_snapshots(snapshot, tm
     for offline in (False, True):
         with pytest.raises(ValueError, match="Generate a local condition manifest"):
             condition_model(tmp_path, offline=offline)
-    (tmp_path / MANIFEST_NAME).write_text(json.dumps({"files": snapshot_manifest(tmp_path)}), encoding="utf-8")
-    assert (
-        condition_model(tmp_path, offline=True).condition_fingerprint
-        == condition_model(snapshot).condition_fingerprint
-    )
+    manifest = tmp_path / MANIFEST_NAME
+    manifest.unlink()
+    expected = condition_model(snapshot).condition_fingerprint
+    assert condition_model(tmp_path, offline=True).condition_fingerprint == expected
+    assert not manifest.exists()
+    manifest.write_text(json.dumps({"files": snapshot_manifest(tmp_path)}), encoding="utf-8")
+    assert condition_model(tmp_path, offline=True).condition_fingerprint == expected
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
@@ -431,19 +458,12 @@ def test_condition_rng_resume_requires_same_sp_group_size(snapshot):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_legacy_condition_config_has_no_recipe_selector(tmp_path):
-    (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
-    config = QwenImage21ConditionModelConfig.from_pretrained(tmp_path, training_recipe="diffsynth")
-    assert "training_recipe" not in config.to_dict()
-    with pytest.raises(ValueError, match="Remove training_recipe"):
-        QwenImage21ConditionModelConfig.from_pretrained(tmp_path, training_recipe="diffusers")
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
 def test_condition_config_loader_validates_final_values(tmp_path):
     (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
     load = QwenImage21ConditionModelConfig.from_pretrained
+    assert "training_recipe" not in load(tmp_path, training_recipe="diffsynth").to_dict()
     for key, value in (
+        ("training_recipe", "diffusers"),
         ("num_train_timesteps", 1),
         ("max_sequence_length", 0),
         ("vae_dtype", "bad"),
@@ -460,19 +480,24 @@ def test_condition_config_loader_validates_final_values(tmp_path):
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_condition_config_loads_cached_pipeline_without_root_config(tmp_path, snapshot):
+@pytest.mark.parametrize("with_root_config", [False, True])
+def test_condition_config_loads_cached_pipeline(tmp_path, snapshot, with_root_config):
     revision = "a" * 40
     repo = tmp_path / "models--test--qwen-image21"
     pipeline = repo / "snapshots" / revision / "pipeline"
     (pipeline / "vae").mkdir(parents=True)
     shutil.copyfile(snapshot / "vae" / "config.json", pipeline / "vae" / "config.json")
-    (pipeline / "model_index.json").write_text("{}", encoding="utf-8")
+    if with_root_config:
+        (pipeline / "config.json").write_text('{"num_train_timesteps": 32}', encoding="utf-8")
+    else:
+        (pipeline / "model_index.json").write_text("{}", encoding="utf-8")
     (repo / "refs").mkdir()
     (repo / "refs" / "main").write_text(revision, encoding="utf-8")
     config = QwenImage21ConditionModelConfig.from_pretrained(
         "test/qwen-image21", subfolder="pipeline", cache_dir=tmp_path, local_files_only=True
     )
-    assert config._commit_hash == revision
+    assert config._component_hub_kwargs["revision"] == revision
+    assert config.num_train_timesteps == (32 if with_root_config else 1000)
     assert "_component_hub_kwargs" not in config.to_dict()
     offline = QwenImage21ConditionModel(config, meta_init=True)
     assert offline.vae is None and offline.text_encoder is None
@@ -633,29 +658,9 @@ def test_sp_cpu_predictions_gradients_and_updates(tmp_path):
     not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE) or runner_device_count() < 2,
     reason="requires at least two accelerators for real FSDP2 gradient and update parity",
 )
-@pytest.mark.launch_plan(provider=lambda context: CasePlan.sequential(context.params["launch"]))
-@pytest.mark.parametrize(
-    ("mode", "launch"),
-    [
-        pytest.param("fp32", _TWO_RANKS, id="fp32"),
-        pytest.param("bf16-gc", _TWO_RANKS, id="bf16-gc"),
-        pytest.param("sp-fp32", _TWO_RANKS, id="sp-fp32"),
-        pytest.param("sp-bf16-gc", _TWO_RANKS, id="sp-bf16-gc"),
-    ],
-)
-def test_accelerator_and_fsdp2_two_optimizer_steps(tmp_path, mode, launch):
-    launch_qwen_image21_worker(tmp_path, mode, launch)
-    report = json.loads((tmp_path / "result.json").read_text())
-    if mode == "sp-bf16-gc":
-        assert math.isfinite(report.pop("sp_bf16_max_relative_l2"))
-    assert report == {
-        "device": get_device_type(),
-        "ranks": launch.nproc,
-        "steps": 2,
-        "mode": mode,
-        "native_cpu_fp32": "covered-by-fp32-case" if mode.endswith("bf16-gc") else "PASS",
-        "fsdp2": "PASS",
-    }
+@pytest.mark.launch_plan(provider=_TWO_RANKS)
+def test_accelerator_and_fsdp2_two_optimizer_steps(tmp_path):
+    launch_qwen_image21_worker(tmp_path, "accelerator", _TWO_RANKS)
 
 
 @pytest.mark.parametrize(

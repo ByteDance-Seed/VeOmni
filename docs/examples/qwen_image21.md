@@ -17,7 +17,7 @@ VAE directly, following the stages in the
 
 The frozen RGBA encoder uses the single-frame path from [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio/blob/08fdc0da8f41426885d9432e9007e6e460a4c30d/diffsynth/models/qwen_image_21_vae.py) and reads the released VAE safetensors directly. The Parquet cache stores raw encoder moments as before. Diffusers 0.41 is only needed in a separate environment for optional upstream numerical comparisons.
 
-Use the project's locked environment: Diffusers 0.37.0 and Transformers 5.16.1.
+The project pins Diffusers 0.37.0 and Transformers 5.24.1.
 
 ```bash
 uv sync --extra npu_aarch64 --dev  # Ascend ARM; use npu for x86, gpu for NVIDIA
@@ -159,11 +159,16 @@ checkpoint extra state for resumption.
 
 Each version 2 cache row identifies the frozen encoders, processor, latent
 normalization and preprocessing settings that produced its VAE posterior, text
-features, attention masks and reference layout. Offline training checks every
-row before sampling noise or a timestep. When upgrading from version 1, or
-after changing an encoder, processor, resolution, conditioning precision or
-edit mode, rerun embedding into a fresh directory. Also regenerate the shards
-when you change the source examples or their order.
+features, attention masks and reference layout. Before sampling, offline training
+checks the cache versions, fingerprints and sample counts across the batch.
+It then checks each row's tensor shapes, masks and reference layout immediately
+before sampling that row's timestep and noise. If a later row fails validation,
+earlier rows have already advanced both random generators. Reference images
+may occupy adjacent slots, but text cannot split the slots of a single image.
+
+Rerun embedding into a fresh directory when upgrading from version 1 or after
+changing an encoder, processor, resolution, conditioning precision or edit mode.
+Also regenerate the shards when you change the source examples or their order.
 
 Hugging Face Hub snapshots use their immutable commit. For a local model
 directory, you can compute the component file hashes once before launching

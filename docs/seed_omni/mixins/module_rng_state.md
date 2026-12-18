@@ -8,7 +8,7 @@ broader module extra-state protocol. Like [`OfflineEncodingMixin`](offline_encod
 this is a protocol, not a base class: a module opts in by defining the relevant
 methods.
 
-- Runtime save/load: [`ModuleRuntime`](../../../veomni/models/seed_omni/accelerated/omni_module/omni_module_runtime.py)
+- Runtime save/load: [`OmniModuleRuntime`](../../../veomni/models/seed_omni/omni_module_runtime.py)
 - Checkpoint writer: [`ModelCheckpointManager`](../../../veomni/models/checkpoint/manager.py)
 - Example module: [`Cosmos3FlowConnector`](../../../veomni/models/seed_omni/modules/cosmos3/flow_connector/modeling.py)
 
@@ -41,7 +41,7 @@ class MyConnector(PretrainedOmniModule):
         self._generator.set_state(state["generator"])
 ```
 
-- `ModuleRuntime.extra_state()` returns an arbitrary module-owned dict under
+- `OmniModuleRuntime.extra_state()` returns an arbitrary module-owned dict under
   `module_extra_state` when the module implements the generic
   `extra_state_dict` hook. Existing RNG-only modules use the compatibility
   `module_rng_state` key; another module-owned state must use its own key.
@@ -49,7 +49,7 @@ class MyConnector(PretrainedOmniModule):
   stays in its own namespace; separate modules cannot collide because each
   module has its own per-rank `extra_state` file under `model/<module>/`.
 - `ModelCheckpointManager` writes that file once per rank. On resume,
-  `ModuleRuntime.load_extra_state()` restores module-owned entries inside the
+  `OmniModuleRuntime.load_extra_state()` restores module-owned entries inside the
   module's own `ParallelState`, so a generator seeded from `dp_rank` reads this
   module's rank, not the orchestrator's.
 - The RNG pair mirrors the DiT condition model's, so a model ported from
@@ -57,7 +57,7 @@ class MyConnector(PretrainedOmniModule):
 
 ## A fully frozen module saves nothing
 
-`ModuleRuntime.build_checkpoint` gives a module with no trainable parameter no
+`OmniModuleRuntime.build_checkpoint` gives a module with no trainable parameter no
 checkpoint manager, because it has no weights, optimizer or schedule to save.
 Its `extra_state` is therefore never written, and its stream restarts on every
 resume. `build_checkpoint` logs a warning when a fully frozen module defines

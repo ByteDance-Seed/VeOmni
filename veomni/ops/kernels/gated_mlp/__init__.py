@@ -15,8 +15,10 @@
 """Gated MLP kernel family.
 
 Variant ``standard`` is ``down(act(gate(x)) * up(x))`` for any activation
-``veomni.ops.activation`` evaluates, with the optional DSV4 clamp. Variant
-``geglu`` is the same shape fixed to ``gelu_pytorch_tanh``.
+``veomni.ops.activation`` evaluates, with the optional DSV4-shaped clamp.
+``swiglu_limit`` selects the clamp; ``clamp_dtype`` selects its compute width
+(``fp32`` for DeepSeek-V4 eager, ``input`` for HF GLM-5 / deployment rows).
+Variant ``geglu`` is the same shape fixed to ``gelu_pytorch_tanh``.
 
 Every row takes the **MLP module** and returns the block's output, so a model's
 forward is one handle call with no branch: the row decides for itself whether it
@@ -24,7 +26,8 @@ can read the projection weights or has to run the projection modules. See
 ``._module`` for that decision and why it belongs to the row.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...platform import GpuKernelRequirement, MluKernelRequirement, NvidiaGpuPlatform
+from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .geglu import eager as geglu_eager
 from .geglu import liger_kernel as geglu_liger
@@ -37,7 +40,7 @@ from .standard import torchao as standard_torchao
 
 _GPU = GpuKernelRequirement()
 _MLU = MluKernelRequirement()
-_NVIDIA_SM90_PLUS = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
+_QAT_GPU = FP8_QUANTIZER_REQUIREMENT
 #: DeepGEMM ships Hopper and Blackwell kernels only; see the ``linear`` family.
 _NVIDIA_SM90_OR_SM100 = GpuKernelRequirement(
     platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=90), NvidiaGpuPlatform(min_cc=100, max_cc=100)),
@@ -77,19 +80,19 @@ register_op(
     "gated_mlp",
     "standard",
     "qat",
-    description="TileLang blockwise FP8 fake-quantized gated MLP with optional activation clamping",
+    description="Blockwise FP8 fake-quantized gated MLP with optional activation clamping",
     wrapper=standard_qat.wrapper,
-    requirement=_NVIDIA_SM90_PLUS,
-    requires=("tilelang",),
+    requirement=_QAT_GPU,
 )
 
 register_op(
     "gated_mlp",
     "standard",
     "torchao",
-    description="TorchAO low-precision (FP8 / NVFP4 / MXFP4) gated MLP with optional activation clamping",
+    description="TorchAO low-precision (FP8 / MXFP8 / NVFP4 / MXFP4) gated MLP with optional activation clamping",
     wrapper=standard_torchao.wrapper,
     requires=("torchao",),
+    all_gather=standard_torchao.all_gather_spec,
 )
 
 register_op(

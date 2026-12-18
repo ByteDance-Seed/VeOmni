@@ -19,6 +19,7 @@ from __future__ import annotations
 from torch import Tensor
 
 from ..vendor.npu_mhc import npu_mhc_pre_sinkhorn
+from . import eager as _eager
 
 
 def wrapper(
@@ -30,12 +31,18 @@ def wrapper(
     hc_mult: int,
     sinkhorn_iters: int,
     hc_eps: float,
+    *,
+    collapse: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Return ``(post, comb, collapsed)``, the eager row's outputs and shapes.
+    """Return ``(post, comb, collapsed)`` when ``collapse=True`` via CANN, else eager ``(pre, post, comb)``.
 
     *hidden_streams* is ``[B, S, H, D]`` BF16. The kernel reads the module
     parameters in FP32, and ``cann_ops_transformer`` owns the backward.
     """
+    if not collapse:
+        return _eager.wrapper(
+            hidden_streams, fn, scale, base, norm_eps, hc_mult, sinkhorn_iters, hc_eps, collapse=False
+        )
     return npu_mhc_pre_sinkhorn(
         hidden_streams,
         fn.float().contiguous(),

@@ -124,7 +124,7 @@ Notes:
 
 Same weighted multisource mix as dense Qwen3, in this model's own
 `configs/seed_omni/Qwen/moe/train/data.yaml`. Each `names` entry must match a
-preprocessor key in `veomni/data/seed_omni/preprocess.py`
+preprocessor key in `veomni/data/seed_omni/preprocess`
 (`SEED_OMNI_PREPROCESSOR_REGISTRY`); `tulu-3-sft-mixture` maps each row's
 `messages` list to a `[role, ("text", content)]` conversation. `sources` are
 paths (`names` are keys, not paths) — the shipped value is a placeholder.
@@ -318,7 +318,7 @@ surfaced (and fixed) a few omni-specific interactions:
   `OmniModuleConfig.ops_implementation`; the EP-aware kernel reads
   `get_parallel_state().ep_group`, resolved per-node via `module_context`.
 - **Gradient checkpointing** recompute is re-scoped to the module's `ParallelState`
-  (`ModuleRuntime._recompute_context`, carried by the recompute policy) so EP stays enabled
+  (`OmniModuleRuntime._recompute_context`, carried by the recompute policy) so EP stays enabled
   during backward recompute.
 - **Checkpoint load**: a split checkpoint stores fused experts, so every loader
   takes them whole (or, with `extra_parallel_stream_load`, slices this rank's rows on
