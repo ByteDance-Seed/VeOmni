@@ -75,6 +75,7 @@ from .callbacks import (
     RESERVED_TRAINING_METRIC_NAMES,
     ChannelLossCallback,
     CheckpointCallback,
+    CommAuditCallback,
     EnvironMeterCallback,
     EvaluateCallback,
     GlobalStateCallback,
@@ -528,6 +529,7 @@ class BaseTrainer(Stateful, ABC):
         self.global_state_callback = GlobalStateCallback(trainer)
         self.evaluate_callback = EvaluateCallback(trainer)
         self.moe_monitor_callback = MoERouterMonitorCallback(trainer)
+        self.comm_audit_callback = CommAuditCallback(trainer)
         self.channel_loss_callback = ChannelLossCallback(trainer)
         # Ordered dispatch list. Callbacks own their ParallelState explicitly:
         # each captured it at construction (``Callback.parallel_state``), and
@@ -535,8 +537,8 @@ class BaseTrainer(Stateful, ABC):
         # (EnvironMeter, DCP checkpointer) are handed the state directly, so
         # no ambient ``use_parallel_state`` scope is needed around hook dispatch.
         #
-        # Compute channel-loss and MoE metrics after the meter resets the step
-        # metrics and before Wandb reads them.
+        # Compute channel-loss, MoE, and comm-audit metrics after the meter resets
+        # the step metrics and before Wandb reads them.
         self._callbacks = [
             self.environ_meter_callback,
             self.tqdm_callback,
@@ -551,6 +553,7 @@ class BaseTrainer(Stateful, ABC):
             self.checkpoint_callback,
             self.global_state_callback,
             self.moe_monitor_callback,
+            self.comm_audit_callback,
             self.wandb_callback,
             self.evaluate_callback,
         ]

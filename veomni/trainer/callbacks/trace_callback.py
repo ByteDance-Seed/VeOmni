@@ -50,43 +50,31 @@ class MoERouterMonitorCallback(Callback):
             logger.info_rank0("MoE router monitor disabled (moe_load_balance_monitor_interval=0).")
             return
 
-        config = self.trainer.model.model_config
+        from ...utils.moe_monitor import MoERouterMonitor
+
+        config = getattr(self.trainer.model, "model_config", None)
         num_experts = getattr(config, "num_experts", None)
         if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
             text_config = getattr(config, "text_config", None)
             num_experts = getattr(text_config, "num_experts", None)
         if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
-            logger.warning_rank0(
-                "moe_load_balance_monitor_interval > 0 but model config has no positive "
-                "'num_experts' or 'text_config.num_experts'. "
-                "MoE router monitor not activated."
-            )
-            return
-
-        from ...utils.moe_monitor import MoERouterMonitor, set_active_monitor
-
-        # Process groups are read lazily in on_train_begin once the device
-        # mesh is guaranteed to be initialized.
-        self.monitor = MoERouterMonitor(
-            num_experts=num_experts, collect_ep_balance=args.train.moe_ep_load_balance.enabled
-        )
-        set_active_monitor(self.monitor)
-        ps = self.parallel_state
-        logger.info_rank0(
-            f"MoE router monitor created: num_experts={num_experts}, "
-            f"interval={args.train.moe_load_balance_monitor_interval}, "
-            f"ep_size={ps.ep_size if ps.ep_enabled else 1}"
-        )
+            num_experts = None
+        ep_balance_cfg = getattr(args.train, "moe_ep_load_balance", None)
+        collect_ep_balance = bool(getattr(ep_balance_cfg, "enabled", False))
+        self.monitor = MoERouterMonitor(num_experts=num_experts, collect_ep_balance=collect_ep_balance)
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         if self.monitor is None:
             return
-        from ...utils.moe_monitor import attach_moe_router_monitor
+        from ...utils.moe_monitor import attach_moe_router_monitor, set_active_monitor
 
-        # Sum all distinct token slices, including EP siblings in the
-        # supported ep_outside=False topology. Already EP-global physical
-        # plans contribute once per EP group at the dispatch boundary.
+        # Sum all distinct token slices (Omni runtimes override per tower).
         self.monitor.dp_group = self.parallel_state.fsdp_group
+        extra_sizes = getattr(self.parallel_state, "extra_parallel_sizes", None)
+        if isinstance(extra_sizes, dict):
+            self.monitor.ep_size = int(extra_sizes.get("ep", 1))
+        else:
+            self.monitor.ep_size = int(getattr(self.parallel_state, "ep_size", 1) or 1)
 
         attached = attach_moe_router_monitor(self.trainer.model, self.monitor)
         if attached == 0:
@@ -95,11 +83,9 @@ class MoERouterMonitorCallback(Callback):
                 "Disabling monitor. To add support for a new router class, register an "
                 "extractor in veomni/utils/moe_monitor.py (see ROUTER_EXTRACTORS)."
             )
-            from ...utils.moe_monitor import set_active_monitor
-
-            set_active_monitor(None)
             self.monitor = None
         else:
+            set_active_monitor(self.monitor)
             logger.info_rank0(f"MoE router monitor: attached to {attached} router module(s).")
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
@@ -107,44 +93,60 @@ class MoERouterMonitorCallback(Callback):
         if self.monitor is None or state.global_step % args.train.moe_load_balance_monitor_interval != 0:
             return
 
-        # Every rank participates in the cached DP+SP/FSDP collective and
-        # resets its interval. Only global rank 0 formats scalars and images.
+        wandb_enabled = bool(args.train.wandb.enable)
+        should_format = args.train.global_rank == 0
+        per_layer = bool(getattr(args.train, "moe_monitor_log_per_layer", False))
+        # All ranks participate in the reduction, only rank 0 formats.
         metrics = self.monitor.compute_metrics(
             current_step=state.global_step,
-            format_only_on=args.train.global_rank == 0,
-            # This callback only sends images to WandB. Scalar-only logging
-            # must not render images that would immediately be discarded.
-            render_heatmaps=args.train.wandb.enable,
+            format_only_on=should_format,
+            render_heatmap=wandb_enabled,
+            log_per_layer=per_layer or wandb_enabled,
         )
-        if not metrics:
+        if not metrics or args.train.global_rank != 0:
             return
 
-        scalar_metrics = {key: value for key, value in metrics.items() if not key.endswith("_heatmap")}
-        if not hasattr(self.trainer, "step_env_metrics") or self.trainer.step_env_metrics is None:
-            self.trainer.step_env_metrics = {}
-        self.trainer.step_env_metrics.update(scalar_metrics)
+        step_env_metrics = getattr(self.trainer, "step_env_metrics", None)
+        if step_env_metrics is None:
+            step_env_metrics = {}
+            self.trainer.step_env_metrics = step_env_metrics
+        for k, v in metrics.items():
+            if (
+                not k.endswith("_heatmap")
+                and isinstance(v, (int, float))
+                and (per_layer or "/layer_" not in k or k.startswith("moe/ep_"))
+            ):
+                step_env_metrics[k] = float(v)
 
-        if args.train.wandb.enable:
+        if wandb_enabled:
             import wandb
 
             wandb_metrics = {}
             for k, v in metrics.items():
-                if not k.endswith("_heatmap"):
-                    continue
-                start, end = self.monitor._last_step_range
-                wandb_metrics[k] = wandb.Image(v, caption=f"Steps {start}-{end}")
+                if k.endswith("_heatmap"):
+                    start, end = self.monitor._last_step_range
+                    wandb_metrics[k] = wandb.Image(v, caption=f"Steps {start}-{end}")
+                elif k not in step_env_metrics:
+                    wandb_metrics[k] = v
             if wandb_metrics:
-                # Keep the image in the open step row that WandbTraceCallback
-                # also writes its scalars to.
+                # Keep images and extra per-layer series in the open step row that
+                # WandbTraceCallback commits with step_env_metrics.
                 wandb.log(wandb_metrics, step=state.global_step, commit=False)
 
         start, end = self.monitor._last_step_range
-        logger.info_rank0(f"Step {state.global_step}: collected MoE load metrics (steps {start}-{end}).")
+        logger.info_rank0(
+            f"Step {state.global_step}: computed MoE load balance stats "
+            f"(steps {start}-{end}), "
+            f"max_vio max={metrics['moe/max_vio/max']:.4f} avg={metrics['moe/max_vio/avg']:.4f}, "
+            f"min_vio max={metrics['moe/min_vio/max']:.4f} avg={metrics['moe/min_vio/avg']:.4f}, "
+            f"avg_vio max={metrics['moe/avg_vio/max']:.4f} avg={metrics['moe/avg_vio/avg']:.4f}."
+        )
 
     def on_train_end(self, state: TrainerState, **kwargs) -> None:
         if self.monitor is not None:
             from ...utils.moe_monitor import set_active_monitor
 
+            self.monitor.disable()
             set_active_monitor(None)
             self.monitor = None
             logger.info_rank0("MoE router monitor disabled.")

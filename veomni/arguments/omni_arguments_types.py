@@ -61,6 +61,7 @@ from .arguments_types import (
     AcceleratorConfig,
     ChannelLossConfig,
     CheckpointConfig,
+    CommAuditConfig,
     DataloaderConfig,
     ModelArguments,
     ProfileConfig,
@@ -741,7 +742,21 @@ class OmniTrainingArguments:
     )
     moe_load_balance_monitor_interval: int = field(
         default=0,
-        metadata={"help": "MoE expert load heatmap interval. Not supported by OmniTrainer; must be <= 0 (disabled)."},
+        metadata={
+            "help": (
+                "Log MoE expert load metrics and optional heatmap every N steps. 0 = disabled. "
+                "Counts are reduced across DP/SP groups per router group."
+            )
+        },
+    )
+    moe_monitor_log_per_layer: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Emit per-layer moe/{max,min,avg}_vio/layer_<i> scalars into step_env_metrics. "
+                "W&B always receives per-layer series when enabled."
+            )
+        },
     )
     training_task: OmniTrainingTask = field(
         default="online_training",
@@ -769,11 +784,16 @@ class OmniTrainingArguments:
     )
     graph_profile: OmniGraphProfileArguments = field(default_factory=OmniGraphProfileArguments)
     wandb: WandbConfig = field(default_factory=WandbConfig)
+    comm_audit: CommAuditConfig = field(default_factory=CommAuditConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     channel_loss: ChannelLossConfig = field(default_factory=ChannelLossConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
+        if not isinstance(self.moe_monitor_log_per_layer, bool):
+            raise ValueError(
+                f"train.moe_monitor_log_per_layer must be a bool, got {self.moe_monitor_log_per_layer!r}."
+            )
         if self.training_task not in get_args(OmniTrainingTask):
             known = ", ".join(get_args(OmniTrainingTask))
             raise ValueError(f"Unknown train.training_task {self.training_task!r}; expected one of: {known}.")
@@ -1055,10 +1075,6 @@ class OmniArguments:
                 "Make sure that `train.checkpoint.output_dir` is shared by all nodes. "
                 "Otherwise, each node will save checkpoints to its local directory, which may cause inconsistencies or job failures."
             )
-
-        assert self.train.moe_load_balance_monitor_interval <= 0, (
-            "OmniTrainer does not support the MoE router monitor; set train.moe_load_balance_monitor_interval=0."
-        )
 
         self.train._derive_batch_config(self.model.accelerator)
 
