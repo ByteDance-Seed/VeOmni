@@ -951,6 +951,93 @@ class TestConsolidationWait(unittest.TestCase):
         self.assertIs(consolidate.call_args.kwargs["process_group"], group)
 
 
+class TestTorchVersionGates(unittest.TestCase):
+    """The torch version gates must admit the first release that supports each path.
+
+    ``is_torch_version_greater_or_equal_to`` is the only torch version gate. Its name has to
+    describe the ``>=`` it implements, otherwise a reader "fixes" it to ``>`` and torch 2.9.0
+    silently drops back to the rank-0 conversion path.
+    """
+
+    @staticmethod
+    def _installed_torch(release: str):
+        """Context manager that pretends ``release`` is the installed torch and resets the gates."""
+        import contextlib
+
+        from packaging import version
+
+        import veomni.utils.import_utils as import_utils
+
+        def _reset_gates():
+            for name in dir(import_utils):
+                gate = getattr(import_utils, name)
+                if name.startswith("is_") and hasattr(gate, "cache_clear"):
+                    gate.cache_clear()
+
+        @contextlib.contextmanager
+        def _ctx():
+            real_version = import_utils._get_package_version
+            import_utils._get_package_version = lambda name: version.parse(release)
+            _reset_gates()
+            try:
+                yield
+            finally:
+                import_utils._get_package_version = real_version
+                _reset_gates()
+
+        return _ctx()
+
+    def test_gate_helper_includes_the_threshold_release(self):
+        import veomni.utils.import_utils as import_utils
+
+        self.assertFalse(hasattr(import_utils, "is_torch_version_greater_than"))
+        for release, threshold, expected in [
+            ("2.8.0", "2.9", False),
+            ("2.9.0", "2.9", True),
+            ("2.9.1", "2.9", True),
+            ("2.10.99", "2.11", False),
+            ("2.11.0", "2.11", True),
+            ("2.11.0+cu128", "2.11", True),
+            ("2.11.0a0", "2.11", False),
+        ]:
+            with self.subTest(release=release, threshold=threshold), self._installed_torch(release):
+                self.assertIs(import_utils.is_torch_version_greater_or_equal_to(threshold), expected)
+
+    def test_distributed_save_gate_admits_torch_2_9_0(self):
+        from veomni.utils import save_safetensor_utils as mod
+
+        with patch.object(mod, "IS_NPU_AVAILABLE", False):
+            for release, expected in [("2.8.0", False), ("2.9.0", True), ("2.10.0", True), ("2.11.0", True)]:
+                with self.subTest(release=release), self._installed_torch(release):
+                    self.assertIs(mod.should_use_distributed_hf_safetensor_save("dcp"), expected)
+            with self._installed_torch("2.11.0"):
+                self.assertFalse(mod.should_use_distributed_hf_safetensor_save("omnistore"))
+
+    def test_per_rank_consolidation_is_used_only_from_torch_2_11(self):
+        from veomni.utils import save_safetensor_utils as mod
+
+        on_every_rank, on_rank_0, ensure_index = MagicMock(), MagicMock(), MagicMock()
+        fake_dist = MagicMock(is_initialized=MagicMock(return_value=True), get_rank=MagicMock(return_value=0))
+        with (
+            patch(
+                "torch.distributed.checkpoint._consolidate_hf_safetensors.consolidate_safetensors_files_on_every_rank",
+                on_every_rank,
+            ),
+            patch("torch.distributed.checkpoint._consolidate_hf_safetensors.consolidate_safetensors_files", on_rank_0),
+            patch.object(mod, "_ensure_safetensors_index", ensure_index),
+            patch.object(mod, "dist", fake_dist),
+        ):
+            for release, per_rank in [("2.9.0", False), ("2.10.0", False), ("2.11.0", True)]:
+                on_every_rank.reset_mock()
+                on_rank_0.reset_mock()
+                ensure_index.reset_mock()
+                with self.subTest(release=release), self._installed_torch(release):
+                    mod._consolidate_hf_safetensors("/sharded", "/out", {"a": 0, "b": 1})
+                self.assertEqual(on_every_rank.called, per_rank)
+                self.assertEqual(on_rank_0.called, not per_rank)
+                self.assertEqual(ensure_index.called, not per_rank)
+
+
 class TestLegacySaveModelWeights(unittest.TestCase):
     def test_save_dtype_only_casts_floating_tensors(self):
         import tempfile

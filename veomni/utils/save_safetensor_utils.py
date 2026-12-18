@@ -31,7 +31,7 @@ from veomni.models import save_model_assets, save_model_weights
 from veomni.models.checkpoint.weights import _save_state_dict
 from veomni.utils import helper
 from veomni.utils.device import IS_NPU_AVAILABLE, synchronize
-from veomni.utils.import_utils import is_torch_version_greater_than
+from veomni.utils.import_utils import is_torch_version_greater_or_equal_to
 
 
 logger = helper.create_logger(__name__)
@@ -306,7 +306,7 @@ def _consolidate_hf_safetensors(
         consolidate_safetensors_files_on_every_rank,
     )
 
-    if dist.is_initialized() and is_torch_version_greater_than("2.10.99"):
+    if dist.is_initialized() and is_torch_version_greater_or_equal_to("2.11"):
         consolidate_safetensors_files_on_every_rank(
             input_dir=sharded_path,
             output_dir=save_path,
@@ -730,7 +730,7 @@ def should_use_distributed_hf_safetensor_save(ckpt_manager: Optional[str]) -> bo
     checkpoint. Route through the legacy rank-0 path until the underlying
     fp32->bf16 determinism issue is resolved in the NPU stack.
     """
-    return is_torch_version_greater_than("2.9") and ckpt_manager == "dcp" and not IS_NPU_AVAILABLE
+    return is_torch_version_greater_or_equal_to("2.9") and ckpt_manager == "dcp" and not IS_NPU_AVAILABLE
 
 
 def save_hf_safetensor(
