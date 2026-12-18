@@ -151,6 +151,8 @@ def process_conversation_example(
     chat_template: "ChatTemplate",
     max_seq_len: int,
     text_keys: Union[str, List[str]] = "messages",
+    *,
+    template_kwargs: Dict[str, Any] | None = None,
     **kwargs,
 ) -> List[Dict[str, "torch.Tensor"]]:
     if isinstance(text_keys, str):
@@ -165,7 +167,7 @@ def process_conversation_example(
     else:
         raise ValueError(f"text_keys must be a string or a list of strings, but got {type(text_keys)}")
 
-    tokenized_example = chat_template.encode_messages(text_example, max_seq_len=max_seq_len)
+    tokenized_example = chat_template.encode_messages(text_example, max_seq_len=max_seq_len, **(template_kwargs or {}))
     tokenized_example = {k: torch.tensor(v) for k, v in tokenized_example.items()}
     return [tokenized_example]
 
@@ -456,6 +458,46 @@ def process_sample_qwen_vl(
         position_id_func,
         **kwargs,
     )
+
+
+@DATA_TRANSFORM_REGISTRY.register("qwen4_moe")
+def process_sample_qwen4_moe(
+    sample: Dict[str, Any],
+    chat_template: "ChatTemplate",
+    position_id_func: "Callable",
+    max_seq_len: int,
+    processor: "ProcessorMixin" = None,
+    **kwargs,
+) -> List[Dict[str, "torch.Tensor"]]:
+    """Prepare text and image conversations for Qwen4 MoE SFT."""
+    if sample.get("videos") or sample.get("audios"):
+        raise ValueError("The qwen4_moe SFT data transform supports text and images.")
+
+    image_inputs = {}
+    if sample.get("images"):
+        image_inputs, _, _ = _prepare_vlm_media_inputs(sample, processor, **kwargs)
+    image_grid_thw = image_inputs.get("image_grid_thw")
+    image_token_counts = []
+    if image_grid_thw is not None:
+        merge_length = processor.image_processor.merge_size**2
+        image_token_counts = (image_grid_thw.prod(dim=-1) // merge_length).tolist()
+
+    (tokenized_example,) = process_conversation_example(
+        sample, chat_template, max_seq_len, template_kwargs={"image_token_counts": image_token_counts}, **kwargs
+    )
+    input_ids = tokenized_example["input_ids"]
+    position = position_id_func(
+        input_ids=input_ids.unsqueeze(0),
+        image_grid_thw=image_grid_thw,
+        attention_mask=tokenized_example["attention_mask"].unsqueeze(0),
+    )
+    tokenized_example["position_ids"] = position["position_ids"].squeeze(1)
+    image_mask = input_ids == IMAGE_INPUT_INDEX
+    tokenized_example["image_mask"] = image_mask
+    tokenized_example["video_mask"] = torch.zeros_like(image_mask)
+    input_ids.masked_fill_(image_mask, 0)
+    tokenized_example.update(image_inputs)
+    return [tokenized_example]
 
 
 @DATA_TRANSFORM_REGISTRY.register("minimax_m3_vl")

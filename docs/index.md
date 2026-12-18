@@ -50,6 +50,7 @@ hardware_support/xpu.md
 examples/qwen3.md
 examples/qwen3_5.md
 examples/qwen4_exp_frozen_ple.md
+examples/qwen4_moe_sft.md
 examples/qwen3_moe.md
 examples/qwen3_vl.md
 examples/qwen_image_edit.md

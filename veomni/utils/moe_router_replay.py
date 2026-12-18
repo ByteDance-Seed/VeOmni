@@ -129,6 +129,7 @@ SUPPORTED_MOE_MODEL_TYPES: frozenset[str] = frozenset(
         "deepseek_v41_llm",
         "minimax_m3_vl",
         "qwen4_exp",
+        "qwen4_moe",
     }
 )
 
