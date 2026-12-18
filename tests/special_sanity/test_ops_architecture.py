@@ -51,7 +51,6 @@ def _active_text_files() -> list[Path]:
                 continue
             files.append(path)
     files.append(REPO_ROOT / "pyproject.toml")
-    files.append(REPO_ROOT / ".coderabbit.yaml")
     files.append(REPO_ROOT / ".pre-commit-config.yaml")
     files.append(REPO_ROOT / "AGENTS.md")
     files.append(REPO_ROOT / "README.md")

@@ -47,12 +47,7 @@ git push -u origin dev_your_branch
 
 ## Code review
 
-GitHub pull requests are reviewed automatically by [CodeRabbit](https://docs.coderabbit.ai) once the `coderabbitai` GitHub App is installed on the repository.
+Before opening or updating a pull request:
 
-- New PRs receive a walkthrough and inline comments within a few minutes.
-- Already-open PRs: comment `@coderabbitai full review`.
-- Review only new commits: `@coderabbitai review`.
-- Skip one PR: add `@coderabbitai ignore` to the description.
-- Command list: `@coderabbitai help`.
-
-Review behavior is configured in `.coderabbit.yaml`.
+- Follow `AGENTS.md` and `tests/AGENTS.md` (especially test necessity, `LaunchSpec` hardware discipline, and avoiding redundant or mock-only tests).
+- Run `/veomni-pr` locally (or apply `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`) to catch contract, doc, and CI issues before requesting maintainer review.

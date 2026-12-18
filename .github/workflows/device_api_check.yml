@@ -37,4 +37,8 @@ jobs:
       - name: Run ops architecture and signature guards
         run: |
           python -m pip install "pytest>=6.0.0,<8.0"
-          PYTHONPATH=. pytest --noconftest tests/special_sanity/test_ops_architecture.py tests/ops/base/test_op_documentation.py tests/models/transformers/test_generated_call_site_signatures.py
+          PYTHONPATH=. pytest --noconftest tests/special_sanity/test_ops_architecture.py tests/special_sanity/test_check_test_hygiene.py tests/ops/base/test_op_documentation.py tests/models/transformers/test_generated_call_site_signatures.py
+      - name: Run diff-scoped test hygiene gate
+        if: github.event_name == 'pull_request'
+        run: |
+          python tests/special_sanity/check_test_hygiene.py --base "origin/${{ github.base_ref }}"

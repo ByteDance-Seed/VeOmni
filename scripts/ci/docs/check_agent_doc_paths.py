@@ -41,7 +41,7 @@ import sys
 from pathlib import Path
 
 
-SCAN_GLOBS = ("AGENTS.md", ".agents/**/*.md", ".cursor/rules/*", "veomni/*/CONTRACT.md")
+SCAN_GLOBS = ("AGENTS.md", "tests/AGENTS.md", ".agents/**/*.md", ".cursor/rules/*", "veomni/*/CONTRACT.md")
 
 # Ephemeral or gitignored roots: agent docs legitimately describe files that only
 # exist at runtime, or that git itself owns.
