@@ -202,12 +202,30 @@ class TestCheckpointCallbackDcpLastSavedStep:
 
         state = TrainerState(global_step=35, epoch=1)
         cb.on_epoch_begin(state)
-        assert cb._last_dcp_step == 35
-        assert cb._last_hf_step == 35
+        assert cb._epoch_start_global_step == 35
 
         cb.on_epoch_end(state)
         trainer.save_dcp.assert_not_called()
         trainer.save_hf_or_lora.assert_not_called()
+        assert cb._last_dcp_step == -1
+        assert cb._last_hf_step == -1
+
+    def test_train_end_exports_hf_after_empty_resumed_epoch(self, mock_helper):
+        """Resuming a DCP-only checkpoint into an empty final epoch must still export HF at train_end."""
+        trainer = _make_mock_trainer()
+        cb = CheckpointCallback(trainer)
+        cb.save_hf_weights = True
+        cb.hf_every_n_steps = 0
+        cb.hf_every_n_epochs = 0
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        trainer.save_hf_or_lora.assert_not_called()
+
+        cb.on_train_end(state)
+        trainer.save_hf_or_lora.assert_called_once_with(state, stage="train_end")
+        assert cb._last_hf_step == 35
 
     def test_epoch_end_saves_when_step_ran(self, mock_helper):
         trainer = _make_mock_trainer()
@@ -796,7 +814,7 @@ class TestGlobalStateCallbackJobState:
 
         state = TrainerState(global_step=35, epoch=1)
         cb.on_epoch_begin(state)
-        assert cb._last_saved_step == 35
-
         cb.on_epoch_end(state)
+
         assert not (tmp_path / "global_step_35").exists()
+        assert cb._last_saved_step == -1
