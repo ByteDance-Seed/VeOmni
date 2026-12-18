@@ -1754,13 +1754,11 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
                 rank_start = get_parallel_state().sp_rank * seq_per_rank
                 rank_end = rank_start + seq_per_rank
 
-                deepstack_offset = image_mask[:, :rank_start].sum().item()
+                full_indices = torch.cumsum(image_mask.reshape(-1), dim=0).view_as(image_mask) - 1
                 image_mask = image_mask[:, rank_start:rank_end]
-                deepstack_len = image_mask.sum().item()
+                local_indices = full_indices[:, rank_start:rank_end][image_mask]
 
-                deepstack_image_embeds = [
-                    embed[deepstack_offset : deepstack_offset + deepstack_len] for embed in deepstack_image_embeds
-                ]
+                deepstack_image_embeds = [embed[local_indices] for embed in deepstack_image_embeds]
             # --- Patch.1 ---
 
         elif get_parallel_state().fsdp_enabled:
@@ -1804,13 +1802,11 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
                 rank_start = get_parallel_state().sp_rank * seq_per_rank
                 rank_end = rank_start + seq_per_rank
 
-                deepstack_offset = video_mask[:, :rank_start].sum().item()
+                full_indices = torch.cumsum(video_mask.reshape(-1), dim=0).view_as(video_mask) - 1
                 video_mask = video_mask[:, rank_start:rank_end]
-                deepstack_len = video_mask.sum().item()
+                local_indices = full_indices[:, rank_start:rank_end][video_mask]
 
-                deepstack_video_embeds = [
-                    embed[deepstack_offset : deepstack_offset + deepstack_len] for embed in deepstack_video_embeds
-                ]
+                deepstack_video_embeds = [embed[local_indices] for embed in deepstack_video_embeds]
             # --- Patch.1 ---
 
         elif get_parallel_state().fsdp_enabled:
