@@ -19,13 +19,14 @@ Four variants share this package: ``pre`` (supports ``collapse=True`` for V4 and
 and ``collapse`` (DeepSeek-V4.1 multi-stream weighted collapse). Eager is the
 modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
 ``triton`` uses AMD Primus kernels on ROCm for DeepSeek-V4 ``pre``, ``post``,
-and ``head`` only.
+and ``head`` only. Cambricon ``liger_kernel`` supports the same V4 variants.
 ``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
 """
 
-from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
+from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from . import liger_mlu
 from .collapse import eager as collapse_eager
 from .collapse import tilelang as collapse_tilelang
 from .head import eager as head_eager
@@ -184,4 +185,34 @@ register_op(
     description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds",
     wrapper=collapse_eager.wrapper,
     requirement=_CANN,
+)
+
+register_op(
+    "mhc",
+    "pre",
+    "liger_kernel",
+    description="Liger MLU mHC projection, Sinkhorn normalization and collapse",
+    wrapper=liger_mlu.pre,
+    requirement=MluKernelRequirement(),
+    requires=("liger_kernel",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "liger_kernel",
+    description="Liger MLU mHC residual post-mix",
+    wrapper=liger_mlu.post,
+    requirement=MluKernelRequirement(),
+    requires=("liger_kernel",),
+)
+
+register_op(
+    "mhc",
+    "head",
+    "liger_kernel",
+    description="Liger MLU final mHC reduction with FP32 gates",
+    wrapper=liger_mlu.head,
+    requirement=MluKernelRequirement(),
+    requires=("liger_kernel",),
 )
