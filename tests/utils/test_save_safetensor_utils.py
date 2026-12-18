@@ -990,6 +990,7 @@ class TestTorchVersionGates(unittest.TestCase):
     def test_gate_helper_includes_the_threshold_release(self):
         import veomni.utils.import_utils as import_utils
 
+        # Regression guard against the misleading name; the cases below pin the comparison itself.
         self.assertFalse(hasattr(import_utils, "is_torch_version_greater_than"))
         for release, threshold, expected in [
             ("2.8.0", "2.9", False),
@@ -1027,7 +1028,8 @@ class TestTorchVersionGates(unittest.TestCase):
             patch.object(mod, "_ensure_safetensors_index", ensure_index),
             patch.object(mod, "dist", fake_dist),
         ):
-            for release, per_rank in [("2.9.0", False), ("2.10.0", False), ("2.11.0", True)]:
+            # 2.11.0rc1 is the one point where "2.11" and the old "2.10.99" sentinel disagree.
+            for release, per_rank in [("2.9.0", False), ("2.10.0", False), ("2.11.0rc1", False), ("2.11.0", True)]:
                 on_every_rank.reset_mock()
                 on_rank_0.reset_mock()
                 ensure_index.reset_mock()
