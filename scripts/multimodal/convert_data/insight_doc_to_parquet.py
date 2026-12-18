@@ -349,11 +349,11 @@ def write_shards(converted: list[dict[str, Any]], out_dir: Path, rows_per_shard:
     if rows_per_shard <= 0:
         raise ValueError(f"rows_per_shard must be positive, got {rows_per_shard!r}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(out_dir.glob("*.parquet"))
+    existing = sorted(out_dir.rglob("*.parquet"))
     if existing:
         raise FileExistsError(
             f"Output directory {out_dir} already contains {len(existing)} parquet shard(s) "
-            f"(e.g. {existing[0].name}); remove or use an empty directory to avoid mixing stale shards."
+            f"(e.g. {existing[0].relative_to(out_dir)}); remove or use an empty directory to avoid mixing stale shards."
         )
 
     staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=out_dir))

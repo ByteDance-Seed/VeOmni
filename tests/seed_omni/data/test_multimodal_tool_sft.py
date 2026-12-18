@@ -221,5 +221,14 @@ def test_insight_doc_write_shards_rejects_existing_parquet_files(tmp_path: Path)
     with pytest.raises(FileExistsError, match="already contains 1 parquet shard"):
         converter.write_shards([row], tmp_path, rows_per_shard=10)
     stale.unlink()
+
+    nested_dir = tmp_path / "subdir"
+    nested_dir.mkdir()
+    nested_stale = nested_dir / "train-00002.parquet"
+    nested_stale.write_bytes(b"stale")
+    with pytest.raises(FileExistsError, match="subdir/train-00002.parquet"):
+        converter.write_shards([row], tmp_path, rows_per_shard=10)
+    nested_stale.unlink()
+
     written = converter.write_shards([row], tmp_path, rows_per_shard=10)
     assert [p.name for p in written] == ["train-00000.parquet"]
