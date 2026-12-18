@@ -40,7 +40,7 @@ The precision is a row *argument* (``dtype``), not part of the name: ``qat`` is
 FP8-only (``dtype="fp8"``), and ``torchao`` serves FP8, MXFP8, NVFP4, and MXFP4.
 """
 
-from ...platform import GpuKernelRequirement, NvidiaGpuPlatform
+from ...platform import GpuKernelRequirement, NpuKernelRequirement, NvidiaGpuPlatform
 from ...qat._hardware import FP8_QUANTIZER_REQUIREMENT
 from ...registry import register_op
 from .grouped import deepgemm as grouped_deepgemm
@@ -50,9 +50,11 @@ from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
 from .standard import qat as standard_qat
 from .standard import torchao as standard_torchao
+from .standard import torchao_ascend as standard_torchao_ascend
 
 
 _QAT_GPU = FP8_QUANTIZER_REQUIREMENT
+
 #: DeepGEMM ships Hopper and Blackwell kernels only. SM90 and SM100 are named
 #: explicitly so an SM89 host -- which has an E4M3 type but no DeepGEMM kernel --
 #: is refused at resolve time instead of failing inside the first launch.
@@ -123,4 +125,14 @@ register_op(
     wrapper=grouped_deepgemm.wrapper,
     requirement=_NVIDIA_SM90_OR_SM100,
     requires=("deep_gemm", "triton"),
+)
+
+register_op(
+    "linear",
+    "standard",
+    "torchao_ascend",
+    description="Ascend 950 MX training and weight-only QAT dense projection via torchao-ascend",
+    wrapper=standard_torchao_ascend.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("torchao_ascend", "torchao"),
 )
