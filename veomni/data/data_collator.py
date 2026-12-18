@@ -548,6 +548,15 @@ class MainCollator(DataCollator):
         return log_str
 
 
+def _get_tail_padding_length(micro_batch: Dict[str, Any]) -> Optional[int]:
+    """Read tail padding length from host metadata first to avoid accelerator syncs."""
+    tail_padding_length = micro_batch.get("tail_padding_length_host")
+    if tail_padding_length is not None:
+        return int(tail_padding_length)
+    raw_tail = micro_batch.get("tail_padding_length")
+    return int(raw_tail) if raw_tail is not None else None
+
+
 @dataclass
 class PostCollator(DataCollator):
     def __init__(self):
@@ -557,29 +566,35 @@ class PostCollator(DataCollator):
 
     def __call__(self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]):
         seq_lens = self.compute_seqlens_func(micro_batch)
+        tail_padding_length = _get_tail_padding_length(micro_batch) or 0
         for postforward_func in self.postforward_pipeline:
-            outputs = postforward_func(outputs, seq_lens)
+            if isinstance(postforward_func, PackingPostCollator):
+                outputs = postforward_func(outputs, seq_lens, tail_padding_length=tail_padding_length)
+            else:
+                outputs = postforward_func(outputs, seq_lens)
         return outputs
 
 
 @dataclass
 class SeqlensComputePostCollator(DataCollator):
     def __call__(self, micro_batch: Dict[str, torch.Tensor]):
-        tail_padding_length = micro_batch.get("tail_padding_length")
+        tail_padding_length = _get_tail_padding_length(micro_batch)
         seq_lens = valid_seqlens_from_cu_seqlens(
             micro_batch["cu_seq_lens_q"],
-            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else None,
+            tail_padding_length=tail_padding_length,
         ).tolist()
         return seq_lens
 
 
 @dataclass
 class PackingPostCollator(DataCollator):
-    def __call__(self, outputs: ModelOutput, seq_lens):
+    def __call__(self, outputs: ModelOutput, seq_lens, tail_padding_length: int = 0):
         logits = outputs.logits
         if get_parallel_state().sp_enabled:
             logits = gather_outputs(logits, gather_dim=0, group=get_parallel_state().sp_group)
             logits = logits[: sum(seq_lens)]  # remove sp padding
+        elif tail_padding_length > 0:
+            logits = logits[:-tail_padding_length]  # remove fixed-length tail padding
         logits_list = logits.split(seq_lens, dim=0)
         outputs.logits = logits_list
         return outputs

@@ -284,4 +284,74 @@ def test_attention_mask_is_all_ones_only_reports_checked_masks(attention_mask, e
     assert batch["attention_mask_is_all_ones"] is expected
 
 
+@pytest.mark.parametrize("pad_to_length", [0, 8])
+def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(monkeypatch, pad_to_length):
+    """Non-SP pad_to_length batches must yield identical split logits and RL loss as unpadded batches."""
+    import veomni.data.data_collator as m
+    import veomni.trainer.base_rl_trainer as rl_m
+    import veomni.utils.loss_utils as loss_m
+    from veomni.utils.loss_utils import count_loss_token
+
+    ps = types.SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, fsdp_size=1)
+    monkeypatch.setattr(m, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(rl_m, "get_parallel_state", lambda: ps)
+    monkeypatch.setattr(loss_m, "get_parallel_state", lambda: ps)
+
+    samples = [
+        {
+            "input_ids": torch.tensor([1, 2, 3], dtype=torch.long),
+            "attention_mask": torch.ones(3, dtype=torch.long),
+            "labels": torch.tensor([1, 2, 3], dtype=torch.long),
+        },
+        {
+            "input_ids": torch.tensor([4, 5], dtype=torch.long),
+            "attention_mask": torch.ones(2, dtype=torch.long),
+            "labels": torch.tensor([4, 5], dtype=torch.long),
+        },
+    ]
+
+    trainer = rl_m.BaseRLTrainer.__new__(rl_m.BaseRLTrainer)
+    trainer.args = types.SimpleNamespace(train=types.SimpleNamespace(pad_to_length=pad_to_length))
+    trainer._build_preforward_postforward()
+    assert trainer.pre_forward.pad_to_length == pad_to_length
+
+    batch = trainer.pre_forward(samples)
+    torch.manual_seed(0)
+    valid_logits = torch.randn(5, 8)
+    if pad_to_length:
+        # Distinct tail-padding logits confirm padding rows are discarded before split and loss.
+        padded_logits = torch.cat([valid_logits, torch.full((pad_to_length - 5, 8), 100.0)], dim=0)
+    else:
+        padded_logits = valid_logits
+
+    post_out = trainer.post_forward(types.SimpleNamespace(logits=padded_logits), batch)
+    assert [tuple(chunk.shape) for chunk in post_out.logits] == [(3, 8), (2, 8)]
+    assert torch.equal(post_out.logits[0], valid_logits[:3])
+    assert torch.equal(post_out.logits[1], valid_logits[3:5])
+
+    token_len = count_loss_token(batch)
+    trainer.micro_batch_token_len = token_len
+    trainer.micro_batches_token_len = token_len
+    trainer.global_micro_batches_token_len = {k: float(v.item()) for k, v in token_len.items()}
+
+    loss, loss_dict, _ = trainer.postforward(types.SimpleNamespace(logits=padded_logits), batch)
+    expected_targets = torch.tensor([2, 3, IGNORE_INDEX, 5, IGNORE_INDEX], dtype=torch.long)
+    expected_loss = torch.nn.functional.cross_entropy(
+        valid_logits.float(), expected_targets, ignore_index=IGNORE_INDEX
+    )
+    torch.testing.assert_close(loss, expected_loss)
+    torch.testing.assert_close(loss_dict["foundation_loss"], expected_loss)
+
+    # An unexpected length mismatch must still raise rather than silently truncating.
+    bad_logits = torch.zeros(padded_logits.shape[0] + 1, 8)
+    with pytest.raises(RuntimeError):
+        trainer.post_forward(types.SimpleNamespace(logits=bad_logits), batch)
+
+    if pad_to_length:
+        # Host metadata must be preferred over the tensor key to avoid accelerator syncs.
+        host_only_batch = {k: v for k, v in batch.items() if k != "tail_padding_length"}
+        host_only_out = trainer.post_forward(types.SimpleNamespace(logits=padded_logits), host_only_batch)
+        assert [tuple(chunk.shape) for chunk in host_only_out.logits] == [(3, 8), (2, 8)]
+
+
 # TODO: add omni data ci test
