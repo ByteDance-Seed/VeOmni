@@ -24,7 +24,7 @@ from torch.distributed.tensor import Shard
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.distributed.parallel_plan import ParallelPlan, SpecInfo
 from veomni.distributed.torch_parallelize import _divide_extra_parallel_grads_like_fsdp
-from veomni.distributed.utils import sort_fqn_by_submodule_first
+from veomni.distributed.utils import check_fqn_match, sort_fqn_by_submodule_first
 from veomni.models.transformers.qwen3_5_moe.parallel_plan import get_parallel_plan as qwen3_5_moe_plan
 
 
@@ -191,3 +191,9 @@ def test_shared_lora_grad_accumulation_survives_multiple_microbatches(monkeypatc
             hook(layer.lora_A)
 
     torch.testing.assert_close(layer.lora_A.grad, torch.full((2, 2), 4.0))
+
+
+def test_check_fqn_match_applies_prefix_to_the_pattern():
+    assert check_fqn_match("layers.*.weight", "model.layers.0.weight", prefix="model")
+    assert not check_fqn_match("layers.*.weight", "other.layers.0.weight", prefix="model")
+    assert check_fqn_match("model.layers.*.weight", "model.layers.0.weight")
