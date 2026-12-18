@@ -316,7 +316,7 @@ def mean_kernel(
     Input is viewed as (M, N, K) where N is the dimension being reduced.
     """
     # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
 
     # Compute output indices
     m_idx = pid // K
@@ -328,8 +328,9 @@ def mean_kernel(
 
     # Accumulate sum across reduction dimension
     acc = 0.0
-    for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+    N64 = tl.full([], 0, tl.int64) + N
+    for n_start in range(0, N64, BLOCK_SIZE):
+        n_offsets = (n_start + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
         mask = n_offsets < N
 
         # Calculate input indices
