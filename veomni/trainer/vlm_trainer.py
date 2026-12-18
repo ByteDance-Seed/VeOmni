@@ -310,6 +310,20 @@ class VLMTrainer:
         args: VeOmniVLMArguments = self.base.args
         model_type = self.base.model.model_config.model_type
         transform_kwargs = {"text_keys": args.data.text_keys, **(args.data.mm_configs or {})}
+        if model_type == "qwen_audio_jev":
+            audio = self.base.model.model_config.audio_config
+            geometry = {
+                "window_size": audio["window_size"],
+                "frames_per_token": 4 * audio["adaptor_downsample_rate"],
+            }
+            for key, expected in geometry.items():
+                configured = transform_kwargs.get(key)
+                if configured is not None and int(configured) != int(expected):
+                    raise ValueError(
+                        f"data.mm_configs.{key}={configured} conflicts with the qwen_audio_jev model config "
+                        f"({expected})."
+                    )
+                transform_kwargs[key] = expected
 
         self.base.data_transform = build_data_transform(
             model_type,
