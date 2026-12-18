@@ -53,6 +53,12 @@ def unweighted_rms(x: Tensor, eps: float) -> Tensor:
     return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps).to(x.dtype)
 
 
+def require_liger_input(x: Tensor, hc_mult: int = 4) -> None:
+    """Require four BF16 residual streams for the MLU Liger adapters."""
+    if x.dtype != torch.bfloat16 or hc_mult != 4 or x.shape[-2] != 4:
+        raise ValueError("Liger MLU mHC requires BF16 residual streams and hc_mult=4.")
+
+
 def require_tilelang_input(x: Tensor, hc_mult: int) -> None:
     """Validate tensor placement, dtype, shape, and hyper-connection width."""
     if not x.is_cuda:
