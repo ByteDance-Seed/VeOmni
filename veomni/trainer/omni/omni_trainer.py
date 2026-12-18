@@ -53,6 +53,7 @@ Division of labour
 import json
 import math
 import os
+import time
 from dataclasses import asdict
 from typing import Any, Dict, List, Mapping
 
@@ -85,6 +86,11 @@ from ...utils.device import (
 )
 from ...utils.loss_utils import OmniLossAccumulator, scale_omni_micro_batch_loss
 from ...utils.omni_helper import OmniEnvironMeter
+from ...utils.startup_timer import (
+    begin_startup_timer,
+    get_active_startup_timer,
+    track_active_dataloader_init,
+)
 from ..base import VeOmniIter
 from ..callbacks import (
     CheckpointCallback,
@@ -229,6 +235,7 @@ class OmniTrainer:
         produces no training artefacts.
         """
         logger.info_rank0(json.dumps(asdict(args), indent=2))
+        startup_timer = begin_startup_timer()
 
         device_str = f"{get_device_type()}:{args.train.local_rank}"
         get_torch_device().set_device(device_str)
@@ -251,6 +258,7 @@ class OmniTrainer:
             save_args(args, args.train.checkpoint.output_dir)
 
         set_checkpoint_debug_enabled(args.model.accelerator.gradient_checkpointing.debug)
+        startup_timer.dist_setup_s = max(0.0, time.perf_counter() - startup_timer.setup_start_perf)
         return device
 
     def destroy_distributed(self) -> None:
@@ -318,48 +326,50 @@ class OmniTrainer:
         )
 
     def _build_dataset(self) -> None:
-        args: OmniArguments = self.args
-        self.train_dataset = build_dataset(
-            dataset_name=args.data.dataset_name,
-            transform=self.data_transform,
-            seed=args.train.seed,
-            shuffle=args.data.dataloader.shuffle,
-            **asdict(args.data),
-        )
-        dataset_length = None if not hasattr(self.train_dataset, "__len__") else len(self.train_dataset)
-        if args.data.datasets_type == "mapping":
-            dataset_length = dataset_length / args.model.accelerator.dp_size
-        args.compute_train_steps(dataset_length)
-        self.train_steps = args.train_steps
+        with track_active_dataloader_init():
+            args: OmniArguments = self.args
+            self.train_dataset = build_dataset(
+                dataset_name=args.data.dataset_name,
+                transform=self.data_transform,
+                seed=args.train.seed,
+                shuffle=args.data.dataloader.shuffle,
+                **asdict(args.data),
+            )
+            dataset_length = None if not hasattr(self.train_dataset, "__len__") else len(self.train_dataset)
+            if args.data.datasets_type == "mapping":
+                dataset_length = dataset_length / args.model.accelerator.dp_size
+            args.compute_train_steps(dataset_length)
+            self.train_steps = args.train_steps
 
     def _build_collate_fn(self) -> None:
         self.collate_fn = SeedOmniCollator()
 
     def _build_dataloader(self) -> None:
-        args: OmniArguments = self.args
-        dataloader_kwargs = asdict(args.data.dataloader)
-        dataloader_type = dataloader_kwargs.pop("type")
-        dataloader_kwargs.pop("use_background_prefetcher", None)
-        self.train_dataloader = build_dataloader(
-            dataloader_type=dataloader_type,
-            dataset=self.train_dataset,
-            micro_batch_size=args.train.micro_batch_size,
-            global_batch_size=args.train.global_batch_size,
-            dataloader_batch_size=args.train.dataloader_batch_size,
-            max_seq_len=args.data.max_seq_len,
-            train_steps=args.train_steps,
-            bsz_warmup_ratio=args.train.bsz_warmup_ratio,
-            bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
-            dyn_bsz=args.train.dyn_bsz,
-            dyn_bsz_runtime=args.train.dyn_bsz_runtime,
-            dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
-            dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
-            dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
-            seed=args.train.seed,
-            collate_fn=self.collate_fn,
-            save_steps=args.train.checkpoint.save_steps,
-            **dataloader_kwargs,
-        )
+        with track_active_dataloader_init():
+            args: OmniArguments = self.args
+            dataloader_kwargs = asdict(args.data.dataloader)
+            dataloader_type = dataloader_kwargs.pop("type")
+            dataloader_kwargs.pop("use_background_prefetcher", None)
+            self.train_dataloader = build_dataloader(
+                dataloader_type=dataloader_type,
+                dataset=self.train_dataset,
+                micro_batch_size=args.train.micro_batch_size,
+                global_batch_size=args.train.global_batch_size,
+                dataloader_batch_size=args.train.dataloader_batch_size,
+                max_seq_len=args.data.max_seq_len,
+                train_steps=args.train_steps,
+                bsz_warmup_ratio=args.train.bsz_warmup_ratio,
+                bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
+                dyn_bsz=args.train.dyn_bsz,
+                dyn_bsz_runtime=args.train.dyn_bsz_runtime,
+                dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
+                dyn_bsz_physical_overflow_ratio=args.train.dyn_bsz_physical_overflow_ratio,
+                dyn_bsz_buffer_size=args.data.dyn_bsz_buffer_size,
+                seed=args.train.seed,
+                collate_fn=self.collate_fn,
+                save_steps=args.train.checkpoint.save_steps,
+                **dataloader_kwargs,
+            )
 
     def _build_training_context(self) -> None:
         """Build the sync activation-offload fwd/bwd contexts from the global accelerator.
@@ -402,6 +412,7 @@ class OmniTrainer:
             self.evaluate_callback,
         ]
         self.state = TrainerState()
+        self.state.startup_timing = get_active_startup_timer()
 
     def save_model_assets(self) -> None:
         """Write every composed model's omni-root sidecars."""
@@ -485,6 +496,7 @@ class OmniTrainer:
             getattr(callback, f"on_{stage}")(self.state, **kwargs)
 
     def on_train_begin(self):
+        self._train_start_perf = time.perf_counter()
         self._run_callbacks("train_begin")
 
     def on_train_end(self):
@@ -500,6 +512,11 @@ class OmniTrainer:
         self._run_callbacks("step_begin", micro_batches=micro_batches, **kwargs)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None):
+        startup = getattr(self.state, "startup_timing", None)
+        if startup is not None and getattr(startup, "first_step_warmup_s", None) is None:
+            start_perf = getattr(self, "_train_start_perf", None)
+            if start_perf is not None and hasattr(startup, "record_first_step_done"):
+                startup.record_first_step_done(start_perf)
         self._run_callbacks("step_end", loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
 
     def preforward(self, micro_batch: Dict[str, Any]) -> Dict[str, Any]:
@@ -526,26 +543,31 @@ class OmniTrainer:
 
         # Forward: spill activations to CPU (if enabled) + batch-invariant ops.
         hook_prefix = getattr(self.args.train, "hook_prefix", "carrier")
-        with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-            result: Dict[str, Any] = self.model.forward(micro_batch, hook_prefix=hook_prefix)
+        with torch.profiler.record_function("veomni/forward_mb"):
+            with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
+                result: Dict[str, Any] = self.model.forward(micro_batch, hook_prefix=hook_prefix)
 
-        total_loss: torch.Tensor = result["loss"]
-        loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
-        loss_tokens: Dict[str, torch.Tensor] = result.get("loss_tokens", {})
-        del result
-        micro_batch.clear()
+            total_loss: torch.Tensor = result["loss"]
+            loss_dict: Dict[str, torch.Tensor] = result.get("losses", {})
+            loss_tokens: Dict[str, torch.Tensor] = result.get("loss_tokens", {})
+            del result
+            micro_batch.clear()
 
-        scaled_loss, token_counts = scale_omni_micro_batch_loss(
-            total_loss,
-            loss_dict,
-            loss_tokens,
-            loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
-            num_micro_steps=num_micro_steps,
-            window_loss_tokens=window_loss_tokens,
-        )
+            scaled_loss, token_counts = scale_omni_micro_batch_loss(
+                total_loss,
+                loss_dict,
+                loss_tokens,
+                loss_reduction=getattr(self.args.train, "loss_reduction", "sample_mean"),
+                num_micro_steps=num_micro_steps,
+                window_loss_tokens=window_loss_tokens,
+            )
 
         # Backward: separate offload hook stack (may differ from forward when GC is on).
-        with self.model_bwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
+        with (
+            torch.profiler.record_function("veomni/backward_mb"),
+            self.model_bwd_context,
+            set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
+        ):
             scaled_loss.backward()
 
         del micro_batch
@@ -580,11 +602,20 @@ class OmniTrainer:
     def train_step(self, data_iterator: Any) -> None:
         # Fetch first: an iterator that runs dry before ``train_steps`` raises
         # here, and must not leave a step counted that never ran.
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.state.phase = "dataloader"
+        data_start = time.perf_counter()
+        with torch.profiler.record_function("veomni/data_wait"):
+            micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
         self.state.global_step += 1
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.state.step_timing = step_timing
 
         self._reset_async_activation_offload_if_enabled()
         self.on_step_begin(micro_batches=micro_batches)
+
+        self.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.sync_before_train_step()
 
         loss_reduction = getattr(self.args.train, "loss_reduction", "sample_mean")
@@ -596,30 +627,45 @@ class OmniTrainer:
                 window_loss_tokens = count_fn(micro_batches)
 
         accumulator = OmniLossAccumulator(loss_reduction=loss_reduction, num_micro_steps=num_micro_steps)
-        for micro_step, micro_batch in enumerate(micro_batches):
-            self.model_reshard(micro_step, num_micro_steps)
-            loss, loss_dict, token_counts = self.forward_backward_step(
-                micro_batch,
-                num_micro_steps=num_micro_steps,
-                window_loss_tokens=window_loss_tokens,
-            )
-            accumulator.update(loss, loss_dict, token_counts)
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                self.model_reshard(micro_step, num_micro_steps)
+                loss, loss_dict, token_counts = self.forward_backward_step(
+                    micro_batch,
+                    num_micro_steps=num_micro_steps,
+                    window_loss_tokens=window_loss_tokens,
+                )
+                accumulator.update(loss, loss_dict, token_counts)
 
-        total_loss, total_loss_dict, grad_scale = accumulator.finalize()
+        grad_scale = accumulator.finalize_grad_scale()
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+
+        self.state.phase = "optimizer"
+        optim_start = time.perf_counter()
         if grad_scale is not None:
             self._scale_optimizer_grads(grad_scale)
 
-        grad_norm = self.model.clip_grad_norm()
-        if math.isfinite(float(grad_norm)):
-            self.model.optimizer.step()
-        else:
-            logger.warning_rank0(
-                f"Step {self.state.global_step}: non-finite grad_norm={grad_norm}, "
-                "skipping optimizer.step() to protect model parameters."
-            )
-        self.model.lr_scheduler.step()
-        self.model.optimizer.zero_grad()
+        with torch.profiler.record_function("veomni/clip_grad_norm"):
+            grad_norm = self.model.clip_grad_norm()
+        with torch.profiler.record_function("veomni/optimizer_step"):
+            if math.isfinite(float(grad_norm)):
+                self.model.optimizer.step()
+            else:
+                logger.warning_rank0(
+                    f"Step {self.state.global_step}: non-finite grad_norm={grad_norm}, "
+                    "skipping optimizer.step() to protect model parameters."
+                )
+            self.model.lr_scheduler.step()
+            self.model.optimizer.zero_grad()
 
+        total_loss, total_loss_dict = accumulator.finalize_metrics()
+        optim_s = time.perf_counter() - optim_start
+
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
+
+        self.state.phase = "step_end"
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
     def offline_cache_step(self, data_iterator: Any) -> None:
@@ -627,10 +673,17 @@ class OmniTrainer:
         if self.offline_cache_writer is None:
             raise RuntimeError("offline_cache_step requires an initialized SeedOmniOfflineCacheWriter.")
 
+        self.state.phase = "dataloader"
+        data_start = time.perf_counter()
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
         self.state.global_step += 1
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.state.step_timing = step_timing
 
         self.on_step_begin(micro_batches=micro_batches)
+        self.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.sync_before_train_step()
 
         num_micro_steps = len(micro_batches)
@@ -645,10 +698,19 @@ class OmniTrainer:
                 result: Dict[str, Any] = self.model.forward(micro_batch)
             self.offline_cache_writer.save_conversation_list(result["conversation_list"])
 
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = 0.0
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s
+
+        self.state.phase = "step_end"
         self.on_step_end(loss=0.0, loss_dict={}, grad_norm=0.0)
 
     def train(self):
         args: OmniArguments = self.args
+        if getattr(self, "state", None) is None:
+            self.state = TrainerState()
+        self.state.phase = "train_begin"
         self.on_train_begin()
         # After on_train_begin, which hands it the shard position saved with the cursor.
         if self.offline_cache_writer is not None:
@@ -681,6 +743,7 @@ class OmniTrainer:
                     logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
                     break
 
+            self.state.phase = "epoch_end"
             self.on_epoch_end()
 
             self.start_step = 0
@@ -689,11 +752,12 @@ class OmniTrainer:
             if args.data.dataloader.use_background_prefetcher:
                 self.data_iterator.stop()
 
+        self.state.phase = "train_end"
         self.on_train_end()
         if self.offline_cache_writer is not None:
             self.offline_cache_writer.finalize()
 
-        if self.data_iterator is not None and args.data.dataloader.use_background_prefetcher:
+        if getattr(self, "data_iterator", None) is not None and args.data.dataloader.use_background_prefetcher:
             self.data_iterator.stop()
 
         synchronize()

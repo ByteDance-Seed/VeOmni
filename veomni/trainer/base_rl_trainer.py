@@ -33,6 +33,7 @@ from ..data.data_collator import MainCollator as Preforward
 from ..data.data_collator import PostCollator as Postforward
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..distributed.sequence_parallel import gather_outputs
+from ..utils import helper
 from .base import BaseTrainer, VeOmniArguments, build_dataloader
 
 
@@ -77,8 +78,42 @@ class BaseRLTrainer(BaseTrainer):
         )
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-        micro_batch = self.pre_forward(micro_batch)
-        return super().preforward(micro_batch)
+        raw_samples = micro_batch if isinstance(micro_batch, list) else None
+        needs_meter_backfill = (
+            getattr(self, "environ_meter", None) is not None
+            and raw_samples is not None
+            and len(raw_samples) > 0
+            and all(
+                isinstance(sample, dict)
+                and "cu_seq_lens_q" not in sample
+                and "attention_mask" not in sample
+                and "chosen_attention_mask" not in sample
+                for sample in raw_samples
+            )
+        )
+        packed_batch = self.pre_forward(micro_batch)
+        if needs_meter_backfill:
+            meter = self.environ_meter
+            batch_seqlens = getattr(meter, "batch_seqlens", None)
+            if isinstance(batch_seqlens, list):
+                zeros_to_strip = len(raw_samples)
+                cleaned = []
+                for val in batch_seqlens:
+                    if val == 0 and zeros_to_strip > 0:
+                        zeros_to_strip -= 1
+                    else:
+                        cleaned.append(val)
+                batch_seqlens[:] = cleaned
+                seqlens = helper._compute_seqlens(packed_batch)
+                if seqlens == [0] and isinstance(packed_batch.get("input_ids"), torch.Tensor):
+                    ids = packed_batch["input_ids"]
+                    seqlens = [int(ids.shape[-1])] * (int(ids.shape[0]) if ids.ndim >= 2 else 1)
+                batch_seqlens.extend(seqlens)
+            if hasattr(meter, "_record_token_stats"):
+                if not getattr(meter, "_batch_token_stats", None):
+                    meter._batch_token_stats_complete = True
+                meter._record_token_stats(packed_batch)
+        return super().preforward(packed_batch)
 
     def postforward(self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]) -> None:
         """Postprocess model outputs after forward pass."""

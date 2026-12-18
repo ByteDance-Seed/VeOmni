@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import sys
-from collections import defaultdict
+import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
@@ -33,7 +33,14 @@ from ..utils import helper
 from ..utils.device import get_device_type, synchronize
 from ..utils.loss_utils import count_loss_token, reduce_global_loss_token
 from ..utils.model_utils import pretty_print_trainable_parameters
-from .base import BaseTrainer, VeOmniIter, mean_aux_metrics
+from .base import (
+    BaseTrainer,
+    VeOmniIter,
+    _accumulate_step_scalar,
+    _materialize_step_metrics,
+    mean_aux_metrics,
+)
+from .callbacks import TrainerState
 
 
 logger = helper.create_logger(__name__)
@@ -366,49 +373,72 @@ class VLMTrainer:
         data_iterator: Any,
     ) -> Dict[str, float]:
         self.base.state.global_step += 1
-
-        micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        self.base.state.phase = "dataloader"
+        data_start = time.perf_counter()
+        with torch.profiler.record_function("veomni/data_wait"):
+            micro_batches: List[Dict[str, Any]] = next(data_iterator)
+        data_wait_s = time.perf_counter() - data_start
+        step_timing: Dict[str, float] = {"data_wait_s": data_wait_s}
+        self.base.state.step_timing = step_timing
 
         self.base._reset_async_activation_offload_if_enabled(self.base.model)
         self.on_step_begin(micro_batches=micro_batches)
 
         # Forward and backward for each micro batch
+        self.base.state.phase = "fwd_bwd"
+        fwd_bwd_start = time.perf_counter()
         self.base.sync_before_train_step()
 
-        total_loss = 0.0
-        total_loss_dict = defaultdict(int)
-        total_aux_metrics = defaultdict(float)
+        total_loss_acc: Any = None
+        total_loss_dict_acc: Dict[str, Any] = {}
+        total_aux_acc: Dict[str, Any] = {}
 
         # token num for fixed_ce_loss in postforward
         self.base.micro_batches_token_len = count_loss_token(micro_batches)
         self.base.global_micro_batches_token_len = reduce_global_loss_token(self.base.micro_batches_token_len)
         num_micro_steps = len(micro_batches)
         # forward and backward pass with gradient_accumulationsteps
-        for micro_step, micro_batch in enumerate(micro_batches):
-            mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
-            self.base.model_reshard(micro_step, num_micro_steps)
-            self.base._configure_hsdp_allreduce(micro_step, num_micro_steps)
-            loss: torch.Tensor
-            loss_dict: Dict[str, torch.Tensor]
-            aux_metrics: Dict[str, torch.Tensor]
-            # token num for fixed_ce_loss in postforward
-            self.base.micro_batch_token_len = count_loss_token(micro_batch)
-            loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
+        with torch.profiler.record_function("veomni/forward_backward"):
+            for micro_step, micro_batch in enumerate(micro_batches):
+                mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
+                self.base.model_reshard(micro_step, num_micro_steps)
+                self.base._configure_hsdp_allreduce(micro_step, num_micro_steps)
+                loss: torch.Tensor
+                loss_dict: Dict[str, torch.Tensor]
+                aux_metrics: Dict[str, torch.Tensor]
+                # token num for fixed_ce_loss in postforward
+                self.base.micro_batch_token_len = count_loss_token(micro_batch)
+                loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
 
-            total_loss += loss.item()
-            for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
-            for k, v in aux_metrics.items():
-                total_aux_metrics[k] += v.item()
+                total_loss_acc = _accumulate_step_scalar(total_loss_acc, loss)
+                for k, v in loss_dict.items():
+                    total_loss_dict_acc[k] = _accumulate_step_scalar(total_loss_dict_acc.get(k), v)
+                for k, v in aux_metrics.items():
+                    total_aux_acc[k] = _accumulate_step_scalar(total_aux_acc.get(k), v)
 
-        # Gradient clipping (reads FSDP/EP groups from this model's ParallelState)
-        grad_norm = self.base.model.clip_grad_norm()
+        fwd_bwd_s = time.perf_counter() - fwd_bwd_start
 
-        # Optimizer and scheduler step
-        self.base.model.optimizer.step()
-        self.base.model.lr_scheduler.step()
-        self.base.model.optimizer.zero_grad()
+        # Gradient clipping and optimizer/scheduler step
+        self.base.state.phase = "optimizer"
+        optim_start = time.perf_counter()
+        with torch.profiler.record_function("veomni/clip_grad_norm"):
+            grad_norm = self.base.model.clip_grad_norm()
 
+        with torch.profiler.record_function("veomni/optimizer_step"):
+            self.base.model.optimizer.step()
+            self.base.model.lr_scheduler.step()
+            self.base.model.optimizer.zero_grad()
+
+        total_loss, total_loss_dict, total_aux_metrics = _materialize_step_metrics(
+            total_loss_acc, total_loss_dict_acc, total_aux_acc
+        )
+        optim_s = time.perf_counter() - optim_start
+
+        step_timing["fwd_bwd_s"] = fwd_bwd_s
+        step_timing["optim_s"] = optim_s
+        step_timing["step_compute_s"] = data_wait_s + fwd_bwd_s + optim_s
+
+        self.base.state.phase = "step_end"
         self.on_step_end(
             loss=total_loss,
             loss_dict=total_loss_dict,
@@ -418,6 +448,9 @@ class VLMTrainer:
 
     def train(self):
         args: VeOmniVLMArguments = self.base.args
+        if getattr(self.base, "state", None) is None:
+            self.base.state = TrainerState()
+        self.base.state.phase = "train_begin"
         self.on_train_begin()
         logger.info(
             f"Rank{args.train.local_rank} Start training. "
@@ -436,7 +469,8 @@ class VLMTrainer:
 
             # Create a batch generator
             self.base.data_iterator = VeOmniIter(
-                self.base.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
+                self.base.train_dataloader,
+                use_background_prefetcher=args.data.dataloader.use_background_prefetcher,
             )
 
             for _ in range(self.base.start_step, args.train_steps):
@@ -446,6 +480,7 @@ class VLMTrainer:
                     logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
                     break
 
+            self.base.state.phase = "epoch_end"
             self.on_epoch_end()
 
             self.base.start_step = 0
@@ -453,6 +488,7 @@ class VLMTrainer:
             if args.data.dataloader.use_background_prefetcher:
                 self.base.data_iterator.stop()
 
+        self.base.state.phase = "train_end"
         self.on_train_end()
 
         if args.data.dataloader.use_background_prefetcher:
