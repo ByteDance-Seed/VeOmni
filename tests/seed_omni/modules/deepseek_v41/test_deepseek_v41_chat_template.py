@@ -371,10 +371,52 @@ def test_validation_errors():
         DeepseekV41ChatTemplate(_TinyTokenizer(), thinking_mode="invalid")
     with pytest.raises(ValueError, match="system turns carry text only"):
         tpl.apply_chat_template([ConversationItem(type="image", value="x", role="system")])
+    with pytest.raises(ValueError, match="assistant turns carry text only"):
+        tpl.apply_chat_template([ConversationItem(type="image", value="x", role="assistant")])
     with pytest.raises(ValueError, match="tool turns support text/image/audio"):
         tpl.apply_chat_template([ConversationItem(type="video", value="x", role="tool")])
     with pytest.raises(ValueError, match="unknown role"):
         tpl.apply_chat_template([ConversationItem(type="text", value="x", role="moderator")])
+
+
+def test_consecutive_assistant_items_keep_distinct_turns_and_metadata():
+    """Consecutive assistant items are rendered as separate turns without dropping items[1:].meta."""
+    tpl = DeepseekV41ChatTemplate(_TinyTokenizer(), thinking_mode="thinking", drop_thinking=False)
+    sample = [
+        ConversationItem(type="text", value="q", role="user"),
+        ConversationItem(
+            type="text",
+            value="first",
+            role="assistant",
+            meta={"reasoning_content": "r1", "loss_mask": 0, "wo_eos": True},
+        ),
+        ConversationItem(
+            type="text",
+            value="second",
+            role="assistant",
+            meta={
+                "reasoning_content": "r2",
+                "loss_mask": 1,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "view_image", "arguments": '{"path": "a.png"}'},
+                    }
+                ],
+            },
+        ),
+    ]
+    parts = tpl.apply_chat_template(sample)
+    rendered = _render_with_image_marker(parts)
+    assert f"{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}r1{THINKING_END_TOKEN}first" in rendered
+    assert f"first{EOS_TOKEN}" not in rendered
+    assert (
+        f"{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}r2{THINKING_END_TOKEN}second\n\n<{DSML_TOKEN} calls>" in rendered
+    )
+    asst_parts = [p for p in parts if p.role == "assistant"]
+    # First turn: header(0) + body(0) coalesced into one part; second turn: header(0) + body(1)
+    assert [p.meta["loss_mask"] for p in asst_parts] == [0, 1]
 
 
 @pytest.mark.parametrize("thinking_mode", ["thinking", "chat"])

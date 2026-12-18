@@ -146,6 +146,9 @@ def insight_doc_preprocess(
             turn: list[Any] = ["assistant"]
             if not blocks:
                 turn.append(_make_tuple("text", "", meta))
+            elif all(block.get("type") == "text" for block in blocks):
+                text_value = "\n\n".join(str(block.get("text") or "") for block in blocks)
+                turn.append(_make_tuple("text", text_value, meta))
             else:
                 meta_attached = False
                 for block in blocks:

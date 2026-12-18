@@ -377,7 +377,7 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
                 dummies.append(item)
                 continue
             turn_role = "user" if item.role in ("user", "tool") else item.role
-            if turns and turns[-1].role == turn_role:
+            if turn_role == "user" and turns and turns[-1].role == "user":
                 turns[-1].items.append(item)
             else:
                 turns.append(_Turn(role=turn_role, items=[item]))
@@ -612,7 +612,12 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         drop_thinking: bool,
     ) -> list[ConversationItem]:
         first = turn.items[0]
-        content = "".join(str(item.value) for item in turn.items if item.type == "text")
+        text_parts: list[str] = []
+        for item in turn.items:
+            if item.type != "text":
+                raise ValueError(f"DeepSeek-V4.1 assistant turns carry text only, got {item.type!r}")
+            text_parts.append(str(item.value))
+        content = "".join(text_parts)
         effective_mode = self._turn_thinking_mode(turn, thinking_mode)
         keep_thinking = effective_mode == "thinking" and (not drop_thinking or index > last_user)
 
