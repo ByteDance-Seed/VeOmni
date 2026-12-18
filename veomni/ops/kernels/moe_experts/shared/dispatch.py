@@ -417,7 +417,7 @@ def moe_weighted_gather(
     routes via ``sort`` + ``searchsorted``), non-EP routing always forms a
     fixed ``[M, topk]`` dense permutation, so this helper dispatches directly
     to :func:`_moe_gather_kernel` with ``HAS_W=True`` and zero sorting overhead.
-    Non-NVIDIA backends (ROCm, MLU) retain the unfused ``moe_gather`` fallback.
+    Non-NVIDIA backends (ROCm, MLU, Intel XPU) retain the unfused ``moe_gather`` fallback.
     """
     assert (
         is_moe_kernel_supported(x.device)
