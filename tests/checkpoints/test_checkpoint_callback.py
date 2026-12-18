@@ -193,6 +193,55 @@ class TestCheckpointCallbackDcpLastSavedStep:
         cb.on_epoch_end(state)
         trainer.save_dcp.assert_not_called()
 
+    def test_epoch_end_skips_when_no_step_ran(self, mock_helper):
+        """Empty epoch (e.g. immediate StopIteration on resume) skips both DCP and HF epoch_end saves."""
+        trainer = _make_mock_trainer()
+        cb = CheckpointCallback(trainer)
+        cb.dcp_every_n_epochs = 1
+        cb.hf_every_n_epochs = 1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        assert cb._epoch_start_global_step == 35
+
+        cb.on_epoch_end(state)
+        trainer.save_dcp.assert_not_called()
+        trainer.save_hf_or_lora.assert_not_called()
+        assert cb._last_dcp_step == -1
+        assert cb._last_hf_step == -1
+
+    def test_train_end_exports_hf_after_empty_resumed_epoch(self, mock_helper):
+        """Resuming a DCP-only checkpoint into an empty final epoch must still export HF at train_end."""
+        trainer = _make_mock_trainer()
+        cb = CheckpointCallback(trainer)
+        cb.save_hf_weights = True
+        cb.hf_every_n_steps = 0
+        cb.hf_every_n_epochs = 0
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        trainer.save_hf_or_lora.assert_not_called()
+
+        cb.on_train_end(state)
+        trainer.save_hf_or_lora.assert_called_once_with(state, stage="train_end")
+        assert cb._last_hf_step == 35
+
+    def test_epoch_end_saves_when_step_ran(self, mock_helper):
+        trainer = _make_mock_trainer()
+        trainer.args.train.checkpoint.save_hf_weights = False
+        cb = CheckpointCallback(trainer)
+        cb.dcp_every_n_steps = 0
+        cb.dcp_every_n_epochs = 1
+
+        state = TrainerState(global_step=10, epoch=0)
+        cb.on_epoch_begin(state)
+
+        state.global_step = 12
+        cb.on_epoch_end(state)
+        assert trainer.save_dcp.call_count == 1
+        assert cb._last_dcp_step == 12
+
 
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
 class TestCheckpointCallbackHfLastSavedStep:
@@ -754,3 +803,18 @@ class TestGlobalStateCallbackJobState:
         cb = GlobalStateCallback(trainer)
         assert cb.load_global_state() is None
         assert trainer.state.global_step == 0
+
+    def test_epoch_end_skips_when_no_step_ran(self, mock_dist, tmp_path):
+        """Empty epoch after resume must not overwrite or create a phantom job-state cursor."""
+        mock_dist.is_initialized.return_value = False
+        trainer = _make_mock_trainer(save_path=str(tmp_path))
+        cb = GlobalStateCallback(trainer)
+        cb.dcp_every_n_epochs = 1
+        cb.hf_every_n_epochs = 1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+
+        assert not (tmp_path / "global_step_35").exists()
+        assert cb._last_saved_step == -1
