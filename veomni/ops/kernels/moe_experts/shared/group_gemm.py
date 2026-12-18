@@ -577,29 +577,45 @@ def weight_grad_tile_size() -> int:
 
 
 def group_gemm_weight_grad(a, b, c, cumsum, original_total, accumulate, *, group_indices=None):
-    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes."""
+    """Write A.T @ B for selected expert groups, optionally extending FP32 prefixes.
+
+    Needs ``accumulate`` and ``group_indices``, which the tensor-descriptor kernel does not implement, so once block
+    pointers are known to be removed this uses the pointer-arithmetic kernel on every device.
+    """
+    global _BLOCK_PTR_REMOVED
     groups, m, n = c.shape
     launch_groups = groups if group_indices is None else group_indices.numel()
     if launch_groups == 0:
         return
-    group_gemm_same_mn_kernel[
-        lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)
-    ](
-        a_ptr=a,
-        b_ptr=b,
-        c_ptr=c,
-        cumsum_K=cumsum,
-        total_K=original_total,
-        G=groups,
-        M=m,
-        N=n,
-        TRANSPOSE_A=True,
-        TRANSPOSE_B=False,
-        ACCUMULATE_TO_C=accumulate,
-        group_indices_ptr=group_indices,
-        HAS_GROUP_INDICES=group_indices is not None,
-        **_GROUP_GEMM_BLOCK,
-    )
+
+    def _launch(kernel):
+        kernel[lambda config: (triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"]), launch_groups)](
+            a_ptr=a,
+            b_ptr=b,
+            c_ptr=c,
+            cumsum_K=cumsum,
+            total_K=original_total,
+            G=groups,
+            M=m,
+            N=n,
+            TRANSPOSE_A=True,
+            TRANSPOSE_B=False,
+            ACCUMULATE_TO_C=accumulate,
+            group_indices_ptr=group_indices,
+            HAS_GROUP_INDICES=group_indices is not None,
+            **_GROUP_GEMM_BLOCK,
+        )
+
+    if _BLOCK_PTR_REMOVED or _SAME_MN_KERNEL is not group_gemm_same_mn_kernel:
+        _launch(group_gemm_same_mn_ptr_kernel)
+        return
+    try:
+        _launch(group_gemm_same_mn_kernel)
+    except Exception as exc:
+        if not _block_ptr_removed(exc):
+            raise
+        _BLOCK_PTR_REMOVED = True
+        _launch(group_gemm_same_mn_ptr_kernel)
 
 
 @triton.heuristics(
@@ -725,6 +741,7 @@ def group_gemm_same_mn_td_kernel(
 #:   NVIDIA A100: pointer-arithmetic 195 vs tensor-descriptor 145-160 (block-pointer original: 189)
 #: Unlisted devices take the pointer-arithmetic kernel: it compiles everywhere and matched block pointers on A100.
 _SAME_MN_KERNEL = group_gemm_same_mn_kernel
+_BLOCK_PTR_REMOVED = False
 _FALLBACK_NAMES = {
     group_gemm_same_mn_td_kernel: "tensor-descriptor",
     group_gemm_same_mn_ptr_kernel: "pointer-arithmetic",
