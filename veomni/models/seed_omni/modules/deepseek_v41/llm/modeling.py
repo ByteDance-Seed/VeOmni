@@ -709,6 +709,9 @@ def engram_layer_order(config: DeepseekV41LlmConfig) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+_RotaryTables = _generated.DeepseekV4RotaryTables
+
+
 @dataclass
 class SharedAttentionState:
     """What a source layer publishes for the layers that follow it."""
@@ -719,8 +722,8 @@ class SharedAttentionState:
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
     window_indices: torch.Tensor | None = None
-    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
-    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
+    main_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
+    compress_rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | _RotaryTables | None = None
 
 
 @dataclass
@@ -1240,10 +1243,9 @@ class DeepseekV41Attention(nn.Module):
     ) -> tuple[torch.Tensor, IndexerLossTerms | None]:
         batch, seq_len, _ = hidden_states.shape
         cached_rope = shared.compress_rope_cos_sin if self.rope_is_compressed else shared.main_rope_cos_sin
-        if cached_rope is not None and cached_rope[0].shape[1] == position_ids.shape[1]:
-            cos, sin = cached_rope
-        else:
-            cos, sin = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        if cached_rope is None or cached_rope[0].shape[1] != position_ids.shape[1]:
+            cached_rope = rotary_emb(position_ids, compressed=self.rope_is_compressed)
+        cos, sin = cached_rope
         can_inplace = not torch.is_grad_enabled()
 
         wq_a_out = dispatch_linear(self.veomni_wq_a, self.wq_a, hidden_states)
@@ -1323,8 +1325,9 @@ class DeepseekV41Attention(nn.Module):
             valid_rows = None if shard is None else shard.valid_rows(query.device)
             indexer_loss = self._indexer_loss(query, kv, topk_idxs, lse, student, valid_rows)
 
+        inverse_sin = cached_rope.inverse_sin if isinstance(cached_rope, _RotaryTables) else -sin
         output = apply_interleaved_rope(
-            output, cos.unsqueeze(-2), sin.unsqueeze(-2), inplace=can_inplace, conjugate=True, op=self.veomni_rope
+            output, cos.unsqueeze(-2), inverse_sin.unsqueeze(-2), inplace=can_inplace, op=self.veomni_rope
         )
         grouped = dispatch_linear(self.veomni_wo_a, self.wo_a, output.reshape(batch, seq_len, self.n_groups, -1))
         return dispatch_linear(self.veomni_wo_b, self.wo_b, grouped.flatten(2)), indexer_loss
@@ -1679,8 +1682,8 @@ class DeepseekV41Backbone(nn.Module):
                 shared.window_indices = first_attn._window_indices(position_ids, position_ids.shape[1])
             else:
                 shared.window_indices = first_attn._local_window_indices(shard)
-            shared.main_rope_cos_sin = self.rotary_emb(position_ids, compressed=False)
-            shared.compress_rope_cos_sin = self.rotary_emb(position_ids, compressed=True)
+            shared.main_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=False))
+            shared.compress_rope_cos_sin = _RotaryTables(self.rotary_emb(position_ids, compressed=True))
 
         hidden_streams = expand_to_streams(inputs_embeds, self.config.hc_mult)
         pre_mix = identity_pre_mix(hidden_streams, self.config.hc_mult)

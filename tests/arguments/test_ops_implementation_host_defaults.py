@@ -147,6 +147,7 @@ def test_explicit_eager_is_kept_on_npu(field_name: str, monkeypatch: pytest.Monk
     [
         ("rms_norm_implementation", "torch_npu"),
         ("rotary_pos_emb_implementation", "torch_npu"),
+        ("rotary_pos_emb_implementation", "cann"),
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
         ("moe_implementation", "fused_npu"),
         ("cross_entropy_loss_implementation", "chunk_loss"),
@@ -182,6 +183,7 @@ def test_explicit_gpu_default_raises_on_npu(field_name: str, value: str, monkeyp
     [
         ("rms_norm_implementation", "torch_npu"),
         ("rotary_pos_emb_implementation", "torch_npu"),
+        ("rotary_pos_emb_implementation", "cann"),
         ("rotary_pos_emb_vision_implementation", "torch_npu"),
         ("minimax_sparse_attention_implementation", "torch_npu"),
     ],

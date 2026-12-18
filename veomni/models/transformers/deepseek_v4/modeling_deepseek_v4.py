@@ -214,6 +214,24 @@ class DeepseekV4RotaryEmbedding(nn.Module):
         return cos, sin
 
 
+class DeepseekV4RotaryTables:
+    """Share compact coefficients across layers without FSDP2 recasting the inputs.
+
+    Widen only after the model has chosen its training precision. A plain
+    object keeps these fixed tables outside tuple/dataclass input casting.
+    """
+
+    __slots__ = ("values", "inverse_sin")
+
+    def __init__(self, values: tuple[torch.Tensor, torch.Tensor]) -> None:
+        cos, sin = values
+        self.values = (cos.float(), sin.float())
+        self.inverse_sin = -self.values[1]
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return self.values[index]
+
+
 class DeepseekV4HCACache(DynamicSlidingWindowLayer):
     r"""Cache layer for HCA blocks (paper §2.3.2). Holds the long-range compressor's
     buffer / running compressed entries / count on top of the sliding-window K=V
@@ -1219,7 +1237,7 @@ class DeepseekV4Attention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor] | DeepseekV4RotaryTables],
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
@@ -1229,7 +1247,8 @@ class DeepseekV4Attention(nn.Module):
     ):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
-        cos, sin = position_embeddings[self.rope_layer_type]
+        tables = position_embeddings[self.rope_layer_type]
+        cos, sin = tables
 
         q_residual = self.q_a_norm(self.veomni_q_a_proj(self.q_a_proj, hidden_states))
         q = self.q_b_norm(self.veomni_q_b_proj(self.q_b_proj, q_residual).view(*hidden_shape))
@@ -1416,7 +1435,8 @@ class DeepseekV4Attention(nn.Module):
                 attn_output, head_dim=2, seq_dim=1, group=get_parallel_state().ulysses_group
             )
 
-        attn_output = self.veomni_rope(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+        inverse_sin = tables.inverse_sin if isinstance(tables, DeepseekV4RotaryTables) else -sin
+        attn_output = self.veomni_rope(attn_output.transpose(1, 2), cos, inverse_sin).transpose(1, 2)
         grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
         grouped = self.veomni_o_a_proj(self.o_a_proj, grouped).flatten(2)
         output = self.veomni_o_b_proj(self.o_b_proj, grouped)
@@ -2137,6 +2157,9 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
             "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
         }
+
+        if self.config.ops_config.rotary_pos_emb_implementation == "cann":
+            position_embeddings = {name: DeepseekV4RotaryTables(pair) for name, pair in position_embeddings.items()}
 
         run_mtp = len(self.mtp) > 0 and return_mtp_outputs
         if run_mtp:

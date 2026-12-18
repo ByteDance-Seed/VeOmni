@@ -1653,7 +1653,7 @@ class TrainingArguments:
 # names alone do not capture per-model compatibility.
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "gated_mlp_implementation": frozenset(),
     "linear_implementation": frozenset(),
@@ -1668,7 +1668,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
-    "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
+    "rotary_pos_emb_implementation": frozenset({"torch_npu", "cann"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
@@ -1852,7 +1852,8 @@ class OpsImplementationConfig:
         default=None,
         metadata={
             "help": "Rotary positional embedding. 'liger_kernel' (GPU, MLU) | "
-            "'torch_npu' (Ascend) | 'triton' (per-model: DeepSeek-V3 deterministic, "
+            "'torch_npu' (Ascend) | 'cann' (DeepSeek-V4/V4.1, Ascend 910C, cann_ops_transformer) | "
+            "'triton' (per-model: DeepSeek-V3 deterministic, "
             "DeepSeek-V4 fused partial-interleaved, Wan; GPU only) | 'eager'. "
             "Unset: 'liger_kernel' on GPU/MLU, 'torch_npu' on NPU."
         },

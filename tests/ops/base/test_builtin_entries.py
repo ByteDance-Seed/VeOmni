@@ -20,6 +20,7 @@ import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY
+from veomni.ops.kernels.rope.deepseek_v4.cann import Ascend910CRequirement
 from veomni.ops.platform import (
     GpuKernelRequirement,
     MluKernelRequirement,
@@ -270,6 +271,7 @@ _BUILTIN_ENTRIES = (
     ("situ_and_mul", "kimi_k3", "triton", "npu", _NPU, ("triton",)),
     ("rope", "deepseek_v4", "eager", "any", _ANY, ()),
     ("rope", "deepseek_v4", "triton", "cuda", _GPU, ("triton",)),
+    ("rope", "deepseek_v4", "cann", "npu", ("npu", ("910C",)), ("cann_ops_transformer",)),
     ("rope", "wan", "eager", "any", _ANY, ()),
     ("rope", "wan", "triton", "cuda", _GPU, ("triton",)),
     ("rope", "wan", "torch_npu", "npu", _NPU, ()),
@@ -299,6 +301,8 @@ def _requirement_metadata(requirement):
             else:
                 raise AssertionError(f"unexpected GPU platform type: {type(platform).__name__}")
         return "gpu", tuple(platforms)
+    if isinstance(requirement, Ascend910CRequirement):
+        return "npu", ("910C",)
     if isinstance(requirement, NpuKernelRequirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):
