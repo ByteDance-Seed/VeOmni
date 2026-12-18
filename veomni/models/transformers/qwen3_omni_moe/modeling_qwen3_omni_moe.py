@@ -2595,12 +2595,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 seq_per_rank = seq_len // sp_size
                 rank_start = sp_rank * seq_per_rank
                 rank_end = rank_start + seq_per_rank
+                full_indices = torch.cumsum(image_mask_1d.reshape(-1), dim=0).view_as(image_mask_1d) - 1
                 rank_image_mask = image_mask_1d[:, rank_start:rank_end]
-                offset = image_mask_1d[:, :rank_start].sum().item()
-                num_visual_tokens = rank_image_mask.sum().item()
-                deepstack_image_embeds = [
-                    embed[offset : offset + num_visual_tokens] for embed in deepstack_image_embeds
-                ]
+                local_indices = full_indices[:, rank_start:rank_end][rank_image_mask]
+                deepstack_image_embeds = [embed[local_indices] for embed in deepstack_image_embeds]
 
             if pixel_values_videos is not None:
                 deepstack_video_embeds = [
@@ -2611,12 +2609,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 seq_per_rank = seq_len // sp_size
                 rank_start = sp_rank * seq_per_rank
                 rank_end = rank_start + seq_per_rank
+                full_indices = torch.cumsum(video_mask_1d.reshape(-1), dim=0).view_as(video_mask_1d) - 1
                 rank_video_mask = video_mask_1d[:, rank_start:rank_end]
-                offset = video_mask_1d[:, :rank_start].sum().item()
-                num_visual_tokens = rank_video_mask.sum().item()
-                deepstack_video_embeds = [
-                    embed[offset : offset + num_visual_tokens] for embed in deepstack_video_embeds
-                ]
+                local_indices = full_indices[:, rank_start:rank_end][rank_video_mask]
+                deepstack_video_embeds = [embed[local_indices] for embed in deepstack_video_embeds]
             # --- Patch.7 ---
         # --- Patch.6 ---
 
