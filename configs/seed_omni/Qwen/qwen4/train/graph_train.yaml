@@ -1,0 +1,14 @@
+# Qwen4 5-module training DAG (VLM SFT + Multi-Token Prediction loss).
+#
+#   {qwen4_vision, qwen4_text_encoder.encode}
+#       -> qwen4_ple -> qwen4_llm -> qwen4_mtp -> qwen4_text_encoder.decode -> end
+#
+# qwen4_text_encoder.encode preserves raw token IDs on the carrier for qwen4_ple;
+# qwen4_llm passes pre-mixer 4-stream hidden states to qwen4_mtp;
+# qwen4_text_encoder.decode computes both main CE loss and weighted MTP CE loss.
+- { from: qwen4_vision,              to: qwen4_ple }
+- { from: qwen4_text_encoder.encode, to: qwen4_ple }
+- { from: qwen4_ple,                 to: qwen4_llm }
+- { from: qwen4_llm,                 to: qwen4_mtp }
+- { from: qwen4_mtp,                 to: qwen4_text_encoder.decode }
+- { from: qwen4_text_encoder.decode, to: end }

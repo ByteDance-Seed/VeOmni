@@ -1,0 +1,32 @@
+# Qwen4 MTP speculative decoding inference FSM (2-token verify with exact GDN + PLE + QSA rollback).
+#
+# prompt_encode: prefill backbone + sample t_0 + prefill MTP KV cache + draft d_0.
+# mtp_decode: verify [t_cur, d_cur] in a single 2-token backbone pass -> accept 2 tokens
+#   (d_cur + bonus) OR reject & rollback 1 token in PLE + LLM -> advance MTP -> draft next.
+initial: prompt_encode
+
+states:
+  prompt_encode:
+    body:
+      - { from: qwen4_vision,                             to: qwen4_ple }
+      - { from: qwen4_text_encoder,                       to: qwen4_ple }
+      - { from: qwen4_ple,                                to: qwen4_llm }
+      - { from: qwen4_llm,                                to: qwen4_text_encoder.verify_and_prepare_mtp }
+      - { from: qwen4_text_encoder.verify_and_prepare_mtp, to: qwen4_mtp }
+      - { from: qwen4_mtp,                                to: qwen4_text_encoder.draft_token }
+      - { from: qwen4_text_encoder.draft_token,           to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
+      - { condition: { type: default }, next_state: mtp_decode }
+
+  mtp_decode:
+    body:
+      - { from: qwen4_ple,                                to: qwen4_llm }
+      - { from: qwen4_llm,                                to: qwen4_text_encoder.verify_and_prepare_mtp }
+      - { from: qwen4_text_encoder.verify_and_prepare_mtp, to: qwen4_ple.rollback }
+      - { from: qwen4_ple.rollback,                       to: qwen4_llm.rollback }
+      - { from: qwen4_llm.rollback,                       to: qwen4_mtp }
+      - { from: qwen4_mtp,                                to: qwen4_text_encoder.draft_token }
+      - { from: qwen4_text_encoder.draft_token,           to: end }
+    transitions:
+      - { condition: { type: module_signal, key: text_done }, next_state: done }
