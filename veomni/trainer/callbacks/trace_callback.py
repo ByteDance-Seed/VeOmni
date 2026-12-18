@@ -352,6 +352,8 @@ class TqdmCallback(Callback):
                 display_metrics[key] = env_metrics[prefixed_key]
             elif key in env_metrics:
                 display_metrics[key] = env_metrics[key]
+            elif key == "mfu(%)" and "mfu" in env_metrics and "mfu" not in display_metrics:
+                display_metrics["mfu"] = env_metrics["mfu"]
         postfix = ", ".join(f"{k.split('/', 1)[-1]}: {v:.2f}" for k, v in display_metrics.items())
         self.data_loader_tqdm.set_postfix_str(postfix, refresh=False)
         self.data_loader_tqdm.update()
