@@ -14,7 +14,11 @@
 
 import pytest
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils.registry import Registry
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def test_missing_key_raises_keyerror_and_valueerror():
