@@ -309,6 +309,21 @@ class VLMTrainer:
     def _build_data_transform(self):
         args: VeOmniVLMArguments = self.base.args
         model_type = self.base.model.model_config.model_type
+        mm_configs = dict(args.data.mm_configs or {})
+        if model_type == "qwen_audio_jev":
+            audio = self.base.model.model_config.audio_config
+            geometry = {
+                "window_size": audio["window_size"],
+                "frames_per_token": 4 * audio["adaptor_downsample_rate"],
+            }
+            for key, expected in geometry.items():
+                configured = mm_configs.get(key)
+                if configured is not None and int(configured) != int(expected):
+                    raise ValueError(
+                        f"data.mm_configs.{key}={configured} conflicts with the qwen_audio_jev model config "
+                        f"({expected})."
+                    )
+                mm_configs[key] = expected
 
         self.base.data_transform = build_data_transform(
             model_type,
@@ -317,7 +332,7 @@ class VLMTrainer:
             chat_template=self.base.model.chat_template,
             position_id_func=self.base.model.unwrapped_module.get_position_id_func(),
             max_seq_len=args.data.max_seq_len,
-            **args.data.mm_configs,
+            **mm_configs,
         )
 
     def _build_collate_fn(self):

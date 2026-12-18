@@ -69,6 +69,9 @@ so data prepared with the [Qwen-Audio-Jev tooling](https://github.com/QwenAudio/
 - Long clips are split into `window_size`-frame windows (6000 by default) and encoded independently, matching the
   upstream encoder. Batched chunks are padded to the longest chunk in the micro batch; conv1 rows past each chunk's
   valid length are masked before conv2, so batched encoding matches encoding each clip on its own for every length.
+  The trainer passes the model config's `window_size` and `frames_per_token = 4 * adaptor_downsample_rate` into the
+  transform and rejects conflicting `data.mm_configs` overrides at setup, so placeholder counts and the encoder
+  geometry cannot drift apart.
 
 The model owns the packed layout through `get_extra_collate_infos()` and `get_metadata_collate_func()`: per sample
 audio features are concatenated into padded encoder chunks on CPU dataloader workers, placeholder spans and decision

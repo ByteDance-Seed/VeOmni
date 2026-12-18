@@ -89,6 +89,38 @@ def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):
     assert not vision_param_ids.intersection(id(param) for param in other_group["params"])
 
 
+def test_vlm_data_transform_derives_qwen_audio_jev_audio_geometry(monkeypatch):
+    args = SimpleNamespace(data=SimpleNamespace(max_seq_len=512, mm_configs={}))
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model_type="qwen_audio_jev",
+            audio_config={"window_size": 32, "adaptor_downsample_rate": 2},
+        ),
+        processor=object(),
+        tokenizer=object(),
+        chat_template=object(),
+        unwrapped_module=SimpleNamespace(get_position_id_func=lambda: object()),
+    )
+    trainer = object.__new__(vlm_trainer.VLMTrainer)
+    trainer.base = SimpleNamespace(args=args, model=model)
+    captured = {}
+
+    def fake_build_data_transform(model_type, **kwargs):
+        captured["model_type"] = model_type
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(vlm_trainer, "build_data_transform", fake_build_data_transform)
+
+    trainer._build_data_transform()
+
+    assert captured["window_size"] == 32
+    assert captured["frames_per_token"] == 8
+    args.data.mm_configs = {"window_size": 32, "frames_per_token": 16}
+    with pytest.raises(ValueError, match="frames_per_token"):
+        trainer._build_data_transform()
+
+
 def test_vlm_data_transform_receives_configured_max_seq_len(monkeypatch):
     args = SimpleNamespace(data=SimpleNamespace(max_seq_len=16384, mm_configs={}))
     processor = object()

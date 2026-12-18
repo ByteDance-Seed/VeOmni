@@ -727,7 +727,21 @@ def test_qwen_audio_jev_eager_linear_attention_collator_and_packed_requests(monk
     torch.testing.assert_close(collated.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(collated.choice_logits, unpacked.choice_logits, atol=1e-5, rtol=1e-5)
 
-    # Eager GatedDeltaNet cannot consume multi-segment varlen boundaries.
+    # One real sample plus a padding-only tail segment stays supported for eager ops.
+    padded_collator = MainCollator(
+        data_collate_info=model.get_extra_collate_infos(),
+        metadata_collate_func=model.get_metadata_collate_func(),
+        pad_to_length=32,
+    )
+    padded_batch = padded_collator([first])
+    assert padded_batch["cu_seq_lens_q"].tolist() == [0, 20, 32]
+    assert int(padded_batch["tail_padding_length"]) == 12
+    with torch.no_grad():
+        padded = model(**padded_batch)
+    torch.testing.assert_close(padded.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(padded.choice_logits, unpacked.choice_logits, atol=1e-5, rtol=1e-5)
+
+    # Eager GatedDeltaNet cannot consume multiple real packed segments.
     with pytest.raises(ValueError, match="varlen-capable GatedDeltaNet"):
         model(**collator([first, _jev_row(8, 16, 3, noul=0.5, window_size=32)]))
 

@@ -206,6 +206,7 @@ def _prepare_varlen_kwargs(
     sequence_length: int,
     device: torch.device,
     decision_positions: list[int],
+    tail_padding_length: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve attention/varlen kwargs, rejecting ambiguous or unsupported layouts.
 
@@ -213,9 +214,9 @@ def _prepare_varlen_kwargs(
     single ``[0, T]`` segment. Multiple decision positions are a packed row and
     require explicit cumulative boundaries; otherwise linear attention and the
     causal convolution would carry state across sample boundaries. Eager
-    GatedDeltaNet ops only support one dense segment, so a single collated
-    segment passes them the empty sentinel (which they require) while genuinely
-    packed segments are rejected before launch.
+    GatedDeltaNet ops only support one real segment, so a single collated sample
+    (optionally followed by the collator's proven padding-only tail segment)
+    passes them the empty sentinel while multiple real segments are rejected.
     """
     text_kwargs = dict(provided)
     if "cu_seq_lens_q" not in text_kwargs:
@@ -228,10 +229,14 @@ def _prepare_varlen_kwargs(
         return text_kwargs
     if _has_eager_linear_attention(linear_attn_modules):
         cu_seq_lens_q = text_kwargs["cu_seq_lens_q"]
-        if cu_seq_lens_q.numel() != 2:
+        # A trailing pad_to_length tail arrives as one extra padding-only segment
+        # after the real sample boundaries; keep those full-attention boundaries.
+        segment_count = cu_seq_lens_q.numel() - 1
+        real_segment_count = segment_count - int(tail_padding_length is not None)
+        if real_segment_count != 1 or len(decision_positions) != 1:
             raise ValueError(
                 "Packed multi-segment qwen_audio_jev batches need a varlen-capable GatedDeltaNet backend; "
-                "eager causal_conv1d/chunk_gated_delta_rule only supports one segment. Use micro_batch_size=1 "
+                "eager causal_conv1d/chunk_gated_delta_rule only supports one real segment. Use micro_batch_size=1 "
                 "or select kernel-backed causal_conv1d_implementation/chunk_gated_delta_rule_implementation."
             )
         text_kwargs["linear_attn_cu_seq_lens_q"] = torch.empty(0, dtype=torch.int32, device=cu_seq_lens_q.device)
@@ -658,6 +663,7 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             sequence_length=input_ids.shape[-1],
             device=input_ids.device,
             decision_positions=metadata["decision_positions"],
+            tail_padding_length=kwargs.get("tail_padding_length"),
         )
 
         embeds = self.get_input_embeddings()(input_ids.clamp(min=0)).masked_fill(
