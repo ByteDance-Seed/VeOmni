@@ -1140,3 +1140,21 @@ def test_ops_config_refreshes_on_nested_kwargs_and_override_mutations(monkeypatc
     config.ops_implementation["linear_implementation"]["overrides"][0]["name"] = "torchao"
     assert config.ops_config.linear_implementation.resolve("layers.0.q_proj") == ("torchao", {"dtype": "mxfp4"})
     assert "mxfp4" in config.to_json_string()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_per_site_ops_implementation_fields_parse_from_cli(monkeypatch):
+    """Every per-site ``OpsImplementationConfig`` field accepts plain CLI strings."""
+    import sys
+
+    from veomni.arguments.arguments_types import OpsImplementationConfig, VeOmniArguments
+    from veomni.arguments.parser import parse_args
+
+    cli_args = ["prog", "--model.model_path=dummy", "--data.train_path=dummy"]
+    for field_name in sorted(OpsImplementationConfig._PER_SITE_FIELDS):
+        cli_args.append(f"--model.ops_implementation.{field_name}=eager")
+
+    monkeypatch.setattr(sys, "argv", cli_args)
+    args = parse_args(VeOmniArguments)
+    for field_name in sorted(OpsImplementationConfig._PER_SITE_FIELDS):
+        assert getattr(args.model.ops_implementation, field_name) == "eager"

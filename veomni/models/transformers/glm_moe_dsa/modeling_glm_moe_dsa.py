@@ -176,6 +176,7 @@ class GlmMoeDsaIndexer(nn.Module):
             "dsa_indexer",
             "glm",
             config.ops_config.dsa_indexer_implementation,
+            site=f"layers.{layer_idx}.indexer",
         )
 
     @torch.no_grad()
@@ -323,6 +324,7 @@ class GlmMoeDsaAttention(nn.Module):
             "dsa_attention",
             "glm",
             config.ops_config.dsa_attention_implementation,
+            site=f"layers.{layer_idx}.attn",
         )
         self.veomni_attn = None
         if self.veomni_dsa_attention.impl == "eager":

@@ -25,6 +25,7 @@ registers an eager row plus optional CUDA / NPU adapters. ``full`` and
 
 from ...platform import GpuKernelRequirement, MluKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from .deepseek_v4 import deepinfer as dsv4_deepinfer
 from .deepseek_v4 import eager as dsv4_eager
 from .deepseek_v4 import triton as dsv4_triton
 from .full import eager as full_eager
@@ -166,6 +167,16 @@ register_op(
     dsv4_triton.forward,
     dsv4_triton.backward,
     description="Triton DeepSeek-V4 rotary embedding over a trailing interleaved slice",
+    requirement=_GPU,
+    requires=("triton",),
+)
+
+register_op(
+    "rope",
+    "deepseek_v4",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4 rotary embedding with optional in-place and conjugate rotation",
+    wrapper=dsv4_deepinfer.wrapper,
     requirement=_GPU,
     requires=("triton",),
 )

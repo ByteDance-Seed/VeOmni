@@ -72,4 +72,17 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor, Tensor]:
     return torch_npu.npu_rms_norm_backward(grad_output.contiguous(), x, weight, rstd)
 
 
-forward, backward = apply_group_size_fallback_weighted(forward, backward, _eager.forward, _eager.backward)
+_grouped_forward, backward = apply_group_size_fallback_weighted(forward, backward, _eager.forward, _eager.backward)
+
+
+def forward(
+    x: Tensor,
+    weight: Tensor,
+    *,
+    eps: float,
+    group_size: int | None = None,
+    fuse_fp8_quant: bool = False,
+) -> tuple[Tensor, SavedState]:
+    """NPU DeepSeek-V4 RMSNorm; ignores the ``fuse_fp8_quant`` inference hint."""
+    del fuse_fp8_quant
+    return _grouped_forward(x, weight, eps=eps, group_size=group_size)

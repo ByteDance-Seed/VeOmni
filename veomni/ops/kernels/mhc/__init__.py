@@ -26,21 +26,25 @@ and ``head`` only.
 
 from ...platform import NVIDIA_SM90_PLUS, ROCM_GPU, GpuKernelRequirement, NpuKernelRequirement
 from ...registry import register_op
+from .collapse import deepinfer as collapse_deepinfer
 from .collapse import eager as collapse_eager
 from .collapse import tilelang as collapse_tilelang
 from .head import eager as head_eager
 from .head import tilelang as head_tilelang
 from .head import triton as head_triton
 from .post import cann as post_cann
+from .post import deepinfer as post_deepinfer
 from .post import eager as post_eager
 from .post import tilelang as post_tilelang
 from .post import triton as post_triton
 from .pre import cann as pre_cann
+from .pre import deepinfer as pre_deepinfer
 from .pre import eager as pre_eager
 from .pre import tilelang as pre_tilelang
 from .pre import triton as pre_triton
 
 
+_GPU = GpuKernelRequirement()
 _TILELANG = GpuKernelRequirement(platforms=(NVIDIA_SM90_PLUS,))
 _TRITON = GpuKernelRequirement(platforms=(ROCM_GPU,))
 _CANN = NpuKernelRequirement()
@@ -85,6 +89,16 @@ register_op(
 
 register_op(
     "mhc",
+    "pre",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4/V4.1 mHC pre transform with Sinkhorn normalization",
+    wrapper=pre_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
+)
+
+register_op(
+    "mhc",
     "post",
     "eager",
     description="PyTorch DeepSeek-V4 mHC residual post-mix",
@@ -120,6 +134,16 @@ register_op(
     wrapper=post_cann.wrapper,
     requirement=_CANN,
     requires=("cann_ops_transformer",),
+)
+
+register_op(
+    "mhc",
+    "post",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4/V4.1 mHC residual post-mix",
+    wrapper=post_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
 )
 
 register_op(
@@ -184,4 +208,14 @@ register_op(
     description="PyTorch DeepSeek-V4.1 mHC multi-stream weighted collapse for CANN builds",
     wrapper=collapse_eager.wrapper,
     requirement=_CANN,
+)
+
+register_op(
+    "mhc",
+    "collapse",
+    "deepinfer",
+    description="Inference-only Triton DeepSeek-V4.1 mHC multi-stream weighted collapse",
+    wrapper=collapse_deepinfer.wrapper,
+    requirement=_GPU,
+    requires=("triton",),
 )

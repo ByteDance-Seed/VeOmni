@@ -139,6 +139,28 @@ def test_gate_rejects_npu_dsv4_cp_with_a_non_cp_aware_dsa_operator(monkeypatch, 
         check_context_parallel_supported(_dsv4_with_ops(ops))
 
 
+@pytest.mark.parametrize(
+    ("field", "pattern"),
+    [
+        ("dsa_attention_implementation", r"layers\..*\.attn"),
+        ("dsa_indexer_implementation", r"layers\..*\.indexer"),
+    ],
+)
+def test_gate_resolves_per_site_overrides_for_npu_dsv4_cp(monkeypatch, field, pattern):
+    """Unused non-CP fallback does not reject CP when every constructed site binds ``cann``."""
+    _enable_npu_cp(monkeypatch)
+    ops = _npu_ops_for_cp()
+    ops[field] = {"name": "tilelang", "overrides": [{"site": pattern, "name": "cann"}]}
+    check_context_parallel_supported(_dsv4_with_ops(ops))
+
+    # Conversely, an override binding a single constructed site to a non-CP impl is rejected.
+    bad_site = "layers.1.attn" if field == "dsa_attention_implementation" else "layers.1.indexer"
+    ops_bad = _npu_ops_for_cp()
+    ops_bad[field] = {"name": "cann", "overrides": [{"site": bad_site, "name": "tilelang"}]}
+    with pytest.raises(NotImplementedError, match=bad_site):
+        check_context_parallel_supported(_dsv4_with_ops(ops_bad))
+
+
 def test_gate_rejects_a_native_config_adapted_by_the_builder(monkeypatch):
     """The failure the direct tests miss: the adapted class has no model hook."""
     _enable_npu_cp(monkeypatch)

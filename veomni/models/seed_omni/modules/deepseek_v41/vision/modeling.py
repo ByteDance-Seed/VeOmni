@@ -170,6 +170,12 @@ class DeepseekV41VisionAttention(nn.Module):
         q_attn = q.to(attn_dtype).transpose(0, 1).unsqueeze(0)
         k_attn = k.to(attn_dtype).transpose(0, 1).unsqueeze(0)
         v_attn = v.to(attn_dtype).transpose(0, 1).unsqueeze(0)
+        packed_slices = getattr(cu_seqlens, "_packed_sequence_slices", None)
+        slice_kwargs = (
+            {"packed_sequence_slices": packed_slices, "packed_sequence_slices_k": packed_slices}
+            if packed_slices is not None
+            else {}
+        )
         out, _ = self.veomni_attn(
             self,
             q_attn,
@@ -184,6 +190,7 @@ class DeepseekV41VisionAttention(nn.Module):
             max_length_k=max_seqlen,
             is_causal=False,
             skip_ulysses=True,
+            **slice_kwargs,
         )
         out = out.squeeze(0)
 
@@ -310,9 +317,13 @@ def build_deepseek_v41_vit_metadata(
             cu.append(cu[-1] + pad)
         cos = sp_pad_and_slice(cos, dim=0, pad_value=0)
         sin = sp_pad_and_slice(sin, dim=0, pad_value=0)
+    packed_slices = tuple(zip(cu, cu[1:]))
+    cu_tensor = torch.tensor(cu, dtype=torch.int32, device=device)
+    cu_tensor._packed_sequence_slices = packed_slices
+    cu_tensor._host_cu = tuple(cu)
     return {
-        "cu_seqlens": torch.tensor(cu, dtype=torch.int32, device=device),
-        "max_seqlen": max((b - a for a, b in zip(cu, cu[1:])), default=0),
+        "cu_seqlens": cu_tensor,
+        "max_seqlen": max((b - a for a, b in packed_slices), default=0),
         "cos": cos,
         "sin": sin,
     }
@@ -561,7 +572,10 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
             )
         if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
             features = gather_outputs(features, gather_dim=0, group=get_parallel_state().sp_group)
-        cu = vit_metadata["cu_seqlens"].tolist()
+        cu_tensor = vit_metadata["cu_seqlens"]
+        cu = getattr(cu_tensor, "_host_cu", None)
+        if cu is None:
+            cu = cu_tensor.tolist()
         ratio = self.config.downsample_ratio
         spans = []
         for index, (n_h, n_w) in enumerate(grids):
@@ -577,6 +591,38 @@ class DeepseekV41VisionEncoder(TrainingMixin, BaseMixin, PretrainedOmniModule):
                 )
             )
         return torch.cat(spans, dim=0)
+
+    def generate(
+        self,
+        conversation_list: list[ConversationItem] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Encode user images in ``conversation_list`` and scatter visual spans in place."""
+        del kwargs
+        if not conversation_list:
+            return {"conversation_list": conversation_list}
+        items = [p for p in conversation_list if p.type == "image" and p.role == "user" and not p.is_dummy]
+        if not getattr(self.config, "enable_vision", True):
+            if items:
+                raise ValueError(
+                    "DeepseekV41VisionEncoder received image inputs while enable_vision=False; "
+                    "enable vision or omit images from the request."
+                )
+            return {"conversation_list": conversation_list}
+        if not items:
+            return {"conversation_list": conversation_list}
+        patches, grids, token_types, slots = build_deepseek_v41_vit_batch(items, device=self.device, dtype=self.dtype)
+        metadata = build_deepseek_v41_vit_metadata(grids, self.config.rope_dim, self.config.rope_theta, self.device)
+        if is_parallel_state_initialized() and get_parallel_state().sp_enabled:
+            patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
+        spans = self.forward(
+            pixel_values=patches,
+            grids=grids,
+            token_types=token_types,
+            vit_metadata=metadata,
+        )["image_embeds"]
+        scatter_deepseek_v41_visual_embeds(slots, spans)
+        return {"conversation_list": conversation_list}
 
     def forward(  # type: ignore[override]
         self,
