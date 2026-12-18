@@ -434,8 +434,13 @@ def test_gemma4_video_frame_counts_collator():
     collate([_collated_video_feature()])
     with pytest.raises(ValueError, match="Video frame counts"):
         collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([1, 1])}])
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match="positive"):
         collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([-1, 3])}])
+    with pytest.raises(ValueError, match="positive"):
+        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([0, 1])}])
+    two_frames = _feature(_sample("video"))
+    with pytest.raises(ValueError, match="positive"):
+        collate([{**two_frames, "num_frames_per_video": torch.tensor([2, 0])}])
 
 
 def test_gemma4_video_frame_counts_validated():
@@ -459,6 +464,43 @@ def test_gemma4_video_frame_counts_validated():
         model(**bad, use_cache=False)
     with pytest.raises(ValueError, match="Video frame counts"):
         model._expand_inputs_for_generation(expand_size=2, **bad)
+    two_frames = dict(
+        input_ids=torch.tensor([[2, 123, video_id, video_id, 124, 7, 123, video_id, video_id, 124, 9]], device=device),
+        pixel_values_videos=torch.rand(2, 8, 12, device=device),
+        video_position_ids=grid.repeat(2, 1, 1),
+        num_frames_per_video=torch.tensor([2], device=device),
+    )
+    assert torch.isfinite(model(**two_frames, use_cache=False).logits).all()
+    trailing = dict(two_frames, num_frames_per_video=torch.tensor([2, 0], device=device))
+    with pytest.raises(ValueError, match="positive"):
+        model(**trailing, use_cache=False)
+    with pytest.raises(ValueError, match="positive"):
+        model._expand_inputs_for_generation(expand_size=2, **trailing)
+
+
+def test_gemma4_visual_spans_preserve_batch_boundaries():
+    from veomni.models.transformers.gemma4.modeling_gemma4 import collate_gemma4_metadata
+
+    device = get_device_type()
+    model = _model().eval().to(device)
+    image_id = model.config.image_token_id
+    grid = torch.tensor([[x, y] for y in range(2) for x in range(4)])
+    positions = grid[None].repeat(2, 1, 1)
+    pixels = torch.rand(2, 8, 12)
+    mask = torch.tensor([[0, 1, 1], [1, 1, 0]], dtype=torch.bool)
+    batch = dict(pixel_values=pixels, image_position_ids=positions, image_mask=mask)
+    collate_gemma4_metadata(batch, None, kernel_size=model.config.vision_config.pooling_kernel_size)
+    assert batch["multimodal_metadata"]["image"]["locations"].tolist() == [1, 2, 3, 4]
+    ids = torch.tensor([[2, image_id, image_id], [image_id, image_id, 5]], device=device)
+    out = model(
+        input_ids=ids,
+        image_mask=mask.to(device),
+        pixel_values=pixels.to(device),
+        image_position_ids=positions.to(device),
+        attention_mask=torch.ones_like(ids),
+        use_cache=False,
+    )
+    assert torch.isfinite(out.logits).all()
 
 
 def test_gemma4_vlm_router_logits_captured():

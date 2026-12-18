@@ -1645,6 +1645,15 @@ class Gemma4MultimodalEmbedder(nn.Module):
         return self.embedding_projection(embs_normed)
 
 
+def _visual_span_lengths(mask: torch.Tensor) -> torch.Tensor:
+    """Lengths of contiguous visual spans, keeping batch rows independent."""
+    rows = mask if mask.ndim > 1 else mask.unsqueeze(0)
+    edges = F.pad(rows.bool().int(), (1, 1)).diff(dim=-1)
+    starts = (edges == 1).nonzero()[:, 1]
+    ends = (edges == -1).nonzero()[:, 1]
+    return ends - starts
+
+
 def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
     """Validate media spans and precompute compact pooling and insertion indices on CPU."""
     metadata = {}
@@ -1667,16 +1676,15 @@ def collate_gemma4_metadata(batch, sp_pad, *, kernel_size):
         lengths = counts // area
         if kind == "video":
             frames = batch["num_frames_per_video"]
-            if frames.ndim != 1 or (frames < 0).any():
-                raise ValueError("num_frames_per_video must be a 1D non-negative tensor.")
+            if frames.ndim != 1 or (frames <= 0).any():
+                raise ValueError("num_frames_per_video must be a 1D positive tensor.")
             if frames.sum() != len(lengths):
                 raise ValueError("Video frame counts do not match the patch batch.")
         width = positions.shape[1] // area
         indices = (torch.arange(width)[None, :] < lengths[:, None]).flatten().nonzero().flatten()
         # The processor wraps each image or frame in a separate contiguous token span.
         # Matching just the total lets one sample consume another sample's features.
-        edges = F.pad(mask.flatten().int(), (1, 1)).diff()
-        spans = (edges == -1).nonzero().flatten() - (edges == 1).nonzero().flatten()
+        spans = _visual_span_lengths(mask)
         if not torch.equal(spans, lengths):
             raise ValueError(f"{kind} features and tokens do not match per image or frame.")
         metadata[kind] = {"indices": indices, "locations": locations}
@@ -1804,8 +1812,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
             if (counts % area).any() or (counts == 0).any():
                 raise ValueError(f"Incomplete {kind} pooling block.")
             lengths = counts // area
-            edges = F.pad(mask.bool().flatten().int(), (1, 1)).diff()
-            spans = (edges == -1).nonzero().flatten() - (edges == 1).nonzero().flatten()
+            spans = _visual_span_lengths(mask)
             if not torch.equal(spans, lengths):
                 raise ValueError(f"{kind} features and tokens do not match per image or frame.")
             indices, locations = None, mask.flatten().nonzero().flatten()
@@ -1853,8 +1860,8 @@ class Gemma4Model(Gemma4PreTrainedModel):
             if video_position_ids is None:
                 raise ValueError("Missing video_position_ids.")
             if multimodal_metadata is None:
-                if (num_frames_per_video < 0).any():
-                    raise ValueError("num_frames_per_video must be a non-negative tensor.")
+                if (num_frames_per_video <= 0).any():
+                    raise ValueError("num_frames_per_video must be a positive tensor.")
                 if int(num_frames_per_video.sum().item()) != pixel_values_videos.shape[0]:
                     raise ValueError("Video frame counts do not match the patch batch.")
         if input_ids is not None:
@@ -2070,7 +2077,9 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
                     counts = model_kwargs.pop("num_frames_per_video", None)
                     if counts is None:
                         raise ValueError("Video inputs require num_frames_per_video.")
-                    if counts.ndim != 1 or (counts < 0).any() or counts.sum() != owners.numel():
+                    if counts.ndim != 1 or (counts <= 0).any():
+                        raise ValueError("num_frames_per_video must be a 1D positive tensor.")
+                    if counts.sum() != owners.numel():
                         raise ValueError("Video frame counts do not match the patch batch.")
                     video_owners = owners.index_select(0, counts.cumsum(0) - counts)
                     video_order = video_owners.repeat(expand_size).argsort(stable=True) % counts.shape[0]

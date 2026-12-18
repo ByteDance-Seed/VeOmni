@@ -193,6 +193,26 @@ class BroadcastMetadata:
     name: Optional[str]
     shape: Optional["torch.Size"]
     dtype: Optional["torch.dtype"]
+    error: Optional[tuple[str, str]] = None
+
+
+def _rank0_error_payload(exc: BaseException) -> tuple[str, str]:
+    """Serialize a rank-0 exception so peers can raise the same failure."""
+    return type(exc).__name__, str(exc)
+
+
+def _raise_rank0_error(error: tuple[str, str]) -> None:
+    """Re-raise a rank-0 failure on every rank."""
+    name, message = error
+    if name == "ValueError":
+        raise ValueError(message)
+    if name == "RuntimeError":
+        raise RuntimeError(message)
+    if name == "NotImplementedError":
+        raise NotImplementedError(message)
+    if name == "FileNotFoundError":
+        raise FileNotFoundError(message)
+    raise RuntimeError(f"{name}: {message}")
 
 
 def _load_state_dict(
@@ -1687,12 +1707,18 @@ def rank0_load_and_broadcast_weights(
         parameter_names_to_load.discard(name)
         del tensor
 
-    # --- Broadcast shard count ---
-    state_dict_iterators = (
-        _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
-        if global_rank == 0
-        else None
-    )
+    # --- Broadcast shard count (propagate rank-0 setup failures to every rank) ---
+    state_dict_iterators = None
+    load_error = None
+    if global_rank == 0:
+        try:
+            state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
+        except Exception as exc:
+            load_error = _rank0_error_payload(exc)
+    load_status = [load_error]
+    dist.broadcast_object_list(load_status, src=0)
+    if load_status[0] is not None:
+        _raise_rank0_error(load_status[0])
     shard_count = len(state_dict_iterators) if global_rank == 0 else 0
     logger.info_rank0(f"rank0_load_and_broadcast_weights: {shard_count=} ")
     shard_count_tensor = torch.tensor(
@@ -1755,6 +1781,9 @@ def rank0_load_and_broadcast_weights(
                     except StopIteration:
                         metadata = BroadcastMetadata(True, None, None, None)
                         break
+                    except Exception as exc:
+                        metadata = BroadcastMetadata(True, None, None, None, _rank0_error_payload(exc))
+                        break
             else:
                 metadata = BroadcastMetadata(False, None, None, None)
 
@@ -1762,6 +1791,8 @@ def rank0_load_and_broadcast_weights(
             dist.broadcast_object_list(metadata_list, src=0)
             metadata = metadata_list[0]
 
+            if metadata.error is not None:
+                _raise_rank0_error(metadata.error)
             if metadata.done:
                 break
 
@@ -1793,7 +1824,17 @@ def rank0_load_and_broadcast_weights(
 
     # --- Flush converter (broadcast any finalized tensors) ---
     if converter is not None:
-        finalized = converter.finalize() if global_rank == 0 else []
+        finalize_error = None
+        finalized = []
+        if global_rank == 0:
+            try:
+                finalized = converter.finalize()
+            except Exception as exc:
+                finalize_error = _rank0_error_payload(exc)
+        finalize_status = [finalize_error]
+        dist.broadcast_object_list(finalize_status, src=0)
+        if finalize_status[0] is not None:
+            _raise_rank0_error(finalize_status[0])
         fin_count_tensor = torch.tensor(
             [len(finalized)],
             dtype=torch.int64,
@@ -1804,14 +1845,18 @@ def rank0_load_and_broadcast_weights(
 
         for i in range(fin_count):
             if global_rank == 0:
-                result = finalized[i]
-                # Same post-converter PEFT override as the streaming loop
-                # above -- finalize() may emit merged keys after every shard
-                # has been read, e.g. the last gate/up pair for the
-                # Qwen3-MoE per-expert -> fused converter.
-                fin_name = _apply_peft_override(result.name)
-                metadata = BroadcastMetadata(False, fin_name, result.tensor.shape, result.tensor.dtype)
-                tensor = result.tensor
+                try:
+                    result = finalized[i]
+                    # Same post-converter PEFT override as the streaming loop
+                    # above -- finalize() may emit merged keys after every shard
+                    # has been read, e.g. the last gate/up pair for the
+                    # Qwen3-MoE per-expert -> fused converter.
+                    fin_name = _apply_peft_override(result.name)
+                    metadata = BroadcastMetadata(False, fin_name, result.tensor.shape, result.tensor.dtype)
+                    tensor = result.tensor
+                except Exception as exc:
+                    metadata = BroadcastMetadata(True, None, None, None, _rank0_error_payload(exc))
+                    tensor = None
             else:
                 metadata = BroadcastMetadata(False, None, None, None)
                 tensor = None
@@ -1820,6 +1865,8 @@ def rank0_load_and_broadcast_weights(
             dist.broadcast_object_list(metadata_list, src=0)
             metadata = metadata_list[0]
 
+            if metadata.error is not None:
+                _raise_rank0_error(metadata.error)
             name = metadata.name
             shape = metadata.shape
             dtype = metadata.dtype
