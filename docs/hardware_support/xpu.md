@@ -12,7 +12,7 @@ Install the XPU build of PyTorch, then VeOmni without the `gpu` extra (that extr
 pip install torch torchvision --index-url https://download.pytorch.org/whl/xpu
 git clone https://github.com/ByteDance-Seed/VeOmni.git
 cd VeOmni
-pip install -e . transformers==5.16.1
+pip install -e . transformers==5.27.0 "huggingface-hub>=2.4.0,<3.0"
 ```
 
 Container images that already ship the XPU PyTorch stack, such as `vllm/vllm-openai-xpu`, work too; install VeOmni into them the same way.

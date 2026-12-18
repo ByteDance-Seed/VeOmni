@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm_moe_dsa.modeling_glm_moe_dsa
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 from collections.abc import Callable
@@ -26,6 +26,7 @@ from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
+from transformers.masking_utils import packed_sequence_mask_function
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -149,9 +150,9 @@ class GlmMoeDsaIndexer(nn.Module):
     and returns the additive top-k sparse mask directly (`0` at the selected tokens, `-inf` elsewhere);
     the raw top-k indices are only ever scattered into that mask, so they are not surfaced.
 
-    **Cache strategy**: the indexer key cache lives on the per-layer `DynamicIndexedLayer` (or the
-    `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `past_key_values.update_indexer()`.
+    **Cache strategy**: the indexer key cache lives on the per-layer `DynamicCompressedLayer` (or the
+    `StaticCompressedLayer` for static caches) inside the shared cache, accessed via
+    `cache.update_compressed_states()`.
     """
 
     def __init__(self, config: "GlmMoeDsaConfig", layer_idx: int):
@@ -179,6 +180,7 @@ class GlmMoeDsaIndexer(nn.Module):
         )
 
     @torch.no_grad()
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -186,7 +188,7 @@ class GlmMoeDsaIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         position_ids: torch.Tensor,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
@@ -202,8 +204,16 @@ class GlmMoeDsaIndexer(nn.Module):
         q = torch.cat([q_rot, q_pass], dim=-1)
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
-        if past_key_values is not None:
-            k = past_key_values.update_indexer(k, self.layer_idx)
+        if cache is not None:
+            kv_len = cache.get_seq_length(self.layer_idx)
+            layer_cache = cache.layers[self.layer_idx] if hasattr(cache, "layers") else None
+            max_cache_len = layer_cache.get_max_length() if layer_cache is not None else -1
+            if max_cache_len is not None and max_cache_len > 0:
+                write_offset = torch.as_tensor(kv_len - seq_len, device=k.device, dtype=torch.long)
+                compression_mask = write_offset.expand(batch_size, max_cache_len + 1)
+            else:
+                compression_mask = torch.arange(kv_len + 1, device=k.device).expand(batch_size, -1)
+            k = cache.update_compressed_states(k, self.layer_idx, compression_mask, seq_len)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
         kv_len = k.shape[1]
@@ -214,7 +224,7 @@ class GlmMoeDsaIndexer(nn.Module):
             fused=self.veomni_dsa_indexer.impl != "eager",
             what="cuDNN GLM sparse-attention indexer",
         )
-        # Keep FP32 weights on the eager backend (matching HF 5.24.1); cuDNN
+        # Keep FP32 weights on the eager backend (matching HF 5.27.0); cuDNN
         # expects weights in `q.dtype`.
         indexer_weights = weights if self.veomni_dsa_indexer.impl == "eager" else weights.to(q.dtype)
         return self.veomni_dsa_indexer(
@@ -227,7 +237,7 @@ class GlmMoeDsaIndexer(nn.Module):
             sm_scale=self.softmax_scale,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            use_cache=past_key_values is not None,
+            use_cache=cache is not None,
         ).to(torch.int32)
 
 
@@ -356,12 +366,13 @@ class GlmMoeDsaAttention(nn.Module):
         key_states[..., self.qk_nope_head_dim :].copy_(k_rot)
         return key_states, value_states
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         position_ids: torch.Tensor | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
@@ -385,7 +396,7 @@ class GlmMoeDsaAttention(nn.Module):
 
         q_pe, k_pe = self.veomni_rope(q_pe, k_pe, cos, sin)
 
-        past_seen_tokens = past_key_values.get_seq_length(self.layer_idx) if past_key_values is not None else 0
+        past_seen_tokens = cache.get_seq_length(self.layer_idx) if cache is not None else 0
         if isinstance(past_seen_tokens, torch.Tensor):
             # StaticCache returns its live cumulative_length counter, which update() mutates in place.
             past_seen_tokens = past_seen_tokens.to(device=hidden_states.device, copy=True)
@@ -405,16 +416,16 @@ class GlmMoeDsaAttention(nn.Module):
             key_states, value_states = self.expand_kv(
                 k_compressed.view(batch_size, 1, seq_length, self.kv_lora_rank), k_pe
             )
-            if past_key_values is not None:
-                key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+            if cache is not None:
+                key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
         else:
             # Fused DSA consumes MQA compressed latents. Keep them on the shared Cache
             # object (BHSD, concat on seq) instead of module buffers so chunked
             # prefill, independent requests, and reorder_cache share one lifecycle.
             k_pe_states = k_pe
             kv_states = k_compressed.unsqueeze(1)
-            if past_key_values is not None:
-                k_pe_states, kv_states = past_key_values.update(k_pe_states, kv_states, self.layer_idx)
+            if cache is not None:
+                k_pe_states, kv_states = cache.update(k_pe_states, kv_states, self.layer_idx)
 
         if attention_mask is None:
             kv_length = key_states.shape[2] if eager_attention else k_pe_states.shape[2]
@@ -441,7 +452,7 @@ class GlmMoeDsaAttention(nn.Module):
                 position_embeddings,
                 indexer_mask,
                 position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
             )
         else:
             if prev_topk_indices is None:
@@ -510,7 +521,7 @@ class GlmMoeDsaAttention(nn.Module):
             topk_indices,
             softmax_scale=self.scaling,
             attention_mask=attention_mask,
-            use_cache=past_key_values is not None,
+            use_cache=cache is not None,
             training=self.training,
             attention_dropout=attention_dropout,
         )
@@ -676,12 +687,13 @@ class GlmMoeDsaDecoderLayer(GradientCheckpointingLayer):
         self.input_layernorm = GlmMoeDsaRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
         self.post_attention_layernorm = GlmMoeDsaRMSNorm(config.hidden_size, config.rms_norm_eps, config=config)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         prev_topk_indices: torch.Tensor | None = None,  # MAIN DIFF with DSV3.2
@@ -694,7 +706,7 @@ class GlmMoeDsaDecoderLayer(GradientCheckpointingLayer):
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             position_embeddings=position_embeddings,
             prev_topk_indices=prev_topk_indices,  # MAIN DIFF with DSV3.2
@@ -715,7 +727,7 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["GlmMoeDsaDecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
+    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True
     _supports_flex_attn = False
@@ -744,11 +756,53 @@ class GlmMoeDsaPreTrainedModel(PreTrainedModel):
             init.normal_(module.gate_up_proj, mean=0.0, std=self.config.initializer_range)
             init.normal_(module.down_proj, mean=0.0, std=self.config.initializer_range)
 
+    @staticmethod
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def create_masks_for_generate(
+        config: GlmMoeDsaConfig,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        cache: Cache | None = None,
+        position_ids: torch.Tensor | None = None,
+        **_,
+    ) -> dict[str, torch.Tensor | None]:
+        return {
+            "indexed_attention": create_causal_mask(
+                config=config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
+        }
+
 
 # ======================================================================
 # [MODIFIED CLASS] GlmMoeDsaModel
 # Methods patched: __init__
 # ======================================================================
+
+
+def _cache_empty_flag(cache: Cache | None, device: torch.device) -> bool | torch.Tensor:
+    """Return whether ``cache`` has 0 cached tokens without syncing device tensors.
+
+    Returns a Python ``bool`` when known host-side, or a 0-D bool tensor on ``device`` when an
+    initialized ``StaticCache`` tracks ``cumulative_length`` as a device tensor (e.g. after
+    ``StaticCache.reset()`` or ``early_initialization()``).
+    """
+    if cache is None:
+        return True
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        if not layers:
+            return True
+        layer0 = layers[0]
+        if hasattr(layer0, "is_initialized") and not layer0.is_initialized:
+            return True
+    seq_len = cache.get_seq_length()
+    if isinstance(seq_len, torch.Tensor):
+        return seq_len.to(device=device) == 0
+    return seq_len == 0
 
 
 @auto_docstring
@@ -771,12 +825,13 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -787,22 +842,76 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds: torch.Tensor = self.embed_tokens(input_ids)
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
+            # When packed varlen metadata (``cu_seq_lens_q``) is supplied:
+            # - drop a known all-ones 2D mask to ``None`` without syncing device tensors
+            # - decouple packed document isolation (``and_mask_function``) from whether a
+            #   2D mask was passed or dropped, so callers omitting ``position_ids`` still
+            #   get cross-document isolation whenever ``cu_seq_lens_q`` has >1 document.
+            mask_for_causal = attention_mask
+            and_mask_function = None
+            cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+            if cu_seq_lens_q is not None and attention_mask is not None and attention_mask.ndim == 2:
+                is_all_ones = kwargs.get("attention_mask_is_all_ones")
+                if is_all_ones is None and attention_mask.device.type == "cpu":
+                    is_all_ones = bool(attention_mask.all())
+                if is_all_ones is True:
+                    mask_for_causal = None
+            if cu_seq_lens_q is not None:
+                cache_empty = _cache_empty_flag(cache, inputs_embeds.device)
+                if cache_empty is not False:
+                    batch_size, seq_len = inputs_embeds.shape[:2]
+                    kv_len = seq_len
+                    if cache is not None and hasattr(cache, "layers") and cache.layers:
+                        max_cache_len = cache.layers[0].get_max_length()
+                        if max_cache_len is not None and max_cache_len > kv_len:
+                            kv_len = max_cache_len
+                    doc_ids = None
+                    if batch_size == 1 and torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1:
+                        if cu_seq_lens_q.numel() > 2:
+                            cu_ends = cu_seq_lens_q[1:].to(device=inputs_embeds.device)
+                            positions = torch.arange(kv_len, device=inputs_embeds.device, dtype=cu_ends.dtype)
+                            doc_ids = torch.searchsorted(cu_ends, positions, right=True).unsqueeze(0)
+                    elif (mask_for_causal is not None or cache is not None) and (
+                        not (torch.is_tensor(cu_seq_lens_q) and cu_seq_lens_q.ndim == 1)
+                        or cu_seq_lens_q.numel() > batch_size + 1
+                    ):
+                        pos = (
+                            position_ids.expand(batch_size, -1)
+                            if position_ids.shape[0] != batch_size
+                            else position_ids
+                        )
+                        doc_ids = (torch.diff(pos, prepend=pos[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+                        if kv_len > seq_len:
+                            doc_ids = F.pad(doc_ids, (0, kv_len - seq_len), value=-1)
+                    if doc_ids is not None:
+                        base_mask_fn = packed_sequence_mask_function(doc_ids)
+                        if isinstance(cache_empty, torch.Tensor):
+                            not_empty = ~cache_empty
+
+                            def and_mask_function(batch_idx, head_idx, q_idx, kv_idx, _fn=base_mask_fn, _ne=not_empty):
+                                return _ne | _fn(batch_idx, head_idx, q_idx, kv_idx)
+                        else:
+                            and_mask_function = base_mask_fn
             mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
-                "position_ids": position_ids,
+                "attention_mask": mask_for_causal,
+                "cache": cache,
+                # When ``and_mask_function`` enforces physical document IDs, omit ``position_ids``
+                # so HF's ``create_causal_mask`` does not also detect packing and remap the
+                # overlay's physical (q_idx, kv_idx) coordinates through ``position_ids``.
+                "position_ids": None if and_mask_function is not None else position_ids,
+                "and_mask_function": and_mask_function,
             }
             causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
 
@@ -816,7 +925,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 prev_topk_indices=topk_indices,  # MAIN DIFF with DSV3.2
                 **kwargs,
@@ -825,7 +934,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
         hidden_states = self.norm(hidden_states)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
 
@@ -854,12 +963,13 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -876,7 +986,7 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             cache_position=cache_position,
@@ -905,7 +1015,7 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel, GenerationMixin):
             loss=loss,
             logits=logits,
             fused_linear_aux=fused_linear_aux,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )

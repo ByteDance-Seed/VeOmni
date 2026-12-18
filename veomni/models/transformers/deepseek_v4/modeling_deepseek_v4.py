@@ -13,10 +13,10 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.deepseek_v4.modeling_deepseek_v4
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 from functools import partial
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Optional
 
 import torch
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.cache_utils import Cache, DynamicCache, DynamicSlidingWindowLayer
+from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.masking_utils import create_sliding_window_causal_mask
@@ -202,11 +202,9 @@ class DeepseekV4RotaryEmbedding(nn.Module):
     def forward(self, x, position_ids, layer_type=None):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
-        inv_freq_expanded = inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
-        position_ids_expanded = position_ids[:, None, :].float()
         device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
         with maybe_autocast(device_type=device_type, enabled=False):
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+            freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
             cos = freqs.cos() * attention_scaling
             sin = freqs.sin() * attention_scaling
         if self.training:
@@ -214,82 +212,86 @@ class DeepseekV4RotaryEmbedding(nn.Module):
         return cos, sin
 
 
-class DeepseekV4HCACache(DynamicSlidingWindowLayer):
-    r"""Cache layer for HCA blocks (paper §2.3.2). Holds the long-range compressor's
-    buffer / running compressed entries / count on top of the sliding-window K=V
-    branch. HCA uses *non-overlapping* windows, so there is *no* overlap state,
-    and HCA has *no* indexer either.
+class _DeepseekV4CompressionCacheState:
+    r"""Per-layer streaming compression state attached lazily to a HF cache layer.
 
-    State is dict-keyed by entry name — HCA only uses `"compressor"`, but
-    :class:`DeepseekV4CSACache` adds `"indexer"` to the same dicts so a single
-    set of methods (`store_compression_weights` / `update_compressor_states`)
-    serves both:
-
-      * `compressed_kv[name]` — the running list of compressed KV entries
-        emitted so far (one every `compress_rate` source tokens; the long-range
-        KVs the attention concatenates onto its sliding-window keys / values).
-      * `buffer_kv[name]` / `buffer_gate[name]` — source tokens that arrived
-        between two full windows; once the buffer hits `compress_rate` tokens
-        the compressor closes a window, emits one entry, and drains the buffer.
-      * `entry_count[name]` — number of compressed entries emitted so far, so
-        `entry_count[name] * compress_rate` is the absolute position of the
-        *next* window's first source token. Tracked separately from
-        `position_ids` so prefill -> decode -> prefill stays consistent.
+    Kept as a plain helper rather than a ``DynamicLayer`` subclass so importing
+    VeOmni's modeling module does not overwrite HF's ``DYNAMIC_LAYER_TYPE_MAPPING``.
     """
 
-    _layer_type = "heavily_compressed_attention"
+    def __init__(self, compress_rate: int, *, has_overlap: bool = False):
+        self.compress_rate = compress_rate
+        self.has_overlap = has_overlap
+        self.names = ("compressor", "indexer") if has_overlap else ("compressor",)
+        self.reset()
 
-    def __init__(self, config: "DeepseekV4Config", **kwargs):
-        super().__init__(sliding_window=config.sliding_window)
-        self.compress_rate = config.compress_rates["heavily_compressed_attention"]
-        self.buffer_kv: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.buffer_gate: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.compressed_kv: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.entry_count: dict[str, int] = {"compressor": 0}
+    def _tensor_stores(self) -> list[dict[str, torch.Tensor | None]]:
+        stores = [self.buffer_kv, self.buffer_gate, self.compressed_kv]
+        if self.has_overlap:
+            stores.extend([self.overlap_kv, self.overlap_gate])
+        return stores
 
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs):
-        """
-        Shared sliding-window K=V update body. V4 uses shared-KV MQA, so `keys` and
-        `values` point to the same storage on every layer.
-        """
-        if not self.is_initialized:
-            self.lazy_initialization(key_states, value_states)
-            self.values = self.keys
-        self.cumulative_length += key_states.shape[-2]
-        full = torch.cat([self.keys, key_states], dim=-2)
-        self.keys = full[:, :, -self.sliding_window + 1 :, :]
-        self.values = self.keys
-        return full, full
+    def reset(self) -> None:
+        self.buffer_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.buffer_gate: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.compressed_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+        self.entry_count: dict[str, int] = dict.fromkeys(self.names, 0)
+        if self.has_overlap:
+            self.overlap_kv: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+            self.overlap_gate: dict[str, torch.Tensor | None] = dict.fromkeys(self.names)
+
+    def _index_batch(self, indices: torch.Tensor) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.index_select(0, indices.to(tensor.device))
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        self._index_batch(beam_idx)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self._index_batch(indices)
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.repeat_interleave(repeats, dim=0)
+
+    def _move_tensors(self, device: torch.device | str) -> None:
+        for store in self._tensor_stores():
+            for name in self.names:
+                tensor = store[name]
+                if tensor is not None:
+                    store[name] = tensor.to(device, non_blocking=True)
+
+    def offload(self) -> None:
+        self._move_tensors("cpu")
+
+    def prefetch(self, device: torch.device | str) -> None:
+        self._move_tensors(device)
+
+    def crop(self, max_length: int) -> None:
+        raise NotImplementedError(
+            "DeepSeek-V4 streaming compression cache does not support `crop()`; "
+            "disable assisted decoding rollback or reset the cache instead."
+        )
 
     def store_compression_weights(
         self, name: str, kv: torch.Tensor, gate: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        r"""
-        Concatenate the new projected `(kv, gate)` (paper §2.3.2 eqs. 20–21:
-        `C = H·W^{KV}`, `Z = H·W^Z`) for entry `name` with what's already in
-        the buffer, peel off the longest window-aligned prefix (the chunk
-        ready to compress), keep the leftover in the buffer for next call,
-        and return `(chunk_kv, chunk_gate, first_window_position)`. The
-        returned chunk is softmax-aggregated by the compressor with
-        `position_bias` to emit one compressed entry per window of
-        `compress_rate` tokens.
-        """
         first_window_position = self.entry_count[name] * self.compress_rate
         buffered_kv, buffered_gate = self.buffer_kv[name], self.buffer_gate[name]
         if buffered_kv is not None and buffered_kv.shape[1]:
             kv = torch.cat([buffered_kv, kv], dim=1)
             gate = torch.cat([buffered_gate, gate], dim=1)
-        # only return the longest prefix that's a multiple of compress_rate; the rest stays in the buffer for next time
         usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
         self.buffer_kv[name], self.buffer_gate[name] = kv[:, usable:], gate[:, usable:]
         return kv[:, :usable], gate[:, :usable], first_window_position
 
     def update_compressor_states(self, name: str, compressed: torch.Tensor) -> torch.Tensor:
-        r"""
-        Append freshly emitted compressed entries to `compressed_kv[name]`
-        (`C^{Comp}`, paper §2.3.2 eq. 23), bump `entry_count[name]`, and
-        return the running `compressed_kv[name]`.
-        """
         if self.compressed_kv[name] is None:
             self.compressed_kv[name] = compressed
         elif compressed.shape[1] > 0:
@@ -297,53 +299,64 @@ class DeepseekV4HCACache(DynamicSlidingWindowLayer):
         self.entry_count[name] += compressed.shape[1]
         return self.compressed_kv[name]
 
-
-class DeepseekV4CSACache(DeepseekV4HCACache):
-    r"""Cache layer for CSA blocks (paper §2.3.1). Extends :class:`DeepseekV4HCACache`
-    by adding an `"indexer"` entry to the inherited `buffer_kv` / `buffer_gate` /
-    `compressed_kv` / `entry_count` dicts, plus per-name *overlap* state for the
-    two-series window scheme.
-
-    What "overlap" means here: the CSA `kv_proj` / `gate_proj` produce `2 * head_dim`
-    features per source token — two independent compressed series Ca and Cb stored
-    in one tensor. Ca occupies `[..., :head_dim]`, Cb occupies `[..., head_dim:]`.
-    Pooled entry `w` is the softmax-gated convex combination of window `w-1`'s Ca
-    slice with window `w`'s Cb slice — effective width `2 * compress_rate_csa`,
-    stride `compress_rate_csa` (paper §2.3.1).
-
-    Because adjacent windows share state only through *the previous window's Ca
-    slice*, the only thing we need to carry across a forward boundary is
-    `chunk[:, -1, :, :head_dim]` (Ca) of the last full window — Cb is never read
-    again. That's what `overlap_kv[name]` / `overlap_gate[name]` persist.
-    """
-
-    _layer_type = "compressed_sparse_attention"
-
-    def __init__(self, config: "DeepseekV4Config", **kwargs):
-        super().__init__(config)
-        self.compress_rate = config.compress_rates["compressed_sparse_attention"]
-        self.buffer_kv["indexer"] = None
-        self.buffer_gate["indexer"] = None
-        self.compressed_kv["indexer"] = None
-        self.entry_count["indexer"] = 0
-        self.overlap_kv: dict[str, torch.Tensor | None] = {"compressor": None, "indexer": None}
-        self.overlap_gate: dict[str, torch.Tensor | None] = {"compressor": None, "indexer": None}
-
     def update_overlap_state(
         self, name: str, chunk_kv: torch.Tensor, chunk_gate: torch.Tensor, head_dim: int
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        r"""
-        Read the `name` entry's prior window's Ca slice (saved on the previous
-        forward call) and persist the *current* call's last-window Ca slice for
-        the next call. Only the `:head_dim` slice (Ca) is ever consumed
-        downstream — Cb has already been folded into the previous window's
-        emitted compressed entry — so we store half what `chunk[:, -1]` holds.
-        Returns `(prior_kv, prior_gate)` — both `None` on the very first call.
-        """
         prior_kv, prior_gate = self.overlap_kv[name], self.overlap_gate[name]
         self.overlap_kv[name] = chunk_kv[:, -1, :, :head_dim].clone()
         self.overlap_gate[name] = chunk_gate[:, -1, :, :head_dim].clone()
         return prior_kv, prior_gate
+
+
+def _make_dsv4_cache_lifecycle_hook(method_name: str):
+    if method_name == "crop":
+
+        def _hook(self, max_length: int):
+            self._veomni_dsv4_state.crop(max_length)
+            return getattr(type(self), method_name)(self, max_length)
+    else:
+
+        def _hook(self, *args, **kwargs):
+            res = getattr(type(self), method_name)(self, *args, **kwargs)
+            getattr(self._veomni_dsv4_state, method_name)(*args, **kwargs)
+            return res
+
+    _hook.__name__ = method_name
+    return _hook
+
+
+# Offload/prefetch are managed explicitly around compressor & attention execution
+# in DeepseekV4Attention.forward because HF 5.27 calls cache_layer.offload() inside
+# Cache.update() before the compressor has consumed the retained compression buffers.
+_DSV4_CACHE_LIFECYCLE_HOOKS = {
+    name: _make_dsv4_cache_lifecycle_hook(name)
+    for name in ("reset", "reorder_cache", "batch_select_indices", "batch_repeat_interleave", "crop")
+}
+
+
+def _get_compression_cache_state(
+    cache: Cache | None,
+    layer_idx: int,
+    compress_rate: int,
+    *,
+    has_overlap: bool = False,
+) -> _DeepseekV4CompressionCacheState | None:
+    if cache is None:
+        return None
+    cache_layer = cache.layers[layer_idx]
+    if not isinstance(cache_layer, DynamicLayer):
+        raise NotImplementedError(
+            "DeepSeek-V4 compression cache currently requires DynamicCache (DynamicLayer); "
+            f"got {type(cache_layer).__name__}."
+        )
+    state = getattr(cache_layer, "_veomni_dsv4_state", None)
+    if state is None:
+        state = _DeepseekV4CompressionCacheState(compress_rate, has_overlap=has_overlap)
+        cache_layer._veomni_dsv4_state = state
+        for method_name, hook in _DSV4_CACHE_LIFECYCLE_HOOKS.items():
+            if callable(getattr(type(cache_layer), method_name, None)):
+                setattr(cache_layer, method_name, MethodType(hook, cache_layer))
+    return state
 
 
 class DeepseekV4GroupedLinear(nn.Linear):
@@ -428,12 +441,13 @@ class DeepseekV4HCACompressor(nn.Module):
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.hca_kv"
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_residual: torch.Tensor,
         position_ids: torch.Tensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         layer_idx: int,
         packed_sequence_slices: tuple[tuple[int, int], ...] | None = None,
         packed_compression_metadata: dict[int, dict[str, torch.Tensor]] | None = None,
@@ -448,7 +462,7 @@ class DeepseekV4HCACompressor(nn.Module):
         if (packed_sequence_slices is None) != (packed_compression_metadata is None):
             raise ValueError("Packed sequence slices and compression metadata must be provided together")
         batch, _, _ = hidden_states.shape
-        cache_layer: DeepseekV4HCACache = past_key_values.layers[layer_idx] if past_key_values is not None else None
+        cache_layer = _get_compression_cache_state(cache, layer_idx, self.compress_rate, has_overlap=False)
         kv = self.kv_proj(hidden_states)
         gate = self.gate_proj(hidden_states)
 
@@ -552,8 +566,11 @@ class DeepseekV4HCACompressor(nn.Module):
             compressed = (
                 empty_compressed_rows(chunk_kv, chunk_gate, self.head_dim)
                 if cp_enabled
-                else chunk_kv.new_zeros((batch, 0, self.head_dim))
+                else empty_compressed_rows(kv, gate, self.head_dim)
             )
+            if cache_layer is None and torch.is_grad_enabled():
+                anchor = (self.kv_norm(kv[..., : self.head_dim]).sum() + gate.sum() + self.position_bias.sum()) * 0.0
+                compressed = compressed + anchor.to(compressed.dtype)
 
         if cache_layer is not None:
             compressed = cache_layer.update_compressor_states("compressor", compressed)
@@ -663,12 +680,13 @@ class DeepseekV4Indexer(nn.Module):
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.indexer"
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_residual: torch.Tensor,
         position_ids: torch.Tensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         layer_idx: int,
         packed_sequence_slices: tuple[tuple[int, int], ...] | None = None,
         packed_compression_metadata: dict[int, dict[str, torch.Tensor]] | None = None,
@@ -694,7 +712,7 @@ class DeepseekV4Indexer(nn.Module):
             q_residual = q_residual.detach()
 
         batch, seq_len, _ = hidden_states.shape
-        cache_layer: DeepseekV4CSACache = past_key_values.layers[layer_idx] if past_key_values is not None else None
+        cache_layer = _get_compression_cache_state(cache, layer_idx, self.compress_rate, has_overlap=True)
         kv = self.kv_proj(hidden_states)
         gate = self.gate_proj(hidden_states)
 
@@ -881,10 +899,10 @@ class DeepseekV4Indexer(nn.Module):
         # shape, so this does not sync the position values.
         cann_kwargs: dict[str, bool] = {}
         if query_range_starts is None and self.veomni_dsa_indexer.impl == "cann":
-            if past_key_values is None:
+            if cache is None:
                 queries_fill_kv = True
             else:
-                queries_fill_kv = past_key_values.get_seq_length(layer_idx) == seq_len
+                queries_fill_kv = cache.get_seq_length(layer_idx) == seq_len
             cann_kwargs["positions_are_canonical"] = queries_fill_kv
         index_score, top_k_indices = self.veomni_dsa_indexer(
             query,
@@ -961,12 +979,13 @@ class DeepseekV4CSACompressor(nn.Module):
             "kv_round", "deepseek_v4", config.ops_config.kv_round_implementation, site=f"layers.{layer_idx}.csa_kv"
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_residual: torch.Tensor,
         position_ids: torch.Tensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         layer_idx: int,
         packed_sequence_slices: tuple[tuple[int, int], ...] | None = None,
         packed_compression_metadata: dict[int, dict[str, torch.Tensor]] | None = None,
@@ -975,7 +994,7 @@ class DeepseekV4CSACompressor(nn.Module):
         if (packed_sequence_slices is None) != (packed_compression_metadata is None):
             raise ValueError("Packed sequence slices and compression metadata must be provided together")
         batch = hidden_states.shape[0]
-        cache_layer: DeepseekV4CSACache = past_key_values.layers[layer_idx] if past_key_values is not None else None
+        cache_layer = _get_compression_cache_state(cache, layer_idx, self.compress_rate, has_overlap=True)
         kv = self.kv_proj(hidden_states)
         gate = self.gate_proj(hidden_states)
 
@@ -1041,7 +1060,7 @@ class DeepseekV4CSACompressor(nn.Module):
                 hidden_states,
                 q_residual,
                 position_ids,
-                past_key_values,
+                cache,
                 layer_idx,
                 packed_sequence_slices=packed_sequence_slices,
                 packed_compression_metadata=packed_compression_metadata,
@@ -1107,8 +1126,11 @@ class DeepseekV4CSACompressor(nn.Module):
             compressed = (
                 empty_compressed_rows(chunk_kv, chunk_gate, self.head_dim)
                 if cp_enabled
-                else chunk_kv.new_zeros((batch, 0, self.head_dim))
+                else empty_compressed_rows(kv, gate, self.head_dim)
             )
+            if cache_layer is None and torch.is_grad_enabled():
+                anchor = (self.kv_norm(kv[..., : self.head_dim]).sum() + gate.sum() + self.position_bias.sum()) * 0.0
+                compressed = compressed + anchor.to(compressed.dtype)
 
         if cache_layer is not None:
             compressed = cache_layer.update_compressor_states("compressor", compressed)
@@ -1120,7 +1142,7 @@ class DeepseekV4CSACompressor(nn.Module):
             hidden_states,
             q_residual,
             position_ids,
-            past_key_values,
+            cache,
             layer_idx,
             build_indexer_loss=build_indexer_loss,
         )
@@ -1216,13 +1238,14 @@ class DeepseekV4Attention(nn.Module):
             "linear", "standard", config.ops_config.linear_implementation, site=f"layers.{layer_idx}.o_b_proj"
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor],
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> (
         tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]
@@ -1240,8 +1263,8 @@ class DeepseekV4Attention(nn.Module):
         kv = self.veomni_rope(kv, cos, sin)
         kv = self.veomni_kv_round(kv, rope_features=self.config.qk_rope_head_dim)
 
-        if past_key_values is not None:
-            kv = past_key_values.update(kv, kv, self.layer_idx)[0]
+        if cache is not None:
+            kv = cache.update(kv, kv, self.layer_idx)[0]
 
         parallel_state = get_parallel_state()
         ulysses_enabled = parallel_state.ulysses_enabled
@@ -1256,7 +1279,7 @@ class DeepseekV4Attention(nn.Module):
         # computing one shard of the queries.
         query_offset = kv.shape[-2] - q.shape[-2]
         if cp_enabled:
-            if past_key_values is not None:
+            if cache is not None:
                 raise NotImplementedError("DeepSeek V4 context parallelism does not support a KV cache")
             # Queries stay sharded with every head; KV is replicated so every sparse
             # index keeps addressing the same global row the kernels expect.
@@ -1278,7 +1301,7 @@ class DeepseekV4Attention(nn.Module):
                 attention_mask = attention_mask.narrow(-2, query_offset, local_seq_len)
             kv = all_gather_kv(kv, parallel_state.cp_group)
         elif ulysses_enabled:
-            if past_key_values is not None:
+            if cache is not None:
                 raise RuntimeError("DeepSeek-V4 Ulysses SP does not support KV-cache decode")
             ulysses_group = get_parallel_state().ulysses_group
             ulysses_size = get_parallel_state().ulysses_size
@@ -1312,12 +1335,22 @@ class DeepseekV4Attention(nn.Module):
         # any work. The decoder layer above and the model loop above that read the same
         # predicate to decide how many values to unpack; see its docstring.
         build_indexer_loss = _builds_indexer_kl(self)
+        offload_compression_state = (
+            cache is not None
+            and getattr(cache, "offloading", False)
+            and self.layer_idx < len(getattr(cache, "layers", ()))
+            and not (getattr(cache, "only_non_sliding", True) and cache.is_sliding[self.layer_idx])
+        )
+        if offload_compression_state:
+            existing_state = getattr(cache.layers[self.layer_idx], "_veomni_dsv4_state", None)
+            if existing_state is not None:
+                existing_state.prefetch(hidden_states.device)
         if self.compressor is not None:
             compressed_kv, compressed_candidates = self.compressor(
                 compressor_hidden,
                 compressor_q_residual,
                 compressor_position_ids,
-                past_key_values,
+                cache,
                 self.layer_idx,
                 packed_sequence_slices=kwargs.get("packed_sequence_slices"),
                 packed_compression_metadata=kwargs.get("packed_compression_metadata"),
@@ -1408,6 +1441,11 @@ class DeepseekV4Attention(nn.Module):
             attn_output, attn_weights = attn_result
         else:
             attn_output, attn_weights = attn_result, None
+
+        if offload_compression_state:
+            compression_state = getattr(cache.layers[self.layer_idx], "_veomni_dsv4_state", None)
+            if compression_state is not None:
+                compression_state.offload()
 
         if ulysses_enabled and not cp_enabled:
             # eager/TileLang return [B, S_full, H_local, D]; restore local seq + full heads.
@@ -1839,7 +1877,7 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekV4DecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
+    _skip_keys_device_placement = ["cache"]
     # V4 ships eager-only. The non-eager backends are off for the following reasons:
     #
     #   * FlashAttention 2 / 3 cap the head dim at 256; V4's `head_dim=512`
@@ -1994,12 +2032,13 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -2011,9 +2050,9 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         # Lightning Indexer dispatch is intentionally cache-free, and creating a
         # DynamicCache here would silently force its eager decode fallback even
         # when use_cache=False.
-        if past_key_values is None and use_cache:
-            past_key_values = DynamicCache(config=self.config)
-        return_cache = past_key_values if use_cache else None
+        if cache is None and use_cache:
+            cache = DynamicCache(config=self.config)
+        return_cache = cache if use_cache else None
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
@@ -2047,7 +2086,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                     "global positions the compressors, the attention forward and the indexer "
                     "read. Pass the position_ids the collator sliced, which stay global."
                 )
-            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen
             position_ids = position_ids.unsqueeze(0)
 
@@ -2096,13 +2135,17 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             )
             # Packed training combines independent samples in one physical row;
             # treating that row as a decode cache would merge their KV histories.
-            past_key_values = None
+            cache = None
             return_cache = None
 
         if mask_free_sparse:
             causal_mask = None
         elif isinstance(attention_mask, dict):
-            causal_mask = next(iter(attention_mask.values()))
+            causal_mask = (
+                attention_mask["sliding_attention"]
+                if "sliding_attention" in attention_mask
+                else next(iter(attention_mask.values()))
+            )
         else:
             mask_embeds = inputs_embeds
             mask_position_ids = position_ids
@@ -2127,7 +2170,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                 config=mask_config,
                 inputs_embeds=mask_embeds,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
                 position_ids=mask_position_ids,
             )
         if causal_mask is not None and "packed_sequence_slices" in kwargs:
@@ -2165,7 +2208,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                 position_ids=position_ids,
                 attention_mask=causal_mask,
                 input_ids=input_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
             # ``isinstance`` *verifies* the predicate here; it does not stand in for it.
@@ -2241,7 +2284,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
 
         return MoeModelOutputWithIndexerKL(
             last_hidden_state=hidden_states,
-            past_key_values=return_cache,
+            cache=return_cache,
             indexer_kl_total=indexer_kl_total,
             indexer_uniform_total=indexer_uniform_total,
             indexer_query_tokens=hidden_states.shape[0] * hidden_states.shape[1]
@@ -2363,12 +2406,13 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[Cache] = None,
+        cache: Optional[Cache] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         labels: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
@@ -2395,7 +2439,7 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
@@ -2568,7 +2612,7 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,

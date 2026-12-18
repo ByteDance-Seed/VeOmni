@@ -181,14 +181,14 @@ class Qwen3MoeLlm(MeterMixin, Qwen3LlmHooks, BaseMixin, SimpleArGenerationMixin,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=past_key_values,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
             **kwargs,
         )
         return {
             "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
+            "past_key_values": outputs.cache,
             # ``None`` unless the objective is on, and never a graph output: the
             # forward hook turns it into an ``_loss`` entry instead of moving
             # per-layer logits through the DAG.

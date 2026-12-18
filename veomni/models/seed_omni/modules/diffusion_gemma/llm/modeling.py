@@ -859,11 +859,10 @@ def _create_encoder_masks_for_generate(
         "cache": past_key_values,
         "position_ids": position_ids,
     }
-    if getattr(text_cfg, "use_bidirectional_attention", None) == "vision":
-        block_sequence_ids = torch.full([*inputs_embeds.size()[:-1]], -1, device=inputs_embeds.device)
-        if mm_token_type_ids is not None:
-            block_sequence_ids = _get_block_sequence_ids_for_mask(mm_token_type_ids, device=inputs_embeds.device)
-        mask_kwargs["block_sequence_ids"] = block_sequence_ids
+    if getattr(text_cfg, "use_bidirectional_attention", None) == "vision" and mm_token_type_ids is not None:
+        mask_kwargs["block_sequence_ids"] = _get_block_sequence_ids_for_mask(
+            mm_token_type_ids, device=inputs_embeds.device
+        )
     with uncompiled_block_masks(text_cfg._attn_implementation in _FLEX_ATTENTION_IMPLS):
         return create_masks_for_generate(**mask_kwargs)
 
@@ -1751,7 +1750,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
             past_key_values.sealed = True
 
         hidden_states = self.decoder.norm(hidden_states)
-        return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=past_key_values)
 
     def _run_decoder(
         self,
@@ -2068,7 +2067,7 @@ class DiffusionGemmaLlm(TrainingMixin, BaseMixin, InferenceModuleMixin, Pretrain
                 encoder_max_seqlen=encoder_max_seqlen if use_pack else None,
                 truncate_sliding=not needs_full_history,
             )
-            past_key_values = encoder_outputs.past_key_values
+            past_key_values = encoder_outputs.cache
             encoder_last_hidden_state = encoder_outputs.last_hidden_state
 
         decoder_last_hidden_state = None

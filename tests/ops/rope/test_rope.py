@@ -743,7 +743,7 @@ def test_deepseek_v4_eager_matches_hf():
 
     x_h = x.detach().requires_grad_(True)
     x_e = x.detach().requires_grad_(True)
-    out_h = hf_dsv4_rope(x_h, cos, sin, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos.repeat_interleave(2, dim=-1), sin.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_e = resolve_op("rope", "deepseek_v4", "eager").wrapper(x_e, cos, sin, unsqueeze_dim=1)
     assert torch.allclose(out_e, out_h, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
@@ -769,7 +769,7 @@ def test_deepseek_v4_eager_table_gradients_match_hf(cos_requires_grad: bool, sin
     cos_e = cos.detach().clone().requires_grad_(cos_requires_grad)
     sin_h = sin.detach().clone().requires_grad_(sin_requires_grad)
     sin_e = sin.detach().clone().requires_grad_(sin_requires_grad)
-    out_h = hf_dsv4_rope(x_h, cos_h, sin_h, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos_h.repeat_interleave(2, dim=-1), sin_h.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_e = resolve_op("rope", "deepseek_v4", "eager").wrapper(x_e, cos_e, sin_e, unsqueeze_dim=1)
 
     grad = torch.randn_like(out_h)
@@ -925,7 +925,7 @@ def test_deepseek_v4_triton_table_gradient_fallback_matches_hf():
     cos_o = cos.detach().clone().requires_grad_(True)
     sin_h = sin.detach().clone().requires_grad_(True)
     sin_o = sin.detach().clone().requires_grad_(True)
-    out_h = hf_dsv4_rope(x_h, cos_h, sin_h, unsqueeze_dim=1)
+    out_h = hf_dsv4_rope(x_h, cos_h.repeat_interleave(2, dim=-1), sin_h.repeat_interleave(2, dim=-1), unsqueeze_dim=1)
     out_o = resolve_op("rope", "deepseek_v4", "triton").wrapper(x_o, cos_o, sin_o, unsqueeze_dim=1)
 
     grad = torch.randn_like(out_h)

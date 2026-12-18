@@ -266,9 +266,10 @@ def production_method(name, class_name=None, extra_namespace=None):
         return lengths
 
     class Qwen4ExpModelOutputWithPast:
-        def __init__(self, last_hidden_state, past_key_values):
+        def __init__(self, last_hidden_state, cache):
             self.last_hidden_state = last_hidden_state
-            self.past_key_values = past_key_values
+            self.cache = cache
+            self.past_key_values = cache
 
     namespace = {
         "torch": torch,
@@ -434,11 +435,11 @@ def test_production_text_model_builds_packed_ple_metadata_once():
 
     ple_captured = {}
 
-    def ple_embedding(input_ids, past_key_values, **kwargs):
+    def ple_embedding(input_ids, cache, **kwargs):
         ple_captured["embedding_packed_positions"] = kwargs.get("packed_positions")
         return torch.zeros(1, 4, 8)
 
-    def short_conv(hidden_states, past_key_values, **kwargs):
+    def short_conv(hidden_states, cache, **kwargs):
         ple_captured["conv_packed_positions"] = kwargs.get("packed_positions")
         ple_captured["conv_packed_boundary_indices"] = kwargs.get("packed_boundary_indices")
         return hidden_states
@@ -504,7 +505,7 @@ def test_production_cached_single_segment_skips_packed_ple_metadata():
         inputs_embeds=inputs_embeds,
         position_ids=torch.zeros(4, 1, 4, dtype=torch.long),
         attention_mask={"linear_attention": None},
-        past_key_values=cache,
+        cache=cache,
         use_cache=True,
         ple_input_ids=torch.zeros(1, 4, dtype=torch.long),
         cu_seq_lens_q=cu_seq_lens_q,
@@ -550,7 +551,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
         ),
         hidden_states,
         position_embeddings=(torch.zeros(1), torch.zeros(1)),
-        past_key_values=object(),
+        cache=object(),
         ple_input_ids=torch.zeros(1, 4, dtype=torch.long),
         cu_seq_lens_q=cu_seq_lens_q,
         packed_seq_lens=(4,),
@@ -589,7 +590,7 @@ def test_packed_cache_rejection_precedes_mutation(target):
             method,
             model,
             inputs_embeds=torch.zeros(1, 4, 8),
-            past_key_values=cache,
+            cache=cache,
             cu_seq_lens_q=torch.tensor([0, 2, 4]),
         )
     with pytest.raises(NotImplementedError, match="cached"):

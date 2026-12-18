@@ -22,7 +22,7 @@ from typing import Any
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import BlockMask
-from transformers.cache_utils import Cache
+from transformers.cache_utils import Cache, StaticCache, StaticLayer
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.masking_utils import (
     bidirectional_mask_function,
@@ -35,6 +35,7 @@ from transformers.masking_utils import (
 from transformers.masking_utils import (
     create_sliding_window_causal_mask as _hf_create_sliding_window_causal_mask,
 )
+from transformers.utils.deprecation import deprecate_kwarg
 
 from veomni.ops.kernels.attention.ulysses import effective_sequence_lengths
 from veomni.ops.mask import (
@@ -126,6 +127,13 @@ def _is_prebuilt_mask(attention_mask: Tensor | BlockMask | MagiAttentionMask | N
     if isinstance(attention_mask, (BlockMask, MagiAttentionMask)):
         return True
     return isinstance(attention_mask, Tensor) and attention_mask.ndim == 4
+
+
+def _is_static_cache(cache: Cache) -> bool:
+    """Return True when ``cache`` is a ``StaticCache`` or owns any ``StaticLayer``."""
+    return isinstance(cache, StaticCache) or any(
+        isinstance(layer, StaticLayer) for layer in getattr(cache, "layers", ())
+    )
 
 
 def _is_padding_free_2d_mask(
@@ -299,11 +307,12 @@ def _build_packed_mask_kwargs(
     return packed_kwargs
 
 
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
     attention_mask: Tensor | BlockMask | MagiAttentionMask | None,
-    past_key_values: Cache | None,
+    cache: Cache | None = None,
     position_ids: Tensor | None = None,
     or_mask_function: Callable | None = None,
     and_mask_function: Callable | None = None,
@@ -320,9 +329,12 @@ def create_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
-        if past_seen > 0:
-            raise ValueError("Packed causal attention mask does not support cached sequences.")
+        if cache is not None:
+            if _is_static_cache(cache):
+                raise ValueError("Packed causal attention mask does not support static caches.")
+            past_seen = cache.get_seq_length(layer_idx or 0)
+            if past_seen > 0:
+                raise ValueError("Packed causal attention mask does not support cached sequences.")
         # The SDPA adapter splits a single packed row per ``cu_seqlens`` and runs
         # each segment with ``is_causal=True`` plus ``enable_gqa`` when no dense
         # mask is supplied. Materializing the block-diagonal trace instead
@@ -342,7 +354,7 @@ def create_causal_mask(
             return None
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
         q_len = inputs_embeds.shape[1]
-        kv_len = q_len + past_seen
+        kv_len = q_len
         if existing_4d is not None:
             _validate_existing_4d_mask(existing_4d, q_len, attn_impl, kwargs)
         packed_kwargs = _build_packed_mask_kwargs(
@@ -379,7 +391,7 @@ def create_causal_mask(
         config=hf_config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=cache,
         position_ids=position_ids,
         or_mask_function=or_mask_function,
         and_mask_function=and_mask_function,
@@ -389,11 +401,12 @@ def create_causal_mask(
     )
 
 
+@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_sliding_window_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: Tensor,
     attention_mask: Tensor | BlockMask | MagiAttentionMask | None,
-    past_key_values: Cache | None,
+    cache: Cache | None = None,
     position_ids: Tensor | None = None,
     or_mask_function: Callable | None = None,
     and_mask_function: Callable | None = None,
@@ -417,13 +430,16 @@ def create_sliding_window_causal_mask(
     cu_seqlens, cu_seqlens_k = _extract_cu_seqlens(kwargs)
     if _should_use_packed_mask(cu_seqlens, attn_impl, inputs_embeds.shape[0]):
         assert cu_seqlens is not None
-        past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
-        if past_seen > 0:
-            raise ValueError("Packed sliding-window attention mask does not support cached sequences.")
+        if cache is not None:
+            if _is_static_cache(cache):
+                raise ValueError("Packed sliding-window attention mask does not support static caches.")
+            past_seen = cache.get_seq_length(layer_idx or 0)
+            if past_seen > 0:
+                raise ValueError("Packed sliding-window attention mask does not support cached sequences.")
         resolved_window = _resolve_sliding_window(config, sliding_window)
         existing_4d = attention_mask if isinstance(attention_mask, Tensor) and attention_mask.ndim >= 3 else None
         q_len = inputs_embeds.shape[1]
-        kv_len = q_len + past_seen
+        kv_len = q_len
         if existing_4d is not None:
             _validate_existing_4d_mask(existing_4d, q_len, attn_impl, kwargs)
         packed_kwargs = _build_packed_mask_kwargs(
@@ -472,7 +488,7 @@ def create_sliding_window_causal_mask(
         config=hf_config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=cache,
         position_ids=position_ids,
         or_mask_function=or_mask_function,
         and_mask_function=and_mask_function,

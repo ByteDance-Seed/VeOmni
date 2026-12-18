@@ -153,9 +153,11 @@ def test_deepseek_v4_attention_preserves_q_norm_and_rope_dtype_modes():
     )
     rstd = torch.rsqrt(q_raw.float().square().mean(-1, keepdim=True) + config.rms_norm_eps)
     expected = q_raw * rstd.to(q_raw.dtype)
-    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), cos, sin)
+    hf_cos = cos.repeat_interleave(2, dim=-1)
+    hf_sin = sin.repeat_interleave(2, dim=-1)
+    expected = hf_apply_rotary_pos_emb(expected.transpose(1, 2), hf_cos, hf_sin)
     wrong_fp32_multiply = (q_raw.float() * rstd).to(q_raw.dtype)
-    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), cos, sin)
+    wrong_fp32_multiply = hf_apply_rotary_pos_emb(wrong_fp32_multiply.transpose(1, 2), hf_cos, hf_sin)
 
     torch.testing.assert_close(captured["query"], expected, rtol=0, atol=0)
     assert not torch.equal(captured["query"], wrong_fp32_multiply)
@@ -302,7 +304,9 @@ def test_deepseek_v4_eager_matches_hf(seq_len):
     ours.load_state_dict(hf.state_dict())
 
     input_ids = torch.randint(3, config.vocab_size, (2, seq_len))
-    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=True)
+    # HF 5.27.0's ``compress_kv`` uses ``unfold().transpose(-1, -2)`` on concatenated
+    # ``(kv, gate)``, changing fp32 reduction order by ~2e-7 vs VeOmni's contiguous view.
+    assert_eager_matches_hf(hf, ours, input_ids=input_ids, logits_equal=False, atol=1e-6, rtol=1e-6)
 
     if seq_len >= config.compress_rates["heavily_compressed_attention"]:
         # Every attention layer must train its compressor, not just match an unused branch.
@@ -1122,3 +1126,90 @@ def test_deepseek_v4_model_ulysses_sliding_window_mask_does_not_double_scale(mon
     if with_2d_mask:
         expected = expected & full_2d_mask.bool()
     torch.testing.assert_close(mask[0, 0] == 0, expected)
+
+
+def test_deepseek_v4_compression_cache_state_lifecycle():
+    """Attached compression state must stay in sync across cache reorder/select/repeat/reset and deepcopy."""
+    import copy
+
+    from transformers import DynamicCache
+
+    from veomni.models.transformers.deepseek_v4.modeling_deepseek_v4 import _get_compression_cache_state
+
+    config = _tiny_config()
+    cache = DynamicCache(config=config)
+    cache.update(torch.randn(2, 2, 6, 8), torch.randn(2, 2, 6, 8), 0)
+    state = _get_compression_cache_state(cache, 0, compress_rate=2, has_overlap=True)
+    assert state is not None
+
+    usable, _, _ = state.store_compression_weights(
+        "compressor",
+        torch.arange(20, dtype=torch.float).view(2, 5, 2),
+        torch.ones(2, 5, 2),
+    )
+    state.update_compressor_states("compressor", usable[:, :2])
+    state.update_overlap_state(
+        "compressor",
+        torch.arange(48, dtype=torch.float).view(2, 3, 2, 4),
+        torch.ones(2, 3, 2, 4),
+        head_dim=4,
+    )
+    orig_buf = state.buffer_kv["compressor"].clone()
+    orig_comp = state.compressed_kv["compressor"].clone()
+    orig_ov = state.overlap_kv["compressor"].clone()
+
+    # Deep-copying a prefilled cache must rebind lifecycle hooks to the copied layer/state.
+    copied_cache = copy.deepcopy(cache)
+    copied_state = copied_cache.layers[0]._veomni_dsv4_state
+    assert copied_state is not state
+    beam_idx = torch.tensor([1, 0])
+    copied_cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(copied_state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(copied_state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(copied_state.overlap_kv["compressor"], orig_ov[beam_idx])
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf)
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp)
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov)
+    copied_cache.reset()
+    assert copied_state.buffer_kv["compressor"] is None
+    assert state.buffer_kv["compressor"] is not None
+
+    cache.reorder_cache(beam_idx)
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[beam_idx])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[beam_idx])
+    torch.testing.assert_close(state.overlap_kv["compressor"], orig_ov[beam_idx])
+
+    cache.batch_select_indices(torch.tensor([0]))
+    torch.testing.assert_close(state.buffer_kv["compressor"], orig_buf[1:2])
+    torch.testing.assert_close(state.compressed_kv["compressor"], orig_comp[1:2])
+
+    cache.batch_repeat_interleave(2)
+    assert state.buffer_kv["compressor"].shape[0] == 2
+    torch.testing.assert_close(state.buffer_kv["compressor"][0], orig_buf[1])
+    torch.testing.assert_close(state.buffer_kv["compressor"][1], orig_buf[1])
+
+    cache.reset()
+    assert state.buffer_kv["compressor"] is None
+    assert state.compressed_kv["compressor"] is None
+    assert state.overlap_kv["compressor"] is None
+    assert state.entry_count["compressor"] == 0
+
+
+def test_deepseek_v4_static_cache_and_crop_fail_fast():
+    """StaticCache and DynamicCache.crop fail fast rather than corrupting compression state."""
+    from transformers import DynamicCache, StaticCache
+
+    torch.manual_seed(0)
+    config = _tiny_config()
+    model = _build_ours(config).eval()
+    input_ids = torch.randint(3, config.vocab_size, (1, 4))
+
+    static_cache = StaticCache(config=config, max_cache_len=16)
+    with pytest.raises(NotImplementedError, match="DynamicLayer"), torch.no_grad():
+        model(input_ids=input_ids, cache=static_cache, use_cache=True)
+
+    dynamic_cache = DynamicCache(config=config)
+    with torch.no_grad():
+        model(input_ids=input_ids, cache=dynamic_cache, use_cache=True)
+    with pytest.raises(NotImplementedError, match="crop"):
+        dynamic_cache.crop(2)

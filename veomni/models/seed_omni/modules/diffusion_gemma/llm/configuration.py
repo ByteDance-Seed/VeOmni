@@ -36,7 +36,7 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
     """Text backbone configuration for DiffusionGemma (Gemma 4 MoE + VeOmni kernel flags)."""
 
     model_type = "diffusion_gemma_text"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["cache"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -47,9 +47,6 @@ class DiffusionGemmaTextConfig(VeOmniPretrainedConfig, PreTrainedConfig):
         "layers.*.mlp.gate_proj": "colwise",
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
-        "layers.*.experts.gate_up_proj": "packed_colwise",
-        "layers.*.experts.down_proj": "rowwise",
-        "layers.*.experts": "moe_tp_experts",
     }
     base_model_ep_plan = {
         "layers.*.mlp.gate_proj": "colwise",

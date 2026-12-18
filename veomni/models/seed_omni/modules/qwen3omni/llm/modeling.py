@@ -890,14 +890,14 @@ class Qwen3OmniLlm(TrainingMixin, BaseMixin, InferenceMixin, PretrainedOmniModul
             position_ids=position_ids,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
-            past_key_values=past_key_values,
+            cache=past_key_values,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
             **kwargs,
         )
         result = {
             "hidden_states": outputs.last_hidden_state,
-            "past_key_values": outputs.past_key_values,
+            "past_key_values": outputs.cache,
             # ``None`` unless the objective is on, and popped by the graph hook
             # rather than carried through the DAG.
             "router_logits": outputs.router_logits if output_router_logits else None,

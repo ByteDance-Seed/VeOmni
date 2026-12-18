@@ -395,6 +395,7 @@ def test_gdn_precomputed_states_always_expand_qk_heads(
 
     cache_params = SimpleNamespace(
         has_previous_state=lambda layer_idx, state_idx=0: True,
+        increase_count=lambda layer_idx, state_idx=0: None,
         update_recurrent_state=lambda state, layer_idx: None,
         layers=[
             SimpleNamespace(

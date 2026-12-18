@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 # Upstream-Module: transformers.models.glm5_next.modeling_glm5_next
-# Base-Transformers-Version: 5.24.1
+# Base-Transformers-Version: 5.27.0
 
 import math
 import warnings
@@ -48,6 +48,7 @@ from transformers.models.glm5_next.configuration_glm5_next import (
 )
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
+from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import (
     accepts_precomputed_kwargs,
     merge_with_config_defaults,
@@ -913,7 +914,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         KDA run on the full sequence restricted to this rank's head slice.
         ``g_post`` never crosses the SP group (o_norm after restore).
         """
-        if kwargs.get("cache_params") is not None:
+        if kwargs.get("cache") is not None or kwargs.get("cache_params") is not None:
             raise RuntimeError("glm5_next KDA Ulysses SP does not support KV-cache decode")
 
         parallel_state = get_parallel_state()
@@ -1003,10 +1004,11 @@ class Glm5NextTextLinearAttention(nn.Module):
         return self.o_proj(output)
 
     @force_accelerate_hooks("conv1d")
+    @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cache_params: Cache | None = None,
+        cache: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
@@ -1014,7 +1016,7 @@ class Glm5NextTextLinearAttention(nn.Module):
             return self._forward_ulysses(
                 hidden_states,
                 attention_mask,
-                cache_params=cache_params,
+                cache=cache,
                 **kwargs,
             )
 
@@ -1035,13 +1037,18 @@ class Glm5NextTextLinearAttention(nn.Module):
         ).transpose(1, 2)
 
         # Acts for normal prefill but also for multi-token prefill continue
-        use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
+        if cache is not None and cache.is_recording_past(self.layer_idx):
+            raise NotImplementedError(
+                "Glm5NextTextLinearAttention does not support cache past-recording / assisted decoding rollback yet."
+            )
+        use_precomputed_states = cache is not None and cache.has_previous_state(self.layer_idx)
         if use_precomputed_states:
-            conv_state = cache_params.layers[self.layer_idx].conv_states[0]
-            recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0]
+            conv_state = cache.layers[self.layer_idx].conv_states[0]
+            recurrent_state = cache.layers[self.layer_idx].recurrent_states[0]
 
         # Single token decode path
         if use_precomputed_states and seq_len == 1:
+            cache.increase_count(self.layer_idx, 0)
             mixed_qkv = causal_conv1d_update(
                 mixed_qkv,
                 conv_state,
@@ -1052,10 +1059,8 @@ class Glm5NextTextLinearAttention(nn.Module):
         # Multi token prefill or simple "full" prefill
         else:
             # Concatenated state for prefill
-            if cache_params is not None:
-                mixed_qkv = cache_params.update_conv_state(
-                    mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size
-                )
+            if cache is not None:
+                mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
 
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv,
@@ -1100,7 +1105,7 @@ class Glm5NextTextLinearAttention(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 **kwargs,
                 **_kda_gate_kwargs,
             )
@@ -1112,13 +1117,13 @@ class Glm5NextTextLinearAttention(nn.Module):
                 g=g,
                 beta=beta,
                 initial_state=recurrent_state if use_precomputed_states else None,
-                output_final_state=cache_params is not None,
+                output_final_state=cache is not None,
                 **kwargs,
                 **_kda_gate_kwargs,
             )
 
-        if cache_params is not None:
-            cache_params.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
+        if cache is not None:
+            cache.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
 
         # Final gated norm and proj
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(hidden_shape)
@@ -1136,9 +1141,9 @@ class Glm5NextTextIndexer(nn.Module):
     attention path. It scores compressed k-pool candidates, expands selected pools back
     into raw cache indices, and optionally appends the current incomplete tail pool.
 
-    **Cache strategy**: the indexer state cache lives on the per-layer `DynamicIndexedLayer`
-    (or the `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `past_key_values.update_indexer()`.
+    **Cache strategy**: the indexer state cache lives on the per-layer `DynamicCompressedLayer`
+    (or the `StaticCompressedLayer` for static caches) inside the shared cache, accessed via
+    `past_key_values.update_compressed_states()`.
     """
 
     def __init__(self, config, layer_idx: int):
@@ -1170,12 +1175,13 @@ class Glm5NextTextIndexer(nn.Module):
             _p.requires_grad_(False)
 
     @torch.no_grad()
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_resid: torch.Tensor,
         attention_mask: torch.BoolTensor,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         query_start: int | None = None,
         query_end: int | None = None,
     ) -> torch.LongTensor:
@@ -1215,13 +1221,18 @@ class Glm5NextTextIndexer(nn.Module):
 
         kv_len = seq_len
         current_length = seq_len
-        if past_key_values is not None:
-            cache_layer = past_key_values.layers[self.layer_idx]
-
-            packed_states = past_key_values.update_indexer(packed_states, self.layer_idx)
+        if cache is not None:
+            cache_layer = cache.layers[self.layer_idx]
+            current_length = cache_layer.get_seq_length()
+            max_cache_len = cache_layer.get_max_length()
+            if max_cache_len is not None and max_cache_len > 0:
+                write_offset = torch.as_tensor(current_length - seq_len, device=packed_states.device, dtype=torch.long)
+                compression_mask = write_offset.expand(batch_size, max_cache_len + 1)
+            else:
+                compression_mask = torch.arange(current_length + 1, device=packed_states.device).expand(batch_size, -1)
+            packed_states = cache.update_compressed_states(packed_states, self.layer_idx, compression_mask, seq_len)
             # Only different on static caches where key is a static full tensor to max len
             kv_len = cache_layer.keys.shape[-2]
-            current_length = cache_layer.get_seq_length()
 
         # Get pools based on the valid key entries (based on padding / causality)
         valid_keys = packed_states[..., -1].bool()
@@ -1633,11 +1644,12 @@ class Glm5NextTextAttention(nn.Module):
         key_states[..., self.qk_nope_head_dim :].copy_(k_rot)
         return key_states, value_states
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1659,7 +1671,7 @@ class Glm5NextTextAttention(nn.Module):
 
         if ulysses_enabled:
             # Refuse before mutating the cache (same order as KDA `_forward_ulysses`).
-            if past_key_values is not None:
+            if cache is not None:
                 raise RuntimeError("glm5_next DSA Ulysses SP does not support KV-cache decode")
             sp_size, sp_rank, local_heads = _ulysses_head_shard_meta(self.num_heads, what="num_attention_heads")
             group = parallel_state.ulysses_group
@@ -1709,7 +1721,7 @@ class Glm5NextTextAttention(nn.Module):
                     hidden_states=indexer_hidden,
                     q_resid=indexer_q_resid,
                     attention_mask=indexer_mask,
-                    past_key_values=None,
+                    cache=None,
                     query_start=q_start,
                     query_end=q_end,
                 )
@@ -1739,15 +1751,15 @@ class Glm5NextTextAttention(nn.Module):
             return attn_output, attn_weights, topk_indices if self.next_skip_topk else None
 
         # Cache update (non-Ulysses path only; SP refused cache above).
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 
         if self.indexer is not None:
             topk_indices = self.indexer(
                 hidden_states=hidden_states,
                 q_resid=q_resid,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
             )
         else:
             if prev_topk_indices is None:
@@ -1851,12 +1863,13 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         self.veomni_mhc_post = VeomniOp("mhc", "post", config.ops_config.mhc_implementation)
 
     # ── DecoderLayer: KDA/DSA own their Ulysses exchange; MoE stays local ─────
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         prev_topk_indices: torch.Tensor | None = None,
@@ -1870,7 +1883,7 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         if self.block_type == "linear_attention":
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
-                cache_params=past_key_values,
+                cache=cache,
                 attention_mask=attention_mask,
                 **kwargs,
             )
@@ -1879,7 +1892,7 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 position_embeddings=position_embeddings,
                 prev_topk_indices=prev_topk_indices,
@@ -1910,8 +1923,8 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
     _supports_flex_attn = False
     _supports_attention_backend = True
 
-    _no_split_modules = ["Glm5NextTextDecoderLayer", "Glm5NextVisionBlock"]
-    _skip_keys_device_placement = ["past_key_values"]
+    _no_split_modules = ["Glm5NextTextDecoderLayer", "Glm5NextVisionBlock", "Glm5NextVisionPatchMerger"]
+    _skip_keys_device_placement = ["cache"]
     # TODO: this can be fixed but is limited by
     # 1. assuming the cache name
     # 2. linear attention not being considered atm
@@ -1924,7 +1937,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
         "hidden_states": Glm5NextTextDecoderLayer,
         "router_logits": OutputRecorder(Glm5NextTextTopkRouter, index=0),
     }
-    # Mirror HF 5.24.1: these stay FP32 when the rest of the model is BF16/FP16.
+    # Mirror HF 5.27.0: these stay FP32 when the rest of the model is BF16/FP16.
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
         "gate.weight",
@@ -1941,6 +1954,35 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
     def get_ignore_modules_in_mixed_precision(self):
         """Shard FP32 MoE router weights in a dedicated FSDP unit outside mixed-precision downcasting."""
         return (Glm5NextTextTopkRouter,)
+
+    @staticmethod
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def create_masks_for_generate(config, inputs_embeds, attention_mask, cache=None, **_):
+        # We only use the base 2D mask as the indexer is reliant on the padding, not the expanded masks.
+        # I.e. 4D masks are built afterwards after subsets have been selected in the indexer.
+        # Linear attention can reuse the mask as is, making the layer type difference only
+        # necessary for the cache.
+        attention_mask = create_recurrent_attention_mask(
+            config=config.get_text_config(),
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+        )
+        # Guarantee the mask to exist for the indexer
+        if attention_mask is None:
+            attention_mask = torch.ones(
+                inputs_embeds.shape[0],
+                inputs_embeds.shape[1],
+                dtype=torch.bool,
+                device=inputs_embeds.device,
+            )
+        attention_mask = attention_mask.bool()
+
+        return {
+            "indexed_attention": attention_mask,
+            "deepseek_sparse_attention": attention_mask,
+            "linear_attention": attention_mask,
+        }
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -2019,12 +2061,13 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -2039,8 +2082,8 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
             config_flag=bool(getattr(self.config, "output_router_logits", False)),
         )
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -2074,7 +2117,7 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
                 "segments)."
             )
         if position_ids is None:
-            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen
             position_ids = position_ids.unsqueeze(0)
 
@@ -2083,7 +2126,7 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
                 config=self.config,
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
             )
             # Guarantee the mask to exist for the indexer
             if attention_mask is None:
@@ -2112,13 +2155,13 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
                 # Key change using NoPE
                 position_embeddings=None,
                 input_ids=input_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 prev_topk_indices=topk_indices,
                 **kwargs,
             )
 
         hidden_states = self.norm(self.hc_head(hidden_states))
-        return MoeModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     def get_parallel_plan(self):
         from .parallel_plan import get_text_parallel_plan as _get_parallel_plan
@@ -2740,12 +2783,13 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
     # 5. fail fast if position_ids is None under SP (no on-the-fly mrope here)
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         pixel_values: torch.Tensor | None = None,
@@ -2891,14 +2935,14 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             input_ids=None,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
         )
         return MoeModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=None,
@@ -2942,12 +2986,13 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -2974,7 +3019,7 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -3010,7 +3055,7 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel, GenerationMixin):
             loss=loss,
             aux_loss=None,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=None,
@@ -3079,12 +3124,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -3138,7 +3184,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             video_grid_thw=video_grid_thw,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             mm_token_type_ids=mm_token_type_ids,
@@ -3178,7 +3224,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             loss=loss,
             aux_loss=None,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=None,
@@ -3336,34 +3382,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             model_kwargs["encoder_outputs"] = _expand_dict_for_generation(model_kwargs["encoder_outputs"])
 
         return input_ids, model_kwargs
-
-    @staticmethod
-    def create_masks_for_generate(config, inputs_embeds, attention_mask, past_key_values, **_):
-        # We only use the base 2D mask as the indexer is reliant on the padding, not the expanded masks.
-        # I.e. 4D masks are built afterwards after subsets have been selected in the indexer.
-        # Linear attention can reuse the mask as is, making the layer type difference only
-        # necessary for the cache.
-        attention_mask = create_recurrent_attention_mask(
-            config=config.get_text_config(),
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-        )
-        # Guarantee the mask to exist for the indexer
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                inputs_embeds.shape[0],
-                inputs_embeds.shape[1],
-                dtype=torch.bool,
-                device=inputs_embeds.device,
-            )
-        attention_mask = attention_mask.bool()
-
-        return {
-            "indexed_attention": attention_mask,
-            "deepseek_sparse_attention": attention_mask,
-            "linear_attention": attention_mask,
-        }
 
     # ── Parallel plans ───────────────────────────────────────────────────────
     def get_parallel_plan(self):
