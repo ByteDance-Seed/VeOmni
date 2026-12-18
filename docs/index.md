@@ -128,6 +128,13 @@ seed_omni/models/llada2_uni.md
 seed_omni/models/diffusion_gemma.md
 ```
 
+```{toctree}
+:maxdepth: 1
+:caption: Design Notes
+
+design/bounded_activation_offload.md
+```
+
 ---
 
 ## Citation
