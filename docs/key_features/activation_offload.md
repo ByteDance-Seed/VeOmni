@@ -100,7 +100,7 @@ All fields below are under `model.accelerator.offload_config`.
 | --- | --- | --- |
 | `enable_activation` | `false` | Enable synchronous offload. |
 | `activation_gpu_limit` | `0.0` | Synchronous retained-activation threshold, in units of 1,024³ bytes. Use a non-negative value; this field is not validated. A negative value bypasses retention for eligible tensors (the small-tensor and weight-view exclusions still apply). Does not tune async mode. |
-| `enable_async_activation` | `false` | Enable asynchronous offload for CUDA/NPU tensors only; MLU tensors are not offloaded. Cannot be combined with `enable_activation`. |
+| `enable_async_activation` | `false` | Enable asynchronous offload for CUDA, NPU and MLU tensors. Cannot be combined with `enable_activation`. |
 | `activation_offload_modules` | `[]` | Async module paths. Empty means discover classes from `model._activation_offload_target_classes` if defined, otherwise from `model._no_split_modules`. Missing metadata or no matches raises an error. |
 | `activation_offload_host_cache_limit_gb` | `4.0` | Async idle host-buffer cache cap per pool, in units of 1,024³ bytes. Must be finite and non-negative and fit the implementation's byte conversion bound. Zero disables reuse. |
 
@@ -292,11 +292,14 @@ lifecycle across GPU and CPU:
    async allocator, `PYTORCH_NO_CUDA_MEMORY_CACHING`, foreign storage
    (`from_numpy` / `from_dlpack` / `frombuffer`) and copy-on-write tensors
    (`torch._lazy_clone`).
-4. **H2D (launch_h2d):** On the swap stream, allocate new device storage with the
-   saved size/stride, copy from the pinned CPU buffer (non-blocking), and bind
-   the tensor to that restored storage. Record an `h2d_event`, also stored on the
-   host buffer as `_last_swap_event`.
-5. **Wait H2D:** The default stream waits on `h2d_event` before accessing the tensor.
+4. **H2D (launch_h2d):** The swap stream copies the pinned CPU buffer into
+   device storage with the saved size and stride. With the native CUDA caching
+   allocator the swap stream owns the storage. Otherwise the requesting compute
+   stream owns it. The host buffer is tagged with the copy's `h2d_event`.
+5. **Wait H2D:** Each consumer waits for the copy before reading. Native CUDA
+   records every consuming stream on the restored tensor. Other backends order
+   reuse on the requesting stream after the copy, even for abandoned prefetches.
+   A different consuming stream gets a private copy.
 
 State transitions: `device` → (D2H) → `host` → (H2D) → `device`
 
@@ -342,9 +345,8 @@ activations to be available on GPU.
 
 ### Limitations
 
-- **CUDA/NPU only:** Async offload selects tensors on the active CUDA or NPU device.
-  On MLU, module wrapping can succeed and log `Applying activation offload to module`,
-  but the pack hook leaves tensors on the device. That log does not establish that
+- **CUDA/NPU/MLU only:** Async offload selects tensors on the active CUDA, NPU or MLU device.
+  The log `Applying activation offload to module` does not establish that
   activations moved to host or that device memory use decreased.
 - **Gradient checkpointing is recommended:** Set
   `model.accelerator.gradient_checkpointing.enable=True` to recompute intermediate activations.
