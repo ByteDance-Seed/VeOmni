@@ -50,7 +50,10 @@ import argparse
 import glob
 import io
 import json
+import os
 import re
+import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -341,6 +344,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def write_shards(converted: list[dict[str, Any]], out_dir: Path, rows_per_shard: int) -> list[Path]:
+    """Write converted rows to ``out_dir`` via a staging dir, refusing existing parquet shards."""
+    if rows_per_shard <= 0:
+        raise ValueError(f"rows_per_shard must be positive, got {rows_per_shard!r}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(out_dir.glob("*.parquet"))
+    if existing:
+        raise FileExistsError(
+            f"Output directory {out_dir} already contains {len(existing)} parquet shard(s) "
+            f"(e.g. {existing[0].name}); remove or use an empty directory to avoid mixing stale shards."
+        )
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging-", dir=out_dir))
+    written: list[Path] = []
+    try:
+        staged: list[tuple[Path, Path]] = []
+        for shard_idx, start in enumerate(range(0, len(converted), rows_per_shard)):
+            chunk = converted[start : start + rows_per_shard]
+            table = pa.Table.from_pylist(chunk, schema=OUTPUT_SCHEMA)
+            filename = f"train-{shard_idx:05d}.parquet"
+            staged_path = staging_dir / filename
+            pq.write_table(table, staged_path)
+            staged.append((staged_path, out_dir / filename))
+
+        for staged_path, final_path in staged:
+            os.replace(staged_path, final_path)
+            written.append(final_path)
+            print(f"Wrote {final_path.name} -> {final_path} ({final_path.stat().st_size / 1e6:.2f} MB)")
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    return written
+
+
 def main() -> None:
     args = parse_args()
     if args.inputs:
@@ -350,17 +386,7 @@ def main() -> None:
         raw_rows = _iter_hf_range_rows(args.hf_repo, args.hf_file, rg_indices, args.max_samples, args.workers)
 
     converted = [convert_row(r, source_name=args.source_name) for r in raw_rows]
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    shard_idx = 0
-    for start in range(0, len(converted), args.rows_per_shard):
-        chunk = converted[start : start + args.rows_per_shard]
-        table = pa.Table.from_pylist(chunk, schema=OUTPUT_SCHEMA)
-        out_path = out_dir / f"train-{shard_idx:05d}.parquet"
-        pq.write_table(table, out_path)
-        print(f"Wrote {len(chunk)} row(s) -> {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)")
-        shard_idx += 1
+    write_shards(converted, Path(args.output_dir), args.rows_per_shard)
 
     total_imgs = sum(len(r["images"]) for r in converted)
     total_calls = sum(r["num_tool_calls"] for r in converted)

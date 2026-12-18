@@ -114,7 +114,13 @@ def multimodal_tool_sft_preprocess(
         if messages[0].get("role") == "system":
             messages[0]["tools"] = top_tools
         else:
-            messages.insert(0, {"role": "system", "content": "", "tools": top_tools})
+            synthetic_system: dict[str, Any] = {
+                "role": "system",
+                "content": "",
+                "tools": top_tools,
+                **_extract_meta(messages[0], _SHARED_META_KEYS),
+            }
+            messages.insert(0, synthetic_system)
 
     constructed: list[list[Any]] = []
     media_counts: dict[str, int] = {"image": 0, "video": 0, "audio": 0}

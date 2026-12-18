@@ -333,20 +333,33 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
 
     # ── Templating ────────────────────────────────────────────────────────────
 
-    def apply_chat_template(self, sample: list[ConversationItem]) -> list[ConversationItem]:
+    def apply_chat_template(
+        self,
+        sample: list[ConversationItem],
+        *,
+        thinking_mode: str | None = None,
+        reasoning_effort: str | int | None = None,
+    ) -> list[ConversationItem]:
         turns, dummies = self._group_turns(sample)
-        thinking_mode, effort, has_mode_override = self._sample_options(sample)
+        resolved_mode, resolved_effort, has_mode_override = self._sample_options(sample)
+        if thinking_mode is not None:
+            if thinking_mode not in ("chat", "thinking"):
+                raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {thinking_mode!r}")
+            resolved_mode = thinking_mode
+            has_mode_override = True
+        if reasoning_effort is not None:
+            resolved_effort = reasoning_effort
         last_user = self._last_user_turn(turns)
 
         has_tools = any(item.meta.get("tools") for turn in turns for item in turn.items)
         drop_thinking = self.drop_thinking and not has_tools
 
         prefix = BOS_TOKEN
-        if thinking_mode == "thinking":
-            prefix += SYSTEM_SP_TOKEN + render_reasoning_effort(effort)
+        if resolved_mode == "thinking":
+            prefix += SYSTEM_SP_TOKEN + render_reasoning_effort(resolved_effort)
         elif turns and turns[0].role == "system":
             prefix += SYSTEM_SP_TOKEN
-        prefix_meta = {"thinking_mode": thinking_mode} if has_mode_override else None
+        prefix_meta = {"thinking_mode": resolved_mode} if has_mode_override else None
         out: list[ConversationItem] = [
             self._build_conversation_item("text", prefix, "user", loss_mask=0, meta=prefix_meta)
         ]
@@ -357,13 +370,37 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
             elif turn.role == "user":
                 out.extend(self._render_user(turn))
             elif turn.role == "assistant":
-                out.extend(self._render_assistant(turn, index, last_user, thinking_mode, drop_thinking))
+                out.extend(self._render_assistant(turn, index, last_user, resolved_mode, drop_thinking))
             else:
                 raise ValueError(f"DeepSeek-V4.1 text encoder got an unknown role {turn.role!r}")
 
         out = self._coalesce_text_parts(out)
         out.extend(dummies)
         return out
+
+    def tokenize_conversation(
+        self,
+        sample: list[ConversationItem],
+        *,
+        add_generation_prompt: bool = False,
+        generation_kwargs: dict[str, Any] | None = None,
+    ) -> list[ConversationItem]:
+        """Apply chat template, optional generation prompt, tokenize, and merge.
+
+        Forwards ``generation_kwargs`` overrides (``thinking_mode``,
+        ``reasoning_effort``) into :meth:`apply_chat_template` so the turn-0
+        reasoning-effort prefix and the trailing assistant header always agree.
+        """
+        gen_kwargs = generation_kwargs or {}
+        parts = self.apply_chat_template(
+            sample,
+            thinking_mode=gen_kwargs.get("thinking_mode"),
+            reasoning_effort=gen_kwargs.get("reasoning_effort"),
+        )
+        if add_generation_prompt:
+            parts = self.apply_generation_prompt(parts, generation_kwargs=generation_kwargs)
+        self.tokenize(parts)
+        return self.merge_text_embeds(parts)
 
     def _render_system(self, turn: _Turn, index: int) -> list[ConversationItem]:
         # Turn 0's `<｜System｜>` is already in the prefix; a mid-conversation

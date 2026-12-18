@@ -25,10 +25,14 @@ import pytest
 import torch
 from PIL import Image
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.seed_omni.preprocess import SEED_OMNI_PREPROCESSOR_REGISTRY, conv_preprocess
 from veomni.data.seed_omni.seedomni_transform import process_seedomni_example
 from veomni.models.seed_omni.modules.base.sp_shard import modality_groups
 from veomni.models.seed_omni.utils.conversation import _IMG_TAG_KEY, ConversationItem
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -183,3 +187,39 @@ def test_sp_shard_modality_groups_includes_tool_and_excludes_assistant_images():
     a_img = ConversationItem(type="image", value=torch.full((2, 3), 2.0), role="assistant")
     groups = modality_groups([[u_img, t_img, a_img]])
     assert groups == [[u_img, t_img]]
+
+
+def test_multimodal_tool_sft_preserves_shared_options_on_synthetic_system_message():
+    conversations = {
+        "tools": _sample_tools(),
+        "messages": [
+            {"role": "user", "content": "hi", "thinking_mode": "chat", "reasoning_effort": "low"},
+            {"role": "assistant", "content": "hello"},
+        ],
+    }
+    constructed, media_refs = conv_preprocess("multimodal_tool_sft", conversations, {})
+    assert media_refs == {}
+    assert constructed[0][0] == "system"
+    sys_meta = constructed[0][1][2]
+    assert sys_meta["tools"] == _sample_tools()
+    assert sys_meta["thinking_mode"] == "chat"
+    assert sys_meta["reasoning_effort"] == "low"
+
+
+def test_insight_doc_write_shards_rejects_existing_parquet_files(tmp_path: Path):
+    converter = _load_converter_module()
+    stale = tmp_path / "train-00001.parquet"
+    stale.write_bytes(b"stale")
+    row = {
+        "source_name": "multimodal_tool_sft",
+        "conversations": b"[]",
+        "images": [],
+        "id": "0",
+        "data_source": "docvqa",
+        "num_tool_calls": 0,
+    }
+    with pytest.raises(FileExistsError, match="already contains 1 parquet shard"):
+        converter.write_shards([row], tmp_path, rows_per_shard=10)
+    stale.unlink()
+    written = converter.write_shards([row], tmp_path, rows_per_shard=10)
+    assert [p.name for p in written] == ["train-00000.parquet"]

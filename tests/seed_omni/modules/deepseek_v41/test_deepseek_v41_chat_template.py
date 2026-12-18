@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.chat_template import (
     ASSISTANT_SP_TOKEN,
     BOS_TOKEN,
@@ -34,6 +35,9 @@ from veomni.models.seed_omni.modules.deepseek_v41.text_encoder.chat_template imp
     DeepseekV41ChatTemplate,
 )
 from veomni.models.seed_omni.utils.conversation import ConversationItem
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 IMAGE_MARKER = "<｜deepseek_image｜>"
@@ -326,6 +330,26 @@ def test_apply_generation_prompt_and_dummy_preservation():
     sample_chat = [ConversationItem(type="text", value="hello", role="user", meta={"thinking_mode": "chat"})]
     chat_prompt = tpl.apply_generation_prompt(tpl.apply_chat_template(sample_chat))
     assert chat_prompt[-1].value == f"{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}"
+
+
+def test_tokenize_conversation_generation_kwargs_override_applies_to_prefix_and_header():
+    """Per-call thinking_mode/reasoning_effort override updates both turn-0 prefix and assistant header."""
+    tpl_chat = DeepseekV41ChatTemplate(_TinyTokenizer(), thinking_mode="chat")
+    tpl_think = DeepseekV41ChatTemplate(_TinyTokenizer(), thinking_mode="thinking", reasoning_effort="low")
+    sample = [ConversationItem(type="text", value="hello", role="user")]
+
+    overridden = tpl_chat.tokenize_conversation(
+        sample,
+        add_generation_prompt=True,
+        generation_kwargs={"thinking_mode": "thinking", "reasoning_effort": "low"},
+    )
+    expected = tpl_think.tokenize_conversation(sample, add_generation_prompt=True)
+
+    assert len(overridden) == len(expected)
+    for got, ref in zip(overridden, expected, strict=True):
+        assert got.role == ref.role
+        assert torch.equal(got.value, ref.value)
+        assert torch.equal(got.meta["labels"], ref.meta["labels"])
 
 
 def test_validation_errors():
