@@ -27,7 +27,7 @@ from veomni.utils.device import IS_MLU_AVAILABLE
 @pytest.mark.parametrize("variant", ["pre", "post", "head"])
 def test_mhc_liger_device_guard(variant):
     with pytest.raises(RuntimeError, match="not registered for device"):
-        resolve_op("mhc", variant, "Ligerkernel_mlu")
+        resolve_op("mhc", variant, "ligerkernel_mlu")
 
 
 def test_mhc_liger_unsupported_inputs():
@@ -73,7 +73,7 @@ def test_mhc_trainable_streams():
         ("head", (x, fp(4, 256), fp(1), fp(4)), (1e-6, 4, 1e-6)),
     ]:
         eager = VeomniOp("mhc", variant, "eager")
-        mlu = VeomniOp("mhc", variant, "Ligerkernel_mlu")
+        mlu = VeomniOp("mhc", variant, "ligerkernel_mlu")
         _compare(
             lambda *a, fn=eager, args=options: fn(*a, *args), lambda *a, fn=mlu, args=options: fn(*a, *args), inputs
         )
@@ -87,5 +87,5 @@ def test_mhc_pre_small_rms():
     fn = torch.full((24, 256), 1 / 256, device=x.device)
     args = (x, fn, torch.ones(3, device=x.device), torch.zeros(24, device=x.device), 1e-6, 4, 20, 1e-6)
     reference = VeomniOp("mhc", "pre", "eager")(*args)[0]
-    actual = VeomniOp("mhc", "pre", "Ligerkernel_mlu")(*args)[0]
+    actual = VeomniOp("mhc", "pre", "ligerkernel_mlu")(*args)[0]
     torch.testing.assert_close(actual, reference, atol=1e-3, rtol=1e-3)
