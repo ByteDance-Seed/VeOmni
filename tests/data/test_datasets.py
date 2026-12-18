@@ -35,6 +35,7 @@ from veomni.data.data_collator import MainCollator
 from veomni.data.data_loader import DistributedDataloader
 from veomni.data.dataset import (
     DynamicBatchingSizeDataset,
+    InterleavedIterableDataset,
     InterleavedMappingDataset,
     MappingDataset,
     ShardedIterableDataset,
@@ -667,6 +668,34 @@ def test_interleaved_mapping_dataset_uses_same_deterministic_mapping():
     second = InterleavedMappingDataset(data, seed=7)
 
     assert _read_cycle(first, 1) == _read_cycle(second, 1)
+
+
+def test_interleaved_datasets_keep_source_name_after_transform():
+    rows = [
+        {"ds_idx": 0, "source_name": "src_a", "value": 1},
+        {"ds_idx": 1, "source_name": "src_b", "value": 2},
+    ]
+
+    def transform(sample, source_name=None):
+        return {"input_ids": torch.tensor([sample["value"]]), "seen_source_name": source_name}
+
+    iterable = InterleavedIterableDataset(rows, transform=transform)
+    assert [row["source_name"] for row in iterable] == ["src_a", "src_b"]
+    assert [row["seen_source_name"] for row in iterable] == ["src_a", "src_b"]
+
+    mapping = InterleavedMappingDataset(rows, transform=transform)
+    assert [mapping[index]["source_name"] for index in range(len(rows))] == ["src_a", "src_b"]
+
+    def split_transform(sample, source_name=None):
+        return [{"input_ids": torch.tensor([1])}, {"input_ids": torch.tensor([2])}]
+
+    split_rows = [{"ds_idx": 3, "source_name": "src_c", "value": 1}]
+    (split_sample,) = list(InterleavedIterableDataset(split_rows, transform=split_transform))
+    assert [(item["ds_idx"], item["source_name"]) for item in split_sample] == [(3, "src_c"), (3, "src_c")]
+    assert [
+        (item["ds_idx"], item["source_name"])
+        for item in InterleavedMappingDataset(split_rows, transform=split_transform)[0]
+    ] == [(3, "src_c"), (3, "src_c")]
 
 
 class _ListStream(IterableDataset):
