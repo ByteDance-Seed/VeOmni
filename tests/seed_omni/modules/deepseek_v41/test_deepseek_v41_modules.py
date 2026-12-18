@@ -699,6 +699,36 @@ class TestLinearFactoryAndOpsBinding:
 
 
 class TestNgramPackingAndCP:
+    @pytest.mark.parametrize("entry", ["build_parallelize_model", "parallelize_model_fsdp2", "parallelize_model_ddp"])
+    def test_cpu_tables_reject_wrapped_or_unsharded_loading(self, entry):
+        from veomni.distributed import torch_parallelize
+        from veomni.models.checkpoint.weights import init_empty_weights
+
+        config = tiny_ngram_config([0])
+        config.cpu_offload = True
+        with init_empty_weights():
+            model = DeepseekV41Ngram(config)
+        model.freeze_model()
+        with pytest.raises(ValueError, match="cpu_offload requires .*extra_parallel_only"):
+            getattr(torch_parallelize, entry)(model, init_device="meta")
+        assert model.tables[0].weight.is_meta
+
+    @pytest.mark.parametrize(
+        "options", [{}, {"extra_parallel_stream_load": True, "broadcast_model_weights_from_rank0": True}]
+    )
+    def test_cpu_tables_reject_full_checkpoint_reads(self, options):
+        from types import SimpleNamespace
+
+        from veomni.distributed.torch_parallelize import _finish_without_fsdp_wrap
+
+        config = tiny_ngram_config([0])
+        config.cpu_offload = True
+        model = DeepseekV41Ngram(config)
+        model.freeze_model()
+        state = SimpleNamespace(extra_parallel_only=True, extra_parallel_names=(), extra_parallel_sizes={"emb": 2})
+        with pytest.raises(ValueError, match="extra_parallel_stream_load"):
+            _finish_without_fsdp_wrap(model, "unused", state, None, False, options)
+
     def test_sharded_image_span_keeps_full_length(self):
         text_a = ConversationItem(
             type="text", value=torch.tensor([5, 6]), role="user", meta={"input_ids": torch.tensor([5, 6])}

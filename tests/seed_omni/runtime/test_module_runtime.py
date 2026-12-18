@@ -688,30 +688,50 @@ def test_the_recompute_apply_is_a_no_op_when_checkpointing_is_off(monkeypatch):
     assert calls == []
 
 
-def test_distributed_inference_prepares_precision_and_lora_before_loading_weights(monkeypatch):
+@pytest.mark.parametrize("offload", [False, True])
+def test_distributed_inference_prepares_precision_and_lora_before_loading_weights(monkeypatch, offload):
     """With ``lora_config`` set the loader maps base keys onto ``base_model.model.*``;
     an unwrapped model has no such names, so its base weights would never load."""
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.configuration import DeepseekV41NgramConfig
+    from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
+
     calls = []
+    module_config = DeepseekV41NgramConfig(
+        cpu_offload=offload,
+        freeze=True,
+        layer_ids=[1],
+        num_embeddings=[128],
+        max_ngram_size=2,
+        n_heads=2,
+        head_dim=64,
+        vocab_size=32,
+        hash_vocab_size=16,
+        compressed_vocab_size=16,
+    )
+    model = DeepseekV41Ngram(module_config)
 
     def parallelize(runtime):
         fsdp = runtime.args.accelerator.fsdp_config
         assert fsdp.mixed_precision.enable is False
         assert fsdp.low_precision_all_gather == []
+        assert runtime.model.tables[0].weight.requires_grad is not offload
         calls.append("_build_parallelized_model")
 
     monkeypatch.setattr(OmniModuleRuntime, "_build_parallelized_model", parallelize)
     for step in ("setup", "_build_model_assets", "_setup_lora"):
         monkeypatch.setattr(OmniModuleRuntime, step, lambda self, *a, _step=step, **k: calls.append(_step))
-    monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", nn.Linear(2, 2)))
+    monkeypatch.setattr(OmniModuleRuntime, "_build_model", lambda self: setattr(self, "model", model))
     monkeypatch.setattr(OmniModuleRuntime, "_scoped", lambda self: nullcontext())
     accelerator = _fsdp("module")
+    accelerator.init_device = "meta"
+    accelerator.fsdp_config.extra_parallel_only = offload
     accelerator.fsdp_config.mixed_precision = SimpleNamespace(enable=True)
     accelerator.fsdp_config.low_precision_all_gather = ["fp8", "mxfp8"]
 
     OmniModuleRuntime(
         SimpleNamespace(accelerator=accelerator),
-        "llm",
-        module_config=SimpleNamespace(),
+        "deepseek_v41_ngram",
+        module_config=module_config,
         global_accelerator=accelerator,
         for_inference=True,
     )

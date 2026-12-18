@@ -431,6 +431,12 @@ def _is_fsdp_wrap_target(fqn: str, class_name: str, targets: Collection[str]) ->
     return False
 
 
+def _reject_wrapped_table_offload(model: nn.Module) -> None:
+    config = getattr(model, "config", None)
+    if getattr(type(config), "_supports_cpu_table_offload", False) and config.cpu_offload:
+        raise ValueError("cpu_offload requires fsdp_mode='fsdp2' with extra_parallel_only=True.")
+
+
 def _finish_without_fsdp_wrap(
     model: "nn.Module",
     weights_path: Optional[str | Mapping[str, str]],
@@ -483,17 +489,34 @@ def _finish_without_fsdp_wrap(
         f"{replicated_bytes / 1024**3:.2f} GiB replicated per rank."
     )
 
-    enable_fsdp_cpu_offload = kwargs.pop("enable_fsdp_offload", False) or bool(
-        getattr(getattr(model, "config", None), "cpu_offload", False)
-    )
-    if enable_fsdp_cpu_offload:
+    config = getattr(model, "config", None)
+    offload_tables = getattr(config, "cpu_offload", False)
+    if kwargs.pop("enable_fsdp_offload", False) or (
+        offload_tables and not getattr(type(config), "_supports_cpu_table_offload", False)
+    ):
         raise ValueError(
             "fsdp_config.offload cannot be combined with fsdp_config.extra_parallel_only: "
             "CPU offload relies on FSDP2 pre-forward hooks to stage weights onto the accelerator."
         )
+    # The plan has already sliced the tables. Lookup routes IDs to the owning rank
+    # and returns only selected rows to the accelerator, without FSDP staging.
+    if offload_tables:
+        if (
+            weights_path is not None
+            and not should_skip_hf_weight_load
+            and (kwargs.get("broadcast_model_weights_from_rank0") or not kwargs.get("extra_parallel_stream_load"))
+        ):
+            raise ValueError(
+                "cpu_offload requires extra_parallel_stream_load=True and broadcast_model_weights_from_rank0=False "
+                "to avoid staging full embedding tables."
+            )
+        if parallel_state.extra_parallel_sizes.get("emb", 1) <= 1:
+            raise ValueError("cpu_offload requires emb sharding to avoid replicating the full tables on each rank.")
+        if any(param.requires_grad for param in model.parameters()):
+            raise ValueError("cpu_offload requires frozen embedding tables. Set freeze=True.")
     model._fsdp_cpu_offload_enabled = False
     assert kwargs.get("init_device") == "meta", "Please use init_device: meta for FSDP2"
-    materialize_device = get_device_type()
+    materialize_device = "cpu" if offload_tables else get_device_type()
 
     _materialize_and_load_weights(
         model,
@@ -512,6 +535,9 @@ def _finish_without_fsdp_wrap(
         module_adapter_path=kwargs.pop("module_adapter_path", None),
     )
 
+    if offload_tables:
+        # Hashing and token compression run on the input device.
+        _move_buffers_to_device(model, get_device_type())
     _divide_extra_parallel_grads_like_fsdp(model, parallel_state, fqn2spec_info)
     return model
 
@@ -643,6 +669,8 @@ def parallelize_model_fsdp2(
         ep_size, emb_size = 2, 4
     We will use this model for illustration of Expert Parallel + Embed Parallel below.
     """
+    if not extra_parallel_only:
+        _reject_wrapped_table_offload(model)
     compile_config = compile_config or CompileConfig()
     active_low_precision_all_gather = normalize_low_precision_all_gather(low_precision_all_gather)
     low_precision_all_gather_aliases: dict[str, str] = {}
@@ -1236,6 +1264,7 @@ def parallelize_model_ddp(
     real weights already loaded must not be touched here. A model with no
     parameter that requires grad is loaded but returned unwrapped.
     """
+    _reject_wrapped_table_offload(model)
     parallel_state = get_parallel_state()
 
     # Only fsdp2 applies the ExtraParallel plan that shards expert weights, so a
@@ -1403,6 +1432,7 @@ def build_parallelize_model(
         )
 
     if not parallel_state.fsdp_enabled:
+        _reject_wrapped_table_offload(model)
         if kwargs.get("init_device") not in ["cuda", "npu", "mlu", "xpu"]:
             raise ValueError(
                 "`init_device=meta` needs a wrapper (FSDP2 or DDP) to materialize the model, and a wrapper "
