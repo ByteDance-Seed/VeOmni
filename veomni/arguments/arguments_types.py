@@ -377,6 +377,10 @@ class TensorBoardConfig:
         },
     )
 
+    def __post_init__(self):
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"train.tensorboard.enable must be a boolean (true or false), got {self.enable!r}.")
+
 
 @dataclass
 class ProfileConfig:

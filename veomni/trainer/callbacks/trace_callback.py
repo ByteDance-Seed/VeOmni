@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import atexit
 import hashlib
 import numbers
 import os
@@ -236,6 +237,7 @@ class TensorBoardTraceCallback(Callback):
             log_dir = args.train.tensorboard.dir or os.path.join(args.train.checkpoint.output_dir, "tensorboard")
             os.makedirs(log_dir, exist_ok=True)
             self.writer = SummaryWriter(log_dir=log_dir)
+            atexit.register(self._close_writer)
             logger.info_rank0(f"TensorBoard logging initialized at {log_dir}")
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
@@ -253,10 +255,17 @@ class TensorBoardTraceCallback(Callback):
                     self.writer.add_scalar(key, float(scalar), state.global_step)
 
     def on_train_end(self, state: TrainerState, **kwargs) -> None:
-        if self.writer is not None:
-            self.writer.flush()
-            self.writer.close()
+        self._close_writer()
+
+    def _close_writer(self) -> None:
+        writer = self.writer
+        if writer is not None:
             self.writer = None
+            atexit.unregister(self._close_writer)
+            try:
+                writer.flush()
+            finally:
+                writer.close()
 
 
 class ProfileTraceCallback(Callback):
