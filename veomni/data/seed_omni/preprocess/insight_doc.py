@@ -63,12 +63,12 @@ def _extract_meta(message: dict[str, Any], keys: tuple[str, ...]) -> dict[str, A
     return {key: message[key] for key in keys if message.get(key) is not None}
 
 
-def _normalize_blocks(content: Any) -> list[dict[str, Any]]:
+def _normalize_blocks(content: Any, *, split_image_tag: bool = True) -> list[dict[str, Any]]:
     """Normalize a message's ``content`` into a list of OpenAI-shaped content dicts."""
     if content is None:
         return []
     if isinstance(content, str):
-        if "<image>" not in content:
+        if not split_image_tag or "<image>" not in content:
             return [{"type": "text", "text": content}] if content else []
         blocks: list[dict[str, Any]] = []
         segments = content.split("<image>")
@@ -129,7 +129,7 @@ def insight_doc_preprocess(
         if role not in VALID_ROLES:
             raise ValueError(f"insight_doc: unsupported role {role!r}; expected one of {VALID_ROLES}.")
 
-        blocks = _normalize_blocks(msg.get("content"))
+        blocks = _normalize_blocks(msg.get("content"), split_image_tag=(role != "system"))
 
         if role == "system":
             meta = _extract_meta(msg, _SYSTEM_META_KEYS)

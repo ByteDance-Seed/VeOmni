@@ -180,6 +180,17 @@ def test_seedomni_transform_rejects_non_text_system_item():
         process_seedomni_example(example, processor=None)
 
 
+def test_insight_doc_preserves_literal_image_tag_in_system_string():
+    conversations = [
+        {"role": "system", "content": "Refer to images using <image> markers."},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    constructed, media_refs = conv_preprocess("insight_doc", conversations, {})
+    assert media_refs == {}
+    assert constructed[0] == ["system", ("text", "Refer to images using <image> markers.")]
+
+
 def test_sp_shard_modality_groups_includes_tool_and_excludes_assistant_images():
     u_img = ConversationItem(type="image", value=torch.zeros(2, 3), role="user")
     t_img = ConversationItem(type="image", value=torch.ones(2, 3), role="tool")
