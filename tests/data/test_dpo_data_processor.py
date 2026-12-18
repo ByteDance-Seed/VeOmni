@@ -1,4 +1,5 @@
 import types
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _fake_ps(sp_enabled: bool, sp_size: int = 1, sp_rank: int = 0):
-    return types.SimpleNamespace(sp_enabled=sp_enabled, sp_size=sp_size, sp_rank=sp_rank)
+    return types.SimpleNamespace(sp_enabled=sp_enabled, sp_size=sp_size, sp_rank=sp_rank, dp_size=1, dp_group=None)
 
 
 class _FakeChatTemplate:
@@ -61,6 +62,17 @@ def test_dpo_plaintext_truncation():
 
     assert sample["input_ids"].shape == (4 + 3,)
     assert sample["position_ids"].tolist() == [0, 1, 2, 3, 0, 1, 2]
+
+
+def test_dpo_plaintext_prompt_longer_than_truncation():
+    """A prompt longer than max_seq_len must keep labels aligned with input_ids."""
+    sample = process_dpo_example(
+        {"prompt": "abcdef", "chosen": "gh", "rejected": "ij"}, tokenizer=_FakeTokenizer(), max_seq_len=4
+    )[0]
+
+    assert sample["input_ids"].shape == (8,)
+    assert sample["labels"].shape == sample["input_ids"].shape
+    assert sample["labels"].tolist() == [IGNORE_INDEX] * 8
 
 
 # ---- MainCollator integration tests ----
@@ -116,6 +128,280 @@ def test_dpo_forward_excludes_fixed_length_tail_padding(pad_to_length):
 
     torch.testing.assert_close(chosen, torch.tensor([-3.0]))
     torch.testing.assert_close(rejected, torch.tensor([-4.0]))
+
+
+def test_dpo_supervised_pair_mask_keeps_trailing_one_token_segment(monkeypatch):
+    """An unpadded pack whose last rejected answer is one token keeps all pairs."""
+    import veomni.data.data_collator as m
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+    from veomni.data.data_collator import MainCollator
+
+    monkeypatch.setattr(m, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+
+    batch = MainCollator()(
+        [
+            _make_flat_dpo_sample([1, 2], [3, 4]),
+            _make_flat_dpo_sample([5, 6], [7, 8]),
+            _make_flat_dpo_sample([9, 10, 11], [12]),
+        ]
+    )
+    assert batch["cu_seq_lens_q"].tolist() == [0, 2, 4, 6, 8, 11, 12]
+    assert "tail_padding_length" not in batch
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    # The trailing 1-token rejected segment has no shifted supervised label, so
+    # its pair is masked out; the first two pairs stay supervised.
+    assert trainer.supervised_pair_mask(batch).tolist() == [True, True, False]
+
+
+def test_dpo_supervised_pair_mask_flags_pairs_without_supervised_tokens(monkeypatch):
+    """A pair truncated down to prompt tokens only keeps no supervised token."""
+    import veomni.data.data_collator as m
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+    from veomni.data.data_collator import PostCollator
+
+    monkeypatch.setattr(m, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+
+    unsupervised = _make_flat_dpo_sample([1, 2], [1, 2])
+    unsupervised["labels"] = torch.full((4,), IGNORE_INDEX, dtype=torch.long)
+    batch = m.MainCollator()([_make_flat_dpo_sample([1, 2, 3], [4, 5]), unsupervised])
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    trainer.post_forward = PostCollator()
+
+    assert trainer.supervised_pair_mask(batch).tolist() == [True, False]
+
+
+def test_dpo_loss_excludes_pairs_without_supervised_tokens(monkeypatch):
+    """An unsupervised pair must not dilute the loss mean or reward_accuracy."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    policy_model = types.SimpleNamespace(parallel_state=object())
+    policy_chosen = torch.tensor([1.0, 0.0], requires_grad=True)
+    policy_rejected = torch.tensor([0.5, 0.0], requires_grad=True)
+    reference_chosen = torch.tensor([0.2, 0.2])
+    reference_rejected = torch.tensor([0.1, 0.1])
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    trainer.base = types.SimpleNamespace(
+        args=types.SimpleNamespace(
+            train=types.SimpleNamespace(enable_batch_invariant_mode=False),
+            dpo_config=types.SimpleNamespace(
+                beta=0.1,
+                label_smoothing=0.0,
+                loss_type="sigmoid",
+                reference_free=False,
+            ),
+        ),
+        model_fwd_context=nullcontext(),
+        model_bwd_context=nullcontext(),
+        preforward=lambda micro_batch: micro_batch,
+    )
+    trainer.policy_model = policy_model
+    trainer.reference_model = reference_model
+
+    def concatenated_forward(model, micro_batch):
+        if model is reference_model:
+            return reference_chosen, reference_rejected
+        return policy_chosen, policy_rejected
+
+    trainer.concatenated_forward = concatenated_forward
+    micro_batch = {
+        "labels": torch.tensor([[1, 2, 3, 4, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8]),
+    }
+
+    loss, loss_dict = dpo_trainer.TextDPOTrainer.forward_backward_step(trainer, micro_batch)
+
+    expected_losses, expected_chosen_rewards, expected_rejected_rewards = dpo_trainer.TextDPOTrainer.dpo_loss(
+        policy_chosen[:1], policy_rejected[:1], reference_chosen[:1], reference_rejected[:1], beta=0.1
+    )
+    torch.testing.assert_close(loss, expected_losses.mean())
+    torch.testing.assert_close(loss_dict["dpo_loss"], expected_losses.mean())
+    torch.testing.assert_close(loss_dict["chosen_rewards"], expected_chosen_rewards.mean())
+    torch.testing.assert_close(loss_dict["rejected_rewards"], expected_rejected_rewards.mean())
+    torch.testing.assert_close(
+        loss_dict["reward_accuracy"], (expected_chosen_rewards > expected_rejected_rewards).float().mean()
+    )
+    assert policy_chosen.grad is not None
+
+
+def _dpo_policy_model():
+    return types.SimpleNamespace(
+        parallel_state=object(),
+        clip_grad_norm=lambda: 0.0,
+        optimizer=types.SimpleNamespace(step=lambda: None, zero_grad=lambda: None),
+        lr_scheduler=types.SimpleNamespace(step=lambda: None),
+    )
+
+
+def _bare_dpo_trainer(*, policy_model, reference_model, on_step_end):
+    """Minimal ``TextDPOTrainer`` that can run ``train_step`` without models or a mesh."""
+    from veomni.trainer import text_dpo_trainer as dpo_trainer
+
+    trainer = dpo_trainer.TextDPOTrainer.__new__(dpo_trainer.TextDPOTrainer)
+    trainer.base = types.SimpleNamespace(
+        args=types.SimpleNamespace(
+            train=types.SimpleNamespace(enable_batch_invariant_mode=False),
+            dpo_config=types.SimpleNamespace(
+                beta=0.1,
+                label_smoothing=0.0,
+                loss_type="sigmoid",
+                reference_free=False,
+            ),
+        ),
+        model_fwd_context=nullcontext(),
+        model_bwd_context=nullcontext(),
+        preforward=lambda micro_batch: micro_batch,
+        _reset_async_activation_offload_if_enabled=lambda model: None,
+        sync_before_train_step=lambda: None,
+        model_reshard=lambda *args: None,
+        _configure_hsdp_allreduce=lambda *args: None,
+    )
+    trainer.policy_model = policy_model
+    trainer.reference_model = reference_model
+    trainer.state = types.SimpleNamespace(global_step=0)
+    trainer.on_step_begin = lambda micro_batches=None: None
+    trainer.on_step_end = on_step_end
+    return trainer
+
+
+def test_dpo_train_step_normalizes_supervised_pairs_across_micro_batches(monkeypatch):
+    """Every retained pair weighs the same across the step; masked ones add nothing."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    # One (chosen, rejected) log-prob pair per micro batch; the second micro batch
+    # also carries the fully masked pair.
+    policy_logps = [
+        (torch.tensor([1.0], requires_grad=True), torch.tensor([0.5], requires_grad=True)),
+        (torch.tensor([0.7, 0.0], requires_grad=True), torch.tensor([0.2, 0.0], requires_grad=True)),
+        (torch.tensor([0.0], requires_grad=True), torch.tensor([0.0], requires_grad=True)),
+    ]
+    reference_logps = [
+        (torch.tensor([0.2]), torch.tensor([0.1])),
+        (torch.tensor([0.1, 0.05]), torch.tensor([0.05, 0.05])),
+        (torch.tensor([0.0]), torch.tensor([0.0])),
+    ]
+
+    step_end = {}
+    trainer = _bare_dpo_trainer(
+        policy_model=_dpo_policy_model(), reference_model=reference_model, on_step_end=step_end.update
+    )
+
+    micro_batches = [
+        # One supervised pair.
+        {"labels": torch.tensor([[1, 2, 3, 4]]), "cu_seq_lens_q": torch.tensor([0, 2, 4])},
+        # One supervised pair and one pair that lost every supervised token.
+        {
+            "labels": torch.tensor([[5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+            "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8]),
+        },
+        # Fully masked micro batch.
+        {"labels": torch.tensor([[IGNORE_INDEX] * 4]), "cu_seq_lens_q": torch.tensor([0, 2, 4])},
+    ]
+    index_by_id = {id(micro_batch): index for index, micro_batch in enumerate(micro_batches)}
+
+    def concatenated_forward(model, micro_batch):
+        chosen, rejected = (reference_logps if model is reference_model else policy_logps)[
+            index_by_id[id(micro_batch)]
+        ]
+        return chosen, rejected
+
+    trainer.concatenated_forward = concatenated_forward
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([micro_batches]))
+
+    # The step divisors must not leak into a later standalone forward pass.
+    assert trainer.step_pair_denom is None
+    assert trainer.step_backward_denom is None
+    expected_chosen = torch.tensor([1.0, 0.7], requires_grad=True)
+    expected_rejected = torch.tensor([0.5, 0.2], requires_grad=True)
+    expected_losses, expected_chosen_rewards, expected_rejected_rewards = dpo_trainer.TextDPOTrainer.dpo_loss(
+        expected_chosen, expected_rejected, torch.tensor([0.2, 0.1]), torch.tensor([0.1, 0.05]), beta=0.1
+    )
+    # Backward is the global mean over the retained pairs of the step.
+    expected_losses.mean().backward()
+
+    torch.testing.assert_close(torch.tensor(step_end["loss"]), expected_losses.mean().detach())
+    torch.testing.assert_close(
+        torch.tensor(step_end["loss_dict"]["reward_accuracy"]),
+        (expected_chosen_rewards > expected_rejected_rewards).float().mean(),
+    )
+    # Both retained pairs carry the same weight, wherever their micro batch sits.
+    torch.testing.assert_close(policy_logps[0][0].grad, expected_chosen.grad[:1])
+    torch.testing.assert_close(policy_logps[1][0].grad[:1], expected_chosen.grad[1:])
+    torch.testing.assert_close(policy_logps[0][1].grad, expected_rejected.grad[:1])
+    torch.testing.assert_close(policy_logps[1][1].grad[:1], expected_rejected.grad[1:])
+    # The masked pair and the fully masked micro batch contribute nothing.
+    torch.testing.assert_close(policy_logps[1][0].grad[1:], torch.zeros(1))
+    torch.testing.assert_close(policy_logps[2][0].grad, torch.zeros(1))
+
+
+def test_dpo_train_step_normalizes_supervised_pairs_across_data_parallel_ranks(monkeypatch):
+    """A rank that retains fewer pairs must not up-weight them."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    dp_group = object()
+    parallel_state = types.SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, dp_size=2, dp_group=dp_group)
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: parallel_state)
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+    monkeypatch.setattr(
+        dpo_trainer, "dist", types.SimpleNamespace(is_available=lambda: True, is_initialized=lambda: True)
+    )
+    reductions = []
+
+    def fake_all_reduce(value, op="mean", group=None):
+        reductions.append((value, op, group))
+        # The other rank retains a single pair.
+        return value + 1
+
+    monkeypatch.setattr(dpo_trainer, "all_reduce", fake_all_reduce)
+
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    policy_chosen = torch.tensor([1.0, 0.7, 0.0], requires_grad=True)
+    policy_rejected = torch.tensor([0.5, 0.2, 0.0], requires_grad=True)
+    reference_chosen = torch.tensor([0.2, 0.1, 0.0])
+    reference_rejected = torch.tensor([0.1, 0.05, 0.0])
+
+    step_end = {}
+    trainer = _bare_dpo_trainer(
+        policy_model=_dpo_policy_model(), reference_model=reference_model, on_step_end=step_end.update
+    )
+    trainer.concatenated_forward = lambda model, micro_batch: (
+        (reference_chosen, reference_rejected) if model is reference_model else (policy_chosen, policy_rejected)
+    )
+    # Two supervised pairs and one pair that lost every supervised token.
+    micro_batch = {
+        "labels": torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8, 10, 12]),
+    }
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
+
+    # Two retained pairs here plus one on the other rank: after the data-parallel
+    # gradient average every retained pair weighs 1 / 3.
+    assert reductions == [(2, "sum", dp_group)]
+    expected_chosen = torch.tensor([1.0, 0.7], requires_grad=True)
+    expected_rejected = torch.tensor([0.5, 0.2], requires_grad=True)
+    expected_losses, _, _ = dpo_trainer.TextDPOTrainer.dpo_loss(
+        expected_chosen, expected_rejected, reference_chosen[:2], reference_rejected[:2], beta=0.1
+    )
+    (2 / 3 * expected_losses.sum()).backward()
+
+    torch.testing.assert_close(torch.tensor(step_end["loss"]), 2 / 3 * expected_losses.sum().detach())
+    torch.testing.assert_close(policy_chosen.grad[:2], expected_chosen.grad)
+    torch.testing.assert_close(policy_rejected.grad[:2], expected_rejected.grad)
+    torch.testing.assert_close(policy_chosen.grad[2:], torch.zeros(1))
 
 
 def test_dpo_main_collator_sp_enabled(monkeypatch):

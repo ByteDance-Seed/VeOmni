@@ -16,9 +16,10 @@ import copy
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -33,6 +34,8 @@ from ..ops.batch_invariant import set_batch_invariant_mode
 from ..utils import helper, logging
 from ..utils.constants import IGNORE_INDEX
 from ..utils.device import synchronize
+from ..utils.dist_utils import all_reduce
+from ..utils.seqlen_pos_transform_utils import valid_seqlens_from_cu_seqlens
 from .base import BaseTrainer, VeOmniIter
 
 
@@ -208,6 +211,14 @@ class TextDPOTrainer:
     base: BaseTrainer
     policy_model: VeOmniModelRuntime
     reference_model: DPOReferenceModelRuntime
+    # Set by ``train_step`` for the duration of one optimizer step. Both turn a
+    # micro batch's retained-pair sums into that step's share of a global mean over
+    # the retained pairs, so every retained pair weighs the same across micro batches
+    # and data-parallel ranks: ``step_backward_denom`` divides the backward scalar,
+    # ``step_pair_denom`` divides the reported metrics. ``None`` keeps a standalone
+    # ``forward_backward_step`` call a micro-batch mean over its retained pairs.
+    step_backward_denom: Optional[float] = None
+    step_pair_denom: Optional[float] = None
 
     def __init__(self, args: VeOmniDPOArguments):
         self.base = BaseTrainer.__new__(BaseTrainer)
@@ -322,6 +333,46 @@ class TextDPOTrainer:
 
         return losses, chosen_rewards, rejected_rewards
 
+    @staticmethod
+    def _compute_seqlens(micro_batch: Dict[str, Any]) -> List[int]:
+        """Exact packed segment lengths for DPO log-prob splitting and label alignment.
+
+        A collator only sets ``tail_padding_length`` when it padded the tail, so an
+        absent key means zero padding. Passing ``None`` would trigger the legacy
+        trailing-1 heuristic, dropping a real 1-token segment (e.g. a one-token
+        rejected answer) and misaligning the chosen/rejected pairs.
+        """
+        tail_padding_length = micro_batch.get("tail_padding_length")
+        return valid_seqlens_from_cu_seqlens(
+            micro_batch["cu_seq_lens_q"],
+            tail_padding_length=int(tail_padding_length) if tail_padding_length is not None else 0,
+        ).tolist()
+
+    def _dpo_labels_list(self, micro_batch: Dict[str, Any]) -> List[torch.Tensor]:
+        """Per-segment label targets aligned to the model's per-token log-probs.
+
+        ``_build_dpo_labels_list`` handles both SP-on (segment boundary masking
+        against the global shift) and SP-off (per-segment causal shift with
+        IGNORE_INDEX trailing pad) — see helper docstring.
+        """
+        seq_lens = self._compute_seqlens(micro_batch)
+        sp_enabled = get_parallel_state().sp_enabled
+        if sp_enabled:
+            all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=get_parallel_state().sp_group)
+            all_labels = all_labels.view(-1)
+        else:
+            all_labels = micro_batch["labels"].view(-1)
+        return _build_dpo_labels_list(all_labels[: sum(seq_lens)], seq_lens, sp_enabled)
+
+    def supervised_pair_mask(self, micro_batch: Dict[str, Any]) -> torch.Tensor:
+        """Whether each packed pair keeps at least one supervised token on both sides.
+
+        Truncation can leave a pair with prompt tokens only, which gives identical
+        zero log-probs on both sides and therefore a constant loss.
+        """
+        has_tokens = torch.stack([(labels != IGNORE_INDEX).any() for labels in self._dpo_labels_list(micro_batch)])
+        return has_tokens[0::2] & has_tokens[1::2]
+
     def concatenated_forward(self, model: nn.Module, micro_batch: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run a single forward pass on the packed batch containing chosen+rejected pairs.
 
@@ -354,25 +405,17 @@ class TextDPOTrainer:
         # Caller must enter this model's ``use_parallel_state`` so forward and
         # SP gathers resolve the correct groups.
         log_probs_packed = outputs.fused_linear_aux.log_probs.squeeze(0)  # [packed_L]
-        seq_lens = self.post_forward.compute_seqlens_func(micro_batch)
+        seq_lens = self._compute_seqlens(micro_batch)
         sp_enabled = get_parallel_state().sp_enabled
         if sp_enabled:
             sp_group = get_parallel_state().sp_group
             log_probs_packed = gather_outputs(log_probs_packed, gather_dim=0, group=sp_group)
-        if sp_enabled or "tail_padding_length" in micro_batch:
-            log_probs_packed = log_probs_packed[: sum(seq_lens)]
+        log_probs_packed = log_probs_packed[: sum(seq_lens)]
         log_probs_list = list(log_probs_packed.split(seq_lens, dim=0))
 
         # Build per-segment label targets aligned to the kernel's per-token
-        # log-probs. ``_build_dpo_labels_list`` handles both SP-on (segment
-        # boundary masking against the global shift) and SP-off (per-segment
-        # causal shift with IGNORE_INDEX trailing pad) — see helper docstring.
-        if sp_enabled:
-            all_labels = gather_outputs(micro_batch["labels"], gather_dim=-1, group=sp_group)
-            all_labels = all_labels.view(-1)[: sum(seq_lens)]
-        else:
-            all_labels = micro_batch["labels"].view(-1)
-        labels_list = _build_dpo_labels_list(all_labels, seq_lens, sp_enabled)
+        # log-probs.
+        labels_list = self._dpo_labels_list(micro_batch)
 
         average_log_prob = getattr(self.base.args, "dpo_config", None) and self.base.args.dpo_config.average_log_prob
         all_logps: List[torch.Tensor] = []
@@ -408,6 +451,9 @@ class TextDPOTrainer:
             with torch.no_grad(), use_parallel_state(self.reference_model.parallel_state):
                 ref_chosen_logps, ref_rejected_logps = self.concatenated_forward(self.reference_model, micro_batch)
 
+            with use_parallel_state(self.policy_model.parallel_state):
+                supervised_pairs = self.supervised_pair_mask(micro_batch)
+
             channel_forward_context = (
                 channel_loss_callback.model_forward_context() if channel_loss_callback is not None else nullcontext()
             )
@@ -430,15 +476,29 @@ class TextDPOTrainer:
                 reference_free=dpo_config.reference_free,
             )
 
-            loss = losses.mean()
+            # A pair whose chosen or rejected side lost every supervised token to
+            # truncation gives identical zero log-probs: a constant loss that still
+            # dilutes the mean, and a wrong reward_accuracy entry. Keep such pairs
+            # out of every mean instead of dropping rows from the batch.
+            pair_weight = supervised_pairs.to(losses.dtype)
+            retained_loss = (losses * pair_weight).sum()
+            if self.step_pair_denom is None:
+                pair_denom = pair_weight.sum().clamp(min=1)
+                loss = retained_loss / pair_denom
+            else:
+                pair_denom = self.step_pair_denom
+                # Backward uses the global pair count alone, so the accumulated
+                # gradient is the global mean over retained pairs no matter how
+                # many micro batches hold them.
+                loss = retained_loss / self.step_backward_denom
 
-            reward_accuracies = (chosen_rewards > rejected_rewards).float().mean()
+            reward_accuracies = ((chosen_rewards > rejected_rewards).float() * pair_weight).sum() / pair_denom
             loss_dict: Dict[str, torch.Tensor] = {
-                "dpo_loss": loss.detach(),
-                "chosen_rewards": chosen_rewards.mean().detach(),
-                "rejected_rewards": rejected_rewards.mean().detach(),
+                "dpo_loss": (retained_loss / pair_denom).detach(),
+                "chosen_rewards": ((chosen_rewards * pair_weight).sum() / pair_denom).detach(),
+                "rejected_rewards": ((rejected_rewards * pair_weight).sum() / pair_denom).detach(),
                 "reward_accuracy": reward_accuracies.detach(),
-                "reward_margin": (chosen_rewards - rejected_rewards).mean().detach(),
+                "reward_margin": (((chosen_rewards - rejected_rewards) * pair_weight).sum() / pair_denom).detach(),
             }
 
             with (
@@ -461,19 +521,40 @@ class TextDPOTrainer:
 
         self.base.sync_before_train_step()
 
-        total_loss = 0.0
         total_loss_dict: Dict[str, float] = defaultdict(float)
 
         num_micro_steps = len(micro_batches)
-        for micro_step, micro_batch in enumerate(micro_batches):
-            mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
-            self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
-            self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
-            loss, loss_dict = self.forward_backward_step(micro_batch)
+        # Every retained pair weighs the same across the whole optimizer step and
+        # across data-parallel ranks, so both scales use the step's global supervised
+        # pair count. ``dp_size`` cancels gradient averaging over ranks; the backward
+        # scalar additionally omits the micro-batch count, so the accumulated gradient
+        # is the global pair mean, while the reported values divide by it so the
+        # logger's cross-rank mean stays the global pair mean.
+        with use_parallel_state(self.policy_model.parallel_state):
+            parallel_state = get_parallel_state()
+            supervised_pairs = sum(
+                int(self.supervised_pair_mask(self.base.preforward(micro_batch)).sum())
+                for micro_batch in micro_batches
+            )
+            if parallel_state.dp_size > 1 and dist.is_available() and dist.is_initialized():
+                supervised_pairs = int(all_reduce(supervised_pairs, op="sum", group=parallel_state.dp_group))
+            global_supervised_pairs = max(supervised_pairs, 1)
+            self.step_backward_denom = global_supervised_pairs / parallel_state.dp_size
+            self.step_pair_denom = global_supervised_pairs / (num_micro_steps * parallel_state.dp_size)
 
-            total_loss += loss.item()
-            for k, v in loss_dict.items():
-                total_loss_dict[k] += v.item()
+        try:
+            for micro_step, micro_batch in enumerate(micro_batches):
+                mark_compile_step_begin(getattr(self.policy_model, "_veomni_compile_uses_cuda_graphs", False))
+                self.base.model_reshard(micro_step, num_micro_steps, self.policy_model)
+                self.base._configure_hsdp_allreduce(micro_step, num_micro_steps, self.policy_model)
+                loss, loss_dict = self.forward_backward_step(micro_batch)
+
+                for k, v in loss_dict.items():
+                    total_loss_dict[k] += v.item()
+        finally:
+            # A standalone forward pass must not reuse the previous step's divisors.
+            self.step_backward_denom = None
+            self.step_pair_denom = None
 
         grad_norm = self.policy_model.clip_grad_norm()
 
@@ -481,15 +562,11 @@ class TextDPOTrainer:
         self.policy_model.lr_scheduler.step()
         self.policy_model.optimizer.zero_grad()
 
-        # The other trainers may report the sum of their micro batches' losses
-        # because ``mean_global_loss`` has already scaled each one by its share of
-        # the step's tokens, so the sum is the step's mean. Nothing above carries
-        # that weight: ``forward_backward_step`` builds ``loss_dict`` out of plain
-        # per-micro-batch means, so the sums are averaged here instead. Reporting
-        # them raw scaled every value by ``gradient_accumulation_steps`` -- most
-        # visibly ``reward_accuracy``, a fraction of pairs that read above 1.
-        total_loss /= num_micro_steps
+        # ``loss_dict`` already carries each micro batch's share of the step's global
+        # mean over retained pairs, so averaging the sums reports that mean; a fully
+        # masked micro batch adds nothing to them.
         total_loss_dict = {key: value / num_micro_steps for key, value in total_loss_dict.items()}
+        total_loss = total_loss_dict["dpo_loss"]
 
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
