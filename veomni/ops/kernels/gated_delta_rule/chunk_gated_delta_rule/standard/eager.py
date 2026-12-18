@@ -70,7 +70,6 @@ def wrapper(
     value = F.pad(value, (0, 0, 0, pad_size))
     beta = F.pad(beta, (0, pad_size))
     g = F.pad(g, (0, pad_size))
-    total_sequence_length = sequence_length + pad_size
     if scale is None:
         scale = query.shape[-1] ** -0.5
     query = query * scale
@@ -99,20 +98,26 @@ def wrapper(
         if seed_state is None
         else seed_state.to(value)
     )
-    core_attn_out = torch.zeros_like(value)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
-
-    for i in range(0, total_sequence_length // chunk_size):
-        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
-        v_new = v_i - v_prime
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        core_attn_out[:, :, i] = attn_inter + attn @ v_new
+    # Unbind once to avoid a full-sequence gradient scatter for each chunk during backward.
+    outputs = []
+    for q_i, k_i, v_i, decayed_k, g_i, decay in zip(
+        query.unbind(2),
+        key.unbind(2),
+        value.unbind(2),
+        k_cumdecay.unbind(2),
+        g.unbind(2),
+        decay_mask.unbind(2),
+        strict=True,
+    ):
+        attn = q_i @ k_i.transpose(-1, -2) * decay
+        v_new = v_i - decayed_k @ last_recurrent_state
+        attn_inter = (q_i * g_i[..., None].exp()) @ last_recurrent_state
+        outputs.append(attn_inter + attn @ v_new)
         last_recurrent_state = (
-            last_recurrent_state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
+            last_recurrent_state * g_i[..., -1, None, None].exp()
+            + (k_i * (g_i[..., -1:] - g_i).exp()[..., None]).transpose(-1, -2) @ v_new
         )
+    core_attn_out = torch.stack(outputs, dim=2) if outputs else torch.zeros_like(value)
 
     if not output_final_state:
         last_recurrent_state = None
