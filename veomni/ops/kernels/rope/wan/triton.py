@@ -67,9 +67,9 @@ def _wan_rotary_kernel():
         BLOCK_M: tl.constexpr,
     ):
         """Apply Wan RoPE, optionally with packed ``cu_seqlens``."""
-        pid_m = tl.program_id(axis=0)
-        pid_batch = tl.program_id(axis=1)
-        pid_head = tl.program_id(axis=2)
+        pid_m = tl.program_id(axis=0).to(tl.int64)
+        pid_batch = tl.program_id(axis=1).to(tl.int64)
+        pid_head = tl.program_id(axis=2).to(tl.int64)
         rotary_dim_half = rotary_dim // 2
 
         if not IS_VARLEN:
