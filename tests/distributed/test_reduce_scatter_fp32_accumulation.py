@@ -680,11 +680,12 @@ def test_native_transport_does_not_register_custom_collective(
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("transport_dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize(("use_npu", "transport_dtype"), [(False, "bfloat16"), (False, "float16"), (True, "bfloat16")])
 @pytest.mark.parametrize("node_local", [False, True])
 def test_parallelize_registers_transport_only_for_eligible_mesh(
-    monkeypatch, mock_fsdp_builder, transport_dtype, node_local
+    monkeypatch, mock_fsdp_builder, use_npu, transport_dtype, node_local
 ):
+    mock_fsdp_builder.dp_replicate_enabled = use_npu
     mock_fsdp_builder.fsdp_mesh = SimpleNamespace(size=lambda: 4)
     registration_calls = []
     topology_calls = []
@@ -695,12 +696,13 @@ def test_parallelize_registers_transport_only_for_eligible_mesh(
             return node_local
 
     def record_registration(model, *, transport_dtype, reduction_scales, hccl_min_input_bytes):
-        assert hccl_min_input_bytes is None
+        assert hccl_min_input_bytes == (4096 if use_npu else None)
         registration_calls.append((model, transport_dtype, dict(reduction_scales)))
         return len(reduction_scales)
 
     monkeypatch.setattr(torch_parallelize, "ReduceScatterTransportPolicy", FakeTransportPolicy)
-    monkeypatch.setattr(device_utils, "IS_CUDA_AVAILABLE", True)
+    monkeypatch.setattr(device_utils, "IS_CUDA_AVAILABLE", not use_npu)
+    monkeypatch.setattr(device_utils, "IS_NPU_AVAILABLE", use_npu)
     monkeypatch.setattr(
         torch_parallelize,
         "register_fp32_reduce_scatter_with_low_precision_transport",
@@ -716,12 +718,34 @@ def test_parallelize_registers_transport_only_for_eligible_mesh(
             reduce_dtype="float32",
         ),
         low_precision_reduce_scatter_comm=True,
+        low_precision_reduce_scatter_min_bytes=4096,
         init_device="meta",
     )
 
     assert result is model
     assert registration_calls == [(model, getattr(torch, transport_dtype), {model: 0.25} if node_local else {})]
     assert topology_calls == [mock_fsdp_builder.fsdp_mesh]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("dtype", "extra_parallel", "reason"),
+    [
+        ("float16", False, "BF16"),
+        ("bfloat16", True, "ExtraParallel"),
+    ],
+)
+def test_hccl_hsdp_rejects_unsupported_transport(monkeypatch, mock_fsdp_builder, dtype, extra_parallel, reason):
+    monkeypatch.setattr(torch_parallelize, "get_device_type", lambda: "npu")
+    mock_fsdp_builder.dp_replicate_enabled = True
+    mock_fsdp_builder.any_extra_parallel_enabled = extra_parallel
+    with pytest.raises(ValueError, match=reason):
+        torch_parallelize.parallelize_model_fsdp2(
+            nn.Linear(2, 2),
+            mixed_precision=MixedPrecisionConfig(param_dtype=dtype, reduce_dtype="float32"),
+            low_precision_reduce_scatter_comm=True,
+            init_device="meta",
+        )
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -1185,7 +1209,7 @@ def test_reduce_scatter_fp32_accumulation_nccl():
     torchrun(_run_reduce_scatter_nccl_and_fsdp2_step, world_size=_CI_ACCELERATOR_4.nproc)
 
 
-def _run_fsdp2_hccl_optimizer_step():
+def _run_fsdp2_hccl_optimizer_step(replicas=1):
     class Linear(nn.Linear):
         @torch.no_grad()
         def init_weights(self):
@@ -1193,7 +1217,8 @@ def _run_fsdp2_hccl_optimizer_step():
 
     world_size = dist.get_world_size()
     rank = dist.get_rank()
-    _init_parallel_state(dp_size=world_size, dp_shard_size=world_size, device_type="npu")
+    shard_size = world_size // replicas
+    _init_parallel_state(dp_size=world_size, dp_replicate_size=replicas, dp_shard_size=shard_size, device_type="npu")
     precision = MixedPrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
     def build(enabled, **kwargs):
@@ -1206,29 +1231,51 @@ def _run_fsdp2_hccl_optimizer_step():
             **kwargs,
         )
 
-    baseline = build(False)
-    candidate = build(True, low_precision_reduce_scatter_min_bytes=0)
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     device = f"npu:{local_rank}"
-    inputs = torch.full((8, 32), 32.0 if rank == 0 else 0.125, dtype=torch.bfloat16, device=device)
-    loss_weights = torch.ones(16, dtype=torch.float32, device=device)
-    loss_weights[8:] = 2.0
-    (baseline(inputs).float() * loss_weights).sum().backward()
-    with mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange:
-        (candidate(inputs).float() * loss_weights).sum().backward()
-    exchange.assert_called_once()
-    assert exchange.call_args.args[1].dtype == torch.bfloat16
+    # The two-rank shard sum 256 + 1 would round in BF16. Vary both microsteps by rank
+    # to expose missing replica reductions, and weight rows to check shard ownership.
+    inputs = torch.full((8, 32), 32.0 if rank == 0 else rank / 8, dtype=torch.bfloat16, device=device)
+    loss_weights = torch.arange(1, shard_size + 1, dtype=torch.float32, device=device).repeat_interleave(
+        16 // shard_size
+    )
 
-    actual_grad = candidate.weight.grad.to_local()
-    # Each peer contributes an exact BF16 value, but their FP32 average needs the extra mantissa bit.
-    expected_grad = torch.full_like(actual_grad, 128.5 * (rank + 1))
-    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
-    torch.testing.assert_close(actual_grad, baseline.weight.grad.to_local(), rtol=0, atol=0)
-    expected = baseline.weight.to_local().detach().clone()
-    for model in (baseline, candidate):
+    def step(model):
+        if replicas > 1:
+            model.set_requires_all_reduce(False)
+            (model(torch.full_like(inputs, (rank + 1) / 8)).float() * loss_weights).sum().backward()
+            model.set_requires_all_reduce(True)
+        (model(inputs).float() * loss_weights).sum().backward()
+        grad = model.weight.grad.to_local()
+        assert grad.dtype == torch.float32
+        mean = (256 + sum(range(1, world_size))) / world_size + ((world_size + 1) / 2 if replicas > 1 else 0)
+        expected = torch.full_like(grad, mean * (rank % shard_size + 1))
+        torch.testing.assert_close(grad, expected, rtol=0, atol=0)
         torch.optim.SGD(model.parameters(), lr=0.125).step()
-    torch.testing.assert_close(candidate.weight.to_local(), baseline.weight.to_local(), rtol=0, atol=0)
-    assert not torch.equal(candidate.weight.to_local(), expected)
+        updated = model.weight.to_local()
+        torch.testing.assert_close(updated, 0.125 - expected * 0.125, rtol=0, atol=0)
+        return updated
+
+    reference = step(build(False))
+    for force_transport in (True, False):
+        candidate = build(True, low_precision_reduce_scatter_min_bytes=0) if force_transport else build(True)
+        with (
+            mock.patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange,
+            mock.patch.object(dist, "all_reduce", wraps=dist.all_reduce) as replica_reduce,
+        ):
+            updated = step(candidate)
+        if replicas > 1:
+            replica_reduce.assert_called_once()
+            assert replica_reduce.call_args.args[0].dtype == torch.float32
+            assert dist.get_world_size(replica_reduce.call_args.kwargs["group"]) == replicas
+        if force_transport:
+            assert exchange.call_count == (2 if replicas > 1 else 1)
+            for call in exchange.call_args_list:
+                assert call.args[1].dtype == torch.bfloat16
+                assert dist.get_world_size(call.kwargs["group"]) == shard_size
+        else:
+            exchange.assert_not_called()
+        torch.testing.assert_close(updated, reference, rtol=0, atol=0)
 
 
 def _run_fsdp2_hccl_expert_optimizer_step():
@@ -1291,11 +1338,17 @@ def _run_fsdp2_hccl_expert_optimizer_step():
 
 @pytest.mark.launch_plan(provider=from_parameter("world_size"))
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires Ascend NPU devices")
-@pytest.mark.parametrize("world_size", [pytest.param(2, id="dense"), pytest.param(4, id="ep2")])
-def test_reduce_scatter_fp32_accumulation_hccl(world_size):
+@pytest.mark.parametrize(
+    ("world_size", "case"),
+    [(2, "dense"), (4, "ep2"), (4, "hsdp")],
+    ids=["dense", "ep2", "hsdp"],
+)
+def test_reduce_scatter_fp32_accumulation_hccl(world_size, case):
     from ..tools.launch_utils import torchrun
 
     if device_utils.get_torch_device().device_count() < world_size:
         pytest.skip(f"requires {world_size} Ascend NPU devices")
-    case = _run_fsdp2_hccl_optimizer_step if world_size == 2 else _run_fsdp2_hccl_expert_optimizer_step
-    torchrun(case, world_size=world_size)
+    if case == "ep2":
+        torchrun(_run_fsdp2_hccl_expert_optimizer_step, world_size=world_size)
+    else:
+        torchrun(_run_fsdp2_hccl_optimizer_step, world_size=world_size, replicas=2 if case == "hsdp" else 1)
