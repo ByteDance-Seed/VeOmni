@@ -206,7 +206,7 @@ def _prepare_varlen_kwargs(
     sequence_length: int,
     device: torch.device,
     decision_positions: list[int],
-    tail_padding_length: Any | None = None,
+    has_tail_padding: bool = False,
 ) -> dict[str, Any]:
     """Resolve attention/varlen kwargs, rejecting ambiguous or unsupported layouts.
 
@@ -233,7 +233,6 @@ def _prepare_varlen_kwargs(
         # after the real sample boundaries; keep those full-attention boundaries.
         unpadded_single_segment = cu_seq_lens_q.numel() == 2 and len(decision_positions) == 1
         if not unpadded_single_segment:
-            has_tail_padding = tail_padding_length is not None and int(tail_padding_length) > 0
             real_segment_count = cu_seq_lens_q.numel() - 1 - int(has_tail_padding)
             if real_segment_count != 1 or len(decision_positions) != 1:
                 raise ValueError(
@@ -314,7 +313,7 @@ def collate_audio_jev_metadata(
         if not bool(placeholder_mask[begin : begin + count].all()):
             raise ValueError(f"Audio placeholder span [{begin}, {begin + count}) is not fully placed in input_ids.")
 
-    batch["multimodal_metadata"] = build_jev_metadata(
+    metadata = build_jev_metadata(
         speech_features,
         feature_beg,
         feature_len,
@@ -322,6 +321,10 @@ def collate_audio_jev_metadata(
         window_size=window_size,
         frames_per_token=frames_per_token,
     )
+    # Host-side presence of a pad_to_length tail, so the forward pass never
+    # has to extract the tail length scalar from a device tensor.
+    metadata["has_tail_padding"] = sum(sample_lengths) < input_ids.shape[-1]
+    batch["multimodal_metadata"] = metadata
 
 
 # ============================================================================
@@ -659,13 +662,20 @@ class QwenAudioJevForAudioDecision(VeOmniPreTrainedModel):
             if kwargs.get(key) is not None
         }
         gdn_layers = [layer.linear_attn for layer in self.language_model.layers if hasattr(layer, "linear_attn")]
+        has_tail_padding = metadata.get("has_tail_padding")
+        if has_tail_padding is None:
+            tail_padding_length = kwargs.get("tail_padding_length")
+            if isinstance(tail_padding_length, torch.Tensor):
+                has_tail_padding = tail_padding_length.device.type == "cpu" and int(tail_padding_length) > 0
+            else:
+                has_tail_padding = tail_padding_length is not None and int(tail_padding_length) > 0
         text_kwargs = _prepare_varlen_kwargs(
             provided_kwargs,
             gdn_layers,
             sequence_length=input_ids.shape[-1],
             device=input_ids.device,
             decision_positions=metadata["decision_positions"],
-            tail_padding_length=kwargs.get("tail_padding_length"),
+            has_tail_padding=bool(has_tail_padding),
         )
 
         embeds = self.get_input_embeddings()(input_ids.clamp(min=0)).masked_fill(
