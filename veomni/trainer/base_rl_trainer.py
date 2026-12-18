@@ -31,6 +31,7 @@ from transformers.modeling_outputs import ModelOutput
 
 from ..data.data_collator import MainCollator as Preforward
 from ..data.data_collator import PostCollator as Postforward
+from ..data.data_collator import _get_tail_padding_length
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..distributed.sequence_parallel import gather_outputs
 from .base import BaseTrainer, VeOmniArguments, build_dataloader
@@ -47,7 +48,7 @@ class BaseRLTrainer(BaseTrainer):
 
     def _build_preforward_postforward(self):
         """Build preforward and postforward hooks."""
-        self.pre_forward = Preforward()
+        self.pre_forward = Preforward(pad_to_length=self.args.train.pad_to_length)
         self.post_forward = Postforward()
 
     # rewrite: do not build collate_fn in dataloader, as we pack and sp slice data in training loop in preforward
@@ -93,6 +94,9 @@ class BaseRLTrainer(BaseTrainer):
             labels = gather_outputs(labels, gather_dim=-1, group=get_parallel_state().sp_group)
             labels = labels[:, : logits.shape[0]]  # unpad sp_pad
         else:
+            tail_padding_length = _get_tail_padding_length(micro_batch) or 0
+            if tail_padding_length > 0:
+                labels = labels[..., :-tail_padding_length]
             labels = nn.functional.pad(labels, (0, 1), value=-100)
             labels = labels[..., 1:].contiguous()
 
