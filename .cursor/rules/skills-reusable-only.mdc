@@ -12,4 +12,4 @@ All skills under `.agents/skills/` must follow the [Agent Skills](https://agents
 - `SKILL.md` must have YAML frontmatter with `name` (matching folder name) and `description`.
 - Do NOT create flat `.md` files directly in `.agents/skills/` — only `README.md` is allowed.
 - Optional subdirectories: `scripts/`, `references/`, `assets/`.
-- Only add reusable, repeatable workflows. Put one-off scripts in `scripts/` or `tests/`.
+- Only add reusable, repeatable workflows. Put one-off utilities outside `.agents/skills/` (never dump throwaway scripts into `tests/`).

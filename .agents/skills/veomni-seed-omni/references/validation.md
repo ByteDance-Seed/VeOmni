@@ -24,6 +24,12 @@ and `deepseek_v41`) rather than fragmenting into 5–6 ad-hoc files:
 
 ### Test Authoring Rules
 
+Follow `tests/AGENTS.md` (keep test diffs proportional, fold edge cases into
+`@pytest.mark.parametrize`, declare `LaunchSpec(device="cpu")` on pure-CPU test
+files, and reuse shared helpers/fixtures instead of copy-pasting multi-hundred-line
+fake models, tokenizers, or alignment harnesses across families; never commit
+local-checkpoint `pytest.skip` tests or `importlib` script tests).
+
 - **Falsifiable assertions**: assert gradients on live `named_parameters()`,
   never on `state_dict()` (tensors in `state_dict()` are detached and have
   `.grad is None`). Test behavior (forward/backward/load), not source strings
