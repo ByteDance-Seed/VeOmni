@@ -20,7 +20,7 @@ VeOmni selects tensor-level kernel implementations through `OpsImplementationCon
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `fla` (GPU) |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla`, `triton`, `fla_npu` | `fla` (GPU) |
 | Kimi K3 KDA / SituGLU | `chunk_kda_implementation`, `situ_and_mul_implementation` | `eager`, `ascendc` / `fla` / `triton` | `ascendc` / `triton` (NPU), `eager` (GPU) |
-| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann` | `eager` |
+| DeepSeek-V4 DSA & mHC | `dsa_indexer_implementation`, `dsa_attention_implementation`, `mhc_implementation` | `eager`, `cudnn`, `flashmla_cudnn`, `tilelang`, `triton`, `cann`, `liger_kernel` (mHC only) | `eager` |
 | Qwen4-Exp QSA | `qsa_attention_implementation`, `qsa_indexer_implementation` | `eager`, `tilelang`, `torch_npu` | `eager` |
 | MiniMax sparse attn | `minimax_sparse_attention_implementation` | `eager`, `torch_npu` | `torch_npu` (NPU), `eager` (other) |
 | DiffusionGemma dLLM attn | `dllm_hole_attention_implementation`, `wide_varlen_attention_implementation` | `eager`, `triton` | `eager` |
@@ -33,6 +33,13 @@ Set `model.model_config.dsa_indexer_loss: true` to train the Lightning Indexer.
 Select `triton` for both DSA indexer and attention on AMD ROCm, or `tilelang`
 for both on NVIDIA SM90+. Mixed backends are rejected. The objective requires
 `ulysses_size: 1` and `cp_size: 1`.
+
+## DeepSeek-V4 mHC on MLU
+
+Set `model.ops_implementation.mhc_implementation: liger_kernel` with the Cambricon
+build of Liger Kernel to run DeepSeek-V4 mHC on BF16 streams with `hc_mult=4`.
+The head computes gates in FP32 and uses Liger for the weighted reduction.
+Keep the default `eager` for FP32 streams or DeepSeek-V4.1 staggered mHC.
 
 ## DeepSeek-V4 mHC on ROCm
 

@@ -1875,11 +1875,11 @@ class OpsImplementationConfig:
             "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "liger_kernel"] = field(
         default="eager",
         metadata={
-            "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
+            "help": "Manifold-constrained Hyper-Connection implementation. 'liger_kernel' supports BF16 V4 on MLU. "
+            "'tilelang' enables the DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path "
             "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
