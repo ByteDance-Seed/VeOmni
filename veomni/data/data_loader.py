@@ -33,6 +33,8 @@ from .data_collator import (
 )
 from .dataset import (
     DynamicBatchingSizeDataset,
+    NonEmptyIterableDataset,
+    NonEmptyMappingDataset,
     _MapStyleSamplerWrapper,
     get_length_fn,
     get_length_fn_by_count_mode,
@@ -229,6 +231,11 @@ def build_native_dataloader(
             f"global_batch_size: {global_batch_size}, micro_batch_size: {micro_batch_size}, "
             f"num_micro_batch: {num_micro_batch}.\n"
             f"train_steps: {train_steps}."
+        )
+        dataset = (
+            NonEmptyIterableDataset(dataset)
+            if isinstance(dataset, IterableDataset)
+            else NonEmptyMappingDataset(dataset)
         )
         collate_fn = MakeMicroBatchCollator(num_micro_batch=num_micro_batch, internal_data_collator=collate_fn)
 

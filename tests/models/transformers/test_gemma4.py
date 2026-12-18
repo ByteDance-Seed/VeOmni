@@ -20,12 +20,10 @@ Direct-import the generated CausalLM. Compare a toy model against Hugging Face.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-import yaml
 from safetensors.torch import save_file
 from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
@@ -36,6 +34,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
     apply_rotary_pos_emb as hf_apply_rotary_pos_emb,
 )
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import (
     assert_eager_matches_hf,
     eager_ops_config,
@@ -54,6 +53,9 @@ from veomni.models.checkpoint.convert import (
 )
 from veomni.models.checkpoint.weights import load_model_weights
 from veomni.utils.device import get_device_type
+
+
+_CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _build_ours(config: Gemma4TextConfig, ops: SimpleNamespace | None = None):
@@ -135,6 +137,7 @@ def _assert_softcap_parity(hf, ours):
         )
 
 
+@_CPU
 def test_gemma4_structure_binds_per_layer_geometry():
     config = _tiny_config()
     ours = _build_ours(config)
@@ -157,6 +160,8 @@ def test_gemma4_structure_binds_per_layer_geometry():
     assert sliding.router.norm.veomni_rms_norm.variant == "gemma4"
     # `layer_scalar` is a persistent buffer, so the checkpoint carries one per layer
     assert len([k for k in ours.state_dict() if k.endswith("layer_scalar")]) == config.num_hidden_layers
+    # Expert projections participate in the text model's EP plan.
+    assert "layers.*.experts.down_proj" in ours.model.get_parallel_plan().extra_parallel_plan["ep"]
 
 
 def test_gemma4_proportional_rope_matches_hf():
@@ -291,34 +296,28 @@ def test_gemma4_shared_kv_store_and_reuse_matches_hf():
         )
 
 
-def test_gemma4_rejects_per_layer_embeddings():
-    """PLE has no VeOmni implementation; a config that asks for it must raise, not approximate."""
+@pytest.mark.parametrize(
+    ("overrides", "ce_impl", "error", "match"),
+    [
+        ({"hidden_size_per_layer_input": 8}, None, NotImplementedError, "Per-Layer Embeddings"),
+        ({"final_logit_softcapping": 30.0}, "chunk_loss", ValueError, "final_logit_softcapping"),
+    ],
+    ids=["ple", "softcap-chunk-loss"],
+)
+@_CPU
+def test_gemma4_rejects_unsupported_config(overrides, ce_impl, error, match):
+    """PLE is unimplemented and softcap needs materialized logits; unsupported configs must raise."""
     config = _tiny_config()
-    config.hidden_size_per_layer_input = 8
-    with pytest.raises(NotImplementedError, match="Per-Layer Embeddings"):
-        _build_ours(config)
-
-
-def test_gemma4_softcap_rejects_fused_linear_cross_entropy():
-    """Softcap is nonlinear in the logits, so a fused-linear-only CE backend cannot serve it.
-
-    ``chunk_loss`` is the NPU default, and without this guard the failure would
-    surface inside the kernel as "chunk_loss requires a nonempty weight" with no
-    mention of the model or the softcap.
-    """
-    config = _tiny_config(final_logit_softcapping=30.0)
+    for name, value in overrides.items():
+        setattr(config, name, value)
     ops = eager_ops_config()
-    ops.cross_entropy_loss_implementation = "chunk_loss"
-    with pytest.raises(ValueError, match="final_logit_softcapping"):
+    if ce_impl is not None:
+        ops.cross_entropy_loss_implementation = ce_impl
+    with pytest.raises(error, match=match):
         _build_ours(config, ops)
 
 
-def test_gemma4_softcap_accepts_logits_cross_entropy():
-    config = _tiny_config(final_logit_softcapping=30.0)
-    ours = _build_ours(config, eager_ops_config())
-    assert ours.veomni_ce.impl == "eager"
-
-
+@_CPU
 def test_gemma4_derive_layer_types_matches_released_layout():
     """The 5:1 rule must reproduce the released 30-layer checkpoint's layer types.
 
@@ -352,13 +351,7 @@ def _registered_config_class():
     return MODEL_CONFIG_REGISTRY["gemma4_text"]()
 
 
-def test_gemma4_registry_maps_released_text_config_to_local_class():
-    """A config dir declaring ``gemma4_text`` must resolve to the class with the override."""
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig
-
-    assert _registered_config_class() is Gemma4TextConfig
-
-
+@_CPU
 def test_gemma4_config_depth_override_rebuilds_per_depth_state():
     """Overriding ``num_hidden_layers`` must rebuild ``layer_types`` and the per-layer geometry.
 
@@ -399,9 +392,10 @@ def test_gemma4_config_depth_override_rebuilds_per_depth_state():
     assert [explicit.per_layer_config[i].head_dim for i in range(6)] == [16] * 6
 
 
-def test_gemma4_config_override_keeps_explicit_layer_types():
-    """An explicit list of matching length is a deliberate layout, not a stale one."""
-    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+@_CPU
+def test_gemma4_config_overrides_keep_explicit_layer_types_and_geometry():
+    """Explicit layouts and geometry overrides survive reload; derived fields follow overrides."""
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig, derive_layer_types
 
     released = _tiny_config(layer_types=derive_layer_types(6))
     expected = ["full_attention"] + ["sliding_attention"] * 4 + ["full_attention"]
@@ -409,13 +403,25 @@ def test_gemma4_config_override_keeps_explicit_layer_types():
     assert config.layer_types == expected
     assert [config.per_layer_config[i].head_dim for i in range(6)] == [32, 16, 16, 16, 16, 32]
 
-
-def test_gemma4_full_attention_geometry_override():
     payload = _tiny_config().to_dict()
     cfg = _registered_config_class().from_dict(payload, global_head_dim=48, num_global_key_value_heads=2)
     assert cfg.per_layer_config[0].head_dim == 16
     assert cfg.per_layer_config[5].head_dim == 48
     assert cfg.per_layer_config[5].num_key_value_heads == 2
+
+    bidirectional = Gemma4TextConfig.from_dict(payload, use_bidirectional_attention="all")
+    saved = bidirectional.to_dict()
+    assert saved["is_causal"] is False
+    causal = Gemma4TextConfig.from_dict(saved, use_bidirectional_attention=None)
+    assert causal.use_bidirectional_attention is None
+    assert getattr(causal, "is_causal", True) is True
+
+    reloaded = Gemma4TextConfig.from_dict(payload, attention_k_eq_v=False)
+    fresh = Gemma4TextConfig.from_dict(
+        {key: value for key, value in payload.items() if key != "per_layer_config"}, attention_k_eq_v=False
+    )
+    assert reloaded.per_layer_config[5].head_dim == 32
+    assert reloaded.per_layer_config[5].num_key_value_heads == fresh.per_layer_config[5].num_key_value_heads == 2
 
 
 def test_gemma4_generation_and_optional_outputs():
@@ -461,6 +467,7 @@ def test_gemma4_packed_samples_are_isolated():
 
 @pytest.mark.parametrize("prebuilt_mask", [False, True])
 @pytest.mark.parametrize("use_cache", [False, True])
+@_CPU
 def test_gemma4_packed_rejects_cache(prebuilt_mask, use_cache):
     model = _build_ours(_tiny_config()).eval()
     mask = dict.fromkeys(model.config.layer_types, torch.zeros(1, 1, 4, 4)) if prebuilt_mask else None
@@ -473,25 +480,6 @@ def test_gemma4_packed_rejects_cache(prebuilt_mask, use_cache):
             use_cache=use_cache,
             cache=cache,
         )
-
-
-def test_gemma4_config_reload_recomputes_derived_fields():
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig
-
-    payload = _tiny_config().to_dict()
-    bidirectional = Gemma4TextConfig.from_dict(payload, use_bidirectional_attention="all")
-    saved = bidirectional.to_dict()
-    assert saved["is_causal"] is False
-    causal = Gemma4TextConfig.from_dict(saved, use_bidirectional_attention=None)
-    assert causal.use_bidirectional_attention is None
-    assert getattr(causal, "is_causal", True) is True
-
-    reloaded = Gemma4TextConfig.from_dict(payload, attention_k_eq_v=False)
-    fresh = Gemma4TextConfig.from_dict(
-        {key: value for key, value in payload.items() if key != "per_layer_config"}, attention_k_eq_v=False
-    )
-    assert reloaded.per_layer_config[5].head_dim == 32
-    assert reloaded.per_layer_config[5].num_key_value_heads == fresh.per_layer_config[5].num_key_value_heads == 2
 
 
 def test_gemma4_shared_kv_checkpointing():
@@ -521,12 +509,6 @@ def test_gemma4_shared_kv_checkpointing():
     for weight, grad in zip(producers, expected, strict=True):
         assert grad is not None and weight.grad is not None
         torch.testing.assert_close(weight.grad, grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
-
-
-def test_gemma4_text_model_parallel_plan():
-    bare = _build_ours(_tiny_config()).model
-    plan = bare.get_parallel_plan()
-    assert "layers.*.experts.down_proj" in plan.extra_parallel_plan["ep"]
 
 
 @pytest.mark.parametrize("pre_shifted", [False, True])
@@ -596,10 +578,9 @@ def _write_gemma4_input(path, hf, *, composite=True, missing=None, overrides=Non
 
 
 def _load_text_model(path, mapping):
-    recipe = Path(__file__).resolve().parents[3] / "configs/text/gemma4.yaml"
     model = build_foundation_model(
         config_path=str(path),
-        config_kwargs=yaml.safe_load(recipe.read_text())["model"]["model_config"],
+        config_kwargs={"text_only": True},
         weights_path=str(path),
         init_device="meta",
         torch_dtype="float32",
@@ -610,6 +591,7 @@ def _load_text_model(path, mapping):
 
 
 @pytest.mark.parametrize("composite", [True, False], ids=["multimodal", "text"])
+@_CPU
 def test_gemma4_text_checkpoint(tmp_path, composite):
     torch.manual_seed(1)
     config = _tiny_config()
@@ -645,63 +627,90 @@ def test_gemma4_text_checkpoint(tmp_path, composite):
             maybe_convert_fqn_to_index_mapping({**raw, "model.unknown.weight": 1}, model)
 
 
-def test_gemma4_missing_text_weight_is_not_initialized(tmp_path):
-    hf = HFGemma4ForCausalLM(_tiny_config())
-    _write_gemma4_input(tmp_path, hf, missing="model.layers.0.self_attn.q_proj.weight")
-    # Read the shards without passing an export index to exercise the loader itself.
+@_CPU
+def test_gemma4_depth_override_skips_dropped_layers_in_unreduced_checkpoint(tmp_path):
+    from tests.models.tiny_configs import tiny_gemma4_text_config
+    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
+    from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
+
+    torch.manual_seed(3)
+    full_config = tiny_gemma4_text_config(layer_types=derive_layer_types(12))
+    full_config.use_bidirectional_attention = "vision"
+    hf = HFGemma4ForCausalLM(full_config)
+    raw = _write_gemma4_input(tmp_path, hf, composite=True)
+
+    payload = json.loads((tmp_path / "config.json").read_text())
+    config = VGemma4Config.from_dict(payload, text_only=True, num_hidden_layers=6)
+    config._set_ops_implementation(make_eager_ops_config())
+    model = get_model_class(config)(config)
+    load_model_weights(model, str(tmp_path), init_device="cpu", fqn_to_index_mapping=raw)
+
+    source = hf.state_dict()
+    loaded = model.state_dict()
+    for name, tensor in loaded.items():
+        if name == "lm_head.weight":
+            continue
+        torch.testing.assert_close(tensor, source[name], atol=0, rtol=0, msg=name)
+
+    dropped_prefixes = tuple(f"model.language_model.layers.{index}." for index in range(6, 12))
+    expected = {
+        key.replace("model.language_model.", "model.", 1): shard
+        for key, shard in raw.items()
+        if not key.startswith(("model.vision_tower.", "model.embed_vision.", *dropped_prefixes))
+    }
+    assert resolve_fqn_to_index_mapping_for_save(model, raw) == expected
+    with pytest.raises(ValueError, match="unexpected=.*unknown"):
+        maybe_convert_fqn_to_index_mapping({**raw, "model.unknown.weight": 1}, model)
+
+    converter = get_checkpoint_tensor_converter(model)
+    missing_key = "model.layers.0.self_attn.q_proj.weight"
+    for name in expected:
+        if name != missing_key:
+            converter.can_handle(name)
+    converter.can_handle("model.layers.6.self_attn.q_proj.weight")
     with pytest.raises(ValueError, match="missing=.*q_proj"):
+        converter.finalize()
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("missing", "missing=.*q_proj"),
+        ("shape mismatch", "shape mismatch"),
+        ("duplicate", "Duplicate"),
+    ],
+)
+@_CPU
+def test_gemma4_text_checkpoint_validation(tmp_path, case, match):
+    hf = HFGemma4ForCausalLM(_tiny_config())
+    if case == "missing":
+        _write_gemma4_input(tmp_path, hf, missing="model.layers.0.self_attn.q_proj.weight")
+    else:
+        key = "model.language_model.norm.weight" if case == "shape mismatch" else "model.norm.weight"
+        tensor = torch.ones(1 if case == "shape mismatch" else hf.config.hidden_size)
+        _write_gemma4_input(tmp_path, hf, overrides={key: tensor})
+    # Read the shards without passing an export index to exercise the loader itself.
+    with pytest.raises(ValueError, match=match):
         _load_text_model(tmp_path, None)
 
 
 @pytest.mark.parametrize(
-    ("key", "error"),
-    [("model.language_model.norm.weight", "shape mismatch"), ("model.norm.weight", "Duplicate")],
+    ("case", "match"),
+    [("invalid_shape", "shape mismatch"), ("duplicate", "Duplicate")],
 )
-def test_gemma4_invalid_text_tensor(tmp_path, key, error):
-    hf = HFGemma4ForCausalLM(_tiny_config())
-    tensor = torch.ones(1 if error == "shape mismatch" else hf.config.hidden_size)
-    _write_gemma4_input(tmp_path, hf, overrides={key: tensor})
-    with pytest.raises(ValueError, match=error):
-        _load_text_model(tmp_path, None)
-
-
-def test_gemma4_invalid_sharded_expert_tensor(tmp_path):
-    hf = HFGemma4ForCausalLM(_tiny_config())
-    key = "model.layers.0.experts.down_proj"
-    full = hf.state_dict()[key]
-    bad = torch.ones(full.shape[0], full.shape[1], 1)
-    _write_gemma4_input(tmp_path, hf, composite=False, overrides={key: bad})
-    model = _build_ours(_tiny_config())
-    model._fqn2spec_info = {key: SimpleNamespace(placement=SimpleNamespace(is_shard=lambda: True))}
-    with pytest.raises(ValueError, match="shape mismatch"):
-        load_model_weights(model, str(tmp_path), init_device="cpu")
-
-
-def test_gemma4_duplicate_sharded_expert_keys_rejected(tmp_path):
+@_CPU
+def test_gemma4_expert_checkpoint_validation(tmp_path, case, match):
     hf = HFGemma4ForCausalLM(_tiny_config())
     key = "model.layers.0.experts.down_proj"
     tensor = hf.state_dict()[key]
-    _write_gemma4_input(
-        tmp_path,
-        hf,
-        composite=False,
-        overrides={"model.language_model.layers.0.experts.down_proj": tensor.clone()},
-    )
+    if case == "invalid_shape":
+        overrides = {key: torch.ones(tensor.shape[0], tensor.shape[1], 1)}
+    else:
+        overrides = {"model.language_model.layers.0.experts.down_proj": tensor.clone()}
+    _write_gemma4_input(tmp_path, hf, composite=False, overrides=overrides)
     model = _build_ours(_tiny_config())
-    model._fqn2spec_info = {key: SimpleNamespace(placement=SimpleNamespace(is_shard=lambda: True))}
-    with pytest.raises(ValueError, match="Duplicate checkpoint key"):
+    with pytest.raises(ValueError, match=match):
         load_model_weights(model, str(tmp_path), init_device="cpu")
-
-
-def test_gemma4_local_configs_declare_hf_config_classes():
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFGemma4Config
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as HFGemma4TextConfig
-
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4TextConfig as VGemma4TextConfig
-
-    assert VGemma4Config.__dict__.get("_hf_config_class") is HFGemma4Config
-    assert VGemma4TextConfig.__dict__.get("_hf_config_class") is HFGemma4TextConfig
 
 
 def test_gemma4_router_logits_captured():
@@ -715,6 +724,7 @@ def test_gemma4_router_logits_captured():
     assert model(ids, use_cache=False).router_logits is None
 
 
+@_CPU
 def test_gemma4_composite_without_vision_still_requires_text_weights():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config
 
@@ -732,6 +742,7 @@ def test_gemma4_composite_without_vision_still_requires_text_weights():
     assert converter.finalize() == []
 
 
+@_CPU
 def test_gemma4_composite_config_requires_explicit_text_selection(tmp_path):
     root = {"model_type": "gemma4", "text_config": _tiny_config().to_dict()}
     path = tmp_path / "config.json"

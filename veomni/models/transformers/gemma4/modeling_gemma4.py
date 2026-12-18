@@ -869,6 +869,16 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 _VISION_PREFIXES = ("model.vision_tower.", "model.embed_vision.")
 
 
+def _is_removed_decoder_layer(name: str, num_hidden_layers: int) -> bool:
+    """Whether ``name`` belongs to a decoder layer dropped by a depth override."""
+    for prefix in ("model.language_model.layers.", "model.layers.", "layers."):
+        if name.startswith(prefix):
+            index, sep, _ = name[len(prefix) :].partition(".")
+            if sep and index.isdigit():
+                return int(index) >= num_hidden_layers
+    return False
+
+
 class _Gemma4TextCheckpoint:
     """Discard the two vision subtrees before reading them from multimodal shards."""
 
@@ -876,15 +886,22 @@ class _Gemma4TextCheckpoint:
         self.model = model
         self.seen = set()
         self.loaded = set()
+        self.num_hidden_layers = model.config.num_hidden_layers
+
+    def _is_removed_layer(self, name: str) -> bool:
+        return _is_removed_decoder_layer(name, self.num_hidden_layers)
+
+    def _is_skipped(self, name: str) -> bool:
+        return name.startswith(_VISION_PREFIXES) or self._is_removed_layer(name)
 
     def can_handle(self, name: str) -> bool:
         # Streaming loaders inspect keys more than once, including EP tensors
         # that never pass through convert() on an individual rank.
         self.seen.add(name)
-        return name.startswith(_VISION_PREFIXES)
+        return self._is_skipped(name)
 
     def should_skip_without_loading(self, name: str) -> bool:
-        return name.startswith(_VISION_PREFIXES)
+        return self._is_skipped(name)
 
     def can_handle_tensor(self, name: str, tensor: torch.Tensor) -> bool:
         # EP streaming supplies local slices; the parallel loader validates those.
@@ -894,14 +911,14 @@ class _Gemma4TextCheckpoint:
     def validate_full_tensor(self, name: str, tensor: torch.Tensor) -> None:
         # Whole-tensor loaders validate before ExtraParallel slicing can broadcast
         # a mismatched trailing dimension into the local parameter.
-        if name.startswith(_VISION_PREFIXES) or name not in self.model._text_shapes:
+        if self._is_skipped(name) or name not in self.model._text_shapes:
             return
         expected = self.model._text_shapes[name]
         if tensor.shape != expected:
             raise ValueError(f"Gemma4 shape mismatch for {name}: expected {expected}, got {tensor.shape}")
 
     def convert(self, name: str, tensor: torch.Tensor) -> ConvertedCheckpointTensor | None:
-        if name.startswith(_VISION_PREFIXES):
+        if self._is_skipped(name):
             return None
         if name in self.loaded:
             raise ValueError(f"Duplicate Gemma4 text weight: {name}")
@@ -915,10 +932,14 @@ class _Gemma4TextCheckpoint:
     def finalize(self) -> list[ConvertedCheckpointTensor]:
         # Catch incomplete source shards before the generic loader initializes
         # missing parameters. Native text-only checkpoints keep their own policy.
-        if getattr(self.model.config, "_from_composite_checkpoint", False) or any(
-            key.startswith(_VISION_PREFIXES) for key in self.seen
+        seen_text = {key for key in self.seen if not key.startswith(_VISION_PREFIXES)}
+        kept = {key for key in seen_text if not self._is_removed_layer(key)}
+        if (
+            getattr(self.model.config, "_from_composite_checkpoint", False)
+            or len(kept) != len(seen_text)
+            or any(key.startswith(_VISION_PREFIXES) for key in self.seen)
         ):
-            self.model._check_text_keys({key for key in self.seen if not key.startswith(_VISION_PREFIXES)})
+            self.model._check_text_keys(kept)
         return []
 
 
@@ -962,14 +983,24 @@ class Gemma4ForCausalLM(Gemma4PreTrainedModel, GenerationMixin):
     @staticmethod
     def _convert_fqn_to_index_mapping(fqn_to_index_mapping: dict[str, int], model) -> dict[str, int]:
         """Preserve original shard numbers when exporting the text-only HF index."""
+        num_hidden_layers = model.config.num_hidden_layers
         if not any(k.startswith(("model.language_model.", *_VISION_PREFIXES)) for k in fqn_to_index_mapping):
+            kept = {
+                key: index
+                for key, index in fqn_to_index_mapping.items()
+                if not _is_removed_decoder_layer(key, num_hidden_layers)
+            }
+            if len(kept) != len(fqn_to_index_mapping):
+                model._check_text_keys(set(kept))
+                return kept
             return fqn_to_index_mapping
         text = {k: v for k, v in fqn_to_index_mapping.items() if not k.startswith(_VISION_PREFIXES)}
         mapped = rename_checkpoint_keys(text, model)
         if len(mapped) != len(text):
             raise ValueError("Duplicate Gemma4 text keys after checkpoint prefix conversion.")
-        model._check_text_keys(set(mapped))
-        return mapped
+        kept = {key: index for key, index in mapped.items() if not _is_removed_decoder_layer(key, num_hidden_layers)}
+        model._check_text_keys(set(kept))
+        return kept
 
     @staticmethod
     def _softcap_log_probs(logits, labels, *, shift_labels=None, ignore_index=-100, temperature=1.0, **kwargs):

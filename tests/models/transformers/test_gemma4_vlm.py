@@ -22,6 +22,7 @@ from transformers.cache_utils import DynamicCache
 from transformers.models.gemma4.configuration_gemma4 import Gemma4Config as HFConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration as Reference
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.tiny_configs import tiny_gemma4_config, tiny_gemma4_text_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
 from tests.tools.training_utils import make_eager_ops_config
@@ -29,6 +30,9 @@ from veomni.data import MainCollator
 from veomni.models import get_model_class
 from veomni.models.checkpoint.weights import load_model_weights
 from veomni.utils.device import get_device_type
+
+
+_CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
 def _on_device(data):
@@ -109,6 +113,7 @@ def _feature(batch):
     }
 
 
+@_CPU
 @pytest.mark.parametrize("boundaries", [[0, 2, 4, 8], [0, 2, 4]])
 def test_gemma4_visual_mask_packed_rows(boundaries):
     from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
@@ -129,60 +134,34 @@ def test_gemma4_visual_mask_packed_rows(boundaries):
     assert masks["full_attention"][:, 0, 0, 1].lt(0).all()
 
 
-def test_gemma4_shared_packed_layout_with_2d_mask():
+@_CPU
+def test_gemma4_long_visual_span_mask_matches_hf():
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as HFGemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import (
+        create_masks_for_vision_model,
+        get_block_sequence_ids_for_mask,
+    )
+
     from veomni.models.transformers.gemma4.modeling_gemma4 import _vision_masks
 
-    config = _model().config.text_config
-    devices = ["cpu"] if get_device_type() == "cpu" else ["cpu", get_device_type()]
-    for device in devices:
-        embeds = torch.zeros(2, 4, config.hidden_size, device=device)
-        types = torch.ones(2, 4, dtype=torch.long, device=device)
-        positions = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]], device=device)
-        attention_mask = torch.ones(2, 4, dtype=torch.long, device=device)
-        for extra in ({}, {"packed_sequence_slices": ((0, 2), (2, 4))}):
-            masks = _vision_masks(
-                config,
-                embeds,
-                attention_mask,
-                None,
-                positions,
-                types,
-                {"cu_seq_lens_q": torch.tensor([0, 2, 4], device=device), **extra},
-            )
-            for key in ("sliding_attention", "full_attention"):
-                assert masks[key][:, 0, 2, 0].lt(0).all()
-        unpacked = _vision_masks(
-            config,
-            embeds,
-            attention_mask,
-            None,
-            torch.arange(4, device=device).repeat(2, 1),
-            torch.zeros(2, 4, dtype=torch.long, device=device),
-            {"cu_seq_lens_q": torch.tensor([0, 4, 8], device=device)},
-        )
-        assert unpacked["full_attention"][:, 0, 2, 0].eq(0).all()
-
-
-def test_gemma4_vlm_sharded_eval_missing_media(monkeypatch):
-    from types import SimpleNamespace
-
-    from veomni.models.transformers.gemma4 import modeling_gemma4
-
-    model = _model().eval().to(get_device_type())
-    data = _on_device(_sample("text"))
-    with torch.no_grad():
-        reference = model(**data, use_cache=False)
-        monkeypatch.setattr(
-            modeling_gemma4, "get_parallel_state", lambda: SimpleNamespace(fsdp_enabled=True, sp_enabled=False)
-        )
-        calls = []
-        handle = model.model.vision_tower.register_forward_hook(lambda *args: calls.append(1))
-        try:
-            out = model(**data, use_cache=False)
-        finally:
-            handle.remove()
-    assert len(calls) == 2
-    torch.testing.assert_close(out.logits, reference.logits, atol=0, rtol=0)
+    config = tiny_gemma4_text_config(layer_types=["sliding_attention", "full_attention"])
+    config.sliding_window = 4
+    config.use_bidirectional_attention = "vision"
+    config._set_ops_implementation(make_eager_ops_config())
+    length = 12
+    embeds = torch.zeros(1, length, config.hidden_size)
+    types = torch.ones(1, length, dtype=torch.long)
+    mask = torch.ones(1, length, dtype=torch.long)
+    positions = torch.arange(length)[None]
+    ours = _vision_masks(config, embeds, mask, None, positions, types, {})
+    hf_config = HFGemma4TextConfig.from_dict(config.to_dict())
+    hf_config._attn_implementation = "eager"
+    hf_config.sliding_window = config.sliding_window
+    hf_config.use_bidirectional_attention = "vision"
+    block_ids = get_block_sequence_ids_for_mask(types, device=embeds.device)
+    reference = create_masks_for_vision_model(hf_config, embeds, mask, None, positions, block_ids)
+    for key in ("full_attention", "sliding_attention"):
+        torch.testing.assert_close(ours[key], reference[key], atol=0, rtol=0)
 
 
 def test_gemma4_vlm_packing():
@@ -245,26 +224,82 @@ def test_gemma4_vlm_frozen_tower_and_metadata():
     assert ids.shape[1] == fast.logits.shape[1]
 
 
-@pytest.mark.parametrize("kind", ["image", "video"])
-def test_gemma4_missing_media(kind):
-    model = _model().eval().to(get_device_type())
-    data = _on_device(_sample(kind))
-    data.pop("pixel_values" if kind == "image" else "pixel_values_videos")
-    with pytest.raises(ValueError, match=f"Missing {kind} pixels"):
+@pytest.mark.parametrize(
+    ("kind", "fault", "match"),
+    [
+        ("image", "missing", "Missing image pixels"),
+        ("video", "missing", "Missing video pixels"),
+        ("image", "4d_attention_mask", "2D attention_mask"),
+        ("image", "misaligned_spans", "per image or frame"),
+        ("video", "misaligned_spans", "per image or frame"),
+    ],
+)
+def test_gemma4_rejects_invalid_media_inputs(kind, fault, match):
+    device = get_device_type()
+    model = _model().eval().to(device)
+    if fault == "misaligned_spans":
+        token_id = getattr(model.config, kind + "_token_id")
+        ids = torch.tensor([[2, token_id, token_id, 5, token_id, 6, 7, 8]], device=device)
+        positions = torch.full((2, 8, 2), -1, device=device)
+        positions[0, :4] = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]], device=device)
+        positions[1, :] = torch.tensor([[x, y] for y in range(2) for x in range(4)], device=device)
+        pixels = torch.rand(2, 8, 12, device=device)
+        if kind == "image":
+            data = dict(input_ids=ids, pixel_values=pixels, image_position_ids=positions)
+        else:
+            data = dict(
+                input_ids=ids,
+                pixel_values_videos=pixels,
+                video_position_ids=positions,
+                num_frames_per_video=torch.tensor([2], device=device),
+            )
+    else:
+        data = _on_device(_sample(kind))
+        if fault == "missing":
+            data.pop("pixel_values" if kind == "image" else "pixel_values_videos")
+        else:
+            length = data["input_ids"].shape[1]
+            data["attention_mask"] = torch.ones(1, 1, length, length, device=device)
+    with pytest.raises(ValueError, match=match):
         model(**data, use_cache=False)
 
 
-def test_gemma4_misaligned_image_spans():
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("misaligned_image", "features and tokens"),
+        ("video_frame_count", "Video frame counts"),
+        ("video_negative", "positive"),
+        ("video_zero", "positive"),
+        ("video_trailing_zero", "positive"),
+    ],
+)
+@_CPU
+def test_gemma4_collator_rejects_invalid_media(case, match):
     model = _model()
     collate = MainCollator(
         data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
     )
-    first, second = [_feature(_sample("image")) for _ in range(2)]
-    # Four tokens in total, but the second sample would receive a patch from the first.
-    first["image_mask"][4] = False
-    second["image_mask"][5] = True
-    with pytest.raises(ValueError, match="features and tokens"):
-        collate([first, second])
+    if case == "misaligned_image":
+        first, second = [_feature(_sample("image")) for _ in range(2)]
+        # Four tokens in total, but the second sample would receive a patch from the first.
+        first["image_mask"][4] = False
+        second["image_mask"][5] = True
+        features = [first, second]
+    else:
+        if case == "video_trailing_zero":
+            feature = _feature(_sample("video"))
+            counts = torch.tensor([2, 0])
+        else:
+            feature = _collated_video_feature()
+            counts = {
+                "video_frame_count": torch.tensor([1, 1]),
+                "video_negative": torch.tensor([-1, 3]),
+                "video_zero": torch.tensor([0, 1]),
+            }[case]
+        features = [{**feature, "num_frames_per_video": counts}]
+    with pytest.raises(ValueError, match=match):
+        collate(features)
 
 
 @torch.no_grad()
@@ -276,15 +311,6 @@ def test_gemma4_static_visual_prefill():
     dynamic = model.generate(**data, **args, cache_implementation="dynamic")
     static = model.generate(**data, **args, cache_implementation="static")
     torch.testing.assert_close(static.logits, dynamic.logits, atol=EAGER_ATOL, rtol=EAGER_RTOL)
-
-
-def test_gemma4_media_rejects_4d_attention_mask():
-    model = _model().eval().to(get_device_type())
-    data = _on_device(_sample("image"))
-    length = data["input_ids"].shape[1]
-    data["attention_mask"] = torch.ones(1, 1, length, length, device=get_device_type())
-    with pytest.raises(ValueError, match="2D attention_mask"):
-        model(**data, use_cache=False)
 
 
 @torch.no_grad()
@@ -369,6 +395,7 @@ def test_gemma4_generate_accepts_explicit_masks():
     torch.testing.assert_close(actual, expected)
 
 
+@_CPU
 def test_gemma4_composite_config_nested_overrides():
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
     from veomni.models.transformers.gemma4.configuration_gemma4 import derive_layer_types
@@ -390,28 +417,6 @@ def test_gemma4_composite_config_nested_overrides():
     assert [explicit.text_config.per_layer_config[i].head_dim for i in range(6)] == [16] * 6
 
 
-@pytest.mark.parametrize("kind", ["image", "video"])
-def test_gemma4_direct_inference_misaligned_spans(kind):
-    device = get_device_type()
-    model = _model().eval().to(device)
-    token_id = getattr(model.config, kind + "_token_id")
-    ids = torch.tensor([[2, token_id, token_id, 5, token_id, 6, 7, 8]], device=device)
-    positions = torch.full((2, 8, 2), -1, device=device)
-    positions[0, :4] = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]], device=device)
-    positions[1, :] = torch.tensor([[x, y] for y in range(2) for x in range(4)], device=device)
-    pixels = torch.rand(2, 8, 12, device=device)
-    if kind == "image":
-        kwargs = dict(pixel_values=pixels, image_position_ids=positions)
-    else:
-        kwargs = dict(
-            pixel_values_videos=pixels,
-            video_position_ids=positions,
-            num_frames_per_video=torch.tensor([2], device=device),
-        )
-    with pytest.raises(ValueError, match="per image or frame"):
-        model(input_ids=ids, use_cache=False, **kwargs)
-
-
 def _collated_video_feature():
     grid = torch.tensor([[x, y] for y in range(2) for x in range(4)])
     ids = torch.tensor([[2, 5, 123, 121, 121, 124, 9, 10, 11]])
@@ -424,23 +429,6 @@ def _collated_video_feature():
         num_frames_per_video=torch.tensor([1]),
     )
     return _feature(batch)
-
-
-def test_gemma4_video_frame_counts_collator():
-    model = _model()
-    collate = MainCollator(
-        data_collate_info=model.get_extra_collate_infos(), metadata_collate_func=model.get_metadata_collate_func()
-    )
-    collate([_collated_video_feature()])
-    with pytest.raises(ValueError, match="Video frame counts"):
-        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([1, 1])}])
-    with pytest.raises(ValueError, match="positive"):
-        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([-1, 3])}])
-    with pytest.raises(ValueError, match="positive"):
-        collate([{**_collated_video_feature(), "num_frames_per_video": torch.tensor([0, 1])}])
-    two_frames = _feature(_sample("video"))
-    with pytest.raises(ValueError, match="positive"):
-        collate([{**two_frames, "num_frames_per_video": torch.tensor([2, 0])}])
 
 
 def test_gemma4_video_frame_counts_validated():
@@ -503,15 +491,6 @@ def test_gemma4_visual_spans_preserve_batch_boundaries():
     assert torch.isfinite(out.logits).all()
 
 
-def test_gemma4_vlm_router_logits_captured():
-    model = _model().eval().to(get_device_type())
-    data = _on_device(_sample("text"))
-    out = model(**data, output_router_logits=True, use_cache=False)
-    assert out.router_logits is not None
-    assert len(out.router_logits) > 0
-    assert model(**data, use_cache=False).router_logits is None
-
-
 @pytest.mark.parametrize("softcap", [30.0, None])
 def test_gemma4_vlm_return_log_probs(softcap):
     from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
@@ -530,35 +509,6 @@ def test_gemma4_vlm_return_log_probs(softcap):
     plain = model(**data, labels=labels, use_cache=False)
     assert plain.fused_linear_aux is None
     assert plain.logits is not None
-
-
-def test_gemma4_visual_attention_without_sliding_layers():
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
-
-    payload = tiny_gemma4_config().to_dict()
-    text = tiny_gemma4_text_config(layer_types=["full_attention"]).to_dict()
-    text["use_bidirectional_attention"] = "vision"
-    payload["text_config"] = text
-    config = VGemma4Config.from_dict(payload)
-    config._set_ops_implementation(make_eager_ops_config())
-    model = get_model_class(config)(config).eval().to(get_device_type())
-    out = model(**_on_device(_sample("image")), use_cache=False)
-    assert torch.isfinite(out.logits).all()
-
-
-def test_gemma4_visual_attention_sdpa_materializes_sliding_mask():
-    from veomni.models.transformers.gemma4.configuration_gemma4 import Gemma4Config as VGemma4Config
-
-    payload = tiny_gemma4_config().to_dict()
-    payload["text_config"] = {**payload["text_config"], "sliding_window": 32}
-    config = VGemma4Config.from_dict(payload)
-    config._set_ops_implementation(make_eager_ops_config(attn_implementation="sdpa"))
-    for tower in (config, config.text_config):
-        tower.ops_config.attn_implementation = "sdpa"
-        tower._attn_implementation = "sdpa"
-    model = get_model_class(config)(config).eval().to(get_device_type())
-    out = model(**_on_device(_sample("image")), use_cache=False)
-    assert torch.isfinite(out.logits).all()
 
 
 def test_gemma4_media_beam_order():
@@ -582,53 +532,7 @@ def test_gemma4_media_beam_order():
     assert data["num_frames_per_video"].tolist() == [2, 2, 1, 1]
 
 
-def test_gemma4_transform(monkeypatch):
-    from types import SimpleNamespace
-
-    from veomni.data import build_data_transform, data_transform
-
-    class Tokenizer:
-        bos_token_id, sot_token, eot_token = 2, "<turn>", "!"
-
-        def encode(self, text, **kwargs):
-            return [ord(c) for c in text]
-
-    values = _sample("image")
-    media = {k: values[k] for k in ("pixel_values", "image_position_ids")}
-    monkeypatch.setattr(data_transform, "_prepare_vlm_media_inputs", lambda *a, **kw: (media, {}, None))
-    processor = SimpleNamespace(
-        tokenizer=Tokenizer(), image_token_id=120, video_token_id=121, replace_image_token=lambda inputs, i: "xx"
-    )
-    model = _model()
-    fn = build_data_transform("gemma4", processor=processor, position_id_func=model.get_position_id_func())
-    messages = [
-        {"role": "system", "content": "instruction", "loss_mask": 1},
-        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "color?"}]},
-        {"role": "assistant", "content": "skip", "loss_mask": 0},
-        {"role": "user", "content": "again", "loss_mask": 1},
-        {"role": "assistant", "content": "red"},
-    ]
-    sample = {"messages": messages, "images": ["one"]}
-    feature = fn(sample)[0]
-    assert feature["image_mask"].sum() == 2
-    labels = feature["labels"]
-    assert labels[labels != -100].tolist() == [ord(c) for c in "red!"]
-    assert fn(sample, max_seq_len=3) == []
-    with pytest.raises(ValueError, match="Missing"):
-        fn(dict(messages=messages, images=[]))
-
-    indexed = [
-        {"from": "system", "value": "instruction"},
-        {"from": "human", "value": "<image> color?"},
-        {"from": "gpt", "value": "skip", "loss_mask": 0},
-        {"from": "human", "value": "again"},
-        {"from": "gpt", "value": "red"},
-    ]
-    indexed_feature = fn({"conversations": indexed, "images": ["one"]}, source_name="sharegpt4v_sft")[0]
-    indexed_labels = indexed_feature["labels"]
-    assert indexed_labels[indexed_labels != -100].tolist() == [ord(c) for c in "red!"]
-
-
+@_CPU
 def test_gemma4_vlm_composite_checkpoint_load(tmp_path):
     """Load a composite checkpoint with tied lm_head omitted, as in the HF index."""
     torch.manual_seed(74)

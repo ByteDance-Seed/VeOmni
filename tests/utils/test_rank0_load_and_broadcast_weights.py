@@ -4,6 +4,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -595,57 +596,65 @@ def test_load_dist_model_weights_matches_standard(tmp_path: Path) -> None:
     assert result.returncode == 0
 
 
-def _rank0_validation_error_worker(rank, world_size, weights_path, mode, port, queue):
+def _rank0_validation_error_worker(rank, world_size, weights_root, port, queue):
     import veomni.models.checkpoint.weights as weights_mod
-
-    class _Converter:
-        def can_handle(self, name):
-            return False
-
-        def convert(self, name, tensor):
-            raise AssertionError("convert should not be called")
-
-        def finalize(self):
-            if mode == "finalize":
-                raise ValueError("finalize failure")
-            return []
-
-        def validate_full_tensor(self, name, tensor):
-            if mode == "validate" and tuple(tensor.shape) != (2, 4):
-                raise ValueError(f"shape mismatch for {name}: {tuple(tensor.shape)}")
-
-    class _Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.weight = nn.Parameter(torch.zeros(2, 4))
-
-        @staticmethod
-        def _create_checkpoint_tensor_converter(model):
-            return _Converter()
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-    weights_mod.get_parallel_state = lambda: SimpleNamespace(global_rank=rank)
-    weights_mod._get_communication_device = lambda init_device: torch.device("cpu")
+    results = []
     try:
-        rank0_load_and_broadcast_weights(_Model(), weights_path, init_device="cpu")
-        queue.put((rank, "no-error"))
-    except Exception as exc:
-        queue.put((rank, f"{type(exc).__name__}: {exc}"))
+        with (
+            mock.patch.object(weights_mod, "get_device_type", return_value="cpu"),
+            use_parallel_state(SimpleNamespace(global_rank=rank)),
+        ):
+            for mode in ("validate", "finalize"):
+
+                class _Converter:
+                    def can_handle(self, name):
+                        return False
+
+                    def convert(self, name, tensor):
+                        raise AssertionError("convert should not be called")
+
+                    def finalize(self, _mode=mode):
+                        if _mode == "finalize":
+                            raise ValueError("finalize failure")
+                        return []
+
+                    def validate_full_tensor(self, name, tensor, _mode=mode):
+                        if _mode == "validate" and tuple(tensor.shape) != (2, 4):
+                            raise ValueError(f"shape mismatch for {name}: {tuple(tensor.shape)}")
+
+                class _Model(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.weight = nn.Parameter(torch.zeros(2, 4))
+
+                    @staticmethod
+                    def _create_checkpoint_tensor_converter(model):
+                        return _Converter()
+
+                weights_path = os.path.join(weights_root, mode)
+                try:
+                    rank0_load_and_broadcast_weights(_Model(), weights_path, init_device="cpu")
+                    results.append("no-error")
+                except Exception as exc:
+                    results.append(f"{type(exc).__name__}: {exc}")
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+    queue.put((rank, results))
 
 
-@pytest.mark.parametrize("mode", ["validate", "finalize"])
-def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path, mode: str) -> None:
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path) -> None:
     import torch.multiprocessing as torch_mp
 
-    weights_path = tmp_path / mode
-    weights_path.mkdir()
-    tensor = torch.ones(2, 1) if mode == "validate" else torch.ones(2, 4)
-    save_file({"weight": tensor}, str(weights_path / "model.safetensors"))
+    for mode, tensor in (("validate", torch.ones(2, 1)), ("finalize", torch.ones(2, 4))):
+        path = tmp_path / mode
+        path.mkdir()
+        save_file({"weight": tensor}, str(path / "model.safetensors"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -654,7 +663,7 @@ def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path, m
     procs = [
         ctx.Process(
             target=_rank0_validation_error_worker,
-            args=(rank, 2, str(weights_path), mode, port, queue),
+            args=(rank, 2, str(tmp_path), port, queue),
         )
         for rank in range(2)
     ]
@@ -670,10 +679,11 @@ def test_rank0_load_and_broadcast_propagates_validation_errors(tmp_path: Path, m
             if proc.is_alive():
                 proc.terminate()
                 proc.join()
-    expected = "shape mismatch" if mode == "validate" else "finalize failure"
     for rank in range(2):
-        assert results[rank].startswith("ValueError:"), results[rank]
-        assert expected in results[rank]
+        assert results[rank][0].startswith("ValueError:"), results[rank]
+        assert "shape mismatch" in results[rank][0]
+        assert results[rank][1].startswith("ValueError:"), results[rank]
+        assert "finalize failure" in results[rank][1]
 
 
 if __name__ == "__main__":

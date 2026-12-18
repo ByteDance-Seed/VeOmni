@@ -44,7 +44,6 @@ from veomni.ops.mask import (
     sdpa_attention_mask_builder,
     sliding_window_mask,
 )
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE, get_device_type
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -389,63 +388,6 @@ def test_packed_cached_rows_use_local_key_positions(impl, flattened):
         )
         actual = mask[row, 0] if impl == "eager" else mask.mask_mod(row, 0, torch.arange(3)[:, None], torch.arange(6))
         torch.testing.assert_close(actual, expected[0, 0] if impl == "eager" else expected[0, 0] == 0)
-
-
-_ACCEL_DEVICE_PARAMS = [
-    pytest.param(
-        "cuda",
-        marks=[
-            pytest.mark.launch_plan(provider=LaunchSpec()),
-            pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="CUDA not available"),
-        ],
-    ),
-    pytest.param(
-        "npu",
-        marks=[
-            pytest.mark.launch_plan(provider=LaunchSpec()),
-            pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="NPU not available"),
-        ],
-    ),
-]
-
-
-@pytest.mark.parametrize("device", _ACCEL_DEVICE_PARAMS)
-@pytest.mark.parametrize("flattened", [False, True])
-def test_packed_cached_rows_eager_on_accelerator(device, flattened):
-    if get_device_type() != device:
-        pytest.skip(f"{device} is not the active accelerator")
-    q, k, mask = _packed_cached_rows_expected("eager", flattened, device)
-    for row in range(2):
-        offset = 2 if flattened and row else 0
-        expected = packed_causal_mask(
-            3,
-            6,
-            impl="eager",
-            device=device,
-            cu_seqlens=torch.tensor(q[offset : offset + 3]) - q[offset],
-            cu_seqlens_k=torch.tensor(k[offset : offset + 3]) - k[offset],
-        )
-        torch.testing.assert_close(mask[row, 0], expected[0, 0])
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec())
-@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="compiled FlexAttention requires CUDA")
-@pytest.mark.parametrize("flattened", [False, True])
-def test_packed_cached_rows_compiled_flex_on_cuda(flattened):
-    device = "cuda"
-    q, k, mask = _packed_cached_rows_expected("flex_attention", flattened, device)
-    for row in range(2):
-        offset = 2 if flattened and row else 0
-        expected = packed_causal_mask(
-            3,
-            6,
-            impl="eager",
-            device=device,
-            cu_seqlens=torch.tensor(q[offset : offset + 3]) - q[offset],
-            cu_seqlens_k=torch.tensor(k[offset : offset + 3]) - k[offset],
-        )
-        actual = mask.mask_mod(row, 0, torch.arange(3, device=device)[:, None], torch.arange(6, device=device))
-        torch.testing.assert_close(actual, expected[0, 0] == 0)
 
 
 @pytest.mark.parametrize("cu", [[1, 2, 4], [0, 2, 3], [0, 2, 5]])

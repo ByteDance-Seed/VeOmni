@@ -52,6 +52,44 @@ def test_make_micro_batch_collator_splits_partial_final_batch():
     assert [len(micro_batch) for micro_batch in collator(undersized_batch)] == [1]
 
 
+def test_fixed_batch_wrappers_skip_empty_transform_results():
+    from torch.utils.data import Dataset, IterableDataset
+
+    from veomni.data.dataset import NonEmptyIterableDataset, NonEmptyMappingDataset
+
+    class _Mapping(Dataset):
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            return [] if index == 0 else [{"index": index}]
+
+    mapping = NonEmptyMappingDataset(_Mapping())
+    assert len(mapping) == 3
+    assert mapping[0] == [{"index": 1}]
+    assert mapping[1] == [{"index": 1}]
+    assert mapping[2] == [{"index": 2}]
+
+    class _EmptyMapping(Dataset):
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            return []
+
+    with pytest.raises(ValueError, match="All transformed samples are empty"):
+        NonEmptyMappingDataset(_EmptyMapping())[0]
+
+    class _Iterable(IterableDataset):
+        def __iter__(self):
+            yield []
+            yield [{"index": 1}]
+            yield []
+            yield [{"index": 2}]
+
+    assert list(NonEmptyIterableDataset(_Iterable())) == [[{"index": 1}], [{"index": 2}]]
+
+
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
     import veomni.data.data_collator as m
 
