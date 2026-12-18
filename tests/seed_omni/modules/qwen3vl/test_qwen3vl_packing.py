@@ -69,10 +69,10 @@ def test_packed_train_graph_is_a_dag_of_pack_nodes():
     spec = yaml.safe_load((_cfg_dir() / "packed/graph_train.yaml").read_text())
     graph = TrainingGraph(spec)
     names = [node.name for node in graph.iter_nodes()]
-    assert names[0] == "qwen3vl_text_encoder.pack_encode"
-    assert "qwen3vl_vision.pack_encode" in names
-    assert "qwen3vl_llm.pack_forward" in names
-    assert "qwen3vl_text_encoder.pack_decode" in names
+    assert names[0] == "qwen3vl_text_encoder.encode"
+    assert "qwen3vl_vision.forward" in names
+    assert "qwen3vl_llm.forward" in names
+    assert "qwen3vl_text_encoder.decode" in names
 
 
 def test_pack_qwen3vl_conversations_expands_variable_vision_and_skips_dummies():
@@ -145,7 +145,7 @@ def test_pack_qwen3vl_masks_sample_boundary_labels():
     """Each packed sample's first label is IGNORE, whatever the template emitted.
 
     The shift is global over the packed sequence, so an unmasked first label would
-    make sample k-1's last position predict a token ``packed_cu_seqlens`` already
+    make sample k-1's last position predict a token ``cu_seqlens`` already
     cut attention at. These samples train every token (no masked leading marker),
     which is exactly the case the chat template would otherwise be covering up.
     """
@@ -211,9 +211,7 @@ def test_shift_packed_labels_pads_ignore():
 
 
 def test_qwen3vl_packed_preprocessor_writes_batch_keys():
-    preprocessor = Qwen3VLTextEncoderPreprocessor(
-        Qwen3VLChatTemplate(_FakeTokenizer()), packed_preprocess=True, spatial_merge_size=2
-    )
+    preprocessor = Qwen3VLTextEncoderPreprocessor(Qwen3VLChatTemplate(_FakeTokenizer()), spatial_merge_size=2)
     pixels = torch.ones(16, 8)
     conversation = [
         [
@@ -230,7 +228,7 @@ def test_qwen3vl_packed_preprocessor_writes_batch_keys():
         ]
     ]
     batch = {"conversation_list": conversation}
-    preprocessor(batch, inference=False)
+    preprocessor(batch, inference=False, hook_prefix="packed")
     assert PACKED_INPUT_IDS in batch
     assert VISUAL_POS_MASK in batch
     # One real image plus the FSDP-anchor placeholder each sample carries.
@@ -239,10 +237,10 @@ def test_qwen3vl_packed_preprocessor_writes_batch_keys():
 
 
 def test_qwen3vl_packed_preprocessor_keeps_conversation_list_on_inference():
-    preprocessor = Qwen3VLTextEncoderPreprocessor(Qwen3VLChatTemplate(_FakeTokenizer()), packed_preprocess=True)
+    preprocessor = Qwen3VLTextEncoderPreprocessor(Qwen3VLChatTemplate(_FakeTokenizer()))
     conversation = [[ConversationItem(type="text", value="hi", role="user")]]
     batch = {"conversation_list": conversation}
-    preprocessor(batch, inference=True)
+    preprocessor(batch, inference=True, hook_prefix="packed")
     assert batch["conversation_list"] is conversation
     assert PACKED_INPUT_IDS not in batch
 
@@ -254,10 +252,8 @@ def test_packed_samples_survive_omni_preprocess_and_collation():
     from veomni.data.seed_omni.collator import SeedOmniCollator
     from veomni.models.seed_omni.processing_omni import OmniProcessor
 
-    preprocessor = Qwen3VLTextEncoderPreprocessor(
-        Qwen3VLChatTemplate(_FakeTokenizer()), packed_preprocess=True, spatial_merge_size=2
-    )
-    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor})
+    preprocessor = Qwen3VLTextEncoderPreprocessor(Qwen3VLChatTemplate(_FakeTokenizer()), spatial_merge_size=2)
+    processor = OmniProcessor({"qwen3vl_text_encoder": preprocessor}, hook_prefix="packed")
 
     def _sample() -> list[ConversationItem]:
         return [
@@ -281,7 +277,7 @@ def test_packed_samples_survive_omni_preprocess_and_collation():
     assert tuple(batch[VISUAL_POS_MASK].shape) == (1, 2 * per_sample)
     # One varlen segment per sample, rebuilt by the collator.
     assert batch[PACKED_CU_SEQLENS].tolist() == [0, per_sample, 2 * per_sample]
-    assert batch["packed_max_length"] == per_sample
+    assert batch["max_length"] == per_sample
     # Per-visual rows and the scalar both accumulate.
     assert batch[VISUAL_IS_REAL].tolist() == [True, True]
     assert tuple(batch[IMAGE_GRID_THW].shape) == (2, 3)
@@ -383,7 +379,7 @@ def test_packed_collation_keeps_each_samples_visual_flags():
 
 def test_packed_collation_masks_each_sample_boundary_label():
     """`shift_packed_labels` shifts globally, so sample k's first label would become
-    the target of sample k-1's last position — a pair `packed_cu_seqlens` cut
+    the target of sample k-1's last position — a pair `cu_seqlens` cut
     attention between. The collator masks those positions itself instead of relying
     on the chat template happening to emit a masked leading marker."""
     from veomni.data.seed_omni.collator import SeedOmniCollator

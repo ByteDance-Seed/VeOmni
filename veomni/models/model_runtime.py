@@ -150,12 +150,16 @@ class VeOmniModelRuntime:
         self.args = args
         self.model_name = model_name
         self.train_args = train
+        prepare_model_setup = getattr(train, "_prepare_model_setup", None)
+        model_setup = prepare_model_setup(args) if callable(prepare_model_setup) else None
         self.model_assets = []
         self.setup()
-        with use_parallel_state(self.model_name):
+        with use_parallel_state(self.parallel_state_name):
             self._build_model()
             self._freeze_model_module()
             self._build_parallelized_model()
+            if model_setup is not None:
+                model_setup(self.model)
             self._build_optimizer()
         self._build_model_assets()
         self.build_checkpoint()
@@ -193,8 +197,13 @@ class VeOmniModelRuntime:
             raise AttributeError(f"{type(self).__name__}.model is not built yet.")
         return model.train(mode)
 
+    @property
+    def parallel_state_name(self) -> str:
+        """Registry key for this runtime's :class:`ParallelState`."""
+        return self.model_name
+
     def setup(self) -> None:
-        """Build this model's device mesh and register it under :attr:`model_name`.
+        """Build this model's device mesh and register it under :attr:`parallel_state_name`.
 
         The process group itself is job-bound and must already be initialised by
         :meth:`BaseTrainer._setup`; this only derives the model's own
@@ -203,7 +212,7 @@ class VeOmniModelRuntime:
         """
         from ..distributed.parallel_state import init_parallel_state_from_config
 
-        init_parallel_state_from_config(self.mesh_accelerator, self.model_name)
+        init_parallel_state_from_config(self.mesh_accelerator, self.parallel_state_name)
 
     @property
     def parallel_state(self):
@@ -213,7 +222,7 @@ class VeOmniModelRuntime:
         single source of truth, so a state re-registered mid-job is picked up
         instead of silently serving a stale mesh.
         """
-        return get_parallel_state_by_name(self.model_name)
+        return get_parallel_state_by_name(self.parallel_state_name)
 
     @property
     def unwrapped_module(self) -> torch.nn.Module:
@@ -513,6 +522,7 @@ class VeOmniModelRuntime:
             muon_expert_zero_comm=muon_expert_zero_comm,
             low_precision_all_gather=args.accelerator.fsdp_config.low_precision_all_gather,
             expert_fsdp_shard_dim=args.accelerator.fsdp_config.expert_fsdp_shard_dim,
+            singleton_grad_scaling_groups=getattr(self.train_args, "_singleton_grad_scaling_groups", ()),
             low_precision_reduce_scatter_comm=args.accelerator.fsdp_config.low_precision_reduce_scatter_comm,
             low_precision_reduce_scatter_min_bytes=args.accelerator.fsdp_config.low_precision_reduce_scatter_min_bytes,
             compile_config=compile_config,
@@ -665,7 +675,7 @@ class VeOmniModelRuntime:
         """Clip this model's gradients under its own parallelism and return the norm."""
         if max_norm is None:
             max_norm = self.args.optimizer.max_grad_norm
-        with use_parallel_state(self.model_name):
+        with use_parallel_state(self.parallel_state_name):
             return veomni_clip_grad_norm(self.model, max_norm)
 
     def build_checkpoint(self) -> None:

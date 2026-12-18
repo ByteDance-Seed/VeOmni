@@ -37,8 +37,9 @@ from ..arguments.arguments_types import (
 from ..models import load_model_weights, load_model_weights_ep_sharded, rank0_load_and_broadcast_weights
 from ..ops.qat._hardware import reject_qat_without_native_bf16
 from ..utils import logging, recompute_utils
-from ..utils.device import IS_NPU_AVAILABLE, get_device_type
+from ..utils.device import IS_NPU_AVAILABLE, get_device_id, get_device_type
 from .checkpoint import CheckpointFunction
+from .fsdp2.grad_scaling import configure_singleton_gradient_scaling
 from .fsdp2.reduce_scatter import (
     ReduceScatterTransportPolicy,
     register_fp32_reduce_scatter_with_low_precision_transport,
@@ -616,6 +617,7 @@ def parallelize_model_fsdp2(
     should_skip_hf_weight_load: bool = False,
     *,
     low_precision_reduce_scatter_min_bytes: int = DEFAULT_HCCL_REDUCE_SCATTER_MIN_BYTES,
+    singleton_grad_scaling_groups: Sequence[str] = (),
     **kwargs,
 ) -> "nn.Module":
     """
@@ -1043,7 +1045,15 @@ def parallelize_model_fsdp2(
                 if IS_NPU_AVAILABLE and (
                     transport_reduction_scales is None or not extra_parallel_transport_enabled[para]
                 ):
-                    _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
+                    para_kwargs = extra_parallel_fsdp_kwargs[para]
+                    para_mp_policy = para_kwargs.get("mp_policy")
+                    if para not in singleton_grad_scaling_groups or not configure_singleton_gradient_scaling(
+                        _para_mod,
+                        mesh_size=para_kwargs["mesh"].size(),
+                        reduce_dtype=para_mp_policy.reduce_dtype if para_mp_policy is not None else None,
+                        gradient_divide_factor=gradient_divide_factor,
+                    ):
+                        _para_mod.set_reduce_scatter_divide_factor(gradient_divide_factor)
                 elif transport_reduction_scales is None:
                     _configure_extra_parallel_reduce_scatter(
                         _para_mod,
@@ -1194,7 +1204,12 @@ def parallelize_model_fsdp2(
             logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
     if materialize_device == "cpu":
-        _move_buffers_to_device(model, get_device_type())
+        accelerator_type = get_device_type()
+        _move_buffers_to_device(model, accelerator_type)
+        if enable_fsdp_cpu_offload and accelerator_type != "cpu":
+            from ..models.modeling_base import set_fsdp_cpu_offload_device
+
+            set_fsdp_cpu_offload_device(model, torch.device(accelerator_type, get_device_id()))
 
     # Register grad norm clipping method for FSDP2
     from .fsdp2 import clip_grad_norm as clip_grad_norm_fn

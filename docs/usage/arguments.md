@@ -85,6 +85,16 @@ With mixed precision on and no FSDP2 wrap, the parameters stay float32 in the fo
 
 Explicit call-site arguments (`enable_full_determinism(seed, strict=...)` and `deterministic=` on attention calls) override environment variables. Strict mode does not narrow the SDPA backend list or eliminate atomic reductions in custom MoE/scatter kernels (`enable_batch_invariant_mode` controls batch-size invariance separately).
 
+### MoEEPBalanceConfig
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| enabled | `bool` | `False` | Enable temporary replicas for supported Qwen3.5-MoE expert-parallel training. |
+| max_replicas_per_rank | `int` | `1` | Bound the number of temporary expert replicas per EP rank. |
+| optimize_memory | `bool` | `False` | Use separate local and replica weights and a layer-local buffer pool. Requires `enabled=true`. |
+
+Set these fields under `train.moe_ep_load_balance`. See the [supported training scope](../key_features/qwen3_5_moe_ep_load_balance.md#usage-and-scope).
+
 ### DPOConfig
 
 `TextDPOTrainer` (`tasks/train_text_dpo.py`) adds top-level `dpo_config` (`DPOConfig` in `veomni/trainer/text_dpo_trainer.py`: `beta`, `loss_type`, `label_smoothing`, etc.), cloning a frozen reference runtime from `model`.

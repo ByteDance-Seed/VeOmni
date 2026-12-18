@@ -198,20 +198,34 @@ def test_omni_processor_from_config_forwards_module_processor_config(mock_read_m
         _module_entries={
             "encoder": {
                 "model_path": "encoder",
-                "processor_config": {"packed_preprocess": True},
+                "processor_config": {"spatial_merge_size": 2},
             }
         },
         training_graphs={"default": [{"from": "encoder", "to": "end"}]},
         generation_graphs={"infer_gen": {"initial": "run", "states": {}}},
     )
 
-    OmniProcessor.from_config(config, checkpoint_root="/tmp/checkpoint_root")
+    processor = OmniProcessor.from_config(config, checkpoint_root="/tmp/checkpoint_root", hook_prefix="packed")
 
+    assert processor.hook_prefix == "packed"
     fake_mod_cls.preprocessor_class.from_pretrained.assert_called_once_with(
         "/tmp/checkpoint_root/encoder",
         config_overrides={},
-        packed_preprocess=True,
+        spatial_merge_size=2,
     )
+
+
+def test_omni_processor_forwards_hook_prefix():
+    seen: list[tuple[bool, str]] = []
+
+    class _Recorder:
+        def __call__(self, batch, inference=False, hook_prefix="carrier", **kwargs):
+            del batch, kwargs
+            seen.append((inference, hook_prefix))
+
+    processor = OmniProcessor({"enc": _Recorder()}, hook_prefix="packed")
+    processor.preprocess_batch({"conversation_list": [[]]}, inference=False)
+    assert seen == [(False, "packed")]
 
 
 class _TwoAssetPreprocessor:

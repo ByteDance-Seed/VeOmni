@@ -248,6 +248,11 @@ class OmniHFModuleLayout:
     state; a tensor it returns as a plain tensor is written by the rank that
     returns it, so a key must come from one rank only unless all ranks return
     the same value.
+
+    ``export_weights`` (optional) streams ``(module_key, tensor)`` pairs
+    directly from a live FSDP2/EP module without materializing the full state
+    dict at once — used by online RL weight-refit loops alongside
+    :meth:`OmniHFLayout.source_key`.
     """
 
     key_prefixes: tuple[tuple[str, str], ...]
@@ -255,6 +260,7 @@ class OmniHFModuleLayout:
     build_assets: Callable[[str], dict[str, Any]] | None = None
     generated_tensors: Callable[[str, OmniModuleConfig], dict[str, torch.Tensor]] | None = None
     export_state: Callable[[torch.nn.Module, dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+    export_weights: Callable[[torch.nn.Module], Iterable[tuple[str, torch.Tensor]]] | None = None
 
     def config_for(self, hf_config: PretrainedConfig, source_path: str | None = None) -> OmniModuleConfig:
         """Call ``build_config`` with ``source_path`` only when it asks for it.
@@ -475,6 +481,25 @@ class OmniHFLayout:
         if set(weight_files.values()) != {_SAFE_WEIGHTS_NAME}:
             return
         _restore_single_file_name(save_path)
+
+    def convert_to_split(
+        self,
+        source_path: str,
+        output_dir: str,
+        *,
+        training_graph: str | None = None,
+        generation_graph: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Optional streaming offline splitter returning :func:`_save_converted_omni` kwargs.
+
+        Return ``None`` (the default) to let :func:`convert_with_hf_layout` load
+        each module on CPU and save it. Families whose checkpoints are too large
+        to materialize in host RAM override this to stream tensors straight into
+        module subfolders and return ``{"module_names": [...], ...}``.
+        """
+        del source_path, output_dir, training_graph, generation_graph, kwargs
+        return None
 
 
 @dataclass(frozen=True)
@@ -850,17 +875,32 @@ def load_module_from_hf_source(
     return model
 
 
+def _resolve_local_model_path(model_path: str) -> str:
+    """Return ``model_path`` when it is a local directory, else fetch a Hub snapshot."""
+    if os.path.isdir(model_path):
+        return model_path
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(model_path)
+
+
 def convert_with_hf_layout(
     model_path: str,
     *,
+    output_dir: str | None = None,
     training_graph: str | None = None,
     generation_graph: str | None = None,
     attn_implementation: str | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Offline split through the family's :class:`OmniHFLayout` — the same key map the runtime load uses.
 
     Returns the kwargs :func:`~veomni.models.seed_omni.utils.convert_registry.convert_checkpoint`
-    writes out. Modules load on CPU in the checkpoint's own ``dtype``.
+    writes out. Accepts either a local directory or a Hugging Face Hub repo ID
+    (resolved to a local snapshot before layout lookup). When ``output_dir`` is
+    supplied and the layout overrides :meth:`OmniHFLayout.convert_to_split`,
+    that streaming path handles the module subfolders directly. Otherwise
+    modules load on CPU in the checkpoint's own ``dtype``.
     ``attn_implementation`` is forwarded to every module build, so an explicit
     selection is recorded in the exported config; unset keeps the config
     default, and a backend this host cannot run fails at build time.
@@ -868,9 +908,27 @@ def convert_with_hf_layout(
     from ..modules import OMNI_MODEL_REGISTRY
     from .convert_registry import attach_module_assets
 
-    model_type = _read_root_model_type(model_path)
-    source = HFSource.from_path(model_path, model_type)
+    local_path = _resolve_local_model_path(model_path)
+    model_type = _read_root_model_type(local_path)
+    source = HFSource.from_path(local_path, model_type)
     layout = source.layout
+    if output_dir is not None:
+        split_kwargs = dict(kwargs)
+        if attn_implementation is not None:
+            split_kwargs["attn_implementation"] = attn_implementation
+        streamed = layout.convert_to_split(
+            source.path,
+            output_dir,
+            training_graph=training_graph,
+            generation_graph=generation_graph,
+            **split_kwargs,
+        )
+        if streamed is not None:
+            return streamed
+    if kwargs:
+        raise TypeError(
+            f"convert_with_hf_layout got unexpected keyword argument(s) {sorted(kwargs)} for model_type={model_type!r}."
+        )
     hf_config = layout.read_hf_config(source.path)
     default_dtype = getattr(hf_config, "dtype", None) or getattr(hf_config, "torch_dtype", None)
     module_configs = {name: module.config_for(hf_config, source.path) for name, module in layout.modules.items()}

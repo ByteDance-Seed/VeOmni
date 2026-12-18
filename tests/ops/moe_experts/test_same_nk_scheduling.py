@@ -200,3 +200,21 @@ def test_same_total_different_boundaries_have_independent_prefixes():
     assert prefix_a.data_ptr() != prefix_b.data_ptr()
     torch.testing.assert_close(prefix_a, torch.tensor([0, 1, 2, 2], device=device), rtol=0, atol=0)
     torch.testing.assert_close(prefix_b, torch.tensor([1, 2, 3, 4], device=device), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_two_storage_group_gemm_matches_concatenated_weights(transpose):
+    require_nvidia_cuda("triton")
+    from veomni.ops.kernels.moe_experts.shared.group_gemm import group_gemm_same_nk
+
+    # Exercise a partial tile at the boundary and an empty replica slot.
+    device = get_device_type()
+    counts = (1031, 5, 129, 0, 257)
+    ends = torch.tensor(counts, device=device).cumsum(0)
+    shape = (1025, 33) if transpose else (33, 1025)
+    a = torch.randn(sum(counts), 33, device=device, dtype=torch.bfloat16)
+    weights = torch.randn(len(counts), *shape, device=device, dtype=a.dtype)
+    local, replicas = weights.split([2, 3])
+    expected = group_gemm_same_nk(a, weights, ends, sum(counts), transpose_b=transpose)
+    actual = group_gemm_same_nk(a, local, ends, max(counts), transpose_b=transpose, b_extra=replicas.clone())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

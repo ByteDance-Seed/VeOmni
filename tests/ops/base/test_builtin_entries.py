@@ -57,6 +57,9 @@ _XPU = ("xpu", ())
 
 
 _BUILTIN_ENTRIES = (
+    ("moe_unpermute", "alias", "eager", "any", _ANY, ()),
+    ("moe_unpermute", "alias", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
+    ("moe_unpermute", "alias", "triton", "npu", _NPU, ("triton",)),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
     ("moe_token_permute", "standard", "eager", "any", _ANY, ()),
@@ -326,6 +329,8 @@ def test_builtin_entry_catalog_is_exact():
 
 
 _BUILTIN_DEFAULT_ENTRIES = {
+    ("moe_unpermute", "alias", "triton", "cuda"),
+    ("moe_unpermute", "alias", "triton", "npu"),
     ("minimax_sparse_attention", "standard", "torch_npu", "npu"),
     ("chunk_kda", "kimi_k3", "ascendc", "npu"),
     ("cross_entropy_loss", "standard", "liger_kernel", "cuda"),
