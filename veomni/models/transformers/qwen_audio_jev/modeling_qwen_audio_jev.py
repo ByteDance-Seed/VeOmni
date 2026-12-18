@@ -231,14 +231,16 @@ def _prepare_varlen_kwargs(
         cu_seq_lens_q = text_kwargs["cu_seq_lens_q"]
         # A trailing pad_to_length tail arrives as one extra padding-only segment
         # after the real sample boundaries; keep those full-attention boundaries.
-        segment_count = cu_seq_lens_q.numel() - 1
-        real_segment_count = segment_count - int(tail_padding_length is not None)
-        if real_segment_count != 1 or len(decision_positions) != 1:
-            raise ValueError(
-                "Packed multi-segment qwen_audio_jev batches need a varlen-capable GatedDeltaNet backend; "
-                "eager causal_conv1d/chunk_gated_delta_rule only supports one real segment. Use micro_batch_size=1 "
-                "or select kernel-backed causal_conv1d_implementation/chunk_gated_delta_rule_implementation."
-            )
+        unpadded_single_segment = cu_seq_lens_q.numel() == 2 and len(decision_positions) == 1
+        if not unpadded_single_segment:
+            has_tail_padding = tail_padding_length is not None and int(tail_padding_length) > 0
+            real_segment_count = cu_seq_lens_q.numel() - 1 - int(has_tail_padding)
+            if real_segment_count != 1 or len(decision_positions) != 1:
+                raise ValueError(
+                    "Packed multi-segment qwen_audio_jev batches need a varlen-capable GatedDeltaNet backend; "
+                    "eager causal_conv1d/chunk_gated_delta_rule only supports one real segment. Use micro_batch_size=1 "
+                    "or select kernel-backed causal_conv1d_implementation/chunk_gated_delta_rule_implementation."
+                )
         text_kwargs["linear_attn_cu_seq_lens_q"] = torch.empty(0, dtype=torch.int32, device=cu_seq_lens_q.device)
     return text_kwargs
 
