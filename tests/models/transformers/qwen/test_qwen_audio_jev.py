@@ -742,6 +742,7 @@ def test_qwen_audio_jev_eager_linear_attention_collator_and_packed_requests(monk
     padded_batch = padded_collator([first])
     assert padded_batch["cu_seq_lens_q"].tolist() == [0, 20, 32]
     assert int(padded_batch["tail_padding_length"]) == 12
+    assert padded_batch["multimodal_metadata"]["has_tail_padding"] is True
     with torch.no_grad():
         padded = model(**padded_batch)
     torch.testing.assert_close(padded.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
