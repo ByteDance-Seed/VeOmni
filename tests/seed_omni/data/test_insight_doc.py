@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for ``multimodal_tool_sft``, ``insight_doc_to_parquet``, ``seedomni_transform``, and ``sp_shard``."""
+"""Tests for ``insight_doc``, ``insight_doc_to_parquet``, ``seedomni_transform``, and ``sp_shard``."""
 
 from __future__ import annotations
 
@@ -67,9 +67,8 @@ def _sample_tools() -> list[dict]:
     ]
 
 
-def test_multimodal_tool_sft_registered_and_parses_multiturn_tool_images():
-    assert "multimodal_tool_sft" in SEED_OMNI_PREPROCESSOR_REGISTRY
-    assert "insight_doc_sft" in SEED_OMNI_PREPROCESSOR_REGISTRY
+def test_insight_doc_registered_and_parses_multiturn_tool_images():
+    assert "insight_doc" in SEED_OMNI_PREPROCESSOR_REGISTRY
 
     img0, img1 = _png_bytes((255, 0, 0)), _png_bytes((0, 255, 0))
     conversations = [
@@ -101,7 +100,7 @@ def test_multimodal_tool_sft_registered_and_parses_multiturn_tool_images():
         {"role": "assistant", "content": "7301275."},
     ]
 
-    constructed, media_refs = conv_preprocess("multimodal_tool_sft", conversations, {"images": [img0, img1]})
+    constructed, media_refs = conv_preprocess("insight_doc", conversations, {"images": [img0, img1]})
     assert [turn[0] for turn in constructed] == ["system", "user", "assistant", "tool", "assistant"]
     assert constructed[0][1][2]["tools"] == _sample_tools()
     assert constructed[1][2] == ("image", None, {_IMG_TAG_KEY: "und"})
@@ -113,14 +112,14 @@ def test_multimodal_tool_sft_registered_and_parses_multiturn_tool_images():
     assert media_refs == {"image": [img0, img1]}
 
 
-def test_multimodal_tool_sft_rejects_mismatched_image_count():
+def test_insight_doc_rejects_mismatched_image_count():
     conversations = [
         {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]},
         {"role": "tool", "tool_call_id": "c0", "content": [{"type": "image"}]},
         {"role": "assistant", "content": "a"},
     ]
     with pytest.raises(ValueError, match="2 image placeholder"):
-        conv_preprocess("multimodal_tool_sft", conversations, {"images": [_png_bytes((1, 2, 3))]})
+        conv_preprocess("insight_doc", conversations, {"images": [_png_bytes((1, 2, 3))]})
 
 
 def test_insight_doc_converter_roundtrip_into_seedomni_transform():
@@ -148,7 +147,7 @@ def test_insight_doc_converter_roundtrip_into_seedomni_transform():
     }
 
     converted = converter.convert_row(raw_row)
-    assert converted["source_name"] == "multimodal_tool_sft"
+    assert converted["source_name"] == "insight_doc"
     parsed_convs = json.loads(converted["conversations"].decode("utf-8"))
     assert parsed_convs[0]["tools"] == _sample_tools()
     assert parsed_convs[2]["reasoning_content"] == "Check top-left."
@@ -170,7 +169,7 @@ def test_insight_doc_converter_roundtrip_into_seedomni_transform():
 
 def test_seedomni_transform_rejects_non_text_system_item():
     example = {
-        "source_name": "multimodal_tool_sft",
+        "source_name": "insight_doc",
         "conversations": [
             {"role": "system", "content": [{"type": "image"}]},
             {"role": "user", "content": "hi"},
@@ -189,7 +188,7 @@ def test_sp_shard_modality_groups_includes_tool_and_excludes_assistant_images():
     assert groups == [[u_img, t_img]]
 
 
-def test_multimodal_tool_sft_preserves_shared_options_on_synthetic_system_message():
+def test_insight_doc_preserves_shared_options_on_synthetic_system_message():
     conversations = {
         "tools": _sample_tools(),
         "messages": [
@@ -197,7 +196,7 @@ def test_multimodal_tool_sft_preserves_shared_options_on_synthetic_system_messag
             {"role": "assistant", "content": "hello"},
         ],
     }
-    constructed, media_refs = conv_preprocess("multimodal_tool_sft", conversations, {})
+    constructed, media_refs = conv_preprocess("insight_doc", conversations, {})
     assert media_refs == {}
     assert constructed[0][0] == "system"
     sys_meta = constructed[0][1][2]
@@ -211,7 +210,7 @@ def test_insight_doc_write_shards_rejects_existing_parquet_files(tmp_path: Path)
     stale = tmp_path / "train-00001.parquet"
     stale.write_bytes(b"stale")
     row = {
-        "source_name": "multimodal_tool_sft",
+        "source_name": "insight_doc",
         "conversations": b"[]",
         "images": [],
         "id": "0",

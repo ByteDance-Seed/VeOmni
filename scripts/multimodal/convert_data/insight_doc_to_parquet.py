@@ -17,9 +17,9 @@
 Raw ``InSight-doc-SFT-18k`` rows store Qwen-style inline ``<tool_call>...</tool_call>``
 JSON blocks inside assistant message strings and ``<image>`` placeholders inside
 user/tool text. This script converts each row into the model-agnostic SeedOmni
-multimodal tool-use parquet schema consumed by ``multimodal_tool_sft``:
+multimodal tool-use parquet schema consumed by ``insight_doc``:
 
-* ``source_name`` (string): ``"multimodal_tool_sft"`` (configurable via ``--source_name``).
+* ``source_name`` (string): ``"insight_doc"`` (configurable via ``--source_name``).
 * ``conversations`` (JSON bytes): standard OpenAI message list:
   - ``system`` carries ``tools`` (OpenAI function schemas).
   - ``user`` and ``tool`` carry structured content lists ``[{"type": "text", "text": ...}, {"type": "image"}, ...]``.
@@ -34,14 +34,14 @@ Usage::
     # Convert local parquet shard(s)
     python scripts/multimodal/convert_data/insight_doc_to_parquet.py \\
         --inputs '/abs/path/to/InSight-doc-SFT-18k/data/*.parquet' \\
-        --output_dir /abs/path/to/insight_doc_sft
+        --output_dir /abs/path/to/insight_doc
 
     # Pull a small demo slice directly from Hugging Face via HTTP Range requests
     python scripts/multimodal/convert_data/insight_doc_to_parquet.py \\
         --hf_repo m-Just/InSight-doc-SFT-18k \\
         --hf_file data/train-000000.parquet \\
         --row_groups 0,9,10,12,15,17,18,20,23,27,31,33,35,39,40,42 \\
-        --output_dir /abs/path/to/insight_doc_sft_demo
+        --output_dir /abs/path/to/insight_doc_demo
 """
 
 from __future__ import annotations
@@ -148,7 +148,7 @@ def _extract_image_bytes(raw_images: list[Any]) -> list[bytes]:
     return out
 
 
-def convert_row(row: dict[str, Any], *, source_name: str = "multimodal_tool_sft") -> dict[str, Any]:
+def convert_row(row: dict[str, Any], *, source_name: str = "insight_doc") -> dict[str, Any]:
     """Convert one raw InSight-doc-SFT-18k row into the SeedOmni OpenAI tool-use row schema."""
     raw_messages = row["messages"]
     raw_tools = row.get("tools") or []
@@ -338,7 +338,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max_samples", type=int, default=None, help="Optional cap on total rows written.")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent HTTP Range workers for HF downloads.")
-    parser.add_argument("--source_name", type=str, default="multimodal_tool_sft", help="SeedOmni preprocessor key.")
+    parser.add_argument("--source_name", type=str, default="insight_doc", help="SeedOmni preprocessor key.")
     parser.add_argument("--rows_per_shard", type=int, default=1000, help="Max rows per output parquet shard.")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory for converted parquet shards.")
     return parser.parse_args()

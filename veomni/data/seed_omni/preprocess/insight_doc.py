@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standard OpenAI multimodal tool-use SFT preprocessor (``multimodal_tool_sft`` / ``insight_doc_sft``).
+"""InSight-doc multimodal tool-use SFT preprocessor (``insight_doc``).
 
 Consumes model-agnostic OpenAI-shaped conversations with ``system`` / ``user`` /
 ``assistant`` / ``tool`` turns and paired media lists (``images``, ``videos``,
@@ -21,7 +21,7 @@ Consumes model-agnostic OpenAI-shaped conversations with ``system`` / ``user`` /
 .. code-block:: json
 
     {
-      "source_name": "multimodal_tool_sft",
+      "source_name": "insight_doc",
       "conversations": [
         {"role": "system", "content": "...", "tools": [{"type": "function", "function": {...}}]},
         {"role": "user", "content": [{"type": "text", "text": "Image 0:"}, {"type": "image"}, {"type": "text", "text": "What is the JOB NO.?"}]},
@@ -81,21 +81,20 @@ def _normalize_blocks(content: Any) -> list[dict[str, Any]]:
         return blocks
     if isinstance(content, list):
         return list(content)
-    raise ValueError(f"multimodal_tool_sft: unsupported message content type {type(content).__name__!r}")
+    raise ValueError(f"insight_doc: unsupported message content type {type(content).__name__!r}")
 
 
 def _make_tuple(item_type: str, value: Any, meta: dict[str, Any]) -> tuple:
     return (item_type, value, meta) if meta else (item_type, value)
 
 
-@SEED_OMNI_PREPROCESSOR_REGISTRY.register("multimodal_tool_sft")
-@SEED_OMNI_PREPROCESSOR_REGISTRY.register("insight_doc_sft")
-def multimodal_tool_sft_preprocess(
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register("insight_doc")
+def insight_doc_preprocess(
     conversations: Any,
     example: dict[str, Any],
     **kwargs: Any,
 ) -> tuple[list[list[Any]], dict[str, list[Any]]]:
-    """Normalize an OpenAI multimodal tool-use row into ``(constructed, media_refs)``."""
+    """Normalize an InSight-doc OpenAI multimodal tool-use row into ``(constructed, media_refs)``."""
     del kwargs
     top_tools = None
     if isinstance(conversations, dict):
@@ -104,7 +103,7 @@ def multimodal_tool_sft_preprocess(
     else:
         messages = conversations
     if not isinstance(messages, list) or not messages:
-        raise ValueError("multimodal_tool_sft: conversations must be a non-empty list of messages.")
+        raise ValueError("insight_doc: conversations must be a non-empty list of messages.")
 
     if top_tools is None:
         top_tools = example.get("tools")
@@ -128,7 +127,7 @@ def multimodal_tool_sft_preprocess(
     for msg in messages:
         role = msg.get("role")
         if role not in VALID_ROLES:
-            raise ValueError(f"multimodal_tool_sft: unsupported role {role!r}; expected one of {VALID_ROLES}.")
+            raise ValueError(f"insight_doc: unsupported role {role!r}; expected one of {VALID_ROLES}.")
 
         blocks = _normalize_blocks(msg.get("content"))
 
@@ -137,7 +136,7 @@ def multimodal_tool_sft_preprocess(
             text_parts = []
             for block in blocks:
                 if block.get("type") != "text":
-                    raise ValueError(f"multimodal_tool_sft: system turns carry text only, got {block.get('type')!r}.")
+                    raise ValueError(f"insight_doc: system turns carry text only, got {block.get('type')!r}.")
                 text_parts.append(str(block.get("text") or ""))
             constructed.append(["system", _make_tuple("text", "\n\n".join(text_parts), meta)])
             continue
@@ -168,7 +167,7 @@ def multimodal_tool_sft_preprocess(
                         turn.append(_make_tuple(btype, None, item_meta))
                         media_counts[btype] += 1
                     else:
-                        raise ValueError(f"multimodal_tool_sft: unsupported assistant content block {btype!r}.")
+                        raise ValueError(f"insight_doc: unsupported assistant content block {btype!r}.")
                 if not meta_attached and meta:
                     turn.append(_make_tuple("text", "", meta))
             constructed.append(turn)
@@ -206,7 +205,7 @@ def multimodal_tool_sft_preprocess(
                     turn.append(_make_tuple(btype, None, item_meta))
                     media_counts[btype] += 1
                 else:
-                    raise ValueError(f"multimodal_tool_sft: unsupported {role} content block {btype!r}.")
+                    raise ValueError(f"insight_doc: unsupported {role} content block {btype!r}.")
         constructed.append(turn)
 
     media_refs: dict[str, list[Any]] = {}
@@ -215,7 +214,7 @@ def multimodal_tool_sft_preprocess(
         refs = list(example.get(column) or [])
         if expected != len(refs):
             raise ValueError(
-                f"multimodal_tool_sft: sample has {expected} {modality} placeholder(s) "
+                f"insight_doc: sample has {expected} {modality} placeholder(s) "
                 f"but carries {len(refs)} item(s) in '{column}'."
             )
         if refs:
@@ -224,4 +223,4 @@ def multimodal_tool_sft_preprocess(
     return constructed, media_refs
 
 
-__all__ = ["multimodal_tool_sft_preprocess"]
+__all__ = ["insight_doc_preprocess"]

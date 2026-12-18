@@ -153,7 +153,7 @@ image (`role="assistant"`, `_img_tag="gen"`):
 `images[0]` pairs with the `human` source placeholder; `images[1]` pairs with
 the `gpt` target placeholder.
 
-### 4. Multimodal tool-use SFT (`multimodal_tool_sft` / `insight_doc_sft`)
+### 4. Multimodal tool-use SFT (`insight_doc`)
 
 Standard OpenAI-shaped messages with `system`, `user`, `assistant` (carrying
 `tool_calls` and optional `reasoning_content`), and `tool` (carrying
@@ -161,7 +161,7 @@ Standard OpenAI-shaped messages with `system`, `user`, `assistant` (carrying
 
 ```json
 {
-  "source_name": "multimodal_tool_sft",
+  "source_name": "insight_doc",
   "conversations": [
     {"role": "system", "content": "...", "tools": [{"type": "function", "function": {"name": "image_zoom_in_tool", "parameters": {}}}]},
     {"role": "user", "content": [{"type": "text", "text": "Image 0:"}, {"type": "image"}, {"type": "text", "text": "What is the JOB NO.?"}]},
