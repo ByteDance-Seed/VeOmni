@@ -37,7 +37,7 @@ from ..arguments.arguments_types import (
 from ..models import load_model_weights, load_model_weights_ep_sharded, rank0_load_and_broadcast_weights
 from ..ops.qat._hardware import reject_qat_without_native_bf16
 from ..utils import logging, recompute_utils
-from ..utils.device import IS_NPU_AVAILABLE, get_device_type
+from ..utils.device import IS_NPU_AVAILABLE, get_device_id, get_device_type
 from .checkpoint import CheckpointFunction
 from .fsdp2.grad_scaling import configure_singleton_gradient_scaling
 from .fsdp2.reduce_scatter import (
@@ -1204,7 +1204,12 @@ def parallelize_model_fsdp2(
             logger.info_rank0(f"Enabled {transport} low-precision all-gather for {count} parameters.")
 
     if materialize_device == "cpu":
-        _move_buffers_to_device(model, get_device_type())
+        accelerator_type = get_device_type()
+        _move_buffers_to_device(model, accelerator_type)
+        if enable_fsdp_cpu_offload and accelerator_type != "cpu":
+            from ..models.modeling_base import set_fsdp_cpu_offload_device
+
+            set_fsdp_cpu_offload_device(model, torch.device(accelerator_type, get_device_id()))
 
     # Register grad norm clipping method for FSDP2
     from .fsdp2 import clip_grad_norm as clip_grad_norm_fn

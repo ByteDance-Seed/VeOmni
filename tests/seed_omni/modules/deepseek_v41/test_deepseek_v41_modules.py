@@ -822,6 +822,57 @@ class TestReviewRegressions:
         assert out["grids"] == [grid]
         assert len(vis._visual_output_slots) == 1 and vis._visual_output_slots[0].item is real_item
 
+    def test_llm_get_decoder_exposes_backbone_layers(self):
+        cfg = tiny_llm_config()
+        llm = DeepseekV41Llm(cfg)
+        decoder = llm.get_decoder()
+        assert decoder is llm.model
+        assert len(decoder.layers) == cfg.num_hidden_layers
+
+    def test_attn_sink_follows_default_dtype(self):
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            llm = DeepseekV41Llm(tiny_llm_config())
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        for layer in llm.model.layers:
+            assert layer.self_attn.attn_sink.dtype == torch.bfloat16
+
+    def test_llm_and_mtp_inherit_base_fsdp_cpu_offload_device_resolution(self):
+        from veomni.models.checkpoint.weights import init_empty_weights
+        from veomni.models.modeling_base import set_fsdp_cpu_offload_device
+
+        mtp_schedule = shrink_layer_schedule(N_LAYERS, n_draft=1)
+        mtp_schedule.pop("kept_layer_ids", None)
+        mtp_cfg = DeepseekV41MtpConfig(
+            **(
+                tiny_llm_config(
+                    dspark_block_size=2,
+                    dspark_markov_rank=16,
+                    dspark_n_routed_experts=4,
+                    dspark_num_experts_per_tok=2,
+                    **mtp_schedule,
+                ).to_dict()
+            )
+        )
+        fake_dev = torch.device("privateuseone", 0)
+
+        for cls, cfg in ((DeepseekV41Llm, tiny_llm_config()), (DeepseekV41Mtp, mtp_cfg)):
+            mod = cls(cfg)
+            assert mod.device == torch.device("cpu")
+
+            set_fsdp_cpu_offload_device(mod, fake_dev)
+            assert mod.device == fake_dev
+
+            with init_empty_weights():
+                empty_mod = cls(cfg)
+            assert empty_mod.device.type == "meta"
+
+            with torch.device("meta"):
+                meta_mod = cls(cfg)
+            assert meta_mod.device.type == "meta"
+
     def test_reentrant_gradient_checkpointing_rejected_on_llm_and_mtp(self):
         llm = DeepseekV41Llm(tiny_llm_config())
         with pytest.raises(ValueError, match="reentrant"):

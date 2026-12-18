@@ -14,9 +14,30 @@
 
 """Model boundary for opting native HF configs into VeOmni without global patches."""
 
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
 from transformers import PreTrainedModel
 
 from .configuration_base import as_veomni_config, get_veomni_config_class
+
+
+def set_fsdp_cpu_offload_device(model: nn.Module, device: torch.device | str | None) -> None:
+    """Record the FSDP2 compute device on every ``VeOmniPreTrainedModel`` under ``model``.
+
+    Under FSDP2 ``CPUOffloadPolicy``, parameters stay on CPU while buffers and
+    forward/backward compute run on the accelerator. ``PreTrainedModel.device``
+    reads ``next(self.parameters()).device``, which reports ``cpu`` in that setup.
+    Wrappers (both VeOmni's ``parallelize_model_fsdp2`` and external FSDP2
+    integrations) call this once after wrapping with ``CPUOffloadPolicy`` so both
+    the wrapped root and any unwrapped nested ``VeOmniPreTrainedModel`` report
+    the compute device. Pass ``None`` to clear the recorded device.
+    """
+    resolved = torch.device(device) if device is not None else None
+    for sub in model.modules():
+        if isinstance(sub, VeOmniPreTrainedModel):
+            sub._fsdp_cpu_offload_device = resolved
 
 
 class VeOmniPreTrainedModel(PreTrainedModel):
@@ -29,3 +50,12 @@ class VeOmniPreTrainedModel(PreTrainedModel):
 
     def __init__(self, config, *args, **kwargs):
         super().__init__(as_veomni_config(config), *args, **kwargs)
+
+    @property
+    def device(self) -> torch.device:
+        param_device = super().device
+        if param_device.type == "cpu":
+            offload_device = getattr(self, "_fsdp_cpu_offload_device", None)
+            if offload_device is not None:
+                return offload_device
+        return param_device
