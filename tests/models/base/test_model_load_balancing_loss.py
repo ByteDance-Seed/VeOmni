@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import Tensor
@@ -124,6 +126,31 @@ def test_eager_helper_matches_hf_with_mask_and_layer_grads():
             atol=EAGER_GRAD_ATOL,
             rtol=EAGER_GRAD_RTOL,
         )
+
+
+@pytest.mark.parametrize("mask_is_local", [False, True])
+@pytest.mark.parametrize("num_layers", [1, 2])
+@pytest.mark.parametrize("sp_rank", [0, 1])
+def test_sequence_parallel_loss_uses_the_local_mask_shard(monkeypatch, sp_rank, num_layers, mask_is_local):
+    """Router logits hold one SP shard; the collator hands the model the full-length mask."""
+    state = SimpleNamespace(sp_enabled=True, sp_size=2, sp_rank=sp_rank)
+    monkeypatch.setattr("veomni.distributed.parallel_state._PARALLEL_STATE", state)
+
+    torch.manual_seed(0)
+    batch, seq_len, num_experts, top_k = 2, 8, 4, 2
+    attention_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0, 0, 0]])
+    local_mask = attention_mask.chunk(2, dim=-1)[sp_rank]
+    gate_logits = tuple(torch.randn(batch * seq_len // 2, num_experts) for _ in range(num_layers))
+
+    actual = load_balancing_loss(
+        gate_logits,
+        num_experts,
+        top_k,
+        local_mask if mask_is_local else attention_mask,
+        op=VeomniOp("load_balancing_loss", "standard", "eager"),
+    )
+    expected = hf_load_balancing_loss(gate_logits, num_experts, top_k, local_mask)
+    torch.testing.assert_close(actual, expected, atol=EAGER_ATOL, rtol=EAGER_RTOL)
 
 
 def _peak_bytes(fn) -> int:
