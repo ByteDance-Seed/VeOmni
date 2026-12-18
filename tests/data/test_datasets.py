@@ -373,6 +373,7 @@ def dummy_multisource_dataset_ci():
     )
 
     tmp_yaml_path = os.path.join(get_cache_dir("./tmp.yaml"), "tmp.yaml")
+    os.makedirs(os.path.dirname(tmp_yaml_path), exist_ok=True)
 
     with open(tmp_yaml_path, "w") as f:
         yaml.safe_dump(multisource_config, f)

@@ -753,15 +753,16 @@ def empty_cache() -> None:
 def get_cache_dir(path: Optional[str] = None) -> str:
     """
     Returns the cache directory for the given path.
+
+    The directory is named after the last component of ``path``. The path is not
+    probed on disk, so it may not exist yet or may be remote.
     """
     if path is None:
         return CACHE_DIR
 
-    path = os.path.normpath(path)
-    if not os.path.splitext(path)[-1]:  # is a dir
-        path = os.path.join(path, "")
-
-    path = os.path.split(os.path.dirname(path))[-1]
+    # ``os.path.splitext`` reads the dot in a directory name such as "Qwen2.5-7B"
+    # as a file extension, which named the cache directory after the parent.
+    path = os.path.basename(os.path.normpath(path))
     return os.path.join(CACHE_DIR, path, "")  # must endswith os.path.sep
 
 

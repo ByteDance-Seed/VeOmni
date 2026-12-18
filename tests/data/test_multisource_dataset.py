@@ -112,6 +112,7 @@ class TrainerTest(BaseTrainer):
         )
         self.tmp_train_path = os.path.join(get_cache_dir("./tmp_train_path.yaml"), "tmp_train_path.yaml")
         if dist.get_rank() == 0:
+            os.makedirs(os.path.dirname(self.tmp_train_path), exist_ok=True)
             with open(self.tmp_train_path, "w") as f:
                 yaml.safe_dump(multisource_config, f)
         if dist.is_initialized():
