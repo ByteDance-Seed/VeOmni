@@ -748,6 +748,32 @@ def indexer_kl_terms(index_score: torch.Tensor, target: torch.Tensor) -> tuple[t
     return contributions.sum(-1), uniform_kl.detach()
 
 
+def _host_cann_causal_runs(
+    sequence_slices: Sequence[tuple[int, int]],
+    ratio: int,
+    query_start: int,
+    query_end: int,
+) -> tuple[tuple[int, int, int, int, int, int], ...]:
+    """Precompute host-side ``(q0, q1, k0, vis_end, ratio, residual)`` runs with zero D2H sync."""
+    runs: list[tuple[int, int, int, int, int, int]] = []
+    k_offset = 0
+    for begin, end in sequence_slices:
+        length = end - begin
+        groups = length // ratio
+        ov_start = max(begin, query_start)
+        ov_end = min(end, query_end)
+        if ov_start < ov_end:
+            q0 = ov_start - query_start
+            q1 = ov_end - query_start
+            pos_last = ov_end - 1 - begin
+            vis_groups = min((pos_last + 1) // ratio, groups)
+            vis_end = k_offset + vis_groups
+            residual = (pos_last + 1) % ratio
+            runs.append((q0, q1, k_offset, vis_end, ratio, residual))
+        k_offset += groups
+    return tuple(runs)
+
+
 @dataclass
 class CompressionPlan:
     """Which tokens form each compression group, and which groups a query sees."""
@@ -757,6 +783,8 @@ class CompressionPlan:
     window_positions: torch.Tensor
     range_starts: torch.Tensor
     range_ends: torch.Tensor
+    sequence_slices: tuple[tuple[int, int], ...] | None = None
+    query_offset: int = 0
 
     @property
     def compressed_len(self) -> int:
@@ -767,12 +795,22 @@ class CompressionPlan:
         return (groups >= self.range_starts.unsqueeze(-1)) & (groups < self.range_ends.unsqueeze(-1))
 
     def narrow_queries(self, start: int, end: int) -> CompressionPlan:
+        # The range tensors are local to this view, but document boundaries are global.
+        start, end, _ = slice(start, end).indices(self.range_starts.shape[0])
+        offset = self.query_offset + start
+        rs = self.range_starts[start:end]
+        if self.sequence_slices is not None:
+            rs._cann_causal_runs = _host_cann_causal_runs(
+                self.sequence_slices, self.ratio, offset, self.query_offset + end
+            )
         return CompressionPlan(
             ratio=self.ratio,
             window_indices=self.window_indices,
             window_positions=self.window_positions,
-            range_starts=self.range_starts[start:end],
+            range_starts=rs,
             range_ends=self.range_ends[start:end],
+            sequence_slices=self.sequence_slices,
+            query_offset=offset,
         )
 
 
@@ -831,6 +869,13 @@ def build_compression_plans(
     positions = position_ids[0]
     slice_begins = torch.tensor([begin for begin, _ in sequence_slices], device=device, dtype=torch.long)
     slice_lengths = torch.tensor([end - begin for begin, end in sequence_slices], device=device, dtype=torch.long)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
+    seq_slices_tuple = tuple((int(b), int(e)) for b, e in sequence_slices) if unit_stride else None
+    if (
+        seq_slices_tuple is not None
+        and getattr(position_ids, "_sequence_slices", seq_slices_tuple) != seq_slices_tuple
+    ):
+        seq_slices_tuple = None
     plans: dict[int, CompressionPlan] = {}
     for ratio in sorted({r for r in config.compress_ratios if r > 0}):
         group_counts = slice_lengths // ratio
@@ -859,12 +904,16 @@ def build_compression_plans(
             range_starts = torch.empty(0, device=device, dtype=torch.int32)
             range_ends = torch.empty(0, device=device, dtype=torch.int32)
 
+        if seq_len > 0 and seq_slices_tuple is not None:
+            range_starts._cann_causal_runs = _host_cann_causal_runs(seq_slices_tuple, ratio, 0, seq_len)
+
         plans[ratio] = CompressionPlan(
             ratio=ratio,
             window_indices=window_indices,
             window_positions=positions[window_starts] if window_starts.numel() else window_starts,
             range_starts=range_starts,
             range_ends=range_ends,
+            sequence_slices=seq_slices_tuple,
         )
     return plans
 
@@ -1803,6 +1852,7 @@ class TrainingMixin(TrainingModuleMixin):
                 if sample_seqlens and sum(sample_seqlens) == valid_len:
                     self.metric_meter_set_seqlens("forward", sample_seqlens)
                     position_ids._sequence_slices = _seq_slices_from_lengths(sample_seqlens)
+                    position_ids._unit_stride_slices = True
                     resolved_seqlens = sample_seqlens
                 else:
                     (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -1813,10 +1863,14 @@ class TrainingMixin(TrainingModuleMixin):
                 ngram_embeds = self._align_ngram_embeds(ngram_embeds, valid_len)
                 pad = -valid_len % ps.cp_size
                 if pad:
+                    prev_slices = getattr(position_ids, "_sequence_slices", None)
+                    prev_unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
                     tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
                     position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
-                    if getattr(position_ids, "_sequence_slices", None) is not None:
-                        position_ids._sequence_slices = (*position_ids._sequence_slices, (valid_len, valid_len + pad))
+                    if prev_slices is not None:
+                        position_ids._sequence_slices = (*prev_slices, (valid_len, valid_len + pad))
+                        if prev_unit_stride:
+                            position_ids._unit_stride_slices = True
                 shard = SequenceShard(
                     group=ps.cp_group, rank=ps.cp_rank, size=ps.cp_size, position_ids=position_ids, valid_len=valid_len
                 )
@@ -1883,6 +1937,7 @@ class TrainingMixin(TrainingModuleMixin):
         if sample_seqlens and offset == inputs_embeds.shape[1]:
             self.metric_meter_set_seqlens("forward", sample_seqlens)
             position_ids._sequence_slices = tuple(seq_slices)
+            position_ids._unit_stride_slices = True
             resolved_seqlens = sample_seqlens
         else:
             (cu_seq_lens_q, _), _ = prepare_fa_kwargs_from_position_ids(position_ids)
@@ -2490,11 +2545,14 @@ def shard_packed_row(
     valid_len = inputs_embeds.shape[1]
     pad = -valid_len % size
     seq_slices = getattr(position_ids, "_sequence_slices", None)
+    unit_stride = bool(getattr(position_ids, "_unit_stride_slices", False))
     if pad:
         tail = torch.arange(pad, device=position_ids.device, dtype=position_ids.dtype)
         position_ids = torch.cat([position_ids, tail.expand(position_ids.shape[0], -1)], dim=1)
         if seq_slices is not None:
             position_ids._sequence_slices = (*seq_slices, (valid_len, valid_len + pad))
+            if unit_stride:
+                position_ids._unit_stride_slices = True
         inputs_embeds = pad_rows(inputs_embeds)
         image_mask = None if image_mask is None else pad_rows(image_mask)
     shard = SequenceShard(group=group, rank=rank, size=size, position_ids=position_ids, valid_len=valid_len)

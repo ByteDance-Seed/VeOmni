@@ -135,7 +135,7 @@ _BUILTIN_ENTRIES = (
     ("dsa_indexer", "deepseek_v4", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("dsa_indexer", "deepseek_v41", "eager", "any", _ANY, ()),
     ("dsa_indexer", "deepseek_v41", "tilelang", "cuda", _GPU_NVIDIA_SM90, ("tilelang",)),
-    ("dsa_indexer", "deepseek_v41", "cann", "npu", _NPU, ()),
+    ("dsa_indexer", "deepseek_v41", "cann", "npu", _NPU, ("cann_ops_transformer",)),
     ("dsa_indexer", "glm", "eager", "any", _ANY, ()),
     ("dsa_indexer", "glm", "cudnn", "cuda", _GPU_NVIDIA_SM90, ("cudnn", "flash_mla")),
     ("rms_norm_gated", "standard", "eager", "any", _ANY, ()),
