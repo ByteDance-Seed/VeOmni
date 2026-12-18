@@ -727,6 +727,12 @@ def test_qwen_audio_jev_eager_linear_attention_collator_and_packed_requests(monk
     torch.testing.assert_close(collated.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(collated.choice_logits, unpacked.choice_logits, atol=1e-5, rtol=1e-5)
 
+    zero_tail_batch = collator([first])
+    zero_tail_batch["tail_padding_length"] = torch.tensor(0, dtype=torch.int32)
+    with torch.no_grad():
+        zero_tail = model(**zero_tail_batch)
+    torch.testing.assert_close(zero_tail.decision_state, unpacked.decision_state, atol=1e-5, rtol=1e-5)
+
     # One real sample plus a padding-only tail segment stays supported for eager ops.
     padded_collator = MainCollator(
         data_collate_info=model.get_extra_collate_infos(),
