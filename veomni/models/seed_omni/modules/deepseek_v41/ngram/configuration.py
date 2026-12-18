@@ -49,6 +49,7 @@ class DeepseekV41NgramConfig(OmniModuleConfig):
     """
 
     model_type = "deepseek_v41_ngram"
+    _supports_cpu_table_offload = True
 
     def __init__(
         self,

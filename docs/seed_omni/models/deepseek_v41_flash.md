@@ -150,6 +150,15 @@ Key knobs (override on the CLI):
   redundant FSDP2 all-gathers. Because `DeepseekV41TextEncoder` uses an untied
   `lm_head` that is outside the `emb` parallel plan, `lm_head` stays replicated
   on every rank under `extra_parallel_only: true`.
+  To keep frozen Engram shards in host memory, set `cpu_offload: true` beside
+  `freeze: true` under `deepseek_v41_ngram.model_config` in `modules_train.yaml`.
+  Keep `init_device: meta`, module-scoped `extra_parallel_only`, `emb` size above one,
+  `extra_parallel_stream_load: true`, `broadcast_model_weights_from_rank0: false`
+  and `fsdp_config.offload: false`. Each rank loads its own BF16 or FP8 rows
+  (including FP8 scales) directly on CPU. Hash buffers stay on the accelerator.
+  This trades host memory and per-lookup ID and row transfers for device memory.
+  The default is `cpu_offload: false`. Restore this setting for eager inference
+  if the saved module config enables offload.
 
 ---
 

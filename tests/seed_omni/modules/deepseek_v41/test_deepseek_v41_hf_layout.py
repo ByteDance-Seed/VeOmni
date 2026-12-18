@@ -587,12 +587,19 @@ def _add_ngram_tables(path: str, ngram_config) -> dict[str, torch.Tensor]:
     return tables
 
 
-def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, torch.Tensor], list[str]]:
+def _stream_ngram_as_rank(
+    path: str, monkeypatch, rank: int, *, offload: bool = False
+) -> tuple[dict[str, torch.Tensor], list[str], dict[str, list[slice]]]:
+    from veomni.distributed import torch_parallelize
+    from veomni.distributed.parallel_state import use_parallel_state
     from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
 
     config = build_deepseek_v41_hf_layout(path).build_module_configs(path)[NGRAM]
+    config.cpu_offload = offload
+    config.freeze = True
     with init_empty_weights():
         model = DeepseekV41Ngram._from_config(config)
+    model.freeze_model()
     for table in model.tables:
         for attr in ("weight", "weight_scale"):
             param = getattr(table, attr, None)
@@ -601,9 +608,6 @@ def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, 
                 setattr(table, attr, torch.nn.Parameter(local, requires_grad=param.requires_grad))
     model.get_parallel_plan = types.MethodType(DeepseekV41Ngram.get_parallel_plan, model)
     attach_hf_source_converter(model, HFSource(path=os.path.realpath(path), model_type="deepseek_v41"), NGRAM)
-    monkeypatch.setattr(
-        module_utils, "_ep_dim0_slice_meta", lambda _state, _group, target0: (EP_SIZE, rank, target0 * EP_SIZE)
-    )
     read = []
     sliced: dict[str, list[slice]] = {}
     real_safe_open = module_utils.safe_open
@@ -646,13 +650,31 @@ def _stream_ngram_as_rank(path: str, monkeypatch, rank: int) -> tuple[dict[str, 
             return self._handle.__exit__(*exc)
 
     monkeypatch.setattr(module_utils, "safe_open", _Recording)
-    load_model_weights_ep_sharded(model, path, "cpu")
+    state = types.SimpleNamespace(
+        extra_parallel_only=True,
+        any_extra_parallel_enabled=True,
+        extra_parallel_rank=lambda name: rank,
+        extra_parallel_names=("emb",),
+        extra_parallel_sizes={"emb": EP_SIZE},
+        extra_parallel_enabled=lambda name: name == "emb",
+        extra_parallel_fsdp_size=lambda name: 1,
+    )
+    # Use a distinct buffer device on rank 0, retaining real token_map values on rank 1.
+    compute_device = "meta" if offload and rank == 0 else "cpu"
+    monkeypatch.setattr(torch_parallelize, "get_device_type", lambda: compute_device)
+    with use_parallel_state(state):
+        torch_parallelize._finish_without_fsdp_wrap(
+            model, path, state, None, False, {"init_device": "meta", "extra_parallel_stream_load": True}
+        )
+    assert all(p.device.type == "cpu" and not p.requires_grad for p in model.parameters())
+    assert all(b.device.type == compute_device for b in model.buffers())
     monkeypatch.setattr(module_utils, "safe_open", real_safe_open)
     return {name: tensor.detach() for name, tensor in model.state_dict().items()}, read, sliced
 
 
 class TestNgramStreamLoad:
-    def test_each_rank_streams_its_table_rows_and_gets_the_token_map(self, release, monkeypatch):
+    @pytest.mark.parametrize("offload", [False, True])
+    def test_each_rank_streams_its_table_rows_and_gets_the_token_map(self, release, monkeypatch, offload):
         """The tables shard by row with their scales read beside them; ``token_map`` is built, not read."""
         from veomni.models.seed_omni.modules.deepseek_v41 import hf_layout as v41_hf_layout
         from veomni.models.seed_omni.modules.deepseek_v41.ngram.modeling import DeepseekV41Ngram
@@ -673,7 +695,7 @@ class TestNgramStreamLoad:
 
         source = HFSource(path=os.path.realpath(path), model_type="deepseek_v41")
         whole = load_module_from_hf_source(DeepseekV41Ngram, config, source, NGRAM, device_map="cpu").state_dict()
-        ranks = [_stream_ngram_as_rank(path, monkeypatch, rank) for rank in range(EP_SIZE)]
+        ranks = [_stream_ngram_as_rank(path, monkeypatch, rank, offload=offload) for rank in range(EP_SIZE)]
 
         assert torch.equal(whole["token_map"], token_map)
         for key, value in whole.items():
