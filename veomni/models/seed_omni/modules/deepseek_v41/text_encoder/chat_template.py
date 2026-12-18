@@ -14,36 +14,34 @@
 
 """DeepSeek-V4.1 chat template.
 
-The released checkpoint ships **no** ``chat_template.json`` and its
-``tokenizer_config.json`` has no jinja template: the wire format lives only in
-``encoding/encoding.py``, a 979-line Python encoder over OpenAI-shaped messages.
-This file ports that wire format to the SeedOmni carrier -- the markers, the DSML
-tool-call tags, the numeric reasoning-effort prefix and the thinking-mode
-transitions are reproduced literally, checked against ``encoding/test_encoding.py``
-by ``tests/models/test_deepseek_v41_chat_template.py``.
+The released checkpoint ships no ``chat_template.json``: the wire format lives
+in ``encoding/encoding.py``. This file ports that wire format to the SeedOmni
+``ConversationItem`` carrier — special markers, DSML tool-call tags, numeric
+reasoning-effort prefix, thinking-mode transitions, and merged multimodal
+``role="tool"`` ``<tool_result>...</tool_result>`` blocks.
 
 Two deliberate differences from the released encoder, both consequences of the
 carrier rather than choices about the format:
 
-* **Images are items, not placeholders.** ``encoding.py`` rewrites ``<image>``
-  tags into ``<｜deepseek_image｜>`` and leaves a downstream processor to expand
-  each into its span. Here the sibling ``deepseek_v41_vision`` module has already
-  produced the span's embeddings, so an image row is passed through verbatim and
-  contributes no text tokens at all. The token sequence is identical either way.
+* **Images and audio are items, not text placeholders.** ``encoding.py``
+  replaces image blocks with ``<｜deepseek_image｜>`` for a downstream processor
+  to expand. Here the sibling vision / audio modules produce the media spans, so
+  media items pass through verbatim (keeping their ``role``, including
+  ``role="tool"``) and contribute no text tokens.
 
-* **Turns come from item roles.** ``encoding.py``'s per-message ``context`` /
-  ``drop_thinking`` bookkeeping collapses to one question the carrier can answer
-  directly: is this the last user turn? Reasoning content on earlier assistant
-  turns is dropped exactly as ``_drop_thinking_messages`` does.
+* **Turns come from item roles.** Consecutive ``user`` and ``tool`` items merge
+  into one ``<｜User｜>`` turn exactly as ``merge_tool_messages`` does. Each
+  ``role="tool"`` group is wrapped in ``<tool_result>...</tool_result>``;
+  adjacent blocks both inside ``<tool_result>`` and at the top level of
+  ``<｜User｜>`` are joined with ``"\\n\\n"``.
 
-Tool definitions, tool calls and reasoning content ride on ``item.meta``
-(``tools`` / ``tool_calls`` / ``reasoning_content``), which is where the data
-layer puts anything that is not the item's own ``value``.
+Tool definitions, tool calls, reasoning content, and tool call IDs ride on
+``item.meta`` (``tools`` / ``tool_calls`` / ``reasoning_content`` /
+``tool_call_id``).
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -62,11 +60,8 @@ SYSTEM_SP_TOKEN = "<｜System｜>"
 USER_SP_TOKEN = "<｜User｜>"
 ASSISTANT_SP_TOKEN = "<｜Assistant｜>"
 
-IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
-
-# Leading-space tag names are not a typo: V4.1 renamed the V4 DSML tags to
-# "<｜DSML｜ calls>" / "<｜DSML｜ invoke>" / "<｜DSML｜ parameter>", and the space is
-# part of the tag.
+# Leading-space tag names are not a typo: V4.1 uses
+# "<｜DSML｜ calls>" / "<｜DSML｜ invoke>" / "<｜DSML｜ parameter>".
 TOOL_CALLS_BLOCK_NAME = " calls"
 TOOL_CALL_TAG_NAME = " invoke"
 TOOL_PARAMETER_TAG_NAME = " parameter"
@@ -74,7 +69,8 @@ TOOL_PARAMETER_TAG_NAME = " parameter"
 TOOL_CALL_TEMPLATE = '<{dsml}{tag} name="{name}">\n{arguments}\n</{dsml}{tag}>'
 TOOL_CALLS_TEMPLATE = "<{dsml}{block}>\n{tool_calls}\n</{dsml}{block}>"
 TOOL_PARAMETER_TEMPLATE = '<{dsml}{tag} name="{key}" string="{is_str}">{value}</{dsml}{tag}>'
-TOOL_OUTPUT_TEMPLATE = "<tool_result>{content}</tool_result>"
+TOOL_OUTPUT_START = "<tool_result>"
+TOOL_OUTPUT_END = "</tool_result>"
 
 RESPONSE_FORMAT_TEMPLATE = (
     "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
@@ -183,11 +179,9 @@ def render_tools(tools: list[dict[str, Any]]) -> str:
 def encode_arguments_to_dsml(tool_call: dict[str, Any]) -> str:
     """One ``<｜DSML｜ parameter>`` row per argument, JSON-encoding non-strings.
 
-    Arguments arrive as a dict, a JSON string, or -- from some clients -- a
-    double-encoded JSON string. The released encoder unwraps up to two levels and
-    falls back to a single ``arguments`` key; reproduced here because a tool call
-    that renders differently from training is invisible until the model answers
-    with a malformed call.
+    Arguments arrive as a dict, a JSON string, or a double-encoded JSON string.
+    Unwraps up to two levels and falls back to a single ``arguments`` key,
+    matching the released encoder.
     """
     arguments = tool_call["arguments"]
     if not isinstance(arguments, dict):
@@ -214,7 +208,7 @@ def encode_arguments_to_dsml(tool_call: dict[str, Any]) -> str:
 
 
 def render_reasoning_effort(effort: str | int | None) -> str:
-    """The numeric effort prefix; only the first turn of a thinking-mode prompt gets it."""
+    """Numeric effort prefix emitted at turn 0 when ``thinking_mode == 'thinking'``."""
     if effort is None:
         effort = DEFAULT_REASONING_EFFORT
     if isinstance(effort, str):
@@ -229,22 +223,9 @@ def render_reasoning_effort(effort: str | int | None) -> str:
     return REASONING_EFFORT_TEMPLATE.format(budget=effort)
 
 
-@dataclass(frozen=True)
-class DeepseekV41ChatMarkers:
-    """Wire-format markers -- fixed literals, not resolved from the tokenizer."""
-
-    bos_token: str = BOS_TOKEN
-    eos_token: str = EOS_TOKEN
-    system_token: str = SYSTEM_SP_TOKEN
-    user_token: str = USER_SP_TOKEN
-    assistant_token: str = ASSISTANT_SP_TOKEN
-    thinking_start_token: str = THINKING_START_TOKEN
-    thinking_end_token: str = THINKING_END_TOKEN
-
-
 @dataclass
 class _Turn:
-    """One role's consecutive items, as the template sees them."""
+    """One logical turn as the template sees it (consecutive ``user``/``tool`` merge into ``user``)."""
 
     role: str
     items: list[ConversationItem]
@@ -253,134 +234,122 @@ class _Turn:
 class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
     """DeepSeek-V4.1 wire format over ``ConversationItem`` rows.
 
-    ``thinking_mode`` and ``reasoning_effort`` are template-level defaults; a
-    sample overrides them from the first item's ``meta``, which is how a dataset
-    mixes chat and thinking samples in one run.
+    ``thinking_mode``, ``reasoning_effort``, and ``drop_thinking`` are
+    template-level defaults matching the released ``encoding.py``; a sample may
+    override ``thinking_mode`` / ``reasoning_effort`` via the first item's
+    ``meta``.
     """
-
-    chat_markers: DeepseekV41ChatMarkers
 
     def __init__(
         self,
         tokenizer: Any,
         thinking_mode: str = "thinking",
         reasoning_effort: str | int | None = None,
-        history_reasoning_drop_rate: float = 0.5,
+        drop_thinking: bool = True,
     ):
         super().__init__(tokenizer)
-        self.chat_markers = DeepseekV41ChatMarkers()
         if thinking_mode not in ("chat", "thinking"):
             raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {thinking_mode!r}")
-        if not 0.0 <= float(history_reasoning_drop_rate) <= 1.0:
-            raise ValueError(f"history_reasoning_drop_rate must be in [0, 1], got {history_reasoning_drop_rate!r}")
         self.thinking_mode = thinking_mode
         self.reasoning_effort = reasoning_effort
-        self.history_reasoning_drop_rate = float(history_reasoning_drop_rate)
-        self.image_placeholder_id = self._optional_token_id(IMAGE_PLACEHOLDER)
-
-    def _optional_token_id(self, token: str) -> int | None:
-        """Token id, or ``None`` when this tokenizer revision spells the token differently."""
-        token_id = self.tokenizer.convert_tokens_to_ids(token)
-        unk = getattr(self.tokenizer, "unk_token_id", None)
-        if token_id is None or (unk is not None and token_id == unk):
-            return None
-        return int(token_id)
+        self.drop_thinking = bool(drop_thinking)
 
     # ── Turn assembly ─────────────────────────────────────────────────────────
 
     @staticmethod
     def _group_turns(sample: list[ConversationItem]) -> tuple[list[_Turn], list[ConversationItem]]:
-        """Consecutive same-role items become one turn; ``is_dummy`` rows are set aside."""
+        """Group consecutive items into turns; consecutive ``user`` and ``tool`` items merge into one ``user`` turn."""
         turns: list[_Turn] = []
         dummies: list[ConversationItem] = []
         for item in sample:
             if item.is_dummy:
                 dummies.append(item)
                 continue
-            if turns and turns[-1].role == item.role:
+            turn_role = "user" if item.role in ("user", "tool") else item.role
+            if turns and turns[-1].role == turn_role:
                 turns[-1].items.append(item)
             else:
-                turns.append(_Turn(role=item.role, items=[item]))
+                turns.append(_Turn(role=turn_role, items=[item]))
         return turns, dummies
 
     @staticmethod
     def _last_user_turn(turns: list[_Turn]) -> int:
-        """Index of the turn that triggers the assistant header.
-
-        A mid-conversation system message counts as a user turn in V4.1 -- that is
-        what ``find_last_user_index`` does, and it is why a system message appearing
-        after turn 0 gets an assistant header of its own.
-        """
+        """Index of the last user turn (mid-conversation ``system`` counts; tool-only turns do not)."""
         for index in range(len(turns) - 1, -1, -1):
-            if turns[index].role == "user" or (turns[index].role == "system" and index > 0):
+            turn = turns[index]
+            if turn.role == "system" and index > 0:
+                return index
+            if turn.role == "user" and any(item.role == "user" for item in turn.items):
                 return index
         return -1
 
-    def _sample_options(self, sample: list[ConversationItem]) -> tuple[str, str | int | None]:
-        """Per-sample ``(thinking_mode, reasoning_effort)``, from the first item's meta."""
+    def _sample_options(self, sample: list[ConversationItem]) -> tuple[str, str | int | None, bool]:
+        """Per-sample ``(thinking_mode, reasoning_effort, has_override)``, from the first non-dummy item's meta."""
         thinking_mode, effort = self.thinking_mode, self.reasoning_effort
+        has_mode_override = False
         for item in sample:
-            thinking_mode = item.meta.get("thinking_mode", thinking_mode)
+            if item.is_dummy:
+                continue
+            if "thinking_mode" in item.meta:
+                thinking_mode = item.meta["thinking_mode"]
+                has_mode_override = True
             effort = item.meta.get("reasoning_effort", effort)
             break
         if thinking_mode not in ("chat", "thinking"):
             raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {thinking_mode!r}")
-        return thinking_mode, effort
+        return thinking_mode, effort, has_mode_override
+
+    @staticmethod
+    def _turn_thinking_mode(turn: _Turn, default_thinking_mode: str) -> str:
+        """Per-turn ``thinking_mode`` override (``"chat"`` or ``"thinking"``), or ``default_thinking_mode``."""
+        mode = turn.items[0].meta.get("thinking_mode", default_thinking_mode)
+        if mode not in ("chat", "thinking"):
+            raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {mode!r}")
+        return mode
+
+    @staticmethod
+    def _coalesce_text_parts(parts: list[ConversationItem]) -> list[ConversationItem]:
+        """Merge adjacent ``text`` items sharing ``(role, loss_mask)`` before BPE tokenization.
+
+        ``<tool_result>`` / ``</tool_result>`` and ``"\\n\\n"`` separators are
+        ordinary text (not special tokens), so tokenizing fragments separately
+        can split BPE merges differently from ``encoding.py``.
+        """
+        coalesced: list[ConversationItem] = []
+        for part in parts:
+            if (
+                coalesced
+                and not part.is_dummy
+                and not coalesced[-1].is_dummy
+                and coalesced[-1].type == "text"
+                and part.type == "text"
+                and coalesced[-1].role == part.role
+                and coalesced[-1].meta.get("loss_mask") == part.meta.get("loss_mask")
+            ):
+                coalesced[-1].value = str(coalesced[-1].value) + str(part.value)
+                continue
+            coalesced.append(part)
+        return coalesced
 
     # ── Templating ────────────────────────────────────────────────────────────
 
-    def _history_reasoning_dropped(self, turns: list[_Turn]) -> bool:
-        """Whether this sample's earlier assistant turns drop their reasoning.
-
-        Serving does not carry earlier turns' ``reasoning_content``: the Anthropic
-        bridge between the agent harness and the model strips it, so a replayed
-        conversation reaches the model with empty ``</think>`` blocks for every
-        historical turn. Training that has only ever seen the full reasoning
-        therefore runs out of distribution from the second turn onward, and the
-        longer the trajectory the worse it gets.
-
-        Keeping the reasoning on every sample is what ``drop_thinking = False``
-        used to do for tool conversations; dropping it on all of them throws away
-        the supervision those turns carry. This decides per sample instead, so one
-        run covers both shapes and neither is out of distribution.
-
-        The choice is a digest of the sample's own content rather than a PRNG
-        draw: dataloader workers are rebuilt on resume and a fresh draw would
-        renumber the token stream under an unchanged sample order.
-        """
-        rate = self.history_reasoning_drop_rate
-        if rate <= 0.0:
-            return False
-        if rate >= 1.0:
-            return True
-        digest = hashlib.blake2b(digest_size=8)
-        for turn in turns:
-            digest.update(turn.role.encode("utf-8", errors="ignore"))
-            for item in turn.items:
-                if item.type == "text":
-                    digest.update(str(item.value)[:512].encode("utf-8", errors="ignore"))
-        return int.from_bytes(digest.digest(), "big") / 2**64 < rate
-
     def apply_chat_template(self, sample: list[ConversationItem]) -> list[ConversationItem]:
         turns, dummies = self._group_turns(sample)
-        thinking_mode, effort = self._sample_options(sample)
+        thinking_mode, effort, has_mode_override = self._sample_options(sample)
         last_user = self._last_user_turn(turns)
 
-        # Without tools, earlier turns are compacted as the released encoder does.
-        # With tools, the model has to see how earlier tool calls were arrived at,
-        # so the reasoning survives -- except on the samples picked here, which
-        # match what serving actually delivers. Either way the turn being trained
-        # (``index > last_user``) keeps its reasoning.
-        has_tools = any(turn.items[0].meta.get("tools") for turn in turns)
-        drop_thinking = (not has_tools) or self._history_reasoning_dropped(turns)
+        has_tools = any(item.meta.get("tools") for turn in turns for item in turn.items)
+        drop_thinking = self.drop_thinking and not has_tools
 
-        out: list[ConversationItem] = []
-        prefix = self.chat_markers.bos_token
+        prefix = BOS_TOKEN
         if thinking_mode == "thinking":
             prefix += SYSTEM_SP_TOKEN + render_reasoning_effort(effort)
         elif turns and turns[0].role == "system":
             prefix += SYSTEM_SP_TOKEN
-        out.append(self._build_conversation_item("text", prefix, "user", loss_mask=0))
+        prefix_meta = {"thinking_mode": thinking_mode} if has_mode_override else None
+        out: list[ConversationItem] = [
+            self._build_conversation_item("text", prefix, "user", loss_mask=0, meta=prefix_meta)
+        ]
 
         for index, turn in enumerate(turns):
             if turn.role == "system":
@@ -392,73 +361,13 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
             else:
                 raise ValueError(f"DeepSeek-V4.1 text encoder got an unknown role {turn.role!r}")
 
-            if self._emits_assistant_header(turns, index):
-                next_turn = turns[index + 1] if index + 1 < len(turns) else None
-                out.append(
-                    self._build_conversation_item(
-                        "text",
-                        self._assistant_header(thinking_mode, drop_thinking, index >= last_user, next_turn),
-                        "assistant",
-                        loss_mask=0,
-                    )
-                )
-
+        out = self._coalesce_text_parts(out)
         out.extend(dummies)
         return out
 
-    @staticmethod
-    def _emits_assistant_header(turns: list[_Turn], index: int) -> bool:
-        """Whether this turn is followed by ``<｜Assistant｜>`` + a thinking transition.
-
-        Two conditions, both from ``render_message``'s transition block: the turn
-        must be one that prompts the assistant (a user turn, or a *mid-conversation*
-        system turn), and it must actually be followed by an assistant turn -- or be
-        the last turn, which is the inference case where the model is about to
-        speak. A system turn followed by a user turn gets no header.
-        """
-        turn = turns[index]
-        if not (turn.role == "user" or (turn.role == "system" and index > 0)):
-            return False
-        return index + 1 >= len(turns) or turns[index + 1].role == "assistant"
-
-    @staticmethod
-    def _turn_thinking_mode(turn: _Turn | None, default_thinking_mode: str) -> str:
-        """Per-turn ``thinking_mode`` override (``"chat"`` or ``"thinking"``), or ``default_thinking_mode``."""
-        if turn is None or not turn.items:
-            return default_thinking_mode
-        mode = turn.items[0].meta.get("thinking_mode", default_thinking_mode)
-        if mode not in ("chat", "thinking"):
-            raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {mode!r}")
-        return mode
-
-    def _assistant_header(
-        self,
-        thinking_mode: str,
-        drop_thinking: bool,
-        is_last_user: bool,
-        next_turn: _Turn | None = None,
-    ) -> str:
-        """``<｜Assistant｜>`` plus the thinking transition.
-
-        ``<think>`` opens a reasoning block the assistant is expected to fill;
-        ``</think>`` closes one that was never opened, which is how an earlier turn
-        whose reasoning was dropped (or a ``thinking_mode="chat"`` turn) stays
-        well-formed. The two have to agree with :meth:`_render_assistant`
-        exactly -- a header that opens a block the body never closes trains the
-        model to keep reasoning forever.
-        """
-        header = ASSISTANT_SP_TOKEN
-        effective_mode = self._turn_thinking_mode(next_turn, thinking_mode)
-        if effective_mode != "thinking":
-            return header + THINKING_END_TOKEN
-        if not drop_thinking or is_last_user:
-            return header + THINKING_START_TOKEN
-        return header + THINKING_END_TOKEN
-
     def _render_system(self, turn: _Turn, index: int) -> list[ConversationItem]:
-        out: list[ConversationItem] = []
-        # Turn 0's `<｜System｜>` is already in the prefix; a mid-conversation system
-        # message carries its own.
+        # Turn 0's `<｜System｜>` is already in the prefix; a mid-conversation
+        # system message carries its own.
         text = SYSTEM_SP_TOKEN if index > 0 else ""
         for item in turn.items:
             if item.type != "text":
@@ -471,34 +380,62 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         response_format = first.meta.get("response_format")
         if response_format:
             text += "\n\n" + RESPONSE_FORMAT_TEMPLATE.format(schema=to_json(response_format))
-        out.append(self._build_conversation_item("text", text, "user", loss_mask=0))
-        return out
+        return [self._build_conversation_item("text", text, "user", loss_mask=0)]
+
+    @staticmethod
+    def _split_user_turn_blocks(items: list[ConversationItem]) -> list[tuple[str, list[ConversationItem]]]:
+        """Split a merged user/tool turn into top-level ``('user', [item])`` and ``('tool', [...])`` blocks.
+
+        Consecutive ``role="tool"`` items stay in one ``<tool_result>`` unless
+        an adjacent ``role="tool"`` item carries a different non-empty
+        ``tool_call_id``. Order is preserved strictly without reordering.
+        """
+        blocks: list[tuple[str, list[ConversationItem]]] = []
+        current_tool_call_id: str | None = None
+        for item in items:
+            if item.role == "tool":
+                call_id = item.meta.get("tool_call_id") or None
+                if (
+                    blocks
+                    and blocks[-1][0] == "tool"
+                    and not (
+                        call_id is not None and current_tool_call_id is not None and call_id != current_tool_call_id
+                    )
+                ):
+                    blocks[-1][1].append(item)
+                    if current_tool_call_id is None and call_id is not None:
+                        current_tool_call_id = call_id
+                else:
+                    blocks.append(("tool", [item]))
+                    current_tool_call_id = call_id
+            else:
+                blocks.append(("user", [item]))
+                current_tool_call_id = None
+        return blocks
+
+    def _emit_input_item(self, item: ConversationItem) -> ConversationItem:
+        if item.type == "text":
+            return self._build_conversation_item("text", str(item.value), "user", loss_mask=0)
+        if item.type in ("image", "audio"):
+            # Passed through verbatim: the sibling media encoder owns the span.
+            return item
+        raise ValueError(f"DeepSeek-V4.1 {item.role} turns support text/image/audio, got {item.type!r}")
 
     def _render_user(self, turn: _Turn) -> list[ConversationItem]:
         out: list[ConversationItem] = [self._build_conversation_item("text", USER_SP_TOKEN, "user", loss_mask=0)]
-        prev_was_text = False
-        for item in turn.items:
-            if item.type == "text":
-                text = str(item.value)
-                tool_result = item.meta.get("tool_result")
-                if tool_result is not None:
-                    text = TOOL_OUTPUT_TEMPLATE.format(content=tool_result)
-                if prev_was_text:
-                    text = "\n\n" + text
-                out.append(self._build_conversation_item("text", text, "user", loss_mask=0))
-                prev_was_text = True
-            elif item.type == "image":
-                # Passed through verbatim: the vision module already produced this
-                # item's whole span, delimiters included, so it contributes no text.
-                out.append(item)
-                prev_was_text = False
-            elif item.type == "audio":
-                # Same contract as image: the audio module has already written the
-                # clip's embedding span onto ``item.value``, so this turn adds no text.
-                out.append(item)
-                prev_was_text = False
+        blocks = self._split_user_turn_blocks(turn.items)
+        for block_idx, (kind, block_items) in enumerate(blocks):
+            if block_idx > 0:
+                out.append(self._build_conversation_item("text", "\n\n", "user", loss_mask=0))
+            if kind == "user":
+                out.append(self._emit_input_item(block_items[0]))
             else:
-                raise ValueError(f"DeepSeek-V4.1 user turns support text/image/audio, got {item.type!r}")
+                out.append(self._build_conversation_item("text", TOOL_OUTPUT_START, "user", loss_mask=0))
+                for item_idx, item in enumerate(block_items):
+                    if item_idx > 0:
+                        out.append(self._build_conversation_item("text", "\n\n", "user", loss_mask=0))
+                    out.append(self._emit_input_item(item))
+                out.append(self._build_conversation_item("text", TOOL_OUTPUT_END, "user", loss_mask=0))
         return out
 
     def _render_assistant(
@@ -512,12 +449,12 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         first = turn.items[0]
         content = "".join(str(item.value) for item in turn.items if item.type == "text")
         effective_mode = self._turn_thinking_mode(turn, thinking_mode)
+        keep_thinking = effective_mode == "thinking" and (not drop_thinking or index > last_user)
+
+        header = ASSISTANT_SP_TOKEN + (THINKING_START_TOKEN if keep_thinking else THINKING_END_TOKEN)
 
         body = ""
-        if effective_mode == "thinking" and (not drop_thinking or index > last_user):
-            # Mirrors the header: a turn whose reasoning survived closes its own
-            # block here, and one whose reasoning was dropped had the closing tag
-            # emitted by its header instead.
+        if keep_thinking:
             body += str(first.meta.get("reasoning_content") or "") + THINKING_END_TOKEN
         body += content
 
@@ -540,19 +477,18 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
         if not first.meta.get("wo_eos", False):
             body += EOS_TOKEN
         loss_mask = int(first.meta.get("loss_mask", 1))
-        return [self._build_conversation_item("text", body, "assistant", loss_mask=loss_mask)]
+        return [
+            self._build_conversation_item("text", header, "assistant", loss_mask=0),
+            self._build_conversation_item("text", body, "assistant", loss_mask=loss_mask),
+        ]
 
     def tokenize(self, parts: list[ConversationItem]) -> None:
         """The base tokenize, plus a surviving copy of the ids in ``meta``.
 
         ``encode`` overwrites each text item's ``value`` with its embedding, so
         after it runs the ids are gone from the carrier. The n-gram node needs
-        them -- it hashes token ids, not embeddings -- and without this copy it
-        would only be correct when the graph executor happened to schedule it
-        before the text encoder. Both nodes depend on the vision node and on
-        nothing else, so that ordering is not something the DAG guarantees.
-
-        BAGEL's template stashes ids the same way and for the same reason.
+        them — it hashes token ids, not embeddings — and DAG execution does not
+        guarantee the n-gram node runs before the text encoder.
         """
         super().tokenize(parts)
         for part in parts:
@@ -561,41 +497,49 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
 
     @staticmethod
     def merge_text_embeds(parts: list[ConversationItem]) -> list[ConversationItem]:
-        """The base merge, keeping the stashed ids in step with ``value``.
-
-        The base concatenates ``value`` / ``labels`` / ``attention_mask``; the
-        copy above has to travel with them. Leaving it out would not shorten
-        anything or raise -- the merged item would simply carry the first
-        segment's ids, and every n-gram past the join would be hashed from the
-        wrong tokens.
-        """
+        """The base merge, keeping the stashed ids in step with ``value``."""
         merged = TextEncoderChatTemplate.merge_text_embeds(parts)
         for part in merged:
             if part.type == "text" and "input_ids" in part.meta:
                 part.meta["input_ids"] = part.value.detach().clone()
         return merged
 
-    def apply_generation_prompt(self, sample: list[ConversationItem]) -> list[ConversationItem]:
-        """No-op: :meth:`apply_chat_template` already ends on the assistant header.
+    def apply_generation_prompt(
+        self,
+        sample: list[ConversationItem],
+        *,
+        generation_kwargs: dict[str, Any] | None = None,
+    ) -> list[ConversationItem]:
+        """Append ``<｜Assistant｜><think>`` (thinking) or ``<｜Assistant｜></think>`` (chat) for inference."""
+        thinking_mode = (generation_kwargs or {}).get("thinking_mode")
+        if thinking_mode is None:
+            for item in sample:
+                if not item.is_dummy and "thinking_mode" in item.meta:
+                    thinking_mode = item.meta["thinking_mode"]
+                    break
+            else:
+                thinking_mode = self.thinking_mode
+        if thinking_mode not in ("chat", "thinking"):
+            raise ValueError(f"thinking_mode must be 'chat' or 'thinking', got {thinking_mode!r}")
 
-        V4.1 attaches the header to the user turn rather than opening the assistant
-        one, so a templated prompt whose last turn is a user turn is already ready
-        to decode. Appending a second header here would emit ``<｜Assistant｜>``
-        twice.
-        """
-        return list(sample)
+        header = ASSISTANT_SP_TOKEN + (THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN)
+        header_item = self._build_conversation_item("text", header, "assistant", loss_mask=0)
+        insert_at = len(sample)
+        while insert_at > 0 and sample[insert_at - 1].is_dummy:
+            insert_at -= 1
+        return [*sample[:insert_at], header_item, *sample[insert_at:]]
 
 
 __all__ = [
     "ASSISTANT_SP_TOKEN",
     "BOS_TOKEN",
     "EOS_TOKEN",
-    "IMAGE_PLACEHOLDER",
     "SYSTEM_SP_TOKEN",
     "THINKING_END_TOKEN",
     "THINKING_START_TOKEN",
+    "TOOL_OUTPUT_END",
+    "TOOL_OUTPUT_START",
     "USER_SP_TOKEN",
-    "DeepseekV41ChatMarkers",
     "DeepseekV41ChatTemplate",
     "encode_arguments_to_dsml",
     "render_reasoning_effort",

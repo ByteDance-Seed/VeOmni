@@ -23,8 +23,10 @@ Each item is ``{type, value, role, is_dummy, meta}``:
 * ``value`` — polymorphic: raw content (``str`` / PIL image / pixel tensor /
   ``(samples,)`` waveform) before encoding, an ``(L, D)`` / ``(1, L, D)``
   embedding tensor after.
-* ``role``  — ``"system"`` | ``"user"`` | ``"assistant"``. A ``system`` row is
-  passed through as-is; what it means is the text encoder's decision.
+* ``role``  — ``"system"`` | ``"user"`` | ``"assistant"`` | ``"tool"``.
+  ``"assistant"`` is the supervised output/target role; ``"user"`` and ``"tool"``
+  are non-loss input roles (input media encoders select non-``assistant`` items).
+  A ``system`` row carries text only; what it means is the text encoder's decision.
 * ``is_dummy`` — a zero-tensor FSDP placeholder an encoder appends on a
   micro-batch with nothing for it to encode; the backbone skips it and folds a
   zero-grad anchor. It keeps the ``role`` / ``meta`` tags of the items it
@@ -62,7 +64,8 @@ from PIL import Image
 
 
 ItemType = str  # "text" | "image" | "video" | "audio" | "output"
-ItemRole = str  # "system" | "user" | "assistant"
+ItemRole = str  # "system" | "user" | "assistant" | "tool"
+VALID_ROLES: tuple[str, ...] = ("system", "user", "assistant", "tool")
 ItemValue = Union[str, torch.Tensor, Image.Image]
 
 # Per-image data-tag key written on ``meta`` by the data layer (preprocessors).
@@ -221,9 +224,10 @@ def build_conversation(
 def iter_desired_items(
     conversation_list: list[list[ConversationItem]],
     types: list[str] | None = None,
-    roles: list[str] | None = None,
+    roles: Sequence[str] | None = None,
     reverse_item: bool = False,
     *,
+    exclude_roles: Sequence[str] | None = None,
     meta_keys: list[str] | None = None,
     meta: dict[str, list[Any]] | None = None,
 ) -> Iterator[ConversationItem]:
@@ -240,6 +244,8 @@ def iter_desired_items(
                 continue
             if roles is not None and item.role not in roles:
                 continue
+            if exclude_roles is not None and item.role in exclude_roles:
+                continue
             if meta_keys is not None and any(key not in item.meta for key in meta_keys):
                 continue
             if meta is not None and any(
@@ -252,7 +258,8 @@ def iter_desired_items(
 def get_tail_output_item(
     conversation_list: list[ConversationItem],
     *,
-    roles: list[str] | None = None,
+    roles: Sequence[str] | None = None,
+    exclude_roles: Sequence[str] | None = None,
     meta_keys: list[str] | None = None,
 ) -> ConversationItem | None:
     """Return the latest matching output item in a single conversation."""
@@ -261,6 +268,7 @@ def get_tail_output_item(
             [conversation_list],
             types=["output"],
             roles=roles,
+            exclude_roles=exclude_roles,
             reverse_item=True,
             meta_keys=meta_keys,
         ),
@@ -271,8 +279,9 @@ def get_tail_output_item(
 def collect_desired_values(
     conversation_list: list[list[ConversationItem]],
     types: list[str] | None = None,
-    roles: list[str] | None = None,
+    roles: Sequence[str] | None = None,
     *,
+    exclude_roles: Sequence[str] | None = None,
     meta_keys: list[str] | None = None,
 ) -> list[Any]:
     """Flat ``item.value`` list for matching items in micro-batch order."""
@@ -282,6 +291,7 @@ def collect_desired_values(
             conversation_list,
             types,
             roles,
+            exclude_roles=exclude_roles,
             meta_keys=meta_keys,
         )
     ]
@@ -289,6 +299,7 @@ def collect_desired_values(
 
 __all__ = [
     "ConversationItem",
+    "VALID_ROLES",
     "build_conversation",
     "maybe_merge_outputs",
     "seal_outputs",

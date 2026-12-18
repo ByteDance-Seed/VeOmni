@@ -383,7 +383,7 @@ class TrainingMixin(TrainingModuleMixin):
         if not getattr(self.config, "enable_vision", True):
             self._visual_output_slots = []
             return {"pixel_values": None}
-        image_items = list(iter_desired_items(conversation_list, types=["image"], roles=["user"]))
+        image_items = list(iter_desired_items(conversation_list, types=["image"], exclude_roles=["assistant"]))
         real_items = [item for item in image_items if not item.is_dummy]
         # Mirror ``modality_groups``: run real images when any exist; fall back to
         # the dummy placeholder(s) only on an all-dummy micro-batch so SP scatter

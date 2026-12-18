@@ -983,13 +983,13 @@ def _qwen3omni_modality_groups(
     text = [item for sample in conversations for item in sample if item.type == "text"]
     if text:
         groups.append(text)
-    image_items = list(iter_desired_items(conversations, types=["image"], roles=["user"]))
-    video_items = list(iter_desired_items(conversations, types=["video"], roles=["user"]))
+    image_items = list(iter_desired_items(conversations, types=["image"], exclude_roles=["assistant"]))
+    video_items = list(iter_desired_items(conversations, types=["video"], exclude_roles=["assistant"]))
     real_images = [item for item in image_items if not item.is_dummy]
     media = (real_images + video_items) if (real_images or video_items) else image_items
     if media:
         groups.append(media)
-    audio_items = list(iter_desired_items(conversations, types=["audio"], roles=["user"]))
+    audio_items = list(iter_desired_items(conversations, types=["audio"], exclude_roles=["assistant"]))
     real_audio = [item for item in audio_items if not item.is_dummy]
     audio = real_audio or audio_items
     if audio:

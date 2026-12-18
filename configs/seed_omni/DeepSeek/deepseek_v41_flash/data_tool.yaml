@@ -1,0 +1,13 @@
+# Multimodal tool-use SFT mix for DeepSeek-V4.1-Flash (e.g., InSight-doc-SFT-18k).
+# `sources` is a placeholder: replace with a readable local directory or storage URL
+# produced by `scripts/multimodal/convert_data/insight_doc_to_parquet.py`.
+sources:
+  - multimodal_tool_sft
+names:
+  - multimodal_tool_sft
+schedule:
+  - schedule_type: const
+    weights: [1.0]
+level: token
+stopping_strategy: all_exhausted
+upstream_sharded: true
