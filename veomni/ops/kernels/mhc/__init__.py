@@ -19,7 +19,7 @@ Four variants share this package: ``pre`` (supports ``collapse=True`` for V4 and
 and ``collapse`` (DeepSeek-V4.1 multi-stream weighted collapse). Eager is the
 modeling math (regular autograd). ``tilelang`` uses TileKernels on SM90+.
 ``triton`` uses AMD Primus kernels on ROCm for DeepSeek-V4 ``pre``, ``post``,
-and ``head`` only. Cambricon ``liger_kernel`` supports the same V4 variants.
+and ``head`` only. Cambricon ``Ligerkernel_mlu`` supports the same V4 variants.
 ``cann`` is the Ascend CANN fused pre and post, with eager wrappers for
 ``head`` and ``collapse`` so one ``mhc_implementation`` name covers all variants.
 """
@@ -187,32 +187,13 @@ register_op(
     requirement=_CANN,
 )
 
-register_op(
-    "mhc",
-    "pre",
-    "liger_kernel",
-    description="Liger MLU mHC projection, Sinkhorn normalization and collapse",
-    wrapper=liger_mlu.pre,
-    requirement=MluKernelRequirement(),
-    requires=("liger_kernel",),
-)
-
-register_op(
-    "mhc",
-    "post",
-    "liger_kernel",
-    description="Liger MLU mHC residual post-mix",
-    wrapper=liger_mlu.post,
-    requirement=MluKernelRequirement(),
-    requires=("liger_kernel",),
-)
-
-register_op(
-    "mhc",
-    "head",
-    "liger_kernel",
-    description="Liger MLU final mHC reduction with FP32 gates",
-    wrapper=liger_mlu.head,
-    requirement=MluKernelRequirement(),
-    requires=("liger_kernel",),
-)
+for _variant, _wrapper in (("pre", liger_mlu.pre), ("post", liger_mlu.post), ("head", liger_mlu.head)):
+    register_op(
+        "mhc",
+        _variant,
+        "Ligerkernel_mlu",
+        description=f"Liger Kernel mHC {_variant} on MLU",
+        wrapper=_wrapper,
+        requirement=MluKernelRequirement(),
+        requires=("liger_kernel",),
+    )
