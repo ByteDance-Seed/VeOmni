@@ -47,11 +47,11 @@ model:
       enable_async_activation: false
 
 data:
-  train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
+  train_path: /mnt/hdfs/veomni/datasets/BridgeData2-Subset-Synthetic-Captions/seedomni
   train_size: 1000000000000
   datasets_type: mapping
   data_type: seedomni
-  source_name: cosmos3_t2v
+  source_name: cosmos3_bridge_data_v2
   # Token budget of one packed micro-batch (the reference recipe's). Needs the MoT's recompute,
   # which the accelerator block turns on.
   max_seq_len: 45056
@@ -62,7 +62,7 @@ data:
     # Keep the last, shorter batch: every clip goes into the cache.
     drop_last: false
   mm_configs:
-    data_dir: dataset/cosmos3-demo
+    data_dir: /mnt/hdfs/veomni/datasets/BridgeData2-Subset-Synthetic-Captions/sft_dataset_bridge/train
     # Hand every source frame to the VAE module, which picks them on the source
     # timeline (sample_fps / max_frames in the modules file). No max_frames here: the
     # loader would thin the clip by linspace. A worker holds one whole decoded clip.

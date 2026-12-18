@@ -23,8 +23,8 @@ from .audio_choice import (
     esc50_choice_chat_preprocess,
     esc50_choice_preprocess,
 )
+from .cosmos3_bridge_data_v2 import cosmos3_bridge_data_v2_preprocess
 from .cosmos3_droid import cosmos3_droid_preprocess
-from .cosmos3_t2v import cosmos3_t2v_preprocess
 from .imagenet1k import imagenet1k_preprocess
 from .llava_video import llava_video_preprocess
 from .registry import SEED_OMNI_PREPROCESSOR_REGISTRY, conv_preprocess
@@ -41,8 +41,8 @@ from .voice_assistant import (
 __all__ = [
     "SEED_OMNI_PREPROCESSOR_REGISTRY",
     "conv_preprocess",
+    "cosmos3_bridge_data_v2_preprocess",
     "cosmos3_droid_preprocess",
-    "cosmos3_t2v_preprocess",
     "cota_choice_chat_preprocess",
     "cota_choice_preprocess",
     "esc50_choice_chat_preprocess",

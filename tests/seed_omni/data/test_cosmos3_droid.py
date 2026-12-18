@@ -350,4 +350,4 @@ def test_concat_puts_the_wrist_above_the_exterior_row():
 
 def test_a_source_entry_in_modes_overrides_the_shared_mode():
     assert configured_action_mode("cosmos3_droid", "wam", {"cosmos3_droid": "forward_dynamics"}) == "forward_dynamics"
-    assert configured_action_mode("cosmos3_t2v", "wam", {"cosmos3_droid": "forward_dynamics"}) == "wam"
+    assert configured_action_mode("cosmos3_bridge_data_v2", "wam", {"cosmos3_droid": "forward_dynamics"}) == "wam"

@@ -92,8 +92,22 @@ the learning rate before training both towers.
 
 ## 3. Data
 
-`data.source_name: cosmos3_t2v` reads the open-source SFT JSONL dump, one
-row per clip:
+### BridgeData V2
+
+`data.source_name: cosmos3_bridge_data_v2` selects the preprocessor for BridgeData V2 clips in NVIDIA's SFT format. The converter expects `sft_dataset_bridge/train/video_dataset_file.jsonl` and its referenced videos. For a full BridgeData V2 export, prepare the same layout and change only the data paths.
+
+`online_t2v.yaml` and `offline_embedding_t2v.yaml` default to the 1,222 training clips in [NVIDIA's BridgeData2-Subset-Synthetic-Captions](https://huggingface.co/datasets/nvidia/BridgeData2-Subset-Synthetic-Captions). To prepare a local copy from the revision used by `vision_sft_nano`:
+
+```bash
+bridge=dataset/BridgeData2-Subset-Synthetic-Captions
+hf download nvidia/BridgeData2-Subset-Synthetic-Captions --repo-type dataset \
+  --revision 40d018ac1c1a2a4b9734f17fdb21f3d933c49a01 \
+  --include 'sft_dataset_bridge/train/videos/*.mp4' --include 'sft_dataset_bridge/train/video_dataset_file.jsonl' \
+  --local-dir "$bridge"
+python scripts/seed_omni/data/convert_cosmos3_bridge_data_v2.py --local_dir "$bridge"
+```
+
+The converter writes 16 Parquet shards under `seedomni/`, one row per clip in the original JSONL order. It leaves the videos and captions in place. To use a different dataset root, override `--data.train_path "$bridge/seedomni"` and `--data.mm_configs.data_dir "$bridge/sft_dataset_bridge/train"` together. Both recipes read these fields:
 
 | Field | Meaning |
 |---|---|
@@ -107,6 +121,8 @@ row per clip:
 ```
 
 Only `t2w_windows[0]` is read, and the clip is not cropped to that window.
+
+### DROID
 
 `train/droid.yaml` uses `data.datasets_type: mapping` and `data.source_name: cosmos3_droid`. Convert the original DROID `success/` and `failure/` trees once, even if you already have episode-level shards. The converter writes one Parquet row per valid stride-1 window so the standard sampler shuffles, shards and resumes by window. It never copies or cuts the MP4s.
 
@@ -122,6 +138,8 @@ The output defaults to `<local_dir>/seedomni`. If it already contains episode-le
 Set `data.mm_configs.data_dir` to the original `--local_dir`, not the shard directory. Each row stores relative camera paths, episode timestamps, a frame offset (`window_start`) and the numeric slices for that window. Only video timestamps use the offset at training time. `data.mm_configs.modes.cosmos3_droid`, if present, overrides `data.mm_configs.mode`.
 
 Both recipes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The VAE preprocessor stitches the wrist on top of the two exterior views.
+
+### Data pipeline
 
 Where each step of the data pipeline happens:
 
@@ -184,8 +202,6 @@ bash train.sh tasks/omni/train_omni.py "$cfg/droid.yaml" \
 In both DROID modes, `cosmos3_text_encoder.encode` feeds the MoT directly. The VAE latents pass through `cosmos3_flow_connector.embed_policy` and `cosmos3_action.embed` before reaching the MoT. Its output feeds two terminal nodes: `cosmos3_flow_connector.decode_policy` computes the video loss and `cosmos3_action.decode` computes the action loss.
 
 There is no inverse-dynamics SFT config, no RoboCasa config, and no `joint` SFT config. `joint` is the mid-training draw that picks one of the three modes per sample. RL is not part of this reproduction.
-
-For text-to-video, provide your own JSONL and video clips. The default `dataset/cosmos3-demo/` path is a placeholder. Set `data.train_path` to your JSONL and `mm_configs.data_dir` to the clip root in `online_t2v.yaml` and `offline_embedding_t2v.yaml`.
 
 Two-stage training runs the VAE once instead of every step:
 
