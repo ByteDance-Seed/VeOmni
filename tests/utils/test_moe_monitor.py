@@ -36,6 +36,7 @@ from torch.utils.checkpoint import checkpoint
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.utils import moe_monitor
+from veomni.utils.device import get_device_type
 from veomni.utils.moe_monitor import (
     EXTERNAL_RECORD_ROUTERS,
     ROUTER_EXTRACTORS,
@@ -50,6 +51,12 @@ from veomni.utils.moe_monitor import (
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+# ---------------------------------------------------------------------------
+# Fake router modules — one whose forward returns the qwen3-style tuple, one
+# that returns nothing useful (to exercise the None-extractor path).
+# ---------------------------------------------------------------------------
 
 
 class FakeQwenRouter(nn.Module):
@@ -725,3 +732,23 @@ def test_telemetry_config_rejects_quoted_booleans_and_float_audit_steps():
         TrainingArguments(moe_monitor_log_per_layer="false")
     with pytest.raises(ValueError, match="bool"):
         OmniTrainingArguments(moe_monitor_log_per_layer="false")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec())
+def test_ep_monitor_counts_repeated_routes_and_resets():
+    device = get_device_type()
+    if device == "cpu":
+        pytest.skip("Requires an accelerator")
+    monitor = MoERouterMonitor(num_experts=4, collect_ep_balance=True)
+    router = nn.Identity()
+    monitor.record(router, torch.tensor([[0, 1], [1, 1], [3, 0]], device=device))
+    torch.testing.assert_close(monitor._stack_and_reduce(), torch.tensor([[2, 3, 0, 1]], device=device))
+    # Opposite hotspots cancel in cumulative counts but not per-plan imbalance.
+    monitor.record_ep_balance(0, (4, 0), (2, 2), 1, 2)
+    monitor.record_ep_balance(0, (0, 4), (2, 2), 1, 2)
+    metrics = monitor.compute_metrics(current_step=1, render_heatmaps=False)
+    assert metrics["moe/ep_rank_imbalance_before/avg"] == 1
+    assert metrics["moe/ep_rank_imbalance_after/avg"] == 0
+    assert metrics["moe/ep_rank_cumulative_imbalance_before/layer_0"] == 0
+    assert metrics["moe/ep_moved_tokens/sum"] == 4
+    assert not any(k.startswith("moe/ep_") for k in monitor.compute_metrics(current_step=2, render_heatmaps=False))

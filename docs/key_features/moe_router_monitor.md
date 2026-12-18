@@ -88,8 +88,12 @@ communication scope.
 `MoERouterMonitorCallback` creates the monitor when `moe_load_balance_monitor_interval > 0`
 on both `BaseTrainer` (standard text/VLM/DiT/RL recipes) and `OmniTrainer` (SeedOmni
 multi-module graphs). At training start it discovers supported routers across the model
-(or across each `OmniModuleRuntime` tower) and registers forward hooks; if none are
-recognized, it warns and disables monitoring.
+(or across each `OmniModuleRuntime` tower) and attaches forward hooks; if none are
+recognized, it warns and disables monitoring. Most supported routers expose selected
+indices through a forward hook. VeOmni's Qwen3.5-MoE registers its router class via
+`register_external_record_router` and records the final selections in its MoE block, so
+Qwen3.5-MoE counts the experts selected after router replay (the upstream Hugging Face
+Qwen3.5 router still uses the forward hook).
 
 Supported routers expose selected top-k indices directly in their forward output, and
 the custom op `veomni::record_moe_expert_counts` (`scatter_add_` into a static
@@ -138,5 +142,9 @@ under `moe/...`):
 All ranks execute the collective count reduction and reset at each reporting boundary,
 while `MoERouterMonitorCallback` passes `format_only_on` and `render_heatmap` so only
 rank 0 transfers the packed summary to host or renders the matplotlib heatmap.
+The callback enables physical EP balance telemetry only when
+`train.moe_ep_load_balance.enabled` is set; direct users of `MoERouterMonitor` must
+pass `collect_ep_balance=True` on every rank in the monitor group to collect physical
+metrics.
 In particular, `moe/min_vio/max` is the maximum of the per-layer minimum values;
 it is not the most negative deficit across all layers.

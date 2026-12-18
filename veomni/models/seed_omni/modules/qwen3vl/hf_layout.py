@@ -2,9 +2,8 @@
 
 Registered under ``OMNI_HF_LAYOUT_REGISTRY["qwen3_vl"]``. Point
 ``model.model_path`` at an upstream Qwen3-VL checkpoint to train / infer from it
-directly, or split it offline with ``scripts/seed_omni/convert_model.py`` (which
-still goes through the family converter — see
-:mod:`veomni.models.seed_omni.modules.qwen3vl.convert_model`). Graphs come from
+directly, or split it offline with ``scripts/seed_omni/convert_model.py``
+(dispatched straight through this layout). Graphs come from
 ``configs/seed_omni/Qwen/qwen3vl/`` (``train/`` DAG, ``infer/`` FSM).
 
 Modules::

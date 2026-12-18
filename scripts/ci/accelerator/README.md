@@ -7,6 +7,7 @@ launch configuration of each collected case.
 
 ```sh
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite unit --include-conditional
+uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e --include-conditional=moe-ep-balance-e2e
 uv run --frozen python -m scripts.ci.accelerator --backend cuda --suite e2e
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite unit
 uv run --frozen python -m scripts.ci.accelerator --backend npu --suite e2e
@@ -205,9 +206,15 @@ failures and are not complete CI coverage measurements.
 
 `--collect-only` writes the inventory and batch plan without running tests.
 `--only` selects comma-separated manifest entries. `--pytest-arg` passes an
-argument through collection and execution. The conditional Qwen3.5 GDN test
-retains its changed-path gate; use `--include-conditional` for complete local
-GPU acceptance.
+argument through collection and execution. `run_suite.sh` checks paths changed since
+the workflow's base SHA for GPU and NPU unit and E2E jobs. GPU unit CI selects
+Qwen3.5 GDN independently on sequence-parallel or Qwen3.5 changes. The EP unit
+tests and the EP4 and checkpointed EP2 comparisons cover MoE/EP, Qwen3.5-MoE, the balance configuration and model setup,
+the metrics callback, the test trainer, the runner and the active backend's
+manifest. An unavailable base selects all applicable groups. Repeat
+`--include-conditional=NAME` to add specific groups to the default selections or use
+`--include-conditional` to add all conditional groups. A name must match a
+conditional entry in the selected backend and suite.
 
 ## Small integration fixtures
 

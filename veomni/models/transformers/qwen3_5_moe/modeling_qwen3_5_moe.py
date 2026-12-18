@@ -74,6 +74,7 @@ from veomni.ops import VeomniOp
 from veomni.utils import logging
 from veomni.utils.constants import IGNORE_INDEX, IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
 from veomni.utils.model_outputs import FusedLinearAuxOutputMixin, MoeCausalLMOutputWithLogProbs
+from veomni.utils.moe_monitor import record_router_indices, register_external_record_router
 from veomni.utils.moe_router_replay import get_active_replay, maybe_replay_indices
 
 
@@ -1059,6 +1060,9 @@ class Qwen3_5MoeMLP(nn.Module):
 class Qwen3_5MoeExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
 
+    _veomni_supports_ep_replicas = True
+    _veomni_ep_load_balancer = None
+
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -1078,6 +1082,8 @@ class Qwen3_5MoeExperts(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         unused = self.gate_up_proj.new_empty(0)
+        balance = self._veomni_ep_load_balancer
+        kwargs = {"load_balancer": balance} if balance is not None else {}
         return self.veomni_moe(
             hidden_states,
             top_k_weights,
@@ -1088,6 +1094,7 @@ class Qwen3_5MoeExperts(nn.Module):
             self.gate_up_proj,
             num_experts=self.num_experts,
             activation=self.activation,
+            **kwargs,
         )
 
 
@@ -1108,6 +1115,9 @@ class Qwen3_5MoeTopKRouter(nn.Module):
         router_top_value = router_top_value.to(router_logits.dtype)
         router_scores = router_top_value
         return router_logits, router_scores, router_indices
+
+
+register_external_record_router(Qwen3_5MoeTopKRouter)
 
 
 # ======================================================================
@@ -1149,6 +1159,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             routing_weights = routing_scores.gather(1, selected_experts)
             routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
             routing_weights = routing_weights.to(target_dtype)
+        record_router_indices(self.gate, selected_experts)
         expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
 
         shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output

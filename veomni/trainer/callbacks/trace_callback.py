@@ -53,14 +53,22 @@ class MoERouterMonitorCallback(Callback):
         from ...utils.moe_monitor import MoERouterMonitor
 
         config = getattr(self.trainer.model, "model_config", None)
-        self.monitor = MoERouterMonitor(num_experts=getattr(config, "num_experts", None))
+        num_experts = getattr(config, "num_experts", None)
+        if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
+            text_config = getattr(config, "text_config", None)
+            num_experts = getattr(text_config, "num_experts", None)
+        if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
+            num_experts = None
+        ep_balance_cfg = getattr(args.train, "moe_ep_load_balance", None)
+        collect_ep_balance = bool(getattr(ep_balance_cfg, "enabled", False))
+        self.monitor = MoERouterMonitor(num_experts=num_experts, collect_ep_balance=collect_ep_balance)
 
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         if self.monitor is None:
             return
         from ...utils.moe_monitor import attach_moe_router_monitor, set_active_monitor
 
-        # Omni runtimes override these defaults with their own tower's mesh.
+        # Sum all distinct token slices (Omni runtimes override per tower).
         self.monitor.dp_group = self.parallel_state.fsdp_group
         extra_sizes = getattr(self.parallel_state, "extra_parallel_sizes", None)
         if isinstance(extra_sizes, dict):
@@ -104,9 +112,9 @@ class MoERouterMonitorCallback(Callback):
             self.trainer.step_env_metrics = step_env_metrics
         for k, v in metrics.items():
             if (
-                not k.endswith("expert_load_heatmap")
+                not k.endswith("_heatmap")
                 and isinstance(v, (int, float))
-                and (per_layer or "/layer_" not in k)
+                and (per_layer or "/layer_" not in k or k.startswith("moe/ep_"))
             ):
                 step_env_metrics[k] = float(v)
 
@@ -115,12 +123,15 @@ class MoERouterMonitorCallback(Callback):
 
             wandb_metrics = {}
             for k, v in metrics.items():
-                if k.endswith("expert_load_heatmap"):
+                if k.endswith("_heatmap"):
                     start, end = self.monitor._last_step_range
                     wandb_metrics[k] = wandb.Image(v, caption=f"Steps {start}-{end}")
-                else:
+                elif k not in step_env_metrics:
                     wandb_metrics[k] = v
-            wandb.log(wandb_metrics, step=state.global_step)
+            if wandb_metrics:
+                # Keep images and extra per-layer series in the open step row that
+                # WandbTraceCallback commits with step_env_metrics.
+                wandb.log(wandb_metrics, step=state.global_step, commit=False)
 
         start, end = self.monitor._last_step_range
         logger.info_rank0(

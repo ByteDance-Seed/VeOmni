@@ -93,6 +93,33 @@ def _make_mock_runtime(save_path="/tmp/test_ckpt", save_async=False):
     )
 
 
+def test_due_checkpoint_and_cursor_are_saved_before_moe_logging(monkeypatch):
+    from veomni.trainer.base import BaseTrainer
+
+    trainer = _make_mock_trainer()
+    trainer.args.train.checkpoint.save_hf_weights = False
+    trainer.args.train.moe_load_balance_monitor_interval = 0
+    for name in (
+        "EnvironMeterCallback",
+        "TqdmCallback",
+        "ChannelLossCallback",
+        "ProfileTraceCallback",
+        "WandbTraceCallback",
+    ):
+        monkeypatch.setattr(f"veomni.trainer.base.{name}", MagicMock())
+    base = object.__new__(BaseTrainer)
+    base._init_callbacks(trainer)
+    base.state.global_step = 5
+    monkeypatch.setattr(base.moe_monitor_callback, "on_step_end", MagicMock(side_effect=RuntimeError("image failed")))
+    save_cursor = MagicMock()
+    monkeypatch.setattr(base.global_state_callback, "save_global_state", save_cursor)
+    with pytest.raises(RuntimeError, match="image failed"):
+        base.on_step_end()
+
+    trainer.save_dcp.assert_called_once_with(base.state)
+    save_cursor.assert_called_once_with(base.state)
+
+
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
 class TestCheckpointCallbackDcpLastSavedStep:
     """Tests for CheckpointCallback DCP _last_dcp_step placement."""
