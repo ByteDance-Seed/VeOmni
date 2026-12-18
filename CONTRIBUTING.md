@@ -51,4 +51,3 @@ Before opening or updating a pull request:
 
 - Follow `AGENTS.md` and `tests/AGENTS.md` (especially test necessity, `LaunchSpec` hardware discipline, and avoiding redundant or mock-only tests).
 - Run `/veomni-pr` locally (or apply `.agents/skills/veomni-pr/references/doc-ci-anti-bloat.md`) to catch contract, doc, and CI issues before requesting maintainer review.
-- Automatic CodeRabbit reviews are disabled in `.coderabbit.yaml` to avoid noisy minor-nit churn; if you explicitly want an ad-hoc pass, comment `@coderabbitai review` manually and triage its suggestions critically.
