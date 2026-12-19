@@ -11,21 +11,22 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.data.seed_omni.utils.action_meta import (
+from veomni.data.dataset import get_length_fn
+from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
+from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
+from veomni.models.seed_omni.configuration_omni import OmniConfig
+from veomni.models.seed_omni.modeling_omni import OmniModel
+from veomni.models.seed_omni.modules.cosmos3.action.configuration import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
-    ACTION_WINDOW_FRAMES_KEY,
     DOMAIN_ID_KEY,
     FORWARD_DYNAMICS_ACTION_MODE,
     INVERSE_DYNAMICS_ACTION_MODE,
     RAW_ACTION_DIM_KEY,
     WAM_ACTION_MODE,
+    Cosmos3ActionConfig,
 )
-from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY, VideoMetadata
-from veomni.models.seed_omni import OMNI_CONFIG_REGISTRY, OMNI_MODEL_REGISTRY
-from veomni.models.seed_omni.configuration_omni import OmniConfig
-from veomni.models.seed_omni.modeling_omni import OmniModel
-from veomni.models.seed_omni.modules.cosmos3.action.configuration import Cosmos3ActionConfig
+from veomni.models.seed_omni.modules.cosmos3.action.processing import Cosmos3ActionPreprocessor
 from veomni.models.seed_omni.modules.cosmos3.core import (
     MotRope,
     add_time_conditioning,
@@ -685,7 +686,7 @@ def test_vae_sampling_settings_belong_to_the_processor() -> None:
 def test_vae_preserves_fixed_action_windows_only(frames: int) -> None:
     processor = Cosmos3VaePreprocessor(Cosmos3VaeConfig(), sample_fps=15.0, max_frames=117)
     item = _clip_item(frames, 32, 32, fps=15.0)
-    item.meta[ACTION_WINDOW_FRAMES_KEY] = frames
+    item.meta["window_frames"] = frames
     assert processor.select_frames(item)[0].shape[0] == frames
     processor.max_frames = frames - 12
     with pytest.raises(ValueError, match="action window"):
@@ -694,73 +695,73 @@ def test_vae_preserves_fixed_action_windows_only(frames: int) -> None:
     processor.sample_fps = 5.0
     with pytest.raises(ValueError, match="action window"):
         processor.select_frames(item)
-    del item.meta[ACTION_WINDOW_FRAMES_KEY]
+    del item.meta["window_frames"]
     assert processor.select_frames(item)[0].shape[0] < frames
 
 
-def test_vae_preprocessor_stitches_camera_items_before_selecting_frames():
-    """Camera items that carry a stitch place become one clip, then frames are selected.
+def test_vae_stitches_droid_by_camera_identity_and_skips_cached_latents() -> None:
+    processor = Cosmos3VaePreprocessor(Cosmos3VaeConfig(), sample_fps=15)
+    views = []
+    for camera, value in (("exterior_2", 255), ("wrist", 0), ("exterior_1", 51)):
+        item = _clip_item(17, 64, 64, fps=15)
+        item.meta.update(droid_camera=camera, window_frames=17)
+        item.value.video.fill_(value)
+        views.append(item)
+    action = ConversationItem(type="action", value=torch.zeros(16, 64))
+    sample = [*views, action]
+    cached = ConversationItem(type="video", value=torch.zeros(4, 5, 2, 2), meta={LATENT_KEY: True})
+    processor.preprocess_conversations([sample, [cached]])
+    assert len(sample) == 2 and sample[1] is action
+    video = sample[0]
+    assert "droid_camera" not in video.meta and video.meta[FPS_KEY] == 15
+    assert video.value.shape == (3, 17, 96, 64)
+    assert torch.all(video.value[:, :, :64] == -1)
+    assert torch.allclose(video.value[:, :, 64:, :32], torch.tensor(-0.6))
+    assert torch.all(video.value[:, :, 64:, 32:] == 1)
+    assert cached.value.shape == (4, 5, 2, 2) and _OMNI_TOKEN_LEN not in cached.meta
 
-    The text value is already a token tensor, which is what the chat template
-    leaves behind when it runs first. A cached latent is not stitched again.
-    """
-    pytest.importorskip("av")
-    from veomni.data.seed_omni.utils.action_meta import (
-        CAMERA_KEY,
-        STITCH_COL_KEY,
-        STITCH_ROW_KEY,
-        STITCH_SIZE_KEY,
-    )
-    from veomni.data.seed_omni.utils.video import VideoInputs
 
-    preprocessor = Cosmos3VaePreprocessor(
-        Cosmos3VaeConfig(vae_config={"scale_factor_spatial": 16, "scale_factor_temporal": 4}), sample_fps=5.0
-    )
-    left, right = _clip_item(5, 32, 32, fps=5.0), _clip_item(5, 32, 32, fps=5.0)
-    left.value.video.fill_(3)
-    right.value.video.fill_(9)
-    left.value = VideoInputs(video=left.value.video)
-    right.value = VideoInputs(video=right.value.video)
-    left.meta.update({CAMERA_KEY: "left", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 0, STITCH_SIZE_KEY: [32, 32]})
-    right.meta.update({CAMERA_KEY: "right", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 1, STITCH_SIZE_KEY: [32, 32]})
-    sample = [
-        ConversationItem(type="text", value=torch.tensor([7, 8]), role="user"),
-        left,
-        right,
-        ConversationItem(type="action", value=torch.zeros(2, 4), role="user"),
-    ]
-    cached_left = ConversationItem(
-        type="video",
-        value=torch.zeros(4, 1, 2, 2),
-        role="user",
-        meta={LATENT_KEY: True, CAMERA_KEY: "left", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 0, STITCH_SIZE_KEY: [2, 2]},
-    )
-    cached_right = ConversationItem(
-        type="video",
-        value=torch.zeros(4, 1, 2, 2),
-        role="user",
-        meta={LATENT_KEY: True, CAMERA_KEY: "right", STITCH_ROW_KEY: 0, STITCH_COL_KEY: 1, STITCH_SIZE_KEY: [2, 2]},
-    )
-    cached = [
-        ConversationItem(type="text", value="cached", role="user"),
-        cached_left,
-        cached_right,
-        ConversationItem(type="action", value=torch.zeros(1, 4), role="user"),
-    ]
-    preprocessor.preprocess_conversations([sample, cached])
-
-    assert [item.type for item in sample] == ["text", "video", "action"]
-    assert sample[0].value.tolist() == [7, 8]
-    assert STITCH_ROW_KEY not in sample[1].meta
-    assert tuple(sample[1].value.shape) == (3, 5, 32, 64)
-    assert CAMERA_KEY not in sample[1].meta
-    left_pixel = (3 / 255.0) * 2.0 - 1.0
-    right_pixel = (9 / 255.0) * 2.0 - 1.0
-    assert torch.allclose(sample[1].value[:, :, :, :32], torch.full((3, 5, 32, 32), left_pixel))
-    assert torch.allclose(sample[1].value[:, :, :, 32:], torch.full((3, 5, 32, 32), right_pixel))
-    assert sample[2].type == "action" and tuple(sample[2].value.shape) == (2, 4)
-    assert [item.type for item in cached] == ["text", "video", "video", "action"]
-    assert cached[1] is cached_left and cached[2] is cached_right
+@pytest.mark.parametrize(
+    ("mode", "rows", "width"),
+    [(WAM_ACTION_MODE, 33, 8), (FORWARD_DYNAMICS_ACTION_MODE, 16, 10), (INVERSE_DYNAMICS_ACTION_MODE, 16, 8)],
+)
+def test_action_preprocessor_builds_and_counts_mot_rows(mode: str, rows: int, width: int) -> None:
+    processor = Cosmos3ActionPreprocessor(Cosmos3ActionConfig())
+    steps = 32 if mode == WAM_ACTION_MODE else 16
+    raw = {
+        "mode": WAM_ACTION_MODE,
+        "modes": {"cosmos3_droid": mode},
+        "fps": 15.0,
+        "split": "success",
+        "gripper_action": torch.full((steps, 1), 0.25),
+    }
+    if mode == WAM_ACTION_MODE:
+        raw.update(joint_state=torch.full((1, 7), 10.0), gripper_state=torch.tensor([[0.125]]))
+    elif mode == FORWARD_DYNAMICS_ACTION_MODE:
+        poses = torch.zeros(steps + 1, 6)
+        poses[:, 0] = torch.arange(steps + 1) * 0.01
+        raw["cartesian_state"] = poses
+    item = ConversationItem(type="action", value=torch.ones(steps, 7), meta={"droid": raw})
+    clip = ConversationItem(type="video", value=torch.zeros(1), meta={_OMNI_TOKEN_LEN: 37})
+    sample = [clip, item]
+    processor.preprocess_conversations([sample])
+    assert get_length_fn({"conversation_list": sample}) == 37 + rows
+    assert item.meta[ACTION_MODE_KEY] == mode and item.meta[RAW_ACTION_DIM_KEY] == width
+    assert item.meta[DOMAIN_ID_KEY] == 8 and item.meta[ACTION_FPS_KEY] == 15.0
+    assert "droid" not in item.meta
+    assert item.value.shape == (rows, 64) and not torch.count_nonzero(item.value[:, width:])
+    assert torch.all(item.value[-steps:, width - 1] == 0.75)
+    if mode == FORWARD_DYNAMICS_ACTION_MODE:
+        # A +1 cm x translation in panda_link8 is -1 cm along the OpenCV y axis.
+        expected = torch.tensor([0.0, -0.01, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        torch.testing.assert_close(item.value[:, :9], expected.expand(steps, -1))
+    else:
+        assert torch.all(item.value[-steps:, :7] == 1)
+        if mode == WAM_ACTION_MODE:
+            assert torch.all(item.value[0, :7] == 10) and item.value[0, 7] == 0.875
+    prepared = item.value
+    processor.preprocess_conversations([sample], inference=True)
+    assert item.value is prepared
 
 
 def test_vae_preprocessor_cuts_resizes_and_prices_the_clip():

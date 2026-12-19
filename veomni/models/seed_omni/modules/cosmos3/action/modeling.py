@@ -6,14 +6,13 @@ from typing import Any
 import torch
 from torch import nn
 
-from veomni.data.seed_omni.utils.action_meta import DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
-
 from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
 from ..core import flow_matching_loss
-from .configuration import Cosmos3ActionConfig
+from .configuration import DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY, Cosmos3ActionConfig
+from .processing import Cosmos3ActionPreprocessor
 
 
 class _Weight(nn.Module):
@@ -93,6 +92,7 @@ class Cosmos3Action(TrainingMixin, BaseMixin, PretrainedOmniModule):
     """Project actions to and from MoT rows. The flow connector owns time and noise."""
 
     config_class = Cosmos3ActionConfig
+    preprocessor_class = Cosmos3ActionPreprocessor
     main_input_name = "noisy_actions"
 
     def _check_and_adjust_attn_implementation(self, attn_implementation: str, **kwargs: Any) -> str:

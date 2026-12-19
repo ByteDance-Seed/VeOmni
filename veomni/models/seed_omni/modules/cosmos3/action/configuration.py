@@ -5,6 +5,16 @@ from typing import Any
 from ...module_configuration_base import OmniModuleConfig
 
 
+DOMAIN_ID_KEY = "domain_id"
+RAW_ACTION_DIM_KEY = "raw_action_dim"
+ACTION_FPS_KEY = "action_fps"
+ACTION_MODE_KEY = "action_mode"
+
+WAM_ACTION_MODE = "wam"
+FORWARD_DYNAMICS_ACTION_MODE = "forward_dynamics"
+INVERSE_DYNAMICS_ACTION_MODE = "inverse_dynamics"
+
+
 class Cosmos3ActionConfig(OmniModuleConfig):
     model_type = "cosmos3_action"
 

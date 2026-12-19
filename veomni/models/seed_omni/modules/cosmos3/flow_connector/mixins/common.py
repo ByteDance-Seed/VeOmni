@@ -9,10 +9,10 @@ from typing import Any
 import torch
 from diffusers import UniPCMultistepScheduler
 
-from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY, DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
 from veomni.data.seed_omni.utils.media_metadata import is_frame_rate
 
 from .....utils.conversation import ConversationItem
+from ...action.configuration import ACTION_FPS_KEY, DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY
 from ...core import policy_action_alignment, unpatchify_latent
 from ...item_meta import FPS_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS

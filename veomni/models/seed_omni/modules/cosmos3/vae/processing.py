@@ -5,9 +5,8 @@ null``, no ``max_frames``) with its timeline. What is Cosmos3's own business
 happens here, on the CPU, before ``dyn_bsz`` prices the sample — the same frames,
 pixels and price the DiT port computed:
 
-* stitch video items that carry ``_stitch_row`` into one clip and drop the
-  other camera items. A clip without that meta, and a cached latent, stay as
-  they are;
+* stitch the DROID wrist and two exterior views into one clip. Other clips
+  and cached latents stay separate;
 * keep ``duration * sample_fps`` frames, aligned to ``frame_factor * k +
   frame_factor_remainder`` within ``[min_frames, max_frames]``, as a fixed-stride
   prefix of the source clip, padded with the last frame when it is too short;
@@ -24,14 +23,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from veomni.data.seed_omni.utils.action_meta import ACTION_WINDOW_FRAMES_KEY
 from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
 from ...module_processing_base import ModulePreprocessorBase
 from ..item_meta import FPS_KEY, LATENT_KEY
 from .configuration import Cosmos3VaeConfig
-from .stitch import stitch_camera_items
 
 
 # What a sample costs beyond its prompt and its latent patches, as the reference's
@@ -128,16 +125,37 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             item.meta[FPS_KEY] = fps
             item.meta[_OMNI_TOKEN_LEN] = self.token_count(tuple(frames.shape))
 
-    def _stitch_cameras(self, sample: list[ConversationItem]) -> None:
-        """Replace camera items that carry ``_stitch_row`` with one clip.
-
-        The camera at row 0, column 0 keeps its timeline, so ``select_frames``
-        still indexes one decode. A cached latent is already one clip.
-        """
+    @staticmethod
+    def _stitch_cameras(sample: list[ConversationItem]) -> None:
+        """Keep the wrist timeline and place the two half-size exterior views below it."""
         videos = [item for item in sample if item.type == "video"]
-        if not videos or any(item.meta.get(LATENT_KEY) for item in videos):
+        if not any("droid_camera" in item.meta for item in videos) or any(
+            item.meta.get(LATENT_KEY) for item in videos
+        ):
             return
-        stitch_camera_items(sample)
+        views = {item.meta.get("droid_camera"): item for item in videos}
+        if len(videos) != 3 or views.keys() != {"wrist", "exterior_1", "exterior_2"}:
+            raise ValueError("DROID needs exactly one wrist and two distinct exterior cameras.")
+        wrist = views["wrist"]
+        frames = wrist.value.video
+        if frames.ndim != 4 or frames.shape[1] != 3:
+            raise ValueError(f"Expected DROID wrist frames [T, 3, H, W], got {tuple(frames.shape)}.")
+        height, width = frames.shape[-2:]
+        if height < 2 or width < 2 or width % 2:
+            raise ValueError(f"Cannot tile two half-width cameras below DROID wrist frames of size {(height, width)}.")
+        size = (round(height / 2), width // 2)
+        lower = []
+        for name in ("exterior_1", "exterior_2"):
+            view = views[name].value.video
+            if view.ndim != 4 or view.shape[:2] != frames.shape[:2]:
+                raise ValueError(f"DROID {name} must match the wrist frame and channel counts.")
+            if view.shape[-2:] != size:
+                view = F.interpolate(view.float(), size=size, mode="bilinear", align_corners=False)
+                view = view.round().clamp(0, 255).to(torch.uint8)
+            lower.append(view)
+        wrist.value.video = torch.cat([frames, torch.cat(lower, dim=-1)], dim=-2)
+        del wrist.meta["droid_camera"]
+        sample[:] = [item for item in sample if item.type != "video" or item is wrist]
 
     def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, float | None]:
         """The kept ``(T, C, H, W)`` frames and their rate (source fps / stride), which the mRoPE spaces them by.
@@ -157,7 +175,7 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             factor=self.frame_factor,
             remainder=self.frame_factor_remainder,
         )
-        expected = item.meta.get(ACTION_WINDOW_FRAMES_KEY)
+        expected = item.meta.get("window_frames")
         if expected is not None and (pad_count or indices != list(range(expected))):
             raise ValueError(
                 f"The action window requires {expected} consecutive source frames, but the VAE selected "

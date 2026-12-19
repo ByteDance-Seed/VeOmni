@@ -16,7 +16,6 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from veomni.data.seed_omni.utils.action_meta import ACTION_FPS_KEY
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.utils import logging
 
@@ -24,6 +23,7 @@ from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem
 from ...module_modeling_base import PretrainedOmniModule
+from ..action.configuration import ACTION_FPS_KEY
 from ..core import (
     MoTDecoderLayer,
     MotRMSNorm,

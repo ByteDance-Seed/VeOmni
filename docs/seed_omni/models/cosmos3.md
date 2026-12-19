@@ -137,7 +137,7 @@ The output defaults to `<local_dir>/seedomni`. If it already contains episode-le
 
 Set `data.mm_configs.data_dir` to the original `--local_dir`, not the shard directory. Each row stores relative camera paths, episode timestamps, a frame offset (`window_start`) and the numeric slices for that window. Only video timestamps use the offset at training time. `data.mm_configs.modes.cosmos3_droid`, if present, overrides `data.mm_configs.mode`.
 
-Both recipes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The VAE preprocessor stitches the wrist on top of the two exterior views.
+Both recipes use `train/modules_droid.yaml` (`sample_fps: 15`, `resolution: "480"`, `loss_scale: 10`). The dataset adapter reads raw commands, states and camera references. The Action preprocessor builds the mode-specific vectors, flips the gripper convention and pads to the checkpoint's `action_dim`. The VAE preprocessor stitches the wrist on top of the two exterior views.
 
 ### Data pipeline
 
@@ -147,20 +147,16 @@ Where each step of the data pipeline happens:
 |---|---|---|
 | CFG dropout: one prompt in ten becomes empty | dataset preprocessor, a per-sample draw | `mm_configs.cfg_dropout_rate`, `mm_configs.cfg_dropout_seed` |
 | Decode every source frame | SeedOmni video loader | `mm_configs.fps: null`, no `max_frames` |
-| Stitch video items that carry `_stitch_row` into one clip and drop the other camera items. A clip without that meta is unchanged | `cosmos3_vae` preprocessor | `_stitch_row`, `_stitch_col`, and `_stitch_size` or `_stitch_scale` on each camera item |
+| Combine the three DROID cameras into one clip on the wrist timeline | `cosmos3_vae` preprocessor | Camera identity and window length |
+| Build joint commands or end-effector deltas and count one token per action row | `cosmos3_action` preprocessor | `mm_configs.mode` or `mm_configs.modes.cosmos3_droid` |
 | Keep `duration * sample_fps` frames, aligned to `4k + 1` within `[min_frames, max_frames]`, as a fixed-stride prefix; pad short clips with the last frame. A decoded clip already at `sample_fps` and already `4k + 1` is kept whole, so a 33-frame or 17-frame action window stays that length. The mRoPE gets the kept frames' rate, source fps / stride | `cosmos3_vae` preprocessor | `cosmos3_vae.processor_config` |
 | Map to `[-1, 1]` and resize to a multiple of 32 (VAE stride 16 x patch 2) | `cosmos3_vae` preprocessor | — |
 | Chat template with the generation prompt, truncate to 2048, append `[eos, <\|vision_start\|>]` | `cosmos3_text_encoder` preprocessor | `max_sequence_length` |
 
-`dyn_bsz` prices a sample before batching from what the two preprocessors write:
-the templated prompt's token count (before the two appended markers), plus the
-clip's latent patches (counted on the frames before the resize) and three marker
-tokens. That is the reference packer's count, `prompt + 1 + patches + 2`, so
-`data.max_seq_len: 45056` packs the same way.
+`dyn_bsz` counts the templated prompt before the two appended markers, the clip's latent patches before resize and three marker tokens. For T2V this gives `prompt + 1 + patches + 2`. DROID adds 33 tokens for WAM (including the initial state) or 16 for forward or inverse dynamics. Conditioning rows still occupy space in the MoT.
 
 Because it counts before the resize, the price can differ from the resized
-tensor's patch count by up to one patch row per axis. The packer still uses
-`prompt + 1 + patches + 2`. Under
+tensor's patch count by up to one patch row per axis. Under
 `train.dyn_bsz_count_mode: effective` the same estimate also feeds the
 physical-token cap, so a micro-batch may exceed it by that margin
 (`train.dyn_bsz_physical_overflow_ratio` is the allowance, and 1.5 by default).

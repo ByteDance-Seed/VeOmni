@@ -7,16 +7,15 @@ from typing import Any
 
 import torch
 
-from veomni.data.seed_omni.utils.action_meta import (
+from .....graphs.generation_graph import FSM_SIGNAL_KEY
+from .....utils.conversation import ConversationItem
+from ...action.configuration import (
     ACTION_FPS_KEY,
     ACTION_MODE_KEY,
     DOMAIN_ID_KEY,
     INVERSE_DYNAMICS_ACTION_MODE,
     RAW_ACTION_DIM_KEY,
 )
-
-from .....graphs.generation_graph import FSM_SIGNAL_KEY
-from .....utils.conversation import ConversationItem
 from ...core import build_latent_grid
 from ...item_meta import LATENT_KEY
 from ..configuration import T2V_GENERATION_DEFAULTS

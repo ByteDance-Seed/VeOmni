@@ -17,14 +17,6 @@ from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 
-from veomni.data.seed_omni.utils.action_meta import (
-    ACTION_MODE_KEY,
-    DOMAIN_ID_KEY,
-    FORWARD_DYNAMICS_ACTION_MODE,
-    INVERSE_DYNAMICS_ACTION_MODE,
-    RAW_ACTION_DIM_KEY,
-    WAM_ACTION_MODE,
-)
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.lora.layers import is_lora_linear
 
@@ -32,6 +24,14 @@ from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
+from ..action.configuration import (
+    ACTION_MODE_KEY,
+    DOMAIN_ID_KEY,
+    FORWARD_DYNAMICS_ACTION_MODE,
+    INVERSE_DYNAMICS_ACTION_MODE,
+    RAW_ACTION_DIM_KEY,
+    WAM_ACTION_MODE,
+)
 from ..core import (
     TimestepEmbedder,
     TrainTimeSampler,
