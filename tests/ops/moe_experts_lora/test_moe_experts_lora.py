@@ -54,7 +54,7 @@ def _lora_tensors(variant: str, *, E: int, H: int, I: int, r: int, device, dtype
     return [0.02 * torch.randn(*shape, device=device, dtype=dtype) for shape in shapes]
 
 
-def _call(impl: str, variant: str, hidden, routing, selected, fc1, fc2, loras, *, num_experts: int):
+def _call(impl: str, variant: str, hidden, routing, selected, fc1, fc2, loras, *, num_experts: int, **activation):
     return VeomniOp("moe_experts_lora", variant, impl)(
         hidden,
         routing,
@@ -64,6 +64,7 @@ def _call(impl: str, variant: str, hidden, routing, selected, fc1, fc2, loras, *
         *loras,
         num_experts=num_experts,
         **_SCALES,
+        **activation,
     )
 
 
@@ -82,6 +83,7 @@ def _run_fused_vs_eager(
     base_trainable: bool = True,
     concentrated_routing: bool = False,
     routing_dtype: torch.dtype = torch.bfloat16,
+    **activation,
 ):
     """Compare fused MoE-LoRA forward and gradients against the eager reference."""
     torch.manual_seed(0)
@@ -112,8 +114,8 @@ def _run_fused_vs_eager(
     lora_f = [t.detach().clone().requires_grad_(True) for t in loras]
     case = f"[{impl}/{variant}/{shape}/base_trainable={base_trainable}]"
 
-    out_e = _call("eager", variant, hidden_e, routing_e, selected, fc1_e, fc2_e, lora_e, num_experts=E)
-    out_f = _call(impl, variant, hidden_f, routing_f, selected, fc1_f, fc2_f, lora_f, num_experts=E)
+    out_e = _call("eager", variant, hidden_e, routing_e, selected, fc1_e, fc2_e, lora_e, num_experts=E, **activation)
+    out_f = _call(impl, variant, hidden_f, routing_f, selected, fc1_f, fc2_f, lora_f, num_experts=E, **activation)
     fwd_l2 = _l2_rel(out_f, out_e)
     assert fwd_l2 <= _FWD_L2REL_TOL, (
         f"{case} forward L2 rel {fwd_l2:.4%} > {_FWD_L2REL_TOL:.2%} (eager_norm={out_e.float().norm().item():.3e})"
@@ -148,6 +150,8 @@ def _manual_moe_lora_oracle(
     fc1: torch.Tensor,
     fc2: torch.Tensor,
     loras: list[torch.Tensor],
+    swiglu_alpha=None,
+    swiglu_limit=None,
 ) -> torch.Tensor:
     """Compute routed MoE-LoRA directly, without registry or scatter/grouped-GEMM helpers."""
     lora_a_gate, lora_b_gate, lora_a_up, lora_b_up, lora_a_down, lora_b_down = loras
@@ -172,7 +176,13 @@ def _manual_moe_lora_oracle(
             base_gate, base_up = F.linear(token, fc1[expert_index]).chunk(2, dim=-1)
             gate = base_gate + F.linear(F.linear(token, a_gate), b_gate) * _SCALES["lora_scale_gate"]
             up = base_up + F.linear(F.linear(token, a_up), b_up) * _SCALES["lora_scale_up"]
-            intermediate = F.silu(gate) * up
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(-swiglu_limit, swiglu_limit)
+            if swiglu_alpha is None:
+                intermediate = F.silu(gate) * up
+            else:
+                intermediate = (up + 1) * gate * torch.sigmoid(gate * swiglu_alpha)
             intermediate = intermediate * routing[token_index, slot_index]
             expert_output = F.linear(intermediate, fc2[expert_index])
             expert_output = expert_output + (
@@ -207,8 +217,17 @@ def _build_lora_leaves(variant: str, *, E: int, H: int, I: int, r: int, dtype: t
     }
 
 
-@pytest.mark.parametrize("variant", ["shared", "independent"])
-def test_moe_experts_lora_eager_matches_manual_oracle_forward_and_all_gradients(variant):
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "variant,activation",
+    [
+        ("shared", {}),
+        ("independent", {}),
+        ("independent", {"swiglu_limit": 0.3}),
+        ("independent", {"swiglu_alpha": 1.25, "swiglu_limit": 0.3}),
+    ],
+)
+def test_moe_experts_lora_eager_matches_manual_oracle_forward_and_all_gradients(variant, activation):
     torch.manual_seed(11)
     B, H, I, E, top_k, r = 4, 5, 7, 3, 2, 3
     dtype = torch.float64
@@ -224,8 +243,10 @@ def test_moe_experts_lora_eager_matches_manual_oracle_forward_and_all_gradients(
     hidden_e, routing_e, fc1_e, fc2_e, *lora_e = eager_inputs
     hidden_o, routing_o, fc1_o, fc2_o, *lora_o = oracle_inputs
 
-    output_e = _call("eager", variant, hidden_e, routing_e, selected, fc1_e, fc2_e, lora_e, num_experts=E)
-    output_o = _manual_moe_lora_oracle(variant, hidden_o, routing_o, selected, fc1_o, fc2_o, lora_o)
+    output_e = _call(
+        "eager", variant, hidden_e, routing_e, selected, fc1_e, fc2_e, lora_e, num_experts=E, **activation
+    )
+    output_o = _manual_moe_lora_oracle(variant, hidden_o, routing_o, selected, fc1_o, fc2_o, lora_o, **activation)
     torch.testing.assert_close(output_e, output_o, atol=1e-10, rtol=1e-10)
 
     grad_output = torch.randn_like(output_e)
@@ -270,6 +291,11 @@ def test_triton_matches_eager_with_concentrated_routes(variant, routing_dtype):
 @pytest.mark.parametrize("variant", ["shared", "independent"])
 def test_npu_matches_eager(variant, base_trainable, shape):
     _run_fused_vs_eager("fused_npu", variant, shape=shape, base_trainable=base_trainable)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="npu moe_experts_lora needs torch_npu")
+def test_npu_swiglu_oai_matches_eager():
+    _run_fused_vs_eager("fused_npu", "independent", base_trainable=False, swiglu_alpha=1.25, swiglu_limit=0.1)
 
 
 @pytest.mark.skipif(
@@ -737,9 +763,9 @@ def _lora_ep_split_reference(impl_module, wrapper_kwargs, num_experts, ep_size, 
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("mode", ["shared", "independent"])
+@pytest.mark.parametrize("mode,oai", [("shared", False), ("independent", False), ("independent", True)])
 @pytest.mark.parametrize("ep_size", [2, 4])
-def test_lora_eager_ep_math_matches_the_non_ep_loop(mode, ep_size):
+def test_lora_eager_ep_math_matches_the_non_ep_loop(mode, ep_size, oai):
     """The new EP expert math must reproduce the non-EP loop on the scattered tokens.
 
     Both LoRA families gained an EP branch; before this they raised, so no numeric
@@ -784,6 +810,8 @@ def test_lora_eager_ep_math_matches_the_non_ep_loop(mode, ep_size):
         }
 
     weights = {"fc1_1_2_weight": fc1, "fc2_weight": fc2, **lora}
+    if oai:
+        scales.update(swiglu_alpha=1.25, swiglu_limit=0.3)
     got = _lora_ep_split_reference(impl_module, scales, num_experts, ep_size, routed, cumsum, weights)
 
     # Expected: the non-EP per-expert loop over the same permuted rows, unweighted.
@@ -816,7 +844,11 @@ def test_lora_eager_ep_math_matches_the_non_ep_loop(mode, ep_size):
             up = torch.addmm(
                 up, F.linear(state, lora["lora_a_up"][e]), lora["lora_b_up"][e].T, alpha=scales["lora_scale_up"]
             )
-            mid = F.silu(gate) * up
+            if oai:
+                gate = gate.clamp(max=0.3)
+                mid = (up.clamp(-0.3, 0.3) + 1) * (gate * torch.sigmoid(gate * 1.25))
+            else:
+                mid = F.silu(gate) * up
             lora_down = (
                 F.linear(F.linear(mid, lora["lora_a_down"][e]), lora["lora_b_down"][e]) * scales["lora_scale_down"]
             )

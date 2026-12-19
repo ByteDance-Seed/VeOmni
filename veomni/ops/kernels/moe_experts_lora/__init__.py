@@ -98,8 +98,15 @@ def _independent_triton_wrapper(
     lora_scale_gate: float,
     lora_scale_up: float,
     lora_scale_down: float,
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """Lazy-load and call the independent Triton MoE-LoRA implementation."""
+    if swiglu_alpha is not None or swiglu_limit is not None:
+        raise NotImplementedError(
+            "Triton MoE-LoRA only supports standard SwiGLU. Use eager or fused_npu for SwiGLU-OAI."
+        )
+
     from .independent.triton import wrapper
 
     return wrapper(

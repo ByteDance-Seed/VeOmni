@@ -740,6 +740,48 @@ def test_minimax_m3_vl_parallel_plan_targets_the_expert_parameters():
         assert fnmatch.filter(parameter_names, pattern), pattern
 
 
+def test_minimax_m3_vl_independent_lora_preserves_mixed_mlp_outputs():
+    from veomni.lora import LoraLinear, VeOmniLoraConfig, VeOmniLoraModel, resolve_fused_moe_lora_targets
+    from veomni.lora.moe_layers import LoraIndependentExperts
+    from veomni.models.registry import get_model_config
+    from veomni.models.transformers.minimax_m3_vl import register_minimax_m3_vl_modeling
+
+    config = get_model_config("./tests/toy_config/minimax_m3_vl_toy", ops_implementation=make_eager_ops_config())
+    model = register_minimax_m3_vl_modeling("MiniMaxM3SparseForConditionalGeneration")(config)
+    layers = model.model.language_model.layers
+    x = torch.randn(1, 4, config.text_config.hidden_size)
+    with torch.no_grad():
+        expected = [layer.mlp(x) for layer in layers]
+    linear_only = {"lora_modules": ["gate_up_proj", "mlp.down_proj"]}
+    assert resolve_fused_moe_lora_targets(model, linear_only) == linear_only
+    targets = resolve_fused_moe_lora_targets(
+        model,
+        {
+            "lora_modules": ["q_proj", "gate_proj", "up_proj", "down_proj"],
+            "exclude_modules": r".*\.(vision_tower|indexer)\..*",
+        },
+    )
+    explicit = resolve_fused_moe_lora_targets(
+        model, {**targets, "lora_modules": ["gate_proj", "up_proj", "down_proj"]}
+    )
+    assert explicit["lora_modules"] == ["gate_up_proj", "down_proj"]
+    wrapped = VeOmniLoraModel(model, VeOmniLoraConfig.from_yaml(targets))
+    assert not any("vision_tower" in name or "indexer" in name for name in wrapped.base_model.wrapped_dense)
+    for layer, reference in zip(layers, expected, strict=True):
+        assert isinstance(layer.self_attn.q_proj, LoraLinear)
+        mlp = layer.mlp
+        if hasattr(mlp, "experts"):
+            assert isinstance(mlp.experts, LoraIndependentExperts)
+            op = mlp.experts.veomni_moe_lora
+            assert op.variant == "independent"
+            assert op.kwargs["swiglu_alpha"] == config.text_config.swiglu_alpha
+            assert op.kwargs["swiglu_limit"] == config.text_config.swiglu_limit
+        dense = getattr(mlp, "shared_experts", mlp)
+        assert isinstance(dense.gate_up_proj, LoraLinear)
+        assert isinstance(dense.down_proj, LoraLinear)
+        torch.testing.assert_close(mlp(x), reference)
+
+
 def test_minimax_m3_vl_experts_pass_swiglu_config_to_op(monkeypatch):
     config = SimpleNamespace(
         num_local_experts=2,

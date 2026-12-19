@@ -67,6 +67,9 @@ For one expert ``e`` with the merged base weight ``W_gu_e`` of shape
     mid_e         = SiLU(gate_aug_e(x)) * up_aug_e(x)
     out_e         = W_dn_e @ mid_e + B_dn_e @ (A_dn_e @ mid_e) * s
 
+Independent SwiGLU-OAI experts apply clamping and the OAI activation
+to the same augmented gate and up projections.
+
 The LoRA delta is added to the **pre-activation** linear (i.e.
 ``gate_aug`` / ``up_aug``) before SiLU — never to the post-activation
 ``mid`` — because SiLU is non-linear. This is enforced in both eager
@@ -115,11 +118,10 @@ EP-aware rank-0 broadcast / per-rank load paths slice the disk-side
 ``[E, ...]`` tensors down to ``[E_local, ...]`` correctly.
 
 Both wrappers always call ``VeomniOp("moe_experts_lora", variant, impl)``.
-``variant`` is the wrapper class (``shared`` / ``independent``). ``impl``
-follows the wrapped experts' ``veomni_moe`` handle when that LoRA row is
-available on this device, and falls back to ``eager`` otherwise. Two backends
-reject expert LoRA rather than changing precision: ``deepgemm``, and the
-``qat`` row, which has no adapter forward that would fake-quantize the weights.
+``variant`` is the wrapper class (``shared`` / ``independent``). Standard
+SiLU experts follow the base backend with an ``eager`` fallback, except
+for quantizing backends. SwiGLU-OAI binds the base activation parameters
+to the ``independent`` row for the base backend.
 
 PEFT-format save/load compatibility (PEFT-aligned FQN layout)
 -------------------------------------------------------------
@@ -186,12 +188,12 @@ def _moe_lora_op(base_layer: nn.Module, variant: str):
 
 
 def _validate_silu_act_fn(base_layer: nn.Module) -> None:
-    """Raise unless ``base_layer.act_fn`` is SiLU; every ``moe_experts_lora`` impl hard-codes SwiGLU."""
-    act_fn = base_layer.act_fn
+    """Validate the standard SwiGLU path before moving expert parameters."""
+    act_fn = getattr(base_layer, "act_fn", None)
     if act_fn is F.silu or isinstance(act_fn, (nn.SiLU, SiLUActivation)):
         return
     raise ValueError(
-        f"VeOmni MoE-LoRA only supports SiLU experts; {type(base_layer).__name__} uses {type(act_fn).__name__}."
+        f"The standard MoE-LoRA path only supports SiLU experts; {type(base_layer).__name__} uses {type(act_fn).__name__}."
     )
 
 
@@ -833,8 +835,20 @@ class LoraIndependentExperts(nn.Module):
         # Validate before stealing — see LoraSharedExperts.__init__ for the
         # rationale on this ordering.
         _validate_fused_layout(base_layer)
-        _validate_silu_act_fn(base_layer)
-        self.veomni_moe_lora = _moe_lora_op(base_layer, "independent")
+        base_op = getattr(base_layer, "veomni_moe", None)
+        if getattr(base_op, "variant", None) == "swiglu_oai":
+            from veomni.ops import OpsSelection, VeomniOp
+
+            if base_layer.swiglu_alpha is None:
+                raise ValueError("SwiGLU-OAI requires swiglu_alpha.")
+            selection = OpsSelection(
+                name=base_op.impl,
+                kwargs={"swiglu_alpha": base_layer.swiglu_alpha, "swiglu_limit": base_layer.swiglu_limit},
+            )
+            self.veomni_moe_lora = VeomniOp("moe_experts_lora", "independent", selection)
+        else:
+            _validate_silu_act_fn(base_layer)
+            self.veomni_moe_lora = _moe_lora_op(base_layer, "independent")
 
         self.r = r
         self.lora_alpha = lora_alpha
@@ -844,7 +858,7 @@ class LoraIndependentExperts(nn.Module):
         self.num_experts = base_layer.num_experts
         self.hidden_dim = base_layer.hidden_dim
         self.intermediate_dim = base_layer.intermediate_dim
-        self.act_fn = base_layer.act_fn
+        self.act_fn = getattr(base_layer, "act_fn", None)
 
         # Steal base experts' Parameters / Buffers — see
         # LoraSharedExperts.__init__ for the per-spec sub-module layout

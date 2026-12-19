@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ...moe_experts.shared.swiglu import swiglu_oai
 from ..routing import group_routing_assignments
 
 
@@ -32,6 +33,8 @@ def _independent_lora_mid(
     lora_b_up: Tensor,
     lora_scale_gate: float,
     lora_scale_up: float,
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """``act(gate) * up`` for one expert, with that expert's own LoRA pairs folded in."""
     gate, up = F.linear(state, fc1_weight).chunk(2, dim=-1)
@@ -39,6 +42,11 @@ def _independent_lora_mid(
     up_hidden = F.linear(state, lora_a_up)
     gate = torch.addmm(gate, gate_hidden, lora_b_gate.T, alpha=lora_scale_gate)
     up = torch.addmm(up, up_hidden, lora_b_up.T, alpha=lora_scale_up)
+    if swiglu_limit is not None:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    if swiglu_alpha is not None:
+        return swiglu_oai(gate, up, swiglu_alpha)
     return F.silu(gate) * up
 
 
@@ -66,6 +74,8 @@ class _IndependentLoRAExpertMathEP:
         lora_scale_gate: float,
         lora_scale_up: float,
         lora_scale_down: float,
+        swiglu_alpha: float | None = None,
+        swiglu_limit: float | None = None,
     ) -> Tensor:
         """Run ``down(act(gate) * up)`` plus each local expert's own LoRA deltas.
 
@@ -91,6 +101,8 @@ class _IndependentLoRAExpertMathEP:
                 lora_b_up[expert_idx],
                 lora_scale_gate,
                 lora_scale_up,
+                swiglu_alpha,
+                swiglu_limit,
             )
             lora_delta_down = F.linear(F.linear(mid, lora_a_down[expert_idx]), lora_b_down[expert_idx]) * scale_down
             current = F.linear(mid, fc2_weight[expert_idx]) + lora_delta_down
@@ -118,6 +130,8 @@ def wrapper(
     lora_scale_gate: float,
     lora_scale_up: float,
     lora_scale_down: float,
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """Routed SwiGLU with a per-expert LoRA pair per logical spec.
 
@@ -154,6 +168,8 @@ def wrapper(
             lora_scale_gate,
             lora_scale_up,
             lora_scale_down,
+            swiglu_alpha,
+            swiglu_limit,
         )
 
     scale_down = hidden_states.new_tensor(lora_scale_down)
@@ -169,6 +185,8 @@ def wrapper(
             lora_b_up[expert_idx],
             lora_scale_gate,
             lora_scale_up,
+            swiglu_alpha,
+            swiglu_limit,
         )
         lora_x_down = F.linear(F.linear(mid, lora_a_down[expert_idx]), lora_b_down[expert_idx]) * scale_down
         current_hidden_states = F.linear(mid, fc2_weight[expert_idx]) + lora_x_down
