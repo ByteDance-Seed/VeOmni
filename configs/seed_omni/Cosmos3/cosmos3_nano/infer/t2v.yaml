@@ -20,8 +20,8 @@
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_infer.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_t2v.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_t2v.yaml
     infer_graph:
       t2v: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_t2v.yaml
     infer_type: t2v
@@ -45,10 +45,8 @@ model:
         reduce_dtype: bfloat16
 
 data:
-  train_path: dataset/cosmos3-demo/video_dataset_file.jsonl
-  datasets_type: mapping
-  data_type: seedomni
-  source_name: cosmos3_sft_jsonl
+  # Required by OmniDataArguments but unused during inference.
+  train_path: ""
 
 train:
   training_task: online_training

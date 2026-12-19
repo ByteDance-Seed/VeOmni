@@ -1,7 +1,6 @@
 """``ConversationItem.meta`` keys the Cosmos3 modules hand to each other.
 
-A Cosmos3 sample is one user prompt (``type="text"``) and one assistant clip
-(``type="video"``). The clip item's ``value`` is rewritten by every module it
+The clip item's ``value`` is rewritten by every module it
 passes through — frames, then latent, then generation-tower rows — so whatever a
 later module still needs about it travels on ``meta``.
 """
@@ -18,3 +17,7 @@ FPS_KEY = "cosmos3_fps"
 # ``(C, T, H, W)`` of the clean latent, written by the flow connector when it turns
 # the latent into generation-tower rows; the MoT reads the patch grid from it.
 LATENT_SHAPE_KEY = "cosmos3_latent_shape"
+
+# How many generation-tower rows this item holds. The MoT writes it before the
+# forward replaces ``value``, then splits the packed output by it.
+GEN_LENGTH_KEY = "cosmos3_gen_length"

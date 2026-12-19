@@ -1,4 +1,4 @@
-"""Cosmos3 text-to-video SFT rows."""
+"""Cosmos3 text-to-video SFT on BridgeData V2 clips in NVIDIA's SFT format."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ def _per_sample_draw(seed: int, *identity: str) -> float:
     return int.from_bytes(digest[:8], "big") / 2.0**64
 
 
-@SEED_OMNI_PREPROCESSOR_REGISTRY.register("cosmos3_sft_jsonl")
-def cosmos3_sft_jsonl_preprocess(
+@SEED_OMNI_PREPROCESSOR_REGISTRY.register("cosmos3_bridge_data_v2")
+def cosmos3_bridge_data_v2_preprocess(
     conversations, example, data_dir="", cfg_dropout_rate=0.0, cfg_dropout_seed=0, **kwargs
 ):
-    """One row of the Cosmos3 SFT JSONL dump: a prompt and the clip it describes.
+    """One BridgeData V2 row: a prompt and the clip it describes.
 
     The prompt is ``t2w_windows[0]``'s structured ``caption_json`` (serialized
     verbatim), else that window's dense ``caption``, else the row's; a blank value
@@ -46,7 +46,9 @@ def cosmos3_sft_jsonl_preprocess(
         for caption in (window.get("caption"), row.get("caption")):
             if isinstance(caption, str) and caption.strip():
                 return caption.strip().rstrip(".") + "."
-        raise ValueError(f"cosmos3_sft_jsonl needs a 'caption_json' or a 'caption'; window keys are {sorted(window)}.")
+        raise ValueError(
+            f"cosmos3_bridge_data_v2 needs a 'caption_json' or a 'caption'; window keys are {sorted(window)}."
+        )
 
     windows = conversations.get("t2w_windows") or [{}]
     prompt = caption_of(windows[0], conversations)
