@@ -46,8 +46,10 @@ class BroadcastTestArguments:
     weights_path: str = ""
     parallel_weights_path: str = ""
     standard_weights_path: str = ""
-    device_type: str = get_device_type()
-    backend: str = get_dist_comm_backend()
+    # Resolve lazily so CPU-only pytest workers can import this mixed-plan module
+    # without an accelerator communication backend.
+    device_type: str = field(default_factory=get_device_type)
+    backend: str = field(default_factory=get_dist_comm_backend)
     mode: str = "broadcast"  # "broadcast" | "load_weights" | "all"
 
 
