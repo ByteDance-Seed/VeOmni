@@ -193,6 +193,26 @@ class BroadcastMetadata:
     name: Optional[str]
     shape: Optional["torch.Size"]
     dtype: Optional["torch.dtype"]
+    error: Optional[tuple[str, str]] = None
+
+
+def _rank0_error_payload(exc: BaseException) -> tuple[str, str]:
+    """Serialize a rank-0 exception so peers can raise the same failure."""
+    return type(exc).__name__, str(exc)
+
+
+def _raise_rank0_error(error: tuple[str, str]) -> None:
+    """Re-raise a rank-0 failure on every rank."""
+    name, message = error
+    if name == "ValueError":
+        raise ValueError(message)
+    if name == "RuntimeError":
+        raise RuntimeError(message)
+    if name == "NotImplementedError":
+        raise NotImplementedError(message)
+    if name == "FileNotFoundError":
+        raise FileNotFoundError(message)
+    raise RuntimeError(f"{name}: {message}")
 
 
 def _load_state_dict(
@@ -335,6 +355,10 @@ def _dispatch_parameter(
         module._parameters[local_name].data.copy_(sharded_tensor)
     else:  # not dtensor
         tensor = tensor.to(orig_tensor)
+        if tuple(tensor.shape) != tuple(orig_tensor.shape):
+            raise RuntimeError(
+                f"Shape mismatch for {full_param_name}: loaded {tuple(tensor.shape)}, expected {tuple(orig_tensor.shape)}."
+            )
         module._parameters[local_name].data.copy_(tensor)
 
 
@@ -497,8 +521,12 @@ def load_model_weights(
     if converter is None and is_peft_model:
         converter = get_checkpoint_tensor_converter(model.get_base_model())
     state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
+    dispatched_names: set[str] = set()
 
     def _dispatch_kv(name: str, tensor: "torch.Tensor") -> None:
+        if name in dispatched_names:
+            raise ValueError(f"Duplicate checkpoint key maps to '{name}'.")
+        dispatched_names.add(name)
         if name in buffer_dict.keys():  # persistent buffers
             buffer_dict[name] = tensor.clone()
         elif name in parameter_names_to_load:
@@ -512,6 +540,7 @@ def load_model_weights(
     ):
         for name, tensor in state_dict_iterator:
             name = _convert_weight_key(name, model)
+            _validate_full_tensor_shape(converter, name, tensor)
             converted = maybe_convert_checkpoint_tensor(name, tensor, converter)
             if converted is None:
                 continue
@@ -604,6 +633,15 @@ def _companion_row_transform(
         return converter.convert_rows(name, rows, companion_rows)
 
     return row_transform
+
+
+def _validate_full_tensor_shape(
+    converter: Optional["CheckpointTensorConverter"], name: str, tensor: "torch.Tensor"
+) -> None:
+    """Run a converter's optional whole-tensor validation before dispatch."""
+    validate = getattr(converter, "validate_full_tensor", None)
+    if callable(validate):
+        validate(name, tensor)
 
 
 def _refuse_unconverted_tensor(converter: Optional["CheckpointTensorConverter"], name: str, tensor: "torch.Tensor"):
@@ -921,7 +959,16 @@ def load_model_weights_ep_sharded(
         bare_name = _convert_weight_key(raw_name, model)
         return bare_name if source_converter is None else source_converter.module_key(bare_name)
 
-    bare_to_raw = {bare: raw for raw in key_to_file if (bare := _bare_name(raw)) is not None}
+    bare_to_raw = {}
+    for raw in key_to_file:
+        bare = _bare_name(raw)
+        if bare is None:
+            continue
+        if bare in bare_to_raw:
+            raise ValueError(
+                f"extra_parallel_stream_load: checkpoint keys {bare_to_raw[bare]!r} and {raw!r} both map to '{bare}'."
+            )
+        bare_to_raw[bare] = raw
 
     def _rowwise_companion(bare_name: str) -> Optional[str]:
         companion = checkpoint_converter_dim0_rowwise_companion(converter, bare_name)
@@ -1398,6 +1445,7 @@ def rank0_load_and_broadcast_weights(
 
     buffer_dict = {name: buffer.clone() for name, buffer in model.named_buffers()}
     parameter_names_to_load = {name for name, _ in model.named_parameters()}
+    broadcast_names: set[str] = set()
     # Preserve ParallelPlan spec_info across meta -> device materialization.
     from veomni.distributed.torch_parallelize import to_empty_preserving_spec_info
 
@@ -1659,12 +1707,18 @@ def rank0_load_and_broadcast_weights(
         parameter_names_to_load.discard(name)
         del tensor
 
-    # --- Broadcast shard count ---
-    state_dict_iterators = (
-        _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
-        if global_rank == 0
-        else None
-    )
+    # --- Broadcast shard count (propagate rank-0 setup failures to every rank) ---
+    state_dict_iterators = None
+    load_error = None
+    if global_rank == 0:
+        try:
+            state_dict_iterators = _load_state_dict(weights_path, skip_key=_skip_without_loading_fn(model, converter))
+        except Exception as exc:
+            load_error = _rank0_error_payload(exc)
+    load_status = [load_error]
+    dist.broadcast_object_list(load_status, src=0)
+    if load_status[0] is not None:
+        _raise_rank0_error(load_status[0])
     shard_count = len(state_dict_iterators) if global_rank == 0 else 0
     logger.info_rank0(f"rank0_load_and_broadcast_weights: {shard_count=} ")
     shard_count_tensor = torch.tensor(
@@ -1703,6 +1757,7 @@ def rank0_load_and_broadcast_weights(
                     try:
                         key, tensor = next(iterator)  # type: ignore[arg-type]
                         key = _convert_weight_key(key, model)
+                        _validate_full_tensor_shape(converter, key, tensor)
                         converted = maybe_convert_checkpoint_tensor(key, tensor, converter)
                         if converted is None:
                             continue
@@ -1726,6 +1781,9 @@ def rank0_load_and_broadcast_weights(
                     except StopIteration:
                         metadata = BroadcastMetadata(True, None, None, None)
                         break
+                    except Exception as exc:
+                        metadata = BroadcastMetadata(True, None, None, None, _rank0_error_payload(exc))
+                        break
             else:
                 metadata = BroadcastMetadata(False, None, None, None)
 
@@ -1733,6 +1791,8 @@ def rank0_load_and_broadcast_weights(
             dist.broadcast_object_list(metadata_list, src=0)
             metadata = metadata_list[0]
 
+            if metadata.error is not None:
+                _raise_rank0_error(metadata.error)
             if metadata.done:
                 break
 
@@ -1742,6 +1802,9 @@ def rank0_load_and_broadcast_weights(
 
             if name is None or shape is None or dtype is None:
                 raise RuntimeError("Received incomplete broadcast metadata.")
+            if name in broadcast_names:
+                raise ValueError(f"Duplicate checkpoint key maps to '{name}'.")
+            broadcast_names.add(name)
             if (
                 (
                     (cpu_load_param_name is not None and name in cpu_load_param_name)
@@ -1761,7 +1824,17 @@ def rank0_load_and_broadcast_weights(
 
     # --- Flush converter (broadcast any finalized tensors) ---
     if converter is not None:
-        finalized = converter.finalize() if global_rank == 0 else []
+        finalize_error = None
+        finalized = []
+        if global_rank == 0:
+            try:
+                finalized = converter.finalize()
+            except Exception as exc:
+                finalize_error = _rank0_error_payload(exc)
+        finalize_status = [finalize_error]
+        dist.broadcast_object_list(finalize_status, src=0)
+        if finalize_status[0] is not None:
+            _raise_rank0_error(finalize_status[0])
         fin_count_tensor = torch.tensor(
             [len(finalized)],
             dtype=torch.int64,
@@ -1772,14 +1845,18 @@ def rank0_load_and_broadcast_weights(
 
         for i in range(fin_count):
             if global_rank == 0:
-                result = finalized[i]
-                # Same post-converter PEFT override as the streaming loop
-                # above -- finalize() may emit merged keys after every shard
-                # has been read, e.g. the last gate/up pair for the
-                # Qwen3-MoE per-expert -> fused converter.
-                fin_name = _apply_peft_override(result.name)
-                metadata = BroadcastMetadata(False, fin_name, result.tensor.shape, result.tensor.dtype)
-                tensor = result.tensor
+                try:
+                    result = finalized[i]
+                    # Same post-converter PEFT override as the streaming loop
+                    # above -- finalize() may emit merged keys after every shard
+                    # has been read, e.g. the last gate/up pair for the
+                    # Qwen3-MoE per-expert -> fused converter.
+                    fin_name = _apply_peft_override(result.name)
+                    metadata = BroadcastMetadata(False, fin_name, result.tensor.shape, result.tensor.dtype)
+                    tensor = result.tensor
+                except Exception as exc:
+                    metadata = BroadcastMetadata(True, None, None, None, _rank0_error_payload(exc))
+                    tensor = None
             else:
                 metadata = BroadcastMetadata(False, None, None, None)
                 tensor = None
@@ -1788,6 +1865,8 @@ def rank0_load_and_broadcast_weights(
             dist.broadcast_object_list(metadata_list, src=0)
             metadata = metadata_list[0]
 
+            if metadata.error is not None:
+                _raise_rank0_error(metadata.error)
             name = metadata.name
             shape = metadata.shape
             dtype = metadata.dtype

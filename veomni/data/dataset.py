@@ -331,6 +331,56 @@ class InterleavedMappingDataset(MappingDataset):
             return self._data[mapped_idx]
 
 
+class NonEmptyMappingDataset(Dataset):
+    """Replace empty transform results so fixed-size batching never sees ``[]``.
+
+    Each rank's sampler still requests the same number of indices, so replacement
+    stays rank-safe: an empty result advances to the next non-empty sample
+    (wrapping around) instead of changing the fixed batch shape or step count.
+    """
+
+    def __init__(self, dataset: Dataset):
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        total = len(self.dataset)
+        if total == 0:
+            raise IndexError("Cannot index an empty dataset")
+        for offset in range(total):
+            features = self.dataset[(index + offset) % total]
+            if features:
+                return features
+        raise ValueError("All transformed samples are empty; cannot assemble a fixed-size batch.")
+
+    def __getattr__(self, name):
+        if name == "dataset":
+            raise AttributeError(name)
+        return getattr(self.dataset, name)
+
+
+class NonEmptyIterableDataset(IterableDataset):
+    """Skip empty transform results for fixed-size batching of iterable datasets."""
+
+    def __init__(self, dataset: IterableDataset):
+        self.dataset = dataset
+
+    def __iter__(self):
+        for features in self.dataset:
+            if features:
+                yield features
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getattr__(self, name):
+        if name == "dataset":
+            raise AttributeError(name)
+        return getattr(self.dataset, name)
+
+
 class EnergonDataset(IterativeDataset):
     """
     A specialized wrapper for Megatron-Energon datasets that provides:
