@@ -19,10 +19,12 @@ from __future__ import annotations
 import inspect
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextMLP as HFGlm5NextTextMLP
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextModel as HFGlm5NextTextModel
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import assert_outputs_and_grads_match, eager_ops_config
 from tests.models.tiny_configs import tiny_glm5_next_config as _tiny_mm_config
 from tests.models.tiny_configs import tiny_glm5_next_text_config as _tiny_config
@@ -130,6 +132,12 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
     assert hasattr(ours.layers[2].mlp.experts, "veomni_moe")
     assert ours.layers[1].self_attn.next_skip_topk
     assert ours.layers[2].self_attn.skip_topk
+    assert ours.layers[1].self_attn.veomni_dsa_attention.impl == "eager"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.op == "dsa_attention"
+    assert ours.layers[1].self_attn.veomni_dsa_attention.variant == "glm"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.impl == "eager"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.op == "dsa_indexer"
+    assert ours.layers[1].self_attn.indexer.veomni_indexer_selection.variant == "glm5_next"
     ours.load_state_dict(hf.state_dict())
     # HF keeps indexer params trainable; VeOmni freezes them (no training objective).
     _freeze_dsa_indexers(hf)
@@ -143,6 +151,21 @@ def test_glm5_next_text_eager_matches_hf(monkeypatch):
         grad_atol=1e-4,
         grad_rtol=1e-4,
     )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_glm5_next_fused_dsa_rejects_dense_mask():
+    config = _tiny_config()
+    config._set_ops_implementation(eager_ops_config())
+    model = Glm5NextTextModel(config)
+    # Select a fused row at the boundary without resolving the NPU-only row on
+    # this device; the boundary validation must reject before any layer runs.
+    model.config.ops_config.dsa_attention_implementation = "cann"
+    input_ids = torch.randint(3, config.vocab_size, (1, 5))
+    dense_mask = torch.ones(1, 1, 5, 5, dtype=torch.bool)
+    dense_mask[0, 0, 4, 0] = False  # blocks an otherwise causal key
+    with pytest.raises(ValueError, match="2-D"):
+        model(input_ids=input_ids, attention_mask=dense_mask, use_cache=False)
 
 
 def test_glm5_next_text_ep_plan_shards_routed_experts():
