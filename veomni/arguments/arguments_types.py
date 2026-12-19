@@ -1545,8 +1545,6 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "cross_entropy_loss_implementation": frozenset({"chunk_loss"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
-    "dsa_attention_implementation": frozenset({"cann"}),
-    "dsa_indexer_implementation": frozenset({"cann"}),
     "situ_and_mul_implementation": frozenset({"triton"}),
     "chunk_kda_implementation": frozenset({"ascendc"}),
 }
@@ -1557,8 +1555,6 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "moe_implementation": frozenset({"fused_npu"}),
     "minimax_sparse_attention_implementation": frozenset({"torch_npu"}),
-    "dsa_attention_implementation": frozenset({"cann"}),
-    "dsa_indexer_implementation": frozenset({"cann"}),
 }
 
 _AITER_ATTENTION_IMPLEMENTATIONS = frozenset(

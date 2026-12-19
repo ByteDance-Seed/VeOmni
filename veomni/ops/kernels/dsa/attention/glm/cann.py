@@ -66,18 +66,35 @@ _CANN = None
 
 
 def _cann():
-    """Import ``cann_ops_transformer`` lazily so non-NPU hosts can import this module."""
+    """Import ``cann_ops_transformer``'s public ops namespace lazily."""
     global _CANN
     if _CANN is None:
         try:
-            import cann_ops_transformer
+            from cann_ops_transformer import ops
         except ImportError as exc:  # pragma: no cover - depends on the host
             raise ImportError(
                 "cann GLM sparse attention requires the cann_ops_transformer package; "
                 "use the eager implementation instead."
             ) from exc
-        _CANN = cann_ops_transformer
+        _CANN = ops
     return _CANN
+
+
+def is_available() -> bool:
+    """Return whether the installed CANN exposes sparse FlashMLA."""
+    try:
+        ops = _cann()
+    except (ImportError, AttributeError):
+        return False
+    return all(
+        callable(getattr(ops, name, None))
+        for name in (
+            "sparse_flash_mla_metadata",
+            "sparse_flash_mla",
+            "sparse_flash_mla_grad_metadata",
+            "sparse_flash_mla_grad",
+        )
+    )
 
 
 def _metadata_dict(lengths: Tensor, cu: Tensor, heads: int, topk: int, max_len: int) -> dict:

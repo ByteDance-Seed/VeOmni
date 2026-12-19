@@ -16,15 +16,16 @@
 
 The fused kernel cannot express every call: it pools from token 0 and maps
 query row ``i`` onto pool row ``i``, while GLM starts pooling at the first valid
-token. Every out-of-contract case therefore has to fall back to the eager row
-*exactly*, which is host work and runs without an accelerator. The parity case
-runs the real kernel on Ascend.
+token. Every out-of-contract case raises an explicit ``ValueError`` pointing at
+the eager row; constructing and validating those inputs is host work that runs
+without an accelerator. The parity case runs the real kernel on Ascend when the
+installed CANN exposes ``pool_key_indexer``.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import re
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -116,6 +117,21 @@ def test_row_is_registered_for_npu_only():
     assert entries["cann"].requires == ("cann_ops_transformer",)
 
 
+def test_cann_row_detects_the_optional_pool_key_indexer_op(monkeypatch):
+    monkeypatch.setattr(cann_indexer, "_cann_ops", lambda: SimpleNamespace())
+    monkeypatch.setattr(cann_indexer, "_OP", None)
+    assert cann_indexer.is_available() is False
+    with pytest.raises(ImportError, match="pool_key_indexer"):
+        cann_indexer._pool_key_indexer()
+
+    def kernel(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(cann_indexer, "_cann_ops", lambda: SimpleNamespace(pool_key_indexer=kernel))
+    assert cann_indexer.is_available() is True
+    assert cann_indexer._pool_key_indexer() is kernel
+
+
 def test_eager_row_selects_whole_pools_and_appends_the_tail():
     kwargs = _inputs(seq_len=16, index_kpool=4)
     out = _run(eager_indexer.wrapper, kwargs)
@@ -194,8 +210,8 @@ def test_cann_row_layout_flag_skips_pool_value_checks():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="needs Ascend NPU and cann_ops_transformer",
+    not IS_NPU_AVAILABLE or not cann_indexer.is_available(),
+    reason="needs Ascend NPU and cann_ops_transformer.pool_key_indexer",
 )
 @pytest.mark.parametrize(
     "seq_len, heads, index_kpool, index_topk",

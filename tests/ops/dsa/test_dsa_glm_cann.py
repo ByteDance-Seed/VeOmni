@@ -22,7 +22,6 @@ case runs the real Sparse FlashMLA on Ascend against the eager GLM row.
 
 from __future__ import annotations
 
-import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -260,10 +259,24 @@ def test_row_is_registered_for_npu_only():
     assert entry.wrapper is cann_attention.wrapper
 
 
+def test_cann_row_detects_the_optional_sparse_flash_mla_ops(monkeypatch):
+    monkeypatch.setattr(cann_attention, "_cann", lambda: SimpleNamespace(sparse_flash_mla=lambda: None))
+    assert cann_attention.is_available() is False
+
+    fake_ops = SimpleNamespace(
+        sparse_flash_mla_metadata=lambda *args, **kwargs: None,
+        sparse_flash_mla=lambda *args, **kwargs: None,
+        sparse_flash_mla_grad_metadata=lambda *args, **kwargs: None,
+        sparse_flash_mla_grad=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(cann_attention, "_cann", lambda: fake_ops)
+    assert cann_attention.is_available() is True
+
+
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
-    not IS_NPU_AVAILABLE or importlib.util.find_spec("cann_ops_transformer") is None,
-    reason="needs Ascend NPU and cann_ops_transformer",
+    not IS_NPU_AVAILABLE or not cann_attention.is_available(),
+    reason="needs Ascend NPU and cann_ops_transformer sparse FlashMLA",
 )
 @pytest.mark.parametrize("seq_len", [256, 512], ids=["below_two_pools", "two_pools"])
 @pytest.mark.parametrize("topk", [8, 64], ids=["topk8", "topk64"])

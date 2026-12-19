@@ -53,21 +53,50 @@ from torch import Tensor
 from . import eager
 
 
-# The kernel's tiling only accepts these; anything else falls back to eager.
+# The kernel's tiling only accepts these; anything else is refused.
 _SUPPORTED_HEAD_DIMS = frozenset({128, 512})
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16})
 
 _OP = None
 
 
+def _cann_ops():
+    """Return the public ``cann_ops_transformer.ops`` namespace.
+
+    CANN releases moved the op subpackages between versions; importing the
+    top-level ``ops`` namespace keeps this row working across both the flat
+    and tree layouts (for example CANN 9.1 and 9.3).
+    """
+    try:
+        from cann_ops_transformer import ops
+    except ImportError as exc:
+        raise ImportError(
+            "cann GLM k-pool indexer requires the cann_ops_transformer package; "
+            "use dsa_indexer_implementation='eager' instead."
+        ) from exc
+    return ops
+
+
+def is_available() -> bool:
+    """Return whether the installed CANN exposes the ``pool_key_indexer`` op."""
+    try:
+        ops = _cann_ops()
+    except (ImportError, AttributeError):
+        return False
+    return callable(getattr(ops, "pool_key_indexer", None))
+
+
 def _pool_key_indexer():
     global _OP
     if _OP is None:
-        from cann_ops_transformer.ops.attention.pool_key_indexer.pool_key_indexer import (
-            pool_key_indexer,
-        )
-
-        _OP = pool_key_indexer
+        ops = _cann_ops()
+        kernel = getattr(ops, "pool_key_indexer", None)
+        if not callable(kernel):
+            raise ImportError(
+                "cann GLM k-pool indexer requires the cann_ops_transformer pool_key_indexer op "
+                "(validated on CANN 9.3.0 weekly B086); use dsa_indexer_implementation='eager' instead."
+            )
+        _OP = kernel
     return _OP
 
 
