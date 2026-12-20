@@ -18,7 +18,7 @@ import os
 import types
 from dataclasses import asdict, is_dataclass
 from enum import Enum
-from typing import Any, Dict, Literal, Type, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, Dict, Literal, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
@@ -74,14 +74,11 @@ def _deep_update(source: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str,
 
 
 def _unwrap_optional(field_type: Any) -> Any:
-    """Unwrap ``Union[..., None]`` / ``T | None`` to its first non-None member."""
-    origin = get_origin(field_type)
-    if origin in (Union, types.UnionType):
+    """Unwrap only T | None. A mixed union may have a valid non-tuple alternative."""
+    if get_origin(field_type) in (Union, types.UnionType):
         args = get_args(field_type)
-        if type(None) in args:
-            for arg in args:
-                if arg is not type(None):
-                    return arg
+        if len(args) == 2 and type(None) in args:
+            return args[0] if args[1] is type(None) else args[1]
     return field_type
 
 
@@ -89,8 +86,18 @@ def _is_tuple_type(field_type: Any) -> bool:
     return field_type is tuple or get_origin(field_type) is tuple
 
 
+def _resolve_field_type(annotation: Any) -> Any:
+    """Preserve the legacy first converter for mixed fields such as Union[bool, str, None]."""
+    if get_origin(annotation) in (Union, types.UnionType):
+        args = get_args(annotation)
+        if len(args) > 2 and type(None) in args and not any(_is_tuple_type(arg) for arg in args):
+            return next(arg for arg in args if arg is not type(None))
+    return _unwrap_optional(annotation)
+
+
 def _argparse_elem_type(elem_type: Any) -> Any:
     """Return the argparse ``type`` callable for a list/tuple element type, if any."""
+    elem_type = _unwrap_optional(elem_type)
     if elem_type is Any:
         return None
     if elem_type is bool:
@@ -101,6 +108,12 @@ def _argparse_elem_type(elem_type: Any) -> Any:
 
 
 def _coerce_tuple_element(elem_type: Any, value: Any, elem_path: str) -> Any:
+    if get_origin(elem_type) in (Union, types.UnionType):
+        if value is None:
+            if type(None) in get_args(elem_type):
+                return None
+            raise ValueError(f"Expected {elem_type} for {elem_path}, got None")
+        elem_type = _unwrap_optional(elem_type)
     if elem_type is Any or not isinstance(elem_type, type):
         return value
     if elem_type is bool:
@@ -130,9 +143,10 @@ def _coerce_tuple_value(field_type: Any, raw_value: Any, dotted_name: str) -> tu
     if not isinstance(raw_value, (list, tuple)):
         raise ValueError(f"Expected a sequence for {dotted_name}, got {type(raw_value).__name__}: {raw_value!r}")
 
-    type_args = get_args(field_type)
-    if not type_args:
+    # Both bare tuple and tuple[()] have no type args. Only the latter requires zero values.
+    if field_type in (tuple, Tuple):
         return tuple(raw_value)
+    type_args = get_args(field_type)
     if len(type_args) == 2 and type_args[1] is Ellipsis:
         return tuple(
             _coerce_tuple_element(type_args[0], item, f"{dotted_name}[{idx}]") for idx, item in enumerate(raw_value)
@@ -160,7 +174,7 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
         field_name = field_info.name
         arg_name = f"{prefix}.{field_name}" if prefix else field_name
 
-        field_type = _unwrap_optional(type_hints.get(field_name, field_info.type))
+        field_type = _resolve_field_type(type_hints.get(field_name, field_info.type))
 
         if is_dataclass(field_type):
             _add_arguments_recursive(parser, field_type, prefix=arg_name)
@@ -183,7 +197,7 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
             elif _is_tuple_type(field_type):
                 type_args = get_args(field_type)
                 if not type_args:
-                    kwargs["nargs"] = "+"
+                    kwargs["nargs"] = "+" if field_type in (tuple, Tuple) else "*"
                 elif len(type_args) == 2 and type_args[1] is Ellipsis:
                     kwargs["nargs"] = "+"
                     elem_callable = _argparse_elem_type(type_args[0])
@@ -198,7 +212,8 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
             elif get_origin(field_type) is Literal:
                 kwargs["choices"] = list(get_args(field_type))
                 kwargs["type"] = type(get_args(field_type)[0])
-            else:
+            elif get_origin(field_type) not in (Union, types.UnionType):
+                # A mixed union has no unambiguous CLI converter.
                 kwargs["type"] = field_type
 
             if field_info.metadata and "help" in field_info.metadata:
@@ -255,14 +270,18 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
         raw_value = config_dict[field_name]
 
         # Prefer resolved type hint
-        field_type = _unwrap_optional(type_hints.get(field_name, field_info.type))
+        annotation = type_hints.get(field_name, field_info.type)
+        field_type = _resolve_field_type(annotation)
         child_path = f"{path}.{field_name}" if path else field_name
 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):
             field_values[field_name] = _instantiate_recursive(field_type, raw_value, child_path)
-        elif _is_tuple_type(field_type) and raw_value is not None:
-            field_values[field_name] = _coerce_tuple_value(field_type, raw_value, child_path)
+        elif _is_tuple_type(field_type):
+            if raw_value is None and get_origin(annotation) in (Union, types.UnionType):
+                field_values[field_name] = None
+            else:
+                field_values[field_name] = _coerce_tuple_value(field_type, raw_value, child_path)
         else:
             field_values[field_name] = raw_value
 

@@ -674,7 +674,7 @@ def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
 def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, tmp_path):
     import sys
     from dataclasses import dataclass
-    from typing import Any, Optional, Tuple
+    from typing import Any, Optional, Tuple, Union
 
     from veomni.arguments import VeOmniArguments, parse_args, save_args
     from veomni.arguments.parser import _instantiate_recursive
@@ -720,42 +720,37 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         flags: Optional[Tuple[bool, bool]] = None
         bounds: tuple[int, int] | None = None
         raw: Tuple[Any, ...] = ()
+        values: tuple[int | None, ...] = ()
+        mode: Union[Tuple[int, int], str, None] = None
+        flag: Union[bool, str, None] = None
+        empty: tuple[()] = ()
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "prog",
-            "--variadic",
-            "1",
-            "2",
-            "3",
-            "--pair",
-            "b",
-            "7",
-            "--flags",
-            "true",
-            "false",
-            "--bounds",
-            "4",
-            "8",
-            "--raw",
-            "x",
-            "y",
-        ],
-    )
+    cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\n")
+    monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
+    loaded = parse_args(_TupleSample)
+    assert loaded.mode == "auto"
+    assert loaded.values == (7, None)
+    assert loaded.empty == ()
+
+    argv = "prog --variadic 1 2 3 --pair b 7 --flags true false --bounds 4 8 --raw x y"
+    monkeypatch.setattr(sys, "argv", (argv + " --values 7 --mode auto --empty --flag false").split())
     sample = parse_args(_TupleSample)
     assert sample.variadic == (1, 2, 3)
     assert sample.pair == ("b", 7)
     assert sample.flags == (True, False)
     assert sample.bounds == (4, 8)
     assert sample.raw == ("x", "y")
+    assert sample.values == (7,)
+    assert sample.mode == "auto"
+    assert sample.empty == ()
+    assert sample.flag is False
     assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
 
     # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
     for bad_cfg, pattern in (
         ({"betas": [True, False]}, r"optimizer\.betas\[0\]"),
         ({"betas": [0.9, None]}, r"optimizer\.betas\[1\]"),
+        ({"betas": None}, r"Expected a sequence for optimizer\.betas"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(ModelArguments, {"model_path": "weights", "optimizer": bad_cfg})
@@ -764,6 +759,8 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         ({"variadic": [1.5]}, r"variadic\[0\]"),
         ({"flags": [1, 0]}, r"flags\[0\]"),
         ({"flags": ["maybe", "true"]}, r"flags\[0\]"),
+        ({"values": ["bad"]}, r"values\[0\]"),
+        ({"empty": [1]}, "Expected 0 values for empty"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(_TupleSample, bad_sample)
