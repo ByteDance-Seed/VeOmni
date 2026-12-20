@@ -313,6 +313,7 @@ class TestMultiOptimizerState:
             _fsdp2_multi_optimizer_worker, args=(_CI_ACCELERATOR_2.nproc, tmp_path), nprocs=_CI_ACCELERATOR_2.nproc
         )
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_extra_parallel_aware_state_dict_keeps_sparse_save(self, monkeypatch, tmp_path):
         """An ExtraParallel-aware save must not materialize synthetic state for unstepped sub-optimizers."""
         from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
@@ -394,6 +395,7 @@ class TestMultiOptimizerState:
     def test_extra_parallel_sparse_save_fills_missing_shard_chunks(self, tmp_path):
         spawn_with_rendezvous(_extra_parallel_sparse_dcp_worker, args=(2, tmp_path), nprocs=2)
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dense_state_template_restores_lr_when_initialization_fails(self, monkeypatch):
         from veomni.optim.optimizer import MultiOptimizer
 
