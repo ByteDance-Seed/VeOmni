@@ -61,9 +61,9 @@ def _get_exact_token_id(tokenizer: "PreTrainedTokenizer", token: str, fallback_t
 def _resolve_conversations(sample: Dict[str, Any], *, preserve_empty: bool = False) -> Any:
     """Return a sample's non-empty conversation list, or the whole sample.
 
-    Gemma 3 passes ``preserve_empty=True``: its preprocessors accept any
-    non-null value (including an empty string or list) and only fall back when
-    the column is missing or ``None``.
+    Gemma 3 passes ``preserve_empty=True`` so value selection falls back only
+    when the ``conversations`` column is missing or ``None``; whether an empty
+    value is usable is left to the source preprocessor.
     """
     conversations = sample.get("conversations")
     if conversations is None:
