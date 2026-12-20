@@ -2627,6 +2627,20 @@ class TestStageDirValidation:
         assert weight_marker.exists()
         assert not optimizer.exists()
 
+    def test_coordinator_tolerates_concurrently_removed_marker(self, tmp_path):
+        """A marker deleted by a peer node leader between exists() and remove() is not a failure."""
+        from veomni.checkpoint import layout
+        from veomni.checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+        final = tmp_path / "ckpt"
+        step_root = layout.step_dir(str(final), 10)
+        weights = Path(layout.weights_dir(step_root, "model"))
+        weights.mkdir(parents=True)
+        (weights / layout.DCP_MARKER_FILENAME).write_text("old weights")
+
+        with patch("veomni.checkpoint.dcp_checkpointer.os.remove", side_effect=FileNotFoundError("gone")):
+            DistributedCheckpointer._remove_dcp_markers(str(step_root), "model")
+
     def test_preparation_reduces_on_the_group_it_is_handed(self, tmp_path):
         """The staging directory's agreement belongs on the stage group like the promotion's."""
         from veomni.checkpoint.dcp_checkpointer import _prepare_stage_dir

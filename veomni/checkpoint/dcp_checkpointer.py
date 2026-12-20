@@ -993,7 +993,12 @@ class DistributedCheckpointer(CheckpointerBase):
             try:
                 for marker in dcp_markers(checkpoint_dir, [module]):
                     if os.path.exists(marker):
-                        os.remove(marker)
+                        try:
+                            os.remove(marker)
+                        except FileNotFoundError:
+                            # Another node leader may have removed the shared
+                            # optimizer tree (and its marker) in the meantime.
+                            continue
             except Exception as e:  # noqa: BLE001 - raised once every rank has agreed
                 error = e
         if drop_optimizer_dir and _local_rank() == 0:
