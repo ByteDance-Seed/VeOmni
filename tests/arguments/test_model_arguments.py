@@ -674,7 +674,7 @@ def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
 def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, tmp_path):
     import sys
     from dataclasses import dataclass
-    from typing import Any, Optional, Tuple, Union
+    from typing import Any, Literal, Optional, Tuple, Union
 
     from veomni.arguments import VeOmniArguments, parse_args, save_args
     from veomni.arguments.parser import _instantiate_recursive
@@ -726,15 +726,21 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         empty: tuple[()] = ()
         bare: tuple = (1,)
         mixed: Tuple[None, int | str | None] = (None, None)
+        sizes: tuple[Literal["auto"] | int, ...] = ()
+        layout: tuple[int, int] | Literal["auto"] = "auto"
+        switch: Union[bool, tuple[int, int], None] = None
+        axes: tuple[Literal["x", "y"], ...] = ()
 
-    cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\nmixed: [null, '7']\n")
+    cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\nmixed: [null, '7']\nsizes: [auto, '8']\n")
     monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
     loaded = parse_args(_TupleSample)
     assert loaded.mode == "auto"
     assert loaded.values == (7, None)
     assert loaded.empty == ()
     assert loaded.mixed == (None, "7")
+    assert loaded.sizes == ("auto", 8)
     assert _instantiate_recursive(_TupleSample, {"mode": [1, 2]}).mode == (1, 2)
+    assert _instantiate_recursive(_TupleSample, {"layout": [1, 2]}).layout == (1, 2)
 
     argv = "prog --variadic 1 2 3 --pair b 7 --flags true false --bounds 4 8 --raw x y"
     monkeypatch.setattr(sys, "argv", (argv + " --values 7 --mode auto --empty --flag false").split())
@@ -748,9 +754,11 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     assert sample.mode == "auto"
     assert sample.empty == ()
     assert sample.flag is False
-    monkeypatch.setattr(sys, "argv", ["prog", "--variadic", "--bare"])
+    monkeypatch.setattr(sys, "argv", "prog --variadic --bare --switch false --axes x y".split())
     cleared = parse_args(_TupleSample)
     assert cleared.variadic == cleared.bare == ()
+    assert cleared.switch is False
+    assert cleared.axes == ("x", "y")
     assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
 
     # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
@@ -771,6 +779,9 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         ({"mixed": [1, "ok"]}, r"mixed\[0\]"),
         ({"mixed": [None, [1, 2]]}, r"mixed\[1\]"),
         ({"mode": [1]}, "Expected 2 values for mode"),
+        ({"sizes": ["unknown"]}, r"sizes\[0\]"),
+        ({"layout": [1]}, "Expected 2 values for layout"),
+        ({"axes": ["z"]}, r"axes\[0\]"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(_TupleSample, bad_sample)

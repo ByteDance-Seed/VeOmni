@@ -86,13 +86,24 @@ def _is_tuple_type(field_type: Any) -> bool:
     return field_type is tuple or get_origin(field_type) is tuple
 
 
-def _resolve_field_type(annotation: Any) -> Any:
-    """Preserve the legacy first converter for mixed fields such as Union[bool, str, None]."""
-    if get_origin(annotation) in (Union, types.UnionType):
-        args = get_args(annotation)
-        if len(args) > 2 and type(None) in args and not any(_is_tuple_type(arg) for arg in args):
-            return next(arg for arg in args if arg is not type(None))
-    return _unwrap_optional(annotation)
+def _resolve_field_type(annotation: Any, *, sequence: bool = False) -> Any:
+    """Use a unique tuple for sequences and a unique scalar converter for CLI flags."""
+    if get_origin(annotation) not in (Union, types.UnionType):
+        return annotation
+    args = get_args(annotation)
+    members = [arg for arg in args if arg is not type(None)]
+    if len(members) == 1:
+        return members[0]
+    if any(_is_tuple_type(t) for t in members):
+        scalars = [t for t in members if t in (str, int, float, bool) or get_origin(t) is Literal]
+        if len(scalars) == len(members) - 1:
+            if sequence:
+                return next(t for t in members if _is_tuple_type(t))
+            if len(scalars) == 1:
+                return scalars[0]
+        return annotation
+    # Preserve the legacy first converter for fields such as Union[bool, str, None].
+    return members[0] if type(None) in args else annotation
 
 
 def _argparse_elem_type(elem_type: Any) -> Any:
@@ -107,15 +118,24 @@ def _argparse_elem_type(elem_type: Any) -> Any:
     return None
 
 
+def _matches_union_member(member: Any, value: Any) -> bool:
+    origin = get_origin(member)
+    if origin is Literal:
+        # Literal[1] must not match True, even though True == 1.
+        return any(type(value) is type(choice) and value == choice for choice in get_args(member))
+    return member is Any or type(value) is member or type(value) is origin
+
+
 def _coerce_tuple_element(elem_type: Any, value: Any, elem_path: str) -> Any:
     if elem_type is None or elem_type is type(None):
         if value is None:
             return None
         raise ValueError(f"Expected None for {elem_path}, got {value!r}")
-    if get_origin(elem_type) in (Union, types.UnionType):
-        members = get_args(elem_type)
+    origin = get_origin(elem_type)
+    if origin in (Union, types.UnionType, Literal):
+        members = (elem_type,) if origin is Literal else get_args(elem_type)
         # Preserve an exact match before trying conversions. str(value) would accept any YAML object.
-        if Any in members or type(value) in members:
+        if any(_matches_union_member(member, value) for member in members):
             return value
         for member in members:
             if member in (str, type(None)) or not isinstance(member, type):
@@ -275,14 +295,8 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
 
         # Prefer resolved type hint
         annotation = type_hints.get(field_name, field_info.type)
-        field_type = _resolve_field_type(annotation)
+        field_type = _resolve_field_type(annotation, sequence=isinstance(raw_value, (list, tuple)))
         child_path = f"{path}.{field_name}" if path else field_name
-
-        # A YAML sequence selects the tuple branch only if every other option is a scalar.
-        if get_origin(field_type) in (Union, types.UnionType) and isinstance(raw_value, (list, tuple)):
-            candidates = [t for t in get_args(field_type) if t not in (str, int, float, bool, type(None))]
-            if len(candidates) == 1 and _is_tuple_type(candidates[0]):
-                field_type = candidates[0]
 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):
