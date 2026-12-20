@@ -189,6 +189,47 @@ def test_dpo_plaintext_slow_tokenizer_partial_utf8_response_is_supervised():
     assert sample["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5, IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5]
 
 
+def test_dpo_plaintext_real_byte_level_tokenizer_partial_utf8_response_is_supervised():
+    """Tokenizers byte-level BPE output through an encode/decode-only tokenizer keeps all byte tokens."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+    def bytes_to_unicode():
+        bs = (
+            list(range(ord("!"), ord("~") + 1))
+            + list(range(ord("¡"), ord("¬") + 1))
+            + list(range(ord("®"), ord("ÿ") + 1))
+        )
+        cs = bs[:]
+        extra = 0
+        for byte in range(256):
+            if byte not in bs:
+                bs.append(byte)
+                cs.append(256 + extra)
+                extra += 1
+        return dict(zip(bs, [chr(code) for code in cs]))
+
+    byte_encoder = bytes_to_unicode()
+    backend = Tokenizer(models.BPE(vocab={byte_encoder[byte]: byte for byte in range(256)}, merges=[], unk_token=None))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+
+    class _EncodeDecodeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return backend.encode(text).ids
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return backend.decode(ids, skip_special_tokens=skip_special_tokens)
+
+    sample = process_dpo_example(
+        {"prompt": "ab", "chosen": "€", "rejected": "€"},
+        tokenizer=_EncodeDecodeTokenizer(),
+    )[0]
+    expected_ids = [97, 98, 226, 130, 172]
+    expected_labels = [IGNORE_INDEX, IGNORE_INDEX, 226, 130, 172]
+    assert sample["input_ids"].tolist() == expected_ids * 2
+    assert sample["labels"].tolist() == expected_labels * 2
+
+
 def test_dpo_plaintext_rejects_tokenizer_without_offsets_or_decode():
     class _EncodeOnlyTokenizer:
         def encode(self, text, add_special_tokens=True):
