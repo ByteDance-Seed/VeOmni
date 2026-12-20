@@ -111,12 +111,28 @@ def _extra_parallel_sparse_dcp_worker(rank: int, world_size: int, tmp_path: Path
             checkpoint_id=str(checkpoint_dir),
             planner=DefaultLoadPlanner(allow_partial_load=True),
         )
-        target_state = target_optimizer.optimizers_dict["ep"].state[target_model.experts]
+        target_local_opt = target_optimizer.optimizers_dict["ep"]
+        target_state = target_local_opt.state[target_model.experts]
         if rank == 0:
             expected = source_local_opt.state[source_model.experts]["exp_avg"].detach()
             torch.testing.assert_close(target_state["exp_avg"], expected, atol=0.0, rtol=0.0)
+            assert float(target_state["step"]) == 1.0
         else:
             torch.testing.assert_close(target_state["exp_avg"], torch.zeros(2, 4), atol=0.0, rtol=0.0)
+            assert float(target_state["step"]) == 0.0
+            # The untouched shard's first resumed update matches an
+            # uninterrupted first AdamW step from the same weights.
+            initial = torch.full((2, 4), 0.5)
+            grad = torch.ones_like(initial)
+            target_model.experts.data.copy_(initial)
+            target_model.experts.grad = grad.clone()
+            target_local_opt.step()
+
+            baseline_param = nn.Parameter(initial.clone())
+            baseline_optimizer = torch.optim.AdamW([baseline_param], lr=0.1)
+            baseline_param.grad = grad.clone()
+            baseline_optimizer.step()
+            torch.testing.assert_close(target_model.experts.detach(), baseline_param.detach(), atol=0.0, rtol=0.0)
     finally:
         checkpointer._validate_extra_parallel_meshes = original_validate
         dist.destroy_process_group()
@@ -377,6 +393,22 @@ class TestMultiOptimizerState:
     @pytest.mark.launch_plan(provider=_CI_CPU_2)
     def test_extra_parallel_sparse_save_fills_missing_shard_chunks(self, tmp_path):
         spawn_with_rendezvous(_extra_parallel_sparse_dcp_worker, args=(2, tmp_path), nprocs=2)
+
+    def test_dense_state_template_restores_lr_when_initialization_fails(self, monkeypatch):
+        from veomni.optim.optimizer import MultiOptimizer
+
+        class _ExplodingOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr):
+                super().__init__(params, {"lr": lr})
+
+            def step(self, closure=None):
+                raise RuntimeError("boom")
+
+        model = nn.Linear(2, 2)
+        optimizer = MultiOptimizer(model, {"opt": _ExplodingOptimizer(model.parameters(), lr=0.05)}, ["opt"])
+        with pytest.raises(RuntimeError, match="boom"):
+            optimizer._dense_state_template(optimizer.optimizers_dict["opt"])
+        assert optimizer.optimizers_dict["opt"].param_groups[0]["lr"] == 0.05
 
     def test_multi_optimizer_sparse_state_excludes_synthetic(self, tmp_path):
         """A fresh sub-optimizer must not have synthetic state materialized in the checkpoint."""

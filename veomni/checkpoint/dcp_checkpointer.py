@@ -190,6 +190,22 @@ def _apply_extra_parallel_dim(
     return state_dict
 
 
+_EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+
+
+def _apply_extra_parallel_step_metadata(state_dict: Dict[str, Any]) -> None:
+    """Restore per-EP-rank step counters from checkpoint-only sharded metadata."""
+    for key in [k for k in state_dict if k.startswith("state.") and k.endswith(_EP_LOCAL_STEP_SUFFIX)]:
+        value = state_dict.pop(key)
+        fqn = key[len("state.") : -len(_EP_LOCAL_STEP_SUFFIX)]
+        if not torch.is_tensor(value) or value.numel() != 1:
+            continue
+        step = value.reshape(())
+        if float(step.item()) < 0:
+            continue
+        state_dict[f"state.{fqn}.step"] = step
+
+
 class ModelState(Stateful):
     """A wrapper around a model to make it stateful.
 
@@ -345,6 +361,7 @@ class OptimizerState(Stateful):
             optim_state_without_extra_parallel_dim = self.get_state_dict_with_extra_parallel_dim_preprocess(
                 optim_state_from_dcp_load, "drop"
             )
+            _apply_extra_parallel_step_metadata(optim_state_without_extra_parallel_dim)
             # Delegate to MultiOptimizer (it will split/filter correctly)
             self.optimizer.load_state_dict(optim_state_without_extra_parallel_dim)
             return

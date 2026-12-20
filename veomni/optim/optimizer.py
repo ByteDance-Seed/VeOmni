@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from ..arguments import OptimizerConfig
 
 
+_EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+
+
 def _collect_ep_replicated_lora_param_ids(model: "nn.Module") -> set[int]:
     """Return ``id(p)`` of every LoRA Parameter that is *replicated* across the EP mesh.
 
@@ -334,18 +337,30 @@ class MultiOptimizer(Optimizer, Stateful):
         """
         empty_names = {name for name in self.key_names if not self.optimizers_dict.get(name).state}
         sd = self.state_dict()
-        if not empty_names:
-            return sd
-        param_fqns = self._param_fqns()
-        for name in empty_names:
-            opt = self.optimizers_dict.get(name)
-            for param_group in opt.param_groups:
-                for param in param_group["params"]:
-                    for fqn in param_fqns[param]:
-                        step_key = f"state.{fqn}.step"
-                        if step_key in sd:
-                            step = sd[step_key]
-                            sd[step_key] = torch.zeros_like(step) if torch.is_tensor(step) else 0
+        if empty_names:
+            param_fqns = self._param_fqns()
+            for name in empty_names:
+                opt = self.optimizers_dict.get(name)
+                for param_group in opt.param_groups:
+                    for param in param_group["params"]:
+                        for fqn in param_fqns[param]:
+                            step_key = f"state.{fqn}.step"
+                            if step_key in sd:
+                                step = sd[step_key]
+                                sd[step_key] = torch.zeros_like(step) if torch.is_tensor(step) else 0
+        fqn2spec_info = getattr(self.model, "_fqn2spec_info", None) or {}
+        for key in list(sd.keys()):
+            if not (key.startswith("state.") and key.endswith(".step")):
+                continue
+            step = sd[key]
+            if not torch.is_tensor(step):
+                continue
+            fqn = key[len("state.") : -len(".step")]
+            spec_info = fqn2spec_info.get(fqn)
+            if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
+                # Sentinel for old checkpoints that lack the EP-local step tensor;
+                # a loaded non-negative value overrides the replicated scalar step.
+                sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = torch.full((1,), -1, dtype=step.dtype, device=step.device)
         return sd
 
     def _dense_state_template(self, opt) -> Dict[str, Any]:
@@ -362,6 +377,7 @@ class MultiOptimizer(Optimizer, Stateful):
             if hasattr(opt, attr):
                 saved_attrs[attr] = getattr(opt, attr)
         saved_grads = {p: p.grad for group in opt.param_groups for p in group["params"]}
+        saved_lrs = [(group, "lr" in group, group.get("lr")) for group in opt.param_groups]
         try:
             opt.state = defaultdict(dict)
             for attr in ("_host_states", "_device_states", "_device_shells", "_swap_in_events"):
@@ -379,6 +395,13 @@ class MultiOptimizer(Optimizer, Stateful):
                 setattr(opt, attr, value)
             for p, grad in saved_grads.items():
                 p.grad = grad
+            # PyTorch's _init_optim_state zeroes each LR until step() returns;
+            # restore them even when step() raised partway through.
+            for group, has_lr, lr in saved_lrs:
+                if has_lr:
+                    group["lr"] = lr
+                else:
+                    group.pop("lr", None)
 
     def _complete_extra_parallel_state(
         self,
@@ -413,15 +436,34 @@ class MultiOptimizer(Optimizer, Stateful):
         dist.all_gather_object(gathered, local_keys, group=group)
         global_keys = set().union(*gathered)
         missing = global_keys - local_keys
-        if not missing:
-            return sd
-        template = self._dense_state_template(opt)
-        for key in sorted(missing):
-            value = template.get(key)
-            # Replicated scalars (e.g. AdamW's ``step``) need no per-rank shard;
-            # only tensor moments are sharded and need a zero chunk.
-            if isinstance(value, torch.Tensor) and value.ndim > 0:
-                sd[key] = torch.zeros_like(value)
+        template = None
+        if missing:
+            template = self._dense_state_template(opt)
+            for key in sorted(missing):
+                value = template.get(key)
+                # Replicated scalars (e.g. AdamW's ``step``) need no per-rank shard;
+                # only tensor moments are sharded and need a zero chunk.
+                if isinstance(value, torch.Tensor) and value.ndim > 0:
+                    sd[key] = torch.zeros_like(value)
+
+        # Keep each EP shard's own step counter as a sharded checkpoint-only
+        # 1-element tensor: the flattened scalar ``step`` is replicated by DCP
+        # and would otherwise let a rank that never stepped inherit another
+        # rank's count on load.
+        for key in sorted(global_keys):
+            if not (key.startswith("state.") and key.endswith(".step")):
+                continue
+            fqn = key[len("state.") : -len(".step")]
+            local_step = sd.get(key)
+            if isinstance(local_step, torch.Tensor):
+                step_tensor = local_step.detach().reshape(1).clone()
+            elif local_step is not None:
+                step_tensor = torch.tensor([local_step], dtype=torch.float32)
+            else:
+                template_value = template.get(key) if template is not None else None
+                dtype = template_value.dtype if isinstance(template_value, torch.Tensor) else torch.float32
+                step_tensor = torch.zeros(1, dtype=dtype)
+            sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = step_tensor
         return sd
 
     def _sparse_state_dict(
