@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import Partial, Replicate, Shard
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models.configuration_base import as_veomni_config
 from veomni.optim import muon as muon_impl
@@ -1825,11 +1826,9 @@ def _muon_local_3d_uneven_worker(rank: int, world: int, rendezvous: str) -> None
         dist.destroy_process_group()
 
 
-def test_moe_local_3d_ortho_preserves_dtensor_global_shape():
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="cpu"))
+def test_moe_local_3d_ortho_preserves_dtensor_global_shape(tmp_path):
     """An uneven/empty Shard(0) shard keeps the global shape and stride of the 3D DTensor."""
-    import tempfile
-
     import torch.multiprocessing as mp
 
-    rendezvous = Path(tempfile.mkdtemp()) / "rdzv"
-    mp.spawn(_muon_local_3d_uneven_worker, args=(2, str(rendezvous)), nprocs=2, join=True)
+    mp.spawn(_muon_local_3d_uneven_worker, args=(2, str(tmp_path / "rdzv")), nprocs=2, join=True)
