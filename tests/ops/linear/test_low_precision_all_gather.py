@@ -146,6 +146,71 @@ def test_tensorwise_payload_and_gradients(mesh, tokens):
     torch.testing.assert_close(run(weight), run(master.bfloat16()), rtol=0, atol=0)
 
 
+def test_tensorwise_empty_input_never_materializes_the_weight(mesh):
+    """No GEMM runs, and the only weight-sized high-precision tensor is the zero ``grad_weight``."""
+    pytest.importorskip("torchao")
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
+    from veomni.ops.torchao import _float8_linear_configs
+
+    gen = torch.Generator().manual_seed(138)
+    master = torch.randn(48, 96, generator=gen)
+    _, mm_config = _float8_linear_configs("tensorwise", True)
+    hook = TensorwiseFP8AllGather(mm_config)
+    outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
+    weight = nn.Parameter(hook.post(master, outputs, scale, torch.bfloat16)[0])
+    x = torch.randn(2, 0, 96, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(48, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(2, 0, 48, generator=gen, dtype=torch.bfloat16)
+
+    class _Trace(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.gemms, self.weight_sized = [], []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            del types
+            out = func(*args, **(kwargs or {}))
+            name = str(func)
+            if name.startswith(("aten.linear.", "aten.mm.", "aten.addmm.")):
+                self.gemms.append(name)
+            self.weight_sized += [
+                (name, t)
+                for t in (out if isinstance(out, (tuple, list)) else (out,))
+                if isinstance(t, torch.Tensor) and t.numel() == master.numel() and t.dtype != torch.float8_e4m3fn
+            ]
+            return out
+
+    trace = _Trace()
+    with trace:
+        output = torchao_fp8_linear(x, weight, bias, recipe="tensorwise", emulated=True)
+        torch.autograd.grad(output, (x, weight, bias), dy)
+
+    assert not trace.gemms, trace.gemms
+    # Count storages, not operator outputs: a later view of one storage is not another copy.
+    copies = {t.data_ptr() for _, t in trace.weight_sized}
+    assert len(copies) == 1 and trace.weight_sized[-1][1].count_nonzero() == 0, trace.weight_sized
+
+
+def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
+    """An empty input still has to carry the projection's input features."""
+    pytest.importorskip("torchao")
+    from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
+    from veomni.ops.torchao import _float8_linear_configs
+
+    master = torch.randn(48, 96)
+    _, mm_config = _float8_linear_configs("tensorwise", True)
+    hook = TensorwiseFP8AllGather(mm_config)
+    outputs, scale = hook.pre(master, mesh, master.shape, master.stride(), None, None)
+    weight = hook.post(master, outputs, scale, torch.bfloat16)[0]
+
+    with pytest.raises(ValueError, match="Expected 96 input features"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 95, dtype=torch.bfloat16), weight, None, recipe="tensorwise", emulated=True
+        )
+
+
 def test_activation_offload_leaves_gathered_buffers_owned_by_fsdp():
     from veomni.ops.kernels.moe_experts.shared.fp8_weight import FP8ExpertWeight
 
