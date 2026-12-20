@@ -674,6 +674,7 @@ def test_ep_balance_is_opt_in_and_requires_sharded_experts(monkeypatch):
 def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, tmp_path):
     import sys
     from dataclasses import dataclass
+    from enum import Enum
     from typing import Any, Literal, Optional, Tuple, Union
 
     from veomni.arguments import VeOmniArguments, parse_args, save_args
@@ -712,6 +713,10 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     with pytest.raises(ValueError, match="Expected a sequence for optimizer.betas"):
         _instantiate_recursive(ModelArguments, {"model_path": "weights", "optimizer": {"betas": 0.9}})
 
+    class Level(Enum):
+        LOW = 1
+        HIGH = 2
+
     # Variadic, heterogeneous, optional, PEP 604 union, and Any tuple annotations parse cleanly too.
     @dataclass
     class _TupleSample:
@@ -732,6 +737,8 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         axes: tuple[Literal["x", "y"], ...] = ()
         levels: tuple[Literal[1, 2], ...] = ()
         groups: tuple[list[int] | str, ...] = ()
+        priorities: tuple[Level, ...] = ()
+        rate: Union[int, float] = 0
 
     cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\nmixed: [null, '7']\nsizes: [auto, '8']\n")
     monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
@@ -766,10 +773,19 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     assert cleared.axes == ("x", "y")
     assert cleared.levels == (1, 2)
     assert cleared.layout == (2, 3)
-    monkeypatch.setattr(sys, "argv", "prog --layout auto --switch".split())
+    monkeypatch.setattr(sys, "argv", "prog --layout auto --switch --priorities 1 2 --rate 0.5".split())
     scalar = parse_args(_TupleSample)
     assert scalar.layout == "auto"
     assert scalar.switch is True
+    assert scalar.rate == 0.5
+    assert scalar.priorities == (Level.LOW, Level.HIGH)
+    assert _instantiate_recursive(_TupleSample, {"priorities": [1, 2]}).priorities == scalar.priorities
+    save_args(scalar, str(save_dir))
+    monkeypatch.setattr(sys, "argv", ["prog", str(save_dir / "veomni_cli.yaml")])
+    assert parse_args(_TupleSample).priorities == scalar.priorities
+    monkeypatch.setattr(sys, "argv", ["prog", "--rate", "bad"])
+    with pytest.raises(SystemExit):
+        parse_args(_TupleSample)
     assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
 
     # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
@@ -799,6 +815,7 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         ({"levels": [True]}, r"levels\[0\]"),
         ({"levels": [3]}, r"levels\[0\]"),
         ({"groups": [["bad"]]}, r"groups\[0\]"),
+        ({"priorities": [3]}, r"priorities\[0\]"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(_TupleSample, bad_sample)

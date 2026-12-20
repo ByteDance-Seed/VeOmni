@@ -18,6 +18,7 @@ import os
 import types
 from dataclasses import asdict, is_dataclass
 from enum import Enum
+from functools import partial
 from typing import Any, Dict, Literal, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 
 import yaml
@@ -195,6 +196,11 @@ def _coerce_tuple_element(elem_type: Any, value: Any, elem_path: str) -> Any:
     try:
         return elem_type(value)
     except (TypeError, ValueError) as exc:
+        if issubclass(elem_type, Enum) and isinstance(value, str):
+            # An integer-valued Enum rejects CLI strings even when the numeric value exists.
+            for member in elem_type:
+                if str(member.value) == value:
+                    return member
         raise ValueError(f"Invalid value for {elem_path}: {value!r}") from exc
 
 
@@ -262,13 +268,16 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
                 kwargs["nargs"] = "*" if not type_args or variadic else len(type_args)
                 if type_args and (variadic or len(set(type_args)) == 1):
                     elem_callable = _argparse_elem_type(type_args[0])
-                    if elem_callable is not None:
+                    # Defer enums and other structured types to the shared CLI/YAML conversion.
+                    if elem_callable in (int, float, str, _string_to_bool):
                         kwargs["type"] = elem_callable
             elif get_origin(field_type) is Literal:
                 kwargs["choices"] = list(get_args(field_type))
                 kwargs["type"] = type(get_args(field_type)[0])
-            elif get_origin(field_type) not in (Union, types.UnionType):
-                # A mixed union has no unambiguous CLI converter.
+            elif get_origin(field_type) in (Union, types.UnionType):
+                # A union is not itself an argparse converter. Validate the token against its members.
+                kwargs["type"] = partial(_coerce_tuple_element, field_type, elem_path=arg_name)
+            else:
                 kwargs["type"] = field_type
 
             if field_info.metadata and "help" in field_info.metadata:
@@ -390,6 +399,13 @@ def parse_args(root_class: Type[T]) -> T:
     return _instantiate_recursive(root_class, final_config)
 
 
+class _ArgsDumper(yaml.SafeDumper):
+    """Serialize enum values without changing the global PyYAML representers."""
+
+
+_ArgsDumper.add_multi_representer(Enum, lambda dumper, member: dumper.represent_data(member.value))
+
+
 def save_args(args: T, output_path: str) -> None:
     """
     Saves arguments to a yaml file.
@@ -411,7 +427,7 @@ def save_args(args: T, output_path: str) -> None:
 
     # Save as YAML
     with open(local_path, "w") as f:
-        f.write(yaml.safe_dump(asdict(args), default_flow_style=False))
+        yaml.dump(asdict(args), f, Dumper=_ArgsDumper, default_flow_style=False)
 
     if remote_dir is not None:
         if not exists(remote_dir):
