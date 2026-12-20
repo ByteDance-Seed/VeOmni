@@ -307,9 +307,14 @@ def process_dpo_example(
                         except TypeError:
                             decoded = decode(ids[: index + 1])
                     # A prefix ending inside a multi-byte character decodes to a
-                    # trailing replacement character; defer the boundary check.
-                    decoded = decoded.rstrip("\ufffd")
-                    if not prompt.startswith(decoded):
+                    # trailing replacement character. If the complete prompt is
+                    # already decoded, those trailing bytes belong to the
+                    # response; otherwise defer the boundary check.
+                    stripped = decoded.rstrip("\ufffd")
+                    if not prompt.startswith(stripped):
+                        boundary = index
+                        break
+                    if stripped == prompt and stripped != decoded:
                         boundary = index
                         break
                 else:

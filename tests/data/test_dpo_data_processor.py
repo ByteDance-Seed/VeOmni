@@ -170,6 +170,25 @@ def test_dpo_plaintext_slow_tokenizer_fallback_uses_decoded_boundary():
     assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
 
 
+def test_dpo_plaintext_slow_tokenizer_partial_utf8_response_is_supervised():
+    """A multi-byte response token split across byte-level tokens stays supervised."""
+    byte_map = {1: b"a", 2: b"b", 3: b"\xe2", 4: b"\x82", 5: b"\xac"}
+
+    class _ByteLevelSlowTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return {"ab": [1, 2], "ab€": [1, 2, 3, 4, 5]}[text]
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return b"".join(byte_map[token_id] for token_id in ids).decode("utf-8", errors="replace")
+
+    sample = process_dpo_example(
+        {"prompt": "ab", "chosen": "€", "rejected": "€"},
+        tokenizer=_ByteLevelSlowTokenizer(),
+    )[0]
+    assert sample["input_ids"].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+    assert sample["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5, IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5]
+
+
 def test_dpo_plaintext_rejects_tokenizer_without_offsets_or_decode():
     class _EncodeOnlyTokenizer:
         def encode(self, text, add_special_tokens=True):
