@@ -205,7 +205,16 @@ def _apply_extra_parallel_step_metadata(state_dict: Dict[str, Any]) -> None:
             step = value.reshape(())
             if float(step.item()) < 0:
                 continue
-            state_dict[f"state.{fqn}.step"] = step
+            step_key = f"state.{fqn}.step"
+            existing = state_dict.get(step_key)
+            if isinstance(existing, int):
+                state_dict[step_key] = int(step.item())
+            elif existing is not None and not torch.is_tensor(existing):
+                state_dict[step_key] = float(step.item())
+            elif torch.is_tensor(existing):
+                state_dict[step_key] = step.to(dtype=existing.dtype)
+            else:
+                state_dict[step_key] = step
 
 
 class ModelState(Stateful):

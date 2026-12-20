@@ -426,6 +426,35 @@ class TestMultiOptimizerState:
         spawn_with_rendezvous(_extra_parallel_sparse_dcp_worker, args=(2, tmp_path), nprocs=2)
 
     @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+    def test_load_template_emits_step_metadata_for_integer_steps(self, monkeypatch):
+        from torch.distributed.tensor import Shard
+
+        from veomni.distributed.parallel_plan import SpecInfo
+        from veomni.optim.optimizer import MultiOptimizer
+
+        class _IntStepOptimizer(torch.optim.Optimizer):
+            def __init__(self, params, lr):
+                super().__init__(params, {"lr": lr})
+
+            def step(self, closure=None):
+                for group in self.param_groups:
+                    for param in group["params"]:
+                        state = self.state[param]
+                        state["step"] = int(state.get("step", 0)) + 1
+
+        model = nn.Linear(2, 2, bias=False)
+        model._fqn2spec_info = {
+            "weight": SpecInfo(para_name="ep", placement=Shard(0), fqn="weight", para_fsdp_mesh=SimpleNamespace())
+        }
+        optimizer = MultiOptimizer(model, {"ep": _IntStepOptimizer(model.parameters(), lr=0.1)}, ["ep"])
+        sd = optimizer.state_dict_for_load()
+        local_key = "state.weight.__ep_step"
+        shared_key = "state.weight.__ep_step_shared"
+        assert local_key in sd and shared_key in sd
+        assert sd[local_key].shape == (1,) and sd[local_key].dtype == torch.float32
+        assert sd[shared_key].shape == () and sd[shared_key].dtype == torch.float32
+
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_dense_state_template_restores_lr_when_initialization_fails(self, monkeypatch):
         from veomni.optim.optimizer import MultiOptimizer
 

@@ -354,15 +354,16 @@ class MultiOptimizer(Optimizer, Stateful):
             if not (key.startswith("state.") and key.endswith(".step")):
                 continue
             step = sd[key]
-            if not torch.is_tensor(step):
-                continue
             fqn = key[len("state.") : -len(".step")]
             spec_info = fqn2spec_info.get(fqn)
             if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
-                # Sentinels for old checkpoints that lack the EP step metadata;
-                # loaded non-negative values override the replicated scalar step.
-                sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = torch.full((1,), -1, dtype=step.dtype, device=step.device)
-                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = torch.full((), -1, dtype=step.dtype, device=step.device)
+                # Integer steps (e.g. Adafactor) are saved as float32 metadata;
+                # tensors keep their own dtype. Sentinels let old checkpoints
+                # without this metadata keep the loaded scalar step.
+                dtype = step.dtype if torch.is_tensor(step) else torch.float32
+                device = step.device if torch.is_tensor(step) else torch.device("cpu")
+                sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = torch.full((1,), -1, dtype=dtype, device=device)
+                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = torch.full((), -1, dtype=dtype, device=device)
         return sd
 
     def _dense_state_template(self, opt) -> Dict[str, Any]:
