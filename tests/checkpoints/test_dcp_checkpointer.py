@@ -2561,6 +2561,7 @@ class TestStageDirValidation:
 
         assert [call.kwargs["slot"] for call in execute_save.call_args_list] == ["ckpt"]
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_weights_only_rewrite_removes_the_previous_optimizer_directory(self, tmp_path):
         """A weights-only rewrite over a step that had an optimizer must still leave a complete step."""
         from veomni.checkpoint import layout
@@ -2596,6 +2597,7 @@ class TestStageDirValidation:
         assert not optimizer.exists()
         assert layout.checkpoint_is_complete(step_root)
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_node_leader_removes_optimizer_dir_without_touching_markers(self, tmp_path):
         """A non-coordinator node leader cleans its optimizer tree so node-local merges stay complete."""
         from veomni.checkpoint import layout
@@ -2627,6 +2629,7 @@ class TestStageDirValidation:
         assert weight_marker.exists()
         assert not optimizer.exists()
 
+    @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
     def test_coordinator_tolerates_concurrently_removed_marker(self, tmp_path):
         """A marker deleted by a peer node leader between exists() and remove() is not a failure."""
         from veomni.checkpoint import layout
