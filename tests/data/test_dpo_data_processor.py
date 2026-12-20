@@ -132,6 +132,38 @@ def test_dpo_plaintext_offsets_mask_prompt_only_tokens_after_bpe_merge():
     assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
 
 
+def test_dpo_plaintext_slow_tokenizer_fallback_uses_decoded_boundary():
+    """Without offset support, decoded prefixes still mask BPE-merged prompt-only tokens."""
+    pieces = {
+        "Xabc": [55, 39305],
+        "Xabcd": [55, 397, 10210],
+        "Xabcd!": [55, 397, 10210, 33],
+    }
+    texts = {55: "X", 39305: "abc", 397: "ab", 10210: "cd", 33: "!"}
+
+    class _SlowBpeTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return pieces[text]
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(texts[token_id] for token_id in ids)
+
+    sample = process_dpo_example(
+        {"prompt": "Xabc", "chosen": "d", "rejected": "d!"},
+        tokenizer=_SlowBpeTokenizer(),
+        max_seq_len=2,
+    )[0]
+    assert sample["input_ids"].tolist() == [55, 397, 55, 397]
+    assert sample["labels"].tolist() == [IGNORE_INDEX] * 4
+
+    unclipped = process_dpo_example(
+        {"prompt": "Xabc", "chosen": "d", "rejected": "d!"},
+        tokenizer=_SlowBpeTokenizer(),
+        max_seq_len=3,
+    )[0]
+    assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
+
+
 def test_dpo_plaintext_prompt_longer_than_truncation():
     """A prompt longer than max_seq_len must keep labels aligned with input_ids."""
     sample = process_dpo_example(

@@ -289,6 +289,18 @@ def process_dpo_example(
                     labels.append(token_id if is_response else IGNORE_INDEX)
                 return labels
             boundary = prompt_prefix_len(ids)
+            decode = getattr(tokenizer, "decode", None)
+            if callable(decode):
+                try:
+                    for index in range(boundary, len(ids)):
+                        decoded = decode(ids[: index + 1], skip_special_tokens=True)
+                        if not prompt.startswith(decoded):
+                            boundary = index
+                            break
+                    else:
+                        boundary = len(ids)
+                except (TypeError, ValueError):
+                    pass
             return [IGNORE_INDEX] * boundary + ids[boundary:]
 
         chosen_tok = {
