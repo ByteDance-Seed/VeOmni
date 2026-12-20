@@ -320,7 +320,11 @@ class OptimizerState(Stateful):
             )
             # Saves stay sparse too: a dense state_dict would synthesize zero state
             # for unstepped sub-optimizers and write it into the checkpoint.
-            vanilla_optim_sd = self.optimizer.state_dict() if self._load else self.optimizer._sparse_state_dict()
+            vanilla_optim_sd = (
+                self.optimizer.state_dict_for_load()
+                if self._load
+                else self.optimizer._sparse_state_dict(parallel_state=self.parallel_state)
+            )
             optim_sd_with_extra_parallel_dim = self.get_state_dict_with_extra_parallel_dim_preprocess(
                 vanilla_optim_sd, "restore"
             )
@@ -328,8 +332,8 @@ class OptimizerState(Stateful):
 
         if getattr(self.optimizer, "_is_multi_optimizer", False):
             if self._load:
-                return self.optimizer.state_dict()
-            return self.optimizer._sparse_state_dict()
+                return self.optimizer.state_dict_for_load()
+            return self.optimizer._sparse_state_dict(parallel_state=self.parallel_state)
 
         return get_optimizer_state_dict(model=self.model, optimizers=self.optimizer)
 

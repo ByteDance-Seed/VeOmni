@@ -35,9 +35,91 @@ from veomni.utils.checkpoint_utils import should_skip_hf_weight_load
 
 
 _CI_CPU_PROMOTION = LaunchSpec(nproc=4, device="cpu")
+_CI_CPU_2 = LaunchSpec(nproc=2, device="cpu")
 
 
 _CI_ACCELERATOR_2 = LaunchSpec(nproc=2, device="accelerator")
+
+
+def _extra_parallel_sparse_dcp_worker(rank: int, world_size: int, tmp_path: Path, endpoint):
+    """Two EP shards where only one shard has optimizer state for a parameter."""
+    from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard
+
+    import veomni.checkpoint.dcp_checkpointer as checkpointer
+    from veomni.checkpoint.dcp_checkpointer import OptimizerState
+    from veomni.distributed.parallel_plan import SpecInfo
+    from veomni.optim.optimizer import MultiOptimizer
+
+    dist.init_process_group("gloo", store=endpoint.connect(), rank=rank, world_size=world_size)
+    original_validate = checkpointer._validate_extra_parallel_meshes
+    checkpointer._validate_extra_parallel_meshes = lambda parallel_state: None
+    try:
+        full_mesh = init_device_mesh("cpu", (1, world_size), mesh_dim_names=("ep_fsdp", "ep"))
+        parallel_state = SimpleNamespace(
+            dp_mode="fsdp2",
+            extra_parallel_names=("ep",),
+            extra_parallel_fsdp_device_mesh={"ep": full_mesh},
+            extra_parallel_flat_group=lambda name: dist.group.WORLD,
+            dp_size=world_size,
+            dp_group=dist.group.WORLD,
+        )
+
+        def build():
+            model = nn.Module()
+            model.experts = nn.Parameter(torch.full((2, 4), 0.5))
+            model.unused = nn.Parameter(torch.full((2, 4), 0.25))
+            model._fqn2spec_info = {
+                "experts": SpecInfo(para_name="ep", placement=Shard(0), fqn="experts", para_fsdp_mesh=full_mesh),
+                "unused": SpecInfo(para_name="ep", placement=Shard(0), fqn="unused", para_fsdp_mesh=full_mesh),
+            }
+            optimizer = MultiOptimizer(
+                model,
+                {"ep": torch.optim.AdamW(model.parameters(), lr=0.1)},
+                ["ep"],
+            )
+            return model, optimizer
+
+        source_model, source_optimizer = build()
+        if rank == 0:
+            source_model.experts.grad = torch.ones_like(source_model.experts)
+            source_optimizer.step()
+        source_local_opt = source_optimizer.optimizers_dict["ep"]
+        if rank == 1:
+            assert not source_local_opt.state
+
+        saved = OptimizerState(source_model, source_optimizer, parallel_state=parallel_state).state_dict()
+        assert "state.experts.exp_avg" in saved
+        assert not any(key.startswith("state.unused.") for key in saved)
+        if rank == 1:
+            # Checkpoint-only zero chunk for the shard that never stepped; the
+            # live optimizer must stay stateless.
+            assert torch.count_nonzero(saved["state.experts.exp_avg"].to_local()).item() == 0
+            assert not source_local_opt.state
+
+        checkpoint_dir = tmp_path / "ckpt"
+        dcp.save(
+            {"optimizer": OptimizerState(source_model, source_optimizer, parallel_state=parallel_state)},
+            checkpoint_id=str(checkpoint_dir),
+        )
+        dist.barrier()
+
+        target_model, target_optimizer = build()
+        dcp.load(
+            {"optimizer": OptimizerState(target_model, target_optimizer, parallel_state=parallel_state, load=True)},
+            checkpoint_id=str(checkpoint_dir),
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        target_state = target_optimizer.optimizers_dict["ep"].state[target_model.experts]
+        if rank == 0:
+            expected = source_local_opt.state[source_model.experts]["exp_avg"].detach()
+            torch.testing.assert_close(target_state["exp_avg"], expected, atol=0.0, rtol=0.0)
+        else:
+            torch.testing.assert_close(target_state["exp_avg"], torch.zeros(2, 4), atol=0.0, rtol=0.0)
+    finally:
+        checkpointer._validate_extra_parallel_meshes = original_validate
+        dist.destroy_process_group()
 
 
 def _fsdp2_multi_optimizer_worker(rank: int, world_size: int, tmp_path: Path, endpoint):
@@ -270,9 +352,31 @@ class TestMultiOptimizerState:
         )
         assert fresh_optimizer.optimizers_dict["adamw_w"].param_groups[0]["lr"] == 0.123
         assert fresh_optimizer.optimizers_dict["adamw_b"].param_groups[0]["lr"] == 1e-3
+        weight_state = fresh_optimizer.optimizers_dict["adamw_w"].state[fresh_model.weight]
+        assert float(weight_state["step"]) == 0.0
+
+        # The first real weight gradient after resume must match an
+        # uninterrupted first step, not advance a synthetic placeholder to step 2.
+        initial_weight = torch.full_like(fresh_model.weight, 0.25)
+        weight_grad = torch.randn_like(fresh_model.weight)
+        fresh_model.weight.data.copy_(initial_weight)
+        fresh_model.weight.grad = weight_grad.clone()
+        fresh_optimizer.optimizers_dict["adamw_w"].step()
+        resumed_weight = fresh_model.weight.detach().clone()
+
+        baseline_model = nn.Linear(4, 4)
+        baseline_optimizer = torch.optim.AdamW([baseline_model.weight], lr=0.123)
+        baseline_model.weight.data.copy_(initial_weight)
+        baseline_model.weight.grad = weight_grad.clone()
+        baseline_optimizer.step()
+        torch.testing.assert_close(resumed_weight, baseline_model.weight.detach(), atol=0.0, rtol=0.0)
 
         dense = OptimizerState(model, optimizer, parallel_state=parallel_state, load=True).state_dict()
         assert "state.weight.exp_avg" in dense
+
+    @pytest.mark.launch_plan(provider=_CI_CPU_2)
+    def test_extra_parallel_sparse_save_fills_missing_shard_chunks(self, tmp_path):
+        spawn_with_rendezvous(_extra_parallel_sparse_dcp_worker, args=(2, tmp_path), nprocs=2)
 
     def test_multi_optimizer_sparse_state_excludes_synthetic(self, tmp_path):
         """A fresh sub-optimizer must not have synthetic state materialized in the checkpoint."""

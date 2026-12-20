@@ -15,9 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._tensor import DTensor, Shard
 from torch.distributed.checkpoint.state_dict import (
@@ -318,8 +320,113 @@ class MultiOptimizer(Optimizer, Stateful):
 
         return merged
 
+    def _param_fqns(self) -> Dict[torch.nn.Parameter, List[str]]:
+        return {param: sorted(_get_fqns(self.model, fqn)) for fqn, param in self.model.named_parameters()}
+
+    def state_dict_for_load(self) -> Dict[str, Any]:
+        """Dense flattened template for a DCP load.
+
+        PyTorch's ``get_optimizer_state_dict`` initializes a fresh sub-optimizer
+        by stepping zero gradients, which leaves synthetic AdamW state at
+        ``step=1``.  Requested placeholders that are absent from the checkpoint
+        must instead stay at step 0, so the first resumed step matches an
+        uninterrupted first step.
+        """
+        empty_names = {name for name in self.key_names if not self.optimizers_dict.get(name).state}
+        sd = self.state_dict()
+        if not empty_names:
+            return sd
+        param_fqns = self._param_fqns()
+        for name in empty_names:
+            opt = self.optimizers_dict.get(name)
+            for param_group in opt.param_groups:
+                for param in param_group["params"]:
+                    for fqn in param_fqns[param]:
+                        step_key = f"state.{fqn}.step"
+                        if step_key in sd:
+                            step = sd[step_key]
+                            sd[step_key] = torch.zeros_like(step) if torch.is_tensor(step) else 0
+        return sd
+
+    def _dense_state_template(self, opt) -> Dict[str, Any]:
+        """Build a dense flattened template without mutating the live optimizer."""
+        saved_attrs = {}
+        for attr in (
+            "state",
+            "_host_states",
+            "_device_states",
+            "_device_shells",
+            "_swap_in_events",
+            "_pending_free",
+        ):
+            if hasattr(opt, attr):
+                saved_attrs[attr] = getattr(opt, attr)
+        saved_grads = {p: p.grad for group in opt.param_groups for p in group["params"]}
+        try:
+            opt.state = defaultdict(dict)
+            for attr in ("_host_states", "_device_states", "_device_shells", "_swap_in_events"):
+                if attr in saved_attrs:
+                    setattr(opt, attr, {})
+            if "_pending_free" in saved_attrs:
+                opt._pending_free = []
+            for p in saved_grads:
+                p.grad = None
+            return get_optimizer_state_dict(
+                self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True)
+            )
+        finally:
+            for attr, value in saved_attrs.items():
+                setattr(opt, attr, value)
+            for p, grad in saved_grads.items():
+                p.grad = grad
+
+    def _complete_extra_parallel_state(
+        self,
+        opt,
+        sd: Dict[str, Any],
+        param_fqns: Dict[torch.nn.Parameter, List[str]],
+        fqn2spec_info: Dict[str, Any],
+        parallel_state,
+    ) -> Dict[str, Any]:
+        """Fill zero chunks for ExtraParallel shards whose local optimizer has no state."""
+        if parallel_state is None or not dist.is_initialized():
+            return sd
+        para_names = set()
+        for param_group in opt.param_groups:
+            for param in param_group["params"]:
+                for fqn in param_fqns[param]:
+                    spec_info = fqn2spec_info.get(fqn)
+                    if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
+                        para_names.add(spec_info.para_name)
+        if len(para_names) != 1:
+            return sd
+        para_name = next(iter(para_names))
+        get_group = getattr(parallel_state, "extra_parallel_flat_group", None)
+        if get_group is None:
+            return sd
+        group = get_group(para_name)
+        if group is None or dist.get_world_size(group) <= 1:
+            return sd
+
+        local_keys = {key for key in sd if key.startswith("state.")}
+        gathered = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, local_keys, group=group)
+        global_keys = set().union(*gathered)
+        missing = global_keys - local_keys
+        if not missing:
+            return sd
+        template = self._dense_state_template(opt)
+        for key in sorted(missing):
+            value = template.get(key)
+            # Replicated scalars (e.g. AdamW's ``step``) need no per-rank shard;
+            # only tensor moments are sharded and need a zero chunk.
+            if isinstance(value, torch.Tensor) and value.ndim > 0:
+                sd[key] = torch.zeros_like(value)
+        return sd
+
     def _sparse_state_dict(
         self,
+        parallel_state=None,
     ) -> Dict[str, Any]:
         """Return a flattened optimizer state dict without materializing state.
 
@@ -333,13 +440,12 @@ class MultiOptimizer(Optimizer, Stateful):
         """
         merged: Dict[str, Any] = {}
         param_fqns: Optional[Dict[torch.nn.Parameter, List[str]]] = None
+        fqn2spec_info = getattr(self.model, "_fqn2spec_info", None) or {}
         for name in self.key_names:
             opt = self.optimizers_dict.get(name)
             if not opt.state:
                 if param_fqns is None:
-                    param_fqns = {
-                        param: sorted(_get_fqns(self.model, fqn)) for fqn, param in self.model.named_parameters()
-                    }
+                    param_fqns = self._param_fqns()
                 sd: Dict[str, Any] = {}
                 for param_group in opt.param_groups:
                     group_fields = {k: v for k, v in param_group.items() if k != "params"}
@@ -351,6 +457,9 @@ class MultiOptimizer(Optimizer, Stateful):
                 sd = get_optimizer_state_dict(
                     self.model, opt, options=StateDictOptions(flatten_optimizer_state_dict=True)
                 )
+            if param_fqns is None:
+                param_fqns = self._param_fqns()
+            sd = self._complete_extra_parallel_state(opt, sd, param_fqns, fqn2spec_info, parallel_state)
             overlap = set(merged.keys()) & set(sd.keys())
             if overlap:
                 raise KeyError(
