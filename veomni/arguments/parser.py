@@ -108,12 +108,23 @@ def _argparse_elem_type(elem_type: Any) -> Any:
 
 
 def _coerce_tuple_element(elem_type: Any, value: Any, elem_path: str) -> Any:
-    if get_origin(elem_type) in (Union, types.UnionType):
+    if elem_type is None or elem_type is type(None):
         if value is None:
-            if type(None) in get_args(elem_type):
-                return None
-            raise ValueError(f"Expected {elem_type} for {elem_path}, got None")
-        elem_type = _unwrap_optional(elem_type)
+            return None
+        raise ValueError(f"Expected None for {elem_path}, got {value!r}")
+    if get_origin(elem_type) in (Union, types.UnionType):
+        members = get_args(elem_type)
+        # Preserve an exact match before trying conversions. str(value) would accept any YAML object.
+        if Any in members or type(value) in members:
+            return value
+        for member in members:
+            if member in (str, type(None)) or not isinstance(member, type):
+                continue
+            try:
+                return _coerce_tuple_element(member, value, elem_path)
+            except ValueError:
+                continue
+        raise ValueError(f"Expected {elem_type} for {elem_path}, got {value!r}")
     if elem_type is Any or not isinstance(elem_type, type):
         return value
     if elem_type is bool:
@@ -196,19 +207,12 @@ def _add_arguments_recursive(parser: argparse.ArgumentParser, cls: Type[Any], pr
                     kwargs["type"] = elem_callable
             elif _is_tuple_type(field_type):
                 type_args = get_args(field_type)
-                if not type_args:
-                    kwargs["nargs"] = "+" if field_type in (tuple, Tuple) else "*"
-                elif len(type_args) == 2 and type_args[1] is Ellipsis:
-                    kwargs["nargs"] = "+"
+                variadic = len(type_args) == 2 and type_args[1] is Ellipsis
+                kwargs["nargs"] = "*" if not type_args or variadic else len(type_args)
+                if type_args and (variadic or len(set(type_args)) == 1):
                     elem_callable = _argparse_elem_type(type_args[0])
                     if elem_callable is not None:
                         kwargs["type"] = elem_callable
-                else:
-                    kwargs["nargs"] = len(type_args)
-                    if len(set(type_args)) == 1:
-                        elem_callable = _argparse_elem_type(type_args[0])
-                        if elem_callable is not None:
-                            kwargs["type"] = elem_callable
             elif get_origin(field_type) is Literal:
                 kwargs["choices"] = list(get_args(field_type))
                 kwargs["type"] = type(get_args(field_type)[0])
@@ -273,6 +277,12 @@ def _instantiate_recursive(cls: Type[T], config_dict: Dict[str, Any], path: str 
         annotation = type_hints.get(field_name, field_info.type)
         field_type = _resolve_field_type(annotation)
         child_path = f"{path}.{field_name}" if path else field_name
+
+        # A YAML sequence selects the tuple branch only if every other option is a scalar.
+        if get_origin(field_type) in (Union, types.UnionType) and isinstance(raw_value, (list, tuple)):
+            candidates = [t for t in get_args(field_type) if t not in (str, int, float, bool, type(None))]
+            if len(candidates) == 1 and _is_tuple_type(candidates[0]):
+                field_type = candidates[0]
 
         # If the field expects a Dataclass and we have a dict, recurse
         if is_dataclass(field_type) and isinstance(raw_value, dict):

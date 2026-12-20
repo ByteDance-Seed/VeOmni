@@ -724,13 +724,17 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         mode: Union[Tuple[int, int], str, None] = None
         flag: Union[bool, str, None] = None
         empty: tuple[()] = ()
+        bare: tuple = (1,)
+        mixed: Tuple[None, int | str | None] = (None, None)
 
-    cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\n")
+    cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\nmixed: [null, '7']\n")
     monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
     loaded = parse_args(_TupleSample)
     assert loaded.mode == "auto"
     assert loaded.values == (7, None)
     assert loaded.empty == ()
+    assert loaded.mixed == (None, "7")
+    assert _instantiate_recursive(_TupleSample, {"mode": [1, 2]}).mode == (1, 2)
 
     argv = "prog --variadic 1 2 3 --pair b 7 --flags true false --bounds 4 8 --raw x y"
     monkeypatch.setattr(sys, "argv", (argv + " --values 7 --mode auto --empty --flag false").split())
@@ -744,6 +748,9 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     assert sample.mode == "auto"
     assert sample.empty == ()
     assert sample.flag is False
+    monkeypatch.setattr(sys, "argv", ["prog", "--variadic", "--bare"])
+    cleared = parse_args(_TupleSample)
+    assert cleared.variadic == cleared.bare == ()
     assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
 
     # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
@@ -761,6 +768,9 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         ({"flags": ["maybe", "true"]}, r"flags\[0\]"),
         ({"values": ["bad"]}, r"values\[0\]"),
         ({"empty": [1]}, "Expected 0 values for empty"),
+        ({"mixed": [1, "ok"]}, r"mixed\[0\]"),
+        ({"mixed": [None, [1, 2]]}, r"mixed\[1\]"),
+        ({"mode": [1]}, "Expected 2 values for mode"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(_TupleSample, bad_sample)
