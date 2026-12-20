@@ -172,6 +172,37 @@ def _require_fp8_device(target):
         )
 
 
+@torch._dynamo.allow_in_graph
+class _EmptyFP8LinearFunction(torch.autograd.Function):
+    """Linear over a gathered FP8 weight for an input without elements.
+
+    Nothing is multiplied, so the weight is only read for its shape and original
+    precision. Dequantizing it would keep a full-precision copy of the whole
+    projection in the autograd graph until backward.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        """Return the empty ``[*x.shape[:-1], out_features]`` output."""
+        ctx.input_shape, ctx.input_dtype = x.shape, x.dtype
+        ctx.weight_shape, ctx.weight_dtype = weight.shape, weight.dtype
+        ctx.bias_shape, ctx.bias_dtype = (None, None) if bias is None else (bias.shape, bias.dtype)
+        # torchao's float8 GEMM returns the activation's original precision, so the empty output takes it too.
+        return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Return an empty ``grad_input`` and zero ``grad_weight`` and ``grad_bias``."""
+        grad_input = grad_weight = grad_bias = None
+        if ctx.needs_input_grad[0]:
+            grad_input = grad_output.new_empty(ctx.input_shape, dtype=ctx.input_dtype)
+        if ctx.needs_input_grad[1]:
+            grad_weight = grad_output.new_zeros(ctx.weight_shape, dtype=ctx.weight_dtype)
+        if ctx.needs_input_grad[2]:
+            grad_bias = grad_output.new_zeros(ctx.bias_shape, dtype=ctx.bias_dtype)
+        return grad_input, grad_weight, grad_bias
+
+
 def torchao_fp8_linear(
     x: Tensor,
     weight: Tensor,
@@ -194,7 +225,8 @@ def torchao_fp8_linear(
             math (no SM89+ hardware required).
 
     Returns:
-        Output tensor of shape ``[*x.shape[:-1], out_features]``.
+        Output tensor of shape ``[*x.shape[:-1], out_features]``. An input without
+        elements gives an empty output without reading the weight.
     """
     validate_float8_recipe(recipe)
     if type(emulated) is not bool:
@@ -216,7 +248,12 @@ def torchao_fp8_linear(
         from torchao.float8.float8_training_tensor import Float8TrainingTensor
 
         if isinstance(weight, Float8TrainingTensor):
-            weight = weight.to_original_precision()
+            if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
+                raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
+            # Same autocast precision as the GEMM path below.
+            if torch.is_autocast_enabled(x.device.type):
+                x = x.to(torch.get_autocast_dtype(x.device.type))
+            return _EmptyFP8LinearFunction.apply(x, weight, bias)
         return F.linear(x, weight, bias)
 
     from torchao.float8.float8_linear import matmul_with_hp_or_float8_args
