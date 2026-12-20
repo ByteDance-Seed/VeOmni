@@ -94,6 +94,44 @@ def test_dpo_plaintext_truncation_keeps_response_when_prompt_encoding_appends_eo
     ]
 
 
+def test_dpo_plaintext_offsets_mask_prompt_only_tokens_after_bpe_merge():
+    """BPE can retokenize prompt text when the response is appended; offsets stay authoritative."""
+    pieces = {
+        "Xabc": [(55, (0, 1)), (39305, (1, 4))],
+        "Xabcd": [(55, (0, 1)), (397, (1, 3)), (10210, (3, 5))],
+        "Xabcd!": [(55, (0, 1)), (397, (1, 3)), (10210, (3, 5)), (33, (5, 6))],
+    }
+
+    class _BpeTokenizer:
+        eos_token_id = None
+
+        def __call__(self, text, add_special_tokens=True, return_offsets_mapping=False):
+            encoded = pieces[text]
+            return {
+                "input_ids": [token_id for token_id, _ in encoded],
+                "offset_mapping": [offset for _, offset in encoded],
+            }
+
+    sample = process_dpo_example(
+        {"prompt": "Xabc", "chosen": "d", "rejected": "d!"},
+        tokenizer=_BpeTokenizer(),
+        max_seq_len=2,
+    )[0]
+
+    # Both retained chosen/rejected tokens are prompt-only text ("X", "ab");
+    # the response token "cd" is truncated away, so no token is supervised.
+    assert sample["input_ids"].tolist() == [55, 397, 55, 397]
+    assert sample["labels"].tolist() == [IGNORE_INDEX] * 4
+
+    unclipped = process_dpo_example(
+        {"prompt": "Xabc", "chosen": "d", "rejected": "d!"},
+        tokenizer=_BpeTokenizer(),
+        max_seq_len=3,
+    )[0]
+    # "cd" overlaps the response character, so it is supervised.
+    assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
+
+
 def test_dpo_plaintext_prompt_longer_than_truncation():
     """A prompt longer than max_seq_len must keep labels aligned with input_ids."""
     sample = process_dpo_example(

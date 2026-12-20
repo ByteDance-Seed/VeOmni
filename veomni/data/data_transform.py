@@ -170,6 +170,44 @@ def process_conversation_example(
     return [tokenized_example]
 
 
+def _encode_with_offsets(tokenizer, text):
+    """Return ``(input_ids, offset_mapping)`` for fast tokenizers, else ``(None, None)``."""
+    try:
+        encoded = tokenizer(text, add_special_tokens=True, return_offsets_mapping=True)
+    except (TypeError, NotImplementedError, ValueError):
+        return None, None
+    if not hasattr(encoded, "get"):
+        return None, None
+    input_ids = encoded.get("input_ids")
+    offset_mapping = encoded.get("offset_mapping")
+    if input_ids is None or offset_mapping is None:
+        return None, None
+    if hasattr(input_ids, "tolist"):
+        input_ids = input_ids.tolist()
+    if hasattr(offset_mapping, "tolist"):
+        offset_mapping = offset_mapping.tolist()
+    if input_ids and isinstance(input_ids[0], (list, tuple)):
+        if len(input_ids) != 1:
+            return None, None
+        input_ids = input_ids[0]
+    if (
+        offset_mapping
+        and isinstance(offset_mapping[0], (list, tuple))
+        and offset_mapping[0]
+        and isinstance(offset_mapping[0][0], (list, tuple))
+    ):
+        if len(offset_mapping) != 1:
+            return None, None
+        offset_mapping = offset_mapping[0]
+    if len(input_ids) != len(offset_mapping):
+        return None, None
+    try:
+        offsets = [(int(start), int(end)) for start, end in offset_mapping]
+    except (TypeError, ValueError):
+        return None, None
+    return list(input_ids), offsets
+
+
 @DATA_TRANSFORM_REGISTRY.register("dpo")
 def process_dpo_example(
     example: Dict[str, Any],
@@ -207,9 +245,21 @@ def process_dpo_example(
         chosen_text = prompt + chosen_raw
         rejected_text = prompt + rejected_raw
 
-        chosen_ids = tokenizer.encode(chosen_text, add_special_tokens=True)[:max_seq_len]
-        rejected_ids = tokenizer.encode(rejected_text, add_special_tokens=True)[:max_seq_len]
-        prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
+        chosen_ids, chosen_offsets = _encode_with_offsets(tokenizer, chosen_text)
+        rejected_ids, rejected_offsets = _encode_with_offsets(tokenizer, rejected_text)
+        if chosen_ids is None:
+            chosen_ids = tokenizer.encode(chosen_text, add_special_tokens=True)
+        if rejected_ids is None:
+            rejected_ids = tokenizer.encode(rejected_text, add_special_tokens=True)
+        chosen_ids = chosen_ids[:max_seq_len]
+        rejected_ids = rejected_ids[:max_seq_len]
+        chosen_offsets = chosen_offsets[:max_seq_len] if chosen_offsets is not None else None
+        rejected_offsets = rejected_offsets[:max_seq_len] if rejected_offsets is not None else None
+
+        prompt_ids = None
+        if chosen_offsets is None or rejected_offsets is None:
+            prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
+        eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
         def prompt_prefix_len(ids):
             # The separately encoded prompt can carry trailing special tokens
@@ -221,18 +271,35 @@ def process_dpo_example(
                 boundary += 1
             return boundary
 
-        chosen_prompt_len = prompt_prefix_len(chosen_ids)
-        rejected_prompt_len = prompt_prefix_len(rejected_ids)
+        def labels_for(ids, offsets, full_text):
+            if offsets is not None:
+                has_response = len(full_text) > len(prompt)
+                labels = []
+                for token_id, (start, end) in zip(ids, offsets):
+                    is_response = end > len(prompt)
+                    if (
+                        not is_response
+                        and has_response
+                        and eos_token_id is not None
+                        and token_id == eos_token_id
+                        and start == end == 0
+                    ):
+                        # Fast tokenizers report inserted EOS as a (0, 0) offset.
+                        is_response = True
+                    labels.append(token_id if is_response else IGNORE_INDEX)
+                return labels
+            boundary = prompt_prefix_len(ids)
+            return [IGNORE_INDEX] * boundary + ids[boundary:]
 
         chosen_tok = {
             "input_ids": chosen_ids,
             "attention_mask": [1] * len(chosen_ids),
-            "labels": [IGNORE_INDEX] * chosen_prompt_len + chosen_ids[chosen_prompt_len:],
+            "labels": labels_for(chosen_ids, chosen_offsets, chosen_text),
         }
         rejected_tok = {
             "input_ids": rejected_ids,
             "attention_mask": [1] * len(rejected_ids),
-            "labels": [IGNORE_INDEX] * rejected_prompt_len + rejected_ids[rejected_prompt_len:],
+            "labels": labels_for(rejected_ids, rejected_offsets, rejected_text),
         }
 
     def _to_tensor(v):
