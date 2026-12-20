@@ -730,6 +730,8 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         layout: tuple[int, int] | Literal["auto"] = "auto"
         switch: Union[bool, tuple[int, int], None] = None
         axes: tuple[Literal["x", "y"], ...] = ()
+        levels: tuple[Literal[1, 2], ...] = ()
+        groups: tuple[list[int] | str, ...] = ()
 
     cfg_path.write_text("mode: auto\nvalues: ['7', null]\nempty: []\nmixed: [null, '7']\nsizes: [auto, '8']\n")
     monkeypatch.setattr(sys, "argv", ["prog", str(cfg_path)])
@@ -741,6 +743,7 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     assert loaded.sizes == ("auto", 8)
     assert _instantiate_recursive(_TupleSample, {"mode": [1, 2]}).mode == (1, 2)
     assert _instantiate_recursive(_TupleSample, {"layout": [1, 2]}).layout == (1, 2)
+    assert _instantiate_recursive(_TupleSample, {"groups": [[1, 2], "auto"]}).groups == ([1, 2], "auto")
 
     argv = "prog --variadic 1 2 3 --pair b 7 --flags true false --bounds 4 8 --raw x y"
     monkeypatch.setattr(sys, "argv", (argv + " --values 7 --mode auto --empty --flag false").split())
@@ -754,11 +757,19 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
     assert sample.mode == "auto"
     assert sample.empty == ()
     assert sample.flag is False
-    monkeypatch.setattr(sys, "argv", "prog --variadic --bare --switch false --axes x y".split())
+    monkeypatch.setattr(
+        sys, "argv", "prog --variadic --bare --switch false --axes x y --levels 1 2 --layout 2 3".split()
+    )
     cleared = parse_args(_TupleSample)
     assert cleared.variadic == cleared.bare == ()
     assert cleared.switch is False
     assert cleared.axes == ("x", "y")
+    assert cleared.levels == (1, 2)
+    assert cleared.layout == (2, 3)
+    monkeypatch.setattr(sys, "argv", "prog --layout auto --switch".split())
+    scalar = parse_args(_TupleSample)
+    assert scalar.layout == "auto"
+    assert scalar.switch is True
     assert _instantiate_recursive(_TupleSample, {"flags": None, "bounds": None}).bounds is None
 
     # Invalid element types raise ValueError naming the field instead of silently coercing or leaking argparse errors.
@@ -781,7 +792,13 @@ def test_parse_args_supports_tuple_cli_override_and_yaml_coercion(monkeypatch, t
         ({"mode": [1]}, "Expected 2 values for mode"),
         ({"sizes": ["unknown"]}, r"sizes\[0\]"),
         ({"layout": [1]}, "Expected 2 values for layout"),
+        ({"layout": None}, "layout"),
+        ({"layout": "typo"}, "layout"),
+        ({"pair": [["bad"], 7]}, r"pair\[0\]"),
         ({"axes": ["z"]}, r"axes\[0\]"),
+        ({"levels": [True]}, r"levels\[0\]"),
+        ({"levels": [3]}, r"levels\[0\]"),
+        ({"groups": [["bad"]]}, r"groups\[0\]"),
     ):
         with pytest.raises(ValueError, match=pattern):
             _instantiate_recursive(_TupleSample, bad_sample)
