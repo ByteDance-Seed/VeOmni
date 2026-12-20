@@ -8,6 +8,19 @@ VeOmni uses PyTorch composable `fully_shard()` (`fsdp_mode: fsdp2`, FSDP1 has be
 
 When CPU offload is enabled, `parallelize_model_fsdp2()` automatically records the indexed accelerator compute device on every `VeOmniPreTrainedModel` under the wrapped root so `model.device` continues to report the compute device rather than `cpu`. External wrappers that apply PyTorch `CPUOffloadPolicy` directly should call `set_fsdp_cpu_offload_device(model, compute_device)` from `veomni.models.modeling_base` after wrapping (and `set_fsdp_cpu_offload_device(model, None)` to clear it).
 
+### Planning Qwen3 VLM pipeline stages
+
+The experimental `plan_qwen3_pipeline` helper computes parameter ownership before FSDP2 wrapping for the conditional generation wrappers of Qwen3-VL, Qwen3-VL-MoE and Qwen3-Omni. For Omni, pass the outer model config to plan its Thinker. The helper leaves the model unchanged. The trainer still requires `model.accelerator.pp_size=1`.
+
+```python
+from veomni.models.transformers.qwen3_pipeline import plan_qwen3_pipeline
+
+# For an untied 32-layer Qwen3-VL decoder, put blocks 0–11 on the first stage.
+first, last = plan_qwen3_pipeline(config, pp_size=2, split_points=(12,))
+```
+
+Each stage lists module paths relative to the original model, preserving global layer indices. The first stage owns the encoders, input embeddings and every block that receives DeepStack features. The last owns the final norm and output projection. Omit `split_points` to balance the decoder blocks subject to the DeepStack constraint.
+
 ## Ulysses Sequence Parallelism (`ulysses_size`)
 
 Ulysses SP splits sequence length across `ulysses_size` ranks and exchanges sequence/head dimensions around attention via autograd-aware all-to-all (`veomni/distributed/sequence_parallel/ulysses.py`). Enable async overlap with `model.accelerator.enable_async: true` where supported. When SP is active, FSDP2 co-shards across `dp_shard_sp` (`dp_shard x ulysses x cp`).
