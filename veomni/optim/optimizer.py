@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 
 _EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+_EP_SHARED_STEP_SUFFIX = ".__ep_step_shared"
 
 
 def _collect_ep_replicated_lora_param_ids(model: "nn.Module") -> set[int]:
@@ -358,9 +359,10 @@ class MultiOptimizer(Optimizer, Stateful):
             fqn = key[len("state.") : -len(".step")]
             spec_info = fqn2spec_info.get(fqn)
             if spec_info is not None and isinstance(getattr(spec_info, "placement", None), Shard):
-                # Sentinel for old checkpoints that lack the EP-local step tensor;
-                # a loaded non-negative value overrides the replicated scalar step.
+                # Sentinels for old checkpoints that lack the EP step metadata;
+                # loaded non-negative values override the replicated scalar step.
                 sd[f"state.{fqn}{_EP_LOCAL_STEP_SUFFIX}"] = torch.full((1,), -1, dtype=step.dtype, device=step.device)
+                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = torch.full((), -1, dtype=step.dtype, device=step.device)
         return sd
 
     def _dense_state_template(self, opt) -> Dict[str, Any]:
@@ -432,9 +434,17 @@ class MultiOptimizer(Optimizer, Stateful):
             return sd
 
         local_keys = {key for key in sd if key.startswith("state.")}
+        local_steps = {}
+        for key in local_keys:
+            if not key.endswith(".step"):
+                continue
+            value = sd[key]
+            local_steps[key] = float(value.detach().item()) if isinstance(value, torch.Tensor) else float(value)
         gathered = [None] * dist.get_world_size(group)
-        dist.all_gather_object(gathered, local_keys, group=group)
-        global_keys = set().union(*gathered)
+        dist.all_gather_object(gathered, (local_keys, local_steps), group=group)
+        all_keys = [item[0] for item in gathered]
+        all_steps = [item[1] for item in gathered]
+        global_keys = set().union(*all_keys)
         missing = global_keys - local_keys
         template = None
         if missing:
@@ -446,14 +456,23 @@ class MultiOptimizer(Optimizer, Stateful):
                 if isinstance(value, torch.Tensor) and value.ndim > 0:
                     sd[key] = torch.zeros_like(value)
 
-        # Keep each EP shard's own step counter as a sharded checkpoint-only
-        # 1-element tensor: the flattened scalar ``step`` is replicated by DCP
-        # and would otherwise let a rank that never stepped inherit another
-        # rank's count on load.
+        # Keep each EP shard's step counter in checkpoint-only metadata: shared
+        # counters use a replicated scalar (shape independent of EP size, so
+        # resharding an equal-counter checkpoint keeps working), while diverging
+        # counters use a sharded 1-element tensor per rank.
         for key in sorted(global_keys):
             if not (key.startswith("state.") and key.endswith(".step")):
                 continue
             fqn = key[len("state.") : -len(".step")]
+            values = [steps.get(key) for steps in all_steps]
+            if all(value is not None for value in values) and len(set(values)) == 1:
+                local_step = sd.get(key)
+                if isinstance(local_step, torch.Tensor):
+                    shared_step = local_step.detach().reshape(()).clone()
+                else:
+                    shared_step = torch.tensor(values[0], dtype=torch.float32)
+                sd[f"state.{fqn}{_EP_SHARED_STEP_SUFFIX}"] = shared_step
+                continue
             local_step = sd.get(key)
             if isinstance(local_step, torch.Tensor):
                 step_tensor = local_step.detach().reshape(1).clone()

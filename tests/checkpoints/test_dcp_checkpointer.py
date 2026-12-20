@@ -133,6 +133,36 @@ def _extra_parallel_sparse_dcp_worker(rank: int, world_size: int, tmp_path: Path
             baseline_param.grad = grad.clone()
             baseline_optimizer.step()
             torch.testing.assert_close(target_model.experts.detach(), baseline_param.detach(), atol=0.0, rtol=0.0)
+
+        # Equal step counters use a replicated scalar metadata key, independent of
+        # EP mesh size, so a checkpoint remains reshard-compatible.
+        equal_model, equal_optimizer = build()
+        equal_model.experts.grad = torch.ones_like(equal_model.experts)
+        equal_optimizer.step()
+        equal_sd = OptimizerState(equal_model, equal_optimizer, parallel_state=parallel_state).state_dict()
+        shared_key = "state.experts.__ep_step_shared"
+        assert shared_key in equal_sd
+        assert "state.experts.__ep_step" not in equal_sd
+        assert torch.is_tensor(equal_sd[shared_key]) and equal_sd[shared_key].ndim == 0
+
+        equal_dir = tmp_path / "equal_ckpt"
+        dcp.save(
+            {"optimizer": OptimizerState(equal_model, equal_optimizer, parallel_state=parallel_state)},
+            checkpoint_id=str(equal_dir),
+        )
+        dist.barrier()
+        equal_target_model, equal_target_optimizer = build()
+        dcp.load(
+            {
+                "optimizer": OptimizerState(
+                    equal_target_model, equal_target_optimizer, parallel_state=parallel_state, load=True
+                )
+            },
+            checkpoint_id=str(equal_dir),
+            planner=DefaultLoadPlanner(allow_partial_load=True),
+        )
+        equal_target_state = equal_target_optimizer.optimizers_dict["ep"].state[equal_target_model.experts]
+        assert float(equal_target_state["step"]) == 1.0
     finally:
         checkpointer._validate_extra_parallel_meshes = original_validate
         dist.destroy_process_group()

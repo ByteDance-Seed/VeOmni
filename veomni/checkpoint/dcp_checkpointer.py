@@ -191,19 +191,21 @@ def _apply_extra_parallel_dim(
 
 
 _EP_LOCAL_STEP_SUFFIX = ".__ep_step"
+_EP_SHARED_STEP_SUFFIX = ".__ep_step_shared"
 
 
 def _apply_extra_parallel_step_metadata(state_dict: Dict[str, Any]) -> None:
-    """Restore per-EP-rank step counters from checkpoint-only sharded metadata."""
-    for key in [k for k in state_dict if k.startswith("state.") and k.endswith(_EP_LOCAL_STEP_SUFFIX)]:
-        value = state_dict.pop(key)
-        fqn = key[len("state.") : -len(_EP_LOCAL_STEP_SUFFIX)]
-        if not torch.is_tensor(value) or value.numel() != 1:
-            continue
-        step = value.reshape(())
-        if float(step.item()) < 0:
-            continue
-        state_dict[f"state.{fqn}.step"] = step
+    """Restore per-EP-rank step counters from checkpoint-only metadata."""
+    for suffix in (_EP_SHARED_STEP_SUFFIX, _EP_LOCAL_STEP_SUFFIX):
+        for key in [k for k in state_dict if k.startswith("state.") and k.endswith(suffix)]:
+            value = state_dict.pop(key)
+            fqn = key[len("state.") : -len(suffix)]
+            if not torch.is_tensor(value) or value.numel() != 1:
+                continue
+            step = value.reshape(())
+            if float(step.item()) < 0:
+                continue
+            state_dict[f"state.{fqn}.step"] = step
 
 
 class ModelState(Stateful):
