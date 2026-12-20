@@ -512,6 +512,20 @@ def _local_rank() -> int:
     return int(value) if value.isdigit() else 0
 
 
+def _remove_tree_ignoring_missing(path: str) -> None:
+    """Remove ``path``, tolerating entries another node leader already removed."""
+
+    def ignore_missing(func, failed_path, exc_info):
+        if issubclass(exc_info[0], FileNotFoundError):
+            return
+        raise exc_info[1]
+
+    try:
+        shutil.rmtree(path, onerror=ignore_missing)
+    except FileNotFoundError:
+        pass
+
+
 def _stage_key(path: str) -> str:
     """Directory name that isolates one run's staged files from another's.
 
@@ -962,14 +976,16 @@ class DistributedCheckpointer(CheckpointerBase):
         When this save writes no optimizer (``drop_optimizer_dir``), an
         ``optimizer/`` directory left by an earlier optimizer save is removed
         as well: ``dcp_markers`` requires a marker in every existing optimizer
-        directory, and this save will never write one there.
+        directory, and this save will never write one there. The coordinator
+        removes the markers, but every node leader removes the optimizer
+        directory it can see so non-shared per-node trees are cleaned too;
+        concurrent removal on shared storage tolerates already-gone entries.
 
         Only this module's. A sibling module is not being rewritten and its
         markers still hold. The step's ``checkpoint_manifest.json`` is not ours
         either -- ``GlobalStateCallback`` writes it and clears it.
 
-        One rank owns these files, so only that rank deletes them, and the
-        reduction turns a failure there into one every rank sees.
+        The reduction turns a failure on any rank into one every rank sees.
         """
         is_coordinator = (not dist.is_initialized()) or dist.get_rank() == 0
         error: Optional[Exception] = None
@@ -978,12 +994,14 @@ class DistributedCheckpointer(CheckpointerBase):
                 for marker in dcp_markers(checkpoint_dir, [module]):
                     if os.path.exists(marker):
                         os.remove(marker)
-                if drop_optimizer_dir:
-                    optimizer = optimizer_dir(checkpoint_dir, module)
-                    if os.path.isdir(optimizer):
-                        shutil.rmtree(optimizer)
             except Exception as e:  # noqa: BLE001 - raised once every rank has agreed
                 error = e
+        if drop_optimizer_dir and _local_rank() == 0:
+            try:
+                _remove_tree_ignoring_missing(optimizer_dir(checkpoint_dir, module))
+            except Exception as e:  # noqa: BLE001 - raised once every rank has agreed
+                if error is None:
+                    error = e
         raise_if_any_rank_failed(error, f"removing the old DCP markers under {checkpoint_dir}")
 
     @classmethod
