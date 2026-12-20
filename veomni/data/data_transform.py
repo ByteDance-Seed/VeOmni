@@ -58,6 +58,14 @@ def _get_exact_token_id(tokenizer: "PreTrainedTokenizer", token: str, fallback_t
     raise ValueError(f"Cannot find token ({token_names}) in tokenizer vocab.")
 
 
+def _resolve_conversations(sample: Dict[str, Any]) -> Any:
+    """Return a sample's non-empty conversation list, or the whole sample."""
+    conversations = sample.get("conversations")
+    if conversations is not None and len(conversations) > 0:
+        return conversations
+    return sample
+
+
 def _prepare_vlm_media_inputs(
     sample: Dict[str, Any], processor: "ProcessorMixin", **kwargs
 ) -> tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Any]:
@@ -346,10 +354,7 @@ def _process_sample_qwen_vl_base(
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
 
-    if "conversations" in sample and sample["conversations"] is not None and len(sample["conversations"]) > 0:
-        conversations = sample["conversations"]
-    else:
-        conversations = sample
+    conversations = _resolve_conversations(sample)
     conversations = conv_preprocess(source, conversations, **kwargs)
 
     token_num_inputs = {}
@@ -469,10 +474,7 @@ def process_sample_minimax_m3_vl(
     from .multimodal import conv_preprocess
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
-    if "conversations" in sample and sample["conversations"] is not None and len(sample["conversations"]) > 0:
-        conversations = sample["conversations"]
-    else:
-        conversations = sample
+    conversations = _resolve_conversations(sample)
     conversations = conv_preprocess(source, conversations, **kwargs)
 
     image_inputs, video_inputs, video_metadata = _prepare_vlm_media_inputs(sample, processor, **kwargs)
@@ -514,9 +516,7 @@ def process_sample_gemma3(
     from .multimodal.image_utils import fetch_images
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
-    conversations = sample.get("conversations")
-    if conversations is None:
-        conversations = sample
+    conversations = _resolve_conversations(sample)
     conversations = conv_preprocess(source, conversations, **kwargs)
 
     images = sample.get("images")
@@ -616,10 +616,7 @@ def process_sample_qwen_omni(
     image_token_id, video_token_id, audio_token_id = get_omni_token_ids(processor)
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
-    if "conversations" in sample and sample["conversations"] is not None and len(sample["conversations"]) > 0:
-        conversations = sample["conversations"]
-    else:
-        conversations = sample
+    conversations = _resolve_conversations(sample)
     conversations = conv_preprocess(source, conversations, **kwargs)
     input_conversations = [
         {
