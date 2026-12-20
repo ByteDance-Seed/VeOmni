@@ -135,3 +135,12 @@ def test_process_sample_gemma3_handles_interleaved_tulu_sample_with_null_columns
     assert fetched_images == []
     assert result["input_ids"].tolist() == [1, 3, 2, 3]
     assert result["labels"].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 2, 3]
+
+
+def test_resolve_conversations_preserves_empty_string_for_gemma3():
+    from veomni.data.data_transform import _resolve_conversations
+
+    sample = {"source_name": "imagenet1k_caption", "conversations": ""}
+    assert _resolve_conversations(sample, preserve_empty=True) == ""
+    assert _resolve_conversations(sample) is sample
+    assert _resolve_conversations({"conversations": None}, preserve_empty=True) == {"conversations": None}

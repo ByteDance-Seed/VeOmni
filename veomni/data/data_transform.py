@@ -58,10 +58,17 @@ def _get_exact_token_id(tokenizer: "PreTrainedTokenizer", token: str, fallback_t
     raise ValueError(f"Cannot find token ({token_names}) in tokenizer vocab.")
 
 
-def _resolve_conversations(sample: Dict[str, Any]) -> Any:
-    """Return a sample's non-empty conversation list, or the whole sample."""
+def _resolve_conversations(sample: Dict[str, Any], *, preserve_empty: bool = False) -> Any:
+    """Return a sample's non-empty conversation list, or the whole sample.
+
+    Gemma 3 passes ``preserve_empty=True``: its preprocessors accept any
+    non-null value (including an empty string or list) and only fall back when
+    the column is missing or ``None``.
+    """
     conversations = sample.get("conversations")
-    if conversations is not None and len(conversations) > 0:
+    if conversations is None:
+        return sample
+    if preserve_empty or len(conversations) > 0:
         return conversations
     return sample
 
@@ -516,7 +523,7 @@ def process_sample_gemma3(
     from .multimodal.image_utils import fetch_images
 
     source = kwargs.get("source_name") or sample.get("source") or sample.get("source_name")
-    conversations = _resolve_conversations(sample)
+    conversations = _resolve_conversations(sample, preserve_empty=True)
     conversations = conv_preprocess(source, conversations, **kwargs)
 
     images = sample.get("images")
