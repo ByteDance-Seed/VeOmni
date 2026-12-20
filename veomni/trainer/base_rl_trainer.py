@@ -33,6 +33,7 @@ from transformers.modeling_outputs import ModelOutput
 from ..data.data_collator import MainCollator as Preforward
 from ..data.data_collator import PostCollator as Postforward
 from ..data.data_collator import _get_tail_padding_length
+from ..data.dataset import get_length_fn
 from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..distributed.sequence_parallel import gather_outputs
 from .base import BaseTrainer, VeOmniArguments, build_dataloader
@@ -63,6 +64,11 @@ class BaseRLTrainer(BaseTrainer):
         args: VeOmniArguments = self.args
         dataloader_kwargs = asdict(args.data.dataloader)
         dataloader_type = dataloader_kwargs.pop("type")
+        dataloader_kwargs.pop("use_background_prefetcher", None)
+        warmup_tokens = args.train.bsz_warmup_init_mbtoken
+        if args.train.pad_to_length and args.train.dyn_bsz_count_mode == "total":
+            # Unlike effective-token batching, total-token batching has no separate physical cap.
+            warmup_tokens = min(warmup_tokens, args.train.pad_to_length)
         self.train_dataloader = build_dataloader(
             dataloader_type=dataloader_type,
             dataset=self.train_dataset,
@@ -72,7 +78,7 @@ class BaseRLTrainer(BaseTrainer):
             max_seq_len=args.data.max_seq_len,
             train_steps=args.train_steps,
             bsz_warmup_ratio=args.train.bsz_warmup_ratio,
-            bsz_warmup_init_mbtoken=args.train.bsz_warmup_init_mbtoken,
+            bsz_warmup_init_mbtoken=warmup_tokens,
             dyn_bsz=args.train.dyn_bsz,
             dyn_bsz_runtime=args.train.dyn_bsz_runtime,
             dyn_bsz_count_mode=args.train.dyn_bsz_count_mode,
@@ -85,12 +91,12 @@ class BaseRLTrainer(BaseTrainer):
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         collator = self.pre_forward
-        # Dynamic batching can emit one over-budget sample on its own. Preserve it
-        # without changing the fixed target for subsequent batches.
+        # A forced singleton or masked positions excluded from the loader's count
+        # can make a valid pack longer than the target. Keep the whole pack for this step.
         if (
             collator.pad_to_length
-            and len(micro_batch) == 1
-            and micro_batch[0]["input_ids"].size(-1) > collator.pad_to_length
+            and sum(sample["input_ids"].size(-1) for sample in micro_batch) > collator.pad_to_length
+            and (len(micro_batch) == 1 or get_length_fn(micro_batch) <= collator.pad_to_length)
         ):
             collator = replace(collator, pad_to_length=False)
         return super().preforward(collator(micro_batch))

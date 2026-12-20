@@ -86,11 +86,13 @@ Example fixed batch size = 2 samples:
 - Related GitHub issue: [#402](https://github.com/ByteDance-Seed/VeOmni/issues/402)
 
 `pad_to_length` requires `dyn_bsz=True`. The default target is `micro_batch_size * max_seq_len`.
+With fixed padding, RL training in total-token mode caps the initial warmup budget at this target.
 When RL training counts effective tokens, the pre-forward collator pads to the physical-token cap
 described above. For example, a budget of 8 tokens and a ratio of 1.5 give a fixed length of 12,
-even when fewer tokens contribute to the loss. If the loader emits a single oversized sample,
-RL preserves its full length for that batch. Truncate individual samples during preprocessing
-to keep the shape fixed on every step.
+even when fewer tokens contribute to the loss. A single oversized sample or masked positions
+excluded from the loader's token count can make a pack longer than the target. RL preserves
+the full input for that batch. For fixed shapes on every step, truncate individual samples
+and avoid padding them before packing.
 
 `pad_to_length` is also required when `model.accelerator.torch_compile.enable=True`, because per-block
 `torch.compile` needs stable packed shapes to avoid repeated recompilation. If

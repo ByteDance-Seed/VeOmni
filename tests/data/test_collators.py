@@ -370,4 +370,42 @@ def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(
         assert [len(chunk) for chunk in host_out.logits] == [3, 2, 1]
 
 
+@pytest.mark.parametrize("masked_tail", [0, 1])
+def test_rl_warmup_respects_fixed_padding(masked_tail):
+    from torch.utils.data.datapipes.iter import IterableWrapper
+
+    from veomni.arguments import DataArguments, DataloaderConfig, ModelArguments, TrainingArguments, VeOmniArguments
+    from veomni.trainer.base_rl_trainer import BaseRLTrainer
+
+    trainer = BaseRLTrainer.__new__(BaseRLTrainer)
+    trainer.args = VeOmniArguments(
+        model=ModelArguments(model_path="weights"),
+        data=DataArguments(
+            train_path="dummy",
+            max_seq_len=128,
+            dyn_bsz_buffer_size=3,
+            dataloader=DataloaderConfig(num_workers=0, pin_memory=False),
+        ),
+        train=TrainingArguments(pad_to_length=True, bsz_warmup_ratio=0.1, bsz_warmup_init_mbtoken=200),
+    )
+    trainer.args.compute_train_steps()
+    trainer.device = torch.device("cpu")
+    trainer.LOG_SAMPLE = False
+    ids = torch.arange(64 + masked_tail)
+    sample = {
+        "input_ids": ids,
+        "attention_mask": (ids < 64).long(),
+        "labels": ids.masked_fill(ids >= 64, IGNORE_INDEX),
+    }
+    trainer.train_dataset = IterableWrapper([[sample]] * 3)
+    trainer._build_dataloader()
+    trainer._build_preforward_postforward()
+
+    # All three samples fit the initial warmup budget, but only two fit the target of 128 counted tokens.
+    first_pack = next(iter(trainer.train_dataloader))[0]
+    assert len(first_pack) == 2
+    # Masked tokens still occupy space in the packed tensor.
+    assert torch.equal(trainer.preforward(first_pack)["input_ids"][0], ids.repeat(2))
+
+
 # TODO: add omni data ci test
