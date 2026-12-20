@@ -548,13 +548,15 @@ class MainCollator(DataCollator):
         return log_str
 
 
-def _get_tail_padding_length(micro_batch: Dict[str, Any]) -> Optional[int]:
+def _get_tail_padding_length(micro_batch: Dict[str, Any]) -> int:
     """Read tail padding length from host metadata first to avoid accelerator syncs."""
     tail_padding_length = micro_batch.get("tail_padding_length_host")
     if tail_padding_length is not None:
         return int(tail_padding_length)
     raw_tail = micro_batch.get("tail_padding_length")
-    return int(raw_tail) if raw_tail is not None else None
+    # Collators only set these keys when padding was added. Passing None to the
+    # sequence length helper would discard real one-token samples at the end.
+    return int(raw_tail) if raw_tail is not None else 0
 
 
 @dataclass
@@ -566,7 +568,7 @@ class PostCollator(DataCollator):
 
     def __call__(self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]):
         seq_lens = self.compute_seqlens_func(micro_batch)
-        tail_padding_length = _get_tail_padding_length(micro_batch) or 0
+        tail_padding_length = _get_tail_padding_length(micro_batch)
         for postforward_func in self.postforward_pipeline:
             if isinstance(postforward_func, PackingPostCollator):
                 outputs = postforward_func(outputs, seq_lens, tail_padding_length=tail_padding_length)

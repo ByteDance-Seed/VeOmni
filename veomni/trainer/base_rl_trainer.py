@@ -94,7 +94,7 @@ class BaseRLTrainer(BaseTrainer):
             labels = gather_outputs(labels, gather_dim=-1, group=get_parallel_state().sp_group)
             labels = labels[:, : logits.shape[0]]  # unpad sp_pad
         else:
-            tail_padding_length = _get_tail_padding_length(micro_batch) or 0
+            tail_padding_length = _get_tail_padding_length(micro_batch)
             if tail_padding_length > 0:
                 labels = labels[..., :-tail_padding_length]
             labels = nn.functional.pad(labels, (0, 1), value=-100)
