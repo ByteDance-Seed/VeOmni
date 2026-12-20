@@ -64,6 +64,36 @@ def test_dpo_plaintext_truncation():
     assert sample["position_ids"].tolist() == [0, 1, 2, 3, 0, 1, 2]
 
 
+def test_dpo_plaintext_truncation_keeps_response_when_prompt_encoding_appends_eos():
+    """The prompt's separately encoded EOS is not part of the full encoding's prefix."""
+
+    class _EosAppendingTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            ids = [ord(char) for char in text]
+            return [1, *ids, 2] if add_special_tokens else ids
+
+    sample = process_dpo_example(
+        {"prompt": "ab", "chosen": "c", "rejected": "d"},
+        tokenizer=_EosAppendingTokenizer(),
+        max_seq_len=4,
+    )[0]
+
+    # Full encoding [1, 'a', 'b', 'c', 2] truncated to four tokens keeps the
+    # response token 'c' at index 3 supervised, despite prompt encode being
+    # [1, 'a', 'b', 2].
+    assert sample["input_ids"].tolist() == [1, ord("a"), ord("b"), ord("c"), 1, ord("a"), ord("b"), ord("d")]
+    assert sample["labels"].tolist() == [
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        ord("c"),
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        ord("d"),
+    ]
+
+
 def test_dpo_plaintext_prompt_longer_than_truncation():
     """A prompt longer than max_seq_len must keep labels aligned with input_ids."""
     sample = process_dpo_example(
@@ -402,6 +432,110 @@ def test_dpo_train_step_normalizes_supervised_pairs_across_data_parallel_ranks(m
     torch.testing.assert_close(policy_chosen.grad[:2], expected_chosen.grad)
     torch.testing.assert_close(policy_rejected.grad[:2], expected_rejected.grad)
     torch.testing.assert_close(policy_chosen.grad[2:], torch.zeros(1))
+
+
+def test_dpo_train_step_skips_optimizer_when_global_pairs_are_zero(monkeypatch):
+    """A globally signal-free step must not let weight decay/momentum change the policy."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+    calls = []
+    policy_model = types.SimpleNamespace(
+        parallel_state=object(),
+        clip_grad_norm=lambda: 0.0,
+        optimizer=types.SimpleNamespace(step=lambda: calls.append("opt"), zero_grad=lambda: calls.append("zero")),
+        lr_scheduler=types.SimpleNamespace(step=lambda: calls.append("sched")),
+    )
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    policy_chosen = torch.tensor([0.0], requires_grad=True)
+    policy_rejected = torch.tensor([0.0], requires_grad=True)
+
+    trainer = _bare_dpo_trainer(
+        policy_model=policy_model, reference_model=reference_model, on_step_end=lambda **kwargs: None
+    )
+    trainer.concatenated_forward = lambda model, micro_batch: (
+        (torch.tensor([0.2]), torch.tensor([0.1])) if model is reference_model else (policy_chosen, policy_rejected)
+    )
+    micro_batch = {
+        "labels": torch.tensor([[IGNORE_INDEX] * 4]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4]),
+    }
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
+
+    assert calls == ["zero"]
+
+
+def test_dpo_train_step_steps_when_only_another_rank_has_pairs(monkeypatch):
+    """A rank with local zero pairs still updates if the global sum is nonzero."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+
+    dp_group = object()
+    parallel_state = types.SimpleNamespace(sp_enabled=False, sp_size=1, sp_rank=0, dp_size=2, dp_group=dp_group)
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: parallel_state)
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+    monkeypatch.setattr(
+        dpo_trainer, "dist", types.SimpleNamespace(is_available=lambda: True, is_initialized=lambda: True)
+    )
+    monkeypatch.setattr(dpo_trainer, "all_reduce", lambda value, op="mean", group=None: value + 1)
+    calls = []
+    policy_model = types.SimpleNamespace(
+        parallel_state=object(),
+        clip_grad_norm=lambda: 0.0,
+        optimizer=types.SimpleNamespace(step=lambda: calls.append("opt"), zero_grad=lambda: calls.append("zero")),
+        lr_scheduler=types.SimpleNamespace(step=lambda: calls.append("sched")),
+    )
+    reference_model = types.SimpleNamespace(parallel_state=object())
+    policy_chosen = torch.tensor([0.0], requires_grad=True)
+    policy_rejected = torch.tensor([0.0], requires_grad=True)
+
+    trainer = _bare_dpo_trainer(
+        policy_model=policy_model, reference_model=reference_model, on_step_end=lambda **kwargs: None
+    )
+    trainer.concatenated_forward = lambda model, micro_batch: (
+        (torch.tensor([0.2]), torch.tensor([0.1])) if model is reference_model else (policy_chosen, policy_rejected)
+    )
+    micro_batch = {
+        "labels": torch.tensor([[IGNORE_INDEX] * 4]),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4]),
+    }
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
+
+    assert calls == ["opt", "sched", "zero"]
+
+
+def test_dpo_train_step_metering_keeps_trailing_one_token_segment(monkeypatch):
+    """The DPO step marks an unpadded batch with an explicit zero tail for the meter."""
+    import veomni.trainer.text_dpo_trainer as dpo_trainer
+    from veomni.utils import helper
+
+    monkeypatch.setattr(dpo_trainer, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    monkeypatch.setattr(dpo_trainer, "use_parallel_state", lambda _: nullcontext())
+    seen_batches = []
+    trainer = _bare_dpo_trainer(
+        policy_model=_dpo_policy_model(),
+        reference_model=types.SimpleNamespace(parallel_state=object()),
+        on_step_end=lambda **kwargs: None,
+    )
+    trainer.on_step_begin = lambda micro_batches=None: seen_batches.extend(micro_batches)
+    policy_chosen = torch.zeros(3, requires_grad=True)
+    policy_rejected = torch.zeros(3, requires_grad=True)
+    trainer.concatenated_forward = lambda model, micro_batch: (
+        (torch.tensor([0.2, 0.1, 0.0]), torch.tensor([0.1, 0.05, 0.0]))
+        if model is trainer.reference_model
+        else (policy_chosen, policy_rejected)
+    )
+    micro_batch = {
+        "labels": torch.arange(1, 13).unsqueeze(0),
+        "cu_seq_lens_q": torch.tensor([0, 2, 4, 6, 8, 11, 12]),
+    }
+
+    dpo_trainer.TextDPOTrainer.train_step(trainer, iter([[micro_batch]]))
+
+    assert int(seen_batches[0]["tail_padding_length"]) == 0
+    assert helper._compute_seqlens(seen_batches[0]) == [2, 2, 2, 2, 3, 1]
 
 
 def test_dpo_main_collator_sp_enabled(monkeypatch):

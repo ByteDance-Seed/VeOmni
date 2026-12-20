@@ -210,9 +210,19 @@ def process_dpo_example(
         chosen_ids = tokenizer.encode(chosen_text, add_special_tokens=True)[:max_seq_len]
         rejected_ids = tokenizer.encode(rejected_text, add_special_tokens=True)[:max_seq_len]
         prompt_ids = tokenizer.encode(prompt, add_special_tokens=True) if prompt else []
-        prompt_len = len(prompt_ids)
-        chosen_prompt_len = min(prompt_len, len(chosen_ids))
-        rejected_prompt_len = min(prompt_len, len(rejected_ids))
+
+        def prompt_prefix_len(ids):
+            # The separately encoded prompt can carry trailing special tokens
+            # (e.g. EOS) that the full prompt+response encoding only places at
+            # the end, so its length is not the response boundary. Match the
+            # full encoding against it instead.
+            boundary = 0
+            while boundary < len(ids) and boundary < len(prompt_ids) and ids[boundary] == prompt_ids[boundary]:
+                boundary += 1
+            return boundary
+
+        chosen_prompt_len = prompt_prefix_len(chosen_ids)
+        rejected_prompt_len = prompt_prefix_len(rejected_ids)
 
         chosen_tok = {
             "input_ids": chosen_ids,

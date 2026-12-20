@@ -516,6 +516,15 @@ class TextDPOTrainer:
 
         micro_batches: List[Dict[str, Any]] = next(data_iterator)
 
+        # Make the DPO zero-padding intent explicit so metering (EnvironMeter)
+        # keeps a real trailing 1-token segment instead of applying the legacy
+        # trailing-one heuristic to a missing key.
+        for micro_batch in micro_batches:
+            if "cu_seq_lens_q" in micro_batch and micro_batch.get("tail_padding_length") is None:
+                micro_batch["tail_padding_length"] = torch.tensor(
+                    0, dtype=torch.int32, device=micro_batch["cu_seq_lens_q"].device
+                )
+
         self.base._reset_async_activation_offload_if_enabled(self.policy_model)
         self.on_step_begin(micro_batches=micro_batches)
 
@@ -558,8 +567,12 @@ class TextDPOTrainer:
 
         grad_norm = self.policy_model.clip_grad_norm()
 
-        self.policy_model.optimizer.step()
-        self.policy_model.lr_scheduler.step()
+        # Every rank agrees via the global supervised-pair sum: skip the
+        # optimizer/scheduler update only when the whole step has no training
+        # signal (otherwise weight decay/momentum would still move the policy).
+        if supervised_pairs > 0:
+            self.policy_model.optimizer.step()
+            self.policy_model.lr_scheduler.step()
         self.policy_model.optimizer.zero_grad()
 
         # ``loss_dict`` already carries each micro batch's share of the step's global
