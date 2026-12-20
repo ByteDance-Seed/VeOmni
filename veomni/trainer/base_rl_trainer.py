@@ -22,7 +22,8 @@ RLTrainer:
     2. postforward to gather outputs to get sample-wise logits
 """
 
-from dataclasses import asdict
+import math
+from dataclasses import asdict, replace
 from typing import Any, Dict, List
 
 import torch
@@ -48,7 +49,12 @@ class BaseRLTrainer(BaseTrainer):
 
     def _build_preforward_postforward(self):
         """Build preforward and postforward hooks."""
-        self.pre_forward = Preforward(pad_to_length=self.args.train.pad_to_length)
+        train = self.args.train
+        pad_to_length = train.pad_to_length
+        if pad_to_length and train.dyn_bsz_count_mode == "effective":
+            # Match the dataloader's physical cap even when the supervised token budget is smaller.
+            pad_to_length = math.ceil(pad_to_length * train.dyn_bsz_physical_overflow_ratio)
+        self.pre_forward = Preforward(pad_to_length=pad_to_length)
         self.post_forward = Postforward()
 
     # rewrite: do not build collate_fn in dataloader, as we pack and sp slice data in training loop in preforward
@@ -78,8 +84,16 @@ class BaseRLTrainer(BaseTrainer):
         )
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-        micro_batch = self.pre_forward(micro_batch)
-        return super().preforward(micro_batch)
+        collator = self.pre_forward
+        # Dynamic batching can emit one over-budget sample on its own. Preserve it
+        # without changing the fixed target for subsequent batches.
+        if (
+            collator.pad_to_length
+            and len(micro_batch) == 1
+            and micro_batch[0]["input_ids"].size(-1) > collator.pad_to_length
+        ):
+            collator = replace(collator, pad_to_length=False)
+        return super().preforward(collator(micro_batch))
 
     def postforward(self, outputs: ModelOutput, micro_batch: Dict[str, torch.Tensor]) -> None:
         """Postprocess model outputs after forward pass."""

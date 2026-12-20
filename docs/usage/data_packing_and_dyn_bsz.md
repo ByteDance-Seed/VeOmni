@@ -84,8 +84,15 @@ Example fixed batch size = 2 samples:
 ## Padding packed inputs (pad_packed_input)
 `pad_to_length` can pad the packed sequence to a fixed length. This is useful to avoid uneven lengths that can trigger kernel recompilation.
 - Related GitHub issue: [#402](https://github.com/ByteDance-Seed/VeOmni/issues/402)
-`pad_to_length` is useful only when `dyn_bsz` = True, all the packed sequences in a batch will be padded to the `max_seq_len`.
-It is also required when `model.accelerator.torch_compile.enable=True`, because per-block
+
+`pad_to_length` requires `dyn_bsz=True`. The default target is `micro_batch_size * max_seq_len`.
+When RL training counts effective tokens, the pre-forward collator pads to the physical-token cap
+described above. For example, a budget of 8 tokens and a ratio of 1.5 give a fixed length of 12,
+even when fewer tokens contribute to the loss. If the loader emits a single oversized sample,
+RL preserves its full length for that batch. Truncate individual samples during preprocessing
+to keep the shape fixed on every step.
+
+`pad_to_length` is also required when `model.accelerator.torch_compile.enable=True`, because per-block
 `torch.compile` needs stable packed shapes to avoid repeated recompilation. If
 CUDA Graphs are explicitly enabled, stable shapes are also required for useful
 graph replay.

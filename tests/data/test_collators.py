@@ -284,8 +284,19 @@ def test_attention_mask_is_all_ones_only_reports_checked_masks(attention_mask, e
     assert batch["attention_mask_is_all_ones"] is expected
 
 
-@pytest.mark.parametrize("pad_to_length", [0, 6, 8])
-def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(monkeypatch, pad_to_length):
+@pytest.mark.parametrize(
+    ("budget", "count_mode", "ratio", "pad_to_length"),
+    [
+        (0, "total", 1.5, 0),
+        (6, "total", 1.5, 6),
+        (8, "total", 1.5, 8),
+        (4, "effective", 1.5, 6),
+        (5, "effective", 1.25, 7),
+    ],
+)
+def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(
+    monkeypatch, budget, count_mode, ratio, pad_to_length
+):
     """Non-SP pad_to_length batches must yield identical split logits and RL loss as unpadded batches."""
     import veomni.data.data_collator as m
     import veomni.trainer.base_rl_trainer as rl_m
@@ -302,13 +313,29 @@ def test_post_collator_and_base_rl_trainer_strip_fixed_length_tail_padding(monke
         {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone()}
         for ids in (torch.tensor([1, 2, 3]), torch.tensor([4, 5]), torch.tensor([6]))
     ]
+    # Three supervised tokens fit the effective budget even when the six input tokens exceed it.
+    for sample in samples:
+        sample["labels"][0] = IGNORE_INDEX
 
     trainer = rl_m.BaseRLTrainer.__new__(rl_m.BaseRLTrainer)
-    trainer.args = types.SimpleNamespace(train=types.SimpleNamespace(pad_to_length=pad_to_length))
+    train = types.SimpleNamespace(
+        pad_to_length=budget, dyn_bsz_count_mode=count_mode, dyn_bsz_physical_overflow_ratio=ratio
+    )
+    trainer.args = types.SimpleNamespace(train=train)
+    trainer.device = torch.device("cpu")
+    trainer.LOG_SAMPLE = False
     trainer._build_preforward_postforward()
     assert trainer.pre_forward.pad_to_length == pad_to_length
 
-    batch = trainer.pre_forward(samples)
+    if count_mode == "effective":
+        ids = torch.arange(pad_to_length + 1)
+        oversized = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids.clone()}
+        assert torch.equal(trainer.preforward([oversized])["input_ids"][0], ids)
+        with pytest.raises(AssertionError, match="pad_to_length"):
+            trainer.preforward([oversized, samples[0]])
+
+    batch = trainer.preforward(samples)
+    assert batch["input_ids"].shape[-1] == (pad_to_length or 6)
     torch.manual_seed(0)
     valid_logits = torch.randn(6, 8)
     pad_size = max(0, pad_to_length - len(valid_logits))
