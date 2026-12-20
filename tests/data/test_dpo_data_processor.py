@@ -27,6 +27,9 @@ class _FakeTokenizer:
     def encode(self, text, add_special_tokens=True):
         return list(range(len(text)))
 
+    def decode(self, ids, skip_special_tokens=True, **kwargs):
+        return "".join(chr(ord("a") + token_id) for token_id in ids)
+
 
 # ---- process_dpo_example tests ----
 
@@ -71,6 +74,9 @@ def test_dpo_plaintext_truncation_keeps_response_when_prompt_encoding_appends_eo
         def encode(self, text, add_special_tokens=True):
             ids = [ord(char) for char in text]
             return [1, *ids, 2] if add_special_tokens else ids
+
+        def decode(self, ids, skip_special_tokens=True, **kwargs):
+            return "".join(chr(token_id) for token_id in ids if token_id not in (1, 2))
 
     sample = process_dpo_example(
         {"prompt": "ab", "chosen": "c", "rejected": "d"},
@@ -162,6 +168,15 @@ def test_dpo_plaintext_slow_tokenizer_fallback_uses_decoded_boundary():
         max_seq_len=3,
     )[0]
     assert unclipped["labels"][:3].tolist() == [IGNORE_INDEX, IGNORE_INDEX, 10210]
+
+
+def test_dpo_plaintext_rejects_tokenizer_without_offsets_or_decode():
+    class _EncodeOnlyTokenizer:
+        def encode(self, text, add_special_tokens=True):
+            return list(range(len(text)))
+
+    with pytest.raises(ValueError, match="return_offsets_mapping"):
+        process_dpo_example({"prompt": "ab", "chosen": "cd", "rejected": "ef"}, tokenizer=_EncodeOnlyTokenizer())
 
 
 def test_dpo_plaintext_prompt_longer_than_truncation():

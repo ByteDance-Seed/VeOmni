@@ -290,17 +290,35 @@ def process_dpo_example(
                 return labels
             boundary = prompt_prefix_len(ids)
             decode = getattr(tokenizer, "decode", None)
-            if callable(decode):
-                try:
-                    for index in range(boundary, len(ids)):
-                        decoded = decode(ids[: index + 1], skip_special_tokens=True)
-                        if not prompt.startswith(decoded):
-                            boundary = index
-                            break
-                    else:
-                        boundary = len(ids)
-                except (TypeError, ValueError):
-                    pass
+            if not callable(decode):
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or decode() to locate the response boundary"
+                )
+            try:
+                for index in range(boundary, len(ids)):
+                    try:
+                        decoded = decode(
+                            ids[: index + 1], skip_special_tokens=True, clean_up_tokenization_spaces=False
+                        )
+                    except TypeError:
+                        try:
+                            decoded = decode(ids[: index + 1], skip_special_tokens=True)
+                        except TypeError:
+                            decoded = decode(ids[: index + 1])
+                    # A prefix ending inside a multi-byte character decodes to a
+                    # trailing replacement character; defer the boundary check.
+                    decoded = decoded.rstrip("\ufffd")
+                    if not prompt.startswith(decoded):
+                        boundary = index
+                        break
+                else:
+                    boundary = len(ids)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError(
+                    "plaintext DPO tokenization requires a tokenizer supporting "
+                    "return_offsets_mapping=True or a decodable tokenizer"
+                ) from exc
             return [IGNORE_INDEX] * boundary + ids[boundary:]
 
         chosen_tok = {
