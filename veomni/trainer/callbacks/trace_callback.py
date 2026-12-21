@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import atexit
 import hashlib
+import numbers
+import os
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
@@ -206,6 +209,63 @@ class WandbTraceCallback(Callback):
             import wandb
 
             wandb.log(self.trainer.step_env_metrics, step=state.global_step)
+
+
+class TensorBoardTraceCallback(Callback):
+    """Logs scalar metrics from ``step_env_metrics`` to TensorBoard on global rank 0.
+
+    ``torch.utils.tensorboard`` is imported lazily in ``on_train_begin`` only when
+    ``train.tensorboard.enable`` is True, so environments without ``tensorboard``
+    installed are unaffected when disabled.
+    """
+
+    def __init__(self, trainer: "BaseTrainer") -> None:
+        super().__init__(trainer)
+        self.writer = None
+
+    def on_train_begin(self, state: TrainerState, **kwargs) -> None:
+        args: "VeOmniArguments" = self.trainer.args
+        if args.train.global_rank == 0 and args.train.tensorboard.enable:
+            try:
+                from torch.utils.tensorboard import SummaryWriter
+            except ImportError as exc:
+                raise ImportError(
+                    "TensorBoard logging is enabled (`train.tensorboard.enable=True`), "
+                    "but `tensorboard` is not installed. Install it via `pip install tensorboard`."
+                ) from exc
+
+            log_dir = args.train.tensorboard.dir or os.path.join(args.train.checkpoint.output_dir, "tensorboard")
+            os.makedirs(log_dir, exist_ok=True)
+            self.writer = SummaryWriter(log_dir=log_dir)
+            atexit.register(self._close_writer)
+            logger.info_rank0(f"TensorBoard logging initialized at {log_dir}")
+
+    def on_step_end(self, state: TrainerState, **kwargs) -> None:
+        if self.writer is None:
+            return
+        metrics = getattr(self.trainer, "step_env_metrics", None) or {}
+        for key, value in metrics.items():
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, numbers.Real):
+                self.writer.add_scalar(key, float(value), state.global_step)
+            elif hasattr(value, "numel") and hasattr(value, "item") and value.numel() == 1:
+                scalar = value.item()
+                if not isinstance(scalar, bool) and isinstance(scalar, numbers.Real):
+                    self.writer.add_scalar(key, float(scalar), state.global_step)
+
+    def on_train_end(self, state: TrainerState, **kwargs) -> None:
+        self._close_writer()
+
+    def _close_writer(self) -> None:
+        writer = self.writer
+        if writer is not None:
+            self.writer = None
+            atexit.unregister(self._close_writer)
+            try:
+                writer.flush()
+            finally:
+                writer.close()
 
 
 class ProfileTraceCallback(Callback):

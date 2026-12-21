@@ -80,6 +80,7 @@ from .callbacks import (
     GlobalStateCallback,
     MoERouterMonitorCallback,
     ProfileTraceCallback,
+    TensorBoardTraceCallback,
     TqdmCallback,
     TrainerState,
     WandbTraceCallback,
@@ -523,6 +524,7 @@ class BaseTrainer(Stateful, ABC):
         self.environ_meter_callback = EnvironMeterCallback(trainer)
         self.tqdm_callback = TqdmCallback(trainer)
         self.wandb_callback = WandbTraceCallback(trainer)
+        self.tensorboard_callback = TensorBoardTraceCallback(trainer)
         self.profile_callback = ProfileTraceCallback(trainer)
         self.checkpoint_callback = CheckpointCallback(trainer)
         self.global_state_callback = GlobalStateCallback(trainer)
@@ -552,6 +554,7 @@ class BaseTrainer(Stateful, ABC):
             self.global_state_callback,
             self.moe_monitor_callback,
             self.wandb_callback,
+            self.tensorboard_callback,
             self.evaluate_callback,
         ]
         self.state = TrainerState()

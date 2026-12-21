@@ -28,6 +28,7 @@ from .arguments_types import (
     OpsImplementationConfig,
     OptimizerConfig,
     ProfileConfig,
+    TensorBoardConfig,
     TorchCompileConfig,
     TrainingArguments,
     VeOmniArguments,
