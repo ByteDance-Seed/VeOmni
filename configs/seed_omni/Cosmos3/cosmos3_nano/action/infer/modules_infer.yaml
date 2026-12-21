@@ -1,4 +1,4 @@
-# All modules inherit eager inference and disabled recompute from action.yaml.
+# All modules inherit eager inference and disabled recompute from base.yaml.
 cosmos3_text_encoder:
   model_path: cosmos3_text_encoder
 cosmos3_vae:

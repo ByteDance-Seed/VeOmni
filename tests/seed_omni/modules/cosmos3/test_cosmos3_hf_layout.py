@@ -232,14 +232,14 @@ def test_missing_tensor_rejected_before_training(tmp_path: Path, module: str, ke
 @pytest.mark.parametrize(
     "recipe,scenario,expected",
     [
-        ("train/online_t2v.yaml", None, {TEXT, MOT, VAE, FLOW}),
-        ("train/offline_embedding_t2v.yaml", None, {VAE}),
-        ("train/offline_training_t2v.yaml", None, {TEXT, MOT, VAE, FLOW}),
-        ("train/droid.yaml", None, {TEXT, MOT, VAE, FLOW, ACTION}),
-        ("infer/t2v.yaml", "t2v", {TEXT, MOT, VAE, FLOW}),
-        ("infer/action.yaml", "wam", {TEXT, MOT, VAE, FLOW, ACTION}),
-        ("infer/action.yaml", "forward_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
-        ("infer/action.yaml", "inverse_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("t2v/train/online.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("t2v/train/offline_embedding.yaml", None, {VAE}),
+        ("t2v/train/offline_training.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("action/train/droid.yaml", None, {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("t2v/infer/base.yaml", "t2v", {TEXT, MOT, VAE, FLOW}),
+        ("action/infer/base.yaml", "wam", {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("action/infer/base.yaml", "forward_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
+        ("action/infer/base.yaml", "inverse_dynamics", {TEXT, MOT, VAE, FLOW, ACTION}),
     ],
 )
 def test_recipe_resolves_direct_checkpoint(

@@ -1199,7 +1199,7 @@ def test_online_wam_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1273,7 +1273,7 @@ def test_online_forward_dynamics_graph_trains_the_video():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1352,7 +1352,7 @@ def test_online_inverse_dynamics_graph_trains_the_action():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1438,7 +1438,7 @@ def test_joint_batch_counts_each_drawn_mode():
     ]
     graph = yaml.safe_load(
         (
-            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml"
+            Path(__file__).parents[4] / "configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml"
         ).read_text()
     )
     model = OmniModel(
@@ -1474,7 +1474,7 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     from veomni.arguments.omni_arguments_types import OmniArguments
     from veomni.arguments.omni_parser import parse_omni_args
 
-    root = Path("configs/seed_omni/Cosmos3/cosmos3_nano/train")
+    root = Path("configs/seed_omni/Cosmos3/cosmos3_nano/action/train")
     monkeypatch.chdir(Path(__file__).parents[4])
     data_dir = Path("dataset/DROID_mini")
     argv = ["train_omni.py", str(root / "droid.yaml")]
@@ -1500,7 +1500,7 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
     assert args.data.mm_configs["fps"] is None
     assert args.train.checkpoint.output_dir == f"outputs/cosmos3_nano_droid_{mode}"
     assert args.train.wandb.name == f"cosmos3_nano_droid_{mode}"
-    assert args.model.launcher_config("train_graph") == str(root / "graph_online_action.yaml")
+    assert args.model.launcher_config("train_graph") == str(root / "graph_train.yaml")
     droid = args.model.launcher_config("modules")
     assert droid["cosmos3_flow_connector"]["model_config"]["loss_scale"] == 10
     assert droid["cosmos3_flow_connector"]["model_config"]["resolution"] == "480"

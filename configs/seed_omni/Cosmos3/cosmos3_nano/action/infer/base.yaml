@@ -2,18 +2,18 @@
 # infer_type selects the graph, not its sampling parameters or embodiment.
 # See docs/seed_omni/models/cosmos3.md for the complete FD and ID commands.
 #
-#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/infer/action.yaml \
+#   python tasks/omni/infer_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/base.yaml \
 #     --infer.prompt '<task text>' --infer.videos /path/to/window.mp4
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/infer/modules_action.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/train/graph_online_action.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/modules_infer.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/action/train/graph_train.yaml
     infer_graph:
-      wam: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_wam.yaml
-      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_forward_dynamics.yaml
-      inverse_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/infer/graph_inverse_dynamics.yaml
+      wam: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_wam.yaml
+      forward_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_forward_dynamics.yaml
+      inverse_dynamics: configs/seed_omni/Cosmos3/cosmos3_nano/action/infer/graph_inverse_dynamics.yaml
     infer_type: wam
   ops_implementation:
     attn_implementation: flash_attention_2
