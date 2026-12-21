@@ -24,14 +24,14 @@ Config dir: `configs/seed_omni/Cosmos3/cosmos3_nano/`, grouped by recipe (`t2v/`
 
 | File | Role |
 |------|------|
-| `t2v/train/online.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
-| `t2v/train/offline_embedding.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
-| `t2v/train/offline_training.yaml` | T2V stage 2 of 2: train on that cache. |
-| `t2v/train/modules_train.yaml` | Four T2V modules, omitting `cosmos3_action`. |
-| `t2v/train/modules_offline_embedding.yaml` | The VAE alone, for T2V stage 1. |
-| `t2v/train/graph_online.yaml` | T2V online DAG. |
-| `t2v/train/graph_offline_embedding.yaml` | T2V cache DAG. |
-| `t2v/train/graph_offline_training.yaml` | T2V stage 2 DAG. |
+| `t2v/train/online/base.yaml` | Online text-to-video recipe: the VAE encodes inside the step. |
+| `t2v/train/online/modules_train.yaml` | Four T2V modules, omitting `cosmos3_action` (shared by online and offline training). |
+| `t2v/train/online/graph_train.yaml` | T2V online DAG. |
+| `t2v/train/offline_embedding/base.yaml` | T2V stage 1 of 2: encode every clip into a latent cache (one clip per rank per step; when the clip count is not a multiple of the dp size, the sampler's padding encodes up to `dp_size - 1` clips twice). |
+| `t2v/train/offline_embedding/modules_train.yaml` | The VAE alone, for T2V stage 1. |
+| `t2v/train/offline_embedding/graph_train.yaml` | T2V cache DAG. |
+| `t2v/train/offline_training/base.yaml` | T2V stage 2 of 2: train on that cache. |
+| `t2v/train/offline_training/graph_train.yaml` | T2V stage 2 DAG. |
 | `t2v/infer/base.yaml` | Single-process eager launcher for text-to-video. |
 | `t2v/infer/modules_infer.yaml` | Eager loading for the four T2V modules with gradient checkpointing disabled. |
 | `t2v/infer/graph_t2v.yaml` | Text-to-video generation FSM. |
@@ -76,7 +76,7 @@ By default the SFT recipes train the flow connector and the generation tower in 
 
 `train_joint_reasoner: true` releases the reasoner too. Set it on both
 `cosmos3_mot` (the reasoner blocks) and `cosmos3_text_encoder` (`embed_tokens`)
-in `t2v/train/modules_train.yaml`. `lm_head` stays frozen either way: there is no
+in `t2v/train/online/modules_train.yaml`. `lm_head` stays frozen either way: there is no
 autoregressive loss. So do the reasoner parameters that never reach the loss,
 because only the generation tower's output is decoded: the reasoner's final
 `norm`, and in the last block `to_q`, `norm_q`, `to_out`,
@@ -96,7 +96,7 @@ the learning rate before training both towers.
 
 `data.source_name: cosmos3_bridge_data_v2` selects the preprocessor for BridgeData V2 clips in NVIDIA's SFT format. The converter expects `sft_dataset_bridge/train/video_dataset_file.jsonl` and its referenced videos. For a full BridgeData V2 export, prepare the same layout and change only the data paths.
 
-`t2v/train/online.yaml` and `t2v/train/offline_embedding.yaml` default to the 1,222 training clips in [NVIDIA's BridgeData2-Subset-Synthetic-Captions](https://huggingface.co/datasets/nvidia/BridgeData2-Subset-Synthetic-Captions). To prepare a local copy from the revision used by `vision_sft_nano`:
+`t2v/train/online/base.yaml` and `t2v/train/offline_embedding/base.yaml` default to the 1,222 training clips in [NVIDIA's BridgeData2-Subset-Synthetic-Captions](https://huggingface.co/datasets/nvidia/BridgeData2-Subset-Synthetic-Captions). To prepare a local copy from the revision used by `vision_sft_nano`:
 
 ```bash
 bridge=dataset/BridgeData2-Subset-Synthetic-Captions
@@ -184,7 +184,7 @@ Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is
 
 ```bash
 cfg=configs/seed_omni/Cosmos3/cosmos3_nano
-bash train.sh tasks/omni/train_omni.py "$cfg/t2v/train/online.yaml"
+bash train.sh tasks/omni/train_omni.py "$cfg/t2v/train/online/base.yaml"
 droid=dataset/DROID_mini
 bash train.sh tasks/omni/train_omni.py "$cfg/action/train/droid.yaml" \
   --data.train_path "$droid/seedomni/wam" --data.mm_configs.data_dir "$droid"
@@ -203,20 +203,20 @@ Two-stage training runs the VAE once instead of every step:
 
 ```bash
 # Stage 1: builds the VAE only and writes prompt text + latent per sample.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding/base.yaml
 # Stage 2: the VAE stays on meta; prompts are tokenized as the cache is read.
-bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_training.yaml
+bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_training/base.yaml
 ```
 
 The cache holds each sample's prompt after CFG dropout. Whether a row is dropped
 depends only on `cfg_dropout_seed`, its clip path and its prompt, so stage 1
 drops the same prompts an online run with the same seed would, and so does a
 resumed run. The same rows are dropped in every epoch; the recipes train one. The VAE frame settings decide what is in the cache,
-which is why `t2v/train/modules_offline_embedding.yaml` repeats them. A cache written
+which is why `t2v/train/offline_embedding/modules_train.yaml` repeats them. A cache written
 before the kept-frame rate change stores the old rate, and stage 2 feeds that
 cached rate to the mRoPE as it is: it never recomputes the rate from the clip.
 Re-embed such a cache into a new directory (the writer refuses to overwrite
-existing shards) and point `t2v/train/offline_training.yaml` at that directory.
+existing shards) and point `t2v/train/offline_training/base.yaml` at that directory.
 
 The recipes keep `mixed_precision.enable: false`: weights are bf16 end to end,
 like the reference's. The connector noises in fp32 (the bf16 VAE latents are

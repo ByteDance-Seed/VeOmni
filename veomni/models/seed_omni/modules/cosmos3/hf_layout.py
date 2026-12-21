@@ -327,9 +327,9 @@ COSMOS3_HF_LAYOUT = Cosmos3HFLayout(
     },
     graph_dir="configs/seed_omni/Cosmos3/cosmos3_nano",
     training_graphs={
-        "online_training": "t2v/train/graph_online.yaml",
-        "offline_embedding": "t2v/train/graph_offline_embedding.yaml",
-        "offline_training": "t2v/train/graph_offline_training.yaml",
+        "online_training": "t2v/train/online/graph_train.yaml",
+        "offline_embedding": "t2v/train/offline_embedding/graph_train.yaml",
+        "offline_training": "t2v/train/offline_training/graph_train.yaml",
     },
     generation_graphs={
         "t2v": "t2v/infer/graph_t2v.yaml",

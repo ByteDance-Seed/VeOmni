@@ -1,13 +1,13 @@
 # Cosmos3-Nano stage 2 of 2: train on the latent cache written by
-# offline_embedding.yaml. The VAE stays on meta; prompts and latents come from the cache.
+# offline_embedding/base.yaml. The VAE stays on meta; prompts and latents come from the cache.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_training.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_training/base.yaml
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/modules_train.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/graph_offline_training.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/online/modules_train.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_training/graph_train.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager

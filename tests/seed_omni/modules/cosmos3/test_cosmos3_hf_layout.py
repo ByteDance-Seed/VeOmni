@@ -232,9 +232,9 @@ def test_missing_tensor_rejected_before_training(tmp_path: Path, module: str, ke
 @pytest.mark.parametrize(
     "recipe,scenario,expected",
     [
-        ("t2v/train/online.yaml", None, {TEXT, MOT, VAE, FLOW}),
-        ("t2v/train/offline_embedding.yaml", None, {VAE}),
-        ("t2v/train/offline_training.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("t2v/train/online/base.yaml", None, {TEXT, MOT, VAE, FLOW}),
+        ("t2v/train/offline_embedding/base.yaml", None, {VAE}),
+        ("t2v/train/offline_training/base.yaml", None, {TEXT, MOT, VAE, FLOW}),
         ("action/train/droid.yaml", None, {TEXT, MOT, VAE, FLOW, ACTION}),
         ("t2v/infer/base.yaml", "t2v", {TEXT, MOT, VAE, FLOW}),
         ("action/infer/base.yaml", "wam", {TEXT, MOT, VAE, FLOW, ACTION}),

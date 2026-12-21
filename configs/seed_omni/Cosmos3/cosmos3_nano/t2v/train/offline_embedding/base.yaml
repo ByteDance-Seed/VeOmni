@@ -1,14 +1,14 @@
 # Cosmos3-Nano stage 1 of 2: encode every clip once into the latent cache that
-# offline_training.yaml reads. Trains nothing; the step count comes from the data.
+# offline_training/base.yaml reads. Trains nothing; the step count comes from the data.
 #
-#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding.yaml
+#   bash train.sh tasks/omni/train_omni.py configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding/base.yaml
 
 model:
   model_path: pretrained_models/Cosmos3-Nano
   model_config:
     # Only the VAE: the prompts are cached as text and tokenized by the training run.
-    modules: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/modules_offline_embedding.yaml
-    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/graph_offline_embedding.yaml
+    modules: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding/modules_train.yaml
+    train_graph: configs/seed_omni/Cosmos3/cosmos3_nano/t2v/train/offline_embedding/graph_train.yaml
   ops_implementation:
     attn_implementation: flash_attention_2
     gated_mlp_implementation: eager
