@@ -49,7 +49,11 @@ def condition_fingerprint(config, vae_config, commit, *, metadata_only):
     root = Path(config.base_model_path)
     subfolders = (config.processor_subfolder, config.text_encoder_subfolder, config.vae_subfolder)
     manifest = root / MANIFEST_NAME
-    stored = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+    if config.force_rehash and commit is not None:
+        raise ValueError("force_rehash requires a complete local snapshot outside the Hub cache.")
+    stored = {}
+    if not config.force_rehash and manifest.is_file():
+        stored = json.loads(manifest.read_text(encoding="utf-8"))
     source = commit
     if source is None and stored.get("hub_commit"):
         # Only a thin offline copy can use a commit without checking local encoder files.
@@ -64,7 +68,7 @@ def condition_fingerprint(config, vae_config, commit, *, metadata_only):
         source = stored["hub_commit"]
     if source is None:
         previous = stored.get("files")
-        if not previous:
+        if not previous and not config.force_rehash:
             command = ["python", "-m", __name__, str(root)]
             if subfolders != DEFAULT_SUBFOLDERS:
                 command.extend(["--subfolders", *subfolders])

@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
-from veomni.data.multimodal.dit.data_transform import (
+from veomni.data.multimodal.dit.qwen_image21 import (
     resize_qwen_image21_reference_image,
     resize_qwen_image21_training_image,
 )
@@ -23,7 +23,7 @@ from .vae_encoder import QwenImage21VAEEncoder
 
 
 _TRAINING_TIME_SCALE = 1000
-QWEN_IMAGE21_CONDITION_VERSION = 2
+QWEN_IMAGE21_CONDITION_VERSION = 3
 _MAX_TEXT_POSITIONS = 8192
 _SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
 _PROMPT_TAIL = "<|im_end|>\n<|im_start|>assistant\n"
@@ -77,6 +77,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         if self.vae_config.get("scale_factor_spatial", 16) != 16 or self.vae_config["z_dim"] != 64:
             raise ValueError("Qwen-Image 2.1 requires a 64-channel VAE with spatial compression factor 16.")
         self.condition_fingerprint = condition_fingerprint(config, self.vae_config, revision, metadata_only=meta_init)
+        self._latent_stats = {}
         if meta_init:
             return
         if revision:
@@ -301,7 +302,8 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
             condition["encoder_hidden_states"].append(embeddings)
             # Each encoder call removes padding from one sample.
             condition["encoder_hidden_states_mask"].append(None)
-            condition["img_mask"].append(image_mask)
+            # Keep prompt layout on the host when DiTTrainer moves cached tensors to the accelerator.
+            condition["img_mask"].append(image_mask.numpy())
             condition["img_shapes"].append([target_shape])
             condition["edit_latents"].append(reference_params)
             condition["edit_img_shapes"].append(reference_shapes)
@@ -315,9 +317,14 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
         # The official reference-image encoding uses the posterior mode. Use the
         # same deterministic convention for targets; randomness belongs to FM noise/t.
         latent = parameters[:, :64].to(self.generator.device)
-        mean = torch.as_tensor(self.vae_config["latents_mean"], dtype=torch.float32, device="cpu").to(latent)
-        std = torch.as_tensor(self.vae_config["latents_std"], dtype=torch.float32, device="cpu").to(latent)
-        latent = (latent - mean.view(1, 64, 1, 1, 1)) / std.view(1, 64, 1, 1, 1)
+        key = (latent.device, latent.dtype)
+        if key not in self._latent_stats:
+            stats = torch.tensor(
+                [self.vae_config["latents_mean"], self.vae_config["latents_std"]], dtype=torch.float32, device="cpu"
+            )
+            self._latent_stats[key] = stats.to(latent).view(2, 1, 64, 1, 1, 1).unbind()
+        mean, std = self._latent_stats[key]
+        latent = (latent - mean) / std
         return latent.flatten(2).transpose(1, 2), (1, parameters.shape[-2], parameters.shape[-1])
 
     def _sample_training_inputs(self, target, target_shape):
@@ -354,7 +361,8 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
     ):
         latents = self._as_list(latents)
         count = len(latents)
-        if self._as_list(condition_version) != [QWEN_IMAGE21_CONDITION_VERSION] * count:
+        versions = self._as_list(condition_version)
+        if len(versions) != count or any(version not in (2, QWEN_IMAGE21_CONDITION_VERSION) for version in versions):
             raise ValueError("Incompatible Qwen-Image 2.1 condition cache. Regenerate it with offline_embedding.")
         if self._as_list(condition_fingerprint) != [self.condition_fingerprint] * count:
             raise ValueError(
@@ -401,7 +409,8 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                 if tuple(shape) != actual_shape:
                     raise ValueError("Cached reference grid does not match its VAE posterior.")
                 packed_refs.append(packed)
-            image_mask = image_mask.to(device="cpu", dtype=torch.bool)
+            if torch.is_tensor(image_mask):  # Legacy version 2 cache.
+                image_mask = image_mask.to(device="cpu", dtype=torch.bool).numpy()
             prompt_segments(image_mask[0].tolist(), ref_shapes)
             noisy_target, velocity, timestep, weight = self._sample_training_inputs(target, target_shape)
             result["loss_weight"].append(weight)
@@ -416,13 +425,7 @@ class QwenImage21ConditionModel(VeOmniPreTrainedModel):
                 None if context_mask is None else context_mask.to(target.device)
             )
             result["img_shapes"].append([*[tuple(shape) for shape in ref_shapes], target_shape])
-            result["img_mask"].append(
-                torch.cat(
-                    [
-                        image_mask,
-                        image_mask.new_ones(1, math.prod(target_shape) // TOKENS_PER_SLOT),
-                    ],
-                    dim=1,
-                )
-            )
+            # FSDP moves tensor arguments to its compute device, so keep the full layout on the host.
+            target_slots = np.ones((1, math.prod(target_shape) // TOKENS_PER_SLOT), dtype=np.bool_)
+            result["img_mask"].append(np.concatenate((image_mask, target_slots), axis=1))
         return result

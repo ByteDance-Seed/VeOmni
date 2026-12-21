@@ -49,9 +49,10 @@ def cpu_diffusers_normalization(monkeypatch):
     monkeypatch.setattr("diffusers.models.normalization.is_torch_npu_available", lambda: False, raising=False)
 
 
-def tiny_config(attention="sdpa"):
+def tiny_config(attention="veomni_sdpa"):
     config = tiny_qwen_image21_config()
-    config._set_ops_implementation(tiny_ops(attention))
+    # An explicit HF override preserves raw "sdpa" instead of normalizing it to "veomni_sdpa".
+    config._apply_ops_overrides(ops_implementation=tiny_ops(), attn_implementation=attention)
     return config
 
 
@@ -138,6 +139,62 @@ def test_upstream_predictions_input_and_parameter_gradients(attention, edit, tra
         torch.testing.assert_close(candidate_inputs[key].grad, original_inputs[key].grad, atol=3e-6, rtol=2e-5)
     # The last prompt token is padding and cannot affect the target prediction.
     assert torch.count_nonzero(candidate_inputs["encoder_hidden_states"].grad[:, -1]) == 0
+
+
+@pytest.mark.parametrize("attention", ["sdpa", "veomni_sdpa"])
+def test_attention_dispatch_and_diffusers_reference(attention):
+    # Diffusers 0.41.0 CPU FP32, using the same sorted weight fill and the final eight output tokens.
+    model = QwenImage21Transformer2DModel(tiny_config(attention)).eval()
+    assert model.transformer_blocks[0].attn.attention.impl == attention
+    torch.manual_seed(21)
+    with torch.no_grad():
+        for _, parameter in sorted(model.named_parameters()):
+            parameter.uniform_(-0.25, 0.25)
+    sample = sample_inputs(edit=True)
+    prediction = model(**sample).sample
+    expected = torch.tensor(
+        [
+            [-0.22214869, -0.60401976, -0.12422271, -0.55846083, -0.12554252, 0.96973097, -1.2232115, 0.067278504],
+            [0.17101926, -1.4544606, -2.099124, -2.5931978, 0.64392233, -0.26236635, 0.10028875, -0.97516304],
+            [1.0327895, -1.8657262, -1.3543348, -1.5111932, -0.690588, 0.52092385, 0.30714571, -0.642492],
+            [-0.043953121, -0.4677707, 0.57903916, 1.49543, -1.1769158, -0.40506399, 1.0069174, 0.67039347],
+            [-0.5295307, 0.74581796, -0.37250119, 0.96786815, -0.08853814, 1.0137506, 1.7407414, 0.58508432],
+            [-0.40632015, -0.59577143, 0.99996936, -0.71453488, 2.1749139, 1.8752515, -0.50554985, 0.56063497],
+            [-1.0424423, -0.96536881, 2.1223938, 0.0052807331, -0.67268556, -0.95082819, 0.14930117, -0.23537111],
+            [0.4400188, -0.2994625, 1.3869334, -0.45827383, -0.14331269, -0.27763301, -2.6131072, 0.06315209],
+        ]
+    )
+    torch.testing.assert_close(prediction[0], expected, atol=2e-6, rtol=1e-5)
+    prediction.square().mean().backward()
+    for actual, reference in (
+        (
+            model.transformer_blocks[0].attn.to_q.weight.grad[0, :6],
+            [0.00011102558, -0.00017308215, -4.8009915e-05, -0.00017492013, -0.00025110843, -9.2776672e-06],
+        ),
+        (
+            sample["hidden_states"].grad[0, -1, :6],
+            [-0.015226113, 0.013511425, 0.02729157, -0.047289081, 0.00069150701, -0.0027753357],
+        ),
+        (
+            sample["encoder_hidden_states"].grad[0, 0, :6],
+            [-0.00077565212, 1.1906144e-05, -0.0026364303, 0.0046568275, 0.0034051191, 0.0025869336],
+        ),
+    ):
+        torch.testing.assert_close(actual, torch.tensor(reference), atol=3e-7, rtol=2e-5)
+
+
+def test_tensor_batch_loss_weights():
+    model = QwenImage21Transformer2DModel(tiny_config())
+    sample = sample_inputs(requires_grad=False)
+    batch = {key: torch.cat([value, value]) if torch.is_tensor(value) else value * 2 for key, value in sample.items()}
+    with torch.no_grad():
+        prediction = model(**batch).sample
+        target = prediction - torch.tensor([1.0, 3.0]).view(2, 1, 1)
+    weights = torch.tensor([[1.0], [3.0]])
+    output = model(**batch, training_target=target, loss_weight=weights)
+    torch.testing.assert_close(output.loss["mse_loss"], torch.tensor(14.0))
+    with pytest.raises(ValueError, match="one value per sample"):
+        model(**batch, training_target=target, loss_weight=weights.T)
 
 
 def test_ragged_batch_averages_target_losses_and_gradients():

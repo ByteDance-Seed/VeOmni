@@ -297,9 +297,7 @@ class QwenImage21Attention(nn.Module):
         self.to_out = nn.ModuleList([nn.Linear(dim, dim, bias=False), nn.Dropout(0.0)])
         self.norm_q = QwenImage21RMSNorm(config.attention_head_dim, config.eps)
         self.norm_k = QwenImage21RMSNorm(config.attention_head_dim, config.eps)
-        attention = config.ops_config.attn_implementation
-        # DiffSynth lets PyTorch select the SDPA kernel for each block mask.
-        self.attention = VeomniOp("attention", "standard", "sdpa" if attention == "veomni_sdpa" else attention)
+        self.attention = VeomniOp("attention", "standard", config.ops_config.attn_implementation)
 
     def _attend(self, query, key, value, mask):
         if mask is not None and query.device.type == "npu" and mask.shape[-2] == 1:
@@ -386,6 +384,8 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
 
     def __init__(self, config, **kwargs):
         parallel = get_parallel_state()
+        if parallel.cp_enabled:
+            raise NotImplementedError("Qwen-Image 2.1 does not support context parallelism. Set cp_size=1.")
         if config.num_attention_heads % parallel.ulysses_size:
             raise ValueError("Qwen-Image 2.1 attention heads must be divisible by ulysses_size.")
         if parallel.ulysses_enabled and parallel.async_enabled:
@@ -462,7 +462,7 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
         target_slots = target_tokens // TOKENS_PER_SLOT
         if img_mask.ndim != 2 or img_mask.shape[1] != encoder_hidden_states.shape[1] + target_slots:
             raise ValueError("img_mask must include the prompt positions followed by target_tokens / 4 image slots.")
-        img_mask = img_mask.to(device="cpu", dtype=torch.bool)
+        img_mask = torch.as_tensor(img_mask, device="cpu", dtype=torch.bool)
         if not img_mask[:, -target_slots:].all():
             raise ValueError("The trailing img_mask slots must all represent the target image.")
         if len(img_shapes) != hidden_states.shape[0] or any(shape != img_shapes[0] for shape in img_shapes):
@@ -535,7 +535,12 @@ class QwenImage21Transformer2DModel(VeOmniPreTrainedModel):
                 [F.mse_loss(pred, truth) for pred, truth in zip(prediction_bchw.split(1), target_bchw.split(1))]
             )
             if weight is not None:
-                loss = loss * weight.to(device=loss.device, dtype=loss.dtype)
+                weight = torch.as_tensor(weight, device=loss.device, dtype=loss.dtype)
+                if weight.shape not in ((), (1,), loss.shape, (loss.shape[0], 1)):
+                    raise ValueError(
+                        "loss_weight must be a scalar or have one value per sample with shape [B] or [B, 1]."
+                    )
+                loss = loss * weight.reshape(-1)
             losses.append(loss)
         return QwenImage21ModelOutput(loss={"mse_loss": torch.cat(losses).mean()}, predictions=predictions)
 

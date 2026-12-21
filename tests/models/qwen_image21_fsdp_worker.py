@@ -22,6 +22,7 @@ from math import prod
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
@@ -137,6 +138,9 @@ def run_cpu_sp(output_dir):
     world = torch.distributed.get_world_size()
     assert world == 4
     try:
+        init_parallel_state_from_config(AcceleratorConfig(cp_size=2), name="cp")
+        with use_parallel_state("cp"), pytest.raises(NotImplementedError, match="cp_size=1"):
+            QwenImage21Transformer2DModel(tiny_config())
         init_parallel_state_from_config(parallel_config(world, 1), name="reference")
         for gradient_checkpointing in (False, True):
             name = f"sp-gc{int(gradient_checkpointing)}"

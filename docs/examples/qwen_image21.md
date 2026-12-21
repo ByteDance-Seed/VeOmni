@@ -160,7 +160,11 @@ This stage reads the VAE configuration for latent normalization and samples
 new noise and a timestep each step. The framework saves both generators in the
 checkpoint extra state for resumption.
 
-Each version 2 cache row identifies the frozen encoders, processor, latent
+Version 3 stores the prompt image mask as a host-side array so layout checks
+do not copy it back from the accelerator. Version 2 tensor caches still load.
+Regenerate them to avoid that transfer.
+
+Each cache row identifies the frozen encoders, processor, latent
 normalization and preprocessing settings that produced its VAE posterior, text
 features, attention masks and reference layout. Before sampling, offline training
 checks the cache versions, fingerprints and sample counts across the batch.
@@ -182,7 +186,15 @@ after replacing component files:
 python -m veomni.models.diffusers.qwen_image21.qwen_image21_condition.cache_metadata "$MODEL"
 ```
 
-The command writes `qwen_image21_condition_manifest.json` in the model root.
+The command recomputes all local component hashes and writes
+`qwen_image21_condition_manifest.json` in the model root. At startup, the fast
+path reuses a digest when file size and modification time in nanoseconds match.
+It can miss a replacement that preserves both. For a mutable local snapshot,
+set `force_rehash: true` under `model.condition_model_cfg` to read all component
+files on every rank without reading or updating the manifest. This requires a
+complete local copy outside the Hub cache. A metadata-only directory cannot be
+rehashed. Rerun the command above to refresh the manifest once instead.
+
 Without a manifest, a job using a complete local model hashes the component
 files at startup. To run offline with only condition metadata, copy the manifest
 and `vae/config.json` from the same snapshot to your offline condition model
@@ -203,6 +215,7 @@ Only load caches you produced or trust because the format serializes tensors wit
   It samples noise in BCHW layout and computes `(1-sigma) * latent + sigma * noise`
   and the velocity `noise - latent` before packing. The loss applies the sampled
   weight to FP32 MSE on the BCHW target prediction, then averages per sample.
+  For a tensor batch, pass a scalar or one weight per sample as `[B]` or `[B, 1]`.
 - Reference latents stay clean and precede the noisy target. The official
   interleaving, causal text attention, and bidirectional attention within each
   image block are preserved. Reference and text positions receive no direct MSE.
@@ -219,9 +232,10 @@ Only load caches you produced or trust because the format serializes tensors wit
   limit. Exceeding it raises an error; it never truncates image slots. Generic
   `data.max_seq_len` does not resize images or truncate the DiT joint sequence.
 - Supported attention selections are `eager`, `veomni_eager`, `sdpa`, and `veomni_sdpa`.
-  The training YAMLs use `veomni_sdpa`, which selects the same PyTorch SDPA
-  computation. Eager materializes attention scores. NPU rotary uses real
-  positional tables, avoiding complex NPU tensors.
+  The training YAMLs use `veomni_sdpa`, whose adapter selects a mask-compatible
+  PyTorch backend for dense masks. To exercise native SDPA directly, pass
+  `attn_implementation="sdpa"` when loading the transformer. Eager materializes
+  attention scores. NPU rotary uses real positional tables.
 - Tensor batches must share a layout. List samples are processed separately.
 
 ## Load a trained transformer
@@ -271,9 +285,11 @@ pytest -q tests/models/diffusers/test_qwen_image21.py \
   tests/models/test_qwen_image21_training.py
 ```
 
-They compare upstream predictions and input/parameter gradients, strict checkpoint
-loading and save/reload, RGBA preprocessing, real Qwen3-VL/VAE encoding, cache and
-RNG restoration, and an optimizer step through the DiT trainer. The accelerator
+With the pinned Diffusers 0.37.0, both SDPA paths compare target predictions and
+selected input and parameter gradients against a fixed Diffusers 0.41.0 reference.
+Installing 0.41.0 separately enables direct upstream comparisons. Tests also cover
+strict checkpoint loading and save/reload, RGBA preprocessing, Qwen3-VL/VAE encoding,
+cache and RNG restoration, and an optimizer step through the DiT trainer. The accelerator
 cases are configured to compare single-device execution with two-device FSDP2
 over two optimizer steps in FP32 and in BF16 with gradient checkpointing, using
 plain FSDP2 and Ulysses SP. The four-process CPU case compares Ulysses SP

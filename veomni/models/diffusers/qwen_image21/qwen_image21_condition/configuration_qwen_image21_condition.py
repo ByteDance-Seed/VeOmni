@@ -25,6 +25,7 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
         text_encoder_dtype: str = "bfloat16",
         vae_dtype: str = "bfloat16",
         max_sequence_length: int | None = None,
+        force_rehash: bool = False,
         **kwargs,
     ):
         if (height is None) != (width is None):
@@ -60,6 +61,7 @@ class QwenImage21ConditionModelConfig(VeOmniPretrainedConfig):
         self.text_encoder_dtype = text_encoder_dtype
         self.vae_dtype = vae_dtype
         self.max_sequence_length = max_sequence_length
+        self.force_rehash = force_rehash
         super().__init__(**kwargs)
 
     @classmethod

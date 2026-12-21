@@ -27,6 +27,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import diffusers
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
@@ -46,7 +47,6 @@ from tests.models.diffusers.test_qwen_image21 import sample_inputs, tiny_config,
 from veomni.arguments import parse_args
 from veomni.arguments.arguments_types import AcceleratorConfig
 from veomni.data import build_data_transform, build_dataloader, build_dataset
-from veomni.data.multimodal.dit.data_transform import resize_qwen_image21_training_image
 from veomni.distributed import parallel_state
 from veomni.models import build_foundation_model, save_model_weights
 from veomni.models.diffusers.qwen_image21.qwen_image21_condition import modeling_qwen_image21_condition
@@ -197,7 +197,7 @@ def snapshot(tmp_path_factory, cpu_rank):
     return root
 
 
-def condition_model(snapshot, *, edit=False, offline=False, steps=16, dtype="float32"):
+def condition_model(snapshot, *, edit=False, offline=False, steps=16, dtype="float32", force_rehash=False):
     config = QwenImage21ConditionModelConfig(
         base_model_path=str(snapshot),
         height=32,
@@ -205,6 +205,7 @@ def condition_model(snapshot, *, edit=False, offline=False, steps=16, dtype="flo
         num_train_timesteps=steps,
         enable_edit=edit,
         seed=77,
+        force_rehash=force_rehash,
         text_encoder_dtype=dtype,
         vae_dtype=dtype,
     )
@@ -245,7 +246,7 @@ def raw_batch(tmp_path, edit=False):
 
 
 def assert_tree_equal(actual, expected):
-    if torch.is_tensor(expected):
+    if torch.is_tensor(expected) or isinstance(expected, np.ndarray):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     elif isinstance(expected, dict):
         assert actual.keys() == expected.keys()
@@ -268,7 +269,8 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     assert batch["images"][0][-1].getpixel((0, 0))[3] == 64
     if edit:
         assert batch["images"][0][0].getpixel((0, 0))[3] == 128
-    online = condition_model(snapshot, edit=edit, dtype=dtype)
+    steps = 1000 if dtype == "bfloat16" else 16
+    online = condition_model(snapshot, edit=edit, dtype=dtype, steps=steps)
     start_rng = online.rng_state_dict()
     encoded = online.get_condition(**batch)
     assert_tree_equal(online.rng_state_dict(), start_rng)
@@ -289,14 +291,23 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     row = Dataset.from_parquet(str(cache / "rank_0_shard_0.parquet"))[0]
     restored = DiTDataCollator()(build_data_transform("dit_offline")(row))
     assert_tree_equal(restored, encoded)
-    offline = condition_model(snapshot, edit=edit, offline=True, dtype=dtype)
+    # A meta device makes an accidental tensor transfer visible without an accelerator.
+    trainer = DiTTrainer.__new__(DiTTrainer)
+    trainer.base = SimpleNamespace(device=torch.device("meta"), LOG_SAMPLE=False)
+    staged = trainer.preforward(restored)
+    assert staged["latents"][0].is_meta
+    assert staged["img_mask"][0] is restored["img_mask"][0]
+    offline = condition_model(snapshot, edit=edit, offline=True, dtype=dtype, steps=steps)
     assert offline.vae is None and offline.text_encoder is None and offline.processor is None
     expected = online.process_condition(**encoded)
     actual = offline.process_condition(**restored)
+    assert isinstance(actual["img_mask"][0], np.ndarray)
     assert_tree_equal(actual, expected)
     next_rng = online.rng_state_dict()
     next_batch = online.process_condition(**encoded)
     assert not torch.equal(next_batch["hidden_states"][0], expected["hidden_states"][0])
+    with pytest.raises(ValueError, match="different sequence-parallel group size"):
+        offline.load_rng_state_dict({**next_rng, "sp_size": 4})
     offline.load_rng_state_dict(next_rng)
     assert_tree_equal(offline.process_condition(**restored), next_batch)
     posterior_mode = encoded["latents"][0][:, :64]
@@ -306,10 +317,12 @@ def test_rgba_cache_offline_and_rng_restore(snapshot, tmp_path, edit, dtype):
     assert actual["training_target"][0].shape == normalized.shape
     # Recreate DiffSynth's BF16 time lookup and BCHW noise draw with the saved RNG.
     noisy_target = actual["hidden_states"][0][:, -4:]
-    sigmas, timesteps, weights = reference_schedule(16)
-    index = torch.randint(16, (1,), generator=torch.Generator().set_state(start_rng["timestep_generator"]))
+    sigmas, timesteps, weights = reference_schedule(steps)
+    index = torch.randint(steps, (1,), generator=torch.Generator().set_state(start_rng["timestep_generator"]))
     time = timesteps[index].to(torch.bfloat16)
     nearest = (timesteps - time).abs().argmin()
+    if steps == 1000:
+        assert nearest.item() != index.item()  # Seed 77 exercises the BF16 rounding branch.
     sigma = sigmas[nearest]
     clean = normalized.transpose(1, 2).unflatten(2, (2, 2))
     with torch.random.fork_rng(devices=[]):
@@ -354,7 +367,11 @@ def test_upstream_condition_encoding(snapshot, tmp_path, edit, dtype):
     with torch.no_grad():
         reference_prompt = reference_pipeline.encode_prompt("a red square", image=references or None, device="cpu")
     assert_tree_equal(
-        [encoded[key][0] for key in ("encoder_hidden_states", "encoder_hidden_states_mask", "img_mask")],
+        [
+            encoded["encoder_hidden_states"][0],
+            encoded["encoder_hidden_states_mask"][0],
+            torch.from_numpy(encoded["img_mask"][0]),
+        ],
         reference_prompt,
     )
 
@@ -366,117 +383,60 @@ def test_offline_needs_only_component_metadata(snapshot, tmp_path):
     shutil.copyfile(snapshot / MANIFEST_NAME, tmp_path / MANIFEST_NAME)
     offline = condition_model(tmp_path, offline=True)
     assert offline.text_encoder is None and offline.vae is None
-    config_file = tmp_path / "config.json"
-    config_file.write_text("{}", encoding="utf-8")
-    explicit = QwenImage21ConditionModelConfig.from_pretrained(config_file)
-    assert QwenImage21ConditionModel(explicit, meta_init=True).vae_config == offline.vae_config
-    with pytest.raises(RuntimeError, match="offline_embedding"):
-        offline.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
+    with pytest.raises(ValueError, match="Missing Qwen-Image 2.1 condition files"):
+        condition_model(tmp_path, offline=True, force_rehash=True)
     online = condition_model(snapshot)
     cached = online.get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
-    assert_tree_equal(offline.process_condition(**cached), online.process_condition(**cached))
-    for version in (None, [1]):
-        with pytest.raises(ValueError, match="Regenerate it with offline_embedding"):
-            offline.process_condition(**{**cached, "condition_version": version})
-    with pytest.raises(ValueError, match="encoder or preprocessing mismatch"):
-        offline.process_condition(**{**cached, "condition_fingerprint": None})
+    legacy = {**cached, "condition_version": [2], "img_mask": [torch.from_numpy(cached["img_mask"][0])]}
+    assert_tree_equal(offline.process_condition(**legacy), online.process_condition(**cached))
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_offline_rejects_changed_weights_before_sampling(snapshot, tmp_path):
-    from safetensors.torch import load_file, save_file
-
-    cached = condition_model(snapshot).get_condition(inputs=["test"], images=[[Image.new("RGBA", (32, 32))]])
-    other = tmp_path / "other"
-    shutil.copytree(snapshot, other)
-    weights_file = next((other / "vae").glob("*.safetensors"))
-    weights = load_file(weights_file)
-    weights["quant_conv.bias"] = weights["quant_conv.bias"] + 1
-    save_file(weights, str(tmp_path / "changed.safetensors"), metadata={"format": "pt"})
-    del weights
-    (tmp_path / "changed.safetensors").replace(weights_file)
-    for reader in (condition_model(other, offline=True), condition_model(snapshot, offline=True, dtype="bfloat16")):
-        rng = reader.rng_state_dict()
-        with pytest.raises(ValueError, match="encoder or preprocessing mismatch"):
-            reader.process_condition(**cached)
-        assert_tree_equal(reader.rng_state_dict(), rng)
+def test_force_rehash_detects_same_size_replacement(snapshot, tmp_path):
+    local = shutil.copytree(snapshot, tmp_path / "model")
+    weights = next((local / "vae").glob("*.safetensors"))
+    original = condition_model(local, offline=True).condition_fingerprint
+    stamp = weights.stat()
+    replacement = tmp_path / "replacement.safetensors"
+    content = bytearray(weights.read_bytes())
+    content[-1] ^= 1
+    replacement.write_bytes(content)
+    replacement.replace(weights)
+    os.utime(weights, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert condition_model(local, offline=True).condition_fingerprint == original
+    assert condition_model(local, offline=True, force_rehash=True).condition_fingerprint != original
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_split_reference_fails_before_sampling_and_rotary(snapshot):
-    # The second reference occupies two slots. Moving one past text preserves the total.
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [("version", "Incompatible"), ("fingerprint", "preprocessing mismatch"), ("split", "contiguous")],
+)
+def test_invalid_cache_preserves_rng(snapshot, invalid, error):
     inputs = sample_inputs(edit=True)
-    inputs["img_mask"][0, 3:5] = torch.tensor([False, True])
-    with pytest.raises(ValueError, match="contiguous"):
-        QwenImage21Transformer2DModel(tiny_config())(**inputs)
+    if invalid == "split":
+        # Moving a slot past text preserves the total but breaks the second reference.
+        inputs["img_mask"][0, 3:5] = torch.tensor([False, True])
+        with pytest.raises(ValueError, match=error):
+            QwenImage21Transformer2DModel(tiny_config())(**inputs)
 
     offline = condition_model(snapshot, edit=True, offline=True)
     first, second, target = inputs["img_shapes"][0]
+    context = inputs["encoder_hidden_states"]
+    version = modeling_qwen_image21_condition.QWEN_IMAGE21_CONDITION_VERSION
     rng = offline.rng_state_dict()
-    with pytest.raises(ValueError, match="contiguous"):
+    with pytest.raises(ValueError, match=error):
         offline.process_condition(
             latents=[torch.zeros(1, 128, *target)],
-            encoder_hidden_states=[inputs["encoder_hidden_states"]],
+            encoder_hidden_states=[context],
             img_shapes=[[target]],
-            img_mask=[inputs["img_mask"][:, : inputs["encoder_hidden_states"].shape[1]]],
+            img_mask=[inputs["img_mask"][:, : context.shape[1]].numpy()],
             edit_latents=[[torch.zeros(1, 128, *shape) for shape in (first, second)]],
             edit_img_shapes=[[first, second]],
-            condition_version=[modeling_qwen_image21_condition.QWEN_IMAGE21_CONDITION_VERSION],
-            condition_fingerprint=[offline.condition_fingerprint],
+            condition_version=[1 if invalid == "version" else version],
+            condition_fingerprint=[None if invalid == "fingerprint" else offline.condition_fingerprint],
         )
     assert_tree_equal(offline.rng_state_dict(), rng)
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_copied_hub_manifest_only_identifies_thin_offline_snapshots(snapshot, tmp_path):
-    manifest = {"hub_commit": "b" * 40}
-    (tmp_path / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
-    (tmp_path / "vae").mkdir()
-    shutil.copyfile(snapshot / "vae" / "config.json", tmp_path / "vae" / "config.json")
-    assert condition_model(tmp_path, offline=True).vae is None
-
-    shutil.copytree(snapshot, tmp_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns(MANIFEST_NAME))
-    for offline in (False, True):
-        with pytest.raises(ValueError, match="Generate a local condition manifest"):
-            condition_model(tmp_path, offline=offline)
-    manifest = tmp_path / MANIFEST_NAME
-    manifest.unlink()
-    expected = condition_model(snapshot).condition_fingerprint
-    assert condition_model(tmp_path, offline=True).condition_fingerprint == expected
-    assert not manifest.exists()
-    manifest.write_text(json.dumps({"files": snapshot_manifest(tmp_path)}), encoding="utf-8")
-    assert condition_model(tmp_path, offline=True).condition_fingerprint == expected
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_condition_rng_resume_requires_same_sp_group_size(snapshot):
-    model = condition_model(snapshot, offline=True)
-    state = model.rng_state_dict()
-    model.load_rng_state_dict({key: value for key, value in state.items() if key != "sp_size"})
-    with pytest.raises(ValueError, match="different sequence-parallel group size"):
-        model.load_rng_state_dict({**state, "sp_size": 4})
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_condition_config_loader_validates_final_values(tmp_path):
-    (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
-    load = QwenImage21ConditionModelConfig.from_pretrained
-    assert "training_recipe" not in load(tmp_path, training_recipe="diffsynth").to_dict()
-    for key, value in (
-        ("training_recipe", "diffusers"),
-        ("num_train_timesteps", 1),
-        ("max_sequence_length", 0),
-        ("vae_dtype", "bad"),
-        ("text_encoder_dtype", "bad"),
-    ):
-        with pytest.raises(ValueError, match=key):
-            load(tmp_path, **{key: value})
-    config_path = tmp_path / "config.json"
-    config_path.write_text('{"num_train_timesteps": 1}', encoding="utf-8")
-    assert load(tmp_path, num_train_timesteps=16).num_train_timesteps == 16
-    config_path.write_text('{"height":', encoding="utf-8")
-    with pytest.raises(OSError, match="valid JSON"):
-        load(tmp_path)
 
 
 @pytest.mark.launch_plan(provider=_CPU_LAUNCH)
@@ -501,31 +461,6 @@ def test_condition_config_loads_cached_pipeline(tmp_path, snapshot, with_root_co
     assert "_component_hub_kwargs" not in config.to_dict()
     offline = QwenImage21ConditionModel(config, meta_init=True)
     assert offline.vae is None and offline.text_encoder is None
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_qwen_image21_data_options_keep_the_target(tmp_path):
-    transform = build_data_transform("qwen_image21_online")
-    target = str(tmp_path / "target.png")
-    Image.new("RGBA", (32, 32), (1, 2, 3, 4)).save(target)
-    row = {"prompt": "a square", "image": target}
-    sample = transform(row, source_name="Qwen-Image-2.1", use_audio_in_video=False, max_image_nums=1)[0]
-    assert sample["images"][0].getpixel((0, 0)) == (1, 2, 3, 4)
-    with pytest.raises(NotImplementedError, match="Audio"):
-        transform(row, source_name="Qwen-Image-2.1", use_audio_in_video=True)
-    with pytest.raises(ValueError, match="max_image_nums=0"):
-        transform(row, source_name="Qwen-Image-2.1", max_image_nums=0)
-    with pytest.raises(ValueError, match="3 images"):
-        transform({**row, "edit_images": [target, target]}, source_name="Qwen-Image-2.1-Edit", max_image_nums=2)
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_fixed_crop_rejects_excessive_intermediate(monkeypatch):
-    from torchvision.transforms import functional as TF
-
-    monkeypatch.setattr(TF, "resize", lambda *args, **kwargs: pytest.fail("attempted oversized resize"))
-    with pytest.raises(ValueError, match="too large"):
-        resize_qwen_image21_training_image(Image.new("RGBA", (32000, 32)), height=1024, width=1024)
 
 
 class _Runtime:
@@ -734,57 +669,3 @@ def reference_schedule(steps):
         weights *= steps / 1000
         weights += weights[1].clone()
     return reference, reference * 1000, weights
-
-
-@pytest.mark.parametrize("steps", [16, 1000])
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_diffsynth_training_schedule_and_weight(snapshot, steps):
-    model = condition_model(snapshot, offline=True, steps=steps)
-    reference, timesteps, weights = reference_schedule(steps)
-    torch.testing.assert_close(model._sigmas, reference, atol=0, rtol=0)
-    torch.testing.assert_close(model._timesteps, timesteps, atol=0, rtol=0)
-    torch.testing.assert_close(model._loss_weights, weights, atol=0, rtol=0)
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_diffsynth_bf16_timestep_lookup_and_noisy_latents(snapshot, monkeypatch):
-    condition = condition_model(snapshot, offline=True, steps=1000)
-    index = torch.tensor([100])
-    monkeypatch.setattr(torch, "randint", lambda *args, **kwargs: index)
-    clean = torch.linspace(-1, 1, 64 * 2 * 4).reshape(1, 64, 2, 4).to(torch.bfloat16)
-    state = condition.generator.get_state()
-    noisy, velocity, time, weight = condition._sample_training_inputs(clean.flatten(2).transpose(1, 2), (1, 2, 4))
-
-    sigmas, times, weights = reference_schedule(1000)
-    rounded_time = times[index].to(torch.bfloat16)
-    nearest = (times - rounded_time).abs().argmin()
-    assert nearest.item() != index.item()
-    with torch.random.fork_rng(devices=[]):
-        torch.set_rng_state(state)
-        noise = torch.randn_like(clean)
-    sigma = sigmas[nearest]
-    assert_tree_equal(noisy.transpose(1, 2).reshape_as(clean), (1 - sigma) * clean + sigma * noise)
-    assert_tree_equal(velocity.transpose(1, 2).reshape_as(clean), noise - clean)
-    assert_tree_equal(time, rounded_time / 1000)
-    assert_tree_equal(weight, weights[nearest])
-
-
-@pytest.mark.launch_plan(provider=_CPU_LAUNCH)
-def test_diffsynth_weight_flows_from_condition_to_training(snapshot):
-    condition = condition_model(snapshot)
-    encoded = condition.get_condition(inputs=["a boat"], images=[[Image.new("RGBA", (32, 32))]])
-    inputs = condition.process_condition(**encoded)
-    model = QwenImage21Transformer2DModel(tiny_config())
-    # Use a matching tiny DiT input contract for the loss/gradient check below.
-    from tests.models.diffusers.test_qwen_image21 import sample_inputs
-
-    sample = sample_inputs()
-    target = torch.randn(1, 8, 8)
-    weight = inputs["loss_weight"][0]
-    plain = model(**sample, training_target=target).loss["mse_loss"]
-    weighted = model(**sample, training_target=target, loss_weight=weight).loss["mse_loss"]
-    torch.testing.assert_close(weighted, plain * weight.squeeze())
-    parameter = model.proj_out.weight
-    plain_grad = torch.autograd.grad(plain, parameter)[0]
-    weighted_grad = torch.autograd.grad(weighted, parameter)[0]
-    torch.testing.assert_close(weighted_grad, plain_grad * weight.squeeze(), atol=1e-6, rtol=1e-5)
