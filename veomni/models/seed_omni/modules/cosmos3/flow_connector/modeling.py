@@ -6,16 +6,18 @@ embedding; ``decode_velocity`` projects the generation tower's output back to
 latent patches and returns the flow-matching loss. The parameter names
 (``proj_in`` / ``proj_out`` / ``time_embedder``) are the released checkpoint's.
 
-Inference lives in ``generation_state``. ``Cosmos3FlowConnector`` inherits one
-mixin per generation graph. Wam and forward dynamics share the row projection
-and the pin helper on ``DenoiseMixin``.
+Inference FSMs live in ``generation_state``.
 """
 
+from __future__ import annotations
+
 import math
+from collections.abc import Sequence
 from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
+from torch import Tensor
 
 from veomni.distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
 from veomni.lora.layers import is_lora_linear
@@ -32,27 +34,264 @@ from ..action.configuration import (
     RAW_ACTION_DIM_KEY,
     WAM_ACTION_MODE,
 )
-from ..mot.mot_rope import build_latent_grid, policy_action_alignment
+from ..mot.modeling import build_latent_grid, policy_action_alignment
 from ..vae.configuration import LATENT_KEY
 from .configuration import LATENT_SHAPE_KEY, Cosmos3FlowConnectorConfig
-from .flow_matching import TrainTimeSampler, flow_matching_loss, interpolate
 from .generation_state import (
     SIGNAL_FORWARD_DYNAMICS_COMPLETE,
     SIGNAL_INVERSE_DYNAMICS_COMPLETE,
     SIGNAL_VIDEO_COMPLETE,
     SIGNAL_WAM_COMPLETE,
-    DenoiseMixin,
-    ForwardDynamicsInferenceMixin,
-    InverseDynamicsInferenceMixin,
-    T2VInferenceMixin,
-    WamInferenceMixin,
+    Cosmos3InferenceMixin,
     _DenoiseState,
     _WamState,
     combine_cfg,
     video_latent_shape,
 )
-from .latent_patch import patch_row_count, patchify_latent, unpatchify_latent
-from .timestep_embedder import TimestepEmbedder, add_time_conditioning
+
+
+# ---------------------------------------------------------------------------
+# Latent <-> patch rows
+# ---------------------------------------------------------------------------
+
+
+def patchify_latent(latent: torch.Tensor, patch_size: tuple[int, int]) -> torch.Tensor:
+    """``[C, F, H, W]`` -> ``[F * H/p * W/p, p*p*C]``."""
+    channels, frames, height, width = latent.shape
+    ph, pw = patch_size
+    if height % ph or width % pw:
+        raise ValueError(f"latent spatial size {(height, width)} is not divisible by the patch size {(ph, pw)}.")
+    patches = latent.reshape(channels, frames, height // ph, ph, width // pw, pw)
+    patches = torch.einsum("cthpwq->thwpqc", patches)
+    return patches.reshape(-1, ph * pw * channels)
+
+
+def unpatchify_latent(
+    patches: torch.Tensor, latent_shape: tuple[int, int, int, int], patch_size: tuple[int, int]
+) -> torch.Tensor:
+    """Inverse of :func:`patchify_latent`."""
+    channels, frames, height, width = latent_shape
+    ph, pw = patch_size
+    shaped = patches.reshape(frames, height // ph, width // pw, ph, pw, channels)
+    latent = torch.einsum("thwpqc->cthpwq", shaped)
+    return latent.reshape(channels, frames, height, width)
+
+
+def patch_row_count(latent_shape: tuple[int, int, int, int], patch_size: tuple[int, int]) -> int:
+    """Rows :func:`patchify_latent` produces for one latent."""
+    _, frames, height, width = latent_shape
+    return frames * (height // patch_size[0]) * (width // patch_size[1])
+
+
+# ---------------------------------------------------------------------------
+# Sinusoidal timestep conditioning
+# ---------------------------------------------------------------------------
+
+
+def _build_frequencies(dim: int, max_period: int, *, device=None) -> Tensor:
+    half = dim // 2
+    return torch.exp(
+        -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=device) / half
+    )
+
+
+def timestep_embedding(t: Tensor, dim: int, *, max_period: int = 10000, frequencies: Tensor | None = None) -> Tensor:
+    """``(N,)`` timesteps -> ``(N, dim)`` ``[cos, sin]`` features."""
+    if frequencies is None:
+        frequencies = _build_frequencies(dim, max_period)
+    args = t.to(torch.float32)[:, None] * frequencies.to(device=t.device, dtype=torch.float32)[None]
+    embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    if dim % 2:
+        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+    return embedding
+
+
+class TimestepEmbedder(nn.Module):
+    """256-dim sinusoid -> Linear -> SiLU -> Linear."""
+
+    def __init__(self, hidden_size: int, frequency_embedding_size: int = 256) -> None:
+        super().__init__()
+        self.linear_1 = nn.Linear(frequency_embedding_size, hidden_size)
+        self.act = nn.SiLU()
+        self.linear_2 = nn.Linear(hidden_size, hidden_size)
+        self.frequency_embedding_size = frequency_embedding_size
+        self.hidden_size = hidden_size
+        # Keep sinusoid constants in fp32 even when the MLP weights are bf16.
+        self.register_buffer(
+            "_timestep_frequencies", _build_frequencies(frequency_embedding_size, 10000), persistent=False
+        )
+
+    def _rebuild_frequencies(self) -> None:
+        """Replace the fp32 table. ``from_pretrained`` installs an uninitialized copy and skips ``_apply``."""
+        frequencies = self._timestep_frequencies
+        if frequencies.device.type == "meta":
+            return
+        self._timestep_frequencies = _build_frequencies(
+            self.frequency_embedding_size, 10000, device=frequencies.device
+        )
+
+    def _apply(self, fn, recurse: bool = True) -> nn.Module:
+        """Rebuild fp32 frequencies instead of widening rounded or uninitialized values."""
+        module = super()._apply(fn, recurse=recurse)
+        self._rebuild_frequencies()
+        return module
+
+    def reset_parameters(self) -> None:
+        std = 1.0 / math.sqrt(self.frequency_embedding_size)
+        nn.init.trunc_normal_(self.linear_1.weight, std=std, a=-3 * std, b=3 * std)
+        nn.init.zeros_(self.linear_1.bias)
+        std = 1.0 / math.sqrt(self.hidden_size)
+        nn.init.trunc_normal_(self.linear_2.weight, std=std, a=-3 * std, b=3 * std)
+        nn.init.zeros_(self.linear_2.bias)
+
+    def forward(self, t: Tensor) -> Tensor:
+        # The MLP runs in fp32 like the reference's (never bf16-cast) embedder; a bf16
+        # MLP is ~3e-3 off on the conditioning vector.
+        features = timestep_embedding(t, self.frequency_embedding_size, frequencies=self._timestep_frequencies)
+        hidden = nn.functional.linear(
+            features, self.linear_1.weight.to(torch.float32), self.linear_1.bias.to(torch.float32)
+        )
+        hidden = self.act(hidden)
+        out = nn.functional.linear(
+            hidden, self.linear_2.weight.to(torch.float32), self.linear_2.bias.to(torch.float32)
+        )
+        return out.to(self.linear_1.weight.dtype)
+
+
+def add_time_conditioning(
+    hidden: Tensor,
+    sigma: Tensor,
+    embedder: TimestepEmbedder,
+    timestep_scale: float,
+    *,
+    row_weight: Tensor | None = None,
+) -> Tensor:
+    """``hidden + embedder(sigma * timestep_scale) * row_weight``.
+
+    ``row_weight`` is ``1 - condition_mask`` per row: clean conditioning frames get no
+    timestep embedding, as in the reference.
+    """
+    sigma = torch.as_tensor(sigma).to(device=hidden.device, dtype=torch.float32).reshape(-1)
+    if sigma.numel() == 1:
+        # One timestep per sample: embed once and broadcast, like the reference; an
+        # [N, F] GEMM over repeated rows accumulates differently.
+        embedding = embedder(sigma * timestep_scale).to(hidden.dtype).expand(hidden.shape[0], -1)
+    else:
+        embedding = embedder(sigma * timestep_scale).to(hidden.dtype)
+    if row_weight is not None:
+        embedding = embedding * row_weight.to(device=hidden.device, dtype=hidden.dtype).reshape(-1, 1)
+    return hidden + embedding
+
+
+# ---------------------------------------------------------------------------
+# Rectified-flow sampling & loss
+# ---------------------------------------------------------------------------
+
+
+def shift_times(t: Tensor, shift: float | Tensor | Sequence[float]) -> Tensor:
+    """Resolution shift ``shift * t / (1 + (shift - 1) * t)``; scalar or per-sample ``shift``."""
+    shift = torch.as_tensor(shift).to(device=t.device, dtype=t.dtype).reshape(-1)
+    if shift.numel() == 1:
+        shift = shift.reshape(())
+    elif shift.numel() != t.shape[0]:
+        raise ValueError(f"shift must hold 1 or {t.shape[0]} values, got {shift.numel()}")
+    else:
+        shift = shift.reshape(*t.shape)
+    return shift * t / (1 + (shift - 1) * t)
+
+
+class TrainTimeSampler:
+    """Training-time ``sigma`` sampler: ``uniform``, ``logitnormal`` or ``waver``.
+
+    ``waver`` (the video default) is ``t = 1 - u - s * (cos(pi/2 * u) ** 2 - 1 + u)``
+    with ``s = 1.29``. Draws happen in fp32 on the CPU generator, then are cast.
+    """
+
+    _WAVER_MODE_S = 1.29
+
+    def __init__(self, distribution: str = "uniform") -> None:
+        if distribution not in ("uniform", "logitnormal", "waver"):
+            raise NotImplementedError(f"Time distribution {distribution!r} is not implemented.")
+        self.distribution = distribution
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        batch_size: int,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+        generator: torch.Generator | None = None,
+        shift: float | Tensor | Sequence[float] | None = None,
+    ) -> Tensor:
+        if self.distribution == "uniform":
+            t = torch.rand((batch_size,), generator=generator)
+        elif self.distribution == "logitnormal":
+            t = torch.sigmoid(torch.randn((batch_size,), generator=generator))
+        else:
+            u = torch.rand((batch_size,), dtype=torch.float32, generator=generator)
+            t = 1.0 - u - self._WAVER_MODE_S * (torch.cos(torch.pi / 2.0 * u) ** 2 - 1 + u)
+        t = t.to(device=device, dtype=dtype)
+        if shift is not None:
+            t = shift_times(t, shift)
+        return t
+
+
+def _broadcast_sigma(sigma: Tensor | float, like: Tensor) -> Tensor:
+    """Accept a scalar, ``(batch,)``, a pre-broadcast tensor, or a per-frame ``(T, 1, 1)`` against ``(C, T, H, W)``."""
+    if not isinstance(sigma, Tensor):
+        return torch.as_tensor(sigma, dtype=like.dtype, device=like.device)
+    sigma = sigma.to(device=like.device, dtype=like.dtype)
+    if sigma.ndim == like.ndim:
+        return sigma
+    if sigma.numel() == 1:
+        return sigma.reshape(1)
+    if sigma.ndim == 1:
+        return sigma.reshape(sigma.shape[0], *([1] * (like.ndim - 1)))
+    if sigma.ndim == like.ndim - 1 and sigma.shape[0] == like.shape[1]:
+        return sigma.reshape(1, *sigma.shape)
+    raise ValueError(f"sigma shape {tuple(sigma.shape)} does not broadcast to {tuple(like.shape)}")
+
+
+def interpolate(noise: Tensor, clean: Tensor, sigma: Tensor | float) -> tuple[Tensor, Tensor]:
+    """``x_t = noise * sigma + clean * (1 - sigma)`` and ``target = noise - clean``.
+
+    A per-frame ``sigma * (1 - condition_mask)`` puts conditioning frames on the clean latent.
+    """
+    weight = _broadcast_sigma(sigma, noise)
+    return noise * weight + clean * (1 - weight), noise - clean
+
+
+def flow_matching_loss(
+    pred: Tensor | Sequence[Tensor],
+    target: Tensor | Sequence[Tensor],
+    *,
+    condition_mask: Tensor | Sequence[Tensor] | None = None,
+    loss_scale: float = 10.0,
+) -> Tensor:
+    """Mean over samples of ``(sqerr * (1 - condition_mask)).mean()``, times ``loss_scale``.
+
+    Conditioning frames stay in each sample's denominator, as in the reference.
+    """
+    preds = list(pred.unbind(0)) if isinstance(pred, Tensor) else list(pred)
+    targets = list(target.unbind(0)) if isinstance(target, Tensor) else list(target)
+    if condition_mask is None:
+        masks = [None] * len(preds)
+    else:
+        masks = list(condition_mask.unbind(0)) if isinstance(condition_mask, Tensor) else list(condition_mask)
+    if not len(preds) == len(targets) == len(masks):
+        raise ValueError(f"got {len(preds)} predictions, {len(targets)} targets and {len(masks)} masks.")
+    per_sample = []
+    for pred_i, target_i, mask_i in zip(preds, targets, masks):
+        sqerr = (pred_i - target_i) ** 2
+        noisy = torch.ones_like(sqerr) if mask_i is None else (1.0 - mask_i).expand_as(sqerr)
+        per_sample.append((sqerr * noisy).mean())
+    return torch.stack(per_sample).mean() * loss_scale
+
+
+# ---------------------------------------------------------------------------
+# Cosmos3FlowConnector OmniModule
+# ---------------------------------------------------------------------------
 
 
 def _training_action_mode(action: ConversationItem, index: int) -> str:
@@ -245,19 +484,10 @@ class TrainingMixin(TrainingModuleMixin):
 class Cosmos3FlowConnector(
     TrainingMixin,
     BaseMixin,
-    T2VInferenceMixin,
-    WamInferenceMixin,
-    ForwardDynamicsInferenceMixin,
-    InverseDynamicsInferenceMixin,
-    DenoiseMixin,
+    Cosmos3InferenceMixin,
     PretrainedOmniModule,
 ):
-    """Video projections, joint diffusion, and one inference mixin per mode.
-
-    The mode mixins sit before ``PretrainedOmniModule`` so
-    ``reset_global_inference_state`` clears each denoise slot and then reaches
-    the base reset.
-    """
+    """Video projections, joint diffusion, and inference FSMs."""
 
     config_class = Cosmos3FlowConnectorConfig
     main_input_name = "latents"
@@ -294,6 +524,14 @@ class Cosmos3FlowConnector(
     @property
     def patch_size(self) -> tuple[int, int]:
         return (self.config.latent_patch_size, self.config.latent_patch_size)
+
+    def _embed_denoise_video(self, latents: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        rows = patchify_latent(latents, self.patch_size)
+        hidden = self.proj_in(rows.to(dtype=self.proj_in.weight.dtype))
+        return add_time_conditioning(hidden, timestep, self.time_embedder, self.config.timestep_scale)
+
+    def _unpatchify_latent(self, patches: torch.Tensor, latent_shape: tuple[int, int, int, int]) -> torch.Tensor:
+        return unpatchify_latent(patches, latent_shape, self.patch_size)
 
     def embed_latent(self, latents: list[torch.Tensor], **kwargs: Any) -> Dict[str, Any]:
         """Clean ``(C, T, H, W)`` latents -> noised generation-tower rows, plus what the loss needs.
@@ -614,6 +852,16 @@ __all__ = [
     "SIGNAL_VIDEO_COMPLETE",
     "SIGNAL_WAM_COMPLETE",
     "Cosmos3FlowConnector",
+    "TimestepEmbedder",
+    "TrainTimeSampler",
+    "add_time_conditioning",
     "combine_cfg",
+    "flow_matching_loss",
+    "interpolate",
+    "patch_row_count",
+    "patchify_latent",
+    "shift_times",
+    "timestep_embedding",
+    "unpatchify_latent",
     "video_latent_shape",
 ]

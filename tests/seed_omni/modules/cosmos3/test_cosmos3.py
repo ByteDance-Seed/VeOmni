@@ -31,25 +31,27 @@ from veomni.models.seed_omni.modules.cosmos3.flow_connector.configuration import
     LATENT_SHAPE_KEY,
     Cosmos3FlowConnectorConfig,
 )
-from veomni.models.seed_omni.modules.cosmos3.flow_connector.flow_matching import flow_matching_loss
-from veomni.models.seed_omni.modules.cosmos3.flow_connector.latent_patch import patchify_latent, unpatchify_latent
-from veomni.models.seed_omni.modules.cosmos3.flow_connector.timestep_embedder import (
+from veomni.models.seed_omni.modules.cosmos3.flow_connector.modeling import (
     TimestepEmbedder,
     add_time_conditioning,
+    flow_matching_loss,
+    patchify_latent,
+    unpatchify_latent,
 )
 from veomni.models.seed_omni.modules.cosmos3.hf_layout import COSMOS3_HF_LAYOUT
 from veomni.models.seed_omni.modules.cosmos3.mot.configuration import GEN_LENGTH_KEY, Cosmos3MotConfig
-from veomni.models.seed_omni.modules.cosmos3.mot.modeling import LAST_LAYER_REASONER_ONLY_KEYS, TRAINABLE_NAME_KEYS
-from veomni.models.seed_omni.modules.cosmos3.mot.mot_rope import (
+from veomni.models.seed_omni.modules.cosmos3.mot.modeling import (
+    LAST_LAYER_REASONER_ONLY_KEYS,
+    TRAINABLE_NAME_KEYS,
     MotRope,
     build_action_position_ids,
     build_latent_grid,
     build_latent_position_ids,
+    build_packed_layout,
     build_segmented_latent_position_ids,
     build_segmented_text_position_ids,
     latent_temporal_positions,
 )
-from veomni.models.seed_omni.modules.cosmos3.mot.packed_layout import build_packed_layout
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.chat_template import Cosmos3ChatTemplate
 from veomni.models.seed_omni.modules.cosmos3.text_encoder.configuration import Cosmos3TextEncoderConfig
 from veomni.models.seed_omni.modules.cosmos3.vae.configuration import FPS_KEY, LATENT_KEY, Cosmos3VaeConfig
@@ -414,7 +416,7 @@ def test_packed_forward_matches_per_sample_forward(attn_implementation):
 
 def test_packed_veomni_eager_matches_veomni_sdpa():
     """Packed two-pass Cosmos3 MoT attention matches between ``veomni_eager`` and ``veomni_sdpa``."""
-    from veomni.models.seed_omni.modules.cosmos3.mot.mot_attention import joint_attention
+    from veomni.models.seed_omni.modules.cosmos3.mot.modeling import joint_attention
 
     eager_mot = _modules("veomni_eager")["cosmos3_mot"]
     sdpa_mot = _modules("veomni_sdpa")["cosmos3_mot"]
@@ -1474,7 +1476,7 @@ def test_droid_recipe_selects_mode_without_changing_the_graph(mode: str, monkeyp
 
     root = Path("configs/seed_omni/Cosmos3/cosmos3_nano/train")
     monkeypatch.chdir(Path(__file__).parents[4])
-    data_dir = Path("/mnt/hdfs/veomni/datasets/DROID_mini")
+    data_dir = Path("dataset/DROID_mini")
     argv = ["train_omni.py", str(root / "droid.yaml")]
     if mode == "forward_dynamics":
         argv += [

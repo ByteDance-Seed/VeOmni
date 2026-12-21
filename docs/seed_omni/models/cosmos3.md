@@ -180,7 +180,7 @@ preprocessor.
 
 ## 4. Training
 
-Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. The DROID recipe defaults to `/mnt/hdfs/veomni/datasets/DROID_mini`. The examples below override both paths for the local conversion in section 3. When switching from WAM to forward dynamics, change the shard directory, mode, checkpoint directory and run name together.
+Each run starts from `pretrained_models/Cosmos3-Nano`. Text-to-video training is optional and does not feed the action runs. The DROID recipe defaults to `dataset/DROID_mini`. When switching from WAM to forward dynamics, change the shard directory, mode, checkpoint directory and run name together.
 
 ```bash
 cfg=configs/seed_omni/Cosmos3/cosmos3_nano/train
