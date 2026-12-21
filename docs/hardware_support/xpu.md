@@ -2,7 +2,7 @@
 
 This document describes how to run VeOmni on Intel GPUs, such as Arc Pro B-Series.
 
-Intel GPU support ships in stock PyTorch: `torch.xpu` exposes the device and `xccl` provides the distributed communication backend. VeOmni selects both automatically when an Intel GPU is present and no CUDA, NPU or MLU device is, so the device-agnostic training path (FSDP2 sharding, Ulysses sequence parallel, checkpointing and profiling) applies as-is. Expert parallelism is not supported on XPU.
+Intel GPU support ships in stock PyTorch: `torch.xpu` exposes the device and `xccl` provides the distributed communication backend. VeOmni selects both automatically when an Intel GPU is present and no CUDA, NPU or MLU device is, so the device-agnostic training path (FSDP2 sharding, Ulysses sequence parallel, checkpointing and profiling) applies as-is. Expert parallelism works with the `eager` and `fused_triton` MoE rows; see the `CCL_BUFFER_CACHE=0` note under Known Limitations.
 
 ## Install
 
