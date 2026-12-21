@@ -25,6 +25,7 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGener
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.tiny_configs import tiny_gemma4_config, tiny_gemma4_text_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from tests.tools.common_utils import ieee_fp32_matmul
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.data import MainCollator
 from veomni.models import get_model_class
@@ -33,6 +34,16 @@ from veomni.utils.device import get_device_type
 
 
 _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.fixture(autouse=True)
+def _exact_fp32_matmul():
+    """Keep fp32 HF parity tests on IEEE matmuls when the host enables TF32."""
+    if not torch.cuda.is_available():
+        yield
+        return
+    with ieee_fp32_matmul():
+        yield
 
 
 def _on_device(data):

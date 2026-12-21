@@ -42,6 +42,7 @@ from tests.models.compare import (
 )
 from tests.models.tiny_configs import tiny_gemma4_text_config as _tiny_config
 from tests.ops.tol import EAGER_ATOL, EAGER_GRAD_ATOL, EAGER_GRAD_RTOL, EAGER_RTOL
+from tests.tools.common_utils import ieee_fp32_matmul
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.models import build_config, build_foundation_model, get_model_class
 from veomni.models.checkpoint.convert import (
@@ -56,6 +57,16 @@ from veomni.utils.device import get_device_type
 
 
 _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.fixture(autouse=True)
+def _exact_fp32_matmul():
+    """Keep fp32 HF parity tests on IEEE matmuls when the host enables TF32."""
+    if not torch.cuda.is_available():
+        yield
+        return
+    with ieee_fp32_matmul():
+        yield
 
 
 def _build_ours(config: Gemma4TextConfig, ops: SimpleNamespace | None = None):
