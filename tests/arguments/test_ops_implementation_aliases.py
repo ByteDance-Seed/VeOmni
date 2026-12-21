@@ -66,22 +66,22 @@ def test_fused_mlu_triton_resolves_to_fused_triton(warnings: list[str], monkeypa
 
 
 @pytest.mark.parametrize(
-    ("mlu", "apex", "expected"),
-    [(False, False, "fused_quack"), (True, True, "fused_mlu"), (True, False, "fused_triton")],
+    ("mlu", "apex", "xpu", "expected"),
+    [
+        (False, False, False, "fused_quack"),
+        (True, True, False, "fused_mlu"),
+        (True, False, False, "fused_triton"),
+        (False, False, True, "fused_triton"),
+    ],
 )
 def test_legacy_fused_moe_resolves_per_host(
-    mlu: bool, apex: bool, expected: str, warnings: list[str], monkeypatch: pytest.MonkeyPatch
+    mlu: bool, apex: bool, xpu: bool, expected: str, warnings: list[str], monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(import_utils, "is_torch_mlu_available", lambda: mlu)
     monkeypatch.setattr(import_utils, "is_apex_mlu_available", lambda: apex)
+    monkeypatch.setattr(device, "IS_XPU_AVAILABLE", xpu)
     assert OpsImplementationConfig(moe_implementation="fused").moe_implementation == expected
     assert len(warnings) == 1 and expected in warnings[0]
-
-
-def test_legacy_fused_moe_resolves_to_fused_triton_on_xpu(warnings: list[str], monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(device, "IS_XPU_AVAILABLE", True)
-    assert OpsImplementationConfig(moe_implementation="fused").moe_implementation == "fused_triton"
-    assert len(warnings) == 1 and "fused_triton" in warnings[0]
 
 
 @pytest.mark.parametrize("on_npu", [False, True], ids=["gpu", "npu"])
