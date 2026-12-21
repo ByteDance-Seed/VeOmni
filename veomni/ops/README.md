@@ -50,7 +50,7 @@ when the selected implementation runs.
 | `rope` | `full`, `partial`, `interleave`, `mrope`, `deepseek_v4`, `wan` | `eager`, `liger_kernel`, `torch_npu`, and `triton` where supported; `full` also accepts rank-3 vision layout |
 | `gated_mlp` | `standard`, `geglu` | `eager`, `liger_kernel`; `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`) and `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100) are `standard` only. `liger_kernel` computes SiLU on `standard` and GELU-tanh on `geglu` — the variant fixes the activation, so it is not a choice on that row. `standard` rows take the MLP **module** (`op(self, x, activation=..., swiglu_limit=..., clamp_dtype=...)`) and pick weights or projections themselves. Optional `swiglu_limit` / `clamp_dtype` (`fp32` default for DeepSeek-V4 eager, or `input` for HF GLM-5) are **`standard` only** — `geglu` wrappers accept only `activation=` and raise on those clamp kwargs. Quantizing `standard` rows (`qat`, `torchao`) default to `clamp_dtype="input"` (model dtype) while honoring explicit `clamp_dtype="fp32"`; `deepgemm` always clamps in the model dtype and refuses `clamp_dtype!="input"` when `swiglu_limit` is set |
 | `linear` | `standard`, `grouped` | `eager`, `qat` (`dtype=fp8`, SM90+), `torchao` (`dtype=fp8`, `mxfp8`, `nvfp4`, or `mxfp4`, `standard` only), `deepgemm` (native FP8 GEMM, `dtype=fp8`, SM90/SM100). Rows take the projection **module** (`op(self.q_a_proj, x)`), not a weight tensor. A non-quantizing row calls the module, so adapters work; `qat`, `torchao` and `deepgemm` read `weight` and therefore **refuse** a LoRA-wrapped projection — use `eager` for adapter training |
-| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_mlu` as supported by the variant |
+| `moe_experts` | `standard`, `gpt_oss`, `kimi_k3`, `swiglu_oai` | `eager`, `fused_triton`, `fused_quack`, `qat` (`dtype=fp8` or `fp4`), `deepgemm` (standard, SM90/SM100), `fused_npu` (also the `kimi_k3` Situ experts), `fused_hyper_megamoe` (standard, Ascend), `fused_mlu` as supported by the variant |
 | `moe_experts_lora` | `independent`, `shared` | `eager`, `fused_triton`, `fused_npu` |
 | `cross_entropy_loss` | `standard`, `weighted` | `eager`, `chunk_loss`, `liger_kernel` (`standard` only) |
 | `token_logprobs` | `standard` | `eager`, `flash_attn` (GPU Triton cross-entropy), `torch_npu` (Ascend NPU cross-entropy) |
@@ -65,6 +65,23 @@ when the selected implementation runs.
 | `qsa_indexer` | `standard` | `eager` |
 | `minimax_sparse_indexer` | `standard` | `eager` |
 | `minimax_sparse_attention` | `standard` | `eager`, `torch_npu` (Ascend default) |
+
+### Hyper MegaMoE
+
+Install and activate HyperMulticore as described in the [MegaMoE setup guide](../../docs/usage/ops.md#hyper-megamoe).
+
+Select MegaMoE in the training YAML and use the usual VeOmni launch command.
+
+```yaml
+model:
+  ops_implementation:
+    moe_implementation: fused_hyper_megamoe
+```
+
+This backend supports BF16 SwiGLU experts with merged gate/up weights and no
+clamping on Ascend. This integration requires EP > 1.
+
+### Other backend notes
 
 The MLU `liger_kernel` rows reuse the CUDA adapters and use
 `MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon
