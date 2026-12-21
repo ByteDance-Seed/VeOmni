@@ -54,6 +54,9 @@ same wiring E2 validated; the operator registers no autograd kernel itself.
 
 from __future__ import annotations
 
+import importlib.util
+from functools import lru_cache
+
 import torch
 from torch import Tensor
 
@@ -80,13 +83,29 @@ def _cann():
     return _CANN
 
 
+@lru_cache(maxsize=1)
+def _supports_sparse_index_rows() -> bool:
+    """Return whether this CANN exposes the TND sparse-row FlashMLA contract.
+
+    GLM needs ``ori_mask_mode=0`` with per-row ``ori_topk_length`` so the index
+    list is the only visibility source. CANN 9.1 ships the flat
+    ``ops/sparse_flash_mla.py``: on A2/A3 it accepts only ``ori_mask_mode=4``
+    (a fixed sliding window) and reserves ``ori_topk_length``. The tree-layout
+    op (validated on CANN 9.3.0 weekly B086) supports the sparse-row contract.
+    """
+    try:
+        return importlib.util.find_spec("cann_ops_transformer.ops.attention") is not None
+    except (ImportError, AttributeError, ValueError):
+        return False
+
+
 def is_available() -> bool:
-    """Return whether the installed CANN exposes sparse FlashMLA."""
+    """Return whether the installed CANN exposes the GLM sparse FlashMLA contract."""
     try:
         ops = _cann()
     except (ImportError, AttributeError):
         return False
-    return all(
+    if not all(
         callable(getattr(ops, name, None))
         for name in (
             "sparse_flash_mla_metadata",
@@ -94,7 +113,9 @@ def is_available() -> bool:
             "sparse_flash_mla_grad_metadata",
             "sparse_flash_mla_grad",
         )
-    )
+    ):
+        return False
+    return _supports_sparse_index_rows()
 
 
 def _metadata_dict(lengths: Tensor, cu: Tensor, max_len: int) -> dict:
@@ -138,6 +159,13 @@ class _SparseFlashMla(torch.autograd.Function):
     ) -> Tensor:
         """Run the forward kernel over canonical TND inputs and keep its context."""
         ops = _cann()
+        if not _supports_sparse_index_rows():
+            raise RuntimeError(
+                "cann GLM sparse attention requires a CANN build with TND sparse FlashMLA "
+                "(ori_mask_mode=0 + ori_topk_length; validated on CANN 9.3.0 weekly B086). "
+                "CANN 9.1 only supports ori_mask_mode=4 on A2/A3; "
+                "use dsa_attention_implementation='eager' or upgrade CANN."
+            )
         heads = q.shape[1]
         meta = ops.sparse_flash_mla_metadata(heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, max_len))
         sinks = torch.full((heads,), float("-inf"), dtype=torch.float32, device=q.device)

@@ -77,6 +77,7 @@ class _FakeOps:
 def fake_ops(monkeypatch: pytest.MonkeyPatch) -> _FakeOps:
     ops = _FakeOps()
     monkeypatch.setattr(cann_attention, "_cann", lambda: ops)
+    monkeypatch.setattr(cann_attention, "_supports_sparse_index_rows", lambda: True)
     return ops
 
 
@@ -282,13 +283,25 @@ def test_cann_row_detects_the_optional_sparse_flash_mla_ops(monkeypatch):
         sparse_flash_mla_grad=lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(cann_attention, "_cann", lambda: fake_ops)
+    monkeypatch.setattr(cann_attention, "_supports_sparse_index_rows", lambda: True)
     assert cann_attention.is_available() is True
+
+    # CANN 9.1 exposes the four ops but only supports the fixed-window mask mode.
+    monkeypatch.setattr(cann_attention, "_supports_sparse_index_rows", lambda: False)
+    assert cann_attention.is_available() is False
+
+
+def test_wrapper_rejects_cann_without_tnd_sparse_rows(fake_ops: _FakeOps, monkeypatch):
+    monkeypatch.setattr(cann_attention, "_supports_sparse_index_rows", lambda: False)
+    with pytest.raises(RuntimeError, match="ori_mask_mode=0"):
+        cann_attention.wrapper(*_inputs())
+    assert fake_ops.calls == []
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="accelerator"))
 @pytest.mark.skipif(
     not IS_NPU_AVAILABLE or not cann_attention.is_available(),
-    reason="needs Ascend NPU and cann_ops_transformer sparse FlashMLA",
+    reason="needs Ascend NPU and cann_ops_transformer TND sparse FlashMLA (ori_mask_mode=0)",
 )
 @pytest.mark.parametrize("seq_len", [256, 512], ids=["below_two_pools", "two_pools"])
 @pytest.mark.parametrize("topk", [8, 64], ids=["topk8", "topk64"])
