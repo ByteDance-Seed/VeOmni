@@ -285,8 +285,6 @@ class SwapTensor:
         self.stat = "device"
         self.key = key
         self._deferred_free = False
-        self._restore_owner = None
-        self._record_consumers = False
 
         self.d2h_event = create_event()
         self.h2d_event = create_event()
@@ -307,10 +305,6 @@ class SwapTensor:
         self.tensor_cpu = None
         self._host_buffer_released = True
         if self.stat == "h2d":
-            # A prefetch may be discarded without ever reaching unpack. Order reuse
-            # of the destination on its allocation stream after the outstanding copy.
-            if self._restore_owner is not None:
-                self._restore_owner.wait_event(self.h2d_event)
             buffer._last_swap_event = self.h2d_event
         self.pool.release(buffer, key)
 
@@ -372,25 +366,22 @@ class SwapTensor:
         Tags the host buffer with the copy's event, so the pool knows the buffer is
         still being read until that event fires.
         """
+        if self.stat == "h2d":
+            return
         if self.stat != "host":
             return
-        # Native CUDA can track consumers of a swap-stream allocation. Otherwise
-        # allocate on the requesting stream before handing the storage to the copy.
-        self._record_consumers = is_caching_allocator_active()
-        if not self._record_consumers:
-            self._restore_owner = get_current_stream()
+        backward_event = create_event()
+        backward_event.record()
+
         with torch.no_grad():
-            with switch_to_specified_stream(h2d_stream if self._record_consumers else self._restore_owner):
+            with switch_to_specified_stream(h2d_stream):
+                h2d_stream.wait_event(backward_event)
                 restored = torch.empty_strided(
                     self.size,
                     self.stride,
                     dtype=self.tensor_cpu.dtype,
                     device=self.tensor.device,
                 )
-            backward_event = create_event()
-            backward_event.record()
-            with switch_to_specified_stream(h2d_stream):
-                h2d_stream.wait_event(backward_event)
                 restored.copy_(self.tensor_cpu, non_blocking=True)
                 self.tensor.set_(restored.untyped_storage(), 0, self.size, self.stride)
                 self.h2d_event.record()
@@ -504,20 +495,8 @@ def _unpack_swap_tensor(manager, swap_tensor, *, prefetch: bool) -> torch.Tensor
     h2d_stream = manager.swap_stream
     swap_tensor.launch_h2d(h2d_stream)
 
-    consumer = get_current_stream()
+    get_current_stream().wait_event(swap_tensor.h2d_event)
     swap_tensor.release_host_buffer()
-    restored = swap_tensor.tensor
-    owner = swap_tensor._restore_owner
-    if swap_tensor._record_consumers:
-        # Record every consumer, including repeated unpacks of a retained graph.
-        consumer.wait_event(swap_tensor.h2d_event)
-        restored.record_stream(consumer)
-    elif owner is not None and owner != consumer:
-        # The owner already waits in release_host_buffer. For another stream,
-        # order reuse of the source after the consumer's private copy.
-        consumer.wait_event(swap_tensor.h2d_event)
-        restored = restored.clone()
-        owner.wait_stream(consumer)
     swap_tensor.stat = "device"
 
     if manager.exist(swap_tensor.key):
@@ -525,7 +504,7 @@ def _unpack_swap_tensor(manager, swap_tensor, *, prefetch: bool) -> torch.Tensor
         if prefetch:
             block_idx, _tensor_idx = swap_tensor.key.split("_")
             manager.prefetch_get(int(block_idx), h2d_stream, d2h_stream)
-    return restored
+    return swap_tensor.tensor
 
 
 def reset_async_activation_offload(model):

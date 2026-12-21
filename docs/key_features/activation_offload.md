@@ -292,14 +292,11 @@ lifecycle across GPU and CPU:
    async allocator, `PYTORCH_NO_CUDA_MEMORY_CACHING`, foreign storage
    (`from_numpy` / `from_dlpack` / `frombuffer`) and copy-on-write tensors
    (`torch._lazy_clone`).
-4. **H2D (launch_h2d):** The swap stream copies the pinned CPU buffer into
-   device storage with the saved size and stride. With the native CUDA caching
-   allocator the swap stream owns the storage. Otherwise the requesting compute
-   stream owns it. The host buffer is tagged with the copy's `h2d_event`.
-5. **Wait H2D:** Each consumer waits for the copy before reading. Native CUDA
-   records every consuming stream on the restored tensor. Other backends order
-   reuse on the requesting stream after the copy, even for abandoned prefetches.
-   A different consuming stream gets a private copy.
+4. **H2D (launch_h2d):** On the swap stream, allocate new device storage with the
+   saved size/stride, copy from the pinned CPU buffer (non-blocking), and bind
+   the tensor to that restored storage. Record an `h2d_event`, also stored on the
+   host buffer as `_last_swap_event`.
+5. **Wait H2D:** The default stream waits on `h2d_event` before accessing the tensor.
 
 State transitions: `device` → (D2H) → `host` → (H2D) → `device`
 

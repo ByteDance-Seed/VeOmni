@@ -60,14 +60,21 @@ def _load_dsv4_toy_config(**ops_overrides):
 
 
 def _accelerator_device_count() -> int:
-    """Count local cards without querying scheduler capabilities for unknown backends.
+    """Devices this suite can run on: the runner's own accelerator cards.
 
-    The MLU workers run the patched module directly with eager DSA.
+    Context parallelism is admitted on CUDA, MLU and Ascend for `deepseek_v4`,
+    whose DSA operators may be `eager` or `cann`, and these workers build the
+    backend's patched module directly, so a plain device count is the right
+    eligibility test. A CPU-only host reports 0 and skips, as does a non-MLU backend the
+    scheduler does not model -- asking for its capabilities would raise, and this
+    helper feeds a skip decorator, so it runs during collection.
     """
     backend = get_device_type()
     if backend == "mlu":
         return get_torch_device().device_count()
-    return runner_device_count() if backend in SCHEDULED_BACKENDS else 0
+    if backend not in SCHEDULED_BACKENDS:
+        return 0
+    return runner_device_count()
 
 
 def _all_devices_sm90_or_above() -> bool:
