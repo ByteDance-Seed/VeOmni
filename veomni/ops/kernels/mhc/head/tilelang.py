@@ -38,9 +38,7 @@ def wrapper(
     if hidden_streams.device.type == "npu":
         require_tilelang_input(hidden_streams, hc_mult)
         with torch.amp.autocast(device_type=hidden_streams.device.type, enabled=False):
-            flat = VeomniOp("rms_norm", "unweighted", "torch_npu")(
-                hidden_streams.flatten(2).float(), eps=norm_eps
-            )
+            flat = VeomniOp("rms_norm", "unweighted", "torch_npu")(hidden_streams.flatten(2).float(), eps=norm_eps)
             mixes = F.linear(flat, fn.float())
             pre = tile_kernels_head_compute_mix(mixes, scale, base, hc_eps)
         return tile_kernels_collapse(hidden_streams, pre)

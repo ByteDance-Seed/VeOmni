@@ -37,6 +37,7 @@ from ...seed_omni.modules.deepseek_v41 import hf_layout
 from ...seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import DeepseekV41LlmConverter
 from ...seed_omni.modules.deepseek_v41.ngram.modeling import create_ngram_table_converter
 
+
 _NGRAM_PREFIX = "model.ngram."
 
 

@@ -146,12 +146,7 @@ def _select_bsnd(
         query_offset,
         query.device,
     )
-    k_in = (
-        index_k[:, :prefix_len]
-        .to(torch.bfloat16)
-        .clone(memory_format=torch.contiguous_format)
-        .unsqueeze(2)
-    )
+    k_in = index_k[:, :prefix_len].to(torch.bfloat16).clone(memory_format=torch.contiguous_format).unsqueeze(2)
     indices, _ = _ops().lightning_indexer(
         query.to(torch.bfloat16).contiguous(),
         k_in,
@@ -307,9 +302,7 @@ def wrapper(
         emitted = torch.empty((batch, seq_len, 0), dtype=torch.bool, device=device) if is_candidate_source else None
         return topk_idxs, student, emitted
 
-    num_blocks = (
-        (compressed_len + candidate_block_size - 1) // candidate_block_size if candidate_block_size > 0 else 0
-    )
+    num_blocks = (compressed_len + candidate_block_size - 1) // candidate_block_size if candidate_block_size > 0 else 0
     needs_two_stage_pruning = (
         (is_candidate_source or candidates is not None)
         and candidate_block_size > 0
@@ -357,8 +350,10 @@ def wrapper(
             block_ids = torch.arange(num_blocks, device=device, dtype=torch.int32)
             b_start = block_ids * candidate_block_size
             b_end = b_start + candidate_block_size
-            emitted = ((b_end > range_starts.unsqueeze(-1)) & (b_start < range_ends.unsqueeze(-1))).unsqueeze(0).expand(
-                batch, -1, -1
+            emitted = (
+                ((b_end > range_starts.unsqueeze(-1)) & (b_start < range_ends.unsqueeze(-1)))
+                .unsqueeze(0)
+                .expand(batch, -1, -1)
             )
 
     student = _compute_student_scores(query, index_k, weights, topk_idxs) if return_scores else None

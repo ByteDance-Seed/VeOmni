@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Monolithic HuggingFace-style processor for DeepSeek-V4.1 multimodal SFT."""
+"""Monolithic HuggingFace-style processor for DeepSeek-V4.1 multimodal SFT/RL."""
 
 from __future__ import annotations
 
@@ -24,10 +24,12 @@ import torch
 from PIL import Image
 from transformers import AutoTokenizer, BatchFeature, ProcessorMixin
 
+from ...seed_omni.modules.deepseek_v41.text_encoder.chat_template import DeepseekV41ChatTemplate
 from ...seed_omni.modules.deepseek_v41.vision.processing import (
     DeepseekV41VisionImageProcessor,
     num_image_tokens,
 )
+from ...seed_omni.utils.conversation import ConversationItem
 
 
 DEFAULT_IMAGE_TOKEN = "<｜deepseek_image｜>"
@@ -53,26 +55,90 @@ def _load_pil_image(item: Any) -> Image.Image:
     raise TypeError(f"Unsupported image input type for DeepseekV41Processor: {type(item)!r}")
 
 
-def _extract_images_and_clean_messages(
+def _openai_messages_to_conversation_items(
     conversation: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """Strip image payloads into a flat PIL list while preserving template placeholders."""
-    cleaned: list[dict[str, Any]] = []
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[ConversationItem], list[Image.Image]]:
+    """Convert OpenAI-format messages into SeedOmni ``ConversationItem`` rows + PIL images.
+
+    The released DeepSeek-V4.1 checkpoint has no Jinja ``chat_template``, so the
+    processor routes through :class:`DeepseekV41ChatTemplate` instead of
+    ``tokenizer.apply_chat_template``.
+    """
+    items: list[ConversationItem] = []
     images: list[Image.Image] = []
+    system_meta_seeded = False
+
     for msg in conversation:
+        role = str(msg.get("role") or "user")
         content = msg.get("content")
+        meta: dict[str, Any] = {}
+
+        if role == "tool":
+            # Tool results are user-side text with ``tool_result`` meta.
+            text = content if isinstance(content, str) else ""
+            if isinstance(content, list):
+                text = "".join(
+                    str(part.get("text", ""))
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+            items.append(ConversationItem(type="text", value=text, role="user", meta={"tool_result": text}))
+            continue
+
+        if role == "system" and not system_meta_seeded:
+            if tools is not None:
+                meta["tools"] = tools
+            if msg.get("response_format") is not None:
+                meta["response_format"] = msg["response_format"]
+            system_meta_seeded = True
+
+        if role == "assistant":
+            if msg.get("reasoning_content") is not None:
+                meta["reasoning_content"] = msg["reasoning_content"]
+            if msg.get("tool_calls") is not None:
+                meta["tool_calls"] = msg["tool_calls"]
+
         if isinstance(content, list):
-            new_content = []
+            first_text_meta = dict(meta)
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "image":
                     images.append(_load_pil_image(part))
-                    new_content.append({"type": "image"})
-                else:
-                    new_content.append(part)
-            cleaned.append({**msg, "content": new_content})
+                    items.append(ConversationItem(type="image", value=None, role=role if role != "system" else "user"))
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    items.append(
+                        ConversationItem(
+                            type="text",
+                            value=str(part.get("text", "")),
+                            role=role,
+                            meta=first_text_meta,
+                        )
+                    )
+                    first_text_meta = {}
+                elif isinstance(part, str):
+                    items.append(ConversationItem(type="text", value=part, role=role, meta=first_text_meta))
+                    first_text_meta = {}
         else:
-            cleaned.append(msg)
-    return cleaned, images
+            items.append(ConversationItem(type="text", value=str(content or ""), role=role, meta=meta))
+
+    if tools is not None and not system_meta_seeded:
+        items.insert(0, ConversationItem(type="text", value="", role="system", meta={"tools": tools}))
+
+    return items, images
+
+
+def _conversation_items_to_text(items: list[ConversationItem], image_token: str) -> str:
+    """Join templated items back to a string; image rows become ``image_token`` placeholders."""
+    parts: list[str] = []
+    for item in items:
+        if item.is_dummy:
+            continue
+        if item.type == "image":
+            parts.append(image_token)
+        elif item.type == "text":
+            parts.append(str(item.value))
+    return "".join(parts)
 
 
 class DeepseekV41Processor(ProcessorMixin):
@@ -106,6 +172,11 @@ class DeepseekV41Processor(ProcessorMixin):
             image_token = resolved if isinstance(resolved, str) and resolved else DEFAULT_IMAGE_TOKEN
         self.image_token = image_token
         self.chat_template = getattr(tokenizer, "chat_template", None)
+        # Deterministic RL/inference templating: never randomly drop history reasoning.
+        self._veomni_chat_template = DeepseekV41ChatTemplate(
+            tokenizer,
+            history_reasoning_drop_rate=0.0,
+        )
 
     @classmethod
     def from_pretrained(
@@ -224,26 +295,19 @@ class DeepseekV41Processor(ProcessorMixin):
         tools: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> Any:
+        del chat_template, kwargs  # Released checkpoint has no Jinja template to override.
         is_batched = bool(conversation) and isinstance(conversation[0], (list, tuple))
         conversations = list(conversation) if is_batched else [conversation]
 
         rendered_texts: list[str] = []
         all_images: list[Image.Image] = []
-        template_kwargs = dict(kwargs)
-        if chat_template is not None:
-            template_kwargs["chat_template"] = chat_template
-        if tools is not None:
-            template_kwargs["tools"] = tools
-
         for conv in conversations:
-            clean_conv, conv_images = _extract_images_and_clean_messages(list(conv))
-            rendered = self.tokenizer.apply_chat_template(
-                clean_conv,
-                tokenize=False,
+            items, conv_images = _openai_messages_to_conversation_items(list(conv), tools=tools)
+            templated = self._veomni_chat_template.apply_chat_template(
+                items,
                 add_generation_prompt=add_generation_prompt,
-                **template_kwargs,
             )
-            rendered_texts.append(rendered)
+            rendered_texts.append(_conversation_items_to_text(templated, self.image_token))
             all_images.extend(conv_images)
 
         if not tokenize:

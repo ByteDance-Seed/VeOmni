@@ -361,7 +361,12 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
                     digest.update(str(item.value)[:512].encode("utf-8", errors="ignore"))
         return int.from_bytes(digest.digest(), "big") / 2**64 < rate
 
-    def apply_chat_template(self, sample: list[ConversationItem]) -> list[ConversationItem]:
+    def apply_chat_template(
+        self,
+        sample: list[ConversationItem],
+        *,
+        add_generation_prompt: bool = True,
+    ) -> list[ConversationItem]:
         turns, dummies = self._group_turns(sample)
         thinking_mode, effort = self._sample_options(sample)
         last_user = self._last_user_turn(turns)
@@ -393,6 +398,11 @@ class DeepseekV41ChatTemplate(TextEncoderChatTemplate):
                 raise ValueError(f"DeepSeek-V4.1 text encoder got an unknown role {turn.role!r}")
 
             if self._emits_assistant_header(turns, index):
+                # Trailing user/system turn: inference appends `<｜Assistant｜><think>`.
+                # SFT/RL that already ends on the user turn can disable that prompt.
+                is_trailing_prompt = index + 1 >= len(turns)
+                if is_trailing_prompt and not add_generation_prompt:
+                    continue
                 next_turn = turns[index + 1] if index + 1 < len(turns) else None
                 out.append(
                     self._build_conversation_item(
