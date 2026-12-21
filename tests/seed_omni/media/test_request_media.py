@@ -325,14 +325,15 @@ def test_a_pixel_tensor_is_refused_rather_than_silently_reinterpreted():
 
 
 def test_every_modality_that_can_be_read_can_be_written():
-    """``MEDIA_SAVERS`` is keyed like ``MEDIA_FETCHERS``.
+    """Every fetcher has a saver. Action is written at inference and has no fetcher.
 
-    A modality added to one table and not the other either decodes into items
-    ``finalize`` silently skips, or writes items nothing could have read back.
+    Training places the action tensor on the sample, so nothing decodes an
+    action ref. A generated action is still saved through ``MEDIA_SAVERS``.
     """
     from veomni.data.seed_omni.utils.media import MEDIA_FETCHERS, MEDIA_SAVERS
 
-    assert set(MEDIA_SAVERS) == set(MEDIA_FETCHERS)
+    assert set(MEDIA_FETCHERS) <= set(MEDIA_SAVERS)
+    assert set(MEDIA_SAVERS) - set(MEDIA_FETCHERS) == {"action"}
 
 
 def test_a_generated_image_round_trips_as_pil_or_as_the_loaders_tensor(tmp_path):

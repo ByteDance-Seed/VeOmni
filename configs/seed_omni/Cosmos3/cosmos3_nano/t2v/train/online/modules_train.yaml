@@ -1,0 +1,29 @@
+# T2V omits action weights and recomputes only the MoT. To train both towers,
+# enable train_joint_reasoner on both the text encoder and the MoT.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator: {gradient_checkpointing: {enable: false}}
+  model_config:
+    train_joint_reasoner: false
+    max_sequence_length: 2048
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator: {gradient_checkpointing: {enable: false}}
+  processor_config:
+    # sample_fps frames per second of clip, aligned to 4k+1 (k+1 latent frames) within
+    # [min_frames, max_frames], read as a fixed-stride prefix of the source clip.
+    sample_fps: 5
+    min_frames: 5
+    max_frames: 117
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+  model_config:
+    train_joint_reasoner: false
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator: {gradient_checkpointing: {enable: false}}
+  model_config:
+    loss_scale: 1.0
+    resolution: "256"

@@ -5,6 +5,8 @@ null``, no ``max_frames``) with its timeline. What is Cosmos3's own business
 happens here, on the CPU, before ``dyn_bsz`` prices the sample — the same frames,
 pixels and price the DiT port computed:
 
+* stitch the DROID wrist and two exterior views into one clip. Other clips
+  and cached latents stay separate;
 * keep ``duration * sample_fps`` frames, aligned to ``frame_factor * k +
   frame_factor_remainder`` within ``[min_frames, max_frames]``, as a fixed-stride
   prefix of the source clip, padded with the last frame when it is too short;
@@ -16,7 +18,7 @@ pixels and price the DiT port computed:
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -25,8 +27,7 @@ from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
 from ...module_processing_base import ModulePreprocessorBase
-from ..item_meta import FPS_KEY, LATENT_KEY
-from .configuration import Cosmos3VaeConfig
+from .configuration import FPS_KEY, LATENT_KEY, Cosmos3VaeConfig
 
 
 # What a sample costs beyond its prompt and its latent patches, as the reference's
@@ -53,8 +54,16 @@ def prefix_frame_indices(
     frame 0, like cosmos-framework's SFT reader (``frame_selection_mode="first"``).
     A stride that runs off a short clip leaves fewer frames than counted, and the
     shortfall is padded rather than filled with duplicate indices.
+
+    A window already at ``fps`` keeps its decoded length before the ``4k+1``
+    floor. Action training asks for that many timestamps and encodes them as
+    they are. ``total / video_fps * fps`` for a container rate one ulp above
+    ``fps`` falls just short of ``total``, and the floor then drops four frames.
     """
-    count = max(total_frames / video_fps * fps, math.ceil((min_frames - remainder) / factor) * factor + remainder)
+    raw_count = total_frames / video_fps * fps
+    if math.isclose(video_fps, fps, rel_tol=1e-12):
+        raw_count = float(total_frames)
+    count = max(raw_count, math.ceil((min_frames - remainder) / factor) * factor + remainder)
     count = min(count, int((max_frames - remainder) // factor) * factor + remainder)
     count = int((count - remainder) // factor) * factor + remainder
     count = int(max(1, count, remainder if remainder > 0 else factor))
@@ -66,16 +75,26 @@ def prefix_frame_indices(
 
 
 class Cosmos3VaePreprocessor(ModulePreprocessorBase):
-    def __init__(self, config: Cosmos3VaeConfig, **kwargs: Any) -> None:
-        del kwargs
+    def __init__(
+        self,
+        config: Cosmos3VaeConfig,
+        *,
+        sample_fps: float = 5.0,
+        min_frames: int = 5,
+        max_frames: int = 117,
+        frame_factor: int = 4,
+        frame_factor_remainder: int = 1,
+    ) -> None:
+        if not 0 <= frame_factor_remainder < frame_factor:
+            raise ValueError(f"frame_factor_remainder must be in [0, {frame_factor}), got {frame_factor_remainder}.")
         self.spatial_scale = config.spatial_scale
         self.temporal_scale = config.temporal_scale
         self.latent_patch_size = config.latent_patch_size
-        self.sample_fps = config.sample_fps
-        self.min_frames = config.min_frames
-        self.max_frames = config.max_frames
-        self.frame_factor = config.frame_factor
-        self.frame_factor_remainder = config.frame_factor_remainder
+        self.sample_fps = sample_fps
+        self.min_frames = min_frames
+        self.max_frames = max_frames
+        self.frame_factor = frame_factor
+        self.frame_factor_remainder = frame_factor_remainder
 
     @classmethod
     def from_pretrained(
@@ -94,6 +113,8 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
         **kwargs: Any,
     ) -> None:
         del inference, kwargs
+        for sample in conversation_list or []:
+            self._stitch_cameras(sample)
         for item in iter_desired_items(conversation_list or [], types=["video"]):
             if item.meta.get(LATENT_KEY):
                 # Replayed from the offline cache: already a latent, already priced.
@@ -103,7 +124,39 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             item.meta[FPS_KEY] = fps
             item.meta[_OMNI_TOKEN_LEN] = self.token_count(tuple(frames.shape))
 
-    def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, Optional[float]]:
+    @staticmethod
+    def _stitch_cameras(sample: list[ConversationItem]) -> None:
+        """Keep the wrist timeline and place the two half-size exterior views below it."""
+        videos = [item for item in sample if item.type == "video"]
+        if not any("droid_camera" in item.meta for item in videos) or any(
+            item.meta.get(LATENT_KEY) for item in videos
+        ):
+            return
+        views = {item.meta.get("droid_camera"): item for item in videos}
+        if len(videos) != 3 or views.keys() != {"wrist", "exterior_1", "exterior_2"}:
+            raise ValueError("DROID needs exactly one wrist and two distinct exterior cameras.")
+        wrist = views["wrist"]
+        frames = wrist.value.video
+        if frames.ndim != 4 or frames.shape[1] != 3:
+            raise ValueError(f"Expected DROID wrist frames [T, 3, H, W], got {tuple(frames.shape)}.")
+        height, width = frames.shape[-2:]
+        if height < 2 or width < 2 or width % 2:
+            raise ValueError(f"Cannot tile two half-width cameras below DROID wrist frames of size {(height, width)}.")
+        size = (round(height / 2), width // 2)
+        lower = []
+        for name in ("exterior_1", "exterior_2"):
+            view = views[name].value.video
+            if view.ndim != 4 or view.shape[:2] != frames.shape[:2]:
+                raise ValueError(f"DROID {name} must match the wrist frame and channel counts.")
+            if view.shape[-2:] != size:
+                view = F.interpolate(view.float(), size=size, mode="bilinear", align_corners=False)
+                view = view.round().clamp(0, 255).to(torch.uint8)
+            lower.append(view)
+        wrist.value.video = torch.cat([frames, torch.cat(lower, dim=-1)], dim=-2)
+        del wrist.meta["droid_camera"]
+        sample[:] = [item for item in sample if item.type != "video" or item is wrist]
+
+    def select_frames(self, item: ConversationItem) -> tuple[torch.Tensor, float | None]:
         """The kept ``(T, C, H, W)`` frames and their rate (source fps / stride), which the mRoPE spaces them by.
 
         As cosmos-framework's SFT reader: ``fps = original_fps / temporal_interval``.
@@ -121,6 +174,12 @@ class Cosmos3VaePreprocessor(ModulePreprocessorBase):
             factor=self.frame_factor,
             remainder=self.frame_factor_remainder,
         )
+        expected = item.meta.get("window_frames")
+        if expected is not None and (pad_count or indices != list(range(expected))):
+            raise ValueError(
+                f"The action window requires {expected} consecutive source frames, but the VAE selected "
+                f"{len(indices)} frames with {pad_count} padding. Check sample_fps, min_frames and max_frames."
+            )
         decoded = {int(source): position for position, source in enumerate(metadata.frames_indices)}
         missing = [index for index in indices if index not in decoded]
         if missing:

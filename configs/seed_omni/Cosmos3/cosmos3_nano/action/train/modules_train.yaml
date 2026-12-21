@@ -1,0 +1,33 @@
+# Both DROID modes recompute only the MoT. The connector supplies the shared
+# noise schedule, resolution shifts and sampling seed.
+cosmos3_text_encoder:
+  model_path: cosmos3_text_encoder
+  accelerator: {gradient_checkpointing: {enable: false}}
+  model_config:
+    train_joint_reasoner: false
+    max_sequence_length: 2048
+cosmos3_vae:
+  model_path: cosmos3_vae
+  accelerator: {gradient_checkpointing: {enable: false}}
+  processor_config:
+    # The preprocessor cuts the window (33 frames for wam, 17 for forward
+    # dynamics) at 15 fps. A window already at that rate and already 4k+1 is
+    # kept whole, so the action steps stay aligned with those frames.
+    sample_fps: 15
+    min_frames: 5
+    max_frames: 117
+    frame_factor: 4
+    frame_factor_remainder: 1
+cosmos3_mot:
+  model_path: cosmos3_mot
+  model_config:
+    train_joint_reasoner: false
+cosmos3_flow_connector:
+  model_path: cosmos3_flow_connector
+  accelerator: {gradient_checkpointing: {enable: false}}
+  model_config:
+    loss_scale: 10
+    resolution: "480"
+cosmos3_action:
+  model_path: cosmos3_action
+  accelerator: {gradient_checkpointing: {enable: false}}
