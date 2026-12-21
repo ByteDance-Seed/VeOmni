@@ -63,6 +63,7 @@ from .arguments_types import (
     CheckpointConfig,
     DataloaderConfig,
     ModelArguments,
+    OpsImplementationConfig,
     ProfileConfig,
     TensorBoardConfig,
     WandbConfig,
@@ -301,6 +302,23 @@ def build_omni_model_runtime_args(args: "OmniArguments", *, for_inference: bool 
     )
 
 
+def _merge_module_layer(merged: dict[str, Any], layer: dict[str, Any]) -> None:
+    """Inherit per-site kwargs and overrides only while the backend stays the same."""
+    current = merged.get("ops_implementation")
+    incoming = layer.get("ops_implementation")
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        for key in OpsImplementationConfig._PER_SITE_FIELDS:
+            update = incoming.get(key)
+            if not isinstance(update, dict):
+                continue  # Bare names and None already replace the whole selection.
+            previous = current.get(key)
+            if isinstance(previous, str) and "name" not in update:
+                current[key] = {"name": previous}
+            elif isinstance(previous, dict) and "name" in update and update["name"] != previous.get("name"):
+                del current[key]
+    _deep_update(merged, layer)
+
+
 def build_omni_module_runtime_args(
     global_args: OmniModuleRuntimeArguments,
     model_path: Union[str, os.PathLike],
@@ -357,7 +375,7 @@ def build_omni_module_runtime_args(
     for name, override in modules_overrides.items():
         merged = deepcopy(base_dict)
         for layer in (checkpoint_defaults.get(name, {}), inference_default, override or {}):
-            _deep_update(merged, layer)
+            _merge_module_layer(merged, layer)
         merged_acc = merged.setdefault("accelerator", {})
         if isinstance(merged_acc, dict):
             merged_acc["skip_sp_gather_between_modules"] = global_skip_sp_gather
