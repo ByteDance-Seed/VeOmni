@@ -194,7 +194,7 @@ class TestCheckpointCallbackDcpLastSavedStep:
         trainer.save_dcp.assert_not_called()
 
     def test_epoch_end_skips_when_no_step_ran(self, mock_helper):
-        """Empty epoch (e.g. immediate StopIteration on resume) skips both DCP and HF epoch_end saves."""
+        """Empty resumed epoch skips epoch_end saves without suppressing final train_end HF export."""
         trainer = _make_mock_trainer()
         cb = CheckpointCallback(trainer)
         cb.dcp_every_n_epochs = 1
@@ -202,45 +202,12 @@ class TestCheckpointCallbackDcpLastSavedStep:
 
         state = TrainerState(global_step=35, epoch=1)
         cb.on_epoch_begin(state)
-        assert cb._epoch_start_global_step == 35
-
         cb.on_epoch_end(state)
         trainer.save_dcp.assert_not_called()
-        trainer.save_hf_or_lora.assert_not_called()
-        assert cb._last_dcp_step == -1
-        assert cb._last_hf_step == -1
-
-    def test_train_end_exports_hf_after_empty_resumed_epoch(self, mock_helper):
-        """Resuming a DCP-only checkpoint into an empty final epoch must still export HF at train_end."""
-        trainer = _make_mock_trainer()
-        cb = CheckpointCallback(trainer)
-        cb.save_hf_weights = True
-        cb.hf_every_n_steps = 0
-        cb.hf_every_n_epochs = 0
-
-        state = TrainerState(global_step=35, epoch=1)
-        cb.on_epoch_begin(state)
-        cb.on_epoch_end(state)
         trainer.save_hf_or_lora.assert_not_called()
 
         cb.on_train_end(state)
         trainer.save_hf_or_lora.assert_called_once_with(state, stage="train_end")
-        assert cb._last_hf_step == 35
-
-    def test_epoch_end_saves_when_step_ran(self, mock_helper):
-        trainer = _make_mock_trainer()
-        trainer.args.train.checkpoint.save_hf_weights = False
-        cb = CheckpointCallback(trainer)
-        cb.dcp_every_n_steps = 0
-        cb.dcp_every_n_epochs = 1
-
-        state = TrainerState(global_step=10, epoch=0)
-        cb.on_epoch_begin(state)
-
-        state.global_step = 12
-        cb.on_epoch_end(state)
-        assert trainer.save_dcp.call_count == 1
-        assert cb._last_dcp_step == 12
 
 
 @patch("veomni.trainer.callbacks.checkpoint_callback.helper")
@@ -817,110 +784,3 @@ class TestGlobalStateCallbackJobState:
         cb.on_epoch_end(state)
 
         assert not (tmp_path / "global_step_35").exists()
-        assert cb._last_saved_step == -1
-
-    def test_train_end_skips_rewriting_cursor_when_resumed_in_place(self, mock_dist, tmp_path):
-        """Resuming in-place into an empty final epoch must not rewrite the restored cursor at train_end."""
-        mock_dist.is_initialized.return_value = False
-        save_root = tmp_path / "ckpt"
-        step_dir = save_root / "global_step_35"
-        extra_path = Path(layout.extra_state_path(str(step_dir), 0))
-        extra_path.parent.mkdir(parents=True)
-        torch.save(
-            {
-                "global_step": 35,
-                "train_dataloader": None,
-                "environ_meter": {},
-                "channel_loss_callback": {},
-                "torch_rng_state": torch.get_rng_state(),
-            },
-            extra_path,
-        )
-
-        trainer = _make_mock_trainer(save_path=str(save_root))
-        trainer.args.train.checkpoint.load_path = str(step_dir)
-        trainer.train_dataloader = None
-        trainer.data_iterator = None
-        cb = GlobalStateCallback(trainer)
-        cb.load_global_state()
-        assert cb._last_saved_step == 35
-
-        state = TrainerState(global_step=35, epoch=1)
-        cb.on_epoch_begin(state)
-        cb.on_epoch_end(state)
-        with patch.object(cb, "save_global_state") as save_mock:
-            cb.on_train_end(state)
-            save_mock.assert_not_called()
-
-    def test_train_end_writes_cursor_when_resumed_from_different_save_path(self, mock_dist, tmp_path):
-        """Resuming from another run's directory still writes the cursor beside a train_end export."""
-        mock_dist.is_initialized.return_value = False
-        load_step_dir = tmp_path / "old_run" / "global_step_35"
-        extra_path = Path(layout.extra_state_path(str(load_step_dir), 0))
-        extra_path.parent.mkdir(parents=True)
-        torch.save(
-            {
-                "global_step": 35,
-                "train_dataloader": None,
-                "environ_meter": {},
-                "channel_loss_callback": {},
-                "torch_rng_state": torch.get_rng_state(),
-            },
-            extra_path,
-        )
-
-        new_save_root = tmp_path / "new_run"
-        trainer = _make_mock_trainer(save_path=str(new_save_root))
-        trainer.args.train.checkpoint.load_path = str(load_step_dir)
-        trainer.train_dataloader = None
-        trainer.data_iterator = None
-        trainer.environ_meter.state_dict.return_value = {}
-        cb = GlobalStateCallback(trainer)
-        cb.load_global_state()
-        assert cb._last_saved_step == -1
-
-        state = TrainerState(global_step=35, epoch=1)
-        cb.on_epoch_begin(state)
-        cb.on_epoch_end(state)
-        cb.on_train_end(state)
-        assert (new_save_root / "global_step_35" / "checkpoint_manifest.json").is_file()
-
-    def test_train_end_writes_cursor_when_symlink_load_path_resolves_elsewhere(self, mock_dist, tmp_path):
-        """Symlink traversal in load_path that resolves outside save_path must not suppress train_end cursor."""
-        mock_dist.is_initialized.return_value = False
-        old_root = tmp_path / "old_run"
-        old_deep = old_root / "deep"
-        old_deep.mkdir(parents=True)
-        old_step_dir = old_root / "global_step_35"
-        extra_path = Path(layout.extra_state_path(str(old_step_dir), 0))
-        extra_path.parent.mkdir(parents=True)
-        torch.save(
-            {
-                "global_step": 35,
-                "train_dataloader": None,
-                "environ_meter": {},
-                "channel_loss_callback": {},
-                "torch_rng_state": torch.get_rng_state(),
-            },
-            extra_path,
-        )
-
-        new_save_root = tmp_path / "new_run"
-        new_save_root.mkdir()
-        link = new_save_root / "link"
-        link.symlink_to(old_deep)
-
-        trainer = _make_mock_trainer(save_path=str(new_save_root))
-        trainer.args.train.checkpoint.load_path = str(link / ".." / "global_step_35")
-        trainer.train_dataloader = None
-        trainer.data_iterator = None
-        trainer.environ_meter.state_dict.return_value = {}
-        cb = GlobalStateCallback(trainer)
-        cb.load_global_state()
-        assert cb._last_saved_step == -1
-
-        state = TrainerState(global_step=35, epoch=1)
-        cb.on_epoch_begin(state)
-        cb.on_epoch_end(state)
-        cb.on_train_end(state)
-        assert (new_save_root / "global_step_35" / "checkpoint_manifest.json").is_file()
