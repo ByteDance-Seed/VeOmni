@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 _DEFAULT_ADAPTER = "default"
+_LORA_PARAM_SEGMENTS = ("lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B")
 
 
 def _is_moe_lora_wrapper(module: nn.Module) -> bool:
@@ -119,6 +120,51 @@ def make_peft_key_mapper(model: nn.Module, is_peft_model: bool) -> Callable[[str
     return lambda bare_name: overrides.get(bare_name, "base_model.model." + bare_name)
 
 
+def _is_lora_param_name(name: str) -> bool:
+    return any(part in _LORA_PARAM_SEGMENTS for part in name.split("."))
+
+
+def validate_lora_adapter_state_dict(
+    model: nn.Module,
+    raw_sd: dict[str, torch.Tensor],
+    adapter_name: str = _DEFAULT_ADAPTER,
+    parallel_plan: ParallelPlan | None = None,
+) -> None:
+    """Reject missing, unexpected, or wrongly shaped adapter tensors.
+
+    The live model defines the exact set of LoRA tensors the adapter must
+    provide. Failing before dispatch keeps a mismatch from leaving a partially
+    loaded adapter (or being silently reset later by post-load init).
+    """
+    live_params = {
+        name: param
+        for name, param in model.named_parameters()
+        if _is_lora_param_name(name) and f".{adapter_name}." in name
+    }
+    loaded = {
+        insert_adapter_name(name, adapter_name): tensor for name, tensor in raw_sd.items() if _is_lora_param_name(name)
+    }
+    missing = sorted(set(live_params) - set(loaded))
+    unexpected = sorted(set(loaded) - set(live_params))
+    if missing or unexpected:
+        details = []
+        if missing:
+            details.append(f"missing {len(missing)} tensor(s), e.g. {missing[0]!r}")
+        if unexpected:
+            details.append(f"unexpected {len(unexpected)} tensor(s), e.g. {unexpected[0]!r}")
+        raise ValueError(
+            f"Adapter state dict does not match the model for adapter {adapter_name!r}: " + "; ".join(details)
+        )
+    if parallel_plan is None:
+        for name, tensor in loaded.items():
+            expected_shape = tuple(live_params[name].shape)
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"Adapter tensor {name!r} has shape {tuple(tensor.shape)}, "
+                    f"expected {expected_shape} for the live LoRA model."
+                )
+
+
 @torch.no_grad()
 def load_lora_weights(
     model: nn.Module | PreTrainedModel,
@@ -131,12 +177,14 @@ def load_lora_weights(
 ) -> None:
     """Load adapter weights on every rank (shared-filesystem path).
 
-    Reads the PEFT-format adapter file natively, remaps on-disk keys
-    (``...lora_A.weight``) to live-model keys (``...lora_A.<adapter>.weight``),
-    and dispatches tensors into the (possibly sharded) model.
+    Reads the PEFT-format adapter file natively, verifies it covers exactly the
+    live LoRA tensors, remaps on-disk keys (``...lora_A.weight``) to live-model
+    keys (``...lora_A.<adapter>.weight``), and dispatches tensors into the
+    (possibly sharded) model.
     """
     init_device = init_device or get_device_type()
     raw_sd = load_adapter_state_dict(adapter_path, device=init_device)
+    validate_lora_adapter_state_dict(model, raw_sd, adapter_name=adapter_name, parallel_plan=parallel_plan)
     for name, tensor in raw_sd.items():
         name = insert_adapter_name(name, adapter_name)
         _dispatch_parameter(model, name, tensor, dtensor_factory, parallel_plan=parallel_plan)

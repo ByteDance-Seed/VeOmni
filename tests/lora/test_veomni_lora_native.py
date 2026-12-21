@@ -38,7 +38,7 @@ import torch.nn as nn
 from tests.tools.training_utils import unbuilt_runtime
 from veomni.lora import VeOmniLoraConfig, VeOmniLoraModel
 from veomni.lora.layers import LoraLinear
-from veomni.lora.state_dict import get_lora_state_dict, load_adapter_state_dict
+from veomni.lora.state_dict import get_lora_state_dict, load_adapter_state_dict, save_adapter_file
 from veomni.lora.weight_loading import load_lora_weights
 
 
@@ -234,6 +234,79 @@ def test_save_and_reload_roundtrip(tmp_path):
     load_lora_weights(reloaded, str(tmp_path), init_device="cpu")
 
     torch.testing.assert_close(reloaded(x), trained_out)
+
+
+@pytest.mark.parametrize("is_trainable", [True, False])
+def test_from_pretrained_loads_materialized_adapter(tmp_path, is_trainable):
+    """A materialized (non-meta) model must load its adapter weights immediately."""
+    torch.manual_seed(5)
+    base = Toy()
+    model = VeOmniLoraModel(copy.deepcopy(base), _base_config())
+    _randomize_lora_b(model)
+    model.save_pretrained(str(tmp_path))
+
+    reloaded = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path), is_trainable=is_trainable)
+
+    on_disk = load_adapter_state_dict(str(tmp_path), device="cpu")
+    live = get_lora_state_dict(reloaded, config=reloaded.get_lora_config())
+    assert set(live) == set(on_disk)
+    for key, expected in on_disk.items():
+        torch.testing.assert_close(live[key], expected)
+    x = torch.randn(4, 32)
+    torch.testing.assert_close(reloaded(x), model(x))
+    assert any(p.requires_grad for p in reloaded.parameters()) is is_trainable
+
+
+def test_from_pretrained_defers_loading_for_meta_models(tmp_path):
+    """Meta-device init must keep deferred loading (weights streamed later)."""
+    base = Toy()
+    model = VeOmniLoraModel(copy.deepcopy(base), _base_config())
+    _randomize_lora_b(model)
+    model.save_pretrained(str(tmp_path))
+
+    meta_base = copy.deepcopy(base).to("meta")
+    reloaded = VeOmniLoraModel.from_pretrained(meta_base, str(tmp_path))
+    assert all(p.is_meta for p in reloaded.parameters())
+
+
+def _save_mutated_adapter(tmp_path, base, mutate):
+    src = tmp_path / "src"
+    model = VeOmniLoraModel(copy.deepcopy(base), _base_config())
+    _randomize_lora_b(model)
+    model.save_pretrained(str(src))
+    raw = load_adapter_state_dict(str(src), device="cpu")
+    mutate(raw)
+    dest = tmp_path / "mutated"
+    VeOmniLoraConfig.from_pretrained(str(src)).save_pretrained(str(dest))
+    save_adapter_file(raw, str(dest))
+    return dest
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        (lambda raw: raw.pop("base_model.model.lin1.lora_B.weight"), "missing"),
+        (
+            lambda raw: raw.__setitem__(
+                "base_model.model.lin3.lora_A.weight",
+                raw["base_model.model.lin1.lora_A.weight"].clone(),
+            ),
+            "unexpected",
+        ),
+        (
+            lambda raw: raw.__setitem__(
+                "base_model.model.lin1.lora_B.weight",
+                torch.zeros(8, 16),
+            ),
+            "shape",
+        ),
+    ],
+)
+def test_from_pretrained_rejects_mismatched_adapter(tmp_path, mutation, match):
+    base = Toy()
+    dest = _save_mutated_adapter(tmp_path, base, mutation)
+    with pytest.raises(ValueError, match=match):
+        VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(dest))
 
 
 def test_saved_state_matches_live(tmp_path):

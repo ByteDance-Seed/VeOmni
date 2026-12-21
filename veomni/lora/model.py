@@ -171,10 +171,11 @@ class VeOmniLoraModel(nn.Module):
         """Install LoRA wrappers described by ``adapter_path`` onto ``model``.
 
         Reads ``adapter_config.json`` (PEFT- or VeOmni-written) and rebuilds the
-        matching dense + MoE wrappers. Adapter *weights* are NOT loaded here —
-        under FSDP2 meta-device init they are streamed in later during
-        parallelization (``build_parallelize_model`` with ``adapter_path``),
-        mirroring the historical ``PeftModel.from_pretrained`` flow.
+        matching dense + MoE wrappers. When ``model`` is already materialized,
+        the adapter weights are loaded here. Under FSDP2 meta-device init the
+        weights remain deferred and are streamed in later during parallelization
+        (``build_parallelize_model`` with ``adapter_path``), mirroring the
+        historical ``PeftModel.from_pretrained`` flow.
 
         When the config lacks a ``veomni_lora`` MoE block (stock PEFT adapter),
         MoE mode is inferred from the on-disk adapter tensor shapes.
@@ -190,6 +191,10 @@ class VeOmniLoraModel(nn.Module):
         if not is_trainable:
             for p in obj.parameters():
                 p.requires_grad = False
+        if not any(param.is_meta for param in obj.parameters()):
+            from .weight_loading import load_lora_weights
+
+            load_lora_weights(obj, adapter_path, init_device="cpu", adapter_name=adapter_name)
         return obj
 
     # ------------------------------------------------------------------

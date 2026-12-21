@@ -112,7 +112,8 @@ def _setup_lora(self):
     lora_adapter_path = lora_config.get("lora_adapter", None)
     if lora_adapter_path is not None:
         # Resume: rebuild dense + MoE wrappers from the on-disk adapter_config.json
-        # (MoE mode lives in its `veomni_lora` block). Weights load later.
+        # (MoE mode lives in its `veomni_lora` block). Materialized models load
+        # weights immediately; meta models load them later during parallelization.
         self.model = VeOmniLoraModel.from_pretrained(
             self.model,
             lora_adapter_path,
@@ -454,7 +455,9 @@ uses the same fallback.
 
 At resume, `VeOmniLoraModel.from_pretrained` reads `adapter_config.json`: the
 `veomni_lora.moe_mode` field decides which wrapper class to install
-(`LoraIndependentExperts` vs `LoraSharedExperts`) **before** weights are loaded. If a
+(`LoraIndependentExperts` vs `LoraSharedExperts`) **before** weights are loaded. For a
+materialized model it loads the adapter weights immediately; under meta-device init
+they remain deferred to the parallelization loader. If a
 stock-PEFT adapter (no `veomni_lora` block) is loaded, the MoE mode is inferred from the
 on-disk LoRA tensor shapes (3-D per-expert → independent, 2-D → shared).
 

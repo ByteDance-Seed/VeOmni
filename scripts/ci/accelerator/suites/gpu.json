@@ -554,6 +554,16 @@
     ]
   },
   {
+    "name": "49b-unit",
+    "suite": "unit",
+    "conditional": false,
+    "args": [
+      "-s",
+      "-x",
+      "tests/lora/test_veomni_lora_native.py"
+    ]
+  },
+  {
     "name": "50-unit",
     "suite": "unit",
     "conditional": false,

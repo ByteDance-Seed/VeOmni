@@ -301,6 +301,21 @@ def test_moe_save_reload_param_roundtrip(tmp_path, mode):
 
 
 @pytest.mark.parametrize("mode", ["independent", "shared"])
+def test_moe_from_pretrained_loads_materialized_adapter(tmp_path, mode):
+    base = ToyMoE()
+    model = VeOmniLoraModel(copy.deepcopy(base), _moe_config(mode))
+    _randomize_lora_b(model)
+    saved = {k: v.detach().clone() for k, v in get_lora_state_dict(model, config=model.get_lora_config()).items()}
+    model.save_pretrained(str(tmp_path), safe_serialization=True)
+
+    reloaded = VeOmniLoraModel.from_pretrained(copy.deepcopy(base), str(tmp_path))
+    got = get_lora_state_dict(reloaded, config=reloaded.get_lora_config())
+    assert set(got) == set(saved)
+    for k in saved:
+        torch.testing.assert_close(got[k], saved[k])
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared"])
 def test_moe_mode_inferred_when_config_lacks_block(tmp_path, mode):
     """A stock-PEFT-style adapter (no veomni_lora block) infers mode from shapes."""
     base = ToyMoE()
