@@ -20,6 +20,7 @@ import torch
 from torch import Tensor, nn
 
 from veomni.utils.device import get_device_type
+
 from . import eager as _eager
 
 

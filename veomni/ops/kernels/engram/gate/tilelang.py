@@ -20,6 +20,7 @@ import torch
 from torch import Tensor
 
 from veomni.utils.device import get_device_type
+
 from . import eager as _eager
 
 
@@ -45,9 +46,7 @@ def wrapper(
         and hidden_size % 128 == 0
         and hidden_streams.numel() > 0
     ):
-        return _eager.wrapper(
-            hidden_streams, kv, q_weight, k_weight, eps, clamp_value, token_mask=token_mask
-        )
+        return _eager.wrapper(hidden_streams, kv, q_weight, k_weight, eps, clamp_value, token_mask=token_mask)
 
     from tile_kernels.modeling.engram.engram_gate import engram_gate
 

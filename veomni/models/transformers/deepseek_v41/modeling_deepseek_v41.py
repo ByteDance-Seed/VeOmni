@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Monolithic transformers shell for DeepSeek-V4.1 multimodal SFT.
+"""Monolithic transformers shell for DeepSeek-V4.1 multimodal SFT/RL.
 
-Reuses the core ViT/aligner and mHC/DSA/MoE backbone implementations directly
-from ``veomni.models.seed_omni.modules.deepseek_v41`` without duplicating
-modeling code, while presenting a standard ``VeOmniPreTrainedModel`` /
-``ForCausalLM`` interface compatible with ``verl``'s ``VeOmniEngine``.
+Reuses SeedOmni DeepSeek-V4.1 vision encode helpers and the mHC/DSA/MoE
+backbone without duplicating core architecture code, while presenting a
+standard ``VeOmniPreTrainedModel`` / ``ForCausalLM`` interface for
+``verl``'s ``VeOmniEngine``.
+
+Token embeddings and ``lm_head`` stay as top-level ``model.embed_tokens`` /
+``lm_head`` modules (rather than composing ``DeepseekV41TextEncoder``) so
+released HF checkpoint FQNs and verl weight sync stay aligned. DSpark/MTP
+is intentionally not mounted here: set ``return_draft_hiddens=False`` and omit
+``deepseek_v41_mtp`` until an RL path needs draft losses.
 """
 
 from __future__ import annotations
@@ -28,12 +34,13 @@ from typing import Any, Optional
 import torch
 import torch.nn as nn
 from torch.distributed.tensor import Shard
-from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from ....distributed.parallel_plan import ParallelPlan
 from ....distributed.parallel_state import get_parallel_state, is_parallel_state_initialized
-from ....distributed.sequence_parallel import gather_outputs, sp_pad_and_slice
+from ....distributed.sequence_parallel import sp_pad_and_slice
 from ....ops import VeomniOp
+from ....utils.model_outputs import CausalLMOutputWithLogProbs
 from ...loss_utils import ForCausalLMLoss
 from ...modeling_base import VeOmniPreTrainedModel
 from ...seed_omni.modules.deepseek_v41.checkpoint_tensor_converter import quantized_storage_dtype
@@ -47,29 +54,21 @@ from ...seed_omni.modules.deepseek_v41.ngram.modeling import (
     DeepseekV41NgramTable,
 )
 from ...seed_omni.modules.deepseek_v41.vision.modeling import (
-    DeepseekV41Aligner,
-    DeepseekV41ViT,
+    DeepseekV41VisionEncoder,
     build_deepseek_v41_vit_metadata,
 )
 from ...seed_omni.modules.deepseek_v41.vision.processing import image_token_types
 from .configuration_deepseek_v41 import DeepseekV41Config
 
 
-class DeepseekV41VisionTower(nn.Module):
-    """DeepSeek-V4.1 vision tower: ViT + aligner + learned span delimiters.
+class DeepseekV41VisionTower(DeepseekV41VisionEncoder):
+    """Transformers-facing vision tower reusing SeedOmni ``DeepseekV41VisionEncoder``.
 
-    Parameter names under ``model.visual`` match the released checkpoint keys
-    (``vision.*``, ``aligner.*``, ``image_start``, ``image_end``, ``image_newline``).
+    Keeps released checkpoint FQNs under ``model.visual.{vision,aligner,image_*}``
+    while exposing a plain ``(pixel_values, image_grid_hw) -> spans`` forward used
+    by the monolithic CausalLM wrapper. Carrier packing stays in SeedOmni
+    ``TrainingMixin``; this class only calls the pure ``_encode`` path.
     """
-
-    def __init__(self, config) -> None:
-        super().__init__()
-        self.config = config
-        self.vision = DeepseekV41ViT(config)
-        self.aligner = DeepseekV41Aligner(config)
-        self.image_start = nn.Parameter(torch.zeros(config.out_hidden_size))
-        self.image_end = nn.Parameter(torch.zeros(config.out_hidden_size))
-        self.image_newline = nn.Parameter(torch.zeros(config.out_hidden_size))
 
     @property
     def dtype(self) -> torch.dtype:
@@ -78,15 +77,6 @@ class DeepseekV41VisionTower(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.image_start.device
-
-    def _assemble_span(self, rows: torch.Tensor, n_llm_h: int, n_llm_w: int) -> torch.Tensor:
-        dtype = rows.dtype
-        hidden = rows.size(-1)
-        start = self.image_start.to(dtype).unsqueeze(0)
-        end = self.image_end.to(dtype).unsqueeze(0)
-        newline = self.image_newline.to(dtype).view(1, 1, hidden).expand(n_llm_h, 1, hidden)
-        body = torch.cat([rows.view(n_llm_h, n_llm_w, hidden), newline], dim=1).reshape(-1, hidden)
-        return torch.cat([start, body, end], dim=0)
 
     def forward(
         self,
@@ -102,36 +92,12 @@ class DeepseekV41VisionTower(nn.Module):
         if sp_enabled:
             patches = sp_pad_and_slice(patches, dim=0, pad_value=0)
 
-        if self.config.freeze and not any(p.requires_grad for p in self.vision.parameters()):
-            with torch.no_grad():
-                features = self.vision(
-                    patches,
-                    vit_metadata["cos"],
-                    vit_metadata["sin"],
-                    vit_metadata["cu_seqlens"],
-                    vit_metadata["max_seqlen"],
-                )
-        else:
-            features = self.vision(
-                patches,
-                vit_metadata["cos"],
-                vit_metadata["sin"],
-                vit_metadata["cu_seqlens"],
-                vit_metadata["max_seqlen"],
-            )
-
-        if sp_enabled:
-            features = gather_outputs(features, gather_dim=0, group=get_parallel_state().sp_group)
-
-        cu = vit_metadata["cu_seqlens"].tolist()
         ratio = self.config.downsample_ratio
-        spans = []
-        for index, (n_h, n_w) in enumerate(grids):
-            patch_rows = features[int(cu[index]) : int(cu[index + 1])]
-            n_llm_h = -(-int(n_h) // ratio)
-            n_llm_w = -(-int(n_w) // ratio)
-            spans.append(self._assemble_span(self.aligner(patch_rows, int(n_h), int(n_w)), n_llm_h, n_llm_w))
-        return torch.cat(spans, dim=0)
+        token_types = [
+            image_token_types(-(-int(n_h) // ratio), -(-int(n_w) // ratio)).to(device=patches.device)
+            for n_h, n_w in grids
+        ]
+        return self._encode(patches, grids, token_types, vit_metadata)
 
     def dummy_forward(self) -> torch.Tensor:
         """Minimal pass touching all vision parameters to keep FSDP2 collectives aligned on text-only steps."""
@@ -139,7 +105,6 @@ class DeepseekV41VisionTower(nn.Module):
         patch = self.config.patch_size
         pixel_values = torch.zeros(ratio * ratio, 3, patch, patch, device=self.device, dtype=self.dtype)
         image_grid_hw = torch.tensor([[ratio, ratio]], device=self.device, dtype=torch.long)
-        _ = image_token_types(1, 1)
         return self.forward(pixel_values, image_grid_hw)
 
 
@@ -150,7 +115,8 @@ class DeepseekV41PreTrainedModel(VeOmniPreTrainedModel):
     _no_split_modules = ["DeepseekV41DecoderLayer", "DeepseekV41VisionBlock", "DeepseekV41NgramTable"]
     _skip_keys_device_placement = ["past_key_values"]
     # DeepseekV41DecoderLayer requires FP32 pre_mix across layers; FSDP2 mixed precision
-    # must not cast forward inputs to BF16.
+    # must not cast forward inputs to BF16. Honored by VeOmni ``torch_parallelize`` and
+    # verl ``VeOmniEngine``.
     _fsdp_cast_forward_inputs = False
 
     def get_ignore_modules_in_mixed_precision(self) -> tuple[type[nn.Module], ...] | None:
@@ -305,6 +271,9 @@ class DeepseekV41Model(DeepseekV41Backbone):
             )
             ngram_embeds = ngram_out["ngram_embeds"]
 
+        # VeOmni MainCollator already slices sequences when Ulysses SP is on.
+        # Internal CP sharding only runs for DSA context-parallel (cp_size > 1)
+        # where the collator intentionally leaves the full packed row intact.
         shard = None
         if cp_size > 1:
             inputs_embeds, position_ids, ngram_embeds, resolved_image_mask, shard = shard_packed_row(
@@ -317,6 +286,7 @@ class DeepseekV41Model(DeepseekV41Backbone):
                 cp_size,
             )
 
+        # MTP / DSpark is not mounted on this CausalLM wrapper; draft hiddens stay off.
         backbone_outputs = super().forward(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
@@ -392,7 +362,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         image_grid_hw: Optional[torch.Tensor] = None,
         image_mask: Optional[torch.Tensor] = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast:
+    ) -> CausalLMOutputWithLogProbs:
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -407,17 +377,19 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         loss = None
         logits = None
-        if labels is not None:
-            loss, logits, _ = self.loss_function(
+        fused_linear_aux = None
+        if labels is not None or kwargs.get("return_log_probs", False):
+            loss, logits, fused_linear_aux = self.loss_function(
                 labels=labels,
                 hidden_states=hidden_states,
                 weights=self.lm_head.weight,
                 vocab_size=self.vocab_size,
+                **kwargs,
             )
         else:
             logits = self.lm_head(hidden_states)
 
-        return CausalLMOutputWithPast(loss=loss, logits=logits)
+        return CausalLMOutputWithLogProbs(loss=loss, logits=logits, fused_linear_aux=fused_linear_aux)
 
 
 __all__ = [

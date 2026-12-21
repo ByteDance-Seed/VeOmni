@@ -20,6 +20,7 @@ import torch
 from torch import Tensor
 
 from veomni.utils.device import get_device_type
+
 from .._tile_kernels_bridge import tile_kernels_collapse
 from . import eager as _eager
 

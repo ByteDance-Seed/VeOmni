@@ -158,7 +158,9 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
         released_engram_head_dim = text_dict.get("engram_head_dim", 256)
         released_engram_vocab_size = text_dict.get("engram_vocab_size", 16000000)
         released_engram_compressed_vocab_size = text_dict.get("engram_compressed_vocab_size", 99092)
-        released_engram_pad_token_id = text_dict.get("engram_pad_token_id", pad_token_id if pad_token_id is not None else 2)
+        released_engram_pad_token_id = text_dict.get(
+            "engram_pad_token_id", pad_token_id if pad_token_id is not None else 2
+        )
 
         # Optional layer shrinking (e.g. fast smoke tests with num_hidden_layers < 40)
         # using seed_omni's official CED schedule remapper.
@@ -226,10 +228,16 @@ class DeepseekV41Config(VeOmniPretrainedConfig):
                     ngram_dict["weight_quantization"] = None
                 self.ngram_config = DeepseekV41NgramConfig(**ngram_dict)
             else:
-                ngram_quant = deepcopy(self.quantization_config) if (self.engram_quantized and self.quantization_config) else None
+                ngram_quant = (
+                    deepcopy(self.quantization_config)
+                    if (self.engram_quantized and self.quantization_config)
+                    else None
+                )
                 self.ngram_config = DeepseekV41NgramConfig(
                     layer_ids=released_engram_layer_ids,
-                    num_embeddings=list(released_engram_num_embeddings) if released_engram_num_embeddings is not None else None,
+                    num_embeddings=list(released_engram_num_embeddings)
+                    if released_engram_num_embeddings is not None
+                    else None,
                     max_ngram_size=int(released_engram_max_ngram_size),
                     n_heads=int(released_engram_n_heads),
                     head_dim=int(released_engram_head_dim),
