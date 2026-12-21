@@ -118,13 +118,15 @@ def is_available() -> bool:
     return _supports_sparse_index_rows()
 
 
-def _metadata_dict(lengths: Tensor, cu: Tensor, max_len: int) -> dict:
+def _metadata_dict(lengths: Tensor, cu: Tensor, topk: int, max_len: int) -> dict:
     return dict(
         ori_topk_length=lengths,
         max_seqlen_cmp_kv=0,
-        # ``ori_topk`` is reserved (must be 0 on A2/A3); the per-row live
-        # width travels in ``ori_topk_length``.
-        ori_topk=0,
+        # The sparse-row contract (ori_mask_mode=0 + ori_topk_length) selects
+        # the per-row sparse list with ``ori_topk=topk``. CANN 9.1's flat op on
+        # A2/A3 reserves ori_topk and only accepts the sliding-window mode 4;
+        # see ``_supports_sparse_index_rows``.
+        ori_topk=topk,
         cmp_topk=0,
         cmp_ratio=1,
         ori_mask_mode=_ORI_MASK_MODE,
@@ -167,7 +169,9 @@ class _SparseFlashMla(torch.autograd.Function):
                 "use dsa_attention_implementation='eager' or upgrade CANN."
             )
         heads = q.shape[1]
-        meta = ops.sparse_flash_mla_metadata(heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, max_len))
+        meta = ops.sparse_flash_mla_metadata(
+            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, idx.shape[-1], max_len)
+        )
         sinks = torch.full((heads,), float("-inf"), dtype=torch.float32, device=q.device)
         out, lse = ops.sparse_flash_mla(
             q,
@@ -203,7 +207,7 @@ class _SparseFlashMla(torch.autograd.Function):
         q, kv, idx, lengths, out, lse = ctx.saved_tensors
         heads = q.shape[1]
         grad_meta = ops.sparse_flash_mla_grad_metadata(
-            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, ctx.cu, ctx.max_len)
+            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, ctx.cu, idx.shape[-1], ctx.max_len)
         )
         dq, dkv, *_ = ops.sparse_flash_mla_grad(
             q,

@@ -183,13 +183,14 @@ def test_wrapper_hands_the_kernel_canonical_tnd_rows(fake_ops: _FakeOps):
     assert call.topk_value_mode == 1
 
 
-def test_metadata_dict_keeps_reserved_ori_topk_zero():
-    """A2/A3 rejects a non-zero reserved ``ori_topk``; live widths travel in ``ori_topk_length``."""
+def test_metadata_dict_uses_sparse_row_topk_and_batch_size():
+    """Sparse-row metadata keeps ``ori_topk=topk`` and the TND document count."""
     lengths = torch.tensor([[1], [2]], dtype=torch.int32)
     cu = torch.tensor([0, 1, 2], dtype=torch.int32)
-    metadata = cann_attention._metadata_dict(lengths, cu, max_len=1)
-    assert metadata["ori_topk"] == 0
+    metadata = cann_attention._metadata_dict(lengths, cu, topk=8, max_len=1)
+    assert metadata["ori_topk"] == 8
     assert metadata["ori_topk_length"] is lengths
+    assert metadata["ori_mask_mode"] == 0
     assert metadata["batch_size"] == 2
     assert metadata["cu_seqlens_q"] is cu
     assert (metadata["layout_q"], metadata["layout_kv"]) == ("TND", "TND")
