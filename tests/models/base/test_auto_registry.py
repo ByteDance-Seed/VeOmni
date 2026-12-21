@@ -737,7 +737,7 @@ _MODEL_CASES = (
         eager_ops=(("transformer_blocks.0.attn.attention", "attention"),),
         isolation_op_path="transformer_blocks.0.attn.attention",
         stamps_hf_attn=False,
-        alternate_op_impl=("attn_implementation", "sdpa"),
+        alternate_op_impl=("attn_implementation", "veomni_sdpa"),
     ),
     _ModelCase(
         model_type="wan",
