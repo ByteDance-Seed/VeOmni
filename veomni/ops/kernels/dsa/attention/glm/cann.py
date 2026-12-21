@@ -97,11 +97,13 @@ def is_available() -> bool:
     )
 
 
-def _metadata_dict(lengths: Tensor, cu: Tensor, heads: int, topk: int, max_len: int) -> dict:
+def _metadata_dict(lengths: Tensor, cu: Tensor, max_len: int) -> dict:
     return dict(
         ori_topk_length=lengths,
         max_seqlen_cmp_kv=0,
-        ori_topk=topk,
+        # ``ori_topk`` is reserved (must be 0 on A2/A3); the per-row live
+        # width travels in ``ori_topk_length``.
+        ori_topk=0,
         cmp_topk=0,
         cmp_ratio=1,
         ori_mask_mode=_ORI_MASK_MODE,
@@ -114,6 +116,7 @@ def _metadata_dict(lengths: Tensor, cu: Tensor, heads: int, topk: int, max_len: 
         has_cmp_kv=False,
         cu_seqlens_q=cu,
         cu_seqlens_ori_kv=cu,
+        batch_size=cu.numel() - 1,
         max_seqlen_q=max_len,
         max_seqlen_ori_kv=max_len,
     )
@@ -130,14 +133,13 @@ class _SparseFlashMla(torch.autograd.Function):
         idx: Tensor,
         lengths: Tensor,
         cu: Tensor,
-        topk: int,
         max_len: int,
         scale: float,
     ) -> Tensor:
         """Run the forward kernel over canonical TND inputs and keep its context."""
         ops = _cann()
         heads = q.shape[1]
-        meta = ops.sparse_flash_mla_metadata(heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, heads, topk, max_len))
+        meta = ops.sparse_flash_mla_metadata(heads, 1, _HEAD_DIM, **_metadata_dict(lengths, cu, max_len))
         sinks = torch.full((heads,), float("-inf"), dtype=torch.float32, device=q.device)
         out, lse = ops.sparse_flash_mla(
             q,
@@ -162,7 +164,6 @@ class _SparseFlashMla(torch.autograd.Function):
         ctx.save_for_backward(q, kv, idx, lengths, out, lse)
         ctx.sinks = sinks
         ctx.cu = cu
-        ctx.topk = topk
         ctx.max_len = max_len
         ctx.scale = scale
         return out
@@ -174,7 +175,7 @@ class _SparseFlashMla(torch.autograd.Function):
         q, kv, idx, lengths, out, lse = ctx.saved_tensors
         heads = q.shape[1]
         grad_meta = ops.sparse_flash_mla_grad_metadata(
-            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, ctx.cu, heads, ctx.topk, ctx.max_len)
+            heads, 1, _HEAD_DIM, **_metadata_dict(lengths, ctx.cu, ctx.max_len)
         )
         dq, dkv, *_ = ops.sparse_flash_mla_grad(
             q,
@@ -197,7 +198,7 @@ class _SparseFlashMla(torch.autograd.Function):
             layout_q="TND",
             layout_kv="TND",
         )
-        return dq, dkv, None, None, None, None, None, None
+        return dq, dkv, None, None, None, None, None
 
 
 def _document_bounds(batch: int, seq_len: int, packed_sequence_slices) -> list[tuple[int, int]]:
@@ -338,5 +339,5 @@ def wrapper(
     lengths = idx.ge(0).sum(-1, dtype=torch.int32)
     scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
 
-    out = _SparseFlashMla.apply(q, kv, idx, lengths, boundaries, idx.shape[-1], max_len, scale)
+    out = _SparseFlashMla.apply(q, kv, idx, lengths, boundaries, max_len, scale)
     return out.reshape(batch, seq_len, heads, head_dim)

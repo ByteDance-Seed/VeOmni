@@ -182,6 +182,18 @@ def test_wrapper_hands_the_kernel_canonical_tnd_rows(fake_ops: _FakeOps):
     assert call.topk_value_mode == 1
 
 
+def test_metadata_dict_keeps_reserved_ori_topk_zero():
+    """A2/A3 rejects a non-zero reserved ``ori_topk``; live widths travel in ``ori_topk_length``."""
+    lengths = torch.tensor([[1], [2]], dtype=torch.int32)
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32)
+    metadata = cann_attention._metadata_dict(lengths, cu, max_len=1)
+    assert metadata["ori_topk"] == 0
+    assert metadata["ori_topk_length"] is lengths
+    assert metadata["batch_size"] == 2
+    assert metadata["cu_seqlens_q"] is cu
+    assert (metadata["layout_q"], metadata["layout_kv"]) == ("TND", "TND")
+
+
 def test_wrapper_splits_the_segments_the_collator_supplies(fake_ops: _FakeOps):
     q_pe, k_pe, kv_cache, q_nope, indices = _inputs(batch=1, seq=6)
     cann_attention.wrapper(q_pe, k_pe, kv_cache, q_nope, indices, packed_sequence_slices=((0, 2), (2, 6)))
