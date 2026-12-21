@@ -5,6 +5,16 @@ from typing import Any, Optional
 from ...module_configuration_base import OmniModuleConfig
 
 
+# Set by the VAE once the item's value is the normalized latent. The offline
+# cache stores it with the item, so the VAE preprocessor leaves such an item alone
+# when ``seedomni_cached`` replays it.
+LATENT_KEY = "cosmos3_latent"
+
+# Frame rate of the frames the VAE encoded (``None`` when the clip states none);
+# the MoT's mRoPE spaces the latent frames by it.
+FPS_KEY = "cosmos3_fps"
+
+
 class Cosmos3VaeConfig(OmniModuleConfig):
     """The released ``vae/config.json`` and the latent patch size.
 

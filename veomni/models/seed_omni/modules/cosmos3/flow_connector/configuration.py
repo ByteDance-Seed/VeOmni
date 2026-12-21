@@ -19,6 +19,10 @@ T2V_GENERATION_DEFAULTS = {
     "negative_prompt": "",
 }
 
+# ``(C, T, H, W)`` of the clean latent, written by the flow connector when it turns
+# the latent into generation-tower rows; the MoT reads the patch grid from it.
+LATENT_SHAPE_KEY = "cosmos3_latent_shape"
+
 
 class Cosmos3FlowConnectorConfig(OmniModuleConfig):
     model_type = "cosmos3_flow_connector"

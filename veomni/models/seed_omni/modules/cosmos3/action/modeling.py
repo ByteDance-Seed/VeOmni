@@ -10,7 +10,7 @@ from ....mixins.base_mixin import BaseMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
-from ..core import flow_matching_loss
+from ..flow_connector.flow_matching import flow_matching_loss
 from .configuration import DOMAIN_ID_KEY, RAW_ACTION_DIM_KEY, Cosmos3ActionConfig
 from .processing import Cosmos3ActionPreprocessor
 

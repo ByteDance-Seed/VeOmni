@@ -6,9 +6,9 @@ embedding; ``decode_velocity`` projects the generation tower's output back to
 latent patches and returns the flow-matching loss. The parameter names
 (``proj_in`` / ``proj_out`` / ``time_embedder``) are the released checkpoint's.
 
-Inference is split by mode under ``mixins/``. ``Cosmos3FlowConnector`` inherits
-one mixin per generation graph. Wam and forward dynamics share the row
-projection and the pin helper on ``DenoiseMixin``.
+Inference lives in ``generation_state``. ``Cosmos3FlowConnector`` inherits one
+mixin per generation graph. Wam and forward dynamics share the row projection
+and the pin helper on ``DenoiseMixin``.
 """
 
 import math
@@ -32,21 +32,11 @@ from ..action.configuration import (
     RAW_ACTION_DIM_KEY,
     WAM_ACTION_MODE,
 )
-from ..core import (
-    TimestepEmbedder,
-    TrainTimeSampler,
-    add_time_conditioning,
-    build_latent_grid,
-    flow_matching_loss,
-    interpolate,
-    patch_row_count,
-    patchify_latent,
-    policy_action_alignment,
-    unpatchify_latent,
-)
-from ..item_meta import LATENT_KEY, LATENT_SHAPE_KEY
-from .configuration import Cosmos3FlowConnectorConfig
-from .mixins import (
+from ..mot.mot_rope import build_latent_grid, policy_action_alignment
+from ..vae.configuration import LATENT_KEY
+from .configuration import LATENT_SHAPE_KEY, Cosmos3FlowConnectorConfig
+from .flow_matching import TrainTimeSampler, flow_matching_loss, interpolate
+from .generation_state import (
     SIGNAL_FORWARD_DYNAMICS_COMPLETE,
     SIGNAL_INVERSE_DYNAMICS_COMPLETE,
     SIGNAL_VIDEO_COMPLETE,
@@ -56,10 +46,13 @@ from .mixins import (
     InverseDynamicsInferenceMixin,
     T2VInferenceMixin,
     WamInferenceMixin,
+    _DenoiseState,
+    _WamState,
     combine_cfg,
     video_latent_shape,
 )
-from .mixins.common import _DenoiseState, _WamState
+from .latent_patch import patch_row_count, patchify_latent, unpatchify_latent
+from .timestep_embedder import TimestepEmbedder, add_time_conditioning
 
 
 def _training_action_mode(action: ConversationItem, index: int) -> str:

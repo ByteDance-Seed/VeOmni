@@ -12,8 +12,7 @@ from ....mixins.offline_encoding_mixin import OfflineEncodingMixin
 from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, pre_forward
 from ....utils.conversation import ConversationItem, iter_desired_items
 from ...module_modeling_base import PretrainedOmniModule
-from ..item_meta import LATENT_KEY
-from .configuration import Cosmos3VaeConfig
+from .configuration import LATENT_KEY, Cosmos3VaeConfig
 from .processing import Cosmos3VaePreprocessor
 
 

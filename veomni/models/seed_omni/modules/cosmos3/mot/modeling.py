@@ -24,19 +24,20 @@ from ....mixins.training_module_mixin import TrainingModuleMixin, post_forward, 
 from ....utils.conversation import ConversationItem
 from ...module_modeling_base import PretrainedOmniModule
 from ..action.configuration import ACTION_FPS_KEY
-from ..core import (
-    MoTDecoderLayer,
-    MotRMSNorm,
+from ..flow_connector.configuration import LATENT_SHAPE_KEY
+from ..vae.configuration import FPS_KEY
+from .configuration import GEN_LENGTH_KEY, Cosmos3MotConfig
+from .mot_attention import MotRMSNorm
+from .mot_decoder_layer import MoTDecoderLayer
+from .mot_rope import (
     MotRope,
     build_action_position_ids,
     build_latent_grid,
-    build_packed_layout,
     build_segmented_latent_position_ids,
     build_segmented_text_position_ids,
     policy_action_alignment,
 )
-from ..item_meta import FPS_KEY, GEN_LENGTH_KEY, LATENT_SHAPE_KEY
-from .configuration import Cosmos3MotConfig
+from .packed_layout import build_packed_layout
 
 
 logger = logging.get_logger(__name__)

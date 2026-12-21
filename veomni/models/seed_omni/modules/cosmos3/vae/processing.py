@@ -27,8 +27,7 @@ from veomni.data.seed_omni.utils.media_metadata import VIDEO_METADATA_KEY
 
 from ....utils.conversation import _OMNI_TOKEN_LEN, ConversationItem, iter_desired_items
 from ...module_processing_base import ModulePreprocessorBase
-from ..item_meta import FPS_KEY, LATENT_KEY
-from .configuration import Cosmos3VaeConfig
+from .configuration import FPS_KEY, LATENT_KEY, Cosmos3VaeConfig
 
 
 # What a sample costs beyond its prompt and its latent patches, as the reference's
