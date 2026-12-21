@@ -316,8 +316,8 @@ class GlobalStateCallback(Callback):
         # write to, avoid wiping and rewriting the restored cursor at train_end
         # if no additional steps run.
         save_path = args.train.checkpoint.save_path
-        if save_path is not None and os.path.normpath(os.path.abspath(load_path)) == os.path.normpath(
-            os.path.abspath(layout.step_dir(save_path, self.trainer.state.global_step))
+        if save_path is not None and os.path.realpath(load_path) == os.path.realpath(
+            layout.step_dir(save_path, self.trainer.state.global_step)
         ):
             self._last_saved_step = self.trainer.state.global_step
 

@@ -884,3 +884,43 @@ class TestGlobalStateCallbackJobState:
         cb.on_epoch_end(state)
         cb.on_train_end(state)
         assert (new_save_root / "global_step_35" / "checkpoint_manifest.json").is_file()
+
+    def test_train_end_writes_cursor_when_symlink_load_path_resolves_elsewhere(self, mock_dist, tmp_path):
+        """Symlink traversal in load_path that resolves outside save_path must not suppress train_end cursor."""
+        mock_dist.is_initialized.return_value = False
+        old_root = tmp_path / "old_run"
+        old_deep = old_root / "deep"
+        old_deep.mkdir(parents=True)
+        old_step_dir = old_root / "global_step_35"
+        extra_path = Path(layout.extra_state_path(str(old_step_dir), 0))
+        extra_path.parent.mkdir(parents=True)
+        torch.save(
+            {
+                "global_step": 35,
+                "train_dataloader": None,
+                "environ_meter": {},
+                "channel_loss_callback": {},
+                "torch_rng_state": torch.get_rng_state(),
+            },
+            extra_path,
+        )
+
+        new_save_root = tmp_path / "new_run"
+        new_save_root.mkdir()
+        link = new_save_root / "link"
+        link.symlink_to(old_deep)
+
+        trainer = _make_mock_trainer(save_path=str(new_save_root))
+        trainer.args.train.checkpoint.load_path = str(link / ".." / "global_step_35")
+        trainer.train_dataloader = None
+        trainer.data_iterator = None
+        trainer.environ_meter.state_dict.return_value = {}
+        cb = GlobalStateCallback(trainer)
+        cb.load_global_state()
+        assert cb._last_saved_step == -1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        cb.on_train_end(state)
+        assert (new_save_root / "global_step_35" / "checkpoint_manifest.json").is_file()
