@@ -553,6 +553,9 @@ def launch_qwen_image21_worker(tmp_path, mode, launch):
     environment = os.environ.copy()
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
         environment.pop(key, None)
+    if launch.device == "accelerator" and IS_CUDA_AVAILABLE:
+        environment["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "0"
+        environment["NVIDIA_TF32_OVERRIDE"] = "0"
     if launch.device == "cpu":
         environment.update(
             {
