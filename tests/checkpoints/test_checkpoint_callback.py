@@ -818,3 +818,69 @@ class TestGlobalStateCallbackJobState:
 
         assert not (tmp_path / "global_step_35").exists()
         assert cb._last_saved_step == -1
+
+    def test_train_end_skips_rewriting_cursor_when_resumed_in_place(self, mock_dist, tmp_path):
+        """Resuming in-place into an empty final epoch must not rewrite the restored cursor at train_end."""
+        mock_dist.is_initialized.return_value = False
+        save_root = tmp_path / "ckpt"
+        step_dir = save_root / "global_step_35"
+        extra_path = Path(layout.extra_state_path(str(step_dir), 0))
+        extra_path.parent.mkdir(parents=True)
+        torch.save(
+            {
+                "global_step": 35,
+                "train_dataloader": None,
+                "environ_meter": {},
+                "channel_loss_callback": {},
+                "torch_rng_state": torch.get_rng_state(),
+            },
+            extra_path,
+        )
+
+        trainer = _make_mock_trainer(save_path=str(save_root))
+        trainer.args.train.checkpoint.load_path = str(step_dir)
+        trainer.train_dataloader = None
+        trainer.data_iterator = None
+        cb = GlobalStateCallback(trainer)
+        cb.load_global_state()
+        assert cb._last_saved_step == 35
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        with patch.object(cb, "save_global_state") as save_mock:
+            cb.on_train_end(state)
+            save_mock.assert_not_called()
+
+    def test_train_end_writes_cursor_when_resumed_from_different_save_path(self, mock_dist, tmp_path):
+        """Resuming from another run's directory still writes the cursor beside a train_end export."""
+        mock_dist.is_initialized.return_value = False
+        load_step_dir = tmp_path / "old_run" / "global_step_35"
+        extra_path = Path(layout.extra_state_path(str(load_step_dir), 0))
+        extra_path.parent.mkdir(parents=True)
+        torch.save(
+            {
+                "global_step": 35,
+                "train_dataloader": None,
+                "environ_meter": {},
+                "channel_loss_callback": {},
+                "torch_rng_state": torch.get_rng_state(),
+            },
+            extra_path,
+        )
+
+        new_save_root = tmp_path / "new_run"
+        trainer = _make_mock_trainer(save_path=str(new_save_root))
+        trainer.args.train.checkpoint.load_path = str(load_step_dir)
+        trainer.train_dataloader = None
+        trainer.data_iterator = None
+        trainer.environ_meter.state_dict.return_value = {}
+        cb = GlobalStateCallback(trainer)
+        cb.load_global_state()
+        assert cb._last_saved_step == -1
+
+        state = TrainerState(global_step=35, epoch=1)
+        cb.on_epoch_begin(state)
+        cb.on_epoch_end(state)
+        cb.on_train_end(state)
+        assert (new_save_root / "global_step_35" / "checkpoint_manifest.json").is_file()

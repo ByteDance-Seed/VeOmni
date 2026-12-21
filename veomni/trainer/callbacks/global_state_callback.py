@@ -312,6 +312,15 @@ class GlobalStateCallback(Callback):
         if self.trainer.start_step == 0 and self.trainer.train_dataloader is not None:
             iter(self.trainer.train_dataloader)
 
+        # When resuming in-place from the same step directory this run would
+        # write to, avoid wiping and rewriting the restored cursor at train_end
+        # if no additional steps run.
+        save_path = args.train.checkpoint.save_path
+        if save_path is not None and os.path.normpath(os.path.abspath(load_path)) == os.path.normpath(
+            os.path.abspath(layout.step_dir(save_path, self.trainer.state.global_step))
+        ):
+            self._last_saved_step = self.trainer.state.global_step
+
         logger.info_rank0(
             f"Restored trainer state from {state_path} (global_step={self.trainer.state.global_step}, "
             f"start_epoch={self.trainer.start_epoch}, start_step={self.trainer.start_step})."
