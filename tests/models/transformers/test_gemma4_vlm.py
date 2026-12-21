@@ -30,7 +30,7 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.data import MainCollator
 from veomni.models import get_model_class
 from veomni.models.checkpoint.weights import load_model_weights
-from veomni.utils.device import get_device_type
+from veomni.utils.device import IS_CUDA_AVAILABLE, get_device_type
 
 
 _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -39,7 +39,7 @@ _CPU = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.fixture(autouse=True)
 def _exact_fp32_matmul():
     """Keep fp32 HF parity tests on IEEE matmuls when the host enables TF32."""
-    if not torch.cuda.is_available():
+    if not IS_CUDA_AVAILABLE:
         yield
         return
     with ieee_fp32_matmul():
