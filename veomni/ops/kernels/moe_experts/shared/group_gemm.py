@@ -656,10 +656,10 @@ def group_gemm_same_mn_ptr_kernel(
 ):
     """Same math as ``group_gemm_same_mn_kernel`` with plain pointer arithmetic.
 
-    For Triton builds without ``tl.make_block_ptr`` (Intel ``triton-xpu`` 3.9). Offsets are recomputed every
-    iteration and there is no early return: carrying pointer tensors through the loop, or returning early,
-    made the Intel backend fail with ``PassManager::run failed``. ``k == 0`` needs no special case, the loop
-    runs zero times and the output is zeroed (or left as is when accumulating).
+    For Triton builds without ``tl.make_block_ptr``. Offsets are recomputed every iteration and there is no early
+    return: carrying pointer tensors through the loop, or returning early, fails to compile on some Triton backends
+    (``PassManager::run failed``). ``k == 0`` needs no special case, the loop runs zero times and the output is
+    zeroed (or left as is when accumulating).
     """
     m, n = get_pid_mn(tl.program_id(axis=0), M, N, BLOCK_M, BLOCK_N, GROUP)
     gid = tl.program_id(1).to(tl.int64)
@@ -702,6 +702,7 @@ def group_gemm_same_mn_ptr_kernel(
     tl.store(c_ptrs, out.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
+@triton.autotune(configs=[triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)], key=["M", "N"])
 @triton.jit
 def group_gemm_same_mn_td_kernel(
     a_ptr,
@@ -744,10 +745,8 @@ def group_gemm_same_mn_td_kernel(
 #: Newer Triton raises ``NotImplementedError("Block pointers have been removed ...")`` from ``tl.make_block_ptr`` (the
 #: symbol still exists, so ``hasattr`` cannot detect it). ``group_gemm_same_mn`` keeps the block-pointer kernel while
 #: it compiles and, the first time compilation reports that, switches for good to the first fallback that compiles.
-#: The order is per device type because the best fallback differs (TFLOPS, bf16, 32 experts, 32k tokens):
-#:   Intel B60:  tensor-descriptor 65-87 vs pointer-arithmetic 22-26
-#:   NVIDIA A100: pointer-arithmetic 195 vs tensor-descriptor 145-160 (block-pointer original: 189)
-#: Unlisted devices take the pointer-arithmetic kernel: it compiles everywhere and matched block pointers on A100.
+#: The preferred fallback is per device type: the tensor-descriptor kernel where it measured faster, otherwise the
+#: pointer-arithmetic kernel, which compiles everywhere.
 _SAME_MN_KERNEL = group_gemm_same_mn_kernel
 _BLOCK_PTR_REMOVED = False
 _FALLBACK_NAMES = {
@@ -756,7 +755,6 @@ _FALLBACK_NAMES = {
 }
 _FALLBACK_ORDER = {"xpu": (group_gemm_same_mn_td_kernel, group_gemm_same_mn_ptr_kernel)}
 _DEFAULT_FALLBACK_ORDER = (group_gemm_same_mn_ptr_kernel, group_gemm_same_mn_td_kernel)
-_TD_WARPS = {"xpu": 8}  # 128x128x32 tiles: 8 warps is best on Intel B60, 4 (Triton default here) on A100
 
 
 def _fallback_kernels(device_type: str) -> list:
@@ -791,9 +789,7 @@ def _launch_same_mn(kernel, a, b, c, cumsum_K, G, M, N, transpose_a, transpose_b
     if kernel is group_gemm_same_mn_td_kernel:
         if transpose_a and not transpose_b:
             _ensure_triton_allocator()
-            kernel[grid](
-                a, b, c, cumsum_K, G=G, M=M, N=N, num_warps=_TD_WARPS.get(a.device.type, 4), **_GROUP_GEMM_BLOCK
-            )
+            kernel[grid](a, b, c, cumsum_K, G=G, M=M, N=N, **_GROUP_GEMM_BLOCK)
             return
         kernel = group_gemm_same_mn_ptr_kernel  # the descriptor kernel only implements the layout every caller uses
     kernel[grid](
