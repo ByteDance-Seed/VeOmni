@@ -2679,7 +2679,11 @@ class VeOmniArguments:
             self._train_steps = math.ceil(train_size / (self.train.global_batch_size * self.data.max_seq_len))
         else:
             if dataset_length is not None:  # mapping dataset
-                self._train_steps = math.floor(dataset_length / self.train.dataloader_batch_size)
+                if self.data.dataloader.drop_last:
+                    self._train_steps = math.floor(dataset_length / self.train.dataloader_batch_size)
+                else:
+                    # The dataloader yields the trailing partial batch when drop_last=False.
+                    self._train_steps = math.ceil(dataset_length / self.train.dataloader_batch_size)
             else:
                 self._train_steps = math.ceil(self.data.train_sample / self.train.dataloader_batch_size)
 
