@@ -530,6 +530,31 @@ def test_partial_selections_keep_backend_names_without_mutating_inputs(cpu_modul
     assert (cpu_module_args, checkpoint, launcher) == before
 
 
+@pytest.mark.parametrize(
+    ("checkpoint_name", "launcher_name", "expected_name", "keeps_override"),
+    [
+        ("fused_triton", "fused_mlu_triton", "fused_triton", True),
+        ("fused_mlu_triton", "fused_triton", "fused_triton", True),
+        ("fused_quack", "fused", "fused_quack", True),
+        ("fused_triton", "fused", "fused_quack", False),
+    ],
+    ids=["to-alias", "from-alias", "same-host-fused", "different-host-fused"],
+)
+def test_moe_alias_layering_compares_canonical_backend_names(
+    cpu_module_args, checkpoint_name, launcher_name, expected_name, keeps_override
+):
+    override = SiteOverride("layers.0.mlp", "eager")
+    checkpoint = _module_ops(
+        moe_implementation={"name": checkpoint_name, "overrides": [{"site": override.site, "name": override.name}]}
+    )
+    launcher = _module_ops(moe_implementation={"name": launcher_name})
+    modules = build_omni_module_runtime_args(
+        cpu_module_args, cpu_module_args.model_path, launcher, checkpoint_modules=checkpoint
+    )
+    expected = OpsSelection(name=expected_name, overrides=[override] if keeps_override else [])
+    assert modules[MODULE_A].ops_implementation.moe_implementation == expected
+
+
 def test_a_checkpoint_accelerator_overlay_reaches_training(tmp_path):
     """Parallelism layers like everything else, and the YAML still wins."""
     exported = _exported_root(tmp_path)
