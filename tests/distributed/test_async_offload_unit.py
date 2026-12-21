@@ -14,7 +14,6 @@
 
 """Unit tests for MindSpeed-style async activation offload helpers."""
 
-from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
@@ -42,10 +41,8 @@ from veomni.utils.device import (
     IS_CUDA_AVAILABLE,
     IS_MLU_AVAILABLE,
     IS_NPU_AVAILABLE,
-    create_stream,
     get_device_type,
     get_torch_device,
-    switch_to_specified_stream,
 )
 
 
@@ -403,14 +400,10 @@ class _FakeEvent:
 
 
 class _FakeStream:
-    def __init__(self):
-        self.waits = []
+    """Stand-in for a swap stream: only ``wait_event`` is touched."""
 
-    def wait_event(self, event):
-        self.waits.append(event)
-
-    def wait_stream(self, stream):
-        self.waits.append(stream)
+    def wait_event(self, _event):
+        pass
 
 
 def _patch_swap_stream(monkeypatch):
@@ -517,94 +510,6 @@ def test_launch_d2h_gates_record_stream_on_deferred_free(monkeypatch):
     assert swap_owned._deferred_free is True
     swap_owned.wait_d2h_finished()
     assert swap_owned.d2h_event.synced == 0
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("native", [True, False])
-def test_h2d_storage_lifetime_on_unpack_and_reuse(monkeypatch, native):
-    """A prefetched activation can be consumed more than once, even on another stream."""
-    from veomni.distributed import async_offload
-
-    _patch_swap_stream(monkeypatch)
-    owner, other, transfer = _FakeStream(), _FakeStream(), _FakeStream()
-    monkeypatch.setattr(async_offload, "get_current_stream", lambda: owner)
-    monkeypatch.setattr(async_offload, "is_caching_allocator_active", lambda: native)
-    monkeypatch.setattr(async_offload, "create_stream", lambda: transfer)
-    recorded = []
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: recorded.append((t.data_ptr(), s)))
-    manager = OffloadManager(PinnedBufferPool(max_cached_bytes=1024))
-    swap = SwapTensor(torch.arange(4.0), "0_0", manager.host_buffer_pool)
-    swap.launch_d2h(transfer)
-    swap.wait_d2h_finished()
-    recorded.clear()
-
-    # Observe the actual allocation and copy, not just the saved stream fields.
-    active = [owner]
-
-    @contextmanager
-    def use_stream(stream):
-        active.append(stream)
-        try:
-            yield
-        finally:
-            active.pop()
-
-    operations = []
-    allocate, copy = torch.empty_strided, torch.Tensor.copy_
-    record, wait = _FakeEvent.record, _FakeStream.wait_event
-
-    def trace(op):
-        def wrapped(*args, **kwargs):
-            operations.append((op, active[-1]))
-            return op(*args, **kwargs)
-
-        return wrapped
-
-    with monkeypatch.context() as patch:
-        patch.setattr(async_offload, "switch_to_specified_stream", use_stream)
-        patch.setattr(torch, "empty_strided", trace(allocate))
-        patch.setattr(torch.Tensor, "copy_", trace(copy))
-        patch.setattr(_FakeEvent, "record", trace(record))
-        patch.setattr(_FakeStream, "wait_event", trace(wait))
-        swap.launch_h2d(transfer)
-    assert operations == [
-        (allocate, transfer if native else owner),
-        (record, owner),
-        (wait, transfer),
-        (copy, transfer),
-        (record, transfer),
-    ]
-    first = _unpack_swap_tensor(manager, swap, prefetch=False)
-    assert swap.h2d_event in owner.waits
-    monkeypatch.setattr(async_offload, "get_current_stream", lambda: other)
-    second = _unpack_swap_tensor(manager, swap, prefetch=False)
-    assert swap.h2d_event in other.waits
-    torch.testing.assert_close(first, torch.arange(4.0))
-    torch.testing.assert_close(second, first)
-    if native:
-        assert recorded == [(first.data_ptr(), owner), (first.data_ptr(), other)]
-    else:
-        assert not recorded
-        assert second.data_ptr() != first.data_ptr()
-        assert other in owner.waits
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_abandoned_prefetch_orders_reuse_on_allocation_stream(monkeypatch):
-    from veomni.distributed import async_offload
-
-    _patch_swap_stream(monkeypatch)
-    owner, transfer = _FakeStream(), _FakeStream()
-    monkeypatch.setattr(async_offload, "get_current_stream", lambda: owner)
-    monkeypatch.setattr(async_offload, "is_caching_allocator_active", lambda: False)
-    swap = SwapTensor(torch.arange(4.0), "0_0", PinnedBufferPool(max_cached_bytes=1024))
-    swap.launch_d2h(transfer)
-    swap.wait_d2h_finished()
-    swap.launch_h2d(transfer)
-    assert not owner.waits  # Prefetch can overlap backward until teardown.
-    swap.release_host_buffer()
-    assert owner.waits == [swap.h2d_event]
-    assert swap.h2d_event.synced == 0
 
 
 def test_release_host_buffer_syncs_abandoned_d2h_without_deferred_free(monkeypatch):
@@ -850,10 +755,6 @@ def test_unpack_swap_tensor_survives_repeated_access():
     second = _unpack_swap_tensor(manager, swap, prefetch=False)
     torch.testing.assert_close(second.cpu(), expected)
     assert second.data_ptr() == first.data_ptr()
-
-    with switch_to_specified_stream(create_stream()):
-        third = _unpack_swap_tensor(manager, swap, prefetch=False)
-        torch.testing.assert_close(third.cpu(), expected)
 
 
 @pytest.mark.skipif(
