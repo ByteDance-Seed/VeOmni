@@ -194,7 +194,7 @@ def test_tensorwise_empty_input_never_materializes_the_weight(mesh):
 
 
 def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
-    """An empty input still has to carry the projection's input features."""
+    """An empty input still has to carry the input features, and the bias the output features."""
     pytest.importorskip("torchao")
     from veomni.distributed.fsdp2.low_precision_all_gather import TensorwiseFP8AllGather
     from veomni.ops.torchao import _float8_linear_configs
@@ -208,6 +208,15 @@ def test_tensorwise_empty_input_rejects_mismatched_features(mesh):
     with pytest.raises(ValueError, match="Expected 96 input features"):
         torchao_fp8_linear(
             torch.empty(2, 0, 95, dtype=torch.bfloat16), weight, None, recipe="tensorwise", emulated=True
+        )
+
+    with pytest.raises(ValueError, match="Expected bias of shape"):
+        torchao_fp8_linear(
+            torch.empty(2, 0, 96, dtype=torch.bfloat16),
+            weight,
+            torch.empty(47, dtype=torch.bfloat16),
+            recipe="tensorwise",
+            emulated=True,
         )
 
 

@@ -250,6 +250,8 @@ def torchao_fp8_linear(
         if isinstance(weight, Float8TrainingTensor):
             if x.ndim == 0 or x.shape[-1] != weight.shape[1]:
                 raise ValueError(f"Expected {weight.shape[1]} input features, got input shape {tuple(x.shape)}.")
+            if bias is not None and bias.shape != (weight.shape[0],):
+                raise ValueError(f"Expected bias of shape ({weight.shape[0]},), got {tuple(bias.shape)}.")
             # Same autocast precision as the GEMM path below.
             if torch.is_autocast_enabled(x.device.type):
                 x = x.to(torch.get_autocast_dtype(x.device.type))
