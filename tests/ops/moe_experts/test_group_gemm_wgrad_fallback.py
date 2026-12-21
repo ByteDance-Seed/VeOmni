@@ -12,6 +12,8 @@
 
 """MoE wgrad grouped GEMM: kernel fallback order and numerics once Triton drops block pointers."""
 
+import time
+
 import pytest
 import torch
 
@@ -20,19 +22,55 @@ from tests.ops.utils import require_nvidia_cuda
 from veomni.utils.device import IS_XPU_AVAILABLE, get_device_type
 
 
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_fallback_order_is_per_device():
-    """XPU prefers the tensor-descriptor kernel; every other device starts with pointer arithmetic."""
+@pytest.fixture
+def fresh_fallback_state(monkeypatch):
+    """Start from 'block pointers not yet known to be removed' and no remembered choices."""
     pytest.importorskip("triton")
-    import triton.language as tl
-
     from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
 
-    if not hasattr(tl, "make_tensor_descriptor"):
-        pytest.skip("Triton without tensor descriptors")
-    assert gemm._fallback_kernels("xpu") == [gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel]
-    for device in ("cuda", "npu", "mlu"):
-        assert gemm._fallback_kernels(device) == [
+    monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", False)
+    monkeypatch.setattr(gemm, "_FALLBACK_CHOICE", {})
+    return gemm
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_the_fastest_fallback_is_chosen_by_timing(fresh_fallback_state):
+    """The choice follows the measurement, not the kernel's identity or the order it is offered in."""
+    gemm = fresh_fallback_state
+    first, second = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
+    cost = {first: 0.004, second: 0.001}
+
+    def launch(kernel):
+        time.sleep(cost[kernel])
+
+    for order in ([first, second], [second, first]):
+        assert gemm._pick_fallback(order, launch, synchronize=lambda: None) is second
+    cost.update({first: 0.001, second: 0.004})
+    assert gemm._pick_fallback([first, second], launch, synchronize=lambda: None) is first
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_a_fallback_that_does_not_compile_is_skipped(fresh_fallback_state):
+    gemm = fresh_fallback_state
+    broken, working = gemm.group_gemm_same_mn_td_kernel, gemm.group_gemm_same_mn_ptr_kernel
+
+    def launch(kernel):
+        if kernel is broken:
+            raise RuntimeError("does not compile")
+
+    assert gemm._pick_fallback([broken, working], launch, synchronize=lambda: None) is working
+    with pytest.raises(RuntimeError, match="does not compile"):
+        gemm._pick_fallback([broken], launch, synchronize=lambda: None)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_fallback_candidates_follow_the_layout_not_the_device(fresh_fallback_state):
+    import triton.language as tl
+
+    gemm = fresh_fallback_state
+    assert gemm._fallback_kernels(False, False) == [gemm.group_gemm_same_mn_ptr_kernel]
+    if hasattr(tl, "make_tensor_descriptor"):
+        assert gemm._fallback_kernels(True, False) == [
             gemm.group_gemm_same_mn_ptr_kernel,
             gemm.group_gemm_same_mn_td_kernel,
         ]
@@ -71,24 +109,26 @@ def _rel_err(c, ref):
 
 
 @pytest.mark.parametrize("kernel_name", ["group_gemm_same_mn_ptr_kernel", "group_gemm_same_mn_td_kernel"])
-def test_fallback_kernels_match_reference(kernel_name, monkeypatch):
+def test_fallback_kernels_match_reference(kernel_name, fresh_fallback_state, monkeypatch):
     """Both fallback kernels reproduce the per-expert ``a_g.T @ b_g`` reference."""
     _require_triton_gpu()
-    from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
+    gemm = fresh_fallback_state
+    kernel = getattr(gemm, kernel_name)
+    monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", True)
+    monkeypatch.setattr(gemm, "_pick_fallback", lambda candidates, launch, synchronize=None: kernel)
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, max_k = _inputs(device)
-    monkeypatch.setattr(gemm, "_SAME_MN_KERNEL", getattr(gemm, kernel_name))
     c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
     gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
-    assert gemm._SAME_MN_KERNEL is getattr(gemm, kernel_name)  # the requested kernel ran, no fallback
+    assert list(gemm._FALLBACK_CHOICE.values()) == [kernel]  # the requested kernel ran
     assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
 
 
-def test_block_pointer_removal_switches_kernel_and_stays_correct(monkeypatch):
-    """A 'Block pointers have been removed' compile error selects the device's first fallback for good."""
+def test_block_pointer_removal_picks_a_fallback_and_stays_correct(fresh_fallback_state, monkeypatch):
+    """A 'Block pointers have been removed' compile error marks them removed and picks a working fallback."""
     _require_triton_gpu()
-    from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
+    gemm = fresh_fallback_state
 
     class RemovedBlockPtrKernel:
         def __getitem__(self, grid):
@@ -97,24 +137,26 @@ def test_block_pointer_removal_switches_kernel_and_stays_correct(monkeypatch):
 
             return launch
 
+    monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", RemovedBlockPtrKernel())
+
     device = get_device_type()
-    fake = RemovedBlockPtrKernel()
-    monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", fake)
-    monkeypatch.setattr(gemm, "_SAME_MN_KERNEL", fake)
-
     a, b, cumsum_k, g, m, n, max_k = _inputs(device)
-    c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
-    gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
+    reference = _reference(a, b, cumsum_k, g, m, n)
+    for _ in range(2):  # the second call reuses the remembered choice
+        c = torch.empty(g, m, n, device=device, dtype=torch.bfloat16)
+        gemm.group_gemm_same_mn(a, b, c, cumsum_k, max_k, transpose_a=True, transpose_b=False)
+        assert _rel_err(c, reference) < 1e-2
 
-    assert gemm._SAME_MN_KERNEL is gemm._fallback_kernels(a.device.type)[0]
-    assert _rel_err(c, _reference(a, b, cumsum_k, g, m, n)) < 1e-2
+    assert gemm._BLOCK_PTR_REMOVED
+    (chosen,) = gemm._FALLBACK_CHOICE.values()
+    assert chosen in gemm._fallback_kernels(True, False)
 
 
 @pytest.mark.parametrize("block_ptr_removed", [False, True])
-def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, monkeypatch):
+def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, fresh_fallback_state, monkeypatch):
     """The EP load-balancing launcher extends selected FP32 prefixes, with or without block pointers."""
     _require_triton_gpu()
-    from veomni.ops.kernels.moe_experts.shared import group_gemm as gemm
+    gemm = fresh_fallback_state
 
     if block_ptr_removed:
 
@@ -127,8 +169,6 @@ def test_weight_grad_with_group_indices_and_accumulate(block_ptr_removed, monkey
 
         fake = RemovedBlockPtrKernel()
         monkeypatch.setattr(gemm, "group_gemm_same_mn_kernel", fake)
-        monkeypatch.setattr(gemm, "_SAME_MN_KERNEL", fake)
-        monkeypatch.setattr(gemm, "_BLOCK_PTR_REMOVED", False)
 
     device = get_device_type()
     a, b, cumsum_k, g, m, n, _ = _inputs(device)
