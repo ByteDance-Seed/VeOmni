@@ -1562,4 +1562,3 @@ def test_explicit_topk_standard_layout_materializes_narrowed_batch1_slice():
     assert fixed.stride() == (8 * 8, 8, 8, 1)
     assert fixed.storage_offset() == 0
     torch.testing.assert_close(fixed, narrowed)
-
